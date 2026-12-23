@@ -345,7 +345,13 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
 }
 "#);
         if native {
-            source.push_str("static OVERLAY_CHARGED: AtomicU64 = AtomicU64::new(0);\n");
+            writeln!(
+                source,
+                "static OVERLAY_CHARGED: [AtomicU64; {}] = [const {{ AtomicU64::new(0) }}; {}];",
+                overlays.len(),
+                overlays.len()
+            )
+            .expect("writing overlay counters");
         }
         for index in overlays.clone() {
             writeln!(
@@ -354,9 +360,10 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
 fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
     let run = run_rom_bank_{index}(entry, budget, ctx, mem);
     CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
-    OVERLAY_CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    OVERLAY_CHARGED[{}].fetch_add(u64::from(run.instructions), Ordering::Relaxed);
     run
-}}"#
+}}"#,
+                index - overlays.start
             )
             .expect("writing overlay runner");
         }
@@ -372,7 +379,8 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
         Host::Probe => (
             "measured",
             "measured_",
-            "OVERLAY_CHARGED.load(Ordering::Relaxed)",
+            r#"let images: Vec<u64> = OVERLAY_CHARGED.iter().map(|image| image.load(Ordering::Relaxed)).collect();
+    println!("[aot-overlays] overlay_instructions={} images={images:?}", images.iter().sum::<u64>());"#,
         ),
         Host::Shell => ("run_rom_bank_0", "run_rom_bank_", ""),
     };
@@ -387,8 +395,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
             overlay_runner,
             artifact,
         );
-        let report = format!(r#"println!("[aot-overlays] overlay_instructions={{}}", {report});"#);
-        ("stage_overlays();".to_owned(), report)
+        ("stage_overlays();".to_owned(), report.to_owned())
     };
     match args.host {
         Host::Probe => writeln!(

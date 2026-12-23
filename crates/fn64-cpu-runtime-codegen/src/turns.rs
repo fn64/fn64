@@ -3,13 +3,16 @@
 //! Both lanes book pipeline stalls when a turn ends, so an interlock between
 //! two instructions is charged only if one turn retires both. Code that may
 //! run in either lane therefore has to end its turns where the dynamic lane
-//! ends its blocks. Where it cannot, because the block would run past the
-//! compiled words, the entry stays with the dynamic lane.
+//! ends its blocks. An entry stays with the dynamic lane where that end depends
+//! on words the turn does not check, or where the block holds an instruction
+//! that is not on the list in [`native_form`].
 
 use crate::emit::{
-    DenseBankShardInput, DenseEmitError, LinkCallLowering, branch_target,
+    DenseBankShardInput, DenseEmitError, FixedTurn, LinkCallLowering, branch_target,
     emit_dense_bank_shard_runner_function_with_turns,
 };
+use fn64_cpu_runtime::execution::UnbackedFetchRegion;
+use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
 use fn64_cpu_runtime::{BankId, Instruction, MAX_DYNAMIC_BLOCK_INSTRUCTIONS, decode};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -17,6 +20,86 @@ use std::ops::Range;
 const PAGE_BYTES: u32 = 4096;
 /// A branch and its delay slot, which retire together.
 const PAIR: usize = 2;
+
+/// Where an instruction may stand in a native turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeForm {
+    /// On its own or in a delay slot.
+    Straight,
+    /// On its own only.
+    OutsideDelaySlot,
+    Transfer,
+    /// A transfer that needs Status.CU1. The lanes differ without it.
+    Cop1Transfer,
+}
+
+/// The instructions a native turn may hold. Any other leaves the whole block to
+/// the dynamic lane.
+///
+/// Add a form only with a differential test that runs it in both lanes. The test
+/// `every_native_form_runs_natively_and_matches` in `fn64-cpu-runtime` covers
+/// what is listed here, and fails for a listed form that it never saw run.
+fn native_form(instr: &Instruction, va: u32) -> Option<NativeForm> {
+    use Instruction::*;
+    // The emitter turns a static transfer to no device into a fault of its own.
+    if branch_target(instr, va).is_some_and(|to| UnbackedFetchRegion::classify(to).is_some()) {
+        return None;
+    }
+    Some(match instr {
+        Nop | Lui { .. }
+        // Memory.
+        | Lb { .. } | Lbu { .. } | Lh { .. } | Lhu { .. } | Lw { .. } | Lwu { .. }
+        | Lwl { .. } | Lwr { .. } | Ld { .. } | Ldl { .. } | Ldr { .. }
+        | Sb { .. } | Sh { .. } | Sw { .. } | Swl { .. } | Swr { .. }
+        | Sd { .. } | Sdl { .. } | Sdr { .. }
+        | Lwc1 { .. } | Swc1 { .. } | Ldc1 { .. } | Sdc1 { .. }
+        // Integer arithmetic.
+        | Addi { .. } | Addiu { .. } | Slti { .. } | Sltiu { .. }
+        | Andi { .. } | Ori { .. } | Xori { .. }
+        | Add { .. } | Addu { .. } | Sub { .. } | Subu { .. }
+        | And { .. } | Or { .. } | Xor { .. } | Nor { .. } | Slt { .. } | Sltu { .. }
+        | Sll { .. } | Srl { .. } | Sra { .. } | Sllv { .. } | Srlv { .. } | Srav { .. }
+        | Daddi { .. } | Daddiu { .. } | Dadd { .. } | Daddu { .. } | Dsub { .. } | Dsubu { .. }
+        | Dsll { .. } | Dsrl { .. } | Dsra { .. } | Dsll32 { .. } | Dsrl32 { .. } | Dsra32 { .. }
+        | Dsllv { .. } | Dsrlv { .. } | Dsrav { .. }
+        | Mult { .. } | Multu { .. } | Div { .. } | Divu { .. }
+        | Dmult { .. } | Dmultu { .. } | Ddiv { .. } | Ddivu { .. }
+        | Mfhi { .. } | Mflo { .. } | Mthi { .. } | Mtlo { .. }
+        // COP1.
+        | Mfc1 { .. } | Mtc1 { .. } | Dmfc1 { .. } | Dmtc1 { .. } | Cfc1 { .. } | Ctc1 { .. }
+        | AddS { .. } | SubS { .. } | MulS { .. } | DivS { .. }
+        | AbsS { .. } | NegS { .. } | SqrtS { .. } | MovS { .. }
+        | AddD { .. } | SubD { .. } | MulD { .. } | DivD { .. }
+        | AbsD { .. } | NegD { .. } | SqrtD { .. } | MovD { .. }
+        | CvtSW { .. } | CvtDW { .. } | CvtSD { .. } | CvtDS { .. } | CvtSL { .. } | CvtDL { .. }
+        | CvtWS { .. } | CvtWD { .. } | CvtLS { .. } | CvtLD { .. }
+        | TruncWS { .. } | TruncWD { .. } | TruncLS { .. } | TruncLD { .. }
+        | RoundWS { .. } | RoundWD { .. } | RoundLS { .. } | RoundLD { .. }
+        | CeilWS { .. } | CeilWD { .. } | CeilLS { .. } | CeilLD { .. }
+        | FloorWS { .. } | FloorWD { .. } | FloorLS { .. } | FloorLD { .. }
+        | CEqS { .. } | CLtS { .. } | CLeS { .. } | CCondS { .. }
+        | CEqD { .. } | CLtD { .. } | CLeD { .. } | CCondD { .. } => NativeForm::Straight,
+
+        Mfc0 { cop0d, .. } if Cop0ReadSupport::classify(*cop0d) != Cop0ReadSupport::Unsupported => {
+            NativeForm::OutsideDelaySlot
+        }
+        Mtc0 { cop0d, .. }
+            if Cop0WriteSupport::classify(*cop0d) != Cop0WriteSupport::Unsupported =>
+        {
+            NativeForm::OutsideDelaySlot
+        }
+        Cache { .. } => NativeForm::OutsideDelaySlot,
+
+        Beq { .. } | Bne { .. } | Blez { .. } | Bgtz { .. } | Bltz { .. } | Bgez { .. }
+        | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. }
+        | Beql { .. } | Bnel { .. } | Blezl { .. } | Bgtzl { .. } | Bltzl { .. } | Bgezl { .. }
+        | J { .. } | Jal { .. } | Jr { .. } | Jalr { .. } => NativeForm::Transfer,
+
+        Bc1t { .. } | Bc1f { .. } | Bc1tl { .. } | Bc1fl { .. } => NativeForm::Cop1Transfer,
+
+        _ => return None,
+    })
+}
 
 /// Contiguous code to compile with dynamic turn ends.
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +119,8 @@ pub struct TurnBlock<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnLayout {
     turns: Vec<u8>,
+    /// Turns that only stand in for the dynamic block while Status.CU1 is set.
+    needs_cop1: Vec<bool>,
     /// Words another word of the block branches to.
     targets: BTreeSet<usize>,
     delay_slots: Vec<bool>,
@@ -64,10 +149,15 @@ impl TurnBlock<'_> {
             let offset = va.checked_sub(self.start_va)?;
             Some(offset as usize / 4).filter(|&index| index < instrs.len())
         };
+        let (turns, needs_cop1) = (0..instrs.len())
+            .map(|entry| match self.dynamic_block(&instrs, entry) {
+                Some((len, needs_cop1)) => (len as u8, needs_cop1),
+                None => (0, false),
+            })
+            .unzip();
         TurnLayout {
-            turns: (0..instrs.len())
-                .map(|entry| self.dynamic_block_len(&instrs, entry).unwrap_or(0) as u8)
-                .collect(),
+            turns,
+            needs_cop1,
             targets: instrs
                 .iter()
                 .enumerate()
@@ -82,34 +172,36 @@ impl TurnBlock<'_> {
     }
 
     /// The length of the block the dynamic lane forms at `entry`
-    /// (`resolve_or_admit_basic_block_slow`). `None` if that depends on words
-    /// this block does not hold, or if the block ends in a transfer whose delay
-    /// slot holds another: only the dynamic lane reports that as a fault.
-    fn dynamic_block_len(&self, instrs: &[Instruction], entry: usize) -> Option<usize> {
+    /// (`resolve_or_admit_basic_block_slow`), and whether it needs Status.CU1.
+    /// `None` leaves the block to the dynamic lane.
+    fn dynamic_block(&self, instrs: &[Instruction], entry: usize) -> Option<(usize, bool)> {
         let next = self.next_word.map(decode);
         let mut len = 0;
         loop {
             let at = entry + len;
-            if len > 0 {
-                let va = self.start_va + at as u32 * 4;
-                if len == MAX_DYNAMIC_BLOCK_INSTRUCTIONS
-                    || va.is_multiple_of(PAGE_BYTES)
-                    || (at == instrs.len() && self.code_follows)
-                {
-                    return Some(len);
-                }
+            let va = self.start_va + at as u32 * 4;
+            if len > 0
+                && (va.is_multiple_of(PAGE_BYTES) || (at == instrs.len() && self.code_follows))
+            {
+                return Some((len, false));
+            }
+            // Whether the block ends here or takes one more instruction depends
+            // on that instruction: a transfer no longer fits. The turn does not
+            // check a word it does not run, and the dynamic lane keeps running a
+            // cached block of 63 after the word behind it has changed.
+            if len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                return None;
             }
             let instr = instrs.get(at)?;
+            let form = native_form(instr, va)?;
             if instr.has_delay_slot() {
-                if len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
-                    return Some(len);
-                }
                 let delay = instrs.get(at + 1).or(next.as_ref())?;
-                return (!delay.is_prohibited_in_delay_slot()).then_some(len + PAIR);
+                return (native_form(delay, va + 4) == Some(NativeForm::Straight))
+                    .then_some((len + PAIR, form == NativeForm::Cop1Transfer));
             }
             len += 1;
             if instr.terminates_dynamic_basic_block() {
-                return Some(len);
+                return Some((len, false));
             }
         }
     }
@@ -188,12 +280,15 @@ impl TurnLayout {
     }
 
     /// The turns of one shard, without those that leave it.
-    fn turns_within(&self, shard: &Range<usize>) -> Vec<u8> {
+    fn turns_within(&self, shard: &Range<usize>) -> Vec<FixedTurn> {
         shard
             .clone()
-            .map(|entry| match self.turns[entry] {
-                _ if self.end(entry) > shard.end && shard.end < self.turns.len() => 0,
-                turn => turn,
+            .map(|entry| FixedTurn {
+                words: match self.turns[entry] {
+                    _ if self.end(entry) > shard.end && shard.end < self.turns.len() => 0,
+                    words => words,
+                },
+                needs_cop1: self.needs_cop1[entry],
             })
             .collect()
     }
@@ -277,8 +372,9 @@ mod tests {
             code_follows: false,
         };
         let turns = block.layout().turns;
-        // From word 7 the pair at 70 would be instructions 64 and 65.
-        assert_eq!((turns[0], turns[6], turns[7], turns[8]), (64, 64, 63, 64));
+        // From word 8 the pair at 70 would be instructions 63 and 64. Where 63
+        // instructions come before a branch, the next word decides the end.
+        assert_eq!((turns[0], turns[6], turns[7], turns[8]), (0, 0, 0, 64));
         assert_eq!((turns[9], turns[70], turns[71]), (63, 2, 0));
         // The page ends 40 words in.
         let block = TurnBlock {
@@ -287,6 +383,21 @@ mod tests {
         };
         let turns = block.layout().turns;
         assert_eq!((turns[0], turns[39], turns[40]), (40, 1, 32));
+    }
+
+    #[test]
+    fn a_block_with_any_other_form_stays_dynamic() {
+        const SYNC: u32 = 0x0000_000f;
+        const MFC0_COUNT: u32 = 0x4008_4800;
+        const J_NOWHERE: u32 = 0x0820_0000;
+        const BC1T: u32 = 0x4501_0001;
+        assert_eq!(layout(&[ADDIU, SYNC, JR_RA, 0]).turns(), [0, 0, 2, 0]);
+        assert_eq!(layout(&[MFC0_COUNT, JR_RA, 0]).turns(), [3, 2, 0]);
+        assert_eq!(layout(&[ADDIU, JR_RA, MFC0_COUNT]).turns(), [0, 0, 0]);
+        assert_eq!(layout(&[ADDIU, J_NOWHERE, 0]).turns(), [0, 0, 0]);
+        let branch = layout(&[ADDIU, BC1T, 0, JR_RA, 0]);
+        assert_eq!(branch.turns(), [3, 2, 3, 2, 0]);
+        assert_eq!(branch.needs_cop1, [true, true, false, false, false]);
     }
 
     #[test]
@@ -304,7 +415,8 @@ mod tests {
         assert_eq!(start(block.layout().shards(128)), [0, 151]);
         let layout = block.layout();
         let turns = layout.turns_within(&(0..151));
-        assert_eq!((layout.turns[150], turns[150], turns[149]), (64, 0, 2));
+        assert_eq!(layout.turns[150], 0, "longer than a dynamic block");
+        assert_eq!(turns[149].words, 2);
 
         // A branch into the delay slot makes it an ordinary entry.
         words[153] = BACK_THREE;
@@ -315,6 +427,6 @@ mod tests {
             code_follows: false,
         };
         assert_eq!(start(block.layout().shards(128)), [0, 155]);
-        assert_eq!(block.layout().turns_within(&(0..155))[150], 5);
+        assert_eq!(block.layout().turns_within(&(0..155))[150].words, 5);
     }
 }

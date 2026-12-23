@@ -23,7 +23,15 @@ const ADDIU_T1: u32 = 0x2529_0005; // addiu t1, t1, 5
 const JR_RA: u32 = 0x03E0_0008;
 const NOP: u32 = 0;
 const B_SELF: u32 = 0x1000_FFFF; // b .
+const BC1T: u32 = 0x4501_0001;
+const J_NOWHERE: u32 = 0x0820_0000; // j 0x80800000
+const JAL_NOWHERE: u32 = 0x0C20_0000;
+const J_LIMIT: u32 = 0x0800_0800; // j 0x80002000
+const DMFC0_COUNT: u32 = 0x4028_4800;
+const MFC0_R7: u32 = 0x4008_3800;
 const LINE_MISS: u32 = 19 + 30;
+const CU1: u32 = 0x2000_0000;
+const FR: u32 = 0x0400_0000;
 
 /// Code to run, and the part of it that is compiled.
 struct Program {
@@ -35,7 +43,8 @@ struct Program {
     code_follows: bool,
     /// The compiled part may look at the word behind it.
     lookahead: bool,
-    fr: bool,
+    /// CP0 Status: COP1 usable, and FR as the program wants it.
+    status: u32,
 }
 
 impl Program {
@@ -47,7 +56,7 @@ impl Program {
             compiled,
             code_follows: false,
             lookahead: false,
-            fr: false,
+            status: CU1,
         }
     }
 
@@ -80,8 +89,8 @@ impl Program {
         let proven = self.code_follows.then(|| self.va(self.compiled.end));
         write!(
             table,
-            "    Program {{ name: {:?}, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, fr: {}, shards: &[",
-            self.name, self.code_va, self.code, self.fr
+            "    Program {{ name: {:?}, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[",
+            self.name, self.code_va, self.code, self.status
         )
         .unwrap();
         for (index, shard) in shards.iter().enumerate() {
@@ -180,11 +189,54 @@ fn a_turn_is_never_split_between_the_lanes() {
     long.extend([JR_RA, NOP]);
     let long = Program::new("long", 0x8000_0900, &long, 0..65);
     let spin = Program::new("spin", 0x8000_0B00, &[LW_T0, B_SELF, ADDIU_T1, NOP], 0..3);
-    let case = |program, name, entry: u32, instructions, patches: &[(u32, u32)], expected| {
+    // Whether a block here ends after 63 or 64 instructions depends on the last
+    // of the 64 words, which may be a branch or not.
+    let mut limit = vec![NOP; 66];
+    limit[62] = LW_T0;
+    limit[63] = JR_RA;
+    let gap_of = |name: &str, code: &[u32]| Program {
+        code_follows: true,
+        ..Program::new(name, 0x8000_2000, code, 0..66)
+    };
+    limit.push(NOP);
+    let branch_at_limit = gap_of("branch_at_limit", &limit);
+    limit[63] = ADDU_T1;
+    let use_at_limit = gap_of("use_at_limit", &limit);
+    let short = |name: &str, words: &[u32]| {
+        let mut code = words.to_vec();
+        code.resize(8, NOP);
+        Program::new(name, 0x8000_2000, &code, 0..8)
+    };
+    let bc1 = short("bc1", &[BC1T, ADDIU_T1]);
+    let jump_nowhere = short("jump_nowhere", &[J_NOWHERE, NOP]);
+    let call_nowhere = short("call_nowhere", &[JAL_NOWHERE, NOP]);
+    let dmfc0 = short("dmfc0", &[DMFC0_COUNT, JR_RA, NOP]);
+    let mfc0 = short("mfc0", &[MFC0_R7, JR_RA, NOP]);
+    let full = |program,
+                name,
+                entry: u32,
+                instructions,
+                patches: &[(u32, u32)],
+                later: &[(usize, u32, u32)],
+                status: u32,
+                expected| {
         let (stall, t1, native_turns): (u32, u32, u32) = expected;
         format!(
             "Case {{ program: {program}, name: {name:?}, entry: {entry:#X}, instructions: {instructions}, \
-             patches: &{patches:?}, stall: {stall}, t1: {t1}, native_turns: {native_turns} }}"
+             patches: &{patches:?}, later: &{later:?}, status: {status:#X}, stall: {stall}, t1: {t1}, \
+             native_turns: {native_turns} }}"
+        )
+    };
+    let case = |program, name, entry, instructions, patches: &[(u32, u32)], expected| {
+        full(
+            program,
+            name,
+            entry,
+            instructions,
+            patches,
+            &[],
+            CU1,
+            expected,
         )
     };
     let old_t1 = 9 * 0x0101;
@@ -269,7 +321,7 @@ fn a_turn_is_never_split_between_the_lanes() {
             long.va(0),
             65,
             &[],
-            (9 * LINE_MISS, old_t1 + 5 * 63, 2),
+            (9 * LINE_MISS, old_t1 + 5 * 63, 1),
         ),
         // Entered in front of the loop, then twice at the branch.
         case(
@@ -280,6 +332,96 @@ fn a_turn_is_never_split_between_the_lanes() {
             &[],
             (LINE_MISS, old_t1 + 5 * 3, 3),
         ),
+        case(
+            6,
+            "the branch past the limit patched away",
+            0x8000_2000,
+            66,
+            &[(0x8000_20fc, ADDU_T1)],
+            (9 * LINE_MISS + 1, 14, 1),
+        ),
+        // The dynamic lane keeps the 63 instructions of the first pass.
+        full(
+            7,
+            "the word past a cached block patched back",
+            0x8000_2000,
+            131,
+            &[(0x8000_20fc, J_LIMIT)],
+            &[(2, 0x8000_20fc, ADDU_T1)],
+            CU1,
+            (9 * LINE_MISS, 14, 1),
+        ),
+        full(
+            8,
+            "a COP1 branch without COP1",
+            0x8000_2000,
+            2,
+            &[],
+            &[],
+            0,
+            (LINE_MISS, old_t1 + 5, 0),
+        ),
+        case(
+            8,
+            "a COP1 branch",
+            0x8000_2000,
+            2,
+            &[],
+            (LINE_MISS, old_t1 + 5, 1),
+        ),
+        // No code runs at a direct-mapped address in user mode.
+        full(
+            2,
+            "a turn in user mode",
+            0x8000_0700,
+            1,
+            &[],
+            &[],
+            CU1 | 2 << 3,
+            (0, old_t1, 0),
+        ),
+        full(
+            2,
+            "a turn in user mode with EXL set",
+            0x8000_0700,
+            4,
+            &[],
+            &[],
+            CU1 | 2 << 3 | 2,
+            (LINE_MISS + 1, 14, 1),
+        ),
+        case(
+            9,
+            "a jump to no device",
+            0x8000_2000,
+            2,
+            &[],
+            (LINE_MISS, old_t1, 0),
+        ),
+        case(
+            10,
+            "a call to no device",
+            0x8000_2000,
+            2,
+            &[],
+            (LINE_MISS, old_t1, 0),
+        ),
+        case(
+            11,
+            "an unsupported dmfc0",
+            0x8000_2000,
+            3,
+            &[],
+            (0, old_t1, 0),
+        ),
+        case(
+            12,
+            "an unsupported mfc0",
+            0x8000_2000,
+            3,
+            &[],
+            (0, old_t1, 0),
+        ),
     ];
     let main = format!(
         "    run_cases(&[\n        {},\n    ]);",
@@ -287,7 +429,21 @@ fn a_turn_is_never_split_between_the_lanes() {
     );
     harness(
         "fn64_native_turns",
-        &[image, gap, pair, fr0, long, spin],
+        &[
+            image,
+            gap,
+            pair,
+            fr0,
+            long,
+            spin,
+            branch_at_limit,
+            use_at_limit,
+            bc1,
+            jump_nowhere,
+            call_nowhere,
+            dmfc0,
+            mfc0,
+        ],
         128,
         &main,
     );
@@ -358,6 +514,8 @@ fn straight(rng: &mut Rng, fr: bool) -> u32 {
             // mfc0 rt, Random and Status
             2 | 3 => 0x4000_0800 | rt << 16,
             4 => 0x4000_6000 | rt << 16,
+            // Any other COP0 move, supported or not.
+            5 => 0x4000_0000 | rng.pick(&[0, 1, 4, 5]) << 21 | rt << 16 | rng.below(32) << 11,
             _ => 0x4400_0000 | rng.pick(&[0, 4]) << 21 | rt << 16 | rng.below(32) << 11,
         },
         _ => {
@@ -387,9 +545,28 @@ fn transfer(rng: &mut Rng, at: usize, len: usize, code_va: u32) -> u32 {
         4 | 5 => i_type(rng.pick(&[0x14, 0x15]), rs, rt, offset),
         6 => i_type(0x01, rs, rng.pick(&[0, 1, 2, 3, 0x11]), offset),
         7 => i_type(0x11, 0x08, rng.below(4), offset),
+        8 if rng.below(8) == 0 => rng.pick(&[J_NOWHERE, JAL_NOWHERE]),
         8 | 9 => rng.pick(&[2, 3]) << 26 | ((code_va >> 2) + target) & 0x03ff_ffff,
         10 => JR_RA,
         _ => 17 << 21 | 31 << 11 | 0x09, // jalr s1
+    }
+}
+
+/// A loop whose first block is about as long as a dynamic block can be. Nothing
+/// in it faults or stores, so that every pass gets to its end.
+fn loop_near_the_limit(index: u64, rng: &mut Rng, mut code: Vec<u32>) -> Program {
+    let start = 0x8000_2000;
+    let end = 62 + (index / 6 % 4) as usize;
+    const MULT_T1: u32 = 0x0128_0018; // mult t1, t0
+    const MFLO_T1: u32 = 0x0000_4812;
+    for word in &mut code[..end] {
+        *word = rng.pick(&[LW_T0, LW_T0_AGAIN, ADDU_T1, ADDIU_T1, MULT_T1, MFLO_T1]);
+    }
+    (code[end], code[end + 1]) = (0x0800_0000 | start >> 2, ADDU_T1);
+    let len = code.len();
+    Program {
+        status: CU1,
+        ..Program::new(&format!("generated_{index}"), start, &code, 0..len - 2)
     }
 }
 
@@ -426,6 +603,9 @@ fn generated(index: u64) -> Program {
         };
         code.push(word);
     }
+    if index % 6 == 5 {
+        return loop_near_the_limit(index, &mut rng, code);
+    }
     let compiled = rng.below(12) as usize..len - 1 - rng.below(16) as usize;
     // What the ends of the compiled part are about.
     let last = compiled.end - 1;
@@ -439,7 +619,7 @@ fn generated(index: u64) -> Program {
     Program {
         code_follows: gap,
         lookahead: gap,
-        fr,
+        status: CU1 | if fr { FR } else { 0 },
         ..Program::new(&format!("generated_{index}"), code_va, &code, compiled)
     }
 }
@@ -448,7 +628,8 @@ fn generated(index: u64) -> Program {
 fn generated_programs_take_the_same_turns_in_both_lanes() {
     let programs: Vec<_> = (0..24).map(generated).collect();
     assert!(
-        programs.iter().any(|program| program.fr) && programs.iter().any(|program| !program.fr)
+        (programs.iter()).any(|program| program.status & FR != 0)
+            && (programs.iter()).any(|program| program.status & FR == 0)
     );
     let stdout = harness(
         "fn64_native_turns_generated",
@@ -466,4 +647,147 @@ fn generated_programs_take_the_same_turns_in_both_lanes() {
     println!("{native} of {turns} turns ran natively");
     // Both lanes must have had real work.
     assert!(native > turns / 3 && native < turns, "{native} of {turns}");
+}
+
+/// Of the programs in [`every_native_form_runs_natively_and_matches`].
+const SNIPPET_WORDS: usize = 6;
+
+/// The name of the instruction a word decodes to, and its COP0 register.
+fn form(word: u32) -> String {
+    let instr = fn64_cpu_runtime::decode(word);
+    let shown = format!("{instr:?}");
+    let name = shown.split([' ', '{']).next().unwrap().to_owned();
+    if word >> 26 == 0x10 && word >> 25 & 1 == 0 {
+        format!("{name} {}", word >> 11 & 31)
+    } else {
+        name
+    }
+}
+
+/// Two words for every form the decoder knows, with random operands.
+fn every_form(rng: &mut Rng) -> Vec<u32> {
+    let reg = |rng: &mut Rng| 8 + rng.below(4);
+    let mut found: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+    // Main opcode, then the field that selects within it.
+    for op in 0..64u32 {
+        let selectors: Vec<u32> = match op {
+            0 => (0..64).collect(),
+            1 => (0..32).map(|rt| rt << 16).collect(),
+            0x10 => [0, 1, 4, 5]
+                .iter()
+                .flat_map(|rs| (0..32).map(move |rd| rs << 21 | rd << 11))
+                .chain((0..64).map(|funct| 0x10 << 21 | funct))
+                .chain((0..4).map(|rt| 8 << 21 | rt << 16))
+                .collect(),
+            0x11 | 0x12 => (0..8)
+                .map(|rs| rs << 21)
+                .chain((0..4).map(|rt| 8 << 21 | rt << 16))
+                .chain((0x10..0x18).flat_map(|fmt| (0..64).map(move |f| fmt << 21 | f)))
+                .collect(),
+            _ => vec![0],
+        };
+        for selector in selectors {
+            for _ in 0..2 {
+                let (rs, rt, rd) = (reg(rng), reg(rng), reg(rng));
+                let operands = match op {
+                    0 => rs << 21 | rt << 16 | rd << 11 | rng.below(32) << 6,
+                    1 => rs << 21 | 1,
+                    0x10 if selector >> 25 & 1 == 0 && selector >> 21 != 8 => rt << 16,
+                    0x10 => 0,
+                    0x11 | 0x12 if selector >> 21 == 8 => 1,
+                    // cfc1 and ctc1, where both lanes trap on a reserved register.
+                    0x11 if matches!(selector >> 21, 2 | 6) => rt << 16 | 31 << 11,
+                    // Even FPRs hold a double in either FR mode.
+                    0x11 | 0x12 if selector >> 25 & 1 == 0 => rt << 16 | 2 * rng.below(16) << 11,
+                    0x11 | 0x12 => {
+                        2 * rng.below(16) << 16 | 2 * rng.below(16) << 11 | 2 * rng.below(16) << 6
+                    }
+                    0x31 | 0x35 | 0x39 | 0x3d => {
+                        29 << 21 | 2 * rng.below(16) << 16 | 8 * rng.below(16)
+                    }
+                    // Jumps back into the program, and branches over one word.
+                    2 | 3 => (0x8000_2000 >> 2) & 0x03ff_ffff,
+                    4..=7 | 0x14..=0x17 => rs << 21 | rt << 16 | 1,
+                    8..=0x0f | 0x18 | 0x19 => rs << 21 | rt << 16 | rng.below(0x1_0000),
+                    // Memory, mostly aligned.
+                    _ => 29 << 21 | rt << 16 | 8 * rng.below(16) + u32::from(rng.below(6) == 0),
+                };
+                let word = op << 26 | selector | operands;
+                let words = found.entry(form(word)).or_default();
+                if words.len() < 2 && !words.contains(&word) {
+                    words.push(word);
+                }
+            }
+        }
+    }
+    found.into_values().flatten().collect()
+}
+
+/// Every form that may run natively does, both as an ordinary instruction and,
+/// where that is allowed, in a delay slot, and it matches the dynamic lane.
+#[test]
+fn every_native_form_runs_natively_and_matches() {
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut snippets: Vec<[u32; SNIPPET_WORDS]> = Vec::new();
+    for word in every_form(&mut rng) {
+        snippets.push([ADDIU_T1, word, ADDU_T1, ADDIU_T1, JR_RA, NOP]);
+        let transfer = rng.pick(&[JR_RA, 0x1509_0002, 0x5509_0002, 0x5000_0002]);
+        snippets.push([transfer, word, ADDIU_T1, ADDU_T1, JR_RA, NOP]);
+    }
+    let programs: Vec<_> = snippets
+        .chunks(60)
+        .enumerate()
+        .map(|(index, snippets)| {
+            let code = snippets.concat();
+            Program::new(&format!("forms_{index}"), 0x8000_2000, &code, 0..code.len())
+        })
+        .collect();
+    let stdout = harness("fn64_native_forms", &programs, 128, "    run_forms(16);");
+    let seen: Vec<Vec<bool>> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("seen "))
+        .map(|line| {
+            line.split(' ')
+                .nth(1)
+                .unwrap()
+                .bytes()
+                .map(|b| b == b'1')
+                .collect()
+        })
+        .collect();
+    assert_eq!(seen.len(), programs.len());
+    let (mut straight, mut delayed) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    let mut missing = std::collections::BTreeSet::new();
+    for (index, snippet) in snippets.iter().enumerate() {
+        let (program, at) = (index / 60, index % 60 * SNIPPET_WORDS);
+        let block = TurnBlock {
+            start_va: programs[program].code_va,
+            words: &programs[program].code,
+            next_word: None,
+            code_follows: false,
+        };
+        let turn = usize::from(block.layout().turns()[at]);
+        if turn < 2 {
+            continue;
+        }
+        let forms = if index % 2 == 0 {
+            &mut straight
+        } else {
+            &mut delayed
+        };
+        forms.insert(form(snippet[1]));
+        if !seen[program][at + 1] {
+            missing.insert((form(snippet[1]), index % 2 == 1));
+        }
+    }
+    println!(
+        "native forms: {} straight, {} in a delay slot",
+        straight.len(),
+        delayed.len()
+    );
+    println!("straight: {straight:?}\ndelayed: {delayed:?}");
+    assert!(missing.is_empty(), "allowed, but never ran: {missing:?}");
 }

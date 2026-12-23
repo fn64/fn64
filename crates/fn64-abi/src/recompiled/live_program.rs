@@ -1651,7 +1651,7 @@ impl CanonicalLiveBlockProgramV1 {
         );
         *dynamic = Some(fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked());
         if let (Some(_), Some(generations)) = (&self.install.overlays, &self.generations) {
-            EXECUTABLE_WRITE_RANGES.with(|ranges| {
+            NATIVE_IMAGE_RANGES.with(|ranges| {
                 ranges.borrow_mut().extend(
                     generations
                         .borrow()
@@ -3271,6 +3271,7 @@ impl CanonicalLiveBlockProgramV1 {
         view: Option<&fn64_runtime::RdramView<'_>>,
         reused_changed: Option<Vec<(u32, u32)>>,
     ) -> Vec<GenerationId> {
+        fn64_cpu_runtime::take_native_image_lookup();
         // Close the barrier's recording window once per boundary:
         // - When `(Some(view), None)` and `mutation_state` is present,
         //   `changed_ranges_from_view` -> `guard::with_dirty_spans` performs

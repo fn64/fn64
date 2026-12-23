@@ -439,7 +439,7 @@ pub use runtime::{
     set_exception_return_observer, set_rcp_interrupt_line, take_interrupt_window_boundary,
     ExceptionReturnObserver, HeldThreadSwitch, RcpInterruptLine,
     take_post_instruction_boundaries, PostInstructionBoundaries,
-    guest_write_token, note_external_rdram_writer,
+    guest_write_token, note_external_rdram_writer, request_native_image_lookup, take_native_image_lookup,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,
     notify_function_entry, notify_host_abi_write, notify_pi_dma_write, notify_rdp_renderer_write,
     notify_rsp_execution_or_hle_writeback, notify_si_dma_write, notify_sp_dma_write, pause_self,

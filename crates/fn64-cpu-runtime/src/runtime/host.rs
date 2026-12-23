@@ -409,6 +409,7 @@ struct ExecutionState {
     stall_cycles: std::cell::Cell<u32>,
     /// Pending [`PostInstructionBoundaries`] bits.
     boundaries: std::cell::Cell<u8>,
+    native_image_written: std::cell::Cell<bool>,
     guest_writes: GuestWriteState,
 }
 
@@ -524,6 +525,7 @@ thread_local! {
             retired_in_turn: std::cell::Cell::new(0),
             stall_cycles: std::cell::Cell::new(0),
             boundaries: std::cell::Cell::new(0),
+            native_image_written: std::cell::Cell::new(false),
             guest_writes: GuestWriteState::new(),
         }
     };
@@ -900,6 +902,23 @@ pub fn take_executable_write_boundary() -> bool {
 /// has already been serviced.
 pub fn discard_executable_write_boundary() {
     clear_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
+}
+
+/// Record that native code whose runner checks its own words may have changed.
+///
+/// Closes the interleaving `a turn of image A overwrites A -> its transfer
+/// chains into A again -> the host retires A`. The dispatcher returns to the
+/// host at the end of the turn, which applies the write and looks the next entry
+/// up again. No instruction boundary and no scheduler step is added.
+pub fn request_native_image_lookup() {
+    EXECUTION.with(|execution| execution.native_image_written.set(true));
+}
+
+/// Consume a [`request_native_image_lookup`]. The host does once it has applied
+/// every pending write.
+#[inline]
+pub fn take_native_image_lookup() -> bool {
+    EXECUTION.with(|execution| execution.native_image_written.replace(false))
 }
 
 /// Record that a COP0 write or ERET just made an already-latched interrupt

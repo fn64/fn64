@@ -75,6 +75,10 @@ thread_local! {
     static EXECUTABLE_WRITE_RANGES: RefCell<ExecutableRanges> = const {
         RefCell::new(ExecutableRanges::new())
     };
+    /// Backing of the adopted native overlays. A write there ends no block.
+    static NATIVE_IMAGE_RANGES: RefCell<ExecutableRanges> = const {
+        RefCell::new(ExecutableRanges::new())
+    };
     static FUNCTION_LANE_ARTIFACT_IDENTITY: std::cell::Cell<Option<ProgramArtifactIdentity>> =
         const { std::cell::Cell::new(None) };
     static FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA:
@@ -112,6 +116,12 @@ thread_local! {
 #[cfg(feature = "dynamic-mapped-runtime")]
 const DYNAMIC_EXECUTION_TELEMETRY_DEFAULT: bool = cfg!(test);
 
+fn clear_executable_write_ranges() {
+    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    fn64_cpu_runtime::take_native_image_lookup();
+}
+
 /// Clear every `recomp-rs` thread-local slot and `fn64-cpu-runtime` host hook
 /// on the calling thread during in-process session teardown.
 pub(crate) fn reset_for_session() {
@@ -120,7 +130,7 @@ pub(crate) fn reset_for_session() {
     dynamic_bindings::reset_dirty_line_tracker(false);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
-    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    clear_executable_write_ranges();
     FUNCTION_LANE_ARTIFACT_IDENTITY.with(|installed| installed.set(None));
     FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA.with(|installed| installed.set(None));
     FUNCTION_EXECUTION_DESTINATIONS.with(|destinations| destinations.borrow_mut().clear());

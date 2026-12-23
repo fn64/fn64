@@ -1645,6 +1645,20 @@ impl BlockProgram {
                 .checked_add(1)
                 .ok_or(DispatchError::BlockCountOverflow)?;
 
+            if matches!(
+                run.exit,
+                BlockExit::Transfer(_)
+                    | BlockExit::ResolveTransfer { .. }
+                    | BlockExit::ResolveCall { .. }
+            ) && crate::runtime::take_native_image_lookup()
+            {
+                return Ok(DispatchRun {
+                    exit: run.exit,
+                    instructions,
+                    blocks,
+                });
+            }
+
             let resolution = match run.exit {
                 BlockExit::ExecutableWrite {
                     source_bank,

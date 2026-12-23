@@ -572,16 +572,36 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
     )
 }
 
+/// The turn entered at one word of a shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FixedTurn {
+    /// How many words it retires. Zero refuses the entry.
+    pub words: u8,
+    /// Refuse the entry while Status.CU1 is clear.
+    pub needs_cop1: bool,
+}
+
+impl FixedTurn {
+    /// Set in the emitted table for `needs_cop1`. A turn is at most 64 words.
+    const COP1: u8 = 0x80;
+
+    fn encode(self) -> u8 {
+        debug_assert!(self.words < Self::COP1);
+        self.words | if self.needs_cop1 { Self::COP1 } else { 0 }
+    }
+}
+
 /// Variant of [`emit_dense_bank_shard_runner_function`] for a shard whose turn
-/// lengths are fixed: the turn entered at word `k` retires `turns[k]` words, a
+/// lengths are fixed: the turn entered at word `k` retires `turns[k].words`, a
 /// delay slot in `delay_lookahead` included, unless the host interrupts it.
 ///
 /// The runner checks all of a turn's words before it retires the first, and
 /// again behind a store, as the dynamic lane does for a basic block. It
-/// refuses an entry whose length is zero.
+/// refuses an entry without a turn, and every entry outside kernel mode, where
+/// the dynamic lane takes an address error on the fetch.
 pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     shard: &DenseBankShardInput<'_>,
-    turns: &[u8],
+    turns: &[FixedTurn],
     calls: LinkCallLowering<'_>,
 ) -> Result<String, DenseEmitError> {
     assert_eq!(turns.len(), shard.words.len(), "one turn length per word");
@@ -614,9 +634,9 @@ struct TurnArm {
     continues: bool,
 }
 
-fn turn_arms(instrs: &[Instruction], turns: &[u8]) -> Vec<TurnArm> {
+fn turn_arms(instrs: &[Instruction], turns: &[FixedTurn]) -> Vec<TurnArm> {
     let mut arms = vec![TurnArm::default(); instrs.len()];
-    for (entry, turn) in turns.iter().copied().enumerate() {
+    for (entry, turn) in turns.iter().map(|turn| turn.words).enumerate() {
         for step in 0..usize::from(turn) {
             let arm = &mut arms[entry + step];
             arm.reached = true;
@@ -646,7 +666,7 @@ fn emit_dense_bank_runner_inner(
     calls: LinkCallLowering<'_>,
     emit_registration: bool,
     verify_live_words: bool,
-    turns: Option<&[u8]>,
+    turns: Option<&[FixedTurn]>,
 ) -> Result<String, DenseEmitError> {
     if words.is_empty() {
         return Err(DenseEmitError::EmptyShard);
@@ -746,16 +766,30 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "];");
     }
     if let Some(turns) = turns {
-        let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{turns:?};");
+        let table: Vec<u8> = turns.iter().map(|turn| turn.encode()).collect();
+        let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{table:?};");
         let _ = writeln!(
             out,
             "    let first_word = (entry.pc.get().wrapping_sub({base:#010X}) / 4) as usize;"
         );
         let _ = writeln!(
             out,
-            "    let turn_words = usize::from(TURN_WORDS.get(first_word).copied().unwrap_or(0));"
+            "    let turn_entry = TURN_WORDS.get(first_word).copied().unwrap_or(0);"
         );
-        let _ = writeln!(out, "    if turn_words == 0 {{");
+        let _ = writeln!(
+            out,
+            "    let turn_words = usize::from(turn_entry & {:#04x});",
+            !FixedTurn::COP1
+        );
+        let refused = if turns.iter().any(|turn| turn.needs_cop1) {
+            format!(
+                "turn_words == 0 || !ctx.in_kernel_mode() || turn_entry & {:#04x} != 0 && ctx.cop0_status & (1 << 29) == 0",
+                FixedTurn::COP1
+            )
+        } else {
+            "turn_words == 0 || !ctx.in_kernel_mode()".to_owned()
+        };
+        let _ = writeln!(out, "    if {refused} {{");
         let _ = writeln!(
             out,
             "        finish!(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::MissingAotEntry }}));"
@@ -867,7 +901,7 @@ fn emit_dense_bank_runner_inner(
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
-            if !(domain.dynamic_turns && emit_dynamic_timing(&mut out, instr, "executed"))
+            if !(domain.dynamic_turns && emit_cache_model(&mut out, instr))
                 && !emit_bank_eret(&mut out, instr, bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
@@ -886,7 +920,7 @@ fn emit_dense_bank_runner_inner(
                     },
                 );
             }
-            emit_random_advance(&mut out, instr, domain.dynamic_turns);
+            let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
             let next = vram + 4;
             let may_continue_locally = match arm {
@@ -1345,35 +1379,15 @@ fn emit_resolve_transfer(out: &mut String, bank: BankId, target: u32, indent: us
     );
 }
 
-/// Advance Random behind one instruction. The dynamic lane does not for a
-/// conditional trap that is not taken.
-fn emit_random_advance(out: &mut String, instr: Instruction, dynamic_turns: bool) {
-    use Instruction::*;
-    let conditional_trap = matches!(
-        instr,
-        Tge { .. } | Tgeu { .. } | Tlt { .. } | Tltu { .. } | Teq { .. } | Tne { .. }
-            | Tgei { .. } | Tgeiu { .. } | Tlti { .. } | Tltiu { .. } | Teqi { .. } | Tnei { .. }
-    );
-    if !(dynamic_turns && conditional_trap) {
-        let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
-    }
-}
-
-/// Emit an instruction whose timing the dynamic lane models and the other AOT
-/// runners do not. They read Count in a delay slot after the whole pair, and
-/// skip `CACHE`. `retired` counts the turn's instructions so far, where a delay
-/// slot shares the start of its pair.
-fn emit_dynamic_timing(out: &mut String, instr: Instruction, retired: &str) -> bool {
-    let line = match instr {
-        Instruction::Mfc0 { rt, cop0d: 9 } => {
-            format!("ctx.set_r32({rt}, ctx.read_cop0_count_interior({retired}) as i32);")
-        }
-        Instruction::Cache { op, base, off } => format!(
-            "fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
-        ),
-        _ => return false,
+/// `CACHE` as the dynamic lane models it. The other AOT runners skip it.
+fn emit_cache_model(out: &mut String, instr: Instruction) -> bool {
+    let Instruction::Cache { op, base, off } = instr else {
+        return false;
     };
-    let _ = writeln!(out, "            {line}");
+    let _ = writeln!(
+        out,
+        "            fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
+    );
     true
 }
 
@@ -1399,8 +1413,7 @@ fn emit_bank_control_transfer(
             } else {
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
                 emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
-                if !(domain.dynamic_turns && emit_dynamic_timing(out, delay, "executed - 2"))
-                    && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
+                if !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true)
@@ -1417,7 +1430,7 @@ fn emit_bank_control_transfer(
                         },
                     );
                 }
-                emit_random_advance(out, delay, domain.dynamic_turns);
+                let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             }
         }
     };

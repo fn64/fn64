@@ -3,8 +3,8 @@
 
 #![allow(unused_imports)]
 use fn64_cpu_runtime::{
-    BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, DynamicMappedUnitCatalogV1,
-    ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
+    BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, DynamicMappedErrorV1,
+    DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
     RecompContextEvidenceSnapshotV1, cpi, take_mmio_stall_cycles,
 };
 
@@ -24,7 +24,8 @@ struct Program {
     shards: &'static [Shard],
     /// Where proven code starts, if it does: the dynamic lane ends a block there.
     proven_va: Option<u32>,
-    fr: bool,
+    /// CP0 Status.
+    status: u32,
 }
 
 /// One fixed scenario: words to patch before entry and the expected end.
@@ -37,9 +38,14 @@ struct Case {
     stall: u32,
     t1: u32,
     native_turns: u32,
+    status: u32,
+    /// `(turn, address, word)`: another writer, between two turns.
+    later: &'static [(usize, u32, u32)],
 }
 
 const DATA_VA: u32 = 0x8000_6000;
+/// Of the programs `run_forms` runs. Matches `native_turns.rs`.
+const SNIPPET_WORDS: usize = 6;
 const STORAGE: usize = 0x8000;
 const BANK: BankId = BankId::new(1);
 
@@ -64,14 +70,45 @@ struct Turn {
     retired: u32,
     stall: u32,
     exit: String,
-    random_phase: u32,
-    gprs: [u64; 32],
+    /// After the exception the turn raised, if any, was entered.
+    registers: RecompContextEvidenceSnapshotV1,
+    icache: Vec<u32>,
 }
 
 struct Outcome {
     turns: Vec<Turn>,
-    registers: RecompContextEvidenceSnapshotV1,
     storage: Vec<u8>,
+}
+
+/// What one lane keeps from run to run: its dynamic blocks and the I-cache.
+struct Lane {
+    catalog: DynamicMappedUnitCatalogV1,
+    icache: Vec<u32>,
+}
+
+impl Lane {
+    fn cold() -> Self {
+        cpi::reset_icache();
+        Self {
+            catalog: DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap(),
+            icache: cpi::icache_tags().to_vec(),
+        }
+    }
+}
+
+/// The dynamic lane alone, and the native one with its fallback.
+struct Lanes {
+    dynamic: Lane,
+    native: Lane,
+}
+
+impl Lanes {
+    fn cold() -> Self {
+        Self {
+            dynamic: Lane::cold(),
+            native: Lane::cold(),
+        }
+    }
 }
 
 /// Everything outside the machine that shapes one run.
@@ -83,17 +120,50 @@ struct Script {
     later: Vec<(usize, u32, u32)>,
     /// Seeds the budget of each turn. `None` offers plenty.
     budgets: Option<u64>,
+    status: u32,
+    /// Seeds unusual register values. `None` keeps the plain ones.
+    registers: Option<u64>,
 }
 
 fn direct(va: u32) -> u64 {
     0xffff_ffff_0000_0000 | u64::from(va)
 }
 
-fn context(program: &Program) -> RecompContext {
+/// Integers and floats at the edges of what an instruction accepts.
+const VALUES: [u64; 20] = [
+    0,
+    1,
+    7,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_8000_0000,
+    0x0000_0000_7fff_ffff,
+    0x8000_0000_0000_0000,
+    0x7fff_ffff_ffff_ffff,
+    0x0000_0001_0000_0000,
+    0x0123_4567_89ab_cdef,
+    0x3f80_0000_4000_0000, // 1.0 and 2.0
+    0x3ff8_0000_0000_0000, // 1.5
+    0xc12e_8480_0000_0000, // -1000000.0
+    0x7f80_0000_ff80_0000, // infinities
+    0x7ff0_0000_0000_0000,
+    0x7fc0_0000_7fa0_0000, // NaNs
+    0x7ff4_0000_0000_0000,
+    0x0000_0001_0040_0000, // denormals
+    0x000f_ffff_ffff_ffff,
+    0x4f00_0000_5f00_0000, // 2^31 and 2^63
+];
+
+fn context(program: &Program, script: &Script) -> RecompContext {
     let mut ctx = RecompContext::new();
-    ctx.cop0_status = 0x2000_0000 | u32::from(program.fr) << 26;
+    ctx.cop0_status = script.status;
     for reg in 1..32 {
         ctx.set_r(reg, u64::from(reg as u32 * 0x0101));
+    }
+    let mut unusual = script.registers.map(Rng);
+    if let Some(rng) = &mut unusual {
+        for reg in 1..16 {
+            ctx.set_r(reg, VALUES[rng.below(20) as usize]);
+        }
     }
     ctx.set_r(29, direct(DATA_VA));
     // Code pointers, for stores into code and for register jumps.
@@ -112,6 +182,24 @@ fn context(program: &Program) -> RecompContext {
         let low = 0x3f80_0000 + ((reg as u64) << 20);
         *fgr = (low + 0x0008_0000) << 32 | low;
     }
+    if let Some(rng) = &mut unusual {
+        for fgr in &mut snapshot.physical_fgrs {
+            if rng.below(2) == 0 {
+                *fgr = VALUES[rng.below(20) as usize];
+            }
+        }
+        snapshot.hi = VALUES[rng.below(20) as usize];
+        snapshot.lo = VALUES[rng.below(20) as usize];
+        snapshot.fpu_cond = rng.below(2) == 0;
+        // A rounding mode, and now and then an enabled exception.
+        snapshot.fcsr = rng.below(4) | u32::from(rng.below(4) == 0) << (7 + rng.below(5));
+        if rng.below(2) == 0 {
+            snapshot.fcsr |= 1 << 24;
+        }
+        snapshot.cop0_epc = rng.next();
+        snapshot.cop0_badvaddr = u64::from(rng.next());
+        snapshot.cop0_entry_hi = u64::from(rng.next()) & 0xe0ff;
+    }
     ctx.restore_evidence_snapshot_v1(&snapshot);
     ctx
 }
@@ -128,11 +216,17 @@ fn next_pc(run: &BlockRun) -> Option<u32> {
     }
 }
 
-fn exit_name(run: &BlockRun) -> String {
+fn exit_name(run: &BlockRun, budget: InstructionBudget) -> String {
+    let spent = run.instructions >= budget.get();
     match run.exit {
-        // The live loop checkpoints a transfer too once the budget is spent.
-        BlockExit::Checkpoint(key) | BlockExit::Transfer(key) => format!("to {}", key.pc),
+        // The live loop checkpoints a transfer that spent the budget.
+        BlockExit::Transfer(key) if spent => format!("checkpoint {}", key.pc),
+        BlockExit::ResolveTransfer { target_pc, .. } if spent => format!("checkpoint {target_pc}"),
+        // A lane proves only a target inside its own words. The live loop
+        // resolves both kinds the same way.
+        BlockExit::Transfer(key) => format!("to {}", key.pc),
         BlockExit::ResolveTransfer { target_pc, .. } => format!("to {target_pc}"),
+        BlockExit::Checkpoint(key) => format!("checkpoint {}", key.pc),
         BlockExit::Yield(key) => format!("yield {}", key.pc),
         BlockExit::ResolveCall {
             target_pc, resume, ..
@@ -143,7 +237,14 @@ fn exit_name(run: &BlockRun) -> String {
 }
 
 /// Run `script`, natively where `shards` allows. Returns the native turns too.
-fn run(program: &Program, script: &Script, shards: &[Shard]) -> (Outcome, u32) {
+/// `seen` marks the words that ran natively.
+fn run(
+    program: &Program,
+    lane: &mut Lane,
+    script: &Script,
+    shards: &[Shard],
+    mut seen: Option<&mut [bool]>,
+) -> (Outcome, u32) {
     let mut storage = vec![0u8; STORAGE];
     let code_end = program.code_va + 4 * program.code.len() as u32;
     {
@@ -161,9 +262,8 @@ fn run(program: &Program, script: &Script, shards: &[Shard]) -> (Outcome, u32) {
         }
     }
     let mut mem = Rdram::new(&mut storage);
-    let mut ctx = context(program);
-    let mut catalog = DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap();
-    cpi::reset_icache();
+    let mut ctx = context(program, script);
+    cpi::restore_icache_tags(&lane.icache.as_slice().try_into().unwrap());
     take_mmio_stall_cycles();
     fn64_cpu_runtime::discard_executable_write_boundary();
     let mut budgets = script.budgets.map(Rng);
@@ -212,29 +312,48 @@ fn run(program: &Program, script: &Script, shards: &[Shard]) -> (Outcome, u32) {
             }
             native => native,
         };
-        native_turns += u32::from(run.is_some());
+        let ran_natively = run.is_some();
+        native_turns += u32::from(ran_natively);
         let run = run.unwrap_or_else(|| {
-            catalog
-                .activate_and_run_basic_block_view(
-                    key,
-                    budget,
-                    &mut ctx,
-                    &mut mem,
-                    |va| Some(va.to_guest_pc().get()) == program.proven_va,
-                    |_| false,
-                )
-                .expect("the dynamic lane admits the block")
-                .run
+            let block = lane.catalog.activate_and_run_basic_block_view(
+                key,
+                budget,
+                &mut ctx,
+                &mut mem,
+                |va| Some(va.to_guest_pc().get()) == program.proven_va,
+                |_| false,
+            );
+            match block {
+                Ok(block) => block.run,
+                // Outside kernel mode the fetch raises an address error.
+                Err(DynamicMappedErrorV1::Fetch {
+                    fault,
+                    attempted_instructions,
+                }) => BlockRun {
+                    exit: BlockExit::Fault(fault),
+                    instructions: attempted_instructions,
+                },
+                Err(error) => panic!("the dynamic lane admits the block: {error:?}"),
+            }
         });
         done += run.instructions;
-        let registers = ctx.evidence_snapshot_v1();
+        if let BlockExit::Fault(fault) = run.exit {
+            fault.enter_exception(&mut ctx);
+        }
+        if let Some(seen) = seen.as_deref_mut().filter(|_| ran_natively) {
+            let first = (pc - program.code_va) / 4;
+            // An instruction that faults is attempted, and counts.
+            for word in first..(first + run.instructions).min(program.code.len() as u32) {
+                seen[word as usize] = true;
+            }
+        }
         turns.push(Turn {
             pc,
             retired: run.instructions,
             stall: take_mmio_stall_cycles(),
-            exit: exit_name(&run),
-            random_phase: registers.cop0_random_phase,
-            gprs: registers.gprs,
+            exit: exit_name(&run, budget),
+            registers: ctx.evidence_snapshot_v1(),
+            icache: cpi::icache_tags().to_vec(),
         });
         // A live runner charges Count between slices.
         ctx.cop0_count = ctx.cop0_count.wrapping_add(run.instructions);
@@ -243,86 +362,152 @@ fn run(program: &Program, script: &Script, shards: &[Shard]) -> (Outcome, u32) {
             None => break,
         }
     }
-    let registers = ctx.evidence_snapshot_v1();
     drop(mem);
-    (
-        Outcome {
-            turns,
-            registers,
-            storage,
-        },
-        native_turns,
-    )
+    lane.icache = cpi::icache_tags().to_vec();
+    (Outcome { turns, storage }, native_turns)
 }
 
-/// The dynamic run, and how many native turns matched it.
-fn compare(program: &Program, script: &Script, label: &str) -> (Outcome, u32) {
-    let (dynamic, _) = run(program, script, &[]);
-    let (native, native_turns) = run(program, script, program.shards);
-    let first = (0..dynamic.turns.len().max(native.turns.len()))
-        .find(|&turn| dynamic.turns.get(turn) != native.turns.get(turn));
-    if let Some(turn) = first {
-        panic!(
-            "{} {label}: turn {turn}\n dynamic {:x?}\n native  {:x?}",
-            program.name,
-            dynamic.turns.get(turn),
-            native.turns.get(turn)
-        );
+/// The dynamic run, and how many native turns matched it. `Err` describes the
+/// first difference, which must not carry over into the next run.
+fn compare(
+    program: &Program,
+    lanes: &mut Lanes,
+    script: &Script,
+    label: &str,
+    seen: Option<&mut [bool]>,
+) -> Result<(Outcome, u32), String> {
+    let result = compare_in(program, lanes, script, label, seen);
+    if result.is_err() {
+        *lanes = Lanes::cold();
     }
-    if dynamic.registers != native.registers {
-        let lines = |registers| {
+    result
+}
+
+fn compare_in(
+    program: &Program,
+    lanes: &mut Lanes,
+    script: &Script,
+    label: &str,
+    seen: Option<&mut [bool]>,
+) -> Result<(Outcome, u32), String> {
+    let at = format!("{} {label} status {:#x}", program.name, script.status);
+    let dynamic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(program, &mut lanes.dynamic, script, &[], None)
+    }));
+    let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(program, &mut lanes.native, script, program.shards, seen)
+    }));
+    // Neither lane models a double in an odd FPR under FR=0.
+    let ((dynamic, _), (native, native_turns)) = match (dynamic, native) {
+        (Ok(dynamic), Ok(native)) => (dynamic, native),
+        (Err(_), Err(_)) => return Err(BOTH_PANICKED.into()),
+        (Ok(_), Err(_)) => return Err(format!("{at}: only the native lane panicked")),
+        (Err(_), Ok(_)) => return Err(format!("{at}: only the dynamic lane panicked")),
+    };
+    for turn in 0..dynamic.turns.len().max(native.turns.len()) {
+        let (Some(a), Some(b)) = (dynamic.turns.get(turn), native.turns.get(turn)) else {
+            return Err(format!("{at}: turn {turn} ran in one lane only"));
+        };
+        if a == b {
+            continue;
+        }
+        let brief = |t: &Turn| {
+            let Turn {
+                pc,
+                retired,
+                stall,
+                exit,
+                ..
+            } = t;
+            format!("pc {pc:#x} retired {retired} stall {stall} exit {exit}")
+        };
+        let lines = |turn: &Turn| {
+            let registers = &turn.registers;
             format!("{registers:#x?}")
                 .lines()
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        let differing: Vec<_> = lines(&dynamic.registers)
-            .into_iter()
-            .zip(lines(&native.registers))
-            .filter(|(dynamic, native)| dynamic != native)
+        let registers: Vec<_> = (lines(a).into_iter().zip(lines(b)).enumerate())
+            .filter(|(_, (a, b))| a != b)
+            .map(|(line, (a, b))| format!("line {line}: {} / {}", a.trim(), b.trim()))
+            .take(6)
             .collect();
-        let last = dynamic.turns.last();
-        panic!(
-            "{} {label}: registers differ: {differing:?} after {last:x?}",
-            program.name
-        );
+        return Err(format!(
+            "{at}: turn {turn}\n  dynamic {}\n  native  {}\n  registers {registers:?} icache {}",
+            brief(a),
+            brief(b),
+            if a.icache == b.icache {
+                "equal"
+            } else {
+                "differs"
+            }
+        ));
     }
-    assert!(
-        dynamic.storage == native.storage,
-        "{} {label}: memory differs",
-        program.name
-    );
-    (dynamic, native_turns)
+    if dynamic.storage != native.storage {
+        return Err(format!("{at}: memory differs"));
+    }
+    Ok((dynamic, native_turns))
+}
+
+const BOTH_PANICKED: &str = "both lanes panicked";
+
+/// Differences found so far. Every one is reported, not only the first.
+#[derive(Default)]
+struct Differences(Vec<String>);
+
+impl Differences {
+    fn check<T>(&mut self, result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(value) => return Some(value),
+            Err(difference) if difference == BOTH_PANICKED => {}
+            Err(difference) => self.0.push(difference),
+        }
+        None
+    }
+
+    fn finish(self) {
+        let count = self.0.len();
+        for difference in self.0.iter().take(12) {
+            eprintln!("{difference}");
+        }
+        assert_eq!(count, 0, "differences between the lanes");
+    }
 }
 
 fn run_cases(cases: &[Case]) {
+    let mut differences = Differences::default();
     for case in cases {
         let program = &PROGRAMS[case.program];
         let script = Script {
             entry: case.entry,
             instructions: case.instructions,
             patches: case.patches.to_vec(),
-            later: Vec::new(),
+            later: case.later.to_vec(),
             budgets: None,
+            status: case.status,
+            registers: None,
         };
-        let (dynamic, native_turns) = compare(program, &script, case.name);
+        let result = compare(program, &mut Lanes::cold(), &script, case.name, None);
+        let Some((dynamic, native_turns)) = differences.check(result) else {
+            continue;
+        };
         let stall: u32 = dynamic.turns.iter().map(|turn| turn.stall).sum();
-        assert_eq!(stall, case.stall, "{}: stall", case.name);
-        assert_eq!(
-            native_turns, case.native_turns,
-            "{}: native turns",
-            case.name
-        );
-        assert_eq!(
-            dynamic.registers.gprs[9] as u32, case.t1,
-            "{}: t1",
-            case.name
-        );
+        let t1 = dynamic.turns.last().unwrap().registers.gprs[9] as u32;
+        if (stall, t1, native_turns) != (case.stall, case.t1, case.native_turns) {
+            differences.0.push(format!(
+                "{}: (stall, t1, native turns) is {:?}, expected {:?}",
+                case.name,
+                (stall, t1, native_turns),
+                (case.stall, case.t1, case.native_turns)
+            ));
+        }
     }
+    differences.finish();
 }
 
 /// Words worth patching in: straight code, a load, its use, transfers, a trap.
-const PATCHES: [u32; 8] = [
+const PATCHES: [u32; 10] = [
     0,
     0x2529_0005,
     0x8fa8_0000,
@@ -331,39 +516,129 @@ const PATCHES: [u32; 8] = [
     0x03e0_0008,
     0xafa9_0010,
     0x4000_4800,
+    0x4500_0002, // bc1f
+    0x0000_000c, // syscall
 ];
+
+fn status(rng: &mut Rng, usual: u32) -> u32 {
+    match rng.below(8) {
+        0 => usual & !(1 << 29), // CU1 clear
+        1 => usual | 1 << 30,    // CU2 set
+        2 => usual | 2,          // EXL set
+        3 => usual | 1 << 3 | rng.below(2) << 1, // Supervisor mode, or not with EXL set
+        _ => usual,
+    }
+}
 
 fn run_generated(rounds: u64) {
     let (mut turns, mut native) = (0, 0);
+    let mut differences = Differences::default();
     for (index, program) in PROGRAMS.iter().enumerate() {
+        let mut lanes = Lanes::cold();
         for round in 0..rounds {
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64) << 32 ^ (round + 1));
             for _ in 0..4 {
                 rng.next();
             }
             let words = program.code.len() as u32;
-            let patch = |rng: &mut Rng| {
-                let at = program.code_va + 4 * rng.below(words);
-                (at, PATCHES[rng.below(PATCHES.len() as u32) as usize])
+            // Often the start, where some programs loop back to.
+            let entry = match rng.below(3) {
+                0 => 0,
+                _ => rng.below(words),
             };
-            let patches = (0..rng.below(4)).map(|_| patch(&mut rng)).collect();
-            let later = (0..rng.below(4))
-                .map(|_| {
-                    let (at, word) = patch(&mut rng);
-                    (rng.below(12) as usize, at, word)
-                })
-                .collect();
+            // Anywhere, or where a block of the longest length ends.
+            let place = |rng: &mut Rng| match rng.below(2) {
+                0 => (entry + 61 + rng.below(5)) % words,
+                _ => rng.below(words),
+            };
+            let word = |rng: &mut Rng| PATCHES[rng.below(PATCHES.len() as u32) as usize];
+            let mut patches = Vec::new();
+            let mut later = Vec::new();
+            for _ in 0..rng.below(4) {
+                let at = place(&mut rng);
+                patches.push((program.code_va + 4 * at, word(&mut rng)));
+                // Often the compiled word comes back, with the block that ran
+                // without it still cached.
+                if rng.below(2) == 0 {
+                    let turn = 1 + rng.below(6) as usize;
+                    later.push((turn, program.code_va + 4 * at, program.code[at as usize]));
+                }
+            }
+            for _ in 0..rng.below(3) {
+                let at = place(&mut rng);
+                later.push((
+                    rng.below(12) as usize,
+                    program.code_va + 4 * at,
+                    word(&mut rng),
+                ));
+            }
             let script = Script {
-                entry: program.code_va + 4 * rng.below(words),
+                entry: program.code_va + 4 * entry,
                 instructions: 300,
                 patches,
                 later,
                 budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+                status: status(&mut rng, program.status),
+                registers: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
             };
-            let (dynamic, native_turns) = compare(program, &script, &format!("round {round}"));
-            turns += dynamic.turns.len() as u32;
-            native += native_turns;
+            if rng.below(2) == 0 {
+                lanes = Lanes::cold();
+            }
+            let label = format!("round {round}");
+            let result = compare(program, &mut lanes, &script, &label, None);
+            if let Some((dynamic, native_turns)) = differences.check(result) {
+                turns += dynamic.turns.len() as u32;
+                native += native_turns;
+            }
         }
     }
-    println!("generated turns {turns} native {native}");
+    println!("turns {turns} native {native}");
+    differences.finish();
+}
+
+/// Enter every snippet of every program, and print which words ran natively.
+fn run_forms(rounds: u64) {
+    let mut differences = Differences::default();
+    for (index, program) in PROGRAMS.iter().enumerate() {
+        let mut seen = vec![false; program.code.len()];
+        let mut lanes = Lanes::cold();
+        for entry in (0..program.code.len()).step_by(SNIPPET_WORDS) {
+            for round in 0..rounds {
+                let mut rng = Rng(0x2545_f491_4f6c_dd1d
+                    ^ ((index * 1000 + entry) as u64) << 32
+                    ^ (round + 1));
+                for _ in 0..4 {
+                    rng.next();
+                }
+                let script = Script {
+                    entry: program.code_va + 4 * entry as u32,
+                    instructions: 6,
+                    patches: Vec::new(),
+                    later: Vec::new(),
+                    budgets: None,
+                    status: match round {
+                        0 => program.status,
+                        // The other FR mode.
+                        1..=4 => program.status ^ 1 << 26,
+                        _ => status(&mut rng, program.status),
+                    },
+                    registers: (round > 0).then(|| u64::from(rng.next()) | 1),
+                };
+                let label = format!("snippet {} round {round}", entry / SNIPPET_WORDS);
+                differences.check(compare(
+                    program,
+                    &mut lanes,
+                    &script,
+                    &label,
+                    Some(&mut seen),
+                ));
+            }
+        }
+        let seen: String = seen
+            .iter()
+            .map(|&seen| if seen { '1' } else { '0' })
+            .collect();
+        println!("seen {index} {seen}");
+    }
+    differences.finish();
 }

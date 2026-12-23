@@ -195,11 +195,34 @@ when a turn ends, so a load and its use must share a turn in both or in neither.
 ends after 64 instructions, at a 4 KiB page, after a transfer pair or a system
 instruction, and before proven resident code. A runner compares all the words of
 a turn with live memory before it retires the first, and the rest of them again
-behind a store. If a word differs, the dynamic lane takes the whole turn. An
-entry whose block would run past the compiled words has no native turn at all.
-`crates/fn64-cpu-runtime/tests/native_turns.rs` compares generated programs in
-both lanes turn by turn. A field trace from `native` must also match one from
-`dynamic` exactly.
+behind a store. If a word differs, the dynamic lane takes the whole turn.
+
+The dynamic lane also takes every entry that native code can't reproduce for
+certain:
+
+- The block holds an instruction that is not on the list in `native_form`, or
+  not allowed in a delay slot there. `break`, `syscall`, the conditional traps
+  and COP2 are not listed. Neither are static jumps to an address without a
+  device or COP0 moves the runtime doesn't support.
+- The block has 63 instructions without an end. The next word decides whether it
+  takes one more, and the turn does not check a word it does not run.
+- The block would run past the compiled words.
+- The block ends in a COP1 branch while Status.CU1 is clear, or the CPU is not in
+  kernel mode. The runner tests both when it is entered.
+
+`every_native_form_runs_natively_and_matches` in
+`crates/fn64-cpu-runtime/tests/native_turns.rs` runs every listed form in both
+lanes, and fails for one that it never saw run natively. The other tests there
+compare fixed and generated programs turn by turn, with patches, warm caches and
+unusual register and Status values. Add a form to the list only when they cover
+it. A field trace from `native` must also match one from `dynamic` exactly.
+
+**A turn never chains into an image it replaced.** Native turns link to each
+other without returning to the host. A guest store into an image's backing memory
+asks for a lookup, and the dispatcher then returns at the end of that turn. The
+host retires the image before it looks the next entry up. This adds no
+instruction boundary, so the turns stay those of the dynamic build. A renderer,
+RSP or save-state copy retires the image at once.
 
 **Resident code stays resident.** No image holds an address of proven resident
 code, even when an overlay loads over it. That address takes the path it takes
@@ -213,7 +236,7 @@ The build receipt counts the words lost in `overlays.lost_words`:
 |---|---|
 | `under_resident_code` | at an address of proven resident code |
 | `in_short_pieces` | in a dropped piece |
-| `in_open_tails` | behind the last turn that ends inside its image |
+| `in_open_tails` | behind the last native turn of its image |
 
 A possible later step, not built, is to let an active image override resident
 code and fall back to the resident bank when no image matches. It would recover
@@ -227,7 +250,8 @@ overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
 is one whose ROM bytes are not the code that runs, because it is compressed or
 relocated as it loads. The `overlays` object in the build receipt counts what
 was compiled and lists each exclusion. The probe prints
-`[aot-overlays] overlay_instructions=N` after the run. Resident gaps count
+`[aot-overlays] overlay_instructions=N images=[…]` after the run, with one count
+for each image in plan order. Resident gaps count
 toward `generated_instructions` instead.
 
 A native build turns off execution-destination history, because the adopted

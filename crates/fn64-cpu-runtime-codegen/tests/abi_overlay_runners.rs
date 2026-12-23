@@ -17,12 +17,15 @@ const ADDU_T1: u32 = 0x0108_4821; // addu t1, t0, t0
 const ADDIU_T1: u32 = 0x2529_0001; // addiu t1, t1, 1
 const ADDIU_V0: u32 = 0x2402_0000; // addiu v0, zero, 0
 const J_INSTALL: u32 = 0x0800_0000 | 0x7000 >> 2; // j 0x80007000
+const J_SECOND: u32 = 0x0800_0000 | 0x9014 >> 2; // j 0x80009014
+const SW_ZERO_PAGE_BEFORE: u32 = 0xAFA0_F000; // sw zero, -4096(sp)
 const NOP: u32 = 0;
 
 const RESIDENT_BANK: u64 = 0xb007;
 const OVERLAY_BANK: u64 = 0xe2;
 
-/// Two functions. The tests enter only the first.
+/// Three functions. The third jumps into the second, and overwrites the first
+/// word of the image in the delay slot when `sp` is a page behind it.
 const IMAGE: (u32, &[u32]) = (
     0x8000_9000,
     &[
@@ -34,6 +37,8 @@ const IMAGE: (u32, &[u32]) = (
         ADDIU_V0 | 8,
         J_INSTALL,
         NOP,
+        J_SECOND,
+        SW_ZERO_PAGE_BEFORE,
     ],
 );
 /// Unproven resident code that runs into the proven block, which is one

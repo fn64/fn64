@@ -18,6 +18,8 @@ use emitted::{GAP_WORDS, IMAGE_WORDS, PROVEN_WORDS};
 /// Stands in for the rest of the program: control returns here.
 const RETURN_WORD: u32 = 0x2402_0001;
 const IMAGE_PC: GuestPc = GuestPc::new(0x8000_9000);
+/// Jumps to the second function and retires the image on the way.
+const CHAIN_PC: GuestPc = GuestPc::new(0x8000_9020);
 const GAP_PC: GuestPc = GuestPc::new(0x8000_91f0);
 const PROVEN_PC: GuestPc = GuestPc::new(0x8000_9200);
 const DATA_PC: u32 = 0x8000_a000;
@@ -256,9 +258,13 @@ impl Booted {
     }
 
     fn call(&mut self, pc: GuestPc) -> Call {
+        self.call_with_sp(pc, DATA_PC)
+    }
+
+    fn call_with_sp(&mut self, pc: GuestPc, sp: u32) -> Call {
         let mut mem = Rdram::new(live_storage());
         let mut ctx = RsContext::new();
-        ctx.set_r(29, direct(DATA_PC));
+        ctx.set_r(29, direct(sp));
         fn64_cpu_runtime::cpi::reset_icache();
         fn64_cpu_runtime::take_mmio_stall_cycles();
         let target =
@@ -337,6 +343,37 @@ fn an_overlay_loaded_by_pi_dma_runs_native_until_a_run_word_changes() {
     assert_eq!(calls[3], Call { t1: 47, ..whole });
     assert_eq!(calls[5], Call { v0: 9, ..whole });
     assert_eq!(calls[7..], [whole; 2]);
+}
+
+#[test]
+fn a_turn_that_overwrites_its_image_does_not_chain_into_it() {
+    let calls = in_both_builds([1, 0, 0], |booted| {
+        booted.load_image();
+        vec![booted.call(CHAIN_PC)]
+    });
+    // The words that run are intact, so only the owner of the second turn tells.
+    assert_eq!((calls[0].v0, calls[0].instructions), (8, 6));
+}
+
+/// A register store that makes the renderer replace an image word no call runs.
+fn store_that_renders(_: u64, _: u32) -> bool {
+    track_rdp_renderer_mutation(live_storage(), |live| {
+        live[(IMAGE_PC.get() & 0x1fff_ffff) as usize + 4 * 7] ^= 0xff;
+    });
+    true
+}
+
+#[test]
+fn a_turn_during_which_a_copy_changes_its_image_does_not_chain_into_it() {
+    const REGISTER: u32 = 0xa440_0010;
+    let calls = in_both_builds([1, 0, 0], |booted| {
+        booted.load_image();
+        let hooks = fn64_cpu_runtime::set_mmio_hooks(None, Some(store_that_renders));
+        let call = booted.call_with_sp(CHAIN_PC, REGISTER + 0x1000);
+        fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
+        vec![call]
+    });
+    assert_eq!((calls[0].v0, calls[0].instructions), (8, 6));
 }
 
 #[test]

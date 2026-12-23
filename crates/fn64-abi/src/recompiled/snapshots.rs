@@ -1422,6 +1422,11 @@ fn resident_boundary_disabled() -> bool {
 pub(super) fn classify_live_executable_write(event: GuestWriteEvent) -> GuestWriteBoundary {
     let (start, len) = event.range();
     let end = start.saturating_add(len);
+    // Decided before the watched ranges, which a dynamic build has too: the
+    // native overlays must not add a boundary to it.
+    if NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end)) {
+        fn64_cpu_runtime::request_native_image_lookup();
+    }
     if !EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end)) {
         return GuestWriteBoundary::Continue;
     }

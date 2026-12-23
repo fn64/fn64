@@ -1428,14 +1428,21 @@ impl RecompContext {
     /// require CU0. This predicate is shared by emitted-bank and interpreter
     /// guards so privilege is checked before any COP0-specific effect.
     pub fn cop0_usable(&self) -> bool {
+        const STATUS_CU0: u32 = 1 << 28;
+
+        self.in_kernel_mode() || self.cop0_status & STATUS_CU0 != 0
+    }
+
+    /// Whether direct-mapped code may be fetched. User and Supervisor mode take
+    /// an address error there instead.
+    #[inline]
+    pub fn in_kernel_mode(&self) -> bool {
         const STATUS_EXL: u32 = 1 << 1;
         const STATUS_ERL: u32 = 1 << 2;
         const STATUS_KSU_MASK: u32 = 0b11 << 3;
-        const STATUS_CU0: u32 = 1 << 28;
 
         self.cop0_status & (STATUS_EXL | STATUS_ERL) != 0
             || self.cop0_status & STATUS_KSU_MASK == 0
-            || self.cop0_status & STATUS_CU0 != 0
     }
 
     /// Classify one effective address before translation.
