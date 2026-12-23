@@ -13,7 +13,6 @@ import time
 
 from runtime_scope import affects_execution, content, git, restored_main, runtime_commits
 
-MAX_BATCH = 4
 IDENTICAL = "identical binary and replay inputs"
 SHORT = 1500
 FULL_CAP = 1500
@@ -166,8 +165,6 @@ def eligible(base: str, head: str) -> bool:
     changes = runtime_commits(base, head)
     if not changes:
         return False
-    if len(changes) > MAX_BATCH:
-        raise ValueError(f"split the {len(changes)} runtime commits into batches of at most {MAX_BATCH}")
     if git("rev-list", "--merges", f"{base}..{head}"):
         raise ValueError("linear runtime train required")
     fork = git("merge-base", base, head).decode().strip()

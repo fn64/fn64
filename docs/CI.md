@@ -261,7 +261,7 @@ Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with 
 Before spending a Cargo gate, `scripts/land.sh` checks the exact commit
 after any Allow-Revert amendment against the fetched main. The procedure
 and path rules are in [FAST-LOOP](FAST-LOOP.md#execution-regression-screen).
-A complete passing screen covers up to four runtime commits. UI and
+A complete passing screen covers one linear reviewed window. UI and
 prose changes outside execution scope need no private inputs. A linear
 restore of a prior first-parent main tree can skip replay after a logged
 comparison of all in-scope paths, modes and object IDs. Shell changes are

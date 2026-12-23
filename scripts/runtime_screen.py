@@ -407,7 +407,7 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
     if any(p["incomplete"] for p in phases.values()):
         return 2
     if any(p["losses"] for p in phases.values()):
-        print("runtime loss: split the train and screen each smaller range", file=sys.stderr)
+        print("runtime loss: withhold this tip", file=sys.stderr)
         return 1
     if report["stopped"]:
         return 2
@@ -432,11 +432,106 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
     return 0
 
 
+def closed_tip(base: str, head: str, cutoff: int) -> str:
+    # Preserve dependency order even when committer dates are out of order.
+    tip = base
+    for line in git("log", "--reverse", "--format=%H %ct", f"{base}..{head}").decode().splitlines():
+        sha, timestamp = line.split()
+        if int(timestamp) >= cutoff:
+            break
+        tip = sha
+    return tip
+
+
+def bisect_loss(out: Path, base: str, head: str) -> str:
+    failure = json.loads((out / "first.json").read_bytes())
+    if failure["incomplete"] or not failure["losses"]:
+        refuse("cannot bisect inconclusive evidence")
+    key, name = failure["key"], failure["panel"]
+    fields = {f"run-{SHORT:04}": SHORT, "run-0000": None}[name]
+    witness = failure["losses"][0]
+    source = out / "first.input"
+    if paired.sha256(source.read_bytes()) != key:
+        refuse("loss witness changed")
+    roms = {"rom-0000": (str(source), paired.normalized_rom_sha256(source.read_bytes()))}
+    original = json.loads((out / "inputs.json").read_bytes())
+    control = Path(original["binaries"]["control"])
+    steps = out / "bisect"
+    steps.mkdir()
+
+    def fails(sha: str) -> bool:
+        dest = steps / sha
+        dest.mkdir()
+        candidate = Path(original["binaries"]["candidate"]) if sha == head else build(sha, dest)
+        if replay_context() != original["context"]:
+            refuse("replay context changed during bisect")
+        result = panel(dest, [key], roms, {"control": control, "candidate": candidate}, fields)
+        if result["incomplete"]:
+            refuse("inconclusive bisect step")
+        row = json.loads((dest / name / "diff.json").read_bytes())[key]
+        return witness in row["losses"]
+
+    if not fails(head):
+        refuse("loss did not reproduce")
+    revisions = [base, *git("rev-list", "--reverse", f"{base}..{head}").decode().splitlines()]
+    lo, hi = 0, len(revisions) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if fails(revisions[mid]):
+            hi = mid
+        else:
+            lo = mid
+    culprit = revisions[hi]
+    stage_d.write_json(out / "ejection.json", {"commit": culprit, "parent": revisions[lo],
+                                              "head": head, "key": key, "loss": witness})
+    print(f"eject {culprit} for {key[:12]} {witness}", flush=True)
+    return culprit
+
+
+def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
+    width = hours * 3600
+    cutoff = int(time.time() if now is None else now) // width * width
+    tip = closed_tip(base, head, cutoff)
+    stage_d.write_json(out / "window.json", {"hours": hours, "cutoff": cutoff, "base": base,
+                                             "reviewed": head, "tip": tip})
+    if not receipt.eligible(base, tip):
+        print("no closed runtime window")
+        return 0
+    # Decisions bind the exact tip. Do not rewrite any runner or policy changes.
+    if git("log", "-1", "--format=%H", f"{base}..{tip}", "--", *sorted(receipt.PROTECTED)):
+        refuse("screen runner and policy edits separately")
+    if tip != head:
+        git("switch", "-qc", f"screen/{out.name}", tip)
+    while True:
+        rc = screen(out, base, tip, GUARDS, False)
+        if rc != 1:
+            if not rc:
+                print(f"screened window tip {tip}")
+            return rc
+        culprit = bisect_loss(out, base, tip)
+        if commit("HEAD") != tip or git("status", "--porcelain", "--untracked-files=no"):
+            refuse("window changed during bisect")
+        rest = git("rev-list", "--reverse", f"{culprit}..{tip}").decode().splitlines()
+        # Leave the reviewed branch and each failed train available for inspection.
+        git("switch", "-qc", f"screen/{out.name}-retry", f"{culprit}^")
+        if rest:
+            git("cherry-pick", *rest)
+        tip = commit("HEAD")
+        if not receipt.eligible(base, tip):
+            print("no runtime changes remain")
+            return 1
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME, prefix=tip[:12] + "-"))
+        print(f"re-screen {tip} in {out}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="refs/remotes/origin/main")
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--benchmark", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--benchmark", action="store_true")
+    mode.add_argument("--window-hours", type=int, choices=(12, 24),
+                      help="screen the closed UTC window, bisect losses and switch to a new survivor branch")
     args = parser.parse_args()
     os.umask(0o077)
     base, head = commit(args.base), commit(args.head)
@@ -455,6 +550,8 @@ def main() -> int:
         out = Path(tempfile.mkdtemp(dir=HOME, prefix=head[:12] + "-"))
         print(f"runtime screen: {out}", flush=True)
         try:
+            if args.window_hours:
+                return window(out, base, head, args.window_hours)
             return screen(out, base, head, GUARDS, args.benchmark)
         except Exception as exc:
             (out / "error.log").write_text(traceback.format_exc() + getattr(exc, "detail", ""))

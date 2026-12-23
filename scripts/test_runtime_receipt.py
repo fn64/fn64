@@ -91,9 +91,9 @@ class Landing(unittest.TestCase):
         self.change("docs/notes.md")
         self.change("crates/fn64-ui/src/input_visualizer.rs")
         self.land(refused=False)
-        for n in range(receipt.MAX_BATCH + 1):
+        for n in range(8):
             self.change("unknown", str(n))
-        self.assertIn("split the", self.land())
+        self.assertIn("missing receipt", self.land())
 
     def test_runtime_renamed_into_docs(self):
         self.git("switch", "-q", "main")
@@ -208,6 +208,39 @@ class Landing(unittest.TestCase):
             receipt.issue(receipt.binding(head, newer, out), out)
         (old / "candidate.json").write_text("{}")
         self.assertIsNone(screen.cache.previous(head, context))
+
+    def test_window_loss(self):
+        self.replay_fixture()
+        commits = [self.change(f"runtime/{i}") for i in range(9)]
+        culprit = commits[5]
+        self.assertTrue(receipt.eligible(self.base, commits[-1]))
+        self.assertEqual(screen.closed_tip(self.base, commits[-1], 0), self.base)
+        self.assertEqual(screen.closed_tip(self.base, commits[-1], 10**10), commits[-1])
+        capture = stage_d.capture_role
+        lost = receipt.HOME / "sample-0"
+        midpoint_inputs = set()
+
+        def seeded(args, gate, path, dest, role, seconds, mute):
+            if "bisect" in dest.parts:
+                midpoint_inputs.add(receipt.file_hash(path))
+            capture(args, gate, path, dest, role, seconds, mute)
+            if receipt.file_hash(path) == receipt.file_hash(lost) and args.binary.read_text() in commits[5:]:
+                target = dest / role / "run.json"
+                data = json.loads(target.read_bytes())
+                data["trace"]["gfx_tasks"] = 0
+                stage_d.write_json(target, data)
+
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        with patch.object(stage_d, "capture_role", seeded):
+            self.assertEqual(screen.window(out, self.base, commits[-1], 24, now=10**10), 0)
+        self.assertEqual(midpoint_inputs, {receipt.file_hash(lost)})
+        self.assertEqual(json.loads((out / "ejection.json").read_bytes())["commit"], culprit)
+        retained = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("rev-parse", "lane"), commits[-1])
+        self.assertEqual(self.git("diff", "--name-only", "lane", retained), "runtime/5")
+        receipt.verify(self.base, retained)
+        with self.assertRaises(ValueError):
+            receipt.verify(self.base, commits[-1])
 
     def test_identical_build_receipt(self):
         self.replay_fixture()

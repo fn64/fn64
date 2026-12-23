@@ -1416,10 +1416,30 @@ A normal run finishes the short screen before starting full guards. The
 `priority` list puts previous crashes and the slow guard first, then
 other historical losses, then variety and rotating guards. A failing or incomplete pair stops new
 work. Already running captures drain. The report records partial coverage
-and no stopped run earns a receipt. Split a failed train to isolate the
-loss. To share one pass across up to four runtime commits, assemble them
-on a linear branch first, screen that final tip, then run `scripts/land.sh`
-once on that same tip. The train can land a covered prefix after checking
+and no stopped run earns a receipt.
+
+### Reviewed windows
+
+Collect reviewed changes on a dedicated linear branch based on fetched
+main. At the daily UTC boundary run `python3 scripts/runtime_screen.py
+--window-hours 24` there. Use 12 for two windows a day. This foreground
+command includes the backlog through the last closed boundary, stopping
+before the first commit dated at or after it by committer time. It switches
+to a new local branch if there is a pending suffix. Runner and policy
+changes need separate review and screening. No scheduler is installed.
+
+A confirmed loss triggers a repeat of that witness and a binary search of
+the prefixes against the same base, input and failing window. Each midpoint
+runs only that input. A missing reproduction or inconclusive step stops.
+`ejection.json` names an adjacent passing and failing boundary. With
+interacting changes or nonmonotone losses this need not be the first loss.
+The command switches to a fresh branch before the failing commit, picks
+the remaining commits and screens that exact combination from scratch.
+Further losses repeat the process. Conflicts require manual review and a
+new screen. The original branch and failed evidence remain available.
+Review the surviving diff and run `scripts/land.sh` once on the printed
+passing tip. Carry forward only the pending suffix to the next window.
+The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
 
