@@ -1086,11 +1086,9 @@ impl RecompContext {
     // ================================================================
     // COP1 / FPU register file.
     //
-    // The VR4300 manual sections 5.2 and 5.3 define 32 physical FGRs. In FR=0
-    // each contributes one 32-bit word and an even doubleword FPR joins the
-    // adjacent even/odd words. In FR=1 each FPR is one independent 64-bit FGR.
-    // Keeping that physical shape means toggling Status.FR never rearranges or
-    // discards state. All typed operations route through these raw accessors.
+    // `FprFile` holds 32 physical 64-bit FGRs and resolves the FR=0/FR=1 view.
+    // Toggling Status.FR never rearranges or discards state. All typed
+    // operations route through these raw accessors.
     // ================================================================
 
     /// Snapshot every physical FGR without applying the active FR view.
@@ -1107,19 +1105,19 @@ impl RecompContext {
         self.cop0_status & COP0_STATUS_FR != 0
     }
 
-    /// Read the low word of physical FGR `idx`. Under FR=0 these 32 words are
-    /// the complete FGR file; under FR=1 this is the single/W view of the same
-    /// independent 64-bit register.
+    /// Read single/W FPR `idx`: the low word of FGR `idx`, except that an odd
+    /// index under FR=0 names the high word of FGR `idx - 1`.
     #[inline]
     pub fn f_bits(&self, idx: u8) -> u32 {
-        self.fpr.word(idx)
+        self.fpr.word(idx, self.fpu_fr())
     }
 
-    /// Write the low word of physical FGR `idx`, preserving the upper word
-    /// that is latent in FR=0 and independently visible in FR=1.
+    /// Write single/W FPR `idx`, preserving the other word of the FGR that
+    /// [`Self::f_bits`] selects.
     #[inline]
     pub fn set_f_bits(&mut self, idx: u8, bits: u32) {
-        self.fpr.set_word(idx, bits);
+        let fr = self.fpu_fr();
+        self.fpr.set_word(idx, bits, fr);
     }
 
     /// Read single-precision FPR `idx` as an `f32`.
@@ -1134,16 +1132,14 @@ impl RecompContext {
         self.set_f_bits(idx, val.to_bits());
     }
 
-    /// Read a doubleword FPR. FR=0 joins the low words of adjacent even/odd
-    /// FGRs; FR=1 reads one complete FGR and permits odd indices.
+    /// Read a doubleword FPR: one complete FGR. FR=0 admits even indices only.
     #[inline]
     pub fn d_bits(&self, idx: u8) -> u64 {
         self.fpr.doubleword(idx, self.fpu_fr())
     }
 
-    /// Write a doubleword through the active FR view. An FR=0 paired write
-    /// preserves both physical FGR upper words so a later FR=1 view recovers
-    /// them unchanged.
+    /// Write a doubleword FPR: one complete FGR. An FR=0 write leaves the odd
+    /// FGR untouched, so FR=1 state held there survives.
     #[inline]
     pub fn set_d_bits(&mut self, idx: u8, bits: u64) {
         let fr = self.fpu_fr();
@@ -1178,8 +1174,8 @@ impl RecompContext {
     }
 
     /// Complete physical FGR state for deterministic state/evidence snapshots.
-    /// This is view-independent: unlike 32 single reads it retains every upper
-    /// word that FR=0 makes temporarily inaccessible.
+    /// This is view-independent: it retains the odd FGRs that FR=0 makes
+    /// temporarily inaccessible.
     pub fn physical_fgr_state(&self) -> PhysicalFgrState {
         self.fpr.physical_state()
     }

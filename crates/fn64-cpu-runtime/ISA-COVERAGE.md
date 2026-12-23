@@ -264,18 +264,22 @@ Cause, Enable, Flag, and RM fields. CVT.W/L and all fixed rounding instructions
 obey RM/fixed direction, return the integer-indefinite value on invalid, set
 Cause and sticky Flag bits, and trap loudly when enabled.
 
-The physical FGR file follows VR4300 User's Manual sections 5.2 and 5.3:
-FR=0 exposes the low word of each of 32 physical FGRs and joins adjacent
-even/odd low words for an even-indexed doubleword FPR; FR=1 exposes 32
-independent 64-bit FPRs, including odd doubleword operands. Changing Status.FR
-changes only the view and preserves every latent upper word. Under FR=0,
+The FGR file is 32 physical 64-bit registers. FR=1 exposes all of them as
+independent FPRs, including odd doubleword operands. FR=0 reaches only the 16
+even ones: a doubleword is the whole register, an even single its low word and
+an odd single its high word. Changing Status.FR changes only the view, and FR=0
+writes leave the odd registers intact (n64-systemtest `MixedMode`). Under FR=0,
 LDC1, SDC1, DMTC1 and DMFC1 ignore the register index's low bit, so an odd
 index names its even pair (n64-systemtest `LDC1InHalfMode`, `SDC1InHalfMode`,
 `HalfMode`). Any other FR=0 doubleword operand with an odd index is a host
 panic, not a guest trap.
 `PhysicalFgrState` is the view-independent import/export currency for ABI
-bridges, coroutine ownership, and deterministic state snapshots. This models
-the documented register organization; it is not a silicon-parity claim.
+bridges, coroutine ownership, and deterministic state snapshots. Two hardware
+details are not modeled: hardware clears the destination's high word on
+single-precision arithmetic and copies it on MOV.S, while both preserve it here
+(`UpperBitsOf32BitOperationFull`/`Half`); and FR=0 arithmetic with an odd
+single index uses the MTC1/MFC1 view here, while hardware reads the even
+register's low word for `fs` and the hidden odd register for `ft` and `fd`.
 
 S/D ADD, SUB, MUL, DIV, and SQRT use the host-independent soft-float shim,
 honor all four FCSR rounding modes, canonicalize legacy-encoded NaNs, and

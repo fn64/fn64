@@ -368,48 +368,51 @@ impl PhysicalFgrState {
 
 /// The 32 physical COP1 Floating-Point General registers (FGRs).
 ///
-/// VR4300 User's Manual section 5.2 defines each FGR as 32 bits wide when
-/// Status.FR=0 and 64 bits wide when FR=1. Section 5.3 defines an FR=0
-/// doubleword FPR as the low words of adjacent even/odd FGRs, while an FR=1
-/// FPR is one complete 64-bit FGR. Retaining all 64 bits in every physical
-/// FGR makes changing FR a view change: bits inaccessible in FR=0 survive and
-/// become visible again when FR=1 is restored.
+/// Each is 64 bits wide in both modes. FR=1 names all 32 independently. FR=0
+/// reaches only the 16 even ones: a doubleword is the whole register, an even
+/// single its low word and an odd single its high word. The odd registers keep
+/// their contents, unreachable, until FR=1 returns. The VR4300 User's Manual
+/// sections 5.2 and 5.3 do not say where FR=0 state lands after a mode switch;
+/// n64-systemtest (MIT) `MixedMode` records it, and ares (ISC) `fgr_t` agrees.
 #[derive(Clone, Debug, Default)]
 struct FprFile {
     fgr: [u64; 32],
 }
 
 impl FprFile {
+    /// The FGR holding single `idx`, and that word's bit offset within it.
     #[inline]
-    fn word(&self, idx: u8) -> u32 {
-        self.fgr[idx as usize] as u32
+    const fn word_slot(idx: u8, fr: bool) -> (usize, u32) {
+        if fr {
+            (idx as usize, 0)
+        } else {
+            ((idx & !1) as usize, (idx as u32 & 1) * 32)
+        }
     }
 
     #[inline]
-    fn set_word(&mut self, idx: u8, bits: u32) {
-        let slot = &mut self.fgr[idx as usize];
-        *slot = (*slot & 0xFFFF_FFFF_0000_0000) | u64::from(bits);
+    fn word(&self, idx: u8, fr: bool) -> u32 {
+        let (slot, shift) = Self::word_slot(idx, fr);
+        (self.fgr[slot] >> shift) as u32
+    }
+
+    #[inline]
+    fn set_word(&mut self, idx: u8, bits: u32, fr: bool) {
+        let (slot, shift) = Self::word_slot(idx, fr);
+        let kept = self.fgr[slot] & !(0xFFFF_FFFF << shift);
+        self.fgr[slot] = kept | (u64::from(bits) << shift);
     }
 
     #[inline]
     fn doubleword(&self, idx: u8, fr: bool) -> u64 {
-        if fr {
-            self.fgr[idx as usize]
-        } else {
-            assert_eq!(idx & 1, 0, "FR=0 doubleword read from odd FPR f{idx}");
-            u64::from(self.word(idx)) | (u64::from(self.word(idx + 1)) << 32)
-        }
+        assert!(fr || idx & 1 == 0, "FR=0 doubleword read from odd FPR f{idx}");
+        self.fgr[idx as usize]
     }
 
     #[inline]
     fn set_doubleword(&mut self, idx: u8, bits: u64, fr: bool) {
-        if fr {
-            self.fgr[idx as usize] = bits;
-        } else {
-            assert_eq!(idx & 1, 0, "FR=0 doubleword write to odd FPR f{idx}");
-            self.set_word(idx, bits as u32);
-            self.set_word(idx + 1, (bits >> 32) as u32);
-        }
+        assert!(fr || idx & 1 == 0, "FR=0 doubleword write to odd FPR f{idx}");
+        self.fgr[idx as usize] = bits;
     }
 
     fn physical_state(&self) -> PhysicalFgrState {

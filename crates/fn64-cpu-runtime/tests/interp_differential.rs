@@ -1324,13 +1324,8 @@ fn snapshot(ctx: &RecompContext, mem: &[u8]) -> State {{
 }}
 
 fn state_d_bits(state: &State, reg: usize) -> u64 {{
-    let physical = state.fprs.into_words();
-    if state.cop0_status & (1 << 26) != 0 {{
-        physical[reg]
-    }} else {{
-        assert_eq!(reg & 1, 0);
-        u64::from(physical[reg] as u32) | (u64::from(physical[reg + 1] as u32) << 32)
-    }}
+    assert!(state.cop0_status & (1 << 26) != 0 || reg & 1 == 0);
+    state.fprs.into_words()[reg]
 }}
 
 fn assert_fixed_to_float_case(

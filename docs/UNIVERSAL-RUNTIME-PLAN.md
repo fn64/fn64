@@ -927,8 +927,8 @@ clock, so its post-block advance remains single-counted.
 The exact checkpoint-match/handler/acknowledge/ERET interleaving passed 20
 consecutive clean runs.
 Status.FR is now a lossless view switch over all 32 physical FGRs:
-FR=0 exposes their low words and joins adjacent even/odd low words only for
-even-indexed doubleword operands, while FR=1 exposes each full 64-bit register.
+FR=0 reaches only the 16 even registers (a doubleword is the whole register,
+an odd single its high word), while FR=1 exposes each full 64-bit register.
 COP1 doubleword transfers (LDC1, SDC1, DMTC1, DMFC1) under FR=0 ignore the
 register index's low bit, so an odd index names its even pair. The manual
 leaves this undefined; n64-systemtest (MIT) records it on hardware
@@ -936,11 +936,11 @@ leaves this undefined; n64-systemtest (MIT) records it on hardware
 save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. Odd arithmetic
 doubleword operands under FR=0 stay loud. Hardware masks an odd `fs` the same
 way, but an odd `ft` or `fd` uses the odd physical FGR, which is hidden under
-FR=0 and has no counterpart in this view
+FR=0 and not modeled as an operand
 (`HalfMode64BitOperationsWithOddIndex`). The generated-C lane still asserts on
-any odd FR=0 doubleword (`CHECK_FR`). The view itself
-is the documented register organization, not a silicon-parity claim: after a
-mode switch, hardware shows FR=0 odd singles in the even FGR's high word.
+any odd FR=0 doubleword (`CHECK_FR`). After a mode switch, FR=0 odd singles
+appear in the even FGR's high word and odd FGRs are unchanged, as n64-systemtest
+`MixedMode` records.
 
 S/D ADD, SUB, MUL, DIV, SQRT, ABS, and NEG use the host-independent soft-float
 path in both arbitrary-PC lanes. They honor FCSR.RM, report modeled IEEE
@@ -958,8 +958,8 @@ privileged/RI behavior, cache effects, cycle timing, and 64-bit instruction
 identity remain open.
 
 The generated-C ABI bridge preserves the public `recomp_context` layout: FR=1
-maps all 32 C FPR slots directly, while FR=0 even slots carry active pairs and
-otherwise-invalid odd doubleword slots carry latent upper halves. The bridge
+and FR=0 both map the 32 C FPR slots to the 32 physical FGRs directly; under
+FR=0 the odd slots carry the hidden odd registers. The bridge
 requires `status_reg.FR == mips3_float_mode`, arms `f_odd` for the entry view,
 and admits only the exact registry of FR-stable host shims before exposing the
 raw context pointer. This rejects even a transition which accesses the other

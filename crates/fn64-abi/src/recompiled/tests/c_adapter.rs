@@ -84,22 +84,7 @@ fn c_adapter_layout_is_reversible_and_mode_exact() {
         let c = c_from_recompiled(&source);
         c.assert_float_mode_matches_status();
         let image = c.fpr_u64_bits();
-        if fr {
-            assert_eq!(image, words);
-        } else {
-            for pair in 0..16 {
-                let even = pair * 2;
-                let odd = even + 1;
-                assert_eq!(
-                    image[even],
-                    u64::from(words[even] as u32) | (u64::from(words[odd] as u32) << 32)
-                );
-                assert_eq!(
-                    image[odd],
-                    (words[even] >> 32) | (words[odd] & 0xFFFF_FFFF_0000_0000)
-                );
-            }
-        }
+        assert_eq!(image, words, "FR={fr}");
 
         let mut restored = RsContext::new();
         copy_c_back(&c, &mut restored);
@@ -150,7 +135,7 @@ fn c_adapter_rejects_bev_changes_before_status_copyback() {
 }
 
 #[test]
-fn c_adapter_f_odd_write_targets_physical_fgr5_in_both_modes() {
+fn c_adapter_f_odd_write_targets_the_active_view_of_f5() {
     for fr in [false, true] {
         let initial = patterned_fgr_state(0x1234_5678_9ABC_DEF0).into_words();
         let mut ctx = RsContext::new();
@@ -164,7 +149,11 @@ fn c_adapter_f_odd_write_targets_physical_fgr5_in_both_modes() {
             write_f5_word_shim,
         );
         let mut expected = initial;
-        expected[5] = (expected[5] & 0xFFFF_FFFF_0000_0000) | 0xDEAD_BEEF;
+        if fr {
+            expected[5] = (expected[5] & 0xFFFF_FFFF_0000_0000) | 0xDEAD_BEEF;
+        } else {
+            expected[4] = (expected[4] & 0xFFFF_FFFF) | 0xDEAD_BEEF_0000_0000;
+        }
         assert_eq!(ctx.physical_fgr_state().into_words(), expected, "FR={fr}");
     }
 }
@@ -251,13 +240,7 @@ fn c_adapter_float_helpers_return_through_f0_in_both_fr_modes() {
         let result = (value as f64).to_bits();
         assert_eq!(double_ctx.d_bits(0), result, "FR={fr}");
         let mut expected_double = initial;
-        if fr {
-            expected_double[0] = result;
-        } else {
-            expected_double[0] =
-                (expected_double[0] & 0xFFFF_FFFF_0000_0000) | u64::from(result as u32);
-            expected_double[1] = (expected_double[1] & 0xFFFF_FFFF_0000_0000) | (result >> 32);
-        }
+        expected_double[0] = result;
         assert_eq!(
             double_ctx.physical_fgr_state().into_words(),
             expected_double,

@@ -51,9 +51,9 @@
 //! COP1 transfers, memory operations, branches, arithmetic, conditional moves,
 //! comparisons, and conversions share the AOT lane's softfloat/FCSR helpers;
 //! disabled COP1 or COP2 use becomes a typed Coprocessor Unusable fault.
-//! COP1 accesses use the physical-FGR model: FR=0 singles address each physical low
-//! word, FR=0 doubles require an even register and join adjacent low words, and
-//! FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
+//! COP1 accesses use the physical-FGR model: FR=0 reaches only the even FGRs (an
+//! odd single is the high word of its even partner, a double requires an even
+//! register) and FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
 //! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
 //! [`CpuException::IntegerOverflow`] without modifying the destination
 //! register. Enabled COP2 operations remain unsupported.

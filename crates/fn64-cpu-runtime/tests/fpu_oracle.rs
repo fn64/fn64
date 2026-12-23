@@ -718,11 +718,9 @@ fn cross_call_executes_to_expected_fpu_state() {
     });
 }
 
-/// VR4300 User's Manual sections 5.2 and 5.3 define FR as a view selector over
-/// physical FGR state: FR=0 joins adjacent 32-bit FGRs for even doubleword
-/// FPRs, while FR=1 exposes every FGR as an independent 64-bit FPR. Exercise
-/// all 32 physical registers and all 16 FR=0 pairs so a mode transition cannot
-/// accidentally transpose a word or discard the upper halves latent in FR=0.
+/// Status.FR selects a view over 32 physical 64-bit FGRs. FR=0 reaches only the
+/// even ones: a doubleword is the whole register, an even single its low word
+/// and an odd single its high word. FR=0 writes leave every odd FGR untouched.
 #[test]
 fn fr_transitions_preserve_all_physical_fgr_bits_and_pair_views() {
     const FR: u32 = 1 << 26;
@@ -738,44 +736,150 @@ fn fr_transitions_preserve_all_physical_fgr_bits_and_pair_views() {
     assert_eq!(ctx.physical_fgr_state().into_words(), seeded);
 
     ctx.write_cop0(12, 0);
-    for idx in 0u8..32 {
-        assert_eq!(ctx.f_bits(idx), seeded[idx as usize] as u32, "f{idx}");
-    }
     for even in (0u8..32).step_by(2) {
-        let expected = u64::from(seeded[even as usize] as u32)
-            | (u64::from(seeded[even as usize + 1] as u32) << 32);
-        assert_eq!(ctx.d_bits(even), expected, "FR=0 pair f{even}");
+        let bits = seeded[even as usize];
+        assert_eq!(ctx.f_bits(even), bits as u32, "f{even}");
+        assert_eq!(ctx.f_bits(even + 1), (bits >> 32) as u32, "f{}", even + 1);
+        assert_eq!(ctx.d_bits(even), bits, "FR=0 double f{even}");
     }
 
-    let paired: [u64; 16] = std::array::from_fn(|pair| {
-        let even = (pair * 2) as u64;
-        (0xCC00_0001u64.wrapping_add(even) << 32) | 0x3300_0000u64.wrapping_add(even)
-    });
-    for (pair, bits) in paired.into_iter().enumerate() {
-        ctx.set_d_bits((pair * 2) as u8, bits);
+    let mut expected = seeded;
+    for even in (0usize..32).step_by(2) {
+        expected[even] = !seeded[even];
+        ctx.set_d_bits(even as u8, expected[even]);
     }
-
-    ctx.write_cop0(12, FR);
-    for (pair, bits) in paired.into_iter().enumerate() {
-        let even = pair * 2;
-        assert_eq!(
-            ctx.d_bits(even as u8),
-            (seeded[even] & 0xFFFF_FFFF_0000_0000) | u64::from(bits as u32),
-            "FR=1 even FGR f{even}"
-        );
-        assert_eq!(
-            ctx.d_bits((even + 1) as u8),
-            (seeded[even + 1] & 0xFFFF_FFFF_0000_0000) | (bits >> 32),
-            "FR=1 odd FGR f{}",
-            even + 1
-        );
-    }
+    assert_eq!(ctx.physical_fgr_state().into_words(), expected);
 
     ctx.set_f_bits(31, 0xDEAD_BEEF);
-    assert_eq!(ctx.d_bits(31) >> 32, seeded[31] >> 32);
+    expected[30] = (expected[30] & 0xFFFF_FFFF) | 0xDEAD_BEEF_0000_0000;
+    assert_eq!(ctx.physical_fgr_state().into_words(), expected);
+
+    ctx.write_cop0(12, FR);
+    for (idx, bits) in expected.into_iter().enumerate() {
+        assert_eq!(ctx.d_bits(idx as u8), bits, "FR=1 FGR f{idx}");
+        assert_eq!(ctx.f_bits(idx as u8), bits as u32, "FR=1 single f{idx}");
+    }
+}
+
+/// Values from n64-systemtest (MIT) `cop1/full_vs_half_mode.rs`, `HalfMode`.
+#[test]
+fn half_mode_moves_match_n64_systemtest() {
+    let mut ctx = RecompContext::new();
     ctx.write_cop0(12, 0);
-    assert_eq!(ctx.f_bits(31), 0xDEAD_BEEF);
-    assert_eq!(ctx.d_bits(30) >> 32, 0xDEAD_BEEF);
+    for (idx, bits) in [
+        (0, 0x0000_1111_2222_3333),
+        (2, 0x8888_9999_AAAA_BBBB),
+        (4, 0x0011_0011_2233_2233),
+        (5, 0x4455_4455_6677_6677),
+        (6, 0x8899_8899_AABB_AABB),
+        (7, 0xCCDD_CCDD_EEFF_EEFF),
+    ] {
+        ctx.set_d_transfer_bits(idx, bits);
+    }
+    let doubles = |ctx: &RecompContext| -> [u64; 8] {
+        std::array::from_fn(|idx| ctx.d_transfer_bits(idx as u8))
+    };
+    assert_eq!(
+        doubles(&ctx),
+        [
+            0x0000_1111_2222_3333,
+            0x0000_1111_2222_3333,
+            0x8888_9999_AAAA_BBBB,
+            0x8888_9999_AAAA_BBBB,
+            0x4455_4455_6677_6677,
+            0x4455_4455_6677_6677,
+            0xCCDD_CCDD_EEFF_EEFF,
+            0xCCDD_CCDD_EEFF_EEFF,
+        ]
+    );
+    let singles: [u32; 8] = std::array::from_fn(|idx| ctx.f_bits(idx as u8));
+    assert_eq!(
+        singles,
+        [
+            0x2222_3333,
+            0x0000_1111,
+            0xAAAA_BBBB,
+            0x8888_9999,
+            0x6677_6677,
+            0x4455_4455,
+            0xEEFF_EEFF,
+            0xCCDD_CCDD,
+        ]
+    );
+
+    for (idx, bits) in [
+        (0, 0x3333_2222),
+        (1, 0x7777_6666),
+        (2, 0xBBBB_AAAA),
+        (3, 0xFFFF_EEEE),
+    ] {
+        ctx.set_f_bits(idx, bits);
+    }
+    assert_eq!(
+        doubles(&ctx),
+        [
+            0x7777_6666_3333_2222,
+            0x7777_6666_3333_2222,
+            0xFFFF_EEEE_BBBB_AAAA,
+            0xFFFF_EEEE_BBBB_AAAA,
+            0x4455_4455_6677_6677,
+            0x4455_4455_6677_6677,
+            0xCCDD_CCDD_EEFF_EEFF,
+            0xCCDD_CCDD_EEFF_EEFF,
+        ]
+    );
+}
+
+/// Values from n64-systemtest (MIT) `cop1/full_vs_half_mode.rs`, `MixedMode`.
+#[test]
+fn mixed_mode_moves_match_n64_systemtest() {
+    const FR: u32 = 1 << 26;
+    const SEED: [u64; 8] = [
+        0x0000_1111_2222_3333,
+        0x4444_5555_6666_7777,
+        0x8888_9999_AAAA_BBBB,
+        0xCCCC_DDDD_EEEE_FFFF,
+        0x0011_0011_2233_2233,
+        0x4455_4455_6677_6677,
+        0x8899_8899_AABB_AABB,
+        0xCCDD_CCDD_EEFF_EEFF,
+    ];
+    let mut ctx = RecompContext::new();
+    ctx.write_cop0(12, FR);
+    for (idx, bits) in SEED.into_iter().enumerate() {
+        ctx.set_d_transfer_bits(idx as u8, bits);
+    }
+
+    ctx.write_cop0(12, 0);
+    for idx in 0u8..4 {
+        assert_eq!(ctx.d_transfer_bits(idx), SEED[usize::from(idx & !1)], "f{idx}");
+    }
+    let singles: [u32; 4] = std::array::from_fn(|idx| ctx.f_bits(idx as u8));
+    assert_eq!(singles, [0x2222_3333, 0x0000_1111, 0xAAAA_BBBB, 0x8888_9999]);
+    ctx.set_f_bits(0, 0x3333_2222);
+    ctx.set_f_bits(1, 0x7777_6666);
+    ctx.set_f_bits(2, 0xBBBB_AAAA);
+
+    ctx.write_cop0(12, FR);
+    let mut expected = SEED;
+    expected[0] = 0x7777_6666_3333_2222;
+    expected[2] = 0x8888_9999_BBBB_AAAA;
+    let observed: [u64; 8] = std::array::from_fn(|idx| ctx.d_transfer_bits(idx as u8));
+    assert_eq!(observed, expected);
+}
+
+/// An FR=0 thread restoring its registers must not disturb an odd single that
+/// an interrupted FR=1 thread still holds.
+#[test]
+fn fr0_double_load_preserves_an_fr1_odd_single() {
+    const FR: u32 = 1 << 26;
+    let mut ctx = RecompContext::new();
+    ctx.write_cop0(12, FR);
+    ctx.set_f_s(27, 2.0);
+    ctx.write_cop0(12, 0);
+    ctx.set_d_transfer_bits(26, 0);
+    ctx.write_cop0(12, FR);
+    assert_eq!(ctx.f_s(27), 2.0);
 }
 
 #[test]
@@ -1525,8 +1629,8 @@ fn fr1_odd_double_is_independent_register() {
     );
 }
 
-/// FR=1: single-precision `$fN` is the low 32 bits of physical FGR N, just as
-/// in FR=0. The odd single `$f5` is independent of `$f4` in either view.
+/// FR=1: single-precision `$fN` is the low 32 bits of physical FGR N, so the
+/// odd single `$f5` is independent of `$f4`.
 #[test]
 fn fr1_odd_single_is_independent_no_aliasing() {
     let mut ctx = RecompContext::new();
@@ -1547,10 +1651,9 @@ fn fr1_odd_single_is_independent_no_aliasing() {
     );
 }
 
-/// FR=0 exposes each physical FGR low word as a single and joins adjacent low
-/// words only for an even-indexed doubleword operand.
+/// FR=0 singles are the two halves of the even-indexed doubleword.
 #[test]
-fn fr0_singles_are_physical_low_words_and_even_doubles_pair_them() {
+fn fr0_single_pair_is_the_two_halves_of_the_even_double() {
     let mut ctx = RecompContext::new();
     assert!(!ctx.fpu_fr());
     ctx.set_f_bits(4, 0x5566_7788);

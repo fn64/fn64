@@ -2099,41 +2099,6 @@ pub(crate) unsafe fn run_registered_entry(
     true
 }
 
-fn c_fpr_image_from_physical(state: PhysicalFgrState, fr: bool) -> [u64; 32] {
-    let physical = state.into_words();
-    if fr {
-        return physical;
-    }
-
-    // Valid generated FR=0 operations consume each even slot as one active
-    // paired FPR. Direct odd double/64-bit operations are invalid and remain
-    // loud, so the unreachable odd slots can carry both corresponding latent
-    // upper words, making this a reversible 2048-bit permutation.
-    let mut packed = [0u64; 32];
-    for pair in 0..16 {
-        let even = pair * 2;
-        let odd = even + 1;
-        packed[even] = u64::from(physical[even] as u32) | (u64::from(physical[odd] as u32) << 32);
-        packed[odd] = (physical[even] >> 32) | (physical[odd] & 0xFFFF_FFFF_0000_0000);
-    }
-    packed
-}
-
-fn physical_from_c_fpr_image(packed: [u64; 32], fr: bool) -> PhysicalFgrState {
-    if fr {
-        return PhysicalFgrState::from_words(packed);
-    }
-
-    let mut physical = [0u64; 32];
-    for pair in 0..16 {
-        let even = pair * 2;
-        let odd = even + 1;
-        physical[even] = u64::from(packed[even] as u32) | ((packed[odd] as u32 as u64) << 32);
-        physical[odd] = (packed[even] >> 32) | (packed[odd] & 0xFFFF_FFFF_0000_0000);
-    }
-    PhysicalFgrState::from_words(physical)
-}
-
 pub(super) fn c_from_recompiled(ctx: &RsContext) -> CContext {
     let r = ctx.gprs();
     let mut c = CContext::zeroed();
@@ -2173,10 +2138,7 @@ pub(super) fn c_from_recompiled(ctx: &RsContext) -> CContext {
     c.lo = ctx.lo;
     c.status_reg = ctx.cop0_status;
     c.mips3_float_mode = u8::from(ctx.cop0_status & STATUS_FR != 0);
-    c.set_fpr_u64_bits(c_fpr_image_from_physical(
-        ctx.physical_fgr_state(),
-        c.mips3_float_mode == 1,
-    ));
+    c.set_fpr_u64_bits(ctx.physical_fgr_state().into_words());
     c.assert_float_mode_matches_status();
     c
 }
@@ -2190,10 +2152,7 @@ pub(super) fn copy_c_back(c: &CContext, ctx: &mut RsContext) {
     ]);
     ctx.hi = c.hi;
     ctx.lo = c.lo;
-    ctx.replace_physical_fgr_state(physical_from_c_fpr_image(
-        c.fpr_u64_bits(),
-        c.mips3_float_mode == 1,
-    ));
+    ctx.replace_physical_fgr_state(PhysicalFgrState::from_words(c.fpr_u64_bits()));
     ctx.cop0_status = c.status_reg;
 }
 
