@@ -228,13 +228,21 @@ fields differently and must be converted first.
 
 Refused: an unknown version, clock or field, a repeated or missing ROM, a
 relative path, a digest or row count that does not match, a value outside its
-type, a table or script over 1 MiB, and more than 36,000 fields. The probe checks
-all of it before it creates the output directory, and parses the same bytes it
-digests. `stage_d.py` checks everything but the rows before the first capture.
+type, a table or script that is a symlink, not a regular file or over 1 MiB, more
+than 36,000 fields, and a mute at or past the last field. ROM paths may be
+symlinks. The probe checks all of it before it creates the output directory, and
+parses the same bytes it digests. `stage_d.py` checks everything but the rows
+before it binds the `--out`, so a refused table leaves nothing behind.
 
-The probe exits 8 when it did not play its script. `stage_d.py` records that, and
-a probe too old to know the option (exit 101), as `harness_failure`, never as a
-result for the game.
+Refusals say `table`, `script` or `ROM` with the first 12 digits of the ROM's key,
+never a path or file name.
+
+The probe exits 8 when it did not play its script. `stage_d.py` records that as
+`harness_failure`, never as a result for the game. It does the same for a probe
+too old to know the option (exit 101), one stopped from outside, and any other
+that left no record without a fault of its own. A ROM with a run missing gets
+no verdict either. `run` again captures missing runs; to retry a recorded
+failure, delete that ROM's directory under `runs/` first.
 
 `--field-scripts` takes no `--policy`, `--save-manifest`, `--save-dir` or
 `--save-chips`. `run` needs an `--out` of its own. It copies the table there as

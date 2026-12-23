@@ -1,11 +1,14 @@
 use super::*;
 use serde_json::{json, Value};
 
+/// Part of every path in these tests. No refusal may repeat it.
+const PRIVATE: &str = "private-name";
+
 struct Files(PathBuf);
 
 impl Files {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fn64-stage-d-scripts-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{PRIVATE}-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -46,6 +49,19 @@ fn entry(doc: &mut Value) -> &mut Value {
     doc["scripts"].as_object_mut().unwrap().values_mut().next().unwrap()
 }
 
+/// Every refusal in this module passes through here.
+fn named<T>(result: Result<T, Rejection>) -> Result<T, Rejection> {
+    if let Err(why) = &result {
+        assert!(!format!("{why} {why:?}").contains(PRIVATE), "{why}");
+    }
+    result
+}
+
+/// How a refusal names the script of `image(1)`.
+fn script() -> Source {
+    Source::Script(sha256_hex(&image(1))[..12].to_string())
+}
+
 struct Case {
     files: Files,
     script: PathBuf,
@@ -60,7 +76,7 @@ impl Case {
     }
 
     fn bind_text(&self, table: &[u8], fields: u64, mute: Option<u64>) -> Result<(Binding, Player), Rejection> {
-        bind(&self.files.write("table.json", table), &self.rom, fields, mute)
+        named(bind(&self.files.write("table.json", table), &self.rom, fields, mute))
     }
 
     fn bind(&self, change: impl FnOnce(&mut Value)) -> Result<(Binding, Player), Rejection> {
@@ -104,43 +120,45 @@ fn unknown_versions_clocks_and_fields_are_refused() {
     let case = Case::new("version");
     // A newer version is named as such even when it also brings new fields.
     let newer = |doc: &mut Value| (doc["schema"], doc["extra"]) = ("fn64.field-scripts.v2".into(), 1.into());
-    assert_eq!(case.refused(newer), Rejection::UnknownSchema("fn64.field-scripts.v2".into()));
+    assert_eq!(case.refused(newer), Rejection::UnknownSchema);
     for clock in ["k10", "shell", "Stage-D", ""] {
         let got = case.refused(|doc| entry(doc)["field_clock"] = clock.into());
-        assert_eq!(got, Rejection::FieldClock(clock.into()));
+        assert_eq!(got, Rejection::FieldClock(script()));
     }
-    for (key, why) in [("field_clock", "missing field"), ("fields", "missing field"), ("extra", "unknown field")] {
+    for key in ["field_clock", "path", "sha256", "fields", "extra"] {
         let got = case.refused(|doc| {
             let entry = entry(doc).as_object_mut().unwrap();
             if entry.remove(key).is_none() {
                 entry.insert(key.into(), 1.into());
             }
         });
-        assert!(matches!(&got, Rejection::Malformed(e) if e.contains(why)), "{key}: {got:?}");
+        assert!(matches!(got, Rejection::Malformed(Source::Table, _)), "{key}: {got:?}");
     }
-    assert!(matches!(case.refused(|doc| doc["extra"] = 1.into()), Rejection::Malformed(_)));
+    assert!(matches!(case.refused(|doc| doc["extra"] = 1.into()), Rejection::Malformed(Source::Table, _)));
 }
 
 #[test]
 fn malformed_entries_are_refused() {
     let case = Case::new("entries");
     for digest in ["A".repeat(64), "a".repeat(63), "g".repeat(64)] {
-        assert_eq!(case.refused(|doc| entry(doc)["sha256"] = json!(digest)), Rejection::Digest(digest.clone()));
+        assert_eq!(case.refused(|doc| entry(doc)["sha256"] = json!(digest)), Rejection::ScriptDigestForm(script()));
         let got = case.refused(|doc| {
             let value = entry(doc).take();
-            doc["scripts"] = json!({ digest.clone(): value });
+            doc["scripts"] = json!({ digest: value });
         });
-        assert_eq!(got, Rejection::Digest(digest));
+        assert_eq!(got, Rejection::RomKey);
     }
-    assert_eq!(case.refused(|doc| entry(doc)["path"] = "a.json".into()), Rejection::RelativePath("a.json".into()));
+    for path in ["a.json", "/a\0.json"] {
+        assert_eq!(case.refused(|doc| entry(doc)["path"] = path.into()), Rejection::ScriptPath(script()));
+    }
     for fields in [0, MAX_FIELDS + 1] {
-        assert_eq!(case.refused(|doc| entry(doc)["fields"] = fields.into()), Rejection::Length(fields));
+        assert_eq!(case.refused(|doc| entry(doc)["fields"] = fields.into()), Rejection::Length(script(), fields));
     }
     for fields in [json!(-1), json!(5.0), json!("5")] {
-        assert!(matches!(case.refused(|doc| entry(doc)["fields"] = fields.clone()), Rejection::Malformed(_)));
+        assert!(matches!(case.refused(|doc| entry(doc)["fields"] = fields.clone()), Rejection::Malformed(Source::Table, _)));
     }
     let array = case.refused(|doc| *entry(doc) = json!(["stage-d", "/a", "a".repeat(64), 5]));
-    assert!(matches!(array, Rejection::Malformed(_)));
+    assert!(matches!(array, Rejection::Malformed(Source::Table, _)));
 }
 
 #[test]
@@ -151,7 +169,7 @@ fn a_game_listed_twice_is_refused() {
     let row = &row[1..row.len() - 1];
     let twice = text.replacen(row, &format!("{row},{row}"), 1);
     let got = case.bind_text(twice.as_bytes(), ROWS, None).err().unwrap();
-    assert!(matches!(&got, Rejection::Malformed(e) if e.contains("repeated ROM")), "{got:?}");
+    assert!(matches!(got, Rejection::Malformed(Source::Table, _)), "{got:?}");
 }
 
 /// Each script goes with its true digest and row count, so only its values can be at fault.
@@ -171,7 +189,7 @@ fn out_of_range_and_malformed_rows_are_refused() {
         "[[0,0,0]] x", "[]", "{}", "",
     ] {
         let got = bind(bad).err().unwrap_or_else(|| panic!("{bad} accepted"));
-        assert!(matches!(&got, Rejection::Malformed(e) if e.starts_with("script: ")), "{bad}: {got:?}");
+        assert!(got.to_string().starts_with(&format!("{} is malformed: ", script())), "{bad}: {got:?}");
     }
 }
 
@@ -198,6 +216,57 @@ fn the_driven_run_uses_every_row_and_muted_runs_the_opening_ones() {
     assert_eq!(run(ROWS - 1, Some(0)), None);
     assert_eq!(run(ROWS, Some(0)), None);
     assert_eq!(run(ROWS + 1, Some(0)), Some(Rejection::RunLength { run: ROWS + 1, script: ROWS }));
+    // A mute that starts there compares nothing, and would let a short run pass as a muted one.
+    assert_eq!(run(ROWS, Some(ROWS - 2)), None);
+    for (fields, from) in [(ROWS, ROWS - 1), (ROWS, ROWS), (ROWS - 1, ROWS), (ROWS, u64::MAX)] {
+        assert_eq!(run(fields, Some(from)), Some(Rejection::Mute { from, run: fields }));
+    }
+}
+
+#[test]
+fn a_private_name_in_the_wrong_place_is_not_repeated() {
+    let case = Case::new("misplaced");
+    let planted = format!("/{PRIVATE}/{PRIVATE}.json");
+    // `refused` checks the text.
+    case.refused(|doc| doc["schema"] = json!(planted));
+    case.refused(|doc| doc[&planted] = json!(1));
+    case.refused(|doc| doc["scripts"] = json!(planted));
+    case.refused(|doc| {
+        let value = entry(doc).take();
+        doc["scripts"] = json!({ planted.clone(): value });
+    });
+    case.refused(|doc| *entry(doc) = json!(planted));
+    for key in ["field_clock", "path", "sha256", "fields", planted.as_str()] {
+        case.refused(|doc| entry(doc)[key] = json!(planted));
+    }
+    let rows = json!([[planted, 0, 0]]).to_string();
+    std::fs::write(&case.script, &rows).unwrap();
+    case.refused(|doc| entry(doc)["sha256"] = sha256_hex(rows.as_bytes()).into());
+    std::fs::remove_file(&case.rom).unwrap();
+    assert_eq!(case.refused(|_| {}), Rejection::Unreadable(Source::Rom, ErrorKind::NotFound));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_refused_for_the_table_and_the_script_but_not_the_rom() {
+    let case = Case::new("links");
+    let link = |name: &str, target: &Path| {
+        let link = case.files.0.join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        link
+    };
+    let table = case.files.write("real.json", table(&case.script, |_| {}).to_string().as_bytes());
+    let rom = link("rom-link", &case.rom);
+    assert!(bind(&table, &rom, ROWS, None).is_ok());
+    let absent = case.files.0.join("absent");
+    for (index, target) in [&table, &absent, &case.files.0].into_iter().enumerate() {
+        let linked = link(&format!("table-{index}"), target);
+        assert_eq!(named(bind(&linked, &rom, ROWS, None)).err(), Some(Rejection::NotAFile(Source::Table)));
+    }
+    for (index, target) in [&case.script, &absent, &case.files.0].into_iter().enumerate() {
+        let linked = link(&format!("script-{index}"), target);
+        assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(linked)), Rejection::NotAFile(script()));
+    }
 }
 
 #[test]
@@ -205,12 +274,13 @@ fn oversized_and_irregular_files_are_refused_before_they_are_read() {
     let case = Case::new("size");
     let huge = case.files.write("huge.json", b"");
     std::fs::File::options().write(true).open(&huge).unwrap().set_len(1 << 40).unwrap();
-    assert_eq!(bind(&huge, &case.rom, ROWS, None).err(), Some(Rejection::TooLarge(huge.clone())));
-    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(huge)), Rejection::TooLarge(huge.clone()));
+    assert_eq!(named(bind(&huge, &case.rom, ROWS, None)).err(), Some(Rejection::TooLarge(Source::Table)));
+    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(huge)), Rejection::TooLarge(script()));
     let dir = case.files.0.clone();
-    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(dir)), Rejection::NotAFile(dir.clone()));
+    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(dir)), Rejection::NotAFile(script()));
     let absent = dir.join("absent.json");
-    assert!(matches!(case.refused(|doc| entry(doc)["path"] = json!(absent)), Rejection::Unreadable(_)));
+    let got = case.refused(|doc| entry(doc)["path"] = json!(absent));
+    assert_eq!(got, Rejection::Unreadable(script(), ErrorKind::NotFound));
     struct Untouchable;
     impl std::io::Read for Untouchable {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -221,7 +291,7 @@ fn oversized_and_irregular_files_are_refused_before_they_are_read() {
     assert_eq!(read_at_most(std::io::repeat(b' '), 1).unwrap(), None, "a file that grew after the check");
     // The limit itself is allowed, and the longest script fits under it.
     let edge = case.files.write("edge", &vec![b' '; MAX_FILE_BYTES as usize]);
-    assert_eq!(read_bounded(&edge).unwrap().len() as u64, MAX_FILE_BYTES);
+    assert_eq!(read_bounded(&edge, &Source::Table).unwrap().len() as u64, MAX_FILE_BYTES);
     assert!("[65535,-128,-128],".len() as u64 * MAX_FIELDS < MAX_FILE_BYTES);
 }
 

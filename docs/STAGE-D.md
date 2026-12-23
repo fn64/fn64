@@ -254,8 +254,13 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   one pump covers several fields and the pad the guest should have had changes
   among them, the run stops.
 - **Harness failures.** That stop, and any refused table or script, is recorded
-  as `harness_failure` with no trace and no crash. It gets no verdict and is
-  counted apart from the games.
+  as `harness_failure` with no trace and no crash. So is a probe stopped from
+  outside: by the runner's wall limit, or by a signal no fault raises (`TERM`,
+  `KILL`, `INT`, `HUP`). A ROM whose runs are not all there, or were cut off by
+  a wall-clock cap, is a harness failure too. None of these gets a verdict, and
+  they are counted apart from the games. A game's own failures still count:
+  a panic, a fault signal such as `SEGV` or `ABRT`, or a timeout on the CPU
+  clock. An exit code cannot show that someone sent a fault signal by hand.
 - **Scoring.** The verdict and criteria are the ones above. Results go to
   `script-verdicts.json` and `script-summary.json` in an `--out` of their own,
   with each script's digest. `scoreboard` refuses that directory. The generic

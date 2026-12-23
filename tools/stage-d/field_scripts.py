@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 from pathlib import Path
 
 SCHEMA = "fn64.field-scripts.v1"
@@ -21,7 +22,8 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class TableError(ValueError):
-    """A refused table, script or ROM."""
+    """A refused table, script or ROM. Says which by its ROM's key, never by its path, which is
+    private and can hold a game's title."""
 
 
 def need(ok: bool, what: str) -> None:
@@ -29,14 +31,26 @@ def need(ok: bool, what: str) -> None:
         raise TableError(what)
 
 
-def read_bounded(path: Path) -> bytes:
-    """The size is checked before the file is read."""
-    need(path.is_file(), f"{path} is not a regular file")
-    need(path.stat().st_size <= MAX_FILE_BYTES, f"{path} is over {MAX_FILE_BYTES} bytes")
-    with path.open("rb") as f:
-        data = f.read(MAX_FILE_BYTES + 1)
-    need(len(data) <= MAX_FILE_BYTES, f"{path} is over {MAX_FILE_BYTES} bytes")
+def read_bounded(path: Path, what: str) -> bytes:
+    """The type and size are checked before the file is opened. A symlink is refused."""
+    try:
+        found = path.lstat()
+        need(stat.S_ISREG(found.st_mode), f"{what} is a symlink or not a regular file")
+        need(found.st_size <= MAX_FILE_BYTES, f"{what} is over {MAX_FILE_BYTES} bytes")
+        with path.open("rb") as f:
+            data = f.read(MAX_FILE_BYTES + 1)
+    except OSError as e:
+        raise TableError(f"{what} is unreadable: {e.strerror}") from None
+    need(len(data) <= MAX_FILE_BYTES, f"{what} is over {MAX_FILE_BYTES} bytes")
     return data
+
+
+def usable(path) -> bool:
+    """An absolute path that a file could have, and that the probe's JSON reader accepts."""
+    try:
+        return isinstance(path, str) and Path(path).is_absolute() and b"\0" not in path.encode()
+    except UnicodeEncodeError:
+        return False
 
 
 def unique(pairs):
@@ -59,7 +73,7 @@ class Table:
             key = rom[:12]
             need(isinstance(entry, dict) and set(entry) == ENTRY_FIELDS, f"{key}: unknown or missing field")
             need(entry["field_clock"] == FIELD_CLOCK, f"{key}: field_clock is not {FIELD_CLOCK}")
-            need(isinstance(entry["path"], str) and Path(entry["path"]).is_absolute(), f"{key}: path is not absolute")
+            need(usable(entry["path"]), f"{key}: the path is not absolute or cannot name a file")
             need(isinstance(entry["sha256"], str) and HEX64.fullmatch(entry["sha256"]) is not None,
                  f"{key}: sha256 is not a lowercase SHA-256")
             need(type(entry["fields"]) is int and 1 <= entry["fields"] <= MAX_FIELDS, f"{key}: fields")
@@ -78,5 +92,5 @@ class Table:
     def check_script(self, rom: str) -> None:
         """The script file is the one the table names. The probe checks this again on what it plays."""
         entry = self.scripts[rom]
-        found = hashlib.sha256(read_bounded(Path(entry["path"]))).hexdigest()
+        found = hashlib.sha256(read_bounded(Path(entry["path"]), f"script {rom[:12]}")).hexdigest()
         need(found == entry["sha256"], f"{rom[:12]}: the script's SHA-256 is {found}, not the table's")

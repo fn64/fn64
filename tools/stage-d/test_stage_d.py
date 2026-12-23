@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -583,15 +585,17 @@ class SaveManifest(unittest.TestCase):
 
 
 class FieldScripts(unittest.TestCase):
+    # Part of every path here. No refusal, record or result may repeat it.
+    PRIVATE = "private-name"
     IMAGE = b"\x80\x37\x12\x40".ljust(0x1000, b"\1")
     ROM = hashlib.sha256(IMAGE).hexdigest()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name).resolve()
+        self.tmp = Path(tmp.name).resolve() / self.PRIVATE
         self.out = self.tmp / "out"
-        self.out.mkdir()
+        self.out.mkdir(parents=True)
         self.rom = self.tmp / "rom.z64"
         self.rom.write_bytes(self.IMAGE)
         self.script = self.tmp / "rows.json"
@@ -599,14 +603,24 @@ class FieldScripts(unittest.TestCase):
         self.script_id = hashlib.sha256(self.script.read_bytes()).hexdigest()
         self.table = self.write_table("table.json")
         self.table_id = hashlib.sha256(self.table.read_bytes()).hexdigest()
-        (self.out / "selection.json").write_text(json.dumps({"roms": [{"sha256": self.ROM, "path": str(self.rom)}]}))
+        self.select(self.rom)
+
+    def select(self, rom):
+        self.sel = [{"sha256": self.ROM, "path": str(rom)}]
+        (self.out / "selection.json").write_text(json.dumps({"roms": self.sel}))
+
+    def bind(self, table):
+        return stage_d.bind_scripts(self.out, table, self.sel, CRIT)
 
     def entry(self, **change):
         return {"field_clock": "stage-d", "path": str(self.script), "sha256": self.script_id, "fields": N} | change
 
     def write_table(self, name, **change):
+        return self.write_doc(name, {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(**change)}})
+
+    def write_doc(self, name, doc):
         path = self.tmp / name
-        path.write_text(json.dumps({"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(**change)}}))
+        path.write_text(json.dumps(doc))
         return path
 
     def binding(self, **change):
@@ -617,7 +631,9 @@ class FieldScripts(unittest.TestCase):
         return record | {"rom_sha256": self.ROM, "field_script": self.binding(**change)}
 
     def put(self, *records):
-        for role, record in zip(("driven", "control", "probe"), records):
+        for role, record in zip(stage_d.ROLES, records):
+            if record is None:
+                continue
             root = self.out / "runs" / self.ROM[:12] / role
             root.mkdir(parents=True, exist_ok=True)
             (root / "run.json").write_text(json.dumps(record))
@@ -634,14 +650,16 @@ class FieldScripts(unittest.TestCase):
 
     def refuse_run(self, *argv):
         with mock.patch.object(stage_d, "rom_pipeline", side_effect=AssertionError("dispatched")) as pipeline, \
-                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), self.assertRaises(SystemExit) as why:
+                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), self.assertRaises(SystemExit) as why, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
             self.main("run", *argv)
         pipeline.assert_not_called()
-        return str(why.exception)
+        self.assertNotIn(self.PRIVATE, f"{why.exception}{err.getvalue()}")
+        return f"{why.exception}{err.getvalue()}"
 
     def test_a_full_scripted_d2_stays_out_of_the_generic_score(self):
         roles = Verdicts().full_play()
-        stage_d.bind_scripts(self.out, self.table)
+        self.bind(self.table)
         self.put(*(self.scripted(r) for r in roles))
         self.main("analyze")
         self.assertEqual(self.files(), {"field-scripts.json", "script-verdicts.json", "script-summary.json"})
@@ -665,7 +683,7 @@ class FieldScripts(unittest.TestCase):
     def test_a_harness_failure_is_never_a_result(self):
         driven, control, probe = (self.scripted(r) for r in Verdicts().full_play())
         failed = {"schema": stage_d.RUN_SCHEMA, "crash": None, "harness_failure": "why"}
-        stage_d.bind_scripts(self.out, self.table)
+        self.bind(self.table)
         for records in ((self.scripted(failed),), (failed,), (driven, control, self.scripted(failed)),
                         (driven, self.scripted(failed), probe)):
             with self.subTest(records=len(records)):
@@ -682,13 +700,24 @@ class FieldScripts(unittest.TestCase):
         stage_d.replay(CRIT, lambda role, *_: asked.append(role) or failed)
         self.assertEqual(asked, ["driven"])
 
-    def capture(self, rc, **given):
-        args = argparse.Namespace(policy=Path("p.toml"), cap_secs=5, nice=10, ffmpeg=None, diag_census=False,
-                                  run_slot=["sh", "-c", f"echo why >&2; exit {rc}"], **given)
+    def capture(self, end, *, cap_secs=5, **given):
+        """The command `capture` launched and its record, from a probe that names a private path on
+        stderr and then runs `end`. An exit code stands for itself."""
+        end = f"exit {end}" if isinstance(end, int) else end
+        args = argparse.Namespace(policy=Path("p.toml"), cap_secs=cap_secs, nice=10, ffmpeg=None, diag_census=False,
+                                  run_slot=["sh", "-c", f"echo /{self.PRIVATE}/x >&2; echo why >&2; {end}"], **given)
+        out = Path(tempfile.mkdtemp(dir=self.tmp))
         with mock.patch.object(stage_d.subprocess, "Popen", wraps=stage_d.subprocess.Popen) as popen:
-            run = stage_d.capture(args, stage_d.Gate(1, 1e9), Path("rom.z64"), self.out / f"{rc}-{len(given)}", 1.0,
-                                  None, False)
+            run = stage_d.capture(args, stage_d.Gate(1, 1e9), Path("rom.z64"), out, 1.0, None, False)
+        self.assertEqual(json.loads((out / "run.json").read_text()), run)
         return popen.call_args.args[0], run
+
+    def settled(self, end, **given):
+        """What a scripted capture says of a probe that ended this way."""
+        _, run = self.capture(end, field_scripts=Path("t.json"), **given)
+        self.assertNotIn(self.PRIVATE, json.dumps(run))
+        self.assertFalse(run["crash"] and "harness_failure" in run)
+        return run
 
     def test_the_probe_gets_the_table_instead_of_the_policy(self):
         generic, _ = self.capture(3)
@@ -702,23 +731,115 @@ class FieldScripts(unittest.TestCase):
                          ["--field-scripts", "t.json", "--seconds", "1.0", "--timeout-secs", "5"])
 
     def test_the_probes_refusal_is_a_harness_failure_only_in_a_scripted_run(self):
-        for rc in (stage_d.HARNESS_FAILURE_EXIT, stage_d.UNHOOKED_PANIC_EXIT):
-            _, run = self.capture(rc, field_scripts=Path("t.json"))
-            self.assertEqual(run, {"schema": stage_d.RUN_SCHEMA, "crash": None, "harness_failure": "why"})
+        self.assertEqual(self.settled(stage_d.HARNESS_FAILURE_EXIT),
+                         {"schema": stage_d.RUN_SCHEMA, "crash": None, "harness_failure": "why"})
+        self.assertIn("panicked", self.settled(stage_d.UNHOOKED_PANIC_EXIT)["harness_failure"])
+        for rc in (stage_d.HARNESS_FAILURE_EXIT, stage_d.UNHOOKED_PANIC_EXIT, 143):
             _, run = self.capture(rc)
             self.assertEqual(run["crash"]["location"], f"exit:{rc}")
-        _, run = self.capture(139, field_scripts=Path("t.json"))
-        self.assertEqual(run["crash"]["location"], "exit:139")
+
+    def test_a_probe_stopped_from_outside_is_a_harness_failure_and_a_fault_is_a_crash(self):
+        # As the slot wrapper reports a signal, and as an unwrapped probe does.
+        for name, number in (("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)):
+            for end in (128 + number, f"kill -{name} $$"):
+                with self.subTest(end=end):
+                    self.assertIn("stopped from outside", self.settled(end)["harness_failure"])
+        for end, location in ((139, "exit:139"), ("kill -SEGV $$", "exit:-11"), ("kill -ABRT $$", "exit:-6"),
+                              (134, "exit:134"), (128 + stage_d.signal.SIGBUS, f"exit:{128 + stage_d.signal.SIGBUS}"),
+                              (3, "exit:3"), (4, "exit:4")):
+            with self.subTest(end=end):
+                self.assertEqual(self.settled(end)["crash"]["location"], location)
+        for rc in (0, 1, 2, 255):
+            with self.subTest(rc=rc):
+                self.assertIn("left no record", self.settled(rc)["harness_failure"])
+
+    def test_the_runners_own_wall_limit_is_a_harness_failure(self):
+        with mock.patch.object(stage_d, "RUN_SLOT_WAIT_SECS", 0):
+            run = self.settled("exec sleep 30", cap_secs=0.05)
+            self.assertIn("wall-clock limit", run["harness_failure"])
+            _, generic = self.capture("exec sleep 30", cap_secs=0.05)
+        self.assertEqual(generic, {"schema": stage_d.RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True})
+
+    def test_a_record_from_a_probe_that_was_then_stopped_keeps_only_its_crash(self):
+        done = self.scripted(run(animated(FPS), polls=[0] * FPS))
+        crashed = done | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
+        source = self.tmp / "record.json"
+        # The probe's --out-dir follows its flag in the arguments `sh` gets.
+        write = f'while [ "$1" != --out-dir ]; do shift; done; cat "{source}" > "$2/run.json"; '
+        for record, rc, kept in ((done, 0, True), (done, 139, True), (done, 143, False), (crashed, 143, True)):
+            with self.subTest(rc=rc, crash=record["crash"]):
+                source.write_text(json.dumps(record))
+                got = self.settled(write + f"exit {rc}")
+                if kept:
+                    self.assertEqual(got, record)
+                else:
+                    self.assertEqual(set(got), {"schema", "crash", "harness_failure", "rom_sha256", "field_script"})
+                    self.assertTrue(stage_d.field_script_matches(got, self.binding()))
+        source.write_text(json.dumps(done))
+        with mock.patch.object(stage_d, "RUN_SLOT_WAIT_SECS", 0):
+            self.assertIn("wall-clock limit", self.settled(write + "exec sleep 30", cap_secs=0.1)["harness_failure"])
+
+    def scored(self, *records):
+        """The one row and the summary of these roles; None leaves a role out."""
+        shutil.rmtree(self.out / "runs", ignore_errors=True)
+        self.put(*records)
+        self.main("analyze")
+        self.assertNotIn(self.PRIVATE, (self.out / "script-verdicts.json").read_text())
+        return self.result("script-verdicts.json")[self.ROM], self.result("script-summary.json")
+
+    def test_a_run_without_every_role_it_needs_is_never_scored(self):
+        self.bind(self.table)
+        driven, control, probe = (self.scripted(r) for r in Verdicts().full_play())
+        late_crash = {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": N - 1}}
+        for records, missing in (((), "driven"), ((None, control, probe), "driven"), ((driven,), "control"),
+                                 ((driven, None, probe), "control"), ((driven, control), "probe"),
+                                 ((driven | late_crash, control), "probe")):
+            with self.subTest(missing=missing, given=len(records)):
+                row, summary = self.scored(*records)
+                self.assertEqual(row, {"field_script": self.binding(), "harness_failure": f"the {missing} run is missing"})
+                self.assertEqual(summary["harness_failures"], 1)
+                self.assertEqual(summary["script_assisted"], stage_d.summarize({}))
+
+    def test_roles_that_were_never_needed_are_not_missing(self):
+        self.bind(self.table)
+        driven, control, _ = (self.scripted(r) for r in Verdicts().full_play())
+        crash = {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}
+        early = self.scripted(run(driven["trace"]["frame"][:N // 2], holds=driven["trace"]["holds"], crash=crash))
+        ignored = control | {"trace": control["trace"] | {"frame": driven["trace"]["frame"][:len(control["trace"]["frame"])]}}
+        for records, blocker in ((({"schema": stage_d.RUN_SCHEMA, "crash": crash},), "crash:tools/x/src/y.rs:1"),
+                                 ((early, control), "late_crash:tools/x/src/y.rs:1"),
+                                 ((driven, ignored), "input_ignored"),
+                                 ((self.scripted(run(animated(N))),), "no_delivered_input")):
+            with self.subTest(blocker=blocker):
+                row, summary = self.scored(*records)
+                self.assertEqual(row["verdict"]["blocker"], blocker)
+                self.assertEqual(summary["harness_failures"], 0)
+
+    def test_only_the_host_clock_makes_a_timeout_a_harness_failure(self):
+        self.bind(self.table)
+        roles = [self.scripted(r) for r in Verdicts().full_play()]
+        for index, role in enumerate(stage_d.ROLES):
+            for cap_kind in ("wall", "thread_cpu"):
+                with self.subTest(role=role, cap_kind=cap_kind):
+                    records = list(roles)
+                    records[index] = records[index] | {"timed_out": True, "cap_kind": cap_kind}
+                    row, _ = self.scored(*records)
+                    if cap_kind == "wall":
+                        self.assertEqual(row.get("harness_failure"), f"the {role} run was stopped by the wall clock")
+                    else:
+                        self.assertIn("timeout", row["verdict"]["blocker"])
 
     def test_out_is_bound_to_one_table_or_to_none(self):
-        self.assertIsNone(stage_d.bind_scripts(self.out, None))
+        self.assertIsNone(self.bind(None))
         self.assertEqual(self.files(), set(), "a generic run writes no binding")
-        pin = stage_d.bind_scripts(self.out, self.table)
+        pin = self.bind(self.table)
         self.assertEqual(pin.read_bytes(), self.table.read_bytes())
-        self.assertEqual(stage_d.bind_scripts(self.out, self.table), pin)
-        for other in (None, self.write_table("other.json", path="/elsewhere"), self.tmp / "absent.json"):
-            with self.subTest(other=other), self.assertRaises(SystemExit):
-                stage_d.bind_scripts(self.out, other)
+        self.assertEqual(self.bind(self.table), pin)
+        other = self.tmp / "other.json"
+        other.write_bytes(self.table.read_bytes() + b"\n")  # as valid, but not the same table
+        for other, why in ((None, "holds a"), (other, "bound to another"), (self.tmp / "absent.json", "unreadable")):
+            with self.subTest(why=why), self.assertRaisesRegex(SystemExit, why):
+                self.bind(other)
         self.assertIn("--field-scripts", self.refuse_run())
         manifest = self.tmp / "m.json"
         manifest.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": "a" * 64, "rows": []}))
@@ -736,18 +857,77 @@ class FieldScripts(unittest.TestCase):
         table = str(self.table)
         for extra in (["--policy", "p"], ["--save-manifest", "m"]):
             self.assertIn("replaces the generic player", self.refuse_run("--field-scripts", table, *extra))
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.refuse_run("--field-scripts", table, "--field-scripts", table)
-        self.assertIn("given twice", err.getvalue())
+        self.assertIn("given twice", self.refuse_run("--field-scripts", table, "--field-scripts", table))
         self.assertEqual(self.files(), set())
 
     def test_a_wrong_game_script_or_length_is_refused_before_a_capture(self):
         self.refuse_run("--field-scripts", str(self.write_table("short.json", fields=N - 1)))
-        (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink()
         self.refuse_run("--field-scripts", str(self.write_table("digest.json", sha256="0" * 64)))
-        (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink()
         self.rom.write_bytes(self.IMAGE + b"\0" * 4)
         self.assertIn("no script for ROM", self.refuse_run("--field-scripts", str(self.table)))
+        # Nothing is bound yet, so the corrected table can use the same --out.
+        self.assertEqual(self.files(), set())
+        self.rom.write_bytes(self.IMAGE)
+        self.bind(self.table)
+
+    def test_resume_checks_old_records_before_it_captures(self):
+        self.bind(self.table)
+        generic = run(animated(FPS), polls=[0] * FPS) | {"rom_sha256": self.ROM}
+        for old in (generic, self.scripted(generic, script_sha256="0" * 64)):
+            self.put(old)
+            self.assertIn("other input", self.refuse_run("--field-scripts", str(self.table)))
+
+    def test_no_refusal_names_a_path(self):
+        """`refuse_run` checks the text; every path here holds the private name."""
+        good = json.loads(self.table.read_text())
+        absent, planted = str(self.tmp / "absent.json"), f"/{self.PRIVATE}.json"
+        tables = [self.write_table(f"{i}.json", **change) for i, change in enumerate((
+            {"path": absent}, {"path": str(self.tmp)}, {"path": f"/{self.PRIVATE}\0.json"},
+            {"path": f"/{self.PRIVATE}\ud800.json"}, {"path": f"{self.PRIVATE}.json"}, {"field_clock": planted},
+            {"sha256": planted}, {"fields": planted}, {planted: 1}))]
+        tables += [self.write_doc(f"doc-{i}.json", good | change) for i, change in enumerate((
+            {"schema": planted}, {planted: 1}, {"scripts": {planted: self.entry()}}, {"scripts": {self.ROM: planted}}))]
+        for table in [*tables, absent, self.tmp]:
+            with self.subTest(table=Path(table).name):
+                self.assertIn("--field-scripts: ", self.refuse_run("--field-scripts", str(table)))
+        for rom, why in ((absent, "unreadable"), (self.tmp, "unreadable"), (self.table, "not a ROM"),
+                         (f"/{self.PRIVATE}\0", "null")):
+            with self.subTest(rom=why):
+                self.select(rom)
+                self.assertIn(f"ROM {self.ROM[:12]}", self.refuse_run("--field-scripts", str(self.table)))
+        self.assertEqual(self.files(), set())
+        self.select(self.rom)
+        self.bind(self.table)
+        self.rom.unlink()
+        with self.assertRaises(SystemExit) as why:
+            self.main("analyze")
+        self.assertIn(f"ROM {self.ROM[:12]} is unreadable", str(why.exception))
+        self.assertNotIn(self.PRIVATE, str(why.exception))
+
+    @unittest.skipIf(os.name == "nt", "needs symlinks")
+    def test_a_symlinked_table_or_script_is_refused(self):
+        def link(name, target):
+            (self.tmp / name).symlink_to(target)
+            return self.tmp / name
+        targets = {"file": None, "dangling": self.tmp / "absent", "directory": self.tmp}
+        for name, target in targets.items():
+            with self.subTest(target=name):
+                table = link(f"table-{name}", target or self.table)
+                self.assertIn("table is a symlink", self.refuse_run("--field-scripts", str(table)))
+                script = link(f"script-{name}", target or self.script)
+                table = self.write_table(f"to-{name}.json", path=str(script))
+                self.assertIn(f"script {self.ROM[:12]} is a symlink", self.refuse_run("--field-scripts", str(table)))
+        self.select(link("rom", self.rom))
+        pin = self.bind(self.table)
+        # The bound copy is held to the same rule, and a broken one still marks the directory.
+        for target in (self.table, self.tmp / "absent"):
+            pin.unlink()
+            pin.symlink_to(target)
+            self.refuse_run("--field-scripts", str(self.table))
+            for argv in (("analyze",), ("scoreboard", "--summary-json", "board.json")):
+                with self.subTest(target=target.name, command=argv[0]), self.assertRaises(SystemExit):
+                    self.main(*argv)
+            self.assertIn("holds a --field-scripts run", self.refuse_run())
 
     def test_a_run_captures_with_the_pinned_table(self):
         seen = []
@@ -783,7 +963,7 @@ class FieldScripts(unittest.TestCase):
         good = json.loads(self.table.read_text())
         field_scripts.Table(json.dumps(good).encode())
         entries = [self.entry(**change) for change in (
-            {"field_clock": "k10"}, {"field_clock": "shell"}, {"path": "a.json"}, {"path": 1}, {"sha256": "A" * 64},
+            {"field_clock": "k10"}, {"field_clock": "shell"}, {"path": "a.json"}, {"path": "/a\0"}, {"path": "/\ud800"}, {"path": 1}, {"sha256": "A" * 64},
             {"sha256": None}, {"fields": 0}, {"fields": field_scripts.MAX_FIELDS + 1}, {"fields": True},
             {"fields": float(N)}, {"extra": 1})]
         entries += [{k: v for k, v in self.entry().items() if k != missing} for missing in self.entry()]
@@ -804,9 +984,15 @@ class FieldScripts(unittest.TestCase):
             f.truncate(field_scripts.MAX_FILE_BYTES + 1)
         with mock.patch.object(Path, "open", side_effect=AssertionError("opened")), \
                 self.assertRaises(field_scripts.TableError):
-            field_scripts.read_bounded(huge)
+            field_scripts.read_bounded(huge, "table")
         self.refuse_run("--field-scripts", str(huge))
         self.assertEqual(self.files(), set())
+        with self.assertRaisesRegex(field_scripts.TableError, "not a regular file"):
+            field_scripts.read_bounded(self.tmp, "table")
+        # A file that grows after the check.
+        with mock.patch.object(Path, "lstat", return_value=self.table.lstat()), \
+                self.assertRaisesRegex(field_scripts.TableError, "table is over"):
+            field_scripts.read_bounded(huge, "table")
 
 
 if __name__ == "__main__":

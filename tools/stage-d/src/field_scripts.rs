@@ -11,7 +11,7 @@ use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: &str = "fn64.field-scripts.v1";
@@ -25,44 +25,79 @@ pub const MAX_FILE_BYTES: u64 = 1 << 20;
 /// Ten minutes of 60-field seconds.
 pub const MAX_FIELDS: u64 = 36_000;
 
+/// A file as a refusal names it. Paths and file names are private and can hold a game's title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Table,
+    /// The first 12 digits of its ROM's key.
+    Script(String),
+    Rom,
+}
+
+impl Source {
+    fn script(rom: &str) -> Self {
+        Self::Script(rom[..12].to_string())
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Table => f.write_str("table"),
+            Self::Script(rom) => write!(f, "script {rom}"),
+            Self::Rom => f.write_str("ROM"),
+        }
+    }
+}
+
+/// These reach `run.json` and the logs, so none quotes a value it refuses: a misplaced one could
+/// be a path.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejection {
-    Unreadable(String),
-    NotAFile(PathBuf),
-    TooLarge(PathBuf),
-    Malformed(String),
-    UnknownSchema(String),
-    /// A key or script digest that is not a lowercase SHA-256.
-    Digest(String),
-    FieldClock(String),
-    RelativePath(PathBuf),
-    Length(u64),
+    Unreadable(Source, ErrorKind),
+    NotAFile(Source),
+    TooLarge(Source),
+    Malformed(Source, String),
+    UnknownSchema,
+    RomKey,
+    ScriptDigestForm(Source),
+    FieldClock(Source),
+    ScriptPath(Source),
+    Length(Source, u64),
     Rom(String),
     NoScript { rom: String },
     ScriptDigest { found: String },
     RowCount { declared: u64, found: u64 },
     RunLength { run: u64, script: u64 },
+    Mute { from: u64, run: u64 },
 }
 
 impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable(e) => write!(f, "unreadable: {e}"),
-            Self::NotAFile(path) => write!(f, "{} is not a regular file", path.display()),
-            Self::TooLarge(path) => write!(f, "{} is over {MAX_FILE_BYTES} bytes", path.display()),
-            Self::Malformed(e) => write!(f, "malformed: {e}"),
-            Self::UnknownSchema(s) => write!(f, "unknown schema {s:?}, expected {SCHEMA:?}"),
-            Self::Digest(d) => write!(f, "{d:?} is not a lowercase SHA-256"),
-            Self::FieldClock(c) => write!(f, "field clock {c:?}, expected {FIELD_CLOCK:?}"),
-            Self::RelativePath(path) => write!(f, "script path {} is not absolute", path.display()),
-            Self::Length(n) => write!(f, "{n} fields is outside 1..={MAX_FIELDS}"),
+            Self::Unreadable(source, kind) => write!(f, "{source} is unreadable: {kind}"),
+            Self::NotAFile(source) => write!(f, "{source} is a symlink or not a regular file"),
+            Self::TooLarge(source) => write!(f, "{source} is over {MAX_FILE_BYTES} bytes"),
+            Self::Malformed(source, e) => write!(f, "{source} is malformed: {e}"),
+            Self::UnknownSchema => write!(f, "table: the schema is not {SCHEMA}"),
+            Self::RomKey => write!(f, "table: a key is not a lowercase SHA-256"),
+            Self::ScriptDigestForm(source) => write!(f, "{source}: sha256 is not a lowercase SHA-256"),
+            Self::FieldClock(source) => write!(f, "{source}: the field clock is not {FIELD_CLOCK}"),
+            Self::ScriptPath(source) => write!(f, "{source}: the path is not absolute or has a NUL"),
+            Self::Length(source, n) => write!(f, "{source}: {n} fields is outside 1..={MAX_FIELDS}"),
             Self::Rom(e) => write!(f, "ROM: {e}"),
             Self::NoScript { rom } => write!(f, "the table has no script for ROM {}", &rom[..12]),
             Self::ScriptDigest { found } => write!(f, "the script's SHA-256 is {found}, not the table's"),
             Self::RowCount { declared, found } => write!(f, "the table says {declared} fields, the script has {found}"),
             Self::RunLength { run, script } => write!(f, "a run of {run} fields cannot use a script of {script}"),
+            Self::Mute { from, run } => write!(f, "muting from field {from} is at or past the last of {run} fields"),
         }
     }
+}
+
+/// Where the JSON is wrong. Its own message can quote the value.
+fn position(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
 }
 
 #[derive(Deserialize)]
@@ -109,9 +144,8 @@ fn unique_keys<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Objec
     d.deserialize_map(Unique)
 }
 
-fn check_digest(digest: &str) -> Result<(), Rejection> {
-    let hex = digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    hex.then_some(()).ok_or_else(|| Rejection::Digest(digest.to_string()))
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 struct Table {
@@ -121,39 +155,44 @@ struct Table {
 
 impl Table {
     fn parse(bytes: &[u8]) -> Result<Self, Rejection> {
-        let malformed = |e: serde_json::Error| Rejection::Malformed(e.to_string());
+        let malformed = |e: serde_json::Error| Rejection::Malformed(Source::Table, position(&e));
         // The version decides which fields are known, so it is read first.
         let probe: SchemaProbe = serde_json::from_slice(bytes).map_err(malformed)?;
         if probe.schema != SCHEMA {
-            return Err(Rejection::UnknownSchema(probe.schema));
+            return Err(Rejection::UnknownSchema);
         }
         let document: Document = serde_json::from_slice(bytes).map_err(malformed)?;
         for (rom, Object(entry)) in &document.scripts {
-            check_digest(rom)?;
-            check_digest(&entry.sha256)?;
-            if entry.field_clock != FIELD_CLOCK {
-                return Err(Rejection::FieldClock(entry.field_clock.clone()));
+            if !is_digest(rom) {
+                return Err(Rejection::RomKey);
             }
-            if !entry.path.is_absolute() {
-                return Err(Rejection::RelativePath(entry.path.clone()));
+            let script = Source::script(rom);
+            if !is_digest(&entry.sha256) {
+                return Err(Rejection::ScriptDigestForm(script));
+            }
+            if entry.field_clock != FIELD_CLOCK {
+                return Err(Rejection::FieldClock(script));
+            }
+            if !entry.path.is_absolute() || entry.path.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(Rejection::ScriptPath(script));
             }
             if !(1..=MAX_FIELDS).contains(&entry.fields) {
-                return Err(Rejection::Length(entry.fields));
+                return Err(Rejection::Length(script, entry.fields));
             }
         }
         Ok(Self { sha256: sha256_hex(bytes), scripts: document.scripts })
     }
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, Rejection> {
-    let unreadable = |e: std::io::Error| Rejection::Unreadable(format!("{}: {e}", path.display()));
-    // Opening a FIFO would block, so the type is checked first.
-    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
-        return Err(Rejection::NotAFile(path.to_path_buf()));
+fn read_bounded(path: &Path, source: &Source) -> Result<Vec<u8>, Rejection> {
+    let unreadable = |e: std::io::Error| Rejection::Unreadable(source.clone(), e.kind());
+    // A symlink is not a file here. Opening a FIFO would block, so the type is checked first.
+    if !std::fs::symlink_metadata(path).map_err(unreadable)?.is_file() {
+        return Err(Rejection::NotAFile(source.clone()));
     }
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let len = file.metadata().map_err(unreadable)?.len();
-    read_at_most(file, len).map_err(unreadable)?.ok_or_else(|| Rejection::TooLarge(path.to_path_buf()))
+    read_at_most(file, len).map_err(unreadable)?.ok_or_else(|| Rejection::TooLarge(source.clone()))
 }
 
 /// `None` when over the limit: by `len`, before anything is read, or by a file that then grew.
@@ -195,13 +234,16 @@ pub fn bind(
     run_fields: u64,
     mute_from: Option<u64>,
 ) -> Result<(Binding, Player), Rejection> {
-    let table = Table::parse(&read_bounded(table)?)?;
-    let raw = std::fs::read(rom).map_err(|e| Rejection::Unreadable(format!("{}: {e}", rom.display())))?;
+    let table = Table::parse(&read_bounded(table, &Source::Table)?)?;
+    let raw = std::fs::read(rom).map_err(|e| Rejection::Unreadable(Source::Rom, e.kind()))?;
     let rom = fn64_discover_core::rom::normalize(&raw).map_err(|e| Rejection::Rom(format!("{e:?}")))?;
     let rom = sha256_hex(&rom.bytes);
     let Some(Object(entry)) = table.scripts.get(&rom) else { return Err(Rejection::NoScript { rom }) };
-    let script =
-        FieldScript::parse(&read_bounded(&entry.path)?).map_err(|e| Rejection::Malformed(format!("script: {e}")))?;
+    let source = Source::script(&rom);
+    let script = FieldScript::parse(&read_bounded(&entry.path, &source)?).map_err(|e| {
+        let json = e.get_ref().and_then(|e| e.downcast_ref::<serde_json::Error>());
+        Rejection::Malformed(source, json.map_or_else(|| "it has no rows".to_string(), position))
+    })?;
     if script.sha256() != entry.sha256 {
         return Err(Rejection::ScriptDigest { found: script.sha256().to_string() });
     }
@@ -211,6 +253,9 @@ pub fn bind(
     let fits = if mute_from.is_none() { run_fields == entry.fields } else { run_fields <= entry.fields };
     if !fits {
         return Err(Rejection::RunLength { run: run_fields, script: entry.fields });
+    }
+    if let Some(from) = mute_from.filter(|&from| from >= run_fields.saturating_sub(1)) {
+        return Err(Rejection::Mute { from, run: run_fields });
     }
     let binding = Binding {
         table_sha256: table.sha256,

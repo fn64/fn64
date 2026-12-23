@@ -40,6 +40,7 @@ import save_manifest
 
 HERE = Path(__file__).resolve().parent
 FPS = 60
+ROLES = ("driven", "control", "probe")
 CRITERIA_SCHEMA = "fn64.stage-d.criteria.v1"
 RUN_SCHEMA = "fn64.stage-d.run.v1"
 DEFAULT_OUT = Path.home() / ".local" / "state" / "pm" / "fn64-stage-d" / "sample"
@@ -67,6 +68,12 @@ HARNESS_FAILURE_EXIT = 8
 # A Rust panic before the probe's hook, so before any boot: a probe too old to know
 # the option, for one. Later panics exit 3 or 4.
 UNHOOKED_PANIC_EXIT = 101
+# The probe's panic hook: it wrote a crash record, or tried to.
+PANIC_HOOK_EXITS = (3, 4)
+# What a process raises against itself. Any other signal came from outside it.
+FAULT_SIGNALS = {getattr(signal, name) for name in
+                 ("SIGILL", "SIGTRAP", "SIGABRT", "SIGFPE", "SIGBUS", "SIGSEGV", "SIGSYS") if hasattr(signal, name)}
+WALL_TIMEOUT = "wall_timeout"
 HARNESS_FAILURE = "harness_failure"
 RUN_SLOT_CLI_DEFAULTS = (
     str(Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"),
@@ -515,25 +522,26 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
                 rc = wait_process(proc, cancel, wall_limit)
             except subprocess.TimeoutExpired:
                 stop_capture(proc)
-                rc = "wall_timeout"
+                rc = WALL_TIMEOUT
     finally:
         gate.release()
     if slot and rc == RUN_SLOT_BUSY_EXIT and not record.exists():
         # The pool never admitted the capture: no record, so resume retries it.
         if not getattr(args, "quiet", False):
-            print(f"run pool busy; {out_dir} left for resume", file=sys.stderr, flush=True)
+            print(f"run pool busy; {out_dir.parent.name}/{out_dir.name} left for resume", file=sys.stderr, flush=True)
         return None
     run = load_run(record)
-    if run is None and rc == "wall_timeout":
+    if table is not None:
+        settled = settle_scripted(run, rc, out_dir / "stderr.log")
+        if settled is not run:
+            write_json(record, settled)
+        return settled
+    if run is None and rc == WALL_TIMEOUT:
         run = {"schema": RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True}
         write_json(record, run)
     elif run is None and save_manifest_path is not None and rc == SAVE_REJECTED_EXIT:
         tail = (out_dir / "stderr.log").read_text(errors="replace").strip().splitlines()[-1:]
         run = {"schema": RUN_SCHEMA, "crash": None, SAVE_REJECTED: "".join(tail)}
-        write_json(record, run)
-    elif run is None and table is not None and rc in (HARNESS_FAILURE_EXIT, UNHOOKED_PANIC_EXIT):
-        tail = (out_dir / "stderr.log").read_text(errors="replace").strip().splitlines()[-1:]
-        run = {"schema": RUN_SCHEMA, "crash": None, HARNESS_FAILURE: "".join(tail)}
         write_json(record, run)
     elif run is None:
         # Aborted before the hook could write (e.g. SIGBUS/abort): keep the
@@ -542,6 +550,39 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         run = {"schema": RUN_SCHEMA, "crash": {"location": f"exit:{rc}", "message": " | ".join(tail), "field": None}}
         write_json(record, run)
     return run
+
+
+def signal_of(rc) -> int | None:
+    """The signal that ended a capture: negative without the slot wrapper, 128 + n through it."""
+    if not isinstance(rc, int):
+        return None
+    number = -rc if rc < 0 else rc - 128
+    return number if number in {int(s) for s in signal.valid_signals()} else None
+
+
+def settle_scripted(run: dict | None, rc, stderr: Path) -> dict:
+    """The record a scripted capture leaves. Only the probe's own record or a fault of its own says
+    anything about the game; a probe that was stopped, or never ran, is a harness failure. Quotes no
+    stderr but the probe's refusal, which names no path."""
+    number = signal_of(rc)
+    stopped = rc == WALL_TIMEOUT or (number is not None and number not in FAULT_SIGNALS)
+    if run is not None and (not stopped or run.get("crash") or HARNESS_FAILURE in run):
+        return run
+    if not stopped and (number is not None or rc in PANIC_HOOK_EXITS):
+        return {"schema": RUN_SCHEMA, "crash": {
+            "location": f"exit:{rc}", "message": "the probe left no record; see stderr.log", "field": None}}
+    if rc == WALL_TIMEOUT:
+        why = "the runner stopped the probe at its wall-clock limit"
+    elif stopped:
+        why = f"the probe was stopped from outside (exit {rc})"
+    elif rc == HARNESS_FAILURE_EXIT:
+        why = "".join(stderr.read_text(errors="replace").strip().splitlines()[-1:])
+    elif rc == UNHOOKED_PANIC_EXIT:
+        why = "the probe panicked before it could record anything; see stderr.log"
+    else:
+        why = f"the probe left no record (exit {rc}); see stderr.log"
+    kept = {k: run[k] for k in ("rom_sha256", "field_script") if k in run} if run else {}
+    return {"schema": RUN_SCHEMA, "crash": None, HARNESS_FAILURE: why} | kept
 
 
 def wait_process(proc: subprocess.Popen, cancel: threading.Event | None, timeout: float | None = None) -> int:
@@ -633,33 +674,43 @@ def bind_out(out: Path, manifest: Path | None) -> Path | None:
     return bind_pin(out, SAVE_MANIFEST_PIN, manifest, "--save-manifest", Path.read_bytes, save_manifest.validate)
 
 
-def bind_scripts(out: Path, table: Path | None) -> Path | None:
-    """The same for a field-script table."""
-    return bind_pin(out, FIELD_SCRIPTS_PIN, table, "--field-scripts", field_scripts.read_bounded, field_scripts.Table)
+def bind_scripts(out: Path, table: Path | None, sel: list[dict], crit: dict) -> Path | None:
+    """The same for a field-script table, once it has a usable script for every selected ROM."""
+    def validate(data: bytes) -> None:
+        accepted = field_scripts.Table(data)
+        for script in scripts_of(accepted, sel, crit).values():
+            accepted.check_script(script["input_digest"])
+
+    return bind_pin(out, FIELD_SCRIPTS_PIN, table, "--field-scripts", read_table, validate)
+
+
+def read_table(path: Path) -> bytes:
+    return field_scripts.read_bounded(path, "table")
 
 
 def bind_pin(out: Path, name: str, source: Path | None, flag: str, read, validate) -> Path | None:
     pin = out / name
     what = flag.removeprefix("--").replace("-", " ")
-    pinned = pin.read_bytes() if pin.exists() else None
+    bound = os.path.lexists(pin)
     if source is None:
-        if pinned is not None:
-            raise SystemExit(f"stage_d: {out} holds a {flag} run; use another --out")
+        if bound:
+            raise SystemExit(f"stage_d: this --out holds a {flag} run; use another")
         return None
     try:
         data = read(source)
         validate(data)
+        pinned = read(pin) if bound else None
     except (OSError, save_manifest.SourceError, field_scripts.TableError) as e:
         raise SystemExit(f"stage_d: {flag}: {e}") from None
     if pinned is None:
         if (out / "runs").exists():
-            raise SystemExit(f"stage_d: {out} holds neutral runs; use another --out for {flag}")
+            raise SystemExit(f"stage_d: this --out holds neutral runs; use another for {flag}")
         tmp = pin.with_suffix(".tmp")
         tmp.write_bytes(data)
         os.chmod(tmp, 0o600)
         tmp.replace(pin)
     elif pinned != data:
-        raise SystemExit(f"stage_d: {out} is bound to another {what}; use another --out")
+        raise SystemExit(f"stage_d: this --out is bound to another {what}; use another")
     return pin
 
 
@@ -684,27 +735,38 @@ def check_save_bindings(out: Path, sel: list[dict]) -> str | None:
     return manifest.digest if manifest else None
 
 
-def check_field_scripts(out: Path, sel: list[dict], crit: dict, *, scripts: bool = False) -> dict[str, dict] | None:
+def scripts_of(table: field_scripts.Table, sel: list[dict], crit: dict) -> dict[str, dict]:
+    """The `field_script` that each selected ROM's records must carry."""
+    scripts = {}
+    for e in sel:
+        key = e["sha256"][:12]
+        try:
+            image = save_manifest.normalize_rom(Path(e["path"]).read_bytes())
+        except OSError as error:
+            raise field_scripts.TableError(f"ROM {key} is unreadable: {error.strerror}") from None
+        except ValueError as error:  # not a ROM, or a path no file can have
+            raise field_scripts.TableError(f"ROM {key}: {error}") from None
+        scripts[e["sha256"]] = table.expect(hashlib.sha256(image).hexdigest(), crit["driven_s"] * FPS)
+    return scripts
+
+
+def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dict] | None:
     """Refuse `out` if a record there does not name the script its table, or none, gives its ROM.
-    Returns what each ROM of a scripted directory plays, or None. `scripts` reads the scripts too,
-    before a run starts."""
+    Returns what each ROM of a scripted directory plays, or None."""
     pin = out / FIELD_SCRIPTS_PIN
-    expected: dict[str, dict] = {}
-    try:
-        table = field_scripts.Table(field_scripts.read_bounded(pin)) if pin.exists() else None
-        for e in sel:
-            if table is not None:
-                rom = hashlib.sha256(save_manifest.normalize_rom(Path(e["path"]).read_bytes())).hexdigest()
-                expected[e["sha256"]] = table.expect(rom, crit["driven_s"] * FPS)
-                if scripts:
-                    table.check_script(rom)
-            root = out / "runs" / e["sha256"][:12]
-            records = [r for role in ("driven", "control", "probe") if (r := load_run(root / role / "run.json"))]
-            if not all(field_script_matches(r, expected.get(e["sha256"])) for r in records):
-                raise SystemExit(f"stage_d: {root}: a record was made with other input")
-    except (OSError, save_manifest.SourceError, field_scripts.TableError) as e:
-        raise SystemExit(f"stage_d: cannot check field scripts: {e}") from None
-    return None if table is None else expected
+    scripts = None
+    if os.path.lexists(pin):
+        try:
+            scripts = scripts_of(field_scripts.Table(read_table(pin)), sel, crit)
+        except field_scripts.TableError as e:
+            raise SystemExit(f"stage_d: cannot check field scripts: {e}") from None
+    for e in sel:
+        key = e["sha256"][:12]
+        expected = None if scripts is None else scripts[e["sha256"]]
+        records = [r for role in ROLES if (r := load_run(out / "runs" / key / role / "run.json"))]
+        if not all(field_script_matches(r, expected) for r in records):
+            raise SystemExit(f"stage_d: runs/{key}: a record was made with other input")
+    return scripts
 
 
 def cmd_run(args) -> None:
@@ -715,12 +777,12 @@ def cmd_run(args) -> None:
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     # Both pins are checked before either is written.
     if args.field_scripts is None:
-        bind_scripts(args.out, None)
+        bind_scripts(args.out, None, sel, crit)
         args.save_manifest = bind_out(args.out, args.save_manifest)
     else:
         bind_out(args.out, None)
-        args.field_scripts = bind_scripts(args.out, args.field_scripts)
-        check_field_scripts(args.out, sel, crit, scripts=True)
+        args.field_scripts = bind_scripts(args.out, args.field_scripts, sel, crit)
+        check_field_scripts(args.out, sel, crit)
     if args.save_manifest is not None:
         check_save_bindings(args.out, sel)
     gate = Gate(args.max_parallel, args.load_ceiling)
@@ -772,14 +834,30 @@ def timing_check(run_dirs: list[Path], out: Path) -> dict:
             "failing_roms_by_invariant": dict(sorted(failing.items()))}
 
 
+def unfinished(records: dict[str, dict | None], crit: dict) -> str | None:
+    """Why these records cannot be scored: a role was stopped by the host's clock, or `run` would
+    have captured one that is not there. A probe on the CPU clock times out by its own work."""
+    for role, record in records.items():
+        if record and record.get("timed_out") and record.get("cap_kind") != "thread_cpu":
+            return f"the {role} run was stopped by the wall clock"
+    asked = []
+    replay(crit, lambda role, *_: asked.append(role) or records[role])
+    missing = [role for role in asked if records[role] is None]
+    return f"the {missing[0]} run is missing" if missing else None
+
+
 def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, dict]) -> None:
     """The unchanged verdict on scripted runs, under names and a shape no reader of the generic
-    score accepts. A harness failure gets no verdict and is counted apart."""
+    score accepts. A harness failure, or a run without all its records, gets no verdict and is
+    counted apart."""
     rows = {}
     for e in sel:
         root = out / "runs" / e["sha256"][:12]
-        records = [load_run(root / role / "run.json") for role in ("driven", "control", "probe")]
+        roles = {role: load_run(root / role / "run.json") for role in ROLES}
+        records = list(roles.values())
         failure = harness_failure(records)
+        if failure is None:
+            failure = unfinished(roles, crit)
         rows[e["sha256"]] = {"field_script": scripts[e["sha256"]]} | (
             {HARNESS_FAILURE: failure} if failure is not None else {"verdict": verdict(*records, crit)})
     write_json(out / "script-verdicts.json", rows)
@@ -825,7 +903,7 @@ def cmd_analyze(args) -> None:
 def cmd_scoreboard(args) -> None:
     """Read-modify-write only the Stage D fields of the shared scoreboard."""
     for pin, flag in ((SAVE_MANIFEST_PIN, "--save-manifest"), (FIELD_SCRIPTS_PIN, "--field-scripts")):
-        if (args.out / pin).exists():
+        if os.path.lexists(args.out / pin):
             raise SystemExit(f"stage_d: the scoreboard takes neutral runs only, not a {flag} run")
     summary = json.loads((args.out / "summary.json").read_text())
     path = Path(args.summary_json)

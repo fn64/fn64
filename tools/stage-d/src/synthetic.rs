@@ -16,6 +16,8 @@ const VI_COUNT: u32 = 0x8011_0000;
 const PIF_BLOCK: u32 = 0x0012_0000;
 const FRAMEBUFFER: u32 = 0x0020_0000;
 const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
+/// Set, the child boots another image than the one its script was bound to.
+const CHILD_SWAPS_ROM: &str = "STAGE_D_SYNTHETIC_CHILD_SWAPS_ROM";
 
 const ZERO: u32 = 0;
 const T0: u32 = 8;
@@ -147,7 +149,10 @@ fn synthetic_child() {
     let Ok(args) = std::env::var(CHILD_ARGS) else { return };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     run(parse_args(args), |args, options| {
-        let rom = std::fs::read(&args.rom).unwrap();
+        let mut rom = std::fs::read(&args.rom).unwrap();
+        if std::env::var_os(CHILD_SWAPS_ROM).is_some() {
+            rom[0x3f] ^= 1;
+        }
         let prepared = fn64_session::PreparedRom::from_boot_bank_for_test(
             rom, ROM_START, ROM_START + BANK_LEN, ENTRY, fn64_session::DiscoverOptions::default(),
         );
@@ -188,6 +193,16 @@ impl Lab {
 
     /// Exit code, `run.json` if there is one, and stderr.
     fn probe(&self, out: &str, fields: usize, extra: &[&str]) -> (i32, Option<Value>, String) {
+        self.probe_with(out, fields, extra, &[])
+    }
+
+    fn probe_with(
+        &self,
+        out: &str,
+        fields: usize,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> (i32, Option<Value>, String) {
         let seconds = (fields as f64 / driver::FIELDS_PER_SECOND as f64).to_string();
         let mut args = vec!["--rom".to_string(), self.at("rom.z64"), "--out-dir".into(), self.at(out)];
         args.extend(["--seconds".to_string(), seconds]);
@@ -196,6 +211,7 @@ impl Lab {
             .args(["--ignored", "--exact", "--nocapture", "synthetic::synthetic_child"])
             .env(CHILD_ARGS, serde_json::to_string(&args).unwrap())
             .env("RUST_MIN_STACK", (64 << 20).to_string())
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         let record = std::fs::read(self.dir.join(out).join("run.json")).ok();
@@ -352,7 +368,36 @@ fn a_refused_script_leaves_no_output_directory() {
     let (code, record, stderr) = lab.probe("out", 60, &["--field-scripts", &table]);
     assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
     assert!(stderr.contains("field-scripts refused: the table has no script"), "{stderr}");
+    assert!(!stderr.contains(lab.dir.to_str().unwrap()) && !stderr.contains("rom.z64"), "{stderr}");
     assert!(record.is_none() && !lab.dir.join("out").exists());
+}
+
+#[test]
+fn a_rom_that_changed_after_its_script_was_bound_is_refused() {
+    let lab = Lab::new("swapped");
+    let table = lab.table("t", &rows(60, &[]));
+    let (code, record, stderr) = lab.probe_with(
+        "out",
+        60,
+        &["--field-scripts", &table, "--rcp-trace", "0:1"],
+        &[(CHILD_SWAPS_ROM, "1")],
+    );
+    assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
+    assert!(stderr.contains("field-scripts refused: the ROM changed after its script was bound"), "{stderr}");
+    assert!(record.is_none());
+    // The trace is never opened over an old one, so a refusal must not leave one behind.
+    assert!(!lab.dir.join("out/rcp-trace.log").exists());
+}
+
+#[test]
+fn a_run_cut_off_by_its_time_limit_has_no_final_state() {
+    let lab = Lab::new("cut-off");
+    let table = lab.table("t", &rows(60, &[]));
+    let (code, record, stderr) = lab.probe("out", 60, &["--field-scripts", &table, "--timeout-secs", "0"]);
+    assert_eq!(code, 0, "{stderr}");
+    let record = record.expect("run.json");
+    assert_eq!((&record["timed_out"], &record["crash"]), (&json!(true), &Value::Null));
+    assert!(record["field_script"].is_object() && record.get("final_state").is_none(), "{record}");
 }
 
 #[test]
@@ -363,12 +408,18 @@ fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
 
     let changing: Vec<Row> = (0..120).map(|field| (field, 0, 0)).collect();
     let table = lab.table("changing", &changing);
-    let (code, record, stderr) = lab.probe("changing", 120, &["--field-scripts", &table]);
+    let (code, record, stderr) =
+        lab.probe("changing", 120, &["--field-scripts", &table, "--rcp-trace", "0:120"]);
     assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
     let record = record.expect("run.json");
     let keys: Vec<&String> = record.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["crash", "field_script", "harness_failure", "rom_sha256", "schema"], "no trace to score");
     assert_eq!(record["crash"], Value::Null);
-    assert!(record["harness_failure"].as_str().unwrap().contains("whose scripted pad differs"), "{record}");
+    let failure = record["harness_failure"].as_str().unwrap();
+    assert!(failure.contains("whose scripted pad differs"), "{record}");
+    // The pump that failed is the one worth tracing.
+    let field = failure.strip_prefix("one pump from field ").and_then(|rest| rest.split(' ').next()).unwrap();
+    let trace = std::fs::read_to_string(lab.dir.join("changing/rcp-trace.log")).unwrap();
+    assert!(trace.contains(&format!("\npump={field} ")), "no history of field {field}");
     assert_eq!(record["field_script"]["input_digest"], record["rom_sha256"]);
 }
