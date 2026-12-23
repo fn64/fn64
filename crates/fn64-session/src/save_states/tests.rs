@@ -1384,3 +1384,185 @@ fn entries_at_the_highest_number_are_renumbered_in_order() {
         assert_eq!(std::fs::read_dir(dir).expect("dir").count(), 5);
     });
 }
+
+thread_local! {
+    static BEFORE_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called where the ring has decided that one file makes another unnecessary
+/// and is about to remove it.
+pub(super) fn run_before_removal() {
+    if let Some(change) = BEFORE_REMOVAL.take() {
+        change();
+    }
+}
+
+/// What another program does to a file: replace it whole, not write into it.
+fn replace_before_removal(path: PathBuf, bytes: Vec<u8>) {
+    BEFORE_REMOVAL.set(Some(Box::new(move || {
+        write_atomically(&path, &bytes).expect("replace file");
+    })));
+}
+
+fn assert_removal_was_reached() {
+    assert!(BEFORE_REMOVAL.take().is_none(), "nothing was replaced");
+}
+
+fn save_of(payload: &[u8]) -> [u8; 8] {
+    let state = LoadableState::decode(payload).expect("decode");
+    state.cartridge_save().expect("cartridge save")[..8]
+        .try_into()
+        .expect("eight bytes")
+}
+
+/// The in-game saves both stacks offer, undo first, each oldest first.
+fn offered_saves(ring: &UndoRing) -> [Vec<[u8; 8]>; 2] {
+    let read = |bytes: Result<Vec<u8>, StateFileError>| save_of(&bytes.expect("offered entry"));
+    [
+        ring.entries()
+            .map(|held| read(ring.read_seq(held.seq)))
+            .collect(),
+        ring.redo_entries()
+            .map(|held| read(ring.read_redo_seq(held.seq)))
+            .collect(),
+    ]
+}
+
+/// A Load moves undone states with a link and a later removal. A program that
+/// replaces either name in between must not cost the state or its own file.
+#[test]
+fn a_file_replaced_during_a_move_costs_neither_the_state_nor_the_new_file() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let [first, undone, newest] = [1, 2, 3].map(|n| next_state_with_save([n; 8]));
+        let foreign = b"not a state".to_vec();
+        for replace_old_name in [true, false] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let dir = root.path().join("undo");
+            let seed = UndoRing::new(dir.clone(), ROM);
+            let file = |state: &[u8]| encode_file_with_meta(ROM, &SlotMeta::default(), state);
+            write_atomically(&seed.path_for(1), &file(&first)).expect("undo entry");
+            write_atomically(&seed.redo_path_for(2), &file(&undone)).expect("redo entry");
+            let mut ring = UndoRing::open(dir.clone(), ROM);
+            let (old, new) = (ring.redo_path_for(2), ring.path_for(3));
+            let replaced = if replace_old_name { &old } else { &new };
+            replace_before_removal(replaced.clone(), foreign.clone());
+            ring.push(SlotMeta::default(), &newest).expect("push");
+            assert_removal_was_reached();
+
+            assert_eq!(std::fs::read(replaced).expect("foreign file"), foreign);
+            let expected = if replace_old_name {
+                [vec![[1; 8], [2; 8], [3; 8]], vec![]]
+            } else {
+                [vec![[1; 8], [3; 8]], vec![[2; 8]]]
+            };
+            assert_eq!(offered_saves(&ring), expected);
+            assert_eq!(offered_saves(&UndoRing::open(dir, ROM)), expected);
+        }
+    });
+}
+
+/// The same while entries get lower numbers.
+#[test]
+fn a_file_replaced_during_renumbering_costs_neither_the_state_nor_the_new_file() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let [first, second] = [1, 2].map(|n| next_state_with_save([n; 8]));
+        let highest = u64::MAX / 2;
+        for replace_old_name in [true, false] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let dir = root.path().join("undo");
+            let seed = UndoRing::new(dir.clone(), ROM);
+            let file = encode_file_with_meta(ROM, &SlotMeta::default(), &first);
+            write_atomically(&seed.path_for(highest), &file).expect("entry");
+            let mut ring = UndoRing::open(dir.clone(), ROM);
+            let replaced = ring.path_for(if replace_old_name { highest } else { 1 });
+            replace_before_removal(replaced.clone(), b"not a state".to_vec());
+            // Without the low number there is no room above the highest one.
+            let pushed = ring.push(SlotMeta::default(), &second);
+            assert_removal_was_reached();
+            assert_eq!(pushed.is_ok(), replace_old_name);
+            assert_eq!(
+                std::fs::read(replaced).expect("foreign file"),
+                b"not a state"
+            );
+            for ring in [ring, UndoRing::open(dir, ROM)] {
+                assert!(offered_saves(&ring)[0].contains(&[1; 8]));
+            }
+        }
+    });
+}
+
+/// An older entry stays if the copy that made it redundant changes after the
+/// two were compared, and a file that takes the older one's name stays too.
+#[test]
+fn a_file_replaced_during_trimming_deletes_nothing() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let mut saves: Vec<[u8; 8]> = (1..=9).map(|n| [n; 8]).collect();
+        saves[8] = saves[0];
+        let states: Vec<Vec<u8>> = saves
+            .iter()
+            .map(|save| next_state_with_save(*save))
+            .collect();
+        let other = next_state_with_save([99; 8]);
+        let other = encode_file_with_meta(ROM, &SlotMeta::default(), &other);
+        for replaced in [1, 9] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let dir = root.path().join("undo");
+            let mut ring = UndoRing::new(dir.clone(), ROM);
+            for state in &states[..8] {
+                ring.push(SlotMeta::default(), state).expect("push");
+            }
+            replace_before_removal(ring.path_for(replaced), other.clone());
+            ring.push(SlotMeta::default(), &states[8]).expect("ninth");
+            assert_removal_was_reached();
+            let mut expected = saves.clone();
+            expected[replaced as usize - 1] = [99; 8];
+            assert_eq!(offered_saves(&ring)[0], expected);
+            assert_eq!(offered_saves(&UndoRing::open(dir, ROM))[0], expected);
+        }
+    });
+}
+
+/// While a load runs its backup, another program changes the entry the load
+/// just published for the live session. The file stays and nothing loads.
+#[test]
+fn a_changed_safety_entry_stops_the_load_and_is_not_removed() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let target = next_state_with_save([1; 8]);
+        let other = next_state_with_save([77; 8]);
+        let other = encode_file_with_meta(ROM, &SlotMeta::default(), &other);
+        write_eeprom_block([2; 8]);
+        run_field();
+        let live = capture_session().expect("live");
+        for (bytes, backup_fails) in [
+            (other.clone(), false),
+            (other, true),
+            (b"unreadable".to_vec(), false),
+            (b"unreadable".to_vec(), true),
+        ] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+            let entry = ring.path_for(1);
+            let target = LoadableState::decode(&target).expect("decode");
+            let refused = ring.load_with_undo(target, SlotMeta::default(), |_| {
+                write_atomically(&entry, &bytes)?;
+                if backup_fails {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                Ok(())
+            });
+            let refused = refused.expect_err("nothing may load").to_string();
+            assert!(
+                refused.contains(if backup_fails { "disk full" } else { "changed" }),
+                "{refused}"
+            );
+            assert_eq!(std::fs::read(&entry).expect("foreign file"), bytes);
+            assert_eq!(capture_session().expect("live"), live);
+            assert!(ring.is_empty());
+        }
+    });
+}

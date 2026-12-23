@@ -1932,16 +1932,37 @@ mod game {
                 );
             }
 
+            // Taken before the Controller Pak: on Windows it waits for the process
+            // this one replaces, which holds both.
+            #[cfg(not(fn64_game_linked))]
+            let states_lock = if knobs.netplay.is_some() {
+                Err("Save states are disabled during netplay.".to_owned())
+            } else {
+                fn64_session::save_states::StatesLock::acquire(&profile_paths.states_dir())
+                    .map_err(|error| crate::save_states::locked_out(&error))
+            };
+
+            let mut pak_in_use = false;
             let (controller_pak_file, controller_pak) = match (enable_controller_pak, capture) {
                 (true, false) => {
-                    let (file, pak) = crate::save_file::ControllerPakFile::open(
+                    let opened = crate::save_file::open_controller_pak_unless_in_use(
                         profile_paths.saves_dir(),
                         identity.id(),
                     )
                     .unwrap_or_else(|err| {
                         panic!("fn64-shell: could not open Controller Pak: {err}")
                     });
-                    (Some(std::rc::Rc::new(file)), Some(pak))
+                    if let Some((file, pak)) = opened {
+                        (Some(std::rc::Rc::new(file)), Some(pak))
+                    } else {
+                        assert!(
+                            knobs.netplay.is_none(),
+                            "fn64-shell: another copy of fn64 is using the Controller Pak this \
+                             match needs"
+                        );
+                        pak_in_use = true;
+                        (None, None)
+                    }
                 }
                 (true, true) => (None, Some(fn64_runtime::ControllerPak::new())),
                 (false, _) => (None, None),
@@ -1971,22 +1992,42 @@ mod game {
                 })
             });
             #[cfg(not(fn64_game_linked))]
-            let save_states = knobs.netplay.is_none().then(|| {
-                let digest = crate::netplay::parse_hex(identity.id())
-                    .expect("a game identity is its ROM's SHA-256");
-                let save = crate::save_file::save_path_for_sha(
-                    profile_paths.saves_dir(),
-                    identity.id(),
-                );
-                crate::save_states::SaveStates::new(
-                    fn64_session::save_states::StateSlots::new(&profile_paths.states_dir(), digest),
-                    save,
-                    controller_pak_file
+            let (save_states, save_state_board) = match states_lock {
+                Ok(lock) => {
+                    let digest = crate::netplay::parse_hex(identity.id())
+                        .expect("a game identity is its ROM's SHA-256");
+                    let save = crate::save_file::save_path_for_sha(
+                        profile_paths.saves_dir(),
+                        identity.id(),
+                    );
+                    let pak = controller_pak_file
                         .as_ref()
                         .map(std::rc::Rc::downgrade)
-                        .unwrap_or_default(),
-                )
-            });
+                        .unwrap_or_default();
+                    let states = crate::save_states::SaveStates::open(lock, digest, save, pak);
+                    let board = states.board();
+                    (Some(states), board)
+                }
+                Err(reason) => {
+                    let board = crate::save_states::SaveStateBoard::unavailable(reason.clone());
+                    if knobs.netplay.is_none() {
+                        board.post(reason, true);
+                    }
+                    (None, board)
+                }
+            };
+            #[cfg(fn64_game_linked)]
+            let save_state_board = crate::save_states::SaveStateBoard::unavailable(
+                "Save states are only available in Instant Play (linked native builds keep guest stacks in native code).",
+            );
+            if pak_in_use {
+                save_state_board.post(
+                    "Another copy of fn64 is using this game's Controller Pak, so this one plays \
+                     without it."
+                        .to_owned(),
+                    true,
+                );
+            }
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]
             // SAFETY: `rdram` is owned by the returned Shell, which lives
@@ -2173,19 +2214,7 @@ mod game {
                 in_flight_field: None,
                 boot_held_advance: None,
                 netplay_was_stalled: knobs.netplay.is_some(),
-                #[cfg(not(fn64_game_linked))]
-                save_state_board: save_states
-                    .as_ref()
-                    .map(crate::save_states::SaveStates::board)
-                    .unwrap_or_else(|| {
-                        crate::save_states::SaveStateBoard::unavailable(
-                            "Save states are disabled during netplay.",
-                        )
-                    }),
-                #[cfg(fn64_game_linked)]
-                save_state_board: crate::save_states::SaveStateBoard::unavailable(
-                    "Save states are only available in Instant Play (linked native builds keep guest stacks in native code).",
-                ),
+                save_state_board,
                 #[cfg(not(fn64_game_linked))]
                 save_states,
                 stall_fade: Default::default(),
@@ -4031,11 +4060,7 @@ mod game {
             }
             #[cfg(fn64_game_linked)]
             let _ = thumbnail;
-            self.save_state_board.finish_transition();
-            self.save_state_board.post(
-                "Couldn't undo load: this session has no save states".to_owned(),
-                true,
-            );
+            self.save_state_board.refuse("undo load");
             self.invalidate_present_cache();
         }
 
@@ -4050,23 +4075,13 @@ mod game {
             }
             #[cfg(fn64_game_linked)]
             let _ = thumbnail;
-            self.save_state_board.finish_transition();
-            self.save_state_board.post(
-                "Couldn't redo load: this session has no save states".to_owned(),
-                true,
-            );
+            self.save_state_board.refuse("redo load");
             self.invalidate_present_cache();
         }
 
         fn refuse_save_state(&mut self, verb: &str, slot: fn64_ui::couch::StateSlot) {
-            self.save_state_board.finish_transition();
-            self.save_state_board.post(
-                format!(
-                    "Couldn't {verb} {}: this session has no save states",
-                    crate::save_states::slot_name(slot)
-                ),
-                true,
-            );
+            self.save_state_board
+                .refuse(&format!("{verb} {}", crate::save_states::slot_name(slot)));
             self.invalidate_present_cache();
         }
 

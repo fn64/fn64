@@ -32,6 +32,12 @@
 //!
 //! No step replaces a file. New names are published with [`files::write_new`]
 //! and [`files::link_new`], which fail if the name is taken.
+//!
+//! **Other writers.** The owner holds a [`super::StatesLock`], so no other fn64
+//! writes here. Against any other program every removal first hashes both the
+//! file and what makes it unnecessary ([`UndoRing::retire`]), and keeps the file
+//! when either changed. What is left is the instant between that check and the
+//! removal of the name.
 
 use super::meta::{
     decode_file_with_meta, encode_file_with_meta, now_unix_ms, state_checksum,
@@ -241,22 +247,23 @@ struct HistoryEntry {
     stored_by_this_run: Option<[u8; 32]>,
 }
 
+/// A history file and the session bytes it was seen to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeenFile {
+    kind: StackKind,
+    seq: u64,
+    state_checksum: [u8; 32],
+}
+
 /// An uncommitted history file, published before `state.restore()`. If anything
-/// fails before commit, [`Self::cleanup`] removes it so neither stack nor the
-/// directory leaks stray files.
+/// fails before commit, [`UndoRing::withdraw`] removes it so neither stack nor
+/// the directory leaks stray files.
 struct StagedEntry {
     entry: UndoEntry,
-    path: PathBuf,
-    state_checksum: Option<[u8; 32]>,
+    file: SeenFile,
     /// First of the free numbers reserved below `entry.seq`, one for each redo
     /// entry a `Load` moves under it.
     first_reserved_seq: u64,
-}
-
-impl StagedEntry {
-    fn cleanup(self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Undo + Redo history for one ROM, persisted atomically under
@@ -590,11 +597,12 @@ impl UndoRing {
             // `persist` succeeds.
             let not_persisted = save_files.persist(&restored_saves).err();
             self.stack_mut(source).truncate(idx);
-            if not_persisted.is_none()
-                && self
-                    .verify(source, seq)
-                    .is_ok_and(|(_, now)| now == checksum)
-            {
+            let restored = SeenFile {
+                kind: source,
+                seq,
+                state_checksum: checksum,
+            };
+            if not_persisted.is_none() && self.holds(&restored) {
                 let _ = std::fs::remove_file(self.path_for_kind(source, seq));
                 files::sync_dir(&self.directory);
             }
@@ -644,11 +652,13 @@ impl UndoRing {
             let written = self
                 .stage_write(dest, safety_meta, &captured)
                 .map_err(HookError::SafetyStore)?;
-            if let Err(error) = before_apply_backup(state) {
-                written.cleanup();
-                return Err(HookError::BeforeApply(error));
+            let written = staged.insert(written);
+            before_apply_backup(state).map_err(HookError::BeforeApply)?;
+            // Applying the target ends the only other copy of the live saves.
+            if !self.holds(&written.file) {
+                let changed = io::Error::other("another program changed it before the load");
+                return Err(HookError::SafetyStore(changed.into()));
             }
-            staged = Some(written);
             Ok(())
         });
 
@@ -656,7 +666,7 @@ impl UndoRing {
             Ok(()) => Ok(staged.expect("before_apply ran before Ok")),
             Err(error) => {
                 if let Some(staged) = staged {
-                    staged.cleanup();
+                    self.withdraw(&staged);
                 }
                 Err(error.into())
             }
@@ -675,6 +685,7 @@ impl UndoRing {
             StackKind::Redo => 0,
         };
         let bytes = encode_file_with_meta(self.rom_sha256, &meta, payload);
+        let state_checksum = state_checksum(&bytes).expect("a file just encoded has a header");
         loop {
             let first_reserved_seq = self.free_seqs(moved_below + 1)?;
             let seq = first_reserved_seq + moved_below;
@@ -686,8 +697,11 @@ impl UndoRing {
                     written?;
                     return Ok(StagedEntry {
                         entry: UndoEntry { seq, meta },
-                        path,
-                        state_checksum: state_checksum(&bytes),
+                        file: SeenFile {
+                            kind,
+                            seq,
+                            state_checksum,
+                        },
                         first_reserved_seq,
                     });
                 }
@@ -715,71 +729,102 @@ impl UndoRing {
     }
 
     /// If an entry's number leaves no room above it, give every entry the
-    /// lowest free number that keeps the order. Entries only move down, oldest
-    /// first, so a stop part way leaves the order intact too.
+    /// lowest free number that keeps the order. A stop part way loses no entry,
+    /// but some then have both their old and new number, so the next run offers
+    /// those steps twice.
     fn renumber_if_needed(&mut self) {
         if self.next_seq <= RENUMBER_ABOVE {
             return;
         }
-        let mut all: Vec<(u64, StackKind)> = Vec::new();
+        let mut all: Vec<SeenFile> = Vec::new();
         for kind in [StackKind::Undo, StackKind::Redo] {
             for idx in (0..self.stack(kind).len()).rev() {
-                if self.usable_now(kind, idx).is_some() {
-                    all.push((self.stack(kind)[idx].entry.seq, kind));
+                if let Some(contents) = self.usable_now(kind, idx) {
+                    let seq = self.stack(kind)[idx].entry.seq;
+                    all.push(SeenFile {
+                        kind,
+                        seq,
+                        state_checksum: contents.state_checksum,
+                    });
                 } else {
                     self.stack_mut(kind).remove(idx);
                 }
             }
         }
-        all.sort_by_key(|(seq, _)| *seq);
-        let mut old_names = Vec::new();
+        all.sort_by_key(|file| file.seq);
+        let mut moves = Vec::new();
         let mut free = 1;
-        for (seq, kind) in all {
-            while free < seq && self.is_taken(free) {
+        for old in all {
+            while free < old.seq && self.is_taken(free) {
                 free += 1;
             }
-            if free < seq && self.link_entry((kind, seq), (kind, free), &mut old_names) {
-                let held = self.stack_mut(kind).iter_mut();
-                for held in held.filter(|held| held.entry.seq == seq) {
-                    held.entry.seq = free;
-                }
+            let new = SeenFile { seq: free, ..old };
+            if free < old.seq && self.link(&old, &new) {
+                self.renumber(&old, &new);
+                moves.push((old, new));
                 free += 1;
             } else {
-                free = seq + 1;
+                free = old.seq + 1;
             }
         }
-        self.remove_old_names(&old_names);
+        for (old, new) in self.finish_moves(moves) {
+            self.renumber(&new, &old);
+        }
         self.next_seq = self.highest_seq() + 1;
     }
 
-    /// First half of a rename: give the file its new name and note the old one.
-    /// `false` if the new name is taken or cannot be made; the file then keeps
-    /// only its old one.
-    fn link_entry(
-        &self,
-        from: (StackKind, u64),
-        to: (StackKind, u64),
-        old_names: &mut Vec<PathBuf>,
-    ) -> bool {
-        let from = self.path_for_kind(from.0, from.1);
-        let linked = files::link_new(&from, &self.path_for_kind(to.0, to.1)).is_ok();
-        if linked {
-            old_names.push(from);
+    fn renumber(&mut self, from: &SeenFile, to: &SeenFile) {
+        let mut stack = self.stack_mut(from.kind).iter_mut();
+        if let Some(held) = stack.find(|held| held.entry.seq == from.seq) {
+            held.entry.seq = to.seq;
         }
-        linked
     }
 
-    /// Second half of the renames, once the new names are durable. A stop in
-    /// between leaves a file under both names, never under none.
-    fn remove_old_names(&self, old_names: &[PathBuf]) {
-        if old_names.is_empty() {
-            return;
+    /// First half of a move: give the file its new name. `false` if that name is
+    /// taken or cannot be made; the file then keeps only its old one.
+    fn link(&self, old: &SeenFile, new: &SeenFile) -> bool {
+        let [old, new] = [old, new].map(|file| self.path_for_kind(file.kind, file.seq));
+        files::link_new(&old, &new).is_ok()
+    }
+
+    /// Second half of the moves, once the new names are durable. A stop in
+    /// between leaves a file under both names, never under none. Returns the
+    /// moves whose new name went bad; the entry is still under its old one.
+    fn finish_moves(&self, moves: Vec<(SeenFile, SeenFile)>) -> Vec<(SeenFile, SeenFile)> {
+        if moves.is_empty() {
+            return moves;
         }
         files::sync_dir(&self.directory);
-        for old in old_names {
-            let _ = std::fs::remove_file(old);
-        }
+        let undone = moves
+            .into_iter()
+            .filter(|(old, new)| !self.retire(old, new) && !self.holds(new) && self.holds(old))
+            .collect();
         files::sync_dir(&self.directory);
+        undone
+    }
+
+    /// Delete `file` because `survivor` holds what it held, hashing both first.
+    /// `false`, with the file kept, if either changed since it was seen.
+    fn retire(&self, file: &SeenFile, survivor: &SeenFile) -> bool {
+        #[cfg(test)]
+        super::tests::run_before_removal();
+        self.holds(survivor)
+            && self.holds(file)
+            && std::fs::remove_file(self.path_for_kind(file.kind, file.seq)).is_ok()
+    }
+
+    /// Remove an entry whose step failed, unless its file is no longer the one
+    /// this step published.
+    fn withdraw(&self, staged: &StagedEntry) {
+        if self.holds(&staged.file) {
+            let _ = std::fs::remove_file(self.path_for_kind(staged.file.kind, staged.file.seq));
+        }
+    }
+
+    /// Whether the file holds the same intact session bytes right now.
+    fn holds(&self, file: &SeenFile) -> bool {
+        self.verify(file.kind, file.seq)
+            .is_ok_and(|(_, now)| now == file.state_checksum)
     }
 
     fn commit_load(&mut self, staged: StagedEntry) {
@@ -788,24 +833,44 @@ impl UndoRing {
         // new entry.
         let mut seq = staged.first_reserved_seq;
         let mut not_moved = VecDeque::new();
-        let mut old_names = Vec::new();
+        let mut moves = Vec::new();
         while let Some(top) = self.redo_entries.len().checked_sub(1) {
-            let usable = self.usable_now(StackKind::Redo, top).is_some();
+            let contents = self.usable_now(StackKind::Redo, top);
             let mut undone = self.redo_entries.pop_back().expect("top exists");
-            if !usable {
+            let Some(contents) = contents else {
                 continue;
-            }
-            let from = (StackKind::Redo, undone.entry.seq);
-            if self.link_entry(from, (StackKind::Undo, seq), &mut old_names) {
+            };
+            let old = SeenFile {
+                kind: StackKind::Redo,
+                seq: undone.entry.seq,
+                state_checksum: contents.state_checksum,
+            };
+            let new = SeenFile {
+                kind: StackKind::Undo,
+                seq,
+                ..old
+            };
+            if self.link(&old, &new) {
                 undone.entry.seq = seq;
                 self.undo_entries.push_back(undone);
+                moves.push((old, new));
             } else {
                 not_moved.push_front(undone);
             }
             seq += 1;
         }
+        for (old, new) in self.finish_moves(moves) {
+            let moved = |held: &HistoryEntry| held.entry.seq == new.seq;
+            if let Some(idx) = self.undo_entries.iter().position(moved) {
+                let mut undone = self.undo_entries.remove(idx).expect("position exists");
+                undone.entry.seq = old.seq;
+                not_moved.push_back(undone);
+            }
+        }
+        not_moved
+            .make_contiguous()
+            .sort_by_key(|held| held.entry.seq);
         self.redo_entries = not_moved;
-        self.remove_old_names(&old_names);
         self.push_stored(StackKind::Undo, staged);
     }
 
@@ -814,7 +879,7 @@ impl UndoRing {
         self.stack_mut(kind).push_back(HistoryEntry {
             entry: staged.entry,
             contents: None,
-            stored_by_this_run: staged.state_checksum,
+            stored_by_this_run: Some(staged.file.state_checksum),
         });
         self.trim(kind);
     }
@@ -879,7 +944,7 @@ impl UndoRing {
                 self.stack_mut(kind).remove(idx);
             }
         }
-        let mut duplicates = Vec::new();
+        let mut removed = false;
         let mut reads_left = OLD_ENTRIES_READ_PER_STEP;
         let mut idx = 0;
         while idx < older {
@@ -899,23 +964,29 @@ impl UndoRing {
                 older -= 1;
                 continue;
             };
-            if self.has_copy(kind, idx, known.in_game_saves)
-                && self
-                    .usable_now(kind, idx)
-                    .is_some_and(|now| now.in_game_saves == known.in_game_saves)
+            let duplicate = SeenFile {
+                kind,
+                seq: self.stack(kind)[idx].entry.seq,
+                state_checksum: known.state_checksum,
+            };
+            if self
+                .find_copy(kind, idx, known.in_game_saves)
+                .is_some_and(|copy| self.retire(&duplicate, &copy))
             {
-                let duplicate = self.stack_mut(kind).remove(idx).expect("idx < older");
-                duplicates.push(self.path_for_kind(kind, duplicate.entry.seq));
+                self.stack_mut(kind).remove(idx);
                 older -= 1;
+                removed = true;
             } else {
                 idx += 1;
             }
         }
-        self.remove_old_names(&duplicates);
+        if removed {
+            files::sync_dir(&self.directory);
+        }
     }
 
-    /// Whether another entry this run stored holds `saves` on disk right now.
-    fn has_copy(&mut self, kind: StackKind, idx: usize, saves: [u8; 32]) -> bool {
+    /// Another entry this run stored that holds `saves`.
+    fn find_copy(&mut self, kind: StackKind, idx: usize, saves: [u8; 32]) -> Option<SeenFile> {
         for other_kind in [StackKind::Undo, StackKind::Redo] {
             for other in (0..self.stack(other_kind).len()).rev() {
                 let held = &self.stack(other_kind)[other];
@@ -924,17 +995,23 @@ impl UndoRing {
                     && held
                         .contents
                         .is_none_or(|known| known.in_game_saves == saves);
-                let stored = held.stored_by_this_run;
-                if may_match
-                    && self.usable_now(other_kind, other).is_some_and(|now| {
-                        now.in_game_saves == saves && Some(now.state_checksum) == stored
-                    })
+                let (seq, stored) = (held.entry.seq, held.stored_by_this_run);
+                if !may_match {
+                    continue;
+                }
+                let now = self.usable_now(other_kind, other);
+                if let Some(now) = now
+                    .filter(|now| now.in_game_saves == saves && Some(now.state_checksum) == stored)
                 {
-                    return true;
+                    return Some(SeenFile {
+                        kind: other_kind,
+                        seq,
+                        state_checksum: now.state_checksum,
+                    });
                 }
             }
         }
-        false
+        None
     }
 }
 

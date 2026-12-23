@@ -5,12 +5,14 @@
 //! any of it is decoded, and waits for an instant the session can be saved at.
 
 mod files;
+mod lock;
 mod meta;
 mod undo;
 
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
 pub use files::write_atomically;
+pub use lock::{StatesLock, StatesLockError};
 pub use meta::{
     decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta, SlotThumbnail,
     MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,

@@ -504,8 +504,8 @@ fn entries_from_another_version_are_kept_explained_and_passed_over() {
         assert_eq!(
             snap.history_note.as_deref(),
             Some(
-                "3 Undo/Redo steps from another version of fn64 can't load in this one. \
-                 fn64 keeps them on disk."
+                "3 Undo/Redo steps were made by another version of fn64 and can't load here. \
+                 They're still on disk."
             )
         );
         assert!(!snap.slots[0].as_ref().expect("slot 1").loadable);

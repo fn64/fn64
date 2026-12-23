@@ -161,6 +161,16 @@ impl SaveStateBoard {
         }
     }
 
+    /// Say why `action` cannot run in a session without save states.
+    pub fn refuse(&self, action: &str) {
+        self.finish_transition();
+        let reason = match &self.lock().snapshot.availability {
+            BoardAvailability::Unavailable(reason) => reason.clone(),
+            BoardAvailability::Available => "This session has no save states.".to_owned(),
+        };
+        self.post(format!("Couldn't {action}. {reason}"), true);
+    }
+
     pub fn take_notice(&self) -> Option<Notice> {
         self.lock().notices.pop_front()
     }
@@ -261,7 +271,7 @@ pub fn age(saved_at: SystemTime, now: SystemTime) -> String {
 }
 
 #[cfg(fn64_runtime_rom)]
-pub use session::SaveStates;
+pub use session::{locked_out, SaveStates};
 
 #[cfg(fn64_runtime_rom)]
 mod session {
@@ -269,8 +279,8 @@ mod session {
     use crate::save_file::ControllerPakFile;
     use fn64_session::save_states::{
         capture_session, write_atomically, InGameSaves, LoadableState, SaveBlocker, SaveFiles,
-        SaveStateError, SlotMeta, SlotSummary, StateFileError, StateSlots, UndoOutcome, UndoRing,
-        MASTER_CLOCK_HZ,
+        SaveStateError, SlotMeta, SlotSummary, StateFileError, StateSlots, StatesLock,
+        StatesLockError, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::io;
@@ -290,12 +300,42 @@ mod session {
         board: SaveStateBoard,
         /// Compression and the disk write of the last save.
         writer: Option<(StateSlot, BoardSlot, JoinHandle<Result<(), StateFileError>>)>,
+        /// `None` only in tests, which open one folder several times.
+        _lock: Option<StatesLock>,
+    }
+
+    /// What the player reads when this copy may not write save states.
+    pub fn locked_out(error: &StatesLockError) -> String {
+        const OFF: &str = "Load, Undo, Redo and slot saves are off";
+        match error {
+            StatesLockError::InUse => format!(
+                "Another copy of fn64 is using this profile, so {OFF} in this one. To use them \
+                 here, close the other copy and start this game again."
+            ),
+            StatesLockError::Io(error) => {
+                format!("fn64 couldn't lock its save-state folder, so {OFF}: {error}.")
+            }
+        }
     }
 
     impl SaveStates {
         /// `cartridge_save` and `controller_pak` are the player's save files,
-        /// backed up before a load replaces what they hold.
-        pub fn new(
+        /// backed up before a load replaces what they hold. The lock is held as
+        /// long as the result.
+        pub fn open(
+            lock: StatesLock,
+            rom_sha256: [u8; 32],
+            cartridge_save: PathBuf,
+            controller_pak: Weak<ControllerPakFile>,
+        ) -> Self {
+            let slots = lock.slots(rom_sha256);
+            Self {
+                _lock: Some(lock),
+                ..Self::new(slots, cartridge_save, controller_pak)
+            }
+        }
+
+        fn new(
             slots: StateSlots,
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
@@ -325,6 +365,7 @@ mod session {
                 controller_pak,
                 board,
                 writer: None,
+                _lock: None,
             }
         }
 
@@ -614,13 +655,13 @@ mod session {
     }
 
     fn other_versions_note(count: usize) -> Option<String> {
-        let (steps, them) = match count {
+        let (steps, still) = match count {
             0 => return None,
-            1 => ("1 Undo/Redo step".to_owned(), "it"),
-            _ => (format!("{count} Undo/Redo steps"), "them"),
+            1 => ("1 Undo/Redo step was".to_owned(), "It's"),
+            _ => (format!("{count} Undo/Redo steps were"), "They're"),
         };
         Some(format!(
-            "{steps} from another version of fn64 can't load in this one. fn64 keeps {them} on disk."
+            "{steps} made by another version of fn64 and can't load here. {still} still on disk."
         ))
     }
 
@@ -760,6 +801,8 @@ mod session {
     #[cfg(test)]
     mod tests {
         mod faults;
+        mod lock;
+        mod random;
         mod recovery;
 
         use super::*;
@@ -1454,312 +1497,6 @@ mod session {
                 assert!(states.undo_load(None));
                 assert_eq!(rig.save_on_disk(), (*b"BESTsave", 2));
             });
-        }
-
-        /// One history entry as the app offers it: which exact session, which save.
-        type Offered = (u64, InGameSave);
-
-        fn session_id(payload: &[u8]) -> u64 {
-            use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-            let mut hasher = DefaultHasher::new();
-            payload.hash(&mut hasher);
-            hasher.finish()
-        }
-
-        /// The entries behind the two buttons, oldest first. `read` remembers
-        /// files by name, which no step may ever give to other bytes.
-        fn offered(
-            states: &SaveStates,
-            read: &mut std::collections::BTreeMap<PathBuf, Offered>,
-        ) -> [Vec<Offered>; 2] {
-            let mut entry = |path: PathBuf, payload: &dyn Fn() -> Vec<u8>| {
-                *read.entry(path).or_insert_with(|| {
-                    let payload = payload();
-                    (session_id(&payload), save_in(&payload))
-                })
-            };
-            let ring = &states.undo;
-            let undo = ring.entries().map(|held| held.seq);
-            let redo = ring.redo_entries().map(|held| held.seq);
-            [
-                undo.map(|seq| entry(ring.path_for(seq), &|| ring.read_seq(seq).expect("undo")))
-                    .collect(),
-                redo.map(|seq| {
-                    entry(ring.redo_path_for(seq), &|| {
-                        ring.read_redo_seq(seq).expect("redo")
-                    })
-                })
-                .collect(),
-            ]
-        }
-
-        /// The live session is `target`. A Pak that is mounted stays mounted when
-        /// `target` was captured without one.
-        fn assert_restored(target: Offered, at: &str) {
-            let live = capture_session().expect("live");
-            if target.1 .1 == NO_PAK {
-                assert_eq!(save_in(&live).0, target.1 .0, "{at}");
-            } else {
-                assert_eq!(session_id(&live), target.0, "{at}");
-            }
-        }
-
-        /// `now` is `full` without some entries older than the newest 8, each of
-        /// which held a save another offered entry still holds.
-        fn assert_only_duplicates_dropped(
-            full: &[Offered],
-            now: &[Offered],
-            all: &[Offered],
-            at: &str,
-        ) {
-            // From the newest, so that of equal entries the older one counts as gone.
-            let mut rest = now.iter().rev().peekable();
-            for (index, entry) in full.iter().enumerate().rev() {
-                if rest.next_if_eq(&entry).is_some() {
-                    continue;
-                }
-                assert!(full.len() - index > 8, "{at}: one of the newest 8 is gone");
-                assert!(
-                    all.iter().any(|(_, save)| *save == entry.1),
-                    "{at}: lost {entry:?}"
-                );
-            }
-            assert_eq!(rest.next(), None, "{at}: unexpected entry or order");
-        }
-
-        /// Steps mixing play, in-game saves, Load, Undo, Redo, slot saves and real
-        /// restarts. Only an in-game save may replace an in-game save: every other
-        /// step keeps each one in the save files or in history. With `faults`, some
-        /// restarts turn the Controller Pak off and some stop an Undo half way.
-        fn assert_random_history_never_loses_an_ingame_save(
-            seeds: std::ops::RangeInclusive<u64>,
-            faults: bool,
-        ) {
-            use std::collections::{BTreeMap, BTreeSet};
-            on_shell_session_thread(move || {
-                let mut loads_with_redo = 0;
-                let mut fault_counts = [0; 2];
-                for seed in seeds {
-                    let mut rig = Rig::new(0x60 + seed as u8);
-                    let mut states = rig.open();
-                    let mut pak_on = true;
-                    let mut read = BTreeMap::new();
-                    let mut slots: [Option<Vec<u8>>; 4] = Default::default();
-                    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-                    let mut newest = (*b"FIRSTsav", 0);
-                    let mut written = 0u32;
-                    rig.save_in_game(newest);
-                    let mut kept = BTreeSet::from([newest]);
-                    for step in 0..60 {
-                        rng ^= rng << 13;
-                        rng ^= rng >> 7;
-                        rng ^= rng << 17;
-                        let slot = ((rng >> 40) % 4) as usize;
-                        let op = match (rng >> 20) % 10 {
-                            0 | 1 => "in-game save",
-                            2 | 3 => "load",
-                            4 | 5 => "undo",
-                            6 => "redo",
-                            7 => "slot save",
-                            _ if faults && (rng >> 50) % 3 == 0 => "restart without Pak",
-                            _ if faults && (rng >> 50) % 3 == 1 => "stopped undo",
-                            _ => "restart",
-                        };
-                        let at = format!("seed {seed} step {step} {op}");
-                        let pak_was_on = pak_on;
-                        let [mut undo, mut redo] = offered(&states, &mut read);
-                        let live = capture_session().expect("live");
-                        let displaced = (session_id(&live), save_in(&live));
-                        let mut restarted = false;
-                        match op {
-                            "in-game save" => {
-                                written += 1;
-                                newest.0 = format!("S{seed:02}N{written:04}")
-                                    .as_bytes()
-                                    .try_into()
-                                    .unwrap();
-                                if pak_on {
-                                    newest.1 = (written % 3) as u8;
-                                    rig.save_in_game(newest);
-                                } else {
-                                    write_eeprom(newest.0);
-                                    fn64_abi::flush_save().expect("flush in-game save");
-                                    play(3);
-                                }
-                            }
-                            "load" => {
-                                let loaded = states.load(StateSlot::ALL[slot], None);
-                                assert_eq!(loaded, slots[slot].is_some(), "{at}");
-                                if let Some(target) = &slots[slot] {
-                                    loads_with_redo += usize::from(!redo.is_empty());
-                                    undo.extend(redo.drain(..).rev());
-                                    undo.push(displaced);
-                                    assert_restored((session_id(target), save_in(target)), &at);
-                                }
-                            }
-                            "undo" | "redo" => {
-                                let is_undo = op == "undo";
-                                let done = if is_undo {
-                                    states.undo_load(None)
-                                } else {
-                                    states.redo_load(None)
-                                };
-                                let (from, to) = if is_undo {
-                                    (&mut undo, &mut redo)
-                                } else {
-                                    (&mut redo, &mut undo)
-                                };
-                                assert_eq!(done, !from.is_empty(), "{at}");
-                                if let Some(target) = from.pop() {
-                                    to.push(displaced);
-                                    assert_restored(target, &at);
-                                }
-                            }
-                            "slot save" => {
-                                states.save(StateSlot::ALL[slot], None);
-                                states.finish();
-                                slots[slot] = Some(capture_session().expect("slot state"));
-                            }
-                            _ => {
-                                if op == "stopped undo" && faults::undo_and_stop(&mut states) {
-                                    fault_counts[0] += 1;
-                                    redo.push(displaced);
-                                }
-                                pak_on = op != "restart without Pak";
-                                fault_counts[1] += usize::from(!pak_on);
-                                states = if pak_on {
-                                    rig.restart(states)
-                                } else {
-                                    restart_without_pak(&rig, states)
-                                };
-                                restarted = true;
-                            }
-                        }
-
-                        let [undo_now, redo_now] = offered(&states, &mut read);
-                        let all: Vec<Offered> = undo_now.iter().chain(&redo_now).copied().collect();
-                        if restarted {
-                            // Entries kept because a save had no file come back.
-                            assert_eq!(all.len(), rig.history_files().len(), "{at}");
-                            for (full, now) in [(&undo, &undo_now), (&redo, &redo_now)] {
-                                let mut now = now.iter();
-                                assert!(
-                                    full.iter().all(|entry| now.any(|kept| kept == entry)),
-                                    "{at}"
-                                );
-                            }
-                        } else {
-                            assert_only_duplicates_dropped(&undo, &undo_now, &all, &at);
-                            assert_only_duplicates_dropped(&redo, &redo_now, &all, &at);
-                        }
-                        let snap = states.board().snapshot();
-                        assert_eq!(
-                            (snap.undo_depth, snap.redo_depth),
-                            (undo_now.len(), redo_now.len()),
-                            "{at}"
-                        );
-                        let banner = snap.undo_banner.as_ref();
-                        assert_eq!(
-                            banner.is_some_and(|b| b.can_undo),
-                            !undo_now.is_empty(),
-                            "{at}"
-                        );
-                        assert_eq!(
-                            banner.is_some_and(|b| b.can_redo),
-                            !redo_now.is_empty(),
-                            "{at}"
-                        );
-
-                        let mut now: BTreeSet<InGameSave> = rig
-                            .history_files()
-                            .iter()
-                            .map(|path| match read.get(path) {
-                                Some((_, save)) => *save,
-                                None => rig.history_file_save(path),
-                            })
-                            .collect();
-                        now.insert(rig.save_on_disk());
-                        let cartridges: BTreeSet<_> = now.iter().map(|save| save.0).collect();
-                        let paks: BTreeSet<_> = now.iter().map(|save| save.1).collect();
-                        assert!(
-                            cartridges.contains(&newest.0),
-                            "{at} lost the newest in-game save"
-                        );
-                        if op != "in-game save" {
-                            // Without a Pak a step moves only the cartridge save, so
-                            // the two files no longer hold one pair.
-                            for save in &kept {
-                                let whole = now.contains(save);
-                                let pak_kept = save.1 == NO_PAK
-                                    || (!(pak_was_on && pak_on) && paks.contains(&save.1));
-                                let halves = cartridges.contains(&save.0) && pak_kept;
-                                assert!(whole || halves, "{at} lost {save:?}");
-                            }
-                        }
-                        kept = now;
-                    }
-
-                    // Every entry is reachable with the buttons after one more restart.
-                    states = rig.restart(states);
-                    let mut expected: BTreeSet<InGameSave> = offered(&states, &mut read)
-                        .iter()
-                        .flatten()
-                        .map(|entry| entry.1)
-                        .collect();
-                    let live = || save_in(&capture_session().expect("live"));
-                    expected.insert(live());
-                    let mut reached = BTreeSet::from([live()]);
-                    while states.redo_load(None) {
-                        reached.insert(live());
-                    }
-                    while states.undo_load(None) {
-                        reached.insert(live());
-                    }
-                    for save in expected.difference(&reached) {
-                        let cartridge_reached = reached.iter().any(|other| other.0 == save.0);
-                        assert!(
-                            save.1 == NO_PAK && cartridge_reached,
-                            "seed {seed} never reached {save:?}"
-                        );
-                    }
-                }
-                assert!(loads_with_redo > 0, "no Load ran with undone states");
-                assert!(
-                    !faults || fault_counts.iter().all(|count| *count > 0),
-                    "{fault_counts:?}"
-                );
-                println!("loads with undone states {loads_with_redo}, faults {fault_counts:?}");
-            });
-        }
-
-        #[test]
-        fn random_history_seeds_1_to_4_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(1..=4, false);
-        }
-
-        #[test]
-        fn random_history_with_faults_seeds_1_to_4_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(1..=4, true);
-        }
-
-        #[test]
-        fn random_history_seeds_5_to_8_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(5..=8, false);
-        }
-
-        #[test]
-        fn random_history_with_faults_seeds_5_to_8_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(5..=8, true);
-        }
-
-        #[test]
-        fn random_history_seeds_9_to_12_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(9..=12, false);
-        }
-
-        #[test]
-        fn random_history_with_faults_seeds_9_to_12_never_lose_an_ingame_save() {
-            assert_random_history_never_loses_an_ingame_save(9..=12, true);
         }
     }
 }

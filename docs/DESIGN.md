@@ -1555,9 +1555,11 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
 - **Undo / Redo Load:** before any load applies, `UndoRing` captures the settled
   session (inside `restore_session`'s `before_apply` hook, after pending EEPROM
   writes commit), publishes it as an entry, then runs the existing
-  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak. If
-  safety capture, publishing, backup, or restore fails, the new entry is removed
-  and the session, save files, and history remain untouched. `Undo` moves the
+  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak, and
+  last reads the entry back. If safety capture, publishing, backup, that check or
+  the restore fails, the new entry is removed and the session, save files, and
+  history remain untouched; an entry that no longer holds what this load
+  published is another program's file, and stays. `Undo` moves the
   replaced live state onto the redo stack; `Redo` steps forward symmetrically. A
   `Load` after an `Undo` deletes no redo entry: it renames them onto the undo
   stack just below the state it replaced, the one played last on top. The next
@@ -1577,7 +1579,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   to replace a session with netplay input installed.
 - **History size:** each stack always keeps its newest 8 usable entries. An older
   entry is deleted only when another entry holds the same in-game save, both
-  files are hashed again right before, and this run stored the other one; an
+  files are hashed again right before that one deletion, and this run stored the
+  other one; an
   entry from an earlier run may come from a setup this session cannot restore.
   There is no limit: the history grows by one state file for each distinct
   displaced in-game save, plus duplicates from earlier runs until this run stores
@@ -1586,10 +1589,26 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   exclusively, synced, then published with a hard link (`link` on Unix,
   `CreateHardLinkW` on Windows), which fails if the name is taken; a filesystem
   without hard links gets a synced copy into a file created with `O_EXCL` /
-  `CREATE_NEW`. A rename links the new name, syncs the directory, then removes
-  the old name, so a stop in between leaves both names and never none. A `Load`
-  that finds a name taken leaves that undone state on the redo stack. Directories
-  are synced where the host can; Windows has no such call here.
+  `CREATE_NEW`. A rename links the new name, syncs the directory, hashes both
+  names and then removes the old one, so a stop in between leaves both names and
+  never none. After such a stop the next start offers those steps twice: a
+  stopped renumbering of 3, 4, 5 can read 3, 4, 3, 4, 5. A `Load` that finds a
+  name taken leaves that undone state on the redo stack. Directories are synced
+  where the host can; Windows has no such call here.
+- **One writer per profile:** the app locks `states/profile.lock`
+  (`std::fs::File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it
+  opens slots or history, and holds it until it exits. The operating system
+  releases it however the process ends. A second copy of fn64 on the same
+  profile, whatever game it runs, opens and plays with Load, Undo, Redo and slot
+  saves off; the Saves tab and each refused hotkey say why. If the first copy
+  also holds that game's Controller Pak file, the second one plays without a Pak
+  and says so. If the folder cannot be locked, save states are off too. A match
+  takes no lock.
+- **Other programs:** every deletion of a history file hashes the file, and the
+  one that replaces it, right before; if either changed, nothing is deleted. The
+  instant between that check and the deletion of the name stays open to a program
+  that does not take the lock. That is accepted: closing it needs deletion by
+  open handle, which Unix does not have.
 - **Drawer:** the drawer offers Undo and/or Redo whenever the matching stack has
   entries, including at startup and after a slot save. Duplicate Load, Undo, and
   Redo requests are ignored while one transition is pending.

@@ -22,6 +22,19 @@ pub use fn64_boot_harness::save_file::{save_path_for_sha, ControllerPakFile};
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub(crate) use fn64_boot_harness::save_file::{flush_save_storage_at_exit, sync_dir, write_atomic};
 
+/// The player's port 1 Controller Pak, or `None` while another copy of fn64
+/// holds its file.
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+pub fn open_controller_pak_unless_in_use(
+    saves_dir: &Path,
+    rom_sha256: &str,
+) -> io::Result<Option<(ControllerPakFile, fn64_runtime::ControllerPak)>> {
+    match ControllerPakFile::open(saves_dir, rom_sha256) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        opened => opened.map(Some),
+    }
+}
+
 /// Size of the legacy hard-coded 256 Kbit banked SRAM save file (32 KiB).
 const LEGACY_SRAM_BYTES: u64 = 32 * 1024;
 
@@ -631,5 +644,19 @@ mod tests {
                 .as_deref(),
             Some("cartridge: disk full, Controller Pak: gone")
         );
+    }
+
+    #[test]
+    fn a_controller_pak_in_use_is_reported_apart_from_a_bad_one() {
+        let saves = tempfile::tempdir().expect("temp dir");
+        let open = |rom: &str| open_controller_pak_unless_in_use(saves.path(), rom);
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        let first = open(&one).expect("open").expect("free");
+        assert!(open(&one).expect("open").is_none());
+        drop(first);
+        assert!(open(&one).expect("open").is_some());
+
+        fs::write(saves.path().join(format!("{two}.p1.mpk")), b"short").expect("write");
+        assert!(open(&two).is_err());
     }
 }
