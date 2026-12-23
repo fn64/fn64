@@ -273,8 +273,9 @@ binary hashes, the pinned 341-input index, both guard sets, policy,
 criteria, scorer, windows, CPU cap, report, diffs, candidate manifest
 and previous failures on that content pair. Verification recomputes the
 union of the panels, checks required resample counts and refuses stopped
-runs. A runner, index, policy, criteria or scorer change requires a CoS
-decision. Neither `--skip-full-gate` nor a Cargo receipt waives this check.
+runs. A runner, guard, index, policy, criteria or scorer change requires
+the signed decision below. Neither `--skip-full-gate` nor a Cargo receipt
+waives this check.
 
 The train ejects merge commits and runs main's verifier on the actual
 base and tip before push, including retries. An out-of-scope change can
@@ -282,6 +283,42 @@ retain replay evidence if both scoped trees still match and no in-scope
 commit intervened on main. If only a prefix qualifies, the train checks
 that prefix's own gate before landing it, then retries the remaining
 entries against the new main.
+
+### Runner approvals
+
+The protected paths in `scripts/runtime_receipt.py` name the screen's
+Python modules, probe build inputs, policy, criteria and guards. The
+synthetic suite compares the list with loaded modules and probe sources.
+A tooling-only change can land with a CoS signature. Any additional
+in-scope change still needs a passing replay receipt. Guard removals
+require approval even if a screen has already measured both panels.
+The 341-input count still applies to a signed index change.
+
+After fetching main, create a request using its verifier. Supply the
+decision reference in `COS_DECISION`. The command prints the private path.
+
+```sh
+base=$(git rev-parse refs/remotes/origin/main)
+head=$(git rev-parse HEAD)
+git show "$base:scripts/runtime_main.py" |
+  python3 -I -S - "$base" "$head" --request "$COS_DECISION"
+```
+
+CoS reviews both commit IDs, the index digest and the decision reference.
+Only CoS signs the exact JSON bytes, using an OpenSSH signing key held
+outside the checkout. With the printed path in `request`, the signing
+command is `ssh-keygen -Y sign -f "$COS_SIGNING_KEY" -n fn64-runtime-cos "$request"`.
+Keep the adjacent `.sig` and request private. The verifier uses principal
+`cos` in the host's separately provisioned OpenSSH allowed signers file
+`~/.config/pm/fn64-cos.allowed_signers`. A missing trust file fails closed.
+
+Preflight and the train read main's verifier and scope rules in isolated
+Python processes. Approval expires 24 hours after the request and cannot
+follow a rebase or docs-only movement. Only the final gated prefix consumes
+it, immediately before the push attempt. The train exclusively creates a
+`.used` record containing the signed decision. A failed push also spends
+it. For a retry or renewal, archive the request and signature outside the
+active path, retain the spent record and obtain a fresh decision.
 
 ## Patch receipts: a rebase keeps its full gate
 

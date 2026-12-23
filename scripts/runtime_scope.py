@@ -28,6 +28,12 @@ def affects_execution(path: str) -> bool:
         return False
     if p.suffix == ".md" and p.parts[0] in {"docs", "keel"}:
         return False
+    # Tool documentation, static report and standalone test modules are never loaded.
+    if path in {"tools/stage-d/README.md", "tools/corpus-ledger/README.md",
+                "tools/corpus-ledger/dashboard.html"}:
+        return False
+    if str(p.parent) in {"tools/stage-d", "tools/corpus-ledger"} and p.match("test_*.py"):
+        return False
     if path.startswith("crates/fn64-ui/src/"):
         return path.removeprefix("crates/fn64-ui/src/") not in PRESENTATION
     return True
@@ -89,8 +95,8 @@ def restored_main(base: str, head: str) -> str | None:
 
 
 def runtime_commits(base: str, head: str) -> list[str]:
-    # Compare the net effect too. An ours merge can hide main's change
-    # from every first-parent diff on the lane.
+    # Compare from the fork, so a stale docs lane excludes new main work.
+    # After an ours merge the fork is main itself, exposing the discarded work.
     commits = git("rev-list", f"{base}..{head}").decode().splitlines()
     result = []
     for sha in commits:
@@ -99,7 +105,7 @@ def runtime_commits(base: str, head: str) -> list[str]:
         if any(scoped(p) for p in paths.split(b"\0") if p):
             result.append(sha)
     if not result and commits:
-        paths = git("diff", "--name-only", "-z", "--no-renames", base, head)
+        paths = git("diff", "--name-only", "-z", "--no-renames", f"{base}...{head}")
         if any(scoped(p) for p in paths.split(b"\0") if p):
             result.append(head)
     return result

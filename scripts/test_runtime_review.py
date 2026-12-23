@@ -1,10 +1,9 @@
 """Synthetic regression probes for the landing screen and the merge train."""
 import json
 import os
-import runpy
 import subprocess
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import test_runtime_receipt as fixtures
 import runtime_receipt as receipt
@@ -110,18 +109,6 @@ class Review(fixtures.Landing):
     def test_review_hud(self):
         self.change("crates/fn64-shell/src/hud_anchor.rs")
         self.land()
-
-    def train(self, heads):
-        cls = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"]
-        train = cls(self.root)
-        train.fetch_main = Mock(return_value=self.git("rev-parse", "main"))
-        train.gated = Mock(return_value=True)
-        train.push = Mock(return_value=True)
-        train.record_landed = Mock()
-        train.resolve = Mock()
-        self.train_push = train.push
-        self.train_gate = train.gated
-        train.land([{"key": sha, "sha": sha, "holder": sha[:6]} for sha in heads], [])
 
     def test_review_ours(self):
         self.git("switch", "-q", "main")

@@ -9,8 +9,9 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 
-from runtime_scope import content, git, restored_main, runtime_commits
+from runtime_scope import affects_execution, content, git, restored_main, runtime_commits
 
 MAX_BATCH = 4
 SHORT = 1500
@@ -25,6 +26,25 @@ GUARD_FILE = ".github/ci/runtime-guards.json"
 POLICY_FILE = "tools/stage-d/policy/explore.toml"
 CRITERIA_FILE = "tools/stage-d/criteria.toml"
 SCORER_FILES = ("tools/stage-d/paired.py", "tools/stage-d/stage_d.py")
+
+
+# Keep the decision boundary at the files used for replay, including the
+# actual Stage D build. Runtime dependencies still require a normal receipt.
+PYTHON_RUNNER = {
+    *SCORER_FILES, "tools/stage-d/save_manifest.py", "tools/corpus-ledger/nightly.py",
+    "scripts/runtime_cache.py", "scripts/runtime_scope.py", "scripts/runtime_screen.py",
+    "scripts/runtime_receipt.py", "scripts/runtime_main.py",
+}
+BUILD_RUNNER = {
+    "scripts/probe-at-main.sh", "scripts/with-file-lock.py", "scripts/cargo-slot.sh",
+    "scripts/pipeline-slot.sh", "scripts/pipeline-slot-jobs.sh", "scripts/pipeline-build-root.sh",
+    "tools/stage-d/Cargo.toml", "tools/stage-d/Cargo.lock", "tools/stage-d/build.rs",
+    "tools/stage-d/src/main.rs", "tools/stage-d/src/driver.rs",
+    "tools/stage-d/src/save_manifest.rs", "tools/stage-d/src/saves.rs",
+}
+PROTECTED = PYTHON_RUNNER | BUILD_RUNNER | {GUARD_FILE, POLICY_FILE, CRITERIA_FILE}
+APPROVAL_TTL = 24 * 60 * 60
+NAMESPACE = "fn64-runtime-cos"
 
 
 def digest(data: bytes) -> str:
@@ -55,8 +75,8 @@ def select_guards(keys: list[str], head: str, spec: dict) -> list[str]:
     return sorted(fixed.union(pool[:count]))
 
 
-def inventory(data: bytes) -> list[str]:
-    if digest(data) != INDEX_SHA:
+def inventory(data: bytes, approved_index: str | None = None) -> list[str]:
+    if digest(data) != (approved_index or INDEX_SHA):
         raise ValueError("CoS decision required for changed authorized index")
     keys = sorted(entry["sha256"] for entry in json.loads(data)["entries"])
     if len(keys) != INDEX_COUNT or len(set(keys)) != INDEX_COUNT:
@@ -72,11 +92,57 @@ def guard_union(keys: list[str], base: str, head: str) -> list[str]:
     return sorted(panel)
 
 
-def check_runner(base: str, head: str) -> None:
-    protected = ("tools/stage-d", "tools/corpus-ledger", "scripts/probe-at-main.sh",
-                 "scripts/cargo-slot.sh", "scripts/runtime_*.py")
-    if git("diff", "--name-only", "-z", base, head, "--", *protected):
-        raise ValueError("CoS decision required for a runner, scorer, policy or criteria change")
+def changed_files(base: str, head: str) -> set[str]:
+    paths = git("diff", "--name-only", "-z", "--no-renames", f"{base}...{head}")
+    return {p.decode(errors="surrogateescape") for p in paths.split(b"\0") if p}
+
+
+def approval_path(base: str, head: str) -> Path:
+    return HOME / "approvals" / f"{base}-{head}.json"
+
+
+def request(base: str, head: str, decision: str) -> None:
+    if not decision.strip():
+        raise ValueError("name the CoS decision")
+    doc = {"base": base, "head": head, "index": file_hash(INDEX),
+           "issued": int(time.time()), "decision": decision}
+    path = approval_path(base, head)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with path.open("x") as f:
+        print(json.dumps(doc, sort_keys=True), file=f)
+    print(path)
+
+
+def approval(base: str, head: str, index: str) -> tuple[Path, bytes]:
+    path = approval_path(base, head)
+    signers = Path.home() / ".config/pm/fn64-cos.allowed_signers"
+    if not path.is_file():
+        raise ValueError("CoS decision required for runner, policy, scorer, criteria, guards or index")
+    data = path.read_bytes()
+    doc = json.loads(data)
+    if (doc["base"] != base or doc["head"] != head or doc["index"] != index
+            or type(doc["issued"]) is not int or not 0 <= time.time() - doc["issued"] < APPROVAL_TTL
+            or not isinstance(doc["decision"], str) or not doc["decision"].strip()):
+        raise ValueError("stale or mismatched CoS approval")
+    used = path.parent / f"{digest(data)}.used"
+    if used.exists():
+        raise ValueError("CoS approval already used")
+    result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "cos",
+                             "-n", NAMESPACE, "-s", str(path) + ".sig"], input=data, capture_output=True)
+    if result.returncode:
+        raise ValueError("invalid CoS signature")
+    keys = inventory(INDEX.read_bytes(), index)
+    guard_union(keys, base, head)
+    return used, data
+
+
+def screen_index(base: str, head: str) -> str:
+    # A guard experiment can measure the union before review. Landing it
+    # still requires a decision, including when only the panel changed.
+    index = file_hash(INDEX)
+    if changed_files(base, head) & (PROTECTED - {GUARD_FILE}) or index != INDEX_SHA:
+        approval(base, head, index)
+    return index
 
 
 def evidence_key(base: str, head: str) -> str:
@@ -114,7 +180,6 @@ def binding(base: str, head: str, out: Path) -> dict:
     def source(path: str) -> str:
         return digest(git("show", f"{head}:{path}"))
 
-    check_runner(base, head)
     scorer = {Path(p).name: source(p) for p in SCORER_FILES}
     binaries = {arm: file_hash(out / "build/bin/stage-d" / sha / "fn64-stage-d")
                 for arm, sha in (("control", base), ("candidate", head))}
@@ -134,13 +199,13 @@ def mac(doc: dict) -> str:
     return hmac.digest(key, json.dumps(doc, sort_keys=True).encode(), "sha256").hex()
 
 
-def proof(identity: dict, out: Path) -> dict:
+def proof(identity: dict, out: Path, approved_index: str | None = None) -> dict:
     report = json.loads((out / "report.json").read_bytes())
     phases = report["phases"]
     if report.get("stopped") is not False or set(phases) != {str(SHORT), "full"}:
         raise ValueError("incomplete screen")
     base, head = identity["base"], identity["head"]
-    keys = inventory(INDEX.read_bytes())
+    keys = inventory(INDEX.read_bytes(), approved_index)
     guards = guard_union(keys, base, head)
     history = attempts(base, head)
     failures = [json.loads(line) for line in history.read_text().splitlines()] if history.exists() else []
@@ -166,12 +231,12 @@ def proof(identity: dict, out: Path) -> dict:
             "candidate_manifest": file_hash(out / "candidate.json"), "inputs": file_hash(out / "inputs.json")}
 
 
-def issue(identity: dict, out: Path) -> None:
+def issue(identity: dict, out: Path, approved_index: str | None = None) -> None:
     # Only the screen holding the exclusive foreground lock issues receipts.
     if not (HOME / ".key").exists():
         with (HOME / ".key").open("xb") as key:
             key.write(secrets.token_bytes(32))
-    doc = proof(identity, out)
+    doc = proof(identity, out, approved_index)
     dest = path_for(identity["base"], identity["head"])
     tmp = out / "receipt.tmp"
     tmp.write_text(json.dumps({"proof": doc, "mac": mac(doc)}, sort_keys=True))
@@ -190,14 +255,30 @@ def authenticated(base: str, head: str) -> dict:
     return doc
 
 
-def verify(base: str, head: str) -> None:
+def verify(base: str, head: str, *, consume: bool = False) -> None:
     if not eligible(base, head):
         return
-    check_runner(base, head)
+    paths = changed_files(base, head)
+    index = file_hash(INDEX) if INDEX.exists() else INDEX_SHA
+    permit = None
+    if paths & PROTECTED or index != INDEX_SHA:
+        permit = approval(base, head, index)
+    # A signed tooling edit cannot excuse any other execution change.
+    if not paths & PROTECTED or any(affects_execution(p) for p in paths - PROTECTED):
+        verify_replay(base, head, index, allow_restore=permit is None)
+    if permit and consume:
+        used, data = permit
+        # The exclusive create is the final arbitration between racing trains.
+        with used.open("xb") as log:
+            log.write(data)
+        print(f"land: consumed CoS approval {used.stem} for {base}..{head}", file=sys.stderr)
+
+
+def verify_replay(base: str, head: str, index: str, *, allow_restore: bool) -> None:
     pointer = alias(base, head)
     if not pointer.exists():
         # A stale branch pointing behind main is never a revert.
-        if git("merge-base", base, head).decode().strip() == base:
+        if allow_restore and git("merge-base", base, head).decode().strip() == base:
             restored = restored_main(base, head)
             if restored:
                 print(f"runtime revert {base}..{head} restores main {restored}", file=sys.stderr)
@@ -216,7 +297,7 @@ def verify(base: str, head: str) -> None:
         base, head = old_base, old_head
     doc = authenticated(base, head)
     out = HOME / doc["run"]
-    expected = proof(binding(base, head, out), out)
+    expected = proof(binding(base, head, out), out, index)
     if not hmac.compare_digest(mac(expected), mac(doc)):
         raise ValueError("stale screen evidence")
 
@@ -225,8 +306,16 @@ if __name__ == "__main__":
     from runtime_scope import commit
 
     try:
-        base_ref, head_ref = sys.argv[1:]
-        verify(commit(base_ref), commit(head_ref))
+        base_ref, head_ref, *args = sys.argv[1:]
+        base, head = commit(base_ref), commit(head_ref)
+        if args == ["--screen"]:
+            print(screen_index(base, head))
+        elif len(args) == 2 and args[0] == "--request":
+            request(base, head, args[1])
+        elif args in ([], ["--consume"]):
+            verify(base, head, consume=bool(args))
+        else:
+            raise ValueError("unknown verifier option")
     except Exception as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         sys.exit(f"land: no valid runtime screen receipt ({reason}). Split a failed train, "

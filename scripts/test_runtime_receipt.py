@@ -42,7 +42,7 @@ class Landing(unittest.TestCase):
         self.git("remote", "add", "origin", ".")
         scripts = Path("scripts")
         scripts.mkdir()
-        for name in ("land.sh", "runtime_receipt.py", "runtime_scope.py"):
+        for name in ("land.sh", "runtime_main.py", "runtime_receipt.py", "runtime_scope.py"):
             shutil.copy2(screen.ROOT / scripts / name, scripts)
         (scripts / "main-watch.py").write_text("")
         (scripts / "land-train.py").write_text(
@@ -117,6 +117,18 @@ class Landing(unittest.TestCase):
             train.land([{}], [])
         train.push.assert_not_called()
         self.assertFalse(train.inflight.exists())
+
+    def train(self, heads):
+        cls = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"]
+        train = cls(self.root)
+        train.fetch_main = Mock(return_value=self.git("rev-parse", "main"))
+        train.gated = Mock(return_value=True)
+        train.push = Mock(return_value=True)
+        train.record_landed = Mock()
+        train.resolve = Mock()
+        self.train_push = train.push
+        self.train_gate = train.gated
+        train.land([{"key": sha, "sha": sha, "holder": sha[:6]} for sha in heads], [])
 
     def replay_fixture(self):
         del os.environ["FN64_GATE_RUN"]

@@ -315,10 +315,16 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -
     status = 2
     try:
         try:
+            approved_index = None
             if not benchmark:
-                receipt.check_runner(base, head)
+                check = subprocess.run([sys.executable, "-I", "-S", "-", base, head, "--screen"],
+                                       input=git("show", f"{base}:scripts/runtime_main.py"),
+                                       stdout=subprocess.PIPE)
+                if check.returncode:
+                    return status
+                approved_index = check.stdout.decode().strip()
             index_bytes = nightly.DEFAULT_INDEX.read_bytes()
-            keys = receipt.inventory(index_bytes)
+            keys = receipt.inventory(index_bytes, approved_index)
         except ValueError as error:
             print(error, file=sys.stderr)
             return status
@@ -403,7 +409,7 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         if replay_context() != context:
             refuse("replay context changed")
         stage_d.write_json(out / "candidate.json", manifest)
-        receipt.issue(identity, out)
+        receipt.issue(identity, out, identity["index"])
         pointer = out / "base.tmp"
         pointer.write_text(json.dumps([base, head]))
         pointer.replace(cache.pointer(head))

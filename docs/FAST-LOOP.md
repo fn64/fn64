@@ -1365,14 +1365,17 @@ sample memory before a PI transfer filled it.
 
 Run `python3 scripts/runtime_scope.py --base origin/main --head HEAD` to
 count commits that can change execution. This check is independent of the
-Cargo scope in `scripts/pipeline-affected.py`. Only the three existing root
+Cargo scope in `scripts/pipeline-affected.py`. The three existing root
 Markdown files, Markdown under docs and keel, and the named presentation
-files in `runtime_scope.py` skip replay. Each view exemption records its
-purpose. The overlay emits restart and audio commands, and the shell HUD
+files in `runtime_scope.py` skip replay. So do the Stage D and corpus
+ledger READMEs and standalone test modules, and the static dashboard.
+Each view exemption records its purpose. The overlay emits restart and audio commands, and the shell HUD
 anchor writes guest matrices. Both are in scope, along with every other
 shell path, input adapters, settings, module wiring and unknown paths.
 The classifier counts both ends of renames, each commit and the net
-change from main. The train requires linear history. **The Stage D probe
+change from the merge base. A stale docs lane excludes changes made only
+on main. An ours merge still exposes the main work it removed.
+The train requires linear history. **The Stage D probe
 does not exercise shell code.** The receipt records `shell_exercised: false`.
 Check shell behavior separately when changing it.
 
@@ -1382,7 +1385,9 @@ command serializes foreground screens, builds uncached binaries through
 probe-at-main and cargo-slot, and uses nightly's whole authorized census
 index. The 341 distinct raw keys and the SHA-256 of the exact index file
 are pinned. Changes to the index, runner, scorer, policy or criteria
-require a CoS decision before a receipt can issue. Short runs use the
+require a [signed CoS decision](CI.md#runner-approvals) before screening.
+Guard edits can be measured before review. Landing a guard edit still
+requires the decision, even with a passing receipt. Short runs use the
 paired Stage D probe's driven role for 1,500 fields. Add `--benchmark`
 to measure 600 independently first. Both arms observe controller reads
 as described in STAGE-D.md and use the frozen explore policy.

@@ -83,7 +83,8 @@ fi
 python3 "$root/scripts/land-train.py" check-revert --sha HEAD ${revert_reason[@]+"${revert_reason[@]}"} || exit 1
 head="$(git rev-parse HEAD)"
 # Runtime receipts bind both measured trees and check any intervening main commits.
-python3 "$root/scripts/runtime_receipt.py" refs/remotes/origin/main "$head"
+base="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+git show "$base:scripts/runtime_main.py" | python3 -I -S - "$base" "$head"
 tree="$(git rev-parse "$head^{tree}")"
 # local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.
 receipt_args=(--sha "$head")

@@ -319,7 +319,8 @@ exit 1
         scripts.mkdir()
         for name in ("land.sh", "land-train.py", "check-base-fresh.sh"):
             (scripts / name).write_text((HERE / name).read_text())
-        (scripts / "runtime_receipt.py").write_text("raise SystemExit(0)\n")
+        (self.other / "scripts").mkdir()
+        self.land_on_main("scripts/runtime_main.py", "raise SystemExit(0)\n")
         (scripts / "local-gate.sh").write_text(self.GATE)
         for f in scripts.iterdir():
             f.chmod(0o755)
