@@ -96,11 +96,7 @@ pub fn resolve_tile_geometry(
 
 fn decode_image_format(code: u32) -> Result<ImageFormat, TexturePackError> {
     match code {
-        0 => Ok(ImageFormat::Rgba),
-        1 => Ok(ImageFormat::Yuv),
-        2 => Ok(ImageFormat::ColorIndex),
-        3 => Ok(ImageFormat::IntensityAlpha),
-        4 => Ok(ImageFormat::Intensity),
+        0..=7 => Ok(ImageFormat::from_wire(code)),
         other => Err(TexturePackError::UnsupportedTileFormat {
             format: other,
             pixel_size: 0,

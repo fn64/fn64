@@ -1090,3 +1090,53 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
         );
     }
 }
+
+#[test]
+fn reserved_tile_formats_require_a_tlut_and_match_rdram() {
+    let indices = [0, 1, 2, 3, 3, 2, 1, 0];
+    let mut tmem = empty_tmem();
+    write_tmem_row_bytes(&mut tmem, 0, 1, 0, &indices[..4], true);
+    write_tmem_row_bytes(&mut tmem, 0, 1, 1, &indices[4..], true);
+    let mut palette = [0u16; 256];
+    for (index, entry) in [(0u8, 0xf801), (1, 0x07c1), (2, 0x003f), (3, 0xffff)] {
+        palette[usize::from(index)] = entry;
+        write_tmem_tlut_entry(&mut tmem, index, entry);
+    }
+
+    for format in 5..=7 {
+        for (mode, lut) in [
+            (TLUT_MODE_RGBA16, TextureLutMode::Rgba16),
+            (TLUT_MODE_IA16, TextureLutMode::Ia16),
+        ] {
+            let tile = make_tile_binding(0, 1, 4, 2, format, 1, 0, mode);
+            let expected = decode_rdram_texture(
+                &indices,
+                ImageFormat::from_wire(format),
+                PixelSize::Bits8,
+                4,
+                2,
+                4,
+                Some((lut, &palette)),
+                0,
+            )
+            .unwrap();
+            assert_eq!(decode_tmem_tile(&tmem, tile).unwrap().0, expected);
+        }
+        let tile = make_tile_binding(0, 1, 4, 2, format, 1, 0, TLUT_MODE_DISABLED);
+        assert!(matches!(
+            decode_tmem_tile(&tmem, tile),
+            Err(TexturePackError::UnsupportedTileFormat {
+                format: actual,
+                pixel_size: 1,
+                lut_mode: TLUT_MODE_DISABLED,
+            }) if actual == format
+        ));
+    }
+    for format in [8, u32::MAX] {
+        let tile = make_tile_binding(0, 1, 4, 2, format, 1, 0, TLUT_MODE_RGBA16);
+        assert!(matches!(
+            decode_tmem_tile(&tmem, tile),
+            Err(TexturePackError::UnsupportedTileFormat { format: actual, .. }) if actual == format
+        ));
+    }
+}
