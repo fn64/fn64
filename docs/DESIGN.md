@@ -3751,6 +3751,10 @@ batch counting loops.
   At a later device or host boundary the same interpreter can see a CPU
   signal or refetch a changed RDRAM buffer. Only microcode acknowledges
   the signal and executes BREAK. The instruction bound spans all slices.
+  Raw audio and graphics kicks also stop at a slice limit without a poll:
+  audio so late sample transfers are heard, graphics so a yield request
+  raised after the kick is seen. Graphics carries its DPC work to BREAK.
+  See [RSP yield requests](HARDWARE-AMBIGUITY.md#rsp-yield-requests).
   A raw producer joins an outstanding renderer batch before committing
   new DPC registers. An audio task that submits no DP work can still run
   independently. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling)

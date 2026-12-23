@@ -1002,6 +1002,34 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
     #[test]
+    fn a_finished_task_stays_running_until_its_sp_event() {
+        const BREAK_STATUS: u32 = SP_STATUS_HALT | SP_STATUS_BROKE;
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        fabric.begin_rcp_task().unwrap();
+        fabric.commit_rsp_execution_state(0x040, BREAK_STATUS);
+        fabric
+            .finish_rcp_task(RcpTaskCompletionPlan::SpOnly, Cycles::new(100))
+            .unwrap();
+        assert_eq!(fabric.sp_status() & BREAK_STATUS, 0);
+        assert_eq!(
+            fabric.write_mmio(SP_STATUS_REG, 1 << 0).unwrap(),
+            DeviceMmioWriteEffect::None,
+            "CLR_HALT on a running RSP is not a start edge"
+        );
+        assert!(fabric.advance_to(at(99), &mut rdram).unwrap().is_empty());
+        assert_eq!(fabric.sp_status() & BREAK_STATUS, 0);
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+
+        assert_eq!(
+            fabric.advance_to(at(100), &mut rdram).unwrap(),
+            vec![DeviceNotification::RcpTaskComplete(RcpTaskCompletion::Sp)]
+        );
+        assert_eq!(fabric.sp_status() & BREAK_STATUS, BREAK_STATUS);
+        assert!(fabric.interrupt_pending(InterruptSource::Sp));
+    }
+
+    #[test]
     fn sp_halt_wait_names_what_a_halt_poll_is_waiting_on() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0x100);

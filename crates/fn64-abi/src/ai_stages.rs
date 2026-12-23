@@ -664,6 +664,30 @@ mod tests {
         }
     }
 
+    /// The guest-visible HALT bit rises with the completion, not when the
+    /// last slice executes BREAK ahead of the clock.
+    #[test]
+    fn pacing_an_audio_task_does_not_expose_an_early_halt() {
+        let halted_after = |task_type: u32, step: u64| {
+            let _rdram = boot();
+            kick(&copy_after_delay(20_000), 0, task_type);
+            let kicked_at = crate::sim_time();
+            while crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_HALT == 0 {
+                let target = crate::next_device_deadline().expect("the task completes");
+                crate::advance_virtual_time(target.min(crate::sim_time() + step));
+            }
+            crate::sim_time() - kicked_at
+        };
+        let atomic = halted_after(0x3456, 1);
+        for step in [1, 100_000] {
+            let paced = halted_after(fn64_runtime::M_AUDTASK, step);
+            assert!(
+                paced.abs_diff(atomic) <= 16,
+                "halted after {paced}, uninterrupted {atomic}"
+            );
+        }
+    }
+
     #[test]
     fn rspboot_writes_reach_the_census() {
         const HEADER: usize = 0x40;

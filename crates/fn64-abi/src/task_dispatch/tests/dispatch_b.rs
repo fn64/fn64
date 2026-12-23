@@ -2147,6 +2147,11 @@ fn two_consecutive_normal_tasks_retire_running_lineage_without_yield_query() {
 }
 
 fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
+    const NO_TASK: u32 = 0;
+    kick_raw_program(rdram, NO_TASK, program);
+}
+
+fn kick_raw_program(rdram: &mut [u8], task_type: u32, program: &[u32]) {
     crate::load_rom(Vec::new());
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -2160,6 +2165,16 @@ fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
                     .copied()
                     .flat_map(u32::to_be_bytes)
                     .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                ),
+                &task_type.to_be_bytes(),
             )
             .unwrap();
     });
@@ -2204,6 +2219,43 @@ fn lle_poll_waits_for_cpu_signal_before_microcode_acknowledges() {
         crate::pi::live_sp_halt_wait(),
         fn64_runtime::SpHaltWait::Halted
     );
+}
+
+/// Interleaving: the CPU raises SIG0 after the kick and before the microcode
+/// samples it. Running the task whole at the kick loses the request.
+#[test]
+fn a_raw_graphics_task_sees_a_yield_request_raised_after_its_kick() {
+    let mut rdram = vec![0u8; 0x1000];
+    // Spin for about 60,000 instructions, then acknowledge SIG0 with SIG1.
+    let program = [
+        0x2405_7530, // addiu $5, $0, 30000
+        0x14a0_ffff, // bne $5, $0, itself
+        0x24a5_ffff, // addiu $5, $5, -1
+        0x4002_2000, // mfc0 $2, SP_STATUS
+        0x3042_0080, // andi $2, $2, SIG0
+        0x1040_0003, // beq $2, $0, the break
+        0,
+        0x2403_1000, // addiu $3, $0, SP_SET_YIELDED
+        0x4083_2000, // mtc0 $3, SP_STATUS
+        0x0000_000d,
+    ];
+    for (request, acknowledged) in [(false, 0), (true, fn64_runtime::SP_STATUS_YIELDED)] {
+        kick_raw_program(&mut rdram, fn64_runtime::M_GFXTASK, &program);
+        crate::advance_virtual_time(crate::sim_time() + 1);
+        if request {
+            crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELD);
+        }
+        crate::advance_virtual_time(crate::sim_time() + 1_000_000);
+        assert_eq!(
+            crate::pi::live_sp_halt_wait(),
+            fn64_runtime::SpHaltWait::Halted
+        );
+        assert_eq!(
+            crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELDED,
+            acknowledged,
+            "yield requested: {request}"
+        );
+    }
 }
 
 #[test]

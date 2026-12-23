@@ -19,6 +19,10 @@ pub(crate) struct PollingTask {
     pub owner: RspInterpreterOwner,
     /// What DMEM named when the run started, for the audio stage census.
     pub audio_task: bool,
+    /// A raw graphics kick, sliced so the CPU's yield request reaches it.
+    pub raw_graphics: bool,
+    /// DPC work a graphics slice issued and has not handed to the renderer.
+    pub deferred_dpc: Option<fn64_audio::rsp::runtime::RspDeferredDpcHistory>,
     pub wait: RspWait,
     pub state: fn64_audio::rsp::runtime::RspMachineState,
     pub recognize_graphics_microcode: bool,
@@ -69,7 +73,8 @@ pub(crate) fn advance_paced_rsp() {
 }
 
 /// Observe a paced phase's retained state: `(resume instant, steps, machine)`.
-/// Its RDRAM, DMEM, IMEM and device registers are already committed.
+/// Its RDRAM, DMEM, IMEM and device registers are already committed. A phase
+/// that still owes DPC work to the renderer has no complete state to observe.
 pub(crate) fn with_paced_rsp<T>(
     observe: impl FnOnce(u64, u64, &fn64_audio::rsp::runtime::RspArchitecturalState) -> T,
 ) -> Option<T> {
@@ -77,7 +82,12 @@ pub(crate) fn with_paced_rsp<T>(
         let pending = pending.borrow();
         let task = pending
             .as_ref()
-            .filter(|task| task.wait == RspWait::Paced)?;
+            .filter(|task| task.wait == RspWait::Paced)
+            .filter(|task| {
+                task.deferred_dpc
+                    .as_ref()
+                    .is_none_or(|history| history.submissions().is_empty())
+            })?;
         Some(observe(
             task.next_poll,
             task.steps,
@@ -98,6 +108,9 @@ pub(crate) fn cancel_lle_poll_on_cpu_halt() {
     let Some(mut task) = POLLING.with(|pending| pending.borrow_mut().take()) else {
         return;
     };
+    if let Some(history) = task.deferred_dpc.take() {
+        settle_dpc_work_of_a_halted_task(history);
+    }
     let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
     task.state.sync_dpc_transaction_status(live_dpc_status);
     commit_rsp_interpreter_phase(task.owner, task.state.into_architectural_state());
@@ -120,6 +133,31 @@ pub(crate) fn cancel_lle_poll_on_cpu_halt() {
             "CPU SP_SET_HALT",
         );
     }
+}
+
+/// The RDP keeps drawing the ranges a graphics task submitted before the CPU
+/// halted it.
+fn settle_dpc_work_of_a_halted_task(mut history: fn64_audio::rsp::runtime::RspDeferredDpcHistory) {
+    let submissions = history.take_submissions();
+    if submissions.is_empty() {
+        return;
+    }
+    let rdram = with_host(|host| host.runtime_rdram);
+    // SAFETY: the live session owns this allocation, as for a resumed phase.
+    let settled = unsafe {
+        settle_rsp_dp_submissions(
+            rdram,
+            None,
+            submissions.len(),
+            submissions,
+            &history,
+            &mut None,
+            crate::GuestTaskOutcome::Completed,
+            None,
+            &mut 0,
+        )
+    };
+    publish_settled_dpc_before_break(settled, 1);
 }
 
 pub(crate) fn take_poll_observation(

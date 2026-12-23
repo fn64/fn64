@@ -1781,3 +1781,182 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
     assert!(dp_pending());
     teardown_gated();
 }
+
+/// A raw graphics kick that submits `words` up to `split`, spins past a slice
+/// limit, then submits the rest and breaks.
+fn kick_raw_graphics_with_split_dpc(rdram: &mut [u8], words: &[u32], split: usize) {
+    const START: usize = 0x0002_0000;
+    for (index, word) in words.iter().enumerate() {
+        rdram[START + index * 4..][..4].copy_from_slice(&word.to_ne_bytes());
+    }
+    let end = |words: usize| 0x3443_0000 | u32::try_from(words * 4).unwrap();
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                ),
+                &fn64_runtime::M_GFXTASK.to_be_bytes(),
+            )
+            .unwrap();
+        write_imem_program(
+            memory,
+            &[
+                0x3c02_0002, // lui $2, 0x0002
+                mtc0(2, 8),
+                end(split), // ori $3, $2, bytes
+                mtc0(3, 9),
+                addiu_zero(5, 30_000),
+                0x14a0_ffff, // bne $5, $0, itself
+                0x24a5_ffff, // addiu $5, $5, -1
+                end(words.len()),
+                mtc0(3, 9),
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_CLR_HALT,
+    ));
+}
+
+/// A slice limit may fall inside an RDP command. The task still reaches the
+/// renderer as one batch at BREAK.
+#[test]
+fn a_raw_graphics_slice_carries_a_split_rdp_command_to_the_break() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    let mut words = fill_load_and_copy_texrect_words();
+    words.extend_from_slice(&[0x2900_0000, 0x0000_0000]); // SYNC_FULL
+    let texrect = words
+        .chunks_exact(2)
+        .position(|command| command[0] >> 24 & 0x3f == 0x24)
+        .expect("the stream draws a texture rectangle");
+    kick_raw_graphics_with_split_dpc(&mut rdram, &words, texrect * 2 + 2);
+
+    assert!(lle_poll_pending());
+    assert!(!async_lle_render_pending());
+    while lle_poll_pending() {
+        let deadline = crate::next_device_deadline().expect("the slice resumes");
+        crate::advance_virtual_time(deadline);
+    }
+    assert!(async_lle_render_pending());
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(async_retirement_deadline().unwrap().get());
+    assert!(dp_pending());
+    assert!(gate.entered.try_recv().is_err(), "one task is one batch");
+    teardown_gated();
+}
+
+#[test]
+fn halting_a_sliced_raw_graphics_task_still_renders_what_it_submitted() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    let mut words = fill_load_and_copy_texrect_words();
+    words.extend_from_slice(&[0x2900_0000, 0x0000_0000]); // SYNC_FULL
+    kick_raw_graphics_with_split_dpc(&mut rdram, &words, words.len());
+
+    assert!(lle_poll_pending());
+    assert!(!async_lle_render_pending());
+    assert!(crate::pi::write_live_device_mmio(
+        0xA404_0010,
+        fn64_runtime::device::SP_SET_HALT,
+    ));
+    assert!(!lle_poll_pending());
+    assert!(async_lle_render_pending());
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(async_retirement_deadline().unwrap().get());
+    assert!(dp_pending());
+    teardown_gated();
+}
+
+/// Interleaving: a yielded task resumes while the renderer still holds the
+/// batch it issued before the yield. The microcode appends at DPC_END and
+/// writes no DPC_START, here in a FIFO that wrapped below the first range.
+#[test]
+fn a_resumed_raw_graphics_task_appends_to_the_dpc_end_it_yielded_at() {
+    const LOW: usize = 0x0002_0000;
+    const HIGH: usize = 0x0002_1000;
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    let words = fill_load_and_copy_texrect_words();
+    let sync_full = [0x2900_0000u32, 0];
+    let mut store = |at: usize, words: &[u32]| {
+        for (index, word) in words.iter().enumerate() {
+            rdram[at + index * 4..][..4].copy_from_slice(&word.to_ne_bytes());
+        }
+    };
+    let sync_pipe = [0x2700_0000u32, 0];
+    store(HIGH, &words);
+    store(LOW, &sync_pipe);
+    store(LOW + 8, &sync_full);
+    let ori = |rt: u32, value: usize| 0x3440_0000 | rt << 16 | u32::try_from(value).unwrap();
+    let kick = |program: &[u32]| {
+        with_host(|host| {
+            let memory = host.device_fabric.rsp_memory_mut();
+            memory
+                .write_bytes(
+                    fn64_runtime::RspMemAddr::from_parts(
+                        fn64_runtime::RspMemoryBank::Dmem,
+                        fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                    ),
+                    &fn64_runtime::M_GFXTASK.to_be_bytes(),
+                )
+                .unwrap();
+            write_imem_program(memory, program);
+        });
+        crate::pi::set_live_sp_pc(0);
+        assert!(crate::pi::write_live_device_mmio(
+            0xA404_0010,
+            fn64_runtime::device::SP_CLR_HALT,
+        ));
+    };
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let lui = 0x3c02_0002; // lui $2, 0x0002
+    kick(&[
+        lui,
+        ori(3, HIGH & 0xffff),
+        mtc0(3, 8),
+        ori(3, (HIGH & 0xffff) + words.len() * 4),
+        mtc0(3, 9),
+        mtc0(2, 8),
+        ori(3, 8),
+        mtc0(3, 9),
+        0x0000_000d,
+    ]);
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let sp_done = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    crate::advance_virtual_time(sp_done);
+    assert!(async_lle_render_pending());
+
+    kick(&[lui, ori(3, 16), mtc0(3, 9), 0x0000_000d]);
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the resumed task's DPC work reaches the renderer");
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(async_retirement_deadline().unwrap().get());
+    assert!(dp_pending());
+    teardown_gated();
+}

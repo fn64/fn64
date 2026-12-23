@@ -376,6 +376,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .now
             .checked_add(sp_latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
+        // The slice that executed BREAK committed its HALT|BROKE image ahead
+        // of the clock. The task stays running until its own Sp event.
+        self.sp_status &= !(SP_STATUS_HALT | SP_STATUS_BROKE);
         self.events
             .insert((sp_deadline, sp_token), DeviceEvent::Sp { token: sp_token });
         if needs_dp {

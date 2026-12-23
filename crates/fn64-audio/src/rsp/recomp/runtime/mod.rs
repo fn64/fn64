@@ -1177,6 +1177,23 @@ impl<'a> RspMachine<'a> {
         history
     }
 
+    /// Give back a history taken at a suspension, so a resumed task's DPC work
+    /// stays one task-wide batch.
+    pub fn resume_deferred_dpc_history(&mut self, history: RspDeferredDpcHistory) {
+        assert!(
+            self.dp_submissions.is_empty() && self.rdram_before_images.is_empty(),
+            "cannot resume deferred DPC history over uncommitted DPC work"
+        );
+        assert_eq!(
+            (history.storage_identity, history.current_epoch),
+            (self.rdram_storage_identity, self.rdram_read_epoch),
+            "deferred DPC history belongs to another suspension"
+        );
+        self.dp_submissions = history.submissions;
+        self.rdram_before_images = history.before_images;
+        self.rdram_before_image_bytes = history.before_image_bytes;
+    }
+
     // -- Scalar register access (r0 hardwired zero) --
 
     /// Read scalar reg `n` (`r0` reads as 0).

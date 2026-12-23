@@ -138,6 +138,9 @@ unsafe fn run_segment(
     /// 0.1 ms; see "RSP progress against PI transfers" in
     /// docs/HARDWARE-AMBIGUITY.md for the measured margin.
     const PACED_SLICE_STEPS: u64 = 1 << 12;
+    /// How long a raw graphics task runs before it can see the CPU's yield
+    /// request. See "RSP yield requests" in docs/HARDWARE-AMBIGUITY.md.
+    const GRAPHICS_SLICE_STEPS: u64 = 1 << 14;
 
     // The HLE renderer records its own preflight boundary. Graphics LLE then
     // bypasses that boundary and forwards raw DPC work directly, so record the
@@ -187,7 +190,21 @@ unsafe fn run_segment(
         _ => fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK,
     };
     let paced = pollable && task_addr.is_none() && audio_task;
+    let raw_graphics = match &segment {
+        Segment::Resume(pending) => pending.raw_graphics,
+        _ => {
+            pollable
+                && task_addr.is_none()
+                && fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == fn64_runtime::M_GFXTASK
+        }
+    };
     let first_slice = matches!(segment, Segment::Start);
+    if raw_graphics && first_slice && async_lle_render_pending() {
+        // A task resuming from a yield appends at DPC_END without a new
+        // DPC_START. Until the prior batch retires, the fabric's DPC
+        // registers describe only its active member.
+        join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
     let slice_origin = match &segment {
         Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
         _ => crate::sim_time(),
@@ -229,10 +246,13 @@ unsafe fn run_segment(
         // suspension cannot be resurrected on resume.
         // A paced task suspended between two arbitrary instructions, and the
         // CPU and RDP kept running: every device register is the fabric's.
-        if matches!(
-            pending.wait,
-            RspWait::Paced | RspWait::Poll(fn64_audio::rsp::interpreter::RspPoll::FrozenDpc)
-        ) {
+        // Graphics keeps its own DPC registers: the fabric's CURRENT belongs to
+        // the renderer's batch while one is outstanding.
+        let fabric_owns_registers = match pending.wait {
+            RspWait::Paced => audio_task,
+            RspWait::Poll(poll) => poll == fn64_audio::rsp::interpreter::RspPoll::FrozenDpc,
+        };
+        if fabric_owns_registers {
             let fabric = with_host(|host| host.device_fabric.rsp_execution_state());
             machine.overlay_device_execution_state(fabric);
         } else {
@@ -240,12 +260,15 @@ unsafe fn run_segment(
             machine.sync_dpc_transaction_status(live_dpc_status);
         }
         machine.set_sp_status_raw(crate::pi::live_sp_status());
+        if let Some(history) = pending.deferred_dpc {
+            machine.resume_deferred_dpc_history(history);
+        }
     } else if let Some(state) = machine_state {
         continue_rsp_interpreter_phase(owner, &mut machine, state);
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
-    if paced || (first_slice && task_addr.is_none()) {
+    if paced || raw_graphics || (first_slice && task_addr.is_none()) {
         machine.capture_signal_writes();
     }
     let mut total_steps = prior_steps;
@@ -296,6 +319,19 @@ unsafe fn run_segment(
             );
             let spent = total_steps - prior_steps + result.steps >= PACED_SLICE_STEPS;
             (result, spent.then_some(RspWait::Paced))
+        } else if raw_graphics {
+            let (result, poll) = cached_program.run_pollable_slice(
+                pc,
+                &mut machine,
+                GRAPHICS_SLICE_STEPS
+                    .saturating_sub(total_steps - prior_steps)
+                    .max(1),
+            );
+            let spent = total_steps - prior_steps + result.steps >= GRAPHICS_SLICE_STEPS;
+            (
+                result,
+                poll.map(RspWait::Poll).or(spent.then_some(RspWait::Paced)),
+            )
         } else if pollable {
             let (result, poll) =
                 cached_program.run_pollable_slice(pc, &mut machine, chunk.min(1 << 16));
@@ -407,9 +443,13 @@ unsafe fn run_segment(
 
     dmem = machine.dmem_logical();
     // Retained polls commit at suspension and overlay live CPU state at
-    // resume. An uninterrupted raw kick and a paced slice have one issue-time
-    // origin each.
-    let signals_queued = paced || (first_slice && task_addr.is_none() && wait.is_none());
+    // resume. An uninterrupted raw kick and a clocked slice have one
+    // issue-time origin each.
+    let signals_queued = match wait {
+        Some(RspWait::Paced) => true,
+        Some(RspWait::Poll(_)) => paced,
+        None => paced || raw_graphics || (first_slice && task_addr.is_none()),
+    };
     let signal_writes = if signals_queued {
         machine.take_signal_writes()
     } else {
@@ -417,6 +457,14 @@ unsafe fn run_segment(
     };
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
+    // A slice limit falls anywhere in the DPC stream, also inside a command.
+    // Carry the work to BREAK, or to a poll that may wait for it.
+    let carried_dpc = (raw_graphics && wait == Some(RspWait::Paced)).then(|| {
+        std::mem::replace(
+            &mut deferred_dpc_history,
+            machine.take_deferred_dpc_history(),
+        )
+    });
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
     // Snapshot AFTER draining deferred_dpc_history so a suspended polling
@@ -512,19 +560,7 @@ unsafe fn run_segment(
                     &mut raw_rdp_ns,
                 )
             };
-            if let Some(mut pending) = settled.pending_raw_dpc_task_batch {
-                let mut dpc = settled.dpc_observations;
-                dpc.append(&mut pending.observations);
-                pending.observations = dpc;
-                schedule_raw_dpc_task_batch(pending, total_rsp_cycles.max(1));
-            } else {
-                record_rsp_rdp_observations(settled.dpc_observations);
-                if settled.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
-                    crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
-                        panic!("suspended RSP DPC FullSync completion: {error}")
-                    });
-                }
-            }
+            publish_settled_dpc_before_break(settled, total_rsp_cycles.max(1));
             let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
             state.sync_dpc_transaction_status(live_dpc_status);
         }
@@ -536,6 +572,8 @@ unsafe fn run_segment(
         polling::suspend(Box::new(PollingTask {
             owner,
             audio_task,
+            raw_graphics,
+            deferred_dpc: carried_dpc,
             wait,
             state,
             recognize_graphics_microcode,
@@ -763,6 +801,23 @@ struct SettledRspDpSubmissions {
     dpc_observations: Vec<RspRdpObservationKind>,
     pending_raw_dpc_task_batch: Option<PendingRawDpcTaskBatch>,
     completed_guest_task_observation: Option<crate::GuestTaskObservation>,
+}
+
+/// Publish DPC work settled while no SP completion can carry its DP edge.
+fn publish_settled_dpc_before_break(settled: SettledRspDpSubmissions, rsp_cycles: u64) {
+    if let Some(mut pending) = settled.pending_raw_dpc_task_batch {
+        let mut dpc = settled.dpc_observations;
+        dpc.append(&mut pending.observations);
+        pending.observations = dpc;
+        schedule_raw_dpc_task_batch(pending, rsp_cycles);
+    } else {
+        record_rsp_rdp_observations(settled.dpc_observations);
+        if settled.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
+            crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
+                panic!("RSP DPC FullSync completion before BREAK: {error}")
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

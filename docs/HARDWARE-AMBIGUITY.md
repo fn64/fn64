@@ -72,6 +72,29 @@ next lane doesn't argue it again and a capture can settle it later.
   settle timing, vary CPU clear delays around a hardware RSP signal write,
   including a delay slot, and record status samples and MI-SP assertion.
 
+## RSP yield requests
+
+- **Decision** — A raw kick whose DMEM task header names `M_GFXTASK` runs in
+  slices of 16,384 instructions (`GRAPHICS_SLICE_STEPS` in
+  `dispatch_lle.rs`). Each slice starts at its own master-clock cycle and
+  reads the live `SP_STATUS`, so a CPU SIG0 write reaches the microcode at
+  most one slice late. Only the microcode acknowledges it. DPC work stays
+  with the task across slices and reaches the renderer as one batch at
+  BREAK, at a poll, or when the CPU halts the RSP. A resumed task appends at
+  the DPC_END it yielded at, so a graphics kick first retires the batch the
+  renderer still holds. The slice length is a host policy.
+- **Evidence** — The public RSP Programmer's Guide, "Task Yielding",
+  describes the CPU request and the microcode acknowledgement. On
+  `f35d2423ebcb` the guest raises SIG0 while a graphics task runs, to make
+  room for audio. Running graphics whole at the kick lost each request, so
+  audio started after the full graphics task. The guest then rebuilt the
+  command list that late audio task was still reading. The RSP ran the mixed
+  list, and its stray writes corrupted the next one.
+- **Alternatives and capture** — Stopping at every `SP_STATUS` read is exact
+  but costs a context switch per display-list command. To settle the
+  latency, record on hardware the cycles from a CPU SIG0 write to SIG1 for
+  different display lists.
+
 ## RSP progress against PI transfers
 
 - **Decision** — A raw kick whose DMEM task header names `M_AUDTASK` runs in
@@ -79,7 +102,9 @@ next lane doesn't argue it again and a capture can settle it later.
   Each slice runs when the master clock reaches its first cycle, after every
   device event of that cycle, so its RDRAM accesses happen at most one slice
   early. Signal pairs keep their issue cycles, and the completion time is
-  unchanged. Every other RSP program still runs whole at the kick. The slice
+  unchanged. Graphics is sliced for another reason, described under
+  [RSP yield requests](#rsp-yield-requests). Every other RSP program still
+  runs whole at the kick. The slice
   length is a host policy.
 - **Evidence** — `df1b87cac94b` kicks its synthesis task while up to ten
   384-byte sample transfers are still on, or queued for, the PI bus. Over 30
