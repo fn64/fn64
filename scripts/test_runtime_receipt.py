@@ -270,6 +270,46 @@ class Landing(unittest.TestCase):
         self.assertEqual(order[180][:2], [slow] * 2)
         self.assertEqual(order[25][::2], keys[::-1])
 
+    def test_bisect_unstable(self):
+        self.replay_fixture()
+        commits = [self.change(f"runtime/{i}") for i in range(4)]
+        parent, culprit, head = commits[1:]
+        self.loss = True
+        original = screen.build
+        for case, reason in (("no_repeat", "did not reproduce"), ("timeout", "inconclusive"),
+                             ("false_pass", "unstable boundary"), ("false_loss", "unstable boundary"),
+                             ("identical", "identical boundary")):
+            with self.subTest(case=case):
+                out = self.perform(self.base, head, rc=1)
+                calls = []
+
+                def build(sha, dest):
+                    path = original(sha, dest)
+                    if case == "identical" and sha == culprit:
+                        path.write_text(parent)
+                    return path
+
+                def panel(dest, keys, roms, binaries, fields):
+                    sha = binaries["candidate"].parent.name
+                    calls.append(sha)
+                    lost = sha in (culprit, head)
+                    if case == "no_repeat":
+                        lost = False
+                    if case == "false_pass" and sha == parent and calls.count(parent) > 1:
+                        lost = True
+                    if case == "false_loss" and sha == culprit and calls.count(culprit) > 1:
+                        lost = False
+                    folder = dest / "run-0000"
+                    folder.mkdir()
+                    row = {"losses": ["graphics"] if lost else []}
+                    stage_d.write_json(folder / "diff.json", {keys[0]: row})
+                    return {"incomplete": case == "timeout" and sha == parent}
+
+                with patch.object(screen, "panel", panel), patch.object(screen, "build", build):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        screen.bisect_loss(out, self.base, head)
+                self.assertFalse((out / "ejection.json").exists())
+
     def test_window_loss(self):
         self.replay_fixture()
         commits = [self.change(f"runtime/{i}") for i in range(9)]
@@ -300,6 +340,11 @@ class Landing(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "lane"), commits[-1])
         self.assertEqual(self.git("diff", "--name-only", "lane", retained), "runtime/5")
         receipt.verify(self.base, retained)
+        failure, = receipt.authenticated(self.base, retained)["failed_attempts"]
+        self.assertEqual(failure["run"], out.name)
+        self.assertEqual(failure["commit"], culprit)
+        self.assertEqual(failure["loss"], "graphics")
+        self.assertEqual(failure["key"], receipt.file_hash(lost))
         with self.assertRaises(ValueError):
             receipt.verify(self.base, commits[-1])
 

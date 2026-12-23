@@ -507,31 +507,41 @@ def bisect_loss(out: Path, base: str, head: str) -> str:
     steps = out / "bisect"
     steps.mkdir()
 
-    def fails(sha: str) -> bool:
-        dest = steps / sha
-        dest.mkdir()
-        candidate = Path(original["binaries"]["candidate"]) if sha == head else build(sha, dest)
+    binaries = {base: control, head: Path(original["binaries"]["candidate"])}
+
+    def losses(sha: str, folder: Path) -> list[str]:
+        dest = folder / sha
+        dest.mkdir(parents=True)
+        if sha not in binaries:
+            binaries[sha] = build(sha, dest)
+        candidate = binaries[sha]
         if replay_context() != original["context"]:
             refuse("replay context changed during bisect")
         result = panel(dest, [key], roms, {"control": control, "candidate": candidate}, fields)
         if result["incomplete"]:
             refuse("inconclusive bisect step")
         row = json.loads((dest / name / "diff.json").read_bytes())[key]
-        return witness in row["losses"]
+        return row["losses"]
 
-    if not fails(head):
+    if witness not in losses(head, steps):
         refuse("loss did not reproduce")
     revisions = [base, *git("rev-list", "--reverse", f"{base}..{head}").decode().splitlines()]
     lo, hi = 0, len(revisions) - 1
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        if fails(revisions[mid]):
+        if witness in losses(revisions[mid], steps):
             hi = mid
         else:
             lo = mid
-    culprit = revisions[hi]
-    stage_d.write_json(out / "ejection.json", {"commit": culprit, "parent": revisions[lo],
-                                              "head": head, "key": key, "loss": witness})
+    parent, culprit = revisions[lo], revisions[hi]
+    if receipt.file_hash(binaries[parent]) == receipt.file_hash(binaries[culprit]):
+        refuse("identical boundary binaries: cannot attribute the loss")
+    before = losses(parent, out / "boundary")
+    after = losses(culprit, out / "boundary")
+    if before or witness not in after:
+        refuse("unstable boundary: parent must pass and culprit must repeat the loss")
+    stage_d.write_json(out / "ejection.json", {"commit": culprit, "parent": parent,
+                                              "head": head, "key": key, "panel": name, "loss": witness})
     print(f"eject {culprit} for {key[:12]} {witness}", flush=True)
     return culprit
 
@@ -547,6 +557,7 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
         return 0
     if tip != head:
         git("switch", "-qc", f"screen/{out.name}", tip)
+    ejections = []
     while True:
         rc = screen(out, base, tip, GUARDS, False, windowed=True)
         if rc != 1:
@@ -556,6 +567,8 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
         if receipt.protected_commits(base, tip) or receipt.file_hash(receipt.INDEX) != receipt.INDEX_SHA:
             refuse("loss on a signed tip: review the failure and obtain approval for any replacement")
         culprit = bisect_loss(out, base, tip)
+        ejections.append({"base": base, "run": out.name, "status": rc,
+                          **json.loads((out / "ejection.json").read_bytes())})
         if commit("HEAD") != tip or git("status", "--porcelain", "--untracked-files=no"):
             refuse("window changed during bisect")
         rest = git("rev-list", "--reverse", f"{culprit}..{tip}").decode().splitlines()
@@ -567,6 +580,10 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
         if not receipt.eligible(base, tip):
             print("no runtime changes remain")
             return 1
+        # A different survivor tree has a separate signed failure history.
+        with receipt.attempts(base, tip).open("a") as log:
+            for failure in ejections:
+                print(json.dumps(failure), file=log)
         out = Path(tempfile.mkdtemp(dir=receipt.HOME, prefix=tip[:12] + "-"))
         print(f"re-screen {tip} in {out}", flush=True)
 

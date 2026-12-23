@@ -1438,7 +1438,11 @@ assemble a replacement and sign its new tip. No scheduler is installed.
 A confirmed loss triggers a repeat of that witness and a binary search of
 the prefixes against the same base, input and failing window. Each midpoint
 runs only that input. A missing reproduction or inconclusive step stops.
-`ejection.json` names an adjacent passing and failing boundary. With
+At the adjacent boundary the binaries must differ. Replay both again
+against the original control. Require a clean parent and the same loss
+at the culprit before writing `ejection.json`. Each survivor receipt
+includes the original run, input digest, panel, loss and ejected commit
+in its signed failed-attempt history. With
 interacting changes or nonmonotone losses this need not be the first loss.
 The command switches to a fresh branch before the failing commit, picks
 the remaining commits and screens that exact combination from scratch.
