@@ -29,6 +29,12 @@ the store, `ledger.html` and `regressions.jsonl` live under
 Tests: `python3 tools/corpus-ledger/test_ledger.py` and
 `python3 tools/corpus-ledger/test_nightly.py`
 
+The nightly test supplies a quiet host load in both the test process and
+the archived Stage D driver it launches. It polls commands every 50 ms.
+A separate test feeds Stage D readings below, at and above the nightly
+ceiling and checks each 15-second sleep request and subsequent load check.
+These overrides live in the test process and its explicit child command.
+
 ## Full Stage D coverage
 
 The nightly's Stage D job runs only the ROMs with `gfx_tasks > 0` in the

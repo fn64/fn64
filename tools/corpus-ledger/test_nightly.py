@@ -30,6 +30,17 @@ import nightly_cohort  # noqa: E402
 
 REPO = TOOL.parent.parent
 ROMS = [f"{c}" * 64 for c in "123"]
+QUIET_LOAD = (1.0, 1.0, 1.0)
+# The parent's mock ends at exec. Run the archived script with its original argv
+# and import directory, setting load only in this test child.
+STAGE_D_CHILD = f"""
+import os, runpy, sys
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+os.getloadavg = lambda: {QUIET_LOAD}
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
 # Prints what k10-probe prints: a `done:` line, or a panic with its counters.
 # ROM 3 panics; with --force-guest-kernel ROM 1 renders nothing. Each call is logged.
 FAKE_PROBE = r"""#!/bin/sh
@@ -206,9 +217,18 @@ class NightlyCase(unittest.TestCase):
         self.reel = root / "reel"
         env = {"FN64_LEDGER_INDEX": str(index), "FN64_RUN_SLOT": "off", "FN64_NIGHTLY_QUIET": "1",
                "FN64_NIGHTLY_REEL_ROOT": str(self.reel), "FN64_NIGHTLY_REEL_REF": "HEAD"}
-        for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(nightly.os, "getloadavg", lambda: (1.0, 1.0, 1.0))):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        run_command = nightly.Night.run_command
+
+        def run_test_command(night, job, cmd, cwd, env=None):
+            if job["kind"] == "stage-d":
+                self.assertEqual(cmd[:2], [sys.executable, str(cwd / "tools/stage-d/stage_d.py")])
+                cmd = [cmd[0], "-c", STAGE_D_CHILD, *cmd[1:]]
+            return run_command(night, job, cmd, cwd, env)
+
+        self.enterContext(mock.patch.dict(os.environ, env))
+        self.enterContext(mock.patch.object(nightly.os, "getloadavg", lambda: QUIET_LOAD))
+        self.enterContext(mock.patch.object(nightly, "POLL_S", 0.05))
+        self.enterContext(mock.patch.object(nightly.Night, "run_command", run_test_command))
         self.sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True,
                                   check=True).stdout.strip()
 
@@ -228,6 +248,24 @@ class NightlyCase(unittest.TestCase):
         night.state.setdefault("binaries", {})["k10-probe"] = str(self.probe)
         night.save()
         return night
+
+
+class StageDGateTests(unittest.TestCase):
+    def test_waits_at_or_above_the_nightly_ceiling_and_resumes_below_it(self):
+        with mock.patch.object(sys, "path", [str(REPO / "tools/stage-d"), *sys.path]):
+            import stage_d
+
+        for loads in ((23.99,), (24, 23.99), (25, 24, 23.99)):
+            with self.subTest(loads=loads):
+                gate = stage_d.Gate(max_parallel=1, load_ceiling=nightly.DEFAULT_QUEUE["load_ceiling"])
+                host = mock.Mock()
+                host.getloadavg.side_effect = [(load, 1.0, 1.0) for load in loads]
+                with mock.patch.object(stage_d.os, "getloadavg", host.getloadavg), \
+                        mock.patch.object(stage_d.time, "sleep", host.sleep):
+                    gate.acquire()
+                    gate.release()
+                self.assertEqual(host.mock_calls, [mock.call.getloadavg()] +
+                                 [mock.call.sleep(15), mock.call.getloadavg()] * (len(loads) - 1))
 
 
 class NightlyTests(NightlyCase):
@@ -647,9 +685,7 @@ class NightlyTests(NightlyCase):
                      "budget_min": budget_min},
                     {"id": "after", "kind": "command", "priority": 2, "enabled": True, "argv": ["true"]}]
 
-        for p in (mock.patch.object(nightly, "POLL_S", 0.05), mock.patch.object(nightly, "PAUSE_GRACE_S", 1)):
-            p.start()
-            self.addCleanup(p.stop)
+        self.enterContext(mock.patch.object(nightly, "PAUSE_GRACE_S", 1))
         # The window closes while the sweep runs: it is paused, not failed, and the night ends.
         for mode, date in (("polite", "p1"), ("stubborn", "p2")):
             pause.touch()
@@ -2166,7 +2202,7 @@ class StageDCoverageTests(NightlyCase):
             self.assertIn(key, text)
             text = text.replace(key, f"{key.split(' = ')[0]} = {short}")
         crit.write_text(text)
-        with mock.patch.dict(os.environ, {"SD_CALLS": str(calls)}), mock.patch.object(nightly, "POLL_S", 0.05):
+        with mock.patch.dict(os.environ, {"SD_CALLS": str(calls)}):
             self.assertTrue(night.run())
         picked = {jid: json.loads((night.dir / jid / "selection.json").read_text()) for jid in ("stage-d", "stage-d-all")}
         self.assertEqual({jid: (s["pool"], [r["sha256"][0] for r in s["roms"]]) for jid, s in picked.items()},
