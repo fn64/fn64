@@ -726,13 +726,27 @@ impl WindowApp {
     }
 
     fn dispatch_load_state(&mut self, slot: StateSlot) {
+        if !self.save_states.try_begin_transition(Some(slot)) {
+            return;
+        }
         let thumbnail = self.capture_save_thumbnail();
         self.send(EmuCommand::LoadState { slot, thumbnail });
     }
 
     fn dispatch_undo_load(&mut self) {
+        if !self.save_states.try_begin_transition(None) {
+            return;
+        }
         let thumbnail = self.capture_save_thumbnail();
         self.send(EmuCommand::UndoLoad { thumbnail });
+    }
+
+    fn dispatch_redo_load(&mut self) {
+        if !self.save_states.try_begin_transition(None) {
+            return;
+        }
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::RedoLoad { thumbnail });
     }
 
     fn apply_couch_command(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
@@ -808,6 +822,7 @@ impl WindowApp {
             CouchCommand::SaveState(slot) => self.dispatch_save_state(slot),
             CouchCommand::LoadState(slot) => self.dispatch_load_state(slot),
             CouchCommand::UndoLoad => self.dispatch_undo_load(),
+            CouchCommand::RedoLoad => self.dispatch_redo_load(),
             CouchCommand::ExportStandaloneApp => {
                 self.couch_note("Standalone export is not available yet.");
             }

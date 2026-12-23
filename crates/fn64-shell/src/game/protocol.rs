@@ -138,6 +138,9 @@ pub(super) enum EmuCommand {
     UndoLoad {
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },
+    RedoLoad {
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {

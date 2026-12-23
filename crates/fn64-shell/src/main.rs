@@ -3912,6 +3912,7 @@ mod game {
             }
             #[cfg(fn64_game_linked)]
             let _ = thumbnail;
+            self.save_state_board.finish_transition();
             self.save_state_board.post(
                 "Couldn't undo load: this session has no save states".to_owned(),
                 true,
@@ -3919,7 +3920,27 @@ mod game {
             self.invalidate_present_cache();
         }
 
+        fn redo_load(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                if states.redo_load(thumbnail) {
+                    self.follow_loaded_timeline();
+                }
+                self.invalidate_present_cache();
+                return;
+            }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
+            self.save_state_board.finish_transition();
+            self.save_state_board.post(
+                "Couldn't redo load: this session has no save states".to_owned(),
+                true,
+            );
+            self.invalidate_present_cache();
+        }
+
         fn refuse_save_state(&mut self, verb: &str, slot: fn64_ui::couch::StateSlot) {
+            self.save_state_board.finish_transition();
             self.save_state_board.post(
                 format!(
                     "Couldn't {verb} {}: this session has no save states",
@@ -4231,6 +4252,7 @@ mod game {
                 EmuCommand::SaveState { slot, thumbnail } => self.save_state(slot, thumbnail),
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
+                EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
                     if let Some(fr) = self.flight_recorder.as_mut() {
@@ -4420,6 +4442,7 @@ mod game {
                     | EmuCommand::SaveState { .. }
                     | EmuCommand::LoadState { .. }
                     | EmuCommand::UndoLoad { .. }
+                    | EmuCommand::RedoLoad { .. }
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );

@@ -1506,15 +1506,25 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   another format or any damage is a typed error raised before the session
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
-- **Player saves and Undo Load:** before any load applies, `UndoRing` captures
-  the settled session (inside `restore_session`'s `before_apply` hook, after
-  pending EEPROM writes commit) and stages it atomically into the 8-entry ring
-  (oldest evicted), then runs the existing `.pre-load.bak` backup of the
-  cartridge save and port 1 Controller Pak. If safety capture or storage fails,
-  the load aborts with a visible error and leaves the session and save files
-  untouched. Undo restores the newest ring entry through the same hook (so Undo
-  is itself undoable and restores exact save bytes); the drawer shows
-  `"Loaded slot N · Undo"` until the next save.
+- **Player saves and Undo / Redo Load:** before any load applies, `UndoRing`
+  captures the settled session (inside `restore_session`'s `before_apply` hook,
+  after pending EEPROM writes commit) and stages it atomically onto an 8-entry
+  undo stack (`undo-<seq>.fn64state`, oldest evicted), then runs the existing
+  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak. If
+  safety capture, staging, backup, or restore fails, any staged file is removed
+  and the session, save files, and history remain untouched. `Undo` steps back
+  one entry per press until the oldest, moving the replaced live state onto a
+  bounded 8-entry redo stack (`redo-<seq>.fn64state`) and deleting the restored
+  undo file only after the restore succeeds and the replaced state is stored;
+  `Redo` steps forward symmetrically. A new `Load` after an `Undo` starts a new
+  branch by clearing redo entries while preserving older undo history. Across a
+  restart, compatible `undo-*.fn64state` entries persist and the drawer offers
+  `"Before your last load · Undo"`; session-local `redo-*.fn64state` files do
+  not survive restart and are pruned when `UndoRing::open` runs. If the newest
+  undo or redo entry is damaged, it is skipped with a player-visible notice and
+  left untouched on disk so older intact entries remain reachable. Duplicate
+  Load, Undo, and Redo requests are ignored while one transition is pending;
+  the banner clears on the next successful save.
 - **Drawer cards and live preview:** the Saves tab displays a live `"NOW"`
   preview above the four slot cards (empty, filled, loading, unavailable with
   reason). The preview downscales staged frames on the main thread with a box

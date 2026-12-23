@@ -92,6 +92,26 @@ impl PreparedRom {
         Ok(Self::from_boot_bank(rom.bytes, bank, options))
     }
 
+    /// Construct a `PreparedRom` directly from a synthetic boot bank for
+    /// cross-crate shell tests (no IPL3 CRC required; zero game content).
+    #[doc(hidden)]
+    pub fn from_boot_bank_for_test(
+        rom: Vec<u8>,
+        rom_start: u32,
+        rom_end: u32,
+        va_start: u32,
+        options: DiscoverOptions,
+    ) -> Self {
+        assert!(
+            rom_start < rom_end
+                && (rom_end as usize) <= rom.len()
+                && (rom_end - rom_start).is_multiple_of(4),
+            "invalid synthetic boot bank {rom_start:#x}..{rom_end:#x} in {} bytes",
+            rom.len()
+        );
+        Self::from_boot_bank(rom, BootBank { rom_start, rom_end, va_start }, options)
+    }
+
     /// `rom` is normalized and covers `bank`.
     pub(crate) fn from_boot_bank(rom: Vec<u8>, bank: BootBank, options: DiscoverOptions) -> Self {
         let DiscoverOptions {

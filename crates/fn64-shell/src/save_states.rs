@@ -1,10 +1,10 @@
-//! Save-state slots and Undo Load ring of the running game.
+//! Save-state slots and Undo / Redo Load history of the running game.
 //!
 //! The emulation thread owns the session, so it captures, restores, and runs
 //! safety captures inside `restore_session`'s `before_apply` hook; the window
-//! thread owns the keys, the drawer, live preview thumbnails, and the toast.
-//! [`SaveStateBoard`] carries slot metadata, undo banner state, and notices
-//! back to the window.
+//! thread owns the keys, the drawer, live preview thumbnails, pending-action
+//! gating, and the toast. [`SaveStateBoard`] carries slot metadata, undo/redo
+//! banner state, and notices back to the window.
 
 use crate::save_preview::Thumbnail;
 use fn64_ui::couch::StateSlot;
@@ -55,6 +55,8 @@ impl PendingSlotOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardUndoBanner {
     pub label: String,
+    pub can_undo: bool,
+    pub can_redo: bool,
     pub busy: bool,
 }
 
@@ -65,18 +67,20 @@ pub struct BoardSnapshot {
     pub pending_slot: Option<(StateSlot, PendingSlotOp)>,
     pub undo_banner: Option<BoardUndoBanner>,
     pub undo_depth: usize,
+    pub redo_depth: usize,
     pub live_play_time_secs: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 struct BoardState {
     snapshot: BoardSnapshot,
+    pending_transition: bool,
     notices: VecDeque<Notice>,
 }
 
-/// Slot metadata, undo state, and notices written by the emulation thread and
-/// read by the window. Locks are held for cheap copies (`Arc<[u8]>` thumbnails)
-/// only.
+/// Slot metadata, undo/redo state, pending-transition gate, and notices
+/// written by the emulation thread and read by the window. Locks are held for
+/// cheap copies (`Arc<[u8]>` thumbnails) only.
 #[derive(Clone, Debug, Default)]
 pub struct SaveStateBoard(Arc<Mutex<BoardState>>);
 
@@ -103,11 +107,44 @@ impl SaveStateBoard {
         self.lock().snapshot.clone()
     }
 
+    /// Claim the single in-flight Load / Undo / Redo transition slot. Returns
+    /// `false` if another Load, Undo, or Redo is already pending so a double-
+    /// click or repeated hotkey does only one transition.
+    pub fn try_begin_transition(&self, loading_slot: Option<StateSlot>) -> bool {
+        let mut board = self.lock();
+        if board.pending_transition {
+            return false;
+        }
+        board.pending_transition = true;
+        if let Some(slot) = loading_slot {
+            board.snapshot.pending_slot = Some((slot, PendingSlotOp::Loading));
+        }
+        if let Some(banner) = &mut board.snapshot.undo_banner {
+            banner.busy = true;
+        }
+        true
+    }
+
+    /// Release the in-flight Load / Undo / Redo transition slot.
+    pub fn finish_transition(&self) {
+        let mut board = self.lock();
+        board.pending_transition = false;
+        if matches!(board.snapshot.pending_slot, Some((_, PendingSlotOp::Loading))) {
+            board.snapshot.pending_slot = None;
+        }
+        if let Some(banner) = &mut board.snapshot.undo_banner {
+            banner.busy = false;
+        }
+    }
+
     pub fn set_unavailable(&self, reason: impl Into<String>) {
         let mut board = self.lock();
+        board.pending_transition = false;
         board.snapshot.availability = BoardAvailability::Unavailable(reason.into());
         board.snapshot.pending_slot = None;
         board.snapshot.undo_banner = None;
+        board.snapshot.undo_depth = 0;
+        board.snapshot.redo_depth = 0;
     }
 
     pub fn set_pending_slot(&self, pending: Option<(StateSlot, PendingSlotOp)>) {
@@ -130,11 +167,19 @@ impl SaveStateBoard {
     }
 
     #[cfg(fn64_runtime_rom)]
-    fn set_available_slots(&self, slots: [Option<BoardSlot>; 4], undo_depth: usize) {
+    fn set_available_slots(
+        &self,
+        slots: [Option<BoardSlot>; 4],
+        undo_banner: Option<BoardUndoBanner>,
+        undo_depth: usize,
+        redo_depth: usize,
+    ) {
         let mut board = self.lock();
         board.snapshot.availability = BoardAvailability::Available;
         board.snapshot.slots = slots;
+        board.snapshot.undo_banner = undo_banner;
         board.snapshot.undo_depth = undo_depth;
+        board.snapshot.redo_depth = redo_depth;
     }
 
     #[cfg(fn64_runtime_rom)]
@@ -143,10 +188,16 @@ impl SaveStateBoard {
     }
 
     #[cfg(fn64_runtime_rom)]
-    fn set_undo_state(&self, banner: Option<BoardUndoBanner>, depth: usize) {
+    fn set_history_state(
+        &self,
+        banner: Option<BoardUndoBanner>,
+        undo_depth: usize,
+        redo_depth: usize,
+    ) {
         let mut board = self.lock();
         board.snapshot.undo_banner = banner;
-        board.snapshot.undo_depth = depth;
+        board.snapshot.undo_depth = undo_depth;
+        board.snapshot.redo_depth = redo_depth;
     }
 
     #[cfg(fn64_runtime_rom)]
@@ -186,7 +237,7 @@ mod session {
     use crate::save_file::ControllerPakFile;
     use fn64_session::save_states::{
         capture_session, write_atomically, LoadableState, SaveBlocker, SaveStateError, SlotMeta,
-        StateFileError, StateSlots, UndoRing, MASTER_CLOCK_HZ,
+        StateFileError, StateSlots, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::io;
@@ -206,8 +257,6 @@ mod session {
         board: SaveStateBoard,
         /// Compression and the disk write of the last save.
         writer: Option<(StateSlot, BoardSlot, JoinHandle<Result<(), StateFileError>>)>,
-        last_loaded_slot: Option<StateSlot>,
-        last_action_was_undo: bool,
     }
 
     impl SaveStates {
@@ -221,7 +270,13 @@ mod session {
             let undo = UndoRing::open(slots.undo_dir(), slots.rom_sha256());
             let board = SaveStateBoard::default();
             let initial_slots = metas_to_board_slots(slots.slot_metas());
-            board.set_available_slots(initial_slots, undo.len());
+            let initial_banner = (!undo.is_empty()).then(|| BoardUndoBanner {
+                label: "Before your last load".to_owned(),
+                can_undo: true,
+                can_redo: false,
+                busy: false,
+            });
+            board.set_available_slots(initial_slots, initial_banner, undo.len(), undo.redo_len());
             Self {
                 slots,
                 undo,
@@ -229,8 +284,6 @@ mod session {
                 controller_pak,
                 board,
                 writer: None,
-                last_loaded_slot: None,
-                last_action_was_undo: false,
             }
         }
 
@@ -288,24 +341,25 @@ mod session {
         }
 
         /// Replace the session with `slot` after safety-capturing the current
-        /// state into the undo ring. `true` if it was replaced.
+        /// state onto the undo stack. `true` if it was replaced.
         pub fn load(&mut self, slot: StateSlot, safety_thumbnail: Option<Thumbnail>) -> bool {
             self.finish();
             self.board
                 .set_pending_slot(Some((slot, PendingSlotOp::Loading)));
             let loaded = self.try_load(slot, safety_thumbnail);
-            self.board.set_pending_slot(None);
+            self.board.finish_transition();
             match &loaded {
                 Ok(()) => {
                     self.flush_pak_after_restore();
-                    self.last_loaded_slot = Some(slot);
-                    self.last_action_was_undo = false;
-                    self.board.set_undo_state(
+                    self.board.set_history_state(
                         Some(BoardUndoBanner {
                             label: format!("Loaded slot {}", slot.label()),
+                            can_undo: !self.undo.is_empty(),
+                            can_redo: false,
                             busy: false,
                         }),
                         self.undo.len(),
+                        self.undo.redo_len(),
                     );
                     self.refresh_play_time();
                     self.board.post(format!("Loaded {}", slot_name(slot)), false);
@@ -315,37 +369,99 @@ mod session {
             loaded.is_ok()
         }
 
-        /// Restore the newest safety snapshot from the undo ring, pushing the
-        /// replaced state so Undo is itself undoable. `true` if restored.
+        /// Step back to the newest intact safety snapshot in the undo stack,
+        /// saving the replaced state for Redo. `true` if restored.
         pub fn undo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
             self.finish();
             self.board.set_undo_busy(true);
             let undone = self.try_undo(safety_thumbnail);
-            self.board.set_undo_busy(false);
-            match &undone {
-                Ok(()) => {
+            self.board.finish_transition();
+            match undone {
+                Ok(outcome) => {
                     self.flush_pak_after_restore();
-                    self.last_action_was_undo = !self.last_action_was_undo;
-                    let label = if self.last_action_was_undo {
+                    let can_undo = !self.undo.is_empty();
+                    let can_redo = self.undo.has_redo();
+                    let label = if can_undo {
                         "Undid load".to_owned()
-                    } else if let Some(slot) = self.last_loaded_slot {
-                        format!("Loaded slot {}", slot.label())
                     } else {
-                        "Restored state".to_owned()
+                        "Back to pre-load state".to_owned()
                     };
-                    self.board.set_undo_state(
-                        Some(BoardUndoBanner { label, busy: false }),
+                    self.board.set_history_state(
+                        Some(BoardUndoBanner {
+                            label,
+                            can_undo,
+                            can_redo,
+                            busy: false,
+                        }),
                         self.undo.len(),
+                        self.undo.redo_len(),
                     );
                     self.refresh_play_time();
-                    self.board.post("Undid load".to_owned(), false);
+                    if outcome.skipped_damaged > 0 {
+                        let plural = if outcome.skipped_damaged == 1 { "" } else { "s" };
+                        self.board.post(
+                            format!(
+                                "Skipped {} damaged undo snapshot{plural} (left on disk); restored an older state",
+                                outcome.skipped_damaged
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.board.post("Undid load".to_owned(), false);
+                    }
+                    true
                 }
                 Err(error) => {
                     self.board
                         .post(format!("Couldn't undo load: {error}"), true);
+                    false
                 }
             }
-            undone.is_ok()
+        }
+
+        /// Step forward to the newest intact snapshot in the redo stack,
+        /// saving the replaced state back onto the undo stack. `true` if restored.
+        pub fn redo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
+            self.finish();
+            self.board.set_undo_busy(true);
+            let redone = self.try_redo(safety_thumbnail);
+            self.board.finish_transition();
+            match redone {
+                Ok(outcome) => {
+                    self.flush_pak_after_restore();
+                    let can_undo = !self.undo.is_empty();
+                    let can_redo = self.undo.has_redo();
+                    self.board.set_history_state(
+                        Some(BoardUndoBanner {
+                            label: "Redid load".to_owned(),
+                            can_undo,
+                            can_redo,
+                            busy: false,
+                        }),
+                        self.undo.len(),
+                        self.undo.redo_len(),
+                    );
+                    self.refresh_play_time();
+                    if outcome.skipped_damaged > 0 {
+                        let plural = if outcome.skipped_damaged == 1 { "" } else { "s" };
+                        self.board.post(
+                            format!(
+                                "Skipped {} damaged redo snapshot{plural} (left on disk); restored another state",
+                                outcome.skipped_damaged
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.board.post("Redid load".to_owned(), false);
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.board
+                        .post(format!("Couldn't redo load: {error}"), true);
+                    false
+                }
+            }
         }
 
         /// Report a finished background write. `true` if there was one.
@@ -371,9 +487,8 @@ mod session {
                 Ok(Ok(())) => {
                     self.board.set_slot(slot, Some(board_slot));
                     // Clear the "Loaded slot N · Undo" banner on the next save.
-                    self.last_loaded_slot = None;
-                    self.last_action_was_undo = false;
-                    self.board.set_undo_state(None, self.undo.len());
+                    self.board
+                        .set_history_state(None, self.undo.len(), self.undo.redo_len());
                     self.board.post(format!("Saved {}", slot_name(slot)), false);
                 }
                 Ok(Err(error)) => self.report_failed("save", slot, &error),
@@ -400,7 +515,10 @@ mod session {
             Ok(())
         }
 
-        fn try_undo(&mut self, safety_thumbnail: Option<Thumbnail>) -> Result<(), Box<dyn Error>> {
+        fn try_undo(
+            &mut self,
+            safety_thumbnail: Option<Thumbnail>,
+        ) -> Result<UndoOutcome, Box<dyn Error>> {
             let safety_meta = SlotMeta {
                 saved_at_unix_ms: None,
                 play_time_secs: None,
@@ -408,14 +526,31 @@ mod session {
             };
             let cartridge_save = self.cartridge_save.clone();
             let controller_pak = self.controller_pak.clone();
-            self.undo.undo_load(safety_meta, move |state| {
+            let outcome = self.undo.undo_load(safety_meta, move |state| {
                 before_apply_backup(&cartridge_save, &controller_pak, state)
             })?;
-            Ok(())
+            Ok(outcome)
+        }
+
+        fn try_redo(
+            &mut self,
+            safety_thumbnail: Option<Thumbnail>,
+        ) -> Result<UndoOutcome, Box<dyn Error>> {
+            let safety_meta = SlotMeta {
+                saved_at_unix_ms: None,
+                play_time_secs: None,
+                thumbnail: safety_thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
+            };
+            let cartridge_save = self.cartridge_save.clone();
+            let controller_pak = self.controller_pak.clone();
+            let outcome = self.undo.redo_load(safety_meta, move |state| {
+                before_apply_backup(&cartridge_save, &controller_pak, state)
+            })?;
+            Ok(outcome)
         }
 
         /// Persist any Controller Pak bytes restored by `LoadableState::restore`
-        /// so the `.p1.mpk` file on disk reflects the load/undo immediately.
+        /// so the `.p1.mpk` file on disk reflects the load/undo/redo immediately.
         fn flush_pak_after_restore(&self) {
             if let Some(pak) = self.controller_pak.upgrade() {
                 if let Err(error) = pak.flush_port_one() {
@@ -483,6 +618,98 @@ mod session {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::rc::Rc;
+
+        /// Minimal synthetic GuestKernel cartridge: increments a counter word in
+        /// RDRAM in a tight loop so every step mutates live CPU/RDRAM state
+        /// without needing a GPU adapter or any ROM content.
+        fn synthetic_shell_kernel() -> fn64_session::PreparedRom {
+            const ENTRY: u32 = 0x8000_0400;
+            const ROM_START: u32 = 0x1000;
+            const BANK_LEN: u32 = 0x1000;
+            let mut rom = vec![0u8; (ROM_START + BANK_LEN) as usize];
+            rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+            rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+            rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+            // lui t0, 0x8010; addiu t1, zero, 0; loop: addiu t1, t1, 1; sw t1, 0(t0); j loop; nop
+            let loop_va = ENTRY + 8;
+            let words: [u32; 6] = [
+                15 << 26 | 8 << 16 | 0x8010,              // lui t0, 0x8010
+                9 << 26 | 9 << 16,                        // addiu t1, zero, 0
+                9 << 26 | 9 << 21 | 9 << 16 | 1,          // addiu t1, t1, 1
+                43 << 26 | 8 << 21 | 9 << 16,             // sw t1, 0(t0)
+                2 << 26 | ((loop_va >> 2) & 0x03ff_ffff), // j loop
+                0,                                        // nop
+            ];
+            for (i, word) in words.iter().enumerate() {
+                let at = ROM_START as usize + i * 4;
+                rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            fn64_session::PreparedRom::from_boot_bank_for_test(
+                rom,
+                ROM_START,
+                ROM_START + BANK_LEN,
+                ENTRY,
+                Default::default(),
+            )
+        }
+
+        fn on_shell_session_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::thread::spawn(|| {
+                let out = body();
+                let _ = fn64_abi::teardown_and_reset_session();
+                out
+            })
+            .join()
+            .expect("shell session thread")
+        }
+
+        fn boot_shell_guest(save_path: &Path, pak_dir: &Path, rom_sha_hex: &str) -> Rc<ControllerPakFile> {
+            let prepared = synthetic_shell_kernel();
+            let installed = prepared.install();
+            fn64_session::configure_interactive_observation();
+            fn64_abi::set_save(Box::new(
+                fn64_runtime::FileSaveStorage::open_for_device(
+                    save_path,
+                    fn64_runtime::SaveType::Eeprom4k,
+                )
+                .expect("open save file"),
+            ));
+            let (pak_file, pak) =
+                ControllerPakFile::open(pak_dir, rom_sha_hex).expect("open controller pak");
+            fn64_abi::attach_controller_pak(0, pak);
+            installed
+                .start(fn64_session::StartOptions::default())
+                .expect("start synthetic guest");
+            for _ in 0..8 {
+                assert!(fn64_abi::run_one_step());
+            }
+            Rc::new(pak_file)
+        }
+
+        fn set_pak_byte(pak_file: &ControllerPakFile, byte: u8) {
+            let mut image = vec![byte; fn64_runtime::pfs::PFS_BANK_CAPACITY];
+            image[0] = byte ^ 0x5a;
+            pak_file.write_image(&image).expect("write pak image");
+            let pak = fn64_runtime::ControllerPak::from_raw_image(image.into_boxed_slice())
+                .expect("valid pak");
+            fn64_abi::attach_controller_pak(0, pak);
+        }
+
+        fn write_eeprom(bytes: [u8; 8]) {
+            let mut buffer = [0u32; 2];
+            for (word, chunk) in buffer.iter_mut().zip(bytes.chunks_exact(4)) {
+                *word = u32::from_be_bytes(chunk.try_into().unwrap());
+            }
+            let mut ctx = fn64_abi::RecompContext::zeroed();
+            ctx.r6 = 0xffff_ffff_8000_0000;
+            ctx.r7 = 8;
+            // SAFETY: reads one 8-byte EEPROM block from `buffer`.
+            unsafe { fn64_abi::osEepromLongWrite_recomp(buffer.as_mut_ptr().cast(), &mut ctx) };
+            assert_eq!(ctx.r2, 0);
+        }
 
         #[test]
         fn a_backup_is_taken_only_when_a_load_would_change_the_save() {
@@ -531,7 +758,229 @@ mod session {
                 board.take_notice().expect("undo notice").text,
                 "Couldn't undo load: nothing to undo"
             );
+            assert!(!states.redo_load(None));
+            assert_eq!(
+                board.take_notice().expect("redo notice").text,
+                "Couldn't redo load: nothing to redo"
+            );
             assert_eq!(board.take_notice(), None);
+        }
+
+        #[test]
+        fn restart_with_existing_undo_entry_offers_before_your_last_load_banner() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let slots = StateSlots::new(dir.path(), [1; 32]);
+            let mut ring = UndoRing::open(slots.undo_dir(), slots.rom_sha256());
+            ring.push(SlotMeta::default(), b"player progress").expect("push");
+
+            let states = SaveStates::new(slots, dir.path().join("game.sav"), Weak::new());
+            let snap = states.board().snapshot();
+            assert_eq!(snap.undo_depth, 1);
+            assert_eq!(snap.redo_depth, 0);
+            let banner = snap
+                .undo_banner
+                .expect("restart with an undo copy on disk must offer Undo");
+            assert_eq!(banner.label, "Before your last load");
+            assert!(banner.can_undo);
+            assert!(!banner.can_redo);
+            assert!(!banner.busy);
+        }
+
+        /// Shell-level test catching Mutant M1 (shell load skips the undo ring)
+        /// and Mutant M2 (Controller Pak flush after restore is a no-op), plus
+        /// verifying Undo -> Redo, damaged-newest skip notice, and restart Undo.
+        #[test]
+        fn shell_load_records_undo_flushes_pak_to_disk_and_supports_undo_redo_and_restart() {
+            const SAVE_1: [u8; 8] = *b"slot1AAA";
+            const SAVE_LIVE: [u8; 8] = *b"liveBBBB";
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x2a; 32];
+                let rom_sha_hex = "2a".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+                let mut states = SaveStates::new(
+                    slots.clone(),
+                    save_path.clone(),
+                    Rc::downgrade(&pak_file),
+                );
+
+                // Save Slot 1 with SAVE_1 and Pak byte 0x11.
+                write_eeprom(SAVE_1);
+                set_pak_byte(&pak_file, 0x11);
+                states.save(StateSlot::One, None);
+                states.finish();
+                assert_eq!(std::fs::read(pak_file.path()).expect("pak 1")[0], 0x11 ^ 0x5a);
+
+                // Advance live session and write SAVE_LIVE + Pak byte 0x22.
+                for _ in 0..8 {
+                    assert!(fn64_abi::run_one_step());
+                }
+                write_eeprom(SAVE_LIVE);
+                set_pak_byte(&pak_file, 0x22);
+                let live_state = capture_session().expect("capture live");
+                assert_eq!(std::fs::read(pak_file.path()).expect("pak live")[0], 0x22 ^ 0x5a);
+
+                // Load Slot 1 through SaveStates:
+                // - Catches M1: undo_depth must be 1 and Undo must restore live_state.
+                // - Catches M2: .p1.mpk on disk must IMMEDIATELY reflect 0x11 without any exit flush!
+                assert!(states.load(StateSlot::One, None));
+                let snap = states.board().snapshot();
+                assert_eq!(snap.undo_depth, 1, "shell load must record safety copy in UndoRing (M1)");
+                assert_eq!(snap.redo_depth, 0);
+                let banner = snap.undo_banner.expect("Loaded slot 1 banner");
+                assert_eq!(banner.label, "Loaded slot 1");
+                assert!(banner.can_undo && !banner.can_redo);
+                assert_eq!(
+                    std::fs::read(pak_file.path()).expect("pak on disk after load")[0],
+                    0x11 ^ 0x5a,
+                    "Controller Pak file on disk must be flushed immediately after load (M2)"
+                );
+                assert_eq!(std::fs::read(&save_path).expect("save after load")[..8], SAVE_1);
+
+                // Simulate restart with the safety copy on disk: new SaveStates
+                // must offer "Before your last load · Undo" and actually restore live_state.
+                let mut restarted = SaveStates::new(
+                    slots.clone(),
+                    save_path.clone(),
+                    Rc::downgrade(&pak_file),
+                );
+                let restart_snap = restarted.board().snapshot();
+                assert_eq!(restart_snap.undo_depth, 1);
+                assert_eq!(
+                    restart_snap.undo_banner.as_ref().map(|b| b.label.as_str()),
+                    Some("Before your last load")
+                );
+
+                // Undo restores live_state, SAVE_LIVE, and flushes Pak 0x22 to disk.
+                assert!(restarted.undo_load(None));
+                assert_eq!(capture_session().expect("after undo"), live_state);
+                assert_eq!(std::fs::read(&save_path).expect("save after undo")[..8], SAVE_LIVE);
+                assert_eq!(
+                    std::fs::read(pak_file.path()).expect("pak on disk after undo")[0],
+                    0x22 ^ 0x5a,
+                    "Controller Pak file on disk must be flushed immediately after undo (M2)"
+                );
+                let after_undo = restarted.board().snapshot();
+                assert_eq!(after_undo.undo_depth, 0);
+                assert_eq!(after_undo.redo_depth, 1);
+                let undo_banner = after_undo.undo_banner.expect("redo available");
+                assert!(!undo_banner.can_undo && undo_banner.can_redo);
+
+                // Redo restores Slot 1 and flushes Pak 0x11 back to disk.
+                assert!(restarted.redo_load(None));
+                assert_eq!(std::fs::read(&save_path).expect("save after redo")[..8], SAVE_1);
+                assert_eq!(
+                    std::fs::read(pak_file.path()).expect("pak on disk after redo")[0],
+                    0x11 ^ 0x5a,
+                    "Controller Pak file on disk must be flushed immediately after redo (M2)"
+                );
+                let after_redo = restarted.board().snapshot();
+                assert_eq!(after_redo.undo_depth, 1);
+                assert_eq!(after_redo.redo_depth, 0);
+                let redo_banner = after_redo.undo_banner.expect("undo available");
+                assert!(redo_banner.can_undo && !redo_banner.can_redo);
+            });
+        }
+
+        /// Shell-level test catching Mutant M3 (staged undo file left behind on
+        /// disk when before_apply_backup or restore fails after stage_write).
+        #[test]
+        fn shell_failed_load_cleans_up_staged_undo_file() {
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x3b; 32];
+                let rom_sha_hex = "3b".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+                let mut states = SaveStates::new(
+                    slots.clone(),
+                    save_path.clone(),
+                    Rc::downgrade(&pak_file),
+                );
+
+                // Save Slot 1 while EEPROM 4K is attached.
+                states.save(StateSlot::One, None);
+                states.finish();
+
+                // Switch live save device to EEPROM 16K so `state.restore()` fails
+                // with `Incompatible` AFTER `stage_write` has already written
+                // `undo-1.fn64state` inside `before_apply`.
+                fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                    fn64_runtime::SaveType::Eeprom16k,
+                )));
+                assert!(!states.load(StateSlot::One, None));
+                assert_eq!(states.board().snapshot().undo_depth, 0);
+
+                // Catches M3: the undo directory must have ZERO leftover staged files!
+                let leftover = std::fs::read_dir(slots.undo_dir())
+                    .map(|entries| entries.count())
+                    .unwrap_or(0);
+                assert_eq!(
+                    leftover, 0,
+                    "failed load must delete its uncommitted staged undo file (M3)"
+                );
+            });
+        }
+
+        /// Shell-level test verifying Item 3: a damaged newest undo file is
+        /// skipped with a visible player notice, left intact on disk, and the
+        /// older intact snapshot is restored.
+        #[test]
+        fn shell_undo_skips_damaged_newest_snapshot_notifies_player_and_keeps_file() {
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x4c; 32];
+                let rom_sha_hex = "4c".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+                let mut states = SaveStates::new(
+                    slots.clone(),
+                    save_path.clone(),
+                    Rc::downgrade(&pak_file),
+                );
+
+                states.save(StateSlot::One, None);
+                states.finish();
+                for _ in 0..6 {
+                    assert!(fn64_abi::run_one_step());
+                }
+                let progress = capture_session().expect("progress");
+                assert!(states.load(StateSlot::One, None)); // writes undo-1 (progress)
+                for _ in 0..6 {
+                    assert!(fn64_abi::run_one_step());
+                }
+                assert!(states.load(StateSlot::One, None)); // writes undo-2
+                // Drain prior notices.
+                while states.board().take_notice().is_some() {}
+
+                // Corrupt payload of newest undo file (undo-2).
+                let damaged_path = slots.undo_dir().join("undo-2.fn64state");
+                let mut raw = std::fs::read(&damaged_path).expect("read undo-2");
+                let last = raw.len() - 1;
+                raw[last] ^= 0xff;
+                std::fs::write(&damaged_path, &raw).expect("corrupt undo-2");
+
+                assert!(states.undo_load(None));
+                assert_eq!(capture_session().expect("restored progress"), progress);
+                assert!(
+                    damaged_path.exists(),
+                    "damaged undo file must be left on disk, not silently deleted"
+                );
+                let notice = states.board().take_notice().expect("skip warning notice");
+                assert!(notice.failed, "skip warning should use the prominent notice style");
+                assert!(
+                    notice.text.contains("Skipped 1 damaged undo snapshot"),
+                    "unexpected notice: {}",
+                    notice.text
+                );
+            });
         }
     }
 }
@@ -561,5 +1010,27 @@ mod tests {
             board.snapshot().availability,
             BoardAvailability::Unavailable("Save states are disabled during netplay.".to_owned())
         );
+    }
+
+    #[test]
+    fn pending_transition_guard_ignores_duplicate_load_undo_and_redo() {
+        let board = SaveStateBoard::default();
+        assert!(board.try_begin_transition(Some(StateSlot::One)));
+        assert!(
+            !board.try_begin_transition(Some(StateSlot::One)),
+            "double-click on same slot must be ignored while pending"
+        );
+        assert!(
+            !board.try_begin_transition(Some(StateSlot::Two)),
+            "second Load must be ignored while pending"
+        );
+        assert!(
+            !board.try_begin_transition(None),
+            "Undo/Redo must be ignored while a Load is pending"
+        );
+        board.finish_transition();
+        assert!(board.try_begin_transition(None));
+        assert!(!board.try_begin_transition(Some(StateSlot::One)));
+        board.finish_transition();
     }
 }

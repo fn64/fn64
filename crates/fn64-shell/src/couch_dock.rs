@@ -244,6 +244,8 @@ impl CouchDock {
         };
         let undo_banner = board.undo_banner.as_ref().map(|b| UndoBanner {
             label: b.label.as_str(),
+            can_undo: b.can_undo,
+            can_redo: b.can_redo,
             busy: b.busy,
         });
         let snapshot = GameSnapshot {
@@ -255,6 +257,7 @@ impl CouchDock {
                 cards,
                 undo_banner,
                 undo_depth: board.undo_depth,
+                redo_depth: board.redo_depth,
             }),
             toast: self.toast.as_ref().map(|(notice, _)| Toast {
                 text: &notice.text,
@@ -520,10 +523,13 @@ mod tests {
                 ],
                 pending_slot: Some((StateSlot::Three, PendingSlotOp::Loading)),
                 undo_banner: Some(BoardUndoBanner {
-                    label: "Loaded slot 1".to_owned(),
+                    label: "Undid load".to_owned(),
+                    can_undo: true,
+                    can_redo: true,
                     busy: false,
                 }),
-                undo_depth: 3,
+                undo_depth: 2,
+                redo_depth: 1,
                 live_play_time_secs: Some(845),
             });
         }

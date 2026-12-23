@@ -60,11 +60,17 @@ pub(super) fn draw_saves_tab(
     draw_now_preview(ui, states, state);
     if let Some(banner) = states.undo_banner {
         ui.add_space(8.0);
-        draw_undo_banner(ui, banner, states.undo_depth, commands);
+        draw_undo_banner(ui, banner, states.undo_depth, states.redo_depth, commands);
     }
     ui.add_space(10.0);
     ui.label(RichText::new("SAVE SLOTS").small().strong().color(TEXT_MUTED));
     ui.add_space(4.0);
+
+    let transition_busy = states.undo_banner.is_some_and(|banner| banner.busy)
+        || states
+            .cards
+            .iter()
+            .any(|card| matches!(card, SlotCardState::Loading { .. }));
 
     for slot in StateSlot::ALL {
         let index = slot.index();
@@ -73,6 +79,7 @@ pub(super) fn draw_saves_tab(
             ui,
             slot,
             active,
+            transition_busy,
             states.cards[index],
             &mut state.slot_textures[index],
             &mut state.texture_uploads,
@@ -132,6 +139,7 @@ fn draw_undo_banner(
     ui: &mut Ui,
     banner: UndoBanner<'_>,
     undo_depth: usize,
+    redo_depth: usize,
     commands: &mut Vec<CouchCommand>,
 ) {
     egui::Frame::new()
@@ -143,26 +151,51 @@ fn draw_undo_banner(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} ·", banner.label)).strong().color(TEXT));
-                let button_label = if banner.busy { "Undoing…" } else { "Undo" };
-                let hover = if undo_depth == 1 {
-                    "Restore previous state (1 snapshot in undo ring)".to_owned()
-                } else {
-                    format!("Restore previous state ({undo_depth} snapshots in undo ring)")
-                };
-                let button = ui
-                    .add_enabled(!banner.busy, egui::Button::new(RichText::new(button_label).strong().color(AMBER)))
-                    .on_hover_text(hover);
-                if button.clicked() {
-                    commands.push(CouchCommand::UndoLoad);
+                if banner.can_undo {
+                    let hover = if undo_depth == 1 {
+                        "Step back to the previous state (1 undo step available)".to_owned()
+                    } else {
+                        format!("Step back one state ({undo_depth} undo steps available)")
+                    };
+                    let button = ui
+                        .add_enabled(
+                            !banner.busy,
+                            egui::Button::new(RichText::new("Undo").strong().color(AMBER)),
+                        )
+                        .on_hover_text(hover);
+                    if button.clicked() {
+                        commands.push(CouchCommand::UndoLoad);
+                    }
+                }
+                if banner.can_redo {
+                    let hover = if redo_depth == 1 {
+                        "Step forward to the undone state (1 redo step available)".to_owned()
+                    } else {
+                        format!("Step forward one undone state ({redo_depth} redo steps available)")
+                    };
+                    let button = ui
+                        .add_enabled(
+                            !banner.busy,
+                            egui::Button::new(RichText::new("Redo").strong().color(TEXT)),
+                        )
+                        .on_hover_text(hover);
+                    if button.clicked() {
+                        commands.push(CouchCommand::RedoLoad);
+                    }
+                }
+                if banner.busy {
+                    ui.spinner();
                 }
             });
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_slot_card(
     ui: &mut Ui,
     slot: StateSlot,
     active: bool,
+    transition_busy: bool,
     card: SlotCardState<'_>,
     cached_tex: &mut Option<(u64, egui::TextureHandle)>,
     uploads: &mut u64,
@@ -240,7 +273,7 @@ fn draw_slot_card(
                                             .color(TEXT_MUTED),
                                     );
                                 }
-                                slot_actions(ui, slot, active, true, true, commands);
+                                slot_actions(ui, slot, active, true, !transition_busy, commands);
                             }
                             SlotCardState::Loading { status, .. } => {
                                 ui.horizontal(|ui| {

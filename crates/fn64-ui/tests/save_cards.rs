@@ -157,8 +157,10 @@ fn empty_card_renders_placeholder_saves_and_disables_load() {
 #[test]
 fn filled_card_with_thumbnail_renders_metadata_hover_tooltip_and_save_load() {
     let mut ui = CouchUi::new();
-    ui.context()
-        .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    ui.context().all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
     ui.select_drawer_tab(DrawerTab::Saves);
 
     let pixels = [0x42_u8; THUMB_BYTES];
@@ -489,65 +491,149 @@ fn live_now_placeholder_other_tabs_and_malformed_thumbnails_do_not_upload() {
 }
 
 #[test]
-fn undo_load_banner_emits_undo_disables_while_busy_and_hides_when_none() {
+fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_when_none() {
     let mut ui = CouchUi::new();
-    ui.context()
-        .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    ui.context().all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
     ui.select_drawer_tab(DrawerTab::Saves);
 
-    let ready = game_with_saves(Some(SaveStates {
+    // After a load (or restart with undo history): Undo shown, Redo hidden.
+    let undo_only = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         undo_banner: Some(UndoBanner {
             label: "Loaded slot 2",
+            can_undo: true,
+            can_redo: false,
             busy: false,
         }),
         undo_depth: 1,
+        redo_depth: 0,
         ..SaveStates::default()
     }));
-    let frame = game_frame(&mut ui, &ready);
+    let frame = game_frame(&mut ui, &undo_only);
     assert!(label(&frame, "Loaded slot 2 ·").is_some());
     assert!(label(&frame, "Undo").is_some());
-    assert!(label(&frame, "Undoing…").is_none());
+    assert!(label(&frame, "Redo").is_none(), "Redo appears only when redo_depth > 0");
 
     let undo_pos = label(&frame, "Undo").expect("Undo button");
     ui.push_event(egui::Event::PointerMoved(undo_pos));
-    let hovered = game_frame(&mut ui, &ready);
+    let hovered = game_frame(&mut ui, &undo_only);
     assert!(
-        label(&hovered, "Restore previous state (1 snapshot in undo ring)").is_some()
+        label(&hovered, "Step back to the previous state (1 undo step available)").is_some()
     );
 
     click(&mut ui, &frame, "Undo");
     assert_eq!(
-        game_frame(&mut ui, &ready).commands,
+        game_frame(&mut ui, &undo_only).commands,
         [CouchCommand::UndoLoad]
     );
 
-    let busy = game_with_saves(Some(SaveStates {
+    // After an Undo with older history still available: BOTH Undo and Redo appear.
+    let undo_and_redo = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         undo_banner: Some(UndoBanner {
-            label: "Loaded slot 2",
+            label: "Undid load",
+            can_undo: true,
+            can_redo: true,
+            busy: false,
+        }),
+        undo_depth: 2,
+        redo_depth: 1,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &undo_and_redo);
+    assert!(label(&frame, "Undid load ·").is_some());
+    assert!(label(&frame, "Undo").is_some());
+    assert!(label(&frame, "Redo").is_some());
+
+    // Verify Redo hover tooltip cleanly (without egui's post-click tooltip
+    // suppression from the Undo click above).
+    let mut redo_hover_ui = CouchUi::new();
+    redo_hover_ui.context().all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    redo_hover_ui.select_drawer_tab(DrawerTab::Saves);
+    let hover_frame = game_frame(&mut redo_hover_ui, &undo_and_redo);
+    let redo_pos = label(&hover_frame, "Redo").expect("Redo button");
+    redo_hover_ui.push_event(egui::Event::PointerMoved(redo_pos));
+    let hovered = game_frame(&mut redo_hover_ui, &undo_and_redo);
+    assert!(
+        label(&hovered, "Step forward to the undone state (1 redo step available)").is_some()
+    );
+
+    click(&mut ui, &frame, "Redo");
+    assert_eq!(
+        game_frame(&mut ui, &undo_and_redo).commands,
+        [CouchCommand::RedoLoad]
+    );
+
+    // Reached oldest entry: Undo hidden, Redo still shown.
+    let redo_only = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        undo_banner: Some(UndoBanner {
+            label: "Back to pre-load state",
+            can_undo: false,
+            can_redo: true,
+            busy: false,
+        }),
+        undo_depth: 0,
+        redo_depth: 2,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &redo_only);
+    assert!(label(&frame, "Back to pre-load state ·").is_some());
+    assert!(label(&frame, "Undo").is_none());
+    assert!(label(&frame, "Redo").is_some());
+
+    // Busy transition disables Undo, Redo, and slot Load buttons.
+    let busy = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        cards: [
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "just now",
+                absolute_time: "2026-12-23 14:42:19 UTC",
+                play_time: None,
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        undo_banner: Some(UndoBanner {
+            label: "Undid load",
+            can_undo: true,
+            can_redo: true,
             busy: true,
         }),
         undo_depth: 2,
+        redo_depth: 1,
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &busy);
-    assert!(label(&frame, "Loaded slot 2 ·").is_some());
-    assert!(label(&frame, "Undoing…").is_some());
-    assert!(label(&frame, "Undo").is_none());
-    click(&mut ui, &frame, "Undoing…");
+    click(&mut ui, &frame, "Undo");
     assert!(game_frame(&mut ui, &busy).commands.is_empty());
+    click(&mut ui, &frame, "Redo");
+    assert!(game_frame(&mut ui, &busy).commands.is_empty());
+    click_slot_action(&mut ui, &frame, StateSlot::One, "Load");
+    assert!(
+        game_frame(&mut ui, &busy).commands.is_empty(),
+        "slot Load must stay disabled while an undo/redo/load transition is pending"
+    );
 
+    // Banner hidden after next save.
     let cleared = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         undo_banner: None,
         undo_depth: 0,
+        redo_depth: 0,
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &cleared);
-    assert!(label(&frame, "Loaded slot 2 ·").is_none());
     assert!(label(&frame, "Undo").is_none());
-    assert!(label(&frame, "Undoing…").is_none());
+    assert!(label(&frame, "Redo").is_none());
 }
 
 #[test]

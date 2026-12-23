@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-pub use undo::{UndoEntry, UndoLoadError, UndoRing, UNDO_RING_CAPACITY};
+pub use undo::{
+    UndoEntry, UndoLoadError, UndoOutcome, UndoRing, REDO_RING_CAPACITY, UNDO_RING_CAPACITY,
+};
 
 const MAGIC: [u8; 8] = *b"fn64stat";
 /// Far above any real payload; bounds what a crafted file can make us inflate.

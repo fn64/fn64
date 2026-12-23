@@ -488,9 +488,11 @@ fn load_then_undo_and_undo_of_undo_restore_exact_state_and_save_bytes() {
         // Record the exact pre-load state B that was captured into the ring.
         let (_, captured_b) = ring.read_newest().expect("newest undo");
 
-        // Undo Load: restores exact state B + SAVE_B + pak 0x22, and pushes state A.
-        ring.undo_load(SlotMeta::default(), back_up_save).expect("undo load");
-        assert_eq!(ring.len(), 1);
+        // Undo Load: restores exact state B + SAVE_B + pak 0x22, and pushes state A to redo.
+        let undone = ring.undo_load(SlotMeta::default(), back_up_save).expect("undo load");
+        assert_eq!(undone.skipped_damaged, 0);
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.redo_len(), 1);
         assert_eq!(capture_session().expect("after undo"), captured_b);
         assert_eq!(read_sav(), SAVE_B);
         assert_eq!(current_pak_bytes()[0], 0x22 ^ 0xaa);
@@ -499,10 +501,12 @@ fn load_then_undo_and_undo_of_undo_restore_exact_state_and_save_bytes() {
             SAVE_A
         );
 
-        // Undo of Undo: restores exact state A + SAVE_A + pak 0x11!
-        ring.undo_load(SlotMeta::default(), back_up_save).expect("undo of undo");
+        // Redo Load: restores exact state A + SAVE_A + pak 0x11, and pushes state B back to undo!
+        let redone = ring.redo_load(SlotMeta::default(), back_up_save).expect("redo load");
+        assert_eq!(redone.skipped_damaged, 0);
         assert_eq!(ring.len(), 1);
-        assert_eq!(capture_session().expect("after undo of undo"), state_a);
+        assert_eq!(ring.redo_len(), 0);
+        assert_eq!(capture_session().expect("after redo"), state_a);
         assert_eq!(read_sav(), SAVE_A);
         assert_eq!(current_pak_bytes(), pak_a);
     });
@@ -537,10 +541,15 @@ fn undo_ring_evicts_oldest_at_capacity() {
         );
     }
 
-    // Re-opening from disk recovers the exact 8 entries in order.
+    // Drop a stale redo file in the same directory; reopening on restart must
+    // preserve all 8 undo entries and clear session-local redo files.
+    let stale_redo = ring.redo_path_for(99);
+    std::fs::write(&stale_redo, b"stale-redo").expect("write stale redo");
     let reopened = UndoRing::open(dir, ROM);
     let seqs: Vec<u64> = reopened.entries().map(|e| e.seq).collect();
     assert_eq!(seqs, (4..=11).collect::<Vec<_>>());
+    assert_eq!(reopened.redo_len(), 0);
+    assert!(!stale_redo.exists(), "restart must prune stale redo files");
 }
 
 #[test]
@@ -573,10 +582,10 @@ fn fault_injected_safety_capture_failure_leaves_state_and_save_files_untouched()
         let read_sav = || std::fs::read(&save_path).expect("read game.sav")[..8].to_vec();
         assert_eq!(read_sav(), SAVE_B);
 
-        // 1. Fault-inject safety capture failure.
+        // 1. Fault-inject safety capture failure during Load.
         let mut backup_called = false;
         let err = ring
-            .restore_with_safety(
+            .load_with_capture(
                 LoadableState::decode(&state_a).expect("decode A"),
                 SlotMeta::default(),
                 || Err(SaveStateError::Busy("injected safety capture fault")),
@@ -584,7 +593,6 @@ fn fault_injected_safety_capture_failure_leaves_state_and_save_files_untouched()
                     backup_called = true;
                     write_atomically(&backup_path, b"should-not-exist")
                 },
-                false,
             )
             .unwrap_err();
         assert!(matches!(err, UndoLoadError::SafetyCapture(SaveStateError::Busy(_))), "{err}");
@@ -594,7 +602,25 @@ fn fault_injected_safety_capture_failure_leaves_state_and_save_files_untouched()
         assert_eq!(capture_session().expect("state after fault"), state_b_before);
         assert!(ring.is_empty());
 
-        // 2. Fault-inject safety store failure (point undo dir at a regular file).
+        // 2. Fault-inject before_apply_backup failure after stage_write: staged
+        //    undo file must be cleaned up (no leftover files in undo dir).
+        let err = ring
+            .load_with_undo(
+                LoadableState::decode(&state_a).expect("decode A"),
+                SlotMeta::default(),
+                |_| -> Result<(), std::io::Error> {
+                    Err(std::io::Error::other("injected backup fault"))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, UndoLoadError::BeforeApply(_)), "{err}");
+        assert_eq!(read_sav(), SAVE_B);
+        assert_eq!(capture_session().expect("state after backup fault"), state_b_before);
+        assert!(ring.is_empty());
+        let leaked = std::fs::read_dir(&undo_dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(leaked, 0, "failed load must remove its staged undo file");
+
+        // 3. Fault-inject safety store failure (point undo dir at a regular file).
         let blocked_dir = root.path().join("not-a-dir");
         std::fs::write(&blocked_dir, b"file").expect("blocker file");
         let mut blocked_ring = UndoRing::new(blocked_dir, ROM);
@@ -614,5 +640,213 @@ fn fault_injected_safety_capture_failure_leaves_state_and_save_files_untouched()
         assert_eq!(read_sav(), SAVE_B);
         assert_eq!(capture_session().expect("state after store fault"), state_b_before);
         assert!(blocked_ring.is_empty());
+
+        // 4. Fault-inject safety capture failure during Undo and during Redo:
+        //    must leave live state, saves, and both stacks (including files) untouched!
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+        ring.load_with_undo(LoadableState::decode(&state_a).expect("decode A"), SlotMeta::default(), ok)
+            .expect("load A");
+        let undo_seq = ring.newest().expect("undo entry").seq;
+        let err = ring
+            .undo_load_with_capture(
+                SlotMeta::default(),
+                || Err(SaveStateError::Busy("injected undo capture fault")),
+                ok,
+            )
+            .unwrap_err();
+        assert!(matches!(err, UndoLoadError::SafetyCapture(_)), "{err}");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.redo_len(), 0);
+        assert!(ring.path_for(undo_seq).exists(), "restored undo file must not be deleted on failure");
+        assert_eq!(capture_session().expect("still A"), state_a);
+        assert_eq!(read_sav(), SAVE_A);
+
+        // Now perform a real Undo, then fault-inject capture failure during Redo.
+        ring.undo_load(SlotMeta::default(), ok).expect("real undo");
+        let redo_seq = ring.redo_entries().next_back().expect("redo entry").seq;
+        let err = ring
+            .redo_load_with_capture(
+                SlotMeta::default(),
+                || Err(SaveStateError::Busy("injected redo capture fault")),
+                ok,
+            )
+            .unwrap_err();
+        assert!(matches!(err, UndoLoadError::SafetyCapture(_)), "{err}");
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.redo_len(), 1);
+        assert!(ring.redo_path_for(redo_seq).exists(), "redo file must stay intact on failure");
+        assert_eq!(capture_session().expect("still B"), state_b_before);
+        assert_eq!(read_sav(), SAVE_B);
+    });
+}
+
+#[test]
+fn load_slot_one_then_two_same_slot_twice_and_new_branch_after_undo() {
+    const SAVE_1: [u8; 8] = *b"slot1AAA";
+    const SAVE_2: [u8; 8] = *b"slot2BBB";
+    const SAVE_P: [u8; 8] = *b"progCCCC";
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let save_path = root.path().join("game.sav");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+        let decode = |bytes: &[u8]| LoadableState::decode(bytes).expect("decode");
+        let read_sav = || std::fs::read(&save_path).expect("read game.sav")[..8].to_vec();
+
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(
+            fn64_runtime::FileSaveStorage::open_for_device(
+                &save_path,
+                fn64_runtime::SaveType::Eeprom4k,
+            )
+            .expect("save file"),
+        ));
+        write_eeprom_block(SAVE_1);
+        run_field();
+        let slot_one = capture_session().expect("slot 1");
+
+        (0..2).for_each(|_| run_field());
+        write_eeprom_block(SAVE_2);
+        run_field();
+        let slot_two = capture_session().expect("slot 2");
+
+        (0..3).for_each(|_| run_field());
+        write_eeprom_block(SAVE_P);
+        run_field();
+        let progress = capture_session().expect("live progress P");
+        assert_eq!(read_sav(), SAVE_P);
+
+        // Scenario A: Load slot 1, then slot 2, then Undo back to progress P.
+        ring.load_with_undo(decode(&slot_one), SlotMeta::default(), ok).expect("load 1");
+        ring.load_with_undo(decode(&slot_two), SlotMeta::default(), ok).expect("load 2");
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.redo_len(), 0);
+        assert_eq!(read_sav(), SAVE_2);
+
+        // Undo #1 -> slot 1; Undo #2 -> progress P!
+        ring.undo_load(SlotMeta::default(), ok).expect("undo 1");
+        assert_eq!(capture_session().expect("after undo 1"), slot_one);
+        assert_eq!(read_sav(), SAVE_1);
+        assert_eq!((ring.len(), ring.redo_len()), (1, 1));
+
+        ring.undo_load(SlotMeta::default(), ok).expect("undo 2");
+        assert_eq!(capture_session().expect("after undo 2"), progress);
+        assert_eq!(read_sav(), SAVE_P);
+        assert_eq!((ring.len(), ring.redo_len()), (0, 2));
+        assert!(matches!(ring.undo_load(SlotMeta::default(), ok), Err(UndoLoadError::Empty)));
+
+        // Redo #1 -> slot 1, then new Load (slot 2) starts a new branch:
+        // drops remaining redo entry while keeping older undo entry [P]!
+        ring.redo_load(SlotMeta::default(), ok).expect("redo 1");
+        assert_eq!(capture_session().expect("after redo 1"), slot_one);
+        assert_eq!((ring.len(), ring.redo_len()), (1, 1));
+        let doomed_redo = ring.redo_entries().next_back().expect("redo").seq;
+
+        ring.load_with_undo(decode(&slot_two), SlotMeta::default(), ok).expect("branch load");
+        assert_eq!(ring.redo_len(), 0, "new load after undo clears redo");
+        assert!(!ring.redo_path_for(doomed_redo).exists(), "dropped redo file deleted");
+        assert_eq!(ring.len(), 2, "older history [P, slot_one] preserved");
+
+        // Two Undos still reach P!
+        ring.undo_load(SlotMeta::default(), ok).expect("branch undo 1");
+        assert_eq!(capture_session().expect("slot 1"), slot_one);
+        ring.undo_load(SlotMeta::default(), ok).expect("branch undo 2");
+        assert_eq!(capture_session().expect("back to P"), progress);
+        assert_eq!(read_sav(), SAVE_P);
+
+        // Scenario B: Load the same slot twice in a row -> Undo steps back to P.
+        ring.load_with_undo(decode(&slot_one), SlotMeta::default(), ok).expect("same 1");
+        ring.load_with_undo(decode(&slot_one), SlotMeta::default(), ok).expect("same 2");
+        ring.undo_load(SlotMeta::default(), ok).expect("same undo 1");
+        ring.undo_load(SlotMeta::default(), ok).expect("same undo 2");
+        assert_eq!(capture_session().expect("back to P after double load"), progress);
+        assert_eq!(read_sav(), SAVE_P);
+    });
+}
+
+#[test]
+fn redo_stack_is_bounded_to_capacity() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+        boot_to_save_point();
+        let s = capture_session().expect("s");
+        let decode = || LoadableState::decode(&s).expect("decode");
+
+        // Fill undo to 8, undo 6 (redo=6), then push 4 more loads? No: a load
+        // clears redo, so to test redo eviction at REDO_RING_CAPACITY (8) we
+        // verify 8 consecutive undos stay bounded at 8 (cannot exceed cap).
+        for _ in 0..(UNDO_RING_CAPACITY + 2) {
+            ring.load_with_undo(decode(), SlotMeta::default(), ok).expect("load");
+        }
+        assert_eq!(ring.len(), UNDO_RING_CAPACITY);
+        for step in 1..=UNDO_RING_CAPACITY {
+            ring.undo_load(SlotMeta::default(), ok).expect("undo");
+            assert_eq!(ring.redo_len(), step.min(REDO_RING_CAPACITY));
+        }
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.redo_len(), REDO_RING_CAPACITY);
+    });
+}
+
+#[test]
+fn damaged_newest_undo_entry_is_skipped_without_deleting_and_older_restores() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("undo");
+        let mut ring = UndoRing::new(dir.clone(), ROM);
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+        let decode = |bytes: &[u8]| LoadableState::decode(bytes).expect("decode");
+
+        boot_to_save_point();
+        let slot_one = capture_session().expect("slot 1");
+        (0..2).for_each(|_| run_field());
+        let slot_two = capture_session().expect("slot 2");
+        (0..3).for_each(|_| run_field());
+        let progress = capture_session().expect("progress");
+
+        ring.load_with_undo(decode(&slot_one), SlotMeta::default(), ok).expect("load 1");
+        ring.load_with_undo(decode(&slot_two), SlotMeta::default(), ok).expect("load 2");
+        let newest_seq = ring.newest().expect("undo-2").seq;
+        let older_seq = ring.oldest().expect("undo-1").seq;
+
+        // Corrupt the compressed payload of newest (undo-2) while leaving its header valid.
+        let bad_path = ring.path_for(newest_seq);
+        let mut bytes = std::fs::read(&bad_path).expect("read newest");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&bad_path, bytes).expect("corrupt newest");
+
+        let mut reopened = UndoRing::open(dir, ROM);
+        // read_newest skips the damaged newest entry and returns undo-1 (progress).
+        let (entry, payload) = reopened.read_newest().expect("skips damaged newest");
+        assert_eq!(entry.seq, older_seq);
+        assert_eq!(payload, progress);
+        assert!(bad_path.exists(), "damaged file must not be deleted on read");
+
+        // undo_load skips undo-2, restores undo-1 (progress), reports skipped_damaged=1,
+        // deletes only the restored good undo-1, and leaves damaged undo-2 on disk!
+        let outcome = reopened.undo_load(SlotMeta::default(), ok).expect("undo skips damaged");
+        assert_eq!(outcome.skipped_damaged, 1);
+        assert_eq!(capture_session().expect("restored progress"), progress);
+        assert!(bad_path.exists(), "damaged file must not be silently deleted");
+        assert!(!reopened.path_for(older_seq).exists(), "restored good entry removed after commit");
+        assert_eq!(reopened.len(), 0);
+        assert_eq!(reopened.redo_len(), 1);
+
+        // If every remaining entry in a stack is damaged, undo reports AllDamaged
+        // and leaves the damaged file and live state untouched.
+        let mut all_bad = UndoRing::new(root.path().join("undo-all-bad"), ROM);
+        all_bad.push(SlotMeta::default(), &slot_one).expect("push");
+        let only_path = all_bad.path_for(1);
+        let mut raw = std::fs::read(&only_path).expect("read");
+        let last = raw.len() - 1;
+        raw[last] ^= 1;
+        std::fs::write(&only_path, raw).expect("corrupt");
+        let err = all_bad.undo_load(SlotMeta::default(), ok).unwrap_err();
+        assert!(matches!(err, UndoLoadError::AllDamaged { skipped: 1, .. }), "{err}");
+        assert!(only_path.exists());
+        assert_eq!(capture_session().expect("live untouched"), progress);
     });
 }

@@ -298,6 +298,7 @@ pub enum CouchCommand {
     SaveState(StateSlot),
     LoadState(StateSlot),
     UndoLoad,
+    RedoLoad,
     ExportStandaloneApp,
     /// Recompute the game viewport.
     SetDrawerOpen(bool),

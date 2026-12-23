@@ -40,11 +40,19 @@ pub enum SlotCardState<'a> {
     },
 }
 
-/// Persistent banner shown after a load until the next save: `"Loaded slot N · Undo"`.
+/// Persistent banner shown after a load or on restart with undo history:
+/// `"Loaded slot N · Undo"`, `"Before your last load · Undo"`, or
+/// `"Undid load · Undo · Redo"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UndoBanner<'a> {
-    /// E.g. `"Loaded slot 2"` or `"Undid load"`.
+    /// Context line describing the current history position.
     pub label: &'a str,
+    /// True when stepping back through undo history is available.
+    pub can_undo: bool,
+    /// True when stepping forward through undone states is available.
+    /// Redo appears only when `can_redo` is true.
+    pub can_redo: bool,
+    /// True while a Load, Undo, or Redo transition is in flight.
     pub busy: bool,
 }
 
@@ -75,8 +83,11 @@ pub struct SaveStates<'a> {
     pub live_play_time: Option<&'a str>,
     /// Visual state for slots 1 through 4.
     pub cards: [SlotCardState<'a>; 4],
-    /// Persistent `"Loaded slot N · Undo"` row until the next save.
+    /// Persistent `"Loaded slot N · Undo"` / `"Before your last load · Undo"`
+    /// row (with `"Redo"` only when redo history is non-empty) until the next save.
     pub undo_banner: Option<UndoBanner<'a>>,
-    /// Entries currently held in the undo ring (`0..=8`).
+    /// Entries currently held in the undo stack (`0..=8`).
     pub undo_depth: usize,
+    /// Entries currently held in the redo stack (`0..=8`).
+    pub redo_depth: usize,
 }
