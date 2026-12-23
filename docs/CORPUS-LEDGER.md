@@ -1123,6 +1123,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 3fdb636f5 | Synchronize aliased wgpu depth from completed guest write ranges during raw DPC publication and task shadow installation (#399). | Field clears or disjoint writes whose bounding box includes untouched rows where stale clear bytes could overwrite newer triangle depth |
 | 8f238a282 | Recognize legacy PI manager entries that load the guard before frame setup. Trim dynamic bindings at a proven frame teardown only when the inactive return and both active paths still match. | Boot discovery rows with guard-first PI bindings and dynamic runtime rows affected by their invalidation spans. A binding alone grants no bank admission |
 | b106a54b6 | Derived cold boots estimate entry CP0 Count from IPL3 work and PI timing (#959). Explicit diagnostic overrides still take precedence. | Boot timeouts, graphics, polling and Stage D tiers on measured IPL3 builds |
+| 9e6cb7da0 | FR=0 floating-point loads and stores use the physical even registers and preserve odd FR=1 registers across thread switches (#980). | Boots with mixed FR modes, including graphics and polling after interrupts |
+| 7d79fb142 | FR=0 single arithmetic reads the hardware operand view (#980). | Guest floating-point results, exceptions and dependent Stage D traces |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
