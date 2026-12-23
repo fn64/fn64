@@ -1365,52 +1365,70 @@ sample memory before a PI transfer filled it.
 
 Run `python3 scripts/runtime_scope.py --base origin/main --head HEAD` to
 count commits that can change execution. This check is independent of the
-Cargo scope in `scripts/pipeline-affected.py`. Based on the boundaries in
-DESIGN §1, it skips root, docs and keel Markdown, known fn64-ui views
-and the shell's HUD anchor and couch dock. Guest simulation settings and
-scene hooks, the shell's input adapter, timing, boot and audio stay in
-scope. Every unknown path counts. Renames count both paths and a later
-revert does not erase a commit from the count.
+Cargo scope in `scripts/pipeline-affected.py`. Only the three existing root
+Markdown files, Markdown under docs and keel, and the named presentation
+files in `runtime_scope.py` skip replay. Each view exemption records its
+purpose. The overlay emits restart and audio commands, and the shell HUD
+anchor writes guest matrices. Both are in scope, along with every other
+shell path, input adapters, settings, module wiring and unknown paths.
+The classifier counts both ends of renames, each commit and the net
+change from main. The train requires linear history. **The Stage D probe
+does not exercise shell code.** The receipt records `shell_exercised: false`.
+Check shell behavior separately when changing it.
 
 Use `python3 scripts/runtime_screen.py` at a clean HEAD based on the fetched main.
 Run from a clean environment with the Studio replay window reserved. The
 command serializes foreground screens, builds uncached binaries through
 probe-at-main and cargo-slot, and uses nightly's whole authorized census
-index. Short runs use the paired Stage D probe's driven role for 1,500
-fields. Add `--benchmark` to measure 600 independently first. Unlike the
-K10 press-A census, these runs observe the controller reads in STAGE-D.md
-and use the frozen explore policy in both arms.
+index. The 341 distinct raw keys and the SHA-256 of the exact index file
+are pinned. Changes to the index, runner, scorer, policy or criteria
+require a CoS decision before a receipt can issue. Short runs use the
+paired Stage D probe's driven role for 1,500 fields. Add `--benchmark`
+to measure 600 independently first. Both arms observe controller reads
+as described in STAGE-D.md and use the frozen explore policy.
 
 Full guards use paired replay's driven, control and probe roles and unchanged
-D0–D2 scorer. New crashes in any role, loss of graphics tasks, nonblank
-output, polling or a tier fail (exit 1). Other trace differences are reported
-by channel and first differing array index only. Missing evidence, timeout
-or wrapper abort is inconclusive (exit 2). The neutral hardware profile
+D0–D2 scorer. A new crash, a crash at fewer VI fields in any role,
+or loss of graphics tasks, nonblank output, polling or a tier fails
+(exit 1). Other trace differences are reported by channel and first
+differing array index. For two complete short traces, hold for a named
+CoS decision if the base stays active and the candidate loses frame
+changes or nonblank output, all polling or growth in nonzero audio
+over the final five seconds. A hold, missing evidence, timeout or wrapper
+abort is inconclusive (exit 2). Both outcomes withhold the receipt.
+
+Only the screen's full guards get 1,500 CPU seconds per role. On
+December 23 the pinned `c2d408a2b5b2` reached 8,559 driven fields in
+900.036 CPU seconds. That projects to 1,136 seconds for 10,800 fields,
+the slowest rate in the December 20–23 saved runs. The cap leaves 32%
+headroom. Short runs and nightly keep 900 seconds. The neutral hardware profile
 matches the nightly. Every invocation keeps a fresh private directory under
 `~/.local/state/pm/fn64-corpus-audit/runtime-screen` with pinned binaries,
 bindings, new captures, phase timings, diffs and the first confirmed
 failing input. No replay runs as part of a normal Cargo test.
 
 A normal run finishes the short screen before starting full guards. The
-`priority` list puts previous crashes first, then other historical losses,
-then variety and rotating guards. A failing or incomplete pair stops new
+`priority` list puts previous crashes and the slow guard first, then
+other historical losses, then variety and rotating guards. A failing or incomplete pair stops new
 work. Already running captures drain. The report records partial coverage
 and no stopped run earns a receipt. Split a failed train to isolate the
 loss. To share one pass across up to four runtime commits, assemble them
 on a linear branch first, screen that final tip, then run `scripts/land.sh`
-once on that same tip. Separate lanes queued independently cannot predict
-the SHA of a restack.
+once on that same tip. The train can land a covered prefix after checking
+that prefix's own gate. A different combination of runtime changes needs
+a screen of that combination.
 
 ### Reusing a screened main
 
 A complete normal pass binds the candidate manifest and source inputs to
-the receipt. When its exact head becomes the next base, the screen can copy
+the receipt. When its in-scope content becomes the next base, the screen can copy
 that authenticated executable and read its candidate records as controls.
 The cache checks raw and normalized digests, window, binary hash, policy,
 criteria, scorer, runner, hardware and save-manifest identity, platform,
-slot command, limits and the complete inherited environment fingerprint.
-A different worktree or shell environment can cause a cold run. A changed
-input or rotating guard runs fresh. The candidate always runs fresh.
+slot command, limits and a fingerprint of the clean capture environment.
+Captures keep HOME, the resolved Node and system paths, C locale, UTC
+and the optional slot CLI override. A different checkout's PWD has no
+effect. Uncached rotating guards and every candidate run fresh.
 
 Each panel samples hits without replacement before dispatch. Up to three
 short and one full base rows run again. Every record field must match except
@@ -1436,16 +1454,28 @@ the captured digest. Variety uses the microcode column in docs/compat.toml,
 Wave 6 outer-295 hardware coverage and the two December 23 kernel censuses.
 These labels select inputs. The replay still uses the neutral nightly
 hardware and kernel, so it does not test forced host or declared hardware.
-Four additional inputs rotate by sorting the remaining keys on SHA-256 of
-the concatenated candidate commit and raw digest. Missing or ambiguous
+For each of base and candidate, rotate four additional inputs by sorting
+the remaining keys on SHA-256 of the concatenated commit and raw digest.
+Both arms run the union of both panels, usually 56 inputs. Removing a
+guard cannot omit it from the screen of that change. Missing or ambiguous
 prefixes stop the screen.
 
-A normal pass issues an authenticated receipt for the exact base and head.
-At most four runtime commits may separate them. A retry retires the
-previous receipt before starting. The diagnostic `--benchmark` mode allows
-historical ranges, disables reuse and continues through losses to measure
-all windows. It never issues a receipt. To measure the 43-commit December 23
-range in an allocated replay window, run this command from this checkout.
+A normal pass records the exact measured commits. Replay identity includes
+each in-scope path, mode and Git object ID on both sides. The verifier
+can reuse the measured pair across out-of-scope differences if every
+intervening main commit is also outside scope. It verifies the original
+rotations and evidence. A retry retires the previous receipt before
+starting. The next receipt includes the failed attempts for that pair of
+content hashes. A linear restore matching the complete in-scope tree of
+an earlier first-parent main commit logs that commit and skips replay.
+Commit messages cannot establish a match. The runner change restriction
+still applies.
+
+The diagnostic `--benchmark` mode allows historical ranges, uses the
+current guard data for both rotations, disables reuse and continues
+through losses to measure all windows. It never issues a receipt.
+To measure the 43-commit December 23 range in an allocated replay
+window, run this command from this checkout.
 
 ```sh
 python3 scripts/runtime_screen.py --benchmark --base c80e932f5 --head 5665be425
@@ -1454,6 +1484,7 @@ python3 scripts/runtime_screen.py --benchmark --base c80e932f5 --head 5665be425
 Compare the 600, 1500 and full entries in the private report. Check
 `run-1500/diff.json` for a driven crash on `7247b79c4947` and
 `run-0000/diff.json` for a probe crash on `f35d2423ebcb` (0053). Those are
-expected witnesses from the saved nightly, not a bisect. Budget for every
-phase even after an early loss. The foreground lock covers this command
+expected witnesses from the saved nightly. The range cannot establish
+which commit caused a crash. Budget for every phase even after an early
+loss. The foreground lock covers this command
 only. Coordinate the window with other replay owners before running.

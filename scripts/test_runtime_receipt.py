@@ -61,6 +61,11 @@ class Landing(unittest.TestCase):
             fixture.write_bytes(bytes.fromhex("80371240") + bytes([n]) * 60)
             entries.append({"path": str(fixture), "sha256": receipt.file_hash(fixture)})
         index.write_text(json.dumps({"entries": entries}))
+        verifier = scripts / "runtime_receipt.py"
+        verifier.write_text(verifier.read_text().replace(receipt.INDEX_SHA, receipt.file_hash(index))
+                            .replace("INDEX_COUNT = 341", f"INDEX_COUNT = {len(entries)}"))
+        self.enterContext(patch.object(receipt, "INDEX_SHA", receipt.file_hash(index)))
+        self.enterContext(patch.object(receipt, "INDEX_COUNT", len(entries)))
         witness = entries[0]["sha256"][:12]
         spec = {"history": [e["sha256"][:12] for e in entries[:3]], "rotate": 1,
                 "variety": {k: {"fixture": witness} for k in ("microcode", "audio", "save", "kernel")}}
@@ -84,7 +89,7 @@ class Landing(unittest.TestCase):
 
     def test_docs_ui_and_batch(self):
         self.change("docs/notes.md")
-        self.change("crates/fn64-ui/src/overlay.rs")
+        self.change("crates/fn64-ui/src/input_visualizer.rs")
         self.land(refused=False)
         for n in range(receipt.MAX_BATCH + 1):
             self.change("unknown", str(n))
@@ -163,7 +168,7 @@ class Landing(unittest.TestCase):
         for key in context:
             with self.subTest(key=key):
                 self.assertIsNone(screen.cache.previous(head, {**context, key: "different"}))
-        with patch.dict(os.environ, SCREEN_ENV_TEST="different"):
+        with patch.dict(os.environ, FN64_RUN_SLOT_CLI="/different/slot"):
             self.assertIsNone(screen.cache.previous(head, screen.replay_context()))
         raw, row = next(iter(prior["panels"]["run-1500"].items()))
         match = [prior["binary"], "run-1500", raw, row["normalized"]]

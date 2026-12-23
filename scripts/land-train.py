@@ -36,8 +36,7 @@ lone entry on an unmoved main is its own, fully gated tree).
 
 Stacking rebases each entry's commits since its merge-base with main. An entry is ejected
 (its land.sh prints the reason and exits 1) when it does not rebase cleanly; when it
-contains a merge commit and cannot fast-forward (a rebase would drop the merge's own
-changes); when it contains an entry this train ejected; or when the gate fails.
+contains a merge commit; when it contains an entry this train ejected; or when the gate fails.
 On a failing tip, binary search over the prefixes (the empty prefix, origin/main, is taken
 as passing) finds an adjacent pair where one entry turns a passing prefix into a failing
 one; the passing prefix lands, that entry is ejected, and the entries behind it form the
@@ -929,17 +928,16 @@ class Train:
                 self.resolve(e, "ejected", reason=f"contains {bad[0][:12]}, which this train ejected")
                 ejected_shas.append(sha)
                 continue
+            merges = git("rev-list", "--merges", f"{tip}..{sha}", cwd=self.wt).split()
+            if merges:
+                self.resolve(e, "ejected", reason=f"merge commit {merges[0][:12]} in the train. Rebase linearly onto origin/main and land again")
+                ejected_shas.append(sha)
+                continue
             if git("merge-base", "--is-ancestor", tip, sha, cwd=self.wt, check=False).returncode == 0:
-                # Fast-forward: keeps the exact gated commits, merges included. Each is its own
-                # copy, recorded so main-watch.py can name this lane if one breaks main.
+                # Record even fast-forwarded commits so main-watch can identify the lane.
                 new, pairs = sha, [(c, c) for c in git("rev-list", "--reverse", f"{tip}..{sha}", cwd=self.wt).split()]
             else:
                 commits = git("rev-list", "--reverse", f"{tip}..{sha}", cwd=self.wt).split()
-                merges = git("rev-list", "--merges", f"{tip}..{sha}", cwd=self.wt).split()
-                if merges:
-                    self.resolve(e, "ejected", reason=f"has merge commit {merges[0][:12]} and cannot fast-forward onto {tip[:12]}; replaying it would drop the merge's own changes. Rebase it linearly onto origin/main and land again")
-                    ejected_shas.append(sha)
-                    continue
                 on_main = {line[2:] for line in git("cherry", tip, sha, cwd=self.wt).splitlines() if line.startswith("- ")}
                 landed = lambda c: c in copies and (copies[c] == "" or git(
                     "merge-base", "--is-ancestor", copies[c], tip, cwd=self.wt, check=False).returncode == 0)
@@ -1421,9 +1419,24 @@ class Train:
                 # A re-stack, bisect or rejected push can replace either measured commit.
                 # Run main's verifier again even when the fast gate reused a tree receipt.
                 if self.fixed_gate is None:
-                    self.checkout(base)
-                    subprocess.run([sys.executable, "scripts/runtime_receipt.py", base, tip],
-                                   cwd=self.wt, check=True)
+                    initial = good
+                    while True:
+                        self.checkout(base)
+                        try:
+                            subprocess.run([sys.executable, "scripts/runtime_receipt.py", base, tip],
+                                           cwd=self.wt, check=True)
+                        except subprocess.CalledProcessError:
+                            if good == 1:
+                                raise
+                        else:
+                            if good == initial or self.gated(tip):
+                                break
+                        # A prefix needs its own gate. Receipt coverage need not be monotone.
+                        rest.insert(0, tips[good - 1][0])
+                        good -= 1
+                        if not good:
+                            raise RuntimeError("no gated prefix with runtime coverage")
+                        tip = tips[good - 1][1]
                     self.checkpoint()
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
@@ -2170,7 +2183,7 @@ def self_test():
         land(h, kh, 1); land(g, kg, 1)
         assert "bad" not in main_files() and "h" not in main_files()
 
-        # A merge commit lands only by fast-forward; a moved main ejects it.
+        # A lane containing a merge is ejected.
         m = lane("m", "1")
         sh("git checkout -q -b side HEAD~1 && echo s > s && git add s && git commit -qm s && git checkout -q m && git merge -q --no-ff side -m merge && echo r > r && git add r && git commit -qm r", m)
         receipt(m)

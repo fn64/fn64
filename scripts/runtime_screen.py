@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -164,6 +165,22 @@ class ScreenCaptures(paired.Captures):
         stage_d.capture_role(args, gate, Path(self.allow.roms[rom][0]), root, "driven", seconds, None)
 
 
+def short_holds(a: dict, b: dict) -> list[str]:
+    # A final five seconds without activity is a review hold, never a Stage D verdict.
+    tail = 5 * stage_d.FPS
+    if any(len(t.get("frame", [])) != SHORT for t in (a, b)):
+        return []
+
+    def active(t):
+        audio = t.get("audio_nonzero", [])
+        return {"graphics": len(set(t["frame"][-tail:])) > 1 and any(f & 2 for f in t["flags"][-tail:]),
+                "polls": any(t["polls"][-tail:]),
+                "audio": len(audio) >= 6 and audio[-1] > audio[-6]}
+
+    left, right = active(a), active(b)
+    return [f"cos:{channel}-stopped" for channel in left if left[channel] and not right[channel]]
+
+
 def compare(before: dict, after: dict) -> dict:
     losses, divergences, incomplete = [], {}, []
     for role in ("driven", "control", "probe"):
@@ -171,7 +188,8 @@ def compare(before: dict, after: dict) -> dict:
         for arm, record in zip(paired.ARMS, (left, right)):
             if record and (paired.is_abort(record) or record.get("timed_out") or stage_d.SAVE_REJECTED in record):
                 incomplete.append(f"{arm}/{role}")
-        if right and right.get("crash") and not (left and left.get("crash")):
+        if right and right.get("crash") and (
+                not left or not left.get("crash") or right.get("vi_fields", 0) < left.get("vi_fields", 0)):
             losses.append(f"{role}:crash")
         if not (left and right):
             continue
@@ -184,6 +202,11 @@ def compare(before: dict, after: dict) -> dict:
             ):
                 if present(a) and not present(b):
                     losses.append(name)
+            if "tiers" not in before and not losses:
+                holds = short_holds(a, b)
+                if holds:
+                    losses.extend(holds)
+                    incomplete.append("CoS decision required")
         for channel in sorted(a.keys() | b.keys()):
             x, y = a.get(channel), b.get(channel)
             if x != y:
@@ -218,6 +241,23 @@ def records(captures: paired.Captures, arm: str, rom: str, fields: int | None) -
     return result
 
 
+@contextmanager
+def capture_settings(fields: int | None):
+    # This foreground process owns paired until cmd_run has joined all workers.
+    old_env, old_cap = dict(os.environ), paired.CAP_SECS
+    clean = cache.capture_env()
+    try:
+        os.environ.clear()
+        os.environ.update(clean)
+        if fields is None:
+            paired.CAP_SECS = receipt.FULL_CAP
+        yield
+    finally:
+        paired.CAP_SECS = old_cap
+        os.environ.clear()
+        os.environ.update(old_env)
+
+
 def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | None, *,
           prior=None, benchmark=False, manifest=None) -> dict:
     start = time.monotonic()
@@ -238,7 +278,9 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
     captures = ScreenCaptures(plan, allow, paired.frozen_criteria(plan), dest, keys=keys, fields=fields,
                               prior=prior, benchmark=benchmark)
     try:
-        paired.cmd_run(argparse.Namespace(max_parallel=paired.MAX_PARALLEL, load_ceiling=LOAD_CEILING), captures)
+        with capture_settings(fields):
+            args = argparse.Namespace(max_parallel=paired.MAX_PARALLEL, load_ceiling=LOAD_CEILING)
+            paired.cmd_run(args, captures)
     except Stopped:
         if not captures.stop.is_set() or (dest / "rejected.json").exists():
             refuse("base evidence rejected")
@@ -256,26 +298,52 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
 
 
 def replay_context() -> dict:
-    runner = [Path(__file__), Path(cache.__file__), stage_d.HERE / "save_manifest.py"]
+    runner = [Path(receipt.__file__), Path(__file__), Path(cache.__file__), stage_d.HERE / "save_manifest.py"]
     return {"runner": [nightly.file_sha256(p) for p in runner],
             "policy": nightly.file_sha256(POLICY), "scorer": paired.scorer_id(),
             "criteria": nightly.file_sha256(paired.CRITERIA_PATH), "save_manifest_id": None,
             "hardware": "neutral", "environment": cache.environment(stage_d.run_slot_prefix()),
-            "cap_secs": paired.CAP_SECS, "nice": paired.NICE, "fps": stage_d.FPS, "short": SHORT,
+            "full_cap": receipt.FULL_CAP, "cap_secs": paired.CAP_SECS, "nice": paired.NICE, "fps": stage_d.FPS, "short": SHORT,
             "workers": paired.MAX_PARALLEL, "load_ceiling": LOAD_CEILING}
 
 
 def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -> int:
-    start = time.monotonic()
     if not benchmark:
         receipt.path_for(base, head).unlink(missing_ok=True)
+        receipt.alias(base, head).unlink(missing_ok=True)
         cache.pointer(head).unlink(missing_ok=True)
+    status = 2
+    try:
+        try:
+            if not benchmark:
+                receipt.check_runner(base, head)
+            index_bytes = nightly.DEFAULT_INDEX.read_bytes()
+            keys = receipt.inventory(index_bytes)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return status
+        status = run_screen(out, base, head, guard_path, benchmark, index_bytes, keys)
+        return status
+    finally:
+        if status and not benchmark:
+            failure = {"base": base, "head": head, "run": out.name, "status": status}
+            with receipt.attempts(base, head).open("a") as log:
+                print(json.dumps(failure), file=log)
+
+
+def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool,
+               index_bytes: bytes, keys: list[str]) -> int:
+    start = time.monotonic()
     if any(paired.SEALED_ENV.match(k) and k not in paired.ALLOWED_ENV for k in os.environ):
         refuse("unclean replay environment")
-    index_bytes = nightly.DEFAULT_INDEX.read_bytes()
     index = nightly.coverage_index(index_bytes, refuse)
-    keys = sorted(index)
-    fixed = guards(keys, head, guard_path)
+    if keys != sorted(index):
+        refuse("census mismatch")
+    if benchmark:
+        # Historical commits predate the panel. Apply today's spec to both rotations.
+        fixed = sorted(set(guards(keys, base, guard_path)) | set(guards(keys, head, guard_path)))
+    else:
+        fixed = receipt.guard_union(keys, base, head)
     roms = inputs(index, keys)
     by_key = dict(zip(keys, roms, strict=True))
     spec = json.loads(guard_path.read_bytes())
@@ -337,7 +405,7 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -
         stage_d.write_json(out / "candidate.json", manifest)
         receipt.issue(identity, out)
         pointer = out / "base.tmp"
-        pointer.write_text(base)
+        pointer.write_text(json.dumps([base, head]))
         pointer.replace(cache.pointer(head))
     return 0
 
@@ -354,6 +422,8 @@ def main() -> int:
         if not receipt.eligible(base, head):
             print("runtime screen skipped")
             return 0
+        if git("merge-base", base, head).decode().strip() != base:
+            sys.exit("sync main before screening")
         if head != commit("HEAD") or git("status", "--porcelain", "--untracked-files=no"):
             sys.exit("runtime screen requires the clean candidate checkout")
     HOME.mkdir(parents=True, exist_ok=True)

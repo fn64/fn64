@@ -26,8 +26,8 @@ post-push signal (it is the only Linux coverage; Windows is paused, docs/CI.md);
      it blames the first commit it gates plain `origin/main` there, receipts ignored; if
      `main` fails too, the train stops with an error and ejects nothing.
    - It also ejects a commit that does not rebase onto the train, one that contains an
-     ejected commit, and one with a merge commit that cannot fast-forward (a rebase would
-     drop the merge's own changes).
+     ejected commit, and any lane containing a merge commit, even on a fast-forward.
+     Rebase linearly to keep each runtime change visible to the replay check.
    - Generated docs listed in `scripts/generated-docs.json` (path, generator, and either
      the whole file or the text between two whole-line markers) do not eject a commit.
      When a commit's only conflicts are in such docs, the train merges them with the
@@ -148,7 +148,7 @@ It is a net for accidents, not a boundary. Three histories, found by adversarial
 - identical repeated blocks in one file, where the finding names the first block's commit and an
   override then also covers the second.
 
-A fast-forward merge commit that resolves to stale content is not checked either.
+The train ejects merge commits before push. The runtime check also inspects the net change from main.
 
 **The ship path is: `scripts/sync-main.sh`, then `scripts/land.sh`.** `land.sh` gates the branch itself
 when no receipt exists, so a separate `local-gate.sh` run before it buys nothing for a branch that is ready.

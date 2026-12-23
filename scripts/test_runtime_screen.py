@@ -91,7 +91,10 @@ class Screen(unittest.TestCase):
                         "crash": {"location": "synthetic", "message": "test"} if crash else None}
                 stage_d.write_json(dest / role / "run.json", data)
 
-            with patch.object(screen, "guards", return_value=[key]), patch.object(screen.nightly, "DEFAULT_INDEX", index), patch.object(screen, "build", build), \
+            with patch.object(screen.receipt, "INDEX_COUNT", 1), \
+                    patch.object(screen.receipt, "INDEX_SHA", paired.sha256(index.read_bytes())), \
+                    patch.object(screen, "guards", return_value=[key]), \
+                    patch.object(screen.nightly, "DEFAULT_INDEX", index), patch.object(screen, "build", build), \
                     patch.object(stage_d, "run_slot_prefix", return_value=["fixture"]), \
                     patch.object(stage_d, "capture_role", capture):
                 rc = screen.screen(root, "base", "new", guards, True)

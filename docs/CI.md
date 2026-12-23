@@ -261,22 +261,27 @@ Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with 
 Before spending a Cargo gate, `scripts/land.sh` checks the exact commit
 after any Allow-Revert amendment against the fetched main. The procedure
 and path rules are in [FAST-LOOP](FAST-LOOP.md#execution-regression-screen).
-Only a complete passing screen of at most four runtime commits qualifies.
-UI and prose changes outside execution scope need no private inputs.
+A complete passing screen covers up to four runtime commits. UI and
+prose changes outside execution scope need no private inputs. A linear
+restore of a prior first-parent main tree can skip replay after a logged
+comparison of all in-scope paths, modes and object IDs. Shell changes are
+in scope even though the Stage D binary does not execute shell code.
 The synthetic tests run in the light stream and need no replay window.
 
-The host-local HMAC covers the commit pair, both binary hashes, private
-index hash, policy, criteria, paired scorer, guard data, window, report and
-diff hashes. It also binds the candidate manifest used for future base
-reuse. Verification recomputes coverage, checks required resample counts
-and refuses stopped runs. One receipt covers the complete preassembled
-range. A train failure requires splitting the range and screening again.
-`--skip-full-gate`, legacy receipts and patch receipts cannot override it.
-The train runs main's verifier on the actual base and tip before each push,
-including a retry or a passing prefix. A restack, amendment or mixed batch
-that changes a measured commit needs a fresh screen. This also applies to
-runtime reverts from main-watch. Coordinate runtime landings so the base
-stays stable during replay.
+The host-local HMAC covers the measured commits, both content hashes,
+binary hashes, the pinned 341-input index, both guard sets, policy,
+criteria, scorer, windows, CPU cap, report, diffs, candidate manifest
+and previous failures on that content pair. Verification recomputes the
+union of the panels, checks required resample counts and refuses stopped
+runs. A runner, index, policy, criteria or scorer change requires a CoS
+decision. Neither `--skip-full-gate` nor a Cargo receipt waives this check.
+
+The train ejects merge commits and runs main's verifier on the actual
+base and tip before push, including retries. An out-of-scope change can
+retain replay evidence if both scoped trees still match and no in-scope
+commit intervened on main. If only a prefix qualifies, the train checks
+that prefix's own gate before landing it, then retries the remaining
+entries against the new main.
 
 ## Patch receipts: a rebase keeps its full gate
 
