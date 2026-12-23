@@ -77,7 +77,7 @@ class ProbeAtMain(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="probe-at-main-")).resolve()
         self.repo = self.tmp / "repo"
         (self.repo / "scripts").mkdir(parents=True)
-        for name in ("probe-at-main.sh", "probe-aot.py", "aot-env.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "pipeline-slot-jobs.sh", "with-file-lock.py"):
+        for name in ("probe-at-main.sh", "probe-aot.py", "aot-env.sh", "cargo-slot.sh", "pipeline-slot.sh", "pipeline-build-root.sh", "pipeline-slot-jobs.sh", "with-file-lock.py"):
             shutil.copy2(SCRIPTS / name, self.repo / "scripts" / name)
         git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
         git(self.repo, "config", "user.email", "test@example.invalid")

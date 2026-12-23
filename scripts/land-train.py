@@ -1418,6 +1418,13 @@ class Train:
             if good:
                 tip = tips[good - 1][1]
                 self.checkpoint()
+                # A re-stack, bisect or rejected push can replace either measured commit.
+                # Run main's verifier again even when the fast gate reused a tree receipt.
+                if self.fixed_gate is None:
+                    self.checkout(base)
+                    subprocess.run([sys.executable, "scripts/runtime_receipt.py", base, tip],
+                                   cwd=self.wt, check=True)
+                    self.checkpoint()
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
                 self.push_err = ""
@@ -2998,6 +3005,7 @@ def self_test():
         # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
         # the holder's copy refuses every train, and the landing still goes through.
         rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text(),
+                                "scripts/runtime_receipt.py": "raise SystemExit(0)\n",
                                 WATCH_PATH: Path(__file__).with_name("main-watch.py").read_text()}, regen=False)
         land(rms, enqueue(rms, "rmsetup"), 0)
         rmh = lane("rmh", "1")

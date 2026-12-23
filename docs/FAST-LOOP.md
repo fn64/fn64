@@ -1360,3 +1360,100 @@ already present in the pre-resample file points upstream at AI decoding/RSP
 synthesis. Compare it with a black-box recording of the same scene: a clean
 reference and a crackle confined to newly triggered voices means the RSP read
 sample memory before a PI transfer filled it.
+
+## Execution regression screen
+
+Run `python3 scripts/runtime_scope.py --base origin/main --head HEAD` to
+count commits that can change execution. This check is independent of the
+Cargo scope in `scripts/pipeline-affected.py`. Based on the boundaries in
+DESIGN §1, it skips root, docs and keel Markdown, known fn64-ui views
+and the shell's HUD anchor and couch dock. Guest simulation settings and
+scene hooks, the shell's input adapter, timing, boot and audio stay in
+scope. Every unknown path counts. Renames count both paths and a later
+revert does not erase a commit from the count.
+
+Use `python3 scripts/runtime_screen.py` at a clean HEAD based on the fetched main.
+Run from a clean environment with the Studio replay window reserved. The
+command serializes foreground screens, builds uncached binaries through
+probe-at-main and cargo-slot, and uses nightly's whole authorized census
+index. Short runs use the paired Stage D probe's driven role for 1,500
+fields. Add `--benchmark` to measure 600 independently first. Unlike the
+K10 press-A census, these runs observe the controller reads in STAGE-D.md
+and use the frozen explore policy in both arms.
+
+Full guards use paired replay's driven, control and probe roles and unchanged
+D0–D2 scorer. New crashes in any role, loss of graphics tasks, nonblank
+output, polling or a tier fail (exit 1). Other trace differences are reported
+by channel and first differing array index only. Missing evidence, timeout
+or wrapper abort is inconclusive (exit 2). The neutral hardware profile
+matches the nightly. Every invocation keeps a fresh private directory under
+`~/.local/state/pm/fn64-corpus-audit/runtime-screen` with pinned binaries,
+bindings, new captures, phase timings, diffs and the first confirmed
+failing input. No replay runs as part of a normal Cargo test.
+
+A normal run finishes the short screen before starting full guards. The
+`priority` list puts previous crashes first, then other historical losses,
+then variety and rotating guards. A failing or incomplete pair stops new
+work. Already running captures drain. The report records partial coverage
+and no stopped run earns a receipt. Split a failed train to isolate the
+loss. To share one pass across up to four runtime commits, assemble them
+on a linear branch first, screen that final tip, then run `scripts/land.sh`
+once on that same tip. Separate lanes queued independently cannot predict
+the SHA of a restack.
+
+### Reusing a screened main
+
+A complete normal pass binds the candidate manifest and source inputs to
+the receipt. When its exact head becomes the next base, the screen can copy
+that authenticated executable and read its candidate records as controls.
+The cache checks raw and normalized digests, window, binary hash, policy,
+criteria, scorer, runner, hardware and save-manifest identity, platform,
+slot command, limits and the complete inherited environment fingerprint.
+A different worktree or shell environment can cause a cold run. A changed
+input or rotating guard runs fresh. The candidate always runs fresh.
+
+Each panel samples hits without replacement before dispatch. Up to three
+short and one full base rows run again. Every record field must match except
+host wall and emulation CPU seconds. Corrupt records or a sample mismatch
+invalidate the cache pointer and stop the run. Keep the original directory
+for investigation. A retry then rebuilds and replays the base. Per-input
+diffs identify fresh, reused and sampled controls. The report separates
+elapsed phase seconds from summed fresh capture wall seconds by arm and role.
+
+The paired runner permits six workers. Its load ceiling stays at 20 and
+every fresh capture still goes through the Studio run pool. Full guards
+start from boot because the short driven capture has no resumable state.
+The existing Stage D replay decides when to omit a control or late probe
+and stops the control at its first divergence.
+
+### Guard selection and historical benchmark
+
+The full panel in `.github/ci/runtime-guards.json` pins 44 prior losses,
+watch cases and failure sentinels from the December 16, 22 and 23, 2026
+nightly reports, Stage D captures and Wave 6 forensics. Append new
+regressions to `history` by raw census key, mapping normalized keys through
+the captured digest. Variety uses the microcode column in docs/compat.toml,
+Wave 6 outer-295 hardware coverage and the two December 23 kernel censuses.
+These labels select inputs. The replay still uses the neutral nightly
+hardware and kernel, so it does not test forced host or declared hardware.
+Four additional inputs rotate by sorting the remaining keys on SHA-256 of
+the concatenated candidate commit and raw digest. Missing or ambiguous
+prefixes stop the screen.
+
+A normal pass issues an authenticated receipt for the exact base and head.
+At most four runtime commits may separate them. A retry retires the
+previous receipt before starting. The diagnostic `--benchmark` mode allows
+historical ranges, disables reuse and continues through losses to measure
+all windows. It never issues a receipt. To measure the 43-commit December 23
+range in an allocated replay window, run this command from this checkout.
+
+```sh
+python3 scripts/runtime_screen.py --benchmark --base c80e932f5 --head 5665be425
+```
+
+Compare the 600, 1500 and full entries in the private report. Check
+`run-1500/diff.json` for a driven crash on `7247b79c4947` and
+`run-0000/diff.json` for a probe crash on `f35d2423ebcb` (0053). Those are
+expected witnesses from the saved nightly, not a bisect. Budget for every
+phase even after an early loss. The foreground lock covers this command
+only. Coordinate the window with other replay owners before running.

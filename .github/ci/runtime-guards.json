@@ -1,0 +1,23 @@
+{
+  "priority": ["7247b79c4947", "f35d2423ebcb", "9ccebc317b7e", "33d4609661bd", "850efd16d716", "d24b70cb3303"],
+  "history": [
+    "0119becb46b8", "080daf4e5978", "17ce077343c6", "1c37eb542195",
+    "1c37ed9d1d88", "262ce3362b52", "2932dae8bcce", "2ffbb7a21cbe",
+    "3190fbb3e565", "33d4609661bd", "357f26c6cd72", "42f408c8d344",
+    "506961e65197", "515b2302fefe", "5778c9ef72ef", "5e9d7168e578",
+    "5f6e9c279eb5", "6b960629bab4", "7247b79c4947", "74e49e863484",
+    "76a07ed2b847", "7bd503548614", "850efd16d716", "88268ce770ff",
+    "8dc31559174f", "96f641120471", "9c32d0087fa2", "9ccebc317b7e",
+    "b71694f1c7b7", "c2d408a2b5b2", "c42c19a07652", "c5813e815923",
+    "c5b7cf3523de", "c86664acd35c", "d24b70cb3303", "ddafa01182ae",
+    "e3e523e92aaa", "e9eca077b223", "ea908a1f7903", "f024208dae4c",
+    "f2d67829d050", "f35d2423ebcb", "f6070df42b54", "f6d9d17030d8"
+  ],
+  "variety": {
+    "microcode": {"Fast3D": "f35d2423ebcb", "F3DEX": "5e9d7168e578", "F3DEX2": "287fa2b86417"},
+    "audio": {"late-start": "7247b79c4947", "late-silent": "42f408c8d344", "no-early-tasks": "e9eca077b223"},
+    "save": {"Eeprom4k": "515b2302fefe", "Eeprom16k": "5778c9ef72ef", "FlashRam": "85bea38c90d9", "SramBanked": "11f73971d076"},
+    "kernel": {"host-shim": "f35d2423ebcb", "host-raw": "7247b79c4947", "guest-only-progress": "5778c9ef72ef", "host-more-graphics": "e323fa5e4822"}
+  },
+  "rotate": 4
+}

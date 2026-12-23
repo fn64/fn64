@@ -1,0 +1,305 @@
+"""Drive the real land.sh preflight in a synthetic, local-only Git repository."""
+import copy
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import runtime_receipt as receipt
+import runtime_screen as screen
+from runtime_screen import stage_d
+
+
+class Landing(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def change(self, path, text="change"):
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        self.git("add", path)
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        env = {"HOME": str(self.root), "USER": "test", "FN64_GATE_RUN": "1", "PATH": os.environ["PATH"],
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "fixture")
+        self.git("remote", "add", "origin", ".")
+        scripts = Path("scripts")
+        scripts.mkdir()
+        for name in ("land.sh", "runtime_receipt.py", "runtime_scope.py"):
+            shutil.copy2(screen.ROOT / scripts / name, scripts)
+        (scripts / "main-watch.py").write_text("")
+        (scripts / "land-train.py").write_text(
+            "import sys\nraise SystemExit({'check-revert': 0, 'has-receipt': 1}[sys.argv[1]])\n")
+        for source in (*receipt.SCORER_FILES, receipt.POLICY_FILE, receipt.CRITERIA_FILE):
+            Path(source).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(screen.ROOT / source, source)
+
+        home = self.root / ".local/state/pm/fn64-corpus-audit/runtime-screen"
+        home.mkdir(mode=0o700, parents=True)
+        index = home.parent / "wave2/authorized-index-usa-full.json"
+        index.parent.mkdir()
+        entries = []
+        for n in range(6):
+            fixture = home / f"sample-{n}"
+            fixture.write_bytes(bytes.fromhex("80371240") + bytes([n]) * 60)
+            entries.append({"path": str(fixture), "sha256": receipt.file_hash(fixture)})
+        index.write_text(json.dumps({"entries": entries}))
+        witness = entries[0]["sha256"][:12]
+        spec = {"history": [e["sha256"][:12] for e in entries[:3]], "rotate": 1,
+                "variety": {k: {"fixture": witness} for k in ("microcode", "audio", "save", "kernel")}}
+        guard = Path(receipt.GUARD_FILE)
+        guard.parent.mkdir(parents=True)
+        guard.write_text(json.dumps(spec))
+        self.git("add", "scripts", "tools", ".github")
+        self.base = self.change("README.md")
+        self.git("switch", "-qc", "lane")
+        for module, name, value in [(receipt, "HOME", home), (receipt, "INDEX", index),
+                                     (screen.nightly, "DEFAULT_INDEX", index), (screen, "GUARDS", guard)]:
+            self.enterContext(patch.object(module, name, value))
+
+    def land(self, *, refused=True):
+        result = subprocess.run(["bash", "scripts/land.sh", "--skip-full-gate", "--stale-ok"],
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        # The fixture has no Cargo receipt, so a valid screen reaches that separate refusal.
+        self.assertIn("no valid runtime screen receipt" if refused else "no full-gate receipt", result.stderr)
+        return result.stderr
+
+    def test_docs_ui_and_batch(self):
+        self.change("docs/notes.md")
+        self.change("crates/fn64-ui/src/overlay.rs")
+        self.land(refused=False)
+        for n in range(receipt.MAX_BATCH + 1):
+            self.change("unknown", str(n))
+        self.assertIn("split the", self.land())
+
+    def test_runtime_renamed_into_docs(self):
+        self.git("switch", "-q", "main")
+        self.change("unknown")
+        self.git("switch", "-qc", "rename")
+        self.git("mv", "unknown", "renamed.md")
+        self.git("commit", "-qm", "rename")
+        self.land()
+
+    def test_train_rechecks_rewritten_tip_before_push(self):
+        train = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"](self.root)
+        tip = self.change("runtime")
+        train.wt = self.root
+        train.prepare = Mock()
+        train.checkout = Mock()
+        train.fetch_main = Mock(return_value=self.base)
+        train.stack = Mock(return_value=[({"holder": "fixture", "key": "e"}, tip)])
+        train.gated = Mock(return_value=True)
+        train.push = Mock(side_effect=AssertionError("unverified push"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            train.land([{}], [])
+        train.push.assert_not_called()
+        self.assertFalse(train.inflight.exists())
+
+    def replay_fixture(self):
+        del os.environ["FN64_GATE_RUN"]
+        self.enterContext(patch.object(stage_d, "run_slot_prefix", return_value=["fixture"]))
+        self.built = []
+        self.drift = None
+        self.loss = False
+        self.loss_full = False
+
+        def build(sha, directory):
+            self.built.append(sha)
+            binary = directory / "build/bin/stage-d" / sha / "fn64-stage-d"
+            binary.parent.mkdir(parents=True)
+            binary.write_text(sha)
+            return binary
+
+        def capture(args, gate, path, dest, role, seconds, mute):
+            n = seconds * stage_d.FPS
+            candidate = dest.parent.name == "candidate"
+            frame = "drift" if not candidate and self.drift == seconds else args.binary.name[:2]
+            trace = {"frame": [frame] * n, "polls": [0] * n, "flags": [2] * n,
+                     "holds": [], "gfx_tasks": int(not (candidate and (self.loss or (self.loss_full and seconds > 25)))),
+                     "audio_nonzero": [0] * seconds, "ai_buffers": [0] * seconds}
+            stage_d.write_json(dest / role / "run.json", {
+                "schema": stage_d.RUN_SCHEMA, "rom_sha256": receipt.file_hash(path), "policy_sha256": args.policy.name,
+                "target_fields": n, "vi_fields": n, "timed_out": False, "trace": trace, "wall_secs": len(self.built),
+                "cap_secs": args.cap_secs, "mute_from": None, "crash": None})
+
+        self.enterContext(patch.object(screen, "build", build))
+        self.enterContext(patch.object(stage_d, "capture_role", capture))
+
+    def perform(self, base, head, rc=0):
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        self.assertEqual(screen.screen(out, base, head, screen.GUARDS, False), rc)
+        return out
+
+    def test_train_and_authenticated_reuse(self):
+        self.replay_fixture()
+        for i in range(4):
+            head = self.change("runtime", str(i))
+        old = self.perform(self.base, head)
+        with patch.dict(os.environ, FN64_GATE_RUN="1"):
+            self.land(refused=False)
+        self.assertFalse(any(receipt.path_for(self.base, self.git("rev-parse", f"HEAD~{n}")).exists()
+                             for n in (1, 2, 3)))
+        context = screen.replay_context()
+        prior = screen.cache.previous(head, context)
+        self.assertIsNotNone(prior)
+        for key in context:
+            with self.subTest(key=key):
+                self.assertIsNone(screen.cache.previous(head, {**context, key: "different"}))
+        with patch.dict(os.environ, SCREEN_ENV_TEST="different"):
+            self.assertIsNone(screen.cache.previous(head, screen.replay_context()))
+        raw, row = next(iter(prior["panels"]["run-1500"].items()))
+        match = [prior["binary"], "run-1500", raw, row["normalized"]]
+        self.assertTrue(screen.cache.matches(prior, *match))
+        for i in range(len(match)):
+            with self.subTest(field=i):
+                changed = match.copy()
+                changed[i] = "different"
+                self.assertFalse(screen.cache.matches(prior, *changed))
+        newer = self.change("runtime", "next")
+        out = self.perform(head, newer)
+        self.assertEqual(self.built, [self.base, head, newer])
+        phases = json.loads((out / "report.json").read_text())["phases"]
+        self.assertEqual(phases["1500"]["resampled"], 3)
+        self.assertEqual(phases["1500"]["reused"], 3)
+        self.assertEqual(phases["full"]["resampled"], 1)
+        self.assertGreaterEqual(phases["full"]["reused"], 1)
+        receipt.verify(head, newer)
+        # Even a nominal pass cannot be signed after losing a required sample.
+        diff = out / "run-1500/diff.json"
+        rows = json.loads(diff.read_bytes())
+        next(row for row in rows.values() if row["base"] == "sample")["base"] = "cache"
+        stage_d.write_json(diff, rows)
+        with self.assertRaisesRegex(ValueError, "resample"):
+            receipt.issue(receipt.binding(head, newer, out), out)
+        (old / "candidate.json").write_text("{}")
+        self.assertIsNone(screen.cache.previous(head, context))
+
+    def test_tampered_base(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        old = self.perform(self.base, head)
+        prior = screen.cache.previous(head, screen.replay_context())
+        binary = old / "build/bin/stage-d" / head / "fn64-stage-d"
+        binary.write_text("tampered")
+        self.assertIsNone(screen.cache.copy_binary(prior, self.root / "cold"))
+        binary.write_text(head)
+        row = next((old / "run-1500/captures/candidate").glob("*/driven/run.json"))
+        data = json.loads(row.read_bytes())
+        data["trace"]["polls"][0] += 1
+        stage_d.write_json(row, data)
+        newer = self.change("runtime", "next")
+        with self.assertRaises(ValueError):
+            self.perform(head, newer)
+        self.assertFalse(screen.cache.pointer(head).exists())
+        self.assertFalse(receipt.path_for(head, newer).exists())
+
+    def test_resample_disagreement(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        self.perform(self.base, head)
+        newer = self.change("runtime", "next")
+        self.drift = screen.SHORT // stage_d.FPS
+        with self.assertRaises(ValueError):
+            self.perform(head, newer)
+        self.assertFalse(screen.cache.pointer(head).exists())
+        self.assertFalse(receipt.path_for(head, newer).exists())
+
+    def test_stopped_retry_revokes_pass(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        self.perform(self.base, head)
+        self.loss = True
+        out = self.perform(self.base, head, rc=1)
+        self.assertFalse((out / "run-0000").exists())
+        self.assertTrue((out / "first.input").exists())
+        self.assertTrue(json.loads((out / "report.json").read_text())["stopped"])
+        with self.assertRaises(ValueError):
+            receipt.issue(receipt.binding(self.base, head, out), out)
+        with patch.dict(os.environ, FN64_GATE_RUN="1"):
+            self.land()
+
+    def test_guard_priority_and_stop(self):
+        self.replay_fixture()
+        spec = json.loads(screen.GUARDS.read_bytes())
+        first = max(spec["history"])
+        spec["priority"] = [first]
+        head = self.change(str(screen.GUARDS), json.dumps(spec))
+        self.loss_full = True
+        with patch.object(screen.paired, "MAX_PARALLEL", 1):
+            out = self.perform(self.base, head, rc=1)
+        self.assertEqual(json.loads((out / "first.json").read_bytes())["key"][:12], first)
+        self.assertEqual(len(json.loads((out / "run-0000/diff.json").read_bytes())), 1)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_land_refusals(self):
+        head = self.change("runtime")
+        self.land()
+        path = receipt.path_for(self.base, head)
+        path.write_text("{")
+        self.land()
+        path.unlink()
+        self.replay_fixture()
+        out = self.perform(self.base, head)
+        os.environ["FN64_GATE_RUN"] = "1"
+        self.land(refused=False)
+        original = path.read_bytes()
+        signed = json.loads(original)
+        for key in ("base", "head", "index", "guards", "policy", "criteria", "scorer", "short_fields",
+                    "result", "binaries", "diffs", "report", "schema"):
+            with self.subTest(key=key):
+                doc = copy.deepcopy(signed["proof"])
+                doc[key] = "stale"
+                path.write_text(json.dumps({"proof": doc, "mac": receipt.mac(doc)}))
+                self.land()
+        path.write_text(json.dumps({**signed, "mac": "0" * 64}))
+        self.land()
+        path.write_bytes(original)
+        for file in (receipt.INDEX, out / "report.json", out / "run-0000/diff.json",
+                     *(out / "build/bin/stage-d").glob("*/fn64-stage-d")):
+            with self.subTest(file=file.name):
+                data = file.read_bytes()
+                file.write_bytes(data + b" ")
+                if file.name == "report.json":
+                    file.write_text("{}")
+                self.land()
+                file.write_bytes(data)
+        self.land(refused=False)
+        diff = out / "run-1500/diff.json"
+        complete = diff.read_bytes()
+        for mode in ("missing", "failure"):
+            rows = json.loads(complete)
+            if mode == "missing":
+                rows.popitem()
+            else:
+                next(iter(rows.values()))["losses"] = ["polls"]
+            diff.write_text(json.dumps(rows))
+            with self.assertRaises(ValueError):
+                receipt.issue(receipt.binding(self.base, head, out), out)
+            self.land()
+        diff.write_bytes(complete)
+        self.git("commit", "--allow-empty", "-qm", "identical tree, different commit")
+        self.land()
+        receipt.path_for(self.base, self.git("rev-parse", "HEAD")).write_bytes(original)
+        self.land()
+
+
+if __name__ == "__main__":
+    unittest.main()

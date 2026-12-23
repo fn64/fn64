@@ -285,6 +285,8 @@ jobs:
       # local-gate: light
       - run: python3 tools/corpus-ledger/test_nightly.py
       # local-gate: light
+      - run: python3 -m unittest discover -s scripts -p 'test_runtime_*.py' -q
+      # local-gate: light
       - run: python3 -m unittest discover -s tools/corpus-reel -q
       # The train's generated-docs map against the tree (cheap; two lanes can break it together).
       # local-gate: light

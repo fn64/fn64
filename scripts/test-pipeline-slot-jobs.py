@@ -232,6 +232,7 @@ class SlotClass(unittest.TestCase):
         (repo / "scripts" / "land-train.py").write_text(
             "import sys\ncmd = sys.argv[1]\nsys.exit(1 if cmd == 'has-receipt' else 0)\n"
         )
+        (repo / "scripts" / "runtime_receipt.py").write_text("raise SystemExit(0)\n")
         seen = repo / "seen-class"
         (repo / "scripts" / "local-gate.sh").write_text(
             f'#!/bin/sh\nprintf "%s" "${{PM_SLOT_CLASS-unset}}" > "{seen}"\nexit 42\n'

@@ -127,8 +127,7 @@ build() {
   (
     cd "$work/tools/$tool"
     CARGO_TARGET_DIR="$cache/target/$tool" FN64_BUILD_SHA="$sha" FN64_BUILD_DIRTY=false \
-      "$script_dir/pipeline-slot.sh" --holder "fn64-probe-at-main-$tool" -- \
-      cargo build --quiet --release --locked --message-format=json-render-diagnostics \
+      FN64_LANE="probe-at-main-$tool" "$script_dir/cargo-slot.sh" build --quiet --release --locked --message-format=json-render-diagnostics \
       > "$work/cargo-build.json"
   )
   exe_path="$("$python" -c '

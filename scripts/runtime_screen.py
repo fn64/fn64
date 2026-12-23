@@ -1,0 +1,374 @@
+"""Compare two committed builds with the nightly inventory and paired Stage D."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import traceback
+
+import runtime_cache as cache
+import runtime_receipt as receipt
+from runtime_scope import commit, git
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tools" / name) for name in ("corpus-ledger", "stage-d")]
+import nightly
+import paired
+import stage_d
+
+HOME = receipt.HOME
+POLICY = ROOT / receipt.POLICY_FILE
+GUARDS = ROOT / receipt.GUARD_FILE
+SHORT = receipt.SHORT
+LOAD_CEILING = 20.0
+
+
+def refuse(reason: str):
+    raise ValueError(reason)
+
+
+def guards(keys: list[str], head: str, path: Path) -> list[str]:
+    return receipt.select_guards(keys, head, json.loads(path.read_bytes()))
+
+
+def build(sha: str, out: Path) -> Path:
+    # Only the authenticated base can prepopulate this private binary cache.
+    build_root = out / "build"
+    if not (build_root / "target").exists():
+        build_root.mkdir(exist_ok=True)
+        target = out.parent / "target"
+        target.mkdir(exist_ok=True)
+        (build_root / "target").symlink_to(target, target_is_directory=True)
+    binary = subprocess.check_output(
+        ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"],
+        cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(out / "build")}, text=True)
+    return Path(binary.strip()).resolve(strict=True)
+
+
+def inputs(index: dict, keys: list[str]) -> dict:
+    result = {}
+    for number, key in enumerate(keys):
+        path = str(Path(index[key]["path"]).resolve(strict=True))
+        data = paired.read_input(path)
+        if paired.sha256(data) != key:
+            refuse("index content mismatch")
+        # The census keys raw files. Stage D binds normalized byte order.
+        result[f"rom-{number:04}"] = (path, paired.normalized_rom_sha256(data))
+    return result
+
+
+class Stopped(Exception):
+    """A completed pair has already disqualified this screen."""
+
+
+class ScreenCaptures(paired.Captures):
+    def __init__(self, plan, allow, crit, dest, *, keys, fields, prior, benchmark):
+        super().__init__(plan, allow, crit, dest)
+        self.fields = fields
+        self.keys = dict(zip(allow.roms, keys, strict=True))
+        self.prior = prior
+        self.benchmark = benchmark
+        binary = plan.arms["control"].binary_sha
+        self.hits = {rom for rom, key in self.keys.items()
+                     if cache.matches(prior, binary, plan.run_id, key, allow.roms[rom][1])}
+        self.sample = cache.sample(sorted(self.hits), fields)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.pending: dict[str, dict[str, dict]] = {}
+        self.rows = {}
+        self.candidate = {}
+        self.wall = {arm: {} for arm in paired.ARMS}
+
+    def load(self, *args):
+        # paired.replay calls load before starting each additional muted role.
+        if self.stop.is_set():
+            raise Stopped()
+        return super().load(*args)
+
+    def replay(self, args, gate, arm, rom):
+        if self.stop.is_set():
+            raise Stopped()
+        key = self.keys[rom]
+        reused = arm == "control" and rom in self.hits
+        prior = None
+        if reused:
+            try:
+                prior = cache.read(self.prior, self.plan.run_id, key)
+            except (OSError, ValueError):
+                self.reject_cache(key, "cached capture corrupt")
+        fresh = not reused or rom in self.sample
+        if fresh:
+            if self.fields:
+                self.short(args, gate, arm, rom)
+            else:
+                super().replay(args, gate, arm, rom)
+            result = records(self, arm, rom, self.fields)
+            if reused and cache.guest_result(result) != cache.guest_result(prior):
+                self.reject_cache(key, "base resample disagrees")
+        else:
+            result = prior
+        with self.lock:
+            if self.stop.is_set():
+                raise Stopped()
+            if fresh:
+                for role, run in result.items():
+                    if role != "tiers":
+                        times = self.wall[arm]
+                        times[role] = times.get(role, 0) + run.get("wall_secs", 0)
+            pair = self.pending.setdefault(rom, {})
+            pair[arm] = result
+            if len(pair) == 2:
+                self.finish(rom, key, self.pending.pop(rom))
+
+    def reject_cache(self, key, reason):
+        with self.lock:
+            self.stop.set()
+            cache.pointer(self.prior["head"]).unlink(missing_ok=True)
+            stage_d.write_json(self.run_dir / "rejected.json", {"key": key, "reason": reason})
+        refuse(reason)
+
+    def finish(self, rom, key, pair):
+        row = compare(pair["control"], pair["candidate"])
+        row["base"] = "sample" if rom in self.sample else "cache" if rom in self.hits else "fresh"
+        self.rows[key] = row
+        path, normalized = self.allow.roms[rom]
+        self.candidate[key] = cache.describe(rom, normalized, pair["candidate"])
+        if row["losses"] or row["incomplete"]:
+            print(key[:12], self.plan.run_id, *row["losses"], *row["incomplete"], flush=True)
+            out = self.run_dir.parent
+            if not (out / "first.json").exists():
+                stage_d.write_json(out / "first.json", {"key": key, "panel": self.plan.run_id, "rom": rom, **row})
+                data = paired.read_input(path)
+                if paired.sha256(data) != key:
+                    refuse("failure input changed")
+                (out / "first.input").write_bytes(data)
+            if not self.benchmark:
+                self.stop.set()
+                raise Stopped()
+
+    def short(self, args, gate, arm, rom):
+        seconds = self.fields // stage_d.FPS
+        pins = self.plan.arms[arm]
+        args = argparse.Namespace(**vars(args), binary=self.pin(pins.binary_sha), policy=self.pin(pins.policy_id))
+        root = self.root(arm, rom)
+        (root / "driven").mkdir(parents=True)
+        stage_d.write_json(root / "driven/binding.json", self.binding(arm, rom, "driven", seconds, None))
+        stage_d.capture_role(args, gate, Path(self.allow.roms[rom][0]), root, "driven", seconds, None)
+
+
+def compare(before: dict, after: dict) -> dict:
+    losses, divergences, incomplete = [], {}, []
+    for role in ("driven", "control", "probe"):
+        left, right = before.get(role), after.get(role)
+        for arm, record in zip(paired.ARMS, (left, right)):
+            if record and (paired.is_abort(record) or record.get("timed_out") or stage_d.SAVE_REJECTED in record):
+                incomplete.append(f"{arm}/{role}")
+        if right and right.get("crash") and not (left and left.get("crash")):
+            losses.append(f"{role}:crash")
+        if not (left and right):
+            continue
+        a, b = left.get("trace", {}), right.get("trace", {})
+        if role == "driven":
+            for name, present in (
+                ("graphics", lambda t: t.get("gfx_tasks", 0) > 0),
+                ("nonblank", lambda t: any(f & 2 for f in t.get("flags", []))),
+                ("polls", lambda t: any(t.get("polls", []))),
+            ):
+                if present(a) and not present(b):
+                    losses.append(name)
+        for channel in sorted(a.keys() | b.keys()):
+            x, y = a.get(channel), b.get(channel)
+            if x != y:
+                first = stage_d.first_divergence(x, y) if isinstance(x, list) and isinstance(y, list) else None
+                if first is None and isinstance(x, list) and isinstance(y, list):
+                    first = min(len(x), len(y))
+                divergences[f"{role}/{channel}"] = first
+    for tier in paired.TIERS:
+        if before.get("tiers", {}).get(tier) and not after["tiers"][tier]:
+            losses.append(tier)
+    return {"losses": losses, "divergences": divergences, "incomplete": incomplete}
+
+
+def records(captures: paired.Captures, arm: str, rom: str, fields: int | None) -> dict:
+    result = {}
+
+    def load(role, seconds, mute):
+        row = captures.load(arm, rom, role, seconds, mute)
+        if row is None:
+            refuse("missing capture")
+        if "trace" in row and not paired.is_count(row["trace"].get("gfx_tasks")):
+            refuse("missing graphics count")
+        result[role] = row
+        return row
+
+    if fields:
+        load("driven", fields // stage_d.FPS, None)
+    else:
+        runs = stage_d.replay(captures.crit, load)
+        verdict = stage_d.verdict(*runs, captures.crit)
+        result["tiers"] = {t: verdict[t] for t in paired.TIERS}
+    return result
+
+
+def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | None, *,
+          prior=None, benchmark=False, manifest=None) -> dict:
+    start = time.monotonic()
+    name = f"run-{fields or 0:04}"
+    dest = out / name
+    dest.mkdir()
+    policy = POLICY.read_bytes()
+    policy_id = paired.sha256(policy)
+    pins = {arm: paired.Arm(nightly.file_sha256(binary), policy_id) for arm, binary in binaries.items()}
+    # Two commits can produce byte-identical probes. Still replay both. This
+    # is a landing check, never a claim of a changed experimental axis.
+    plan = paired.Plan(name, "binary", tomllib.loads(policy.decode())["seed"],
+                       nightly.file_sha256(paired.CRITERIA_PATH), paired.scorer_id(), pins,
+                       {"cohort-00": list(roms)})
+    allow = paired.Allowlist(roms, {pins[a].binary_sha: str(binaries[a]) for a in paired.ARMS},
+                            {policy_id: str(POLICY)}, {})
+    paired.check_membership(plan, allow)
+    captures = ScreenCaptures(plan, allow, paired.frozen_criteria(plan), dest, keys=keys, fields=fields,
+                              prior=prior, benchmark=benchmark)
+    try:
+        paired.cmd_run(argparse.Namespace(max_parallel=paired.MAX_PARALLEL, load_ceiling=LOAD_CEILING), captures)
+    except Stopped:
+        if not captures.stop.is_set() or (dest / "rejected.json").exists():
+            refuse("base evidence rejected")
+    captures.check_pins()
+    rows = captures.rows
+    if not captures.stop.is_set() and set(rows) != set(keys):
+        refuse("missing pair")
+    if manifest is not None:
+        manifest["panels"][name] = captures.candidate
+    stage_d.write_json(dest / "diff.json", rows)
+    return {"count": len(rows), "seconds": round(time.monotonic() - start, 2), "arm_wall_s": captures.wall,
+            "stopped": captures.stop.is_set(), "reused": sum(r["base"] == "cache" for r in rows.values()),
+            "resampled": sum(r["base"] == "sample" for r in rows.values()),
+            **{k: sum(bool(r[k]) for r in rows.values()) for k in ("losses", "incomplete", "divergences")}}
+
+
+def replay_context() -> dict:
+    runner = [Path(__file__), Path(cache.__file__), stage_d.HERE / "save_manifest.py"]
+    return {"runner": [nightly.file_sha256(p) for p in runner],
+            "policy": nightly.file_sha256(POLICY), "scorer": paired.scorer_id(),
+            "criteria": nightly.file_sha256(paired.CRITERIA_PATH), "save_manifest_id": None,
+            "hardware": "neutral", "environment": cache.environment(stage_d.run_slot_prefix()),
+            "cap_secs": paired.CAP_SECS, "nice": paired.NICE, "fps": stage_d.FPS, "short": SHORT,
+            "workers": paired.MAX_PARALLEL, "load_ceiling": LOAD_CEILING}
+
+
+def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -> int:
+    start = time.monotonic()
+    if not benchmark:
+        receipt.path_for(base, head).unlink(missing_ok=True)
+        cache.pointer(head).unlink(missing_ok=True)
+    if any(paired.SEALED_ENV.match(k) and k not in paired.ALLOWED_ENV for k in os.environ):
+        refuse("unclean replay environment")
+    index_bytes = nightly.DEFAULT_INDEX.read_bytes()
+    index = nightly.coverage_index(index_bytes, refuse)
+    keys = sorted(index)
+    fixed = guards(keys, head, guard_path)
+    roms = inputs(index, keys)
+    by_key = dict(zip(keys, roms, strict=True))
+    spec = json.loads(guard_path.read_bytes())
+    order = dict.fromkeys(spec.get("priority", []) + spec["history"])
+    priority = {k: i for i, k in enumerate(order)}
+    fixed.sort(key=lambda k: priority.get(k[:12], len(priority)))
+    selected = {by_key[k]: roms[by_key[k]] for k in fixed}
+    context = replay_context()
+    prior = None if benchmark else cache.previous(base, context)
+    control = cache.copy_binary(prior, out) if prior else None
+    if control is None:
+        prior = None
+        control = build(base, out)
+    binaries = {"control": control, "candidate": build(head, out)}
+    manifest = {"context": context, "head": head, "binary": nightly.file_sha256(binaries["candidate"]),
+                "panels": {}}
+    stage_d.write_json(out / "inputs.json", {"base": base, "head": head, "keys": keys, "guards": fixed,
+                                             "roms": roms, "reused_from": prior and prior["source"].name,
+                                             "binaries": {k: str(v) for k, v in binaries.items()}})
+    if not benchmark:
+        identity = receipt.binding(base, head, out)
+        if prior and prior["binary"] != identity["binaries"]["control"]:
+            refuse("cached base changed before replay")
+        if (identity["index"] != paired.sha256(index_bytes) or identity["guards"] != nightly.file_sha256(guard_path)
+                or identity["criteria"] != nightly.file_sha256(paired.CRITERIA_PATH)
+                or identity["scorer"] != paired.scorer_id()):
+            refuse("inventory, guards or scorer changed during setup")
+    phases = {}
+    windows = [nightly.CENSUS_FIELDS, SHORT, None] if benchmark else [SHORT, None]
+    for n in windows:
+        label = str(n) if n else "full"
+        phase = panel(out, keys if n else fixed, roms if n else selected, binaries, n,
+                      prior=prior, benchmark=benchmark, manifest=manifest)
+        phases[label] = phase
+        print(label, phase, flush=True)
+        if phase["stopped"]:
+            break
+    report = {"phases": phases, "seconds": round(time.monotonic() - start, 2), "stopped": phase["stopped"]}
+    stage_d.write_json(out / "report.json", report)
+    print(f"total {report['seconds']}s", flush=True)
+    if any(p["incomplete"] for p in phases.values()):
+        return 2
+    if any(p["losses"] for p in phases.values()):
+        print("runtime loss: split the train and screen each smaller range", file=sys.stderr)
+        return 1
+    if report["stopped"]:
+        return 2
+    if not benchmark:
+        if (receipt.binding(base, head, out) != identity or commit("HEAD") != head
+                or git("status", "--porcelain", "--untracked-files=no")):
+            refuse("source or inputs changed during screen")
+        for phase in (f"run-{SHORT:04}", "run-0000"):
+            pins = out / phase / "pins"
+            for sha in [identity["policy"], *identity["binaries"].values()]:
+                if nightly.file_sha256(pins / sha) != sha:
+                    refuse("screen pin mismatch")
+        if replay_context() != context:
+            refuse("replay context changed")
+        stage_d.write_json(out / "candidate.json", manifest)
+        receipt.issue(identity, out)
+        pointer = out / "base.tmp"
+        pointer.write_text(base)
+        pointer.replace(cache.pointer(head))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="refs/remotes/origin/main")
+    parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--benchmark", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    base, head = commit(args.base), commit(args.head)
+    if not args.benchmark:
+        if not receipt.eligible(base, head):
+            print("runtime screen skipped")
+            return 0
+        if head != commit("HEAD") or git("status", "--porcelain", "--untracked-files=no"):
+            sys.exit("runtime screen requires the clean candidate checkout")
+    HOME.mkdir(parents=True, exist_ok=True)
+    paired.check_private(HOME.lstat())
+    with (HOME / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        out = Path(tempfile.mkdtemp(dir=HOME, prefix=head[:12] + "-"))
+        print(f"runtime screen: {out}", flush=True)
+        try:
+            return screen(out, base, head, GUARDS, args.benchmark)
+        except Exception as exc:
+            (out / "error.log").write_text(traceback.format_exc() + getattr(exc, "detail", ""))
+            print(f"runtime screen incomplete ({type(exc).__name__}), see private error.log", file=sys.stderr)
+            return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

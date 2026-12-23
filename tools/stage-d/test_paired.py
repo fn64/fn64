@@ -73,7 +73,7 @@ run = {"schema": "fn64.stage-d.run.v1", "cart_id": "title", "rom_sha256": hashli
        "policy_sha256": hashlib.sha256(policy).hexdigest(), "target_fields": int(a["--seconds"]) * 60,
        "vi_fields": n, "mute_from": mute, "timed_out": bool(timed_out), "stopped_at_divergence": stopped,
        "cap_secs": int(a["--timeout-secs"]), "crash": crash,
-       "trace": {"frame": frame, "flags": [3] * n, "polls": [int(act != "unread")] * n,
+       "trace": {"frame": frame, "gfx_tasks": n, "flags": [3] * n, "polls": [int(act != "unread")] * n,
                  "holds": [h for h in holds if h["from"] < n],
                  "ai_buffers": list(range(n // 60)),
                  "audio_nonzero": [0 if act == "silent" else s for s in range(n // 60)]}}

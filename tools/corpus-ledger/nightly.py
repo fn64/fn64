@@ -781,20 +781,7 @@ class Night:
             census_bytes = (self.dir / src_job / "census-600f.jsonl").read_bytes()
         except OSError as err:
             refuse(f"cannot read the index or the census rows ({type(err).__name__})")
-        try:
-            doc = json.loads(index_bytes)
-        except ValueError:
-            refuse("the index is not JSON")
-        entries = doc.get("entries") if isinstance(doc, dict) else None
-        if not isinstance(entries, list) or not entries:
-            refuse("the index has no entries")
-        if "total" in doc and not (_is_int(doc["total"]) and doc["total"] == len(entries)):
-            refuse("the index total does not match its entries")
-        if bad := sum(not (_has_rom_sha(e) and isinstance(e.get("path"), str) and os.path.isabs(e["path"])) for e in entries):
-            refuse(f"{bad} malformed index entries")
-        index = {e["sha256"]: e for e in entries}
-        if len(index) != len(entries):
-            refuse(f"{len(entries) - len(index)} duplicate index entries")
+        index = coverage_index(index_bytes, refuse)
         rows, bad = [], 0
         for line in census_bytes.splitlines():
             if line.strip():
@@ -1159,6 +1146,24 @@ def census_row(k10: Path, entry: dict, extra: list[str], sha: str, diag: Path | 
             os.chmod(diag, 0o600)
         row.update(diag_census_status=diag_census_status(diag), diag_census_file=str(diag))
     return row
+
+
+def coverage_index(index_bytes: bytes, refuse: Callable[[str], NoReturn]) -> dict[str, dict]:
+    try:
+        doc = json.loads(index_bytes)
+    except ValueError:
+        refuse("the index is not JSON")
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not entries:
+        refuse("the index has no entries")
+    if "total" in doc and not (_is_int(doc["total"]) and doc["total"] == len(entries)):
+        refuse("the index total does not match its entries")
+    if bad := sum(not (_has_rom_sha(e) and isinstance(e.get("path"), str) and os.path.isabs(e["path"])) for e in entries):
+        refuse(f"{bad} malformed index entries")
+    index = {e["sha256"]: e for e in entries}
+    if len(index) != len(entries):
+        refuse(f"{len(entries) - len(index)} duplicate index entries")
+    return index
 
 
 def _has_rom_sha(value: object) -> bool:
