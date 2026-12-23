@@ -277,20 +277,32 @@ durability is one complete game.
   and seed, criteria, timing invariants, ordered selection and authorized
   index digest, raw and normalized input hashes, hardware and initial
   save bindings, instrumentation, role selection and mute rules, windows,
-  CPU and wall limits, clock kind, host, slot configuration and clean
-  environment. Retain the exact files. Recheck on resume and before
+  CPU and wall limits, clock kind, OS build, GPU and driver, run-slot
+  executable digest, slot configuration and clean environment. Freeze
+  any guard rotation and sampled controls as explicit key lists. Retain
+  the exact files. Recheck on resume, including after reboot, and before
   sealing. Any mismatch invalidates the epoch. Start a separate run.
 - One coordinator holds an exclusive run lock. Under one queue lock,
   pause stops new assignments, drain waits for active games and resize
   changes the admission limit. A reduction lets excess workers retire
   after their current game. Keep the same slot and load ceilings. Log
   worker count, pause intervals and attempts separately from identity.
+  Yield to the nightly and foreground screen by draining before their
+  reservations. Stop and restart unfinished games if the deadline arrives.
+  Proposed validity lasts until the next nightly starts. Count results
+  only for the original night and commit, even if main moves. Older work
+  remains diagnostic and cannot stand in for a later night.
 - Each attempt starts from boot with pristine saves in a new directory.
   Validate bindings, all roles required by paired replay, timing evidence
   and the verdict. Atomically publish a checksummed completion record
-  only after the files are durable. Keep genuine guest failures. A killed
-  worker, missing role, wrapper abort or ambiguous timeout yields no
-  completion. Quarantine partial directories. Never combine attempts.
+  only after the files are durable. On macOS use `F_FULLFSYNC` on files
+  before rename and sync the containing directory. Preserve the first
+  failure of any role in an append-only attempt log and the final report,
+  even when a restarted game passes. A recorded probe timeout is a result.
+  For an ambiguous wall timeout retry once from boot, then record a final
+  timeout, following the same rule on uninterrupted runs. A killed worker,
+  missing role or wrapper abort yields no completion. Quarantine partial
+  directories. Never combine attempts.
 - Resume verifies each completed game's digests and manifest identity,
   then queues the remainder from scratch. Recompute scores and timing
   summaries in selection order. Publish only with exactly one valid
