@@ -14,6 +14,7 @@ import time
 from runtime_scope import affects_execution, content, git, restored_main, runtime_commits
 
 MAX_BATCH = 4
+IDENTICAL = "identical binary and replay inputs"
 SHORT = 1500
 FULL_CAP = 1500
 INDEX_COUNT = 341
@@ -192,6 +193,13 @@ def binding(base: str, head: str, out: Path) -> dict:
             "scorer": digest(json.dumps(scorer, sort_keys=True).encode())}
 
 
+def identical(identity: dict) -> bool:
+    binaries = identity["binaries"]
+    return (binaries["control"] == binaries["candidate"] != digest(b"")
+            and identity["index"] == INDEX_SHA
+            and not changed_files(identity["base"], identity["head"]) & PROTECTED)
+
+
 def mac(doc: dict) -> str:
     key = (HOME / ".key").read_bytes()
     if len(key) != 32:
@@ -202,11 +210,19 @@ def mac(doc: dict) -> str:
 def proof(identity: dict, out: Path, approved_index: str | None = None) -> dict:
     report = json.loads((out / "report.json").read_bytes())
     phases = report["phases"]
-    if report.get("stopped") is not False or set(phases) != {str(SHORT), "full"}:
+    skip = "skip" in report
+    if skip and (report["skip"] != IDENTICAL or not identical(identity)):
+        raise ValueError("unproven replay identity")
+    if report.get("stopped") is not False or set(phases) != (set() if skip else {str(SHORT), "full"}):
         raise ValueError("incomplete screen")
     base, head = identity["base"], identity["head"]
     keys = inventory(INDEX.read_bytes(), approved_index)
     guards = guard_union(keys, base, head)
+    if skip:
+        inputs = json.loads((out / "inputs.json").read_bytes())
+        if (inputs["keys"] != keys or sorted(inputs["guards"]) != guards
+                or len(inputs["roms"]) != len(keys) or not inputs["context"]):
+            raise ValueError("incomplete identity inputs")
     history = attempts(base, head)
     failures = [json.loads(line) for line in history.read_text().splitlines()] if history.exists() else []
     evidence = {}

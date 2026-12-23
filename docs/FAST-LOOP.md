@@ -1423,6 +1423,20 @@ once on that same tip. The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
 
+### Identical probes
+
+The foreground lock reserves one fixed private source and target path.
+Each build starts empty so a backdated archive cannot reuse a newer local
+crate. The screen keeps the binaries separately with the evidence.
+Only equal, nonempty binary hashes, the pinned index, unchanged runner
+and policy files, and identical verified raw and normalized inputs under
+the shared replay context qualify. Both arms use the same union of guard
+rotations. A changed guard file or approved index change forces replay.
+Invalid inputs still block the screen. The signed report records
+`identical binary and replay inputs` instead of claiming any captures.
+It covers the measured pair and supplies no warm captures. Benchmarks
+always execute both arms.
+
 ### Reusing a screened main
 
 A complete normal pass binds the candidate manifest and source inputs to

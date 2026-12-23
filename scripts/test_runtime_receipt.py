@@ -209,6 +209,35 @@ class Landing(unittest.TestCase):
         (old / "candidate.json").write_text("{}")
         self.assertIsNone(screen.cache.previous(head, context))
 
+    def test_identical_build_receipt(self):
+        self.replay_fixture()
+        original = screen.build
+
+        def same(sha, out):
+            path = original(sha, out)
+            path.write_bytes(b"same")
+            return path
+
+        head = self.change("runtime")
+        with patch.object(screen, "build", same), patch.object(screen, "panel", side_effect=AssertionError):
+            out = self.perform(self.base, head)
+        receipt.verify(self.base, head)
+        proof = receipt.authenticated(self.base, head)
+        self.assertEqual(proof["report"]["skip"], "identical binary and replay inputs")
+        self.assertEqual(proof["diffs"], {})
+        self.assertIsNone(screen.cache.previous(head, screen.replay_context()))
+        with patch.dict(os.environ, FN64_GATE_RUN="1"):
+            self.land(refused=False)
+        (out / "build/bin/stage-d" / head / "fn64-stage-d").write_bytes(b"diff")
+        with self.assertRaises(ValueError):
+            receipt.verify(self.base, head)
+
+        # Even a formatting-only guard edit disables identity.
+        guard = self.change(str(screen.GUARDS), screen.GUARDS.read_text() + " ")
+        with patch.object(screen, "build", same):
+            replayed = self.perform(self.base, guard)
+        self.assertTrue((replayed / "run-0000/diff.json").exists())
+
     def test_tampered_base(self):
         self.replay_fixture()
         head = self.change("runtime")

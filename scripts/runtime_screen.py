@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,17 +42,23 @@ def guards(keys: list[str], head: str, path: Path) -> list[str]:
 
 
 def build(sha: str, out: Path) -> Path:
-    # Only the authenticated base can prepopulate this private binary cache.
-    build_root = out / "build"
-    if not (build_root / "target").exists():
-        build_root.mkdir(exist_ok=True)
-        target = out.parent / "target"
-        target.mkdir(exist_ok=True)
-        (build_root / "target").symlink_to(target, target_is_directory=True)
-    binary = subprocess.check_output(
-        ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"],
-        cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(out / "build")}, text=True)
-    return Path(binary.strip()).resolve(strict=True)
+    dest = out / "build/bin/stage-d" / sha / "fn64-stage-d"
+    if dest.exists():  # Same-commit benchmark.
+        return dest
+    # Under the screen lock, give each build the same physical source and target
+    # paths. Never reuse Cargo fingerprints across backdated git archives.
+    scratch = receipt.HOME / "screen-build"
+    scratch.mkdir(mode=0o700)
+    try:
+        binary = subprocess.check_output(
+            ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"],
+            cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(scratch), "FN64_SCREEN_BUILD": "1"},
+            text=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        Path(binary.strip()).resolve(strict=True).replace(dest)
+        return dest
+    finally:
+        shutil.rmtree(scratch)
 
 
 def inputs(index: dict, keys: list[str]) -> dict:
@@ -267,8 +274,6 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
     policy = POLICY.read_bytes()
     policy_id = paired.sha256(policy)
     pins = {arm: paired.Arm(nightly.file_sha256(binary), policy_id) for arm, binary in binaries.items()}
-    # Two commits can produce byte-identical probes. Still replay both. This
-    # is a landing check, never a claim of a changed experimental axis.
     plan = paired.Plan(name, "binary", tomllib.loads(policy.decode())["seed"],
                        nightly.file_sha256(paired.CRITERIA_PATH), paired.scorer_id(), pins,
                        {"cohort-00": list(roms)})
@@ -367,7 +372,7 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
     manifest = {"context": context, "head": head, "binary": nightly.file_sha256(binaries["candidate"]),
                 "panels": {}}
     stage_d.write_json(out / "inputs.json", {"base": base, "head": head, "keys": keys, "guards": fixed,
-                                             "roms": roms, "reused_from": prior and prior["source"].name,
+                                             "roms": roms, "context": context, "reused_from": prior and prior["source"].name,
                                              "binaries": {k: str(v) for k, v in binaries.items()}})
     if not benchmark:
         identity = receipt.binding(base, head, out)
@@ -377,9 +382,15 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
                 or identity["criteria"] != nightly.file_sha256(paired.CRITERIA_PATH)
                 or identity["scorer"] != paired.scorer_id()):
             refuse("inventory, guards or scorer changed during setup")
+    skip = not benchmark and receipt.identical(identity)
+    if skip:
+        # Re-read every input after both builds before accepting the shortcut.
+        skip = (inputs(index, keys) == roms and replay_context() == context
+                and nightly.file_sha256(POLICY) == identity["policy"]
+                and {k: nightly.file_sha256(v) for k, v in binaries.items()} == identity["binaries"])
     phases = {}
     windows = [nightly.CENSUS_FIELDS, SHORT, None] if benchmark else [SHORT, None]
-    for n in windows:
+    for n in ([] if skip else windows):
         label = str(n) if n else "full"
         phase = panel(out, keys if n else fixed, roms if n else selected, binaries, n,
                       prior=prior, benchmark=benchmark, manifest=manifest)
@@ -387,7 +398,10 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         print(label, phase, flush=True)
         if phase["stopped"]:
             break
-    report = {"phases": phases, "seconds": round(time.monotonic() - start, 2), "stopped": phase["stopped"]}
+    report = {"phases": phases, "seconds": round(time.monotonic() - start, 2), "stopped": any(p["stopped"] for p in phases.values())}
+    if skip:
+        report["skip"] = receipt.IDENTICAL
+        print(receipt.IDENTICAL, flush=True)
     stage_d.write_json(out / "report.json", report)
     print(f"total {report['seconds']}s", flush=True)
     if any(p["incomplete"] for p in phases.values()):
@@ -401,7 +415,7 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         if (receipt.binding(base, head, out) != identity or commit("HEAD") != head
                 or git("status", "--porcelain", "--untracked-files=no")):
             refuse("source or inputs changed during screen")
-        for phase in (f"run-{SHORT:04}", "run-0000"):
+        for phase in manifest["panels"]:
             pins = out / phase / "pins"
             for sha in [identity["policy"], *identity["binaries"].values()]:
                 if nightly.file_sha256(pins / sha) != sha:
@@ -410,6 +424,8 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
             refuse("replay context changed")
         stage_d.write_json(out / "candidate.json", manifest)
         receipt.issue(identity, out, identity["index"])
+        if skip:
+            return 0
         pointer = out / "base.tmp"
         pointer.write_text(json.dumps([base, head]))
         pointer.replace(cache.pointer(head))

@@ -117,7 +117,13 @@ build() {
   git cat-file -e "$sha:tools/$tool/Cargo.toml" 2>/dev/null ||
     { echo "probe-at-main: $sha has no tools/$tool" >&2; exit 1; }
   mkdir -p "$cache/work"
-  work="$(mktemp -d "$cache/work/$tool.XXXXXX")"
+  if [[ "$tool" == stage-d && "${FN64_SCREEN_BUILD:-}" == 1 ]]; then
+    # The foreground screen owns a fresh, fixed-path cache for this invocation.
+    work="$cache/work/stage-d"
+    mkdir "$work"
+  else
+    work="$(mktemp -d "$cache/work/$tool.XXXXXX")"
+  fi
   trap 'rm -rf "$work"; rm -f "$bin.tmp.$$"' EXIT
   # From the top level: inside a subdirectory, git archive exports only that subtree.
   git -C "$top" archive --format=tar "$sha" | tar -xf - -C "$work"
