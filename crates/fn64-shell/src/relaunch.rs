@@ -129,7 +129,10 @@ pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
 
     #[cfg(not(unix))]
     {
-        match std::process::Command::new(exe).args(&argv[1..]).spawn() {
+        let mut child = std::process::Command::new(exe);
+        #[cfg(windows)]
+        child.current_dir(crate::windows_startup::launch_dir());
+        match child.args(&argv[1..]).spawn() {
             Ok(_) => std::process::exit(0),
             Err(err) => err,
         }

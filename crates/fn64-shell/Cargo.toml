@@ -94,7 +94,7 @@ toml = "0.8"
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(unix)'.dependencies]
 # CLOCK_MONOTONIC_RAW (pump_census.rs), renamex_np/renameat2 (save_file.rs),

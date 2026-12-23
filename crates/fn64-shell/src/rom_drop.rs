@@ -581,6 +581,8 @@ impl ApplicationHandler<Wake> for RomDropApp {
         match wake {
             Wake::Vetted(Ok(path)) => self.finish(event_loop, Outcome::Boot(path)),
             Wake::Vetted(Err(error)) => {
+                #[cfg(windows)]
+                crate::windows_startup::rom_rejected();
                 eprintln!("[fn64-shell] ROM rejected: {error}");
                 self.vetting = None;
                 self.error = Some(error);

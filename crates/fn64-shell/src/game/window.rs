@@ -321,6 +321,8 @@ impl WindowApp {
                 self.shutdown(event_loop, "dropped-rom", Some(0));
             }
             Err(error) => {
+                #[cfg(windows)]
+                crate::windows_startup::rom_rejected();
                 eprintln!("[fn64-shell] dropped file rejected, game continues: {error}");
             }
         }

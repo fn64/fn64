@@ -48,21 +48,60 @@ pub(super) fn pick_rom() -> Result<Option<std::path::PathBuf>, String> {
             | OFN_HIDEREADONLY,
         ..Default::default()
     };
-    // SAFETY: the strings and writable buffer remain live for
-    // the synchronous dialog. Read extended error on this same picker thread.
-    let (accepted, error) = unsafe {
-        if GetOpenFileNameW(&mut dialog) == 0 {
-            (false, CommDlgExtendedError())
-        } else {
-            (true, 0)
+    // OPENFILENAMEW documents OFN_NOCHANGEDIR as ineffective for GetOpenFileName.
+    let (accepted, error) = preserving_directory(|| {
+        // SAFETY: the strings and writable buffer remain live for
+        // the synchronous dialog. Read extended error on this same picker thread.
+        unsafe {
+            if GetOpenFileNameW(&mut dialog) == 0 {
+                (false, CommDlgExtendedError())
+            } else {
+                (true, 0)
+            }
         }
-    };
+    })?;
     Ok(selection(&buffer, accepted, error)?.map(|path| OsString::from_wide(path).into()))
+}
+
+fn preserving_directory<T>(show: impl FnOnce() -> T) -> Result<T, String> {
+    let saved =
+        std::env::current_dir().map_err(|e| format!("cannot save working directory: {e}"))?;
+    let result = show();
+    std::env::set_current_dir(saved)
+        .map_err(|e| format!("cannot restore working directory: {e}"))?;
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{filters, selection};
+
+    #[test]
+    fn restores_directory_for_selection_cancel_and_error() {
+        // Process-wide current directory changes belong in a private child.
+        if std::env::var_os("FN64_PICKER_TEST_CHILD").is_none() {
+            let _forks = crate::hold_test_forks();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rom_drop::windows_picker::tests::restores_directory_for_selection_cancel_and_error"])
+                .env("FN64_PICKER_TEST_CHILD", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let saved = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for outcome in [(true, 0), (false, 0), (false, 123)] {
+            assert_eq!(
+                super::preserving_directory(|| {
+                    std::env::set_current_dir(dir.path()).unwrap();
+                    outcome
+                })
+                .unwrap(),
+                outcome
+            );
+            assert_eq!(std::env::current_dir().unwrap(), saved);
+        }
+    }
 
     #[test]
     fn filter_pairs_end_in_a_double_nul() {

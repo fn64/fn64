@@ -1812,8 +1812,18 @@ impl Knobs {
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
         let cli = Cli::parse();
+        #[cfg(windows)]
+        let cli = {
+            let mut cli = cli;
+            cli.profile_dir = cli.profile_dir.map(|dir| {
+                std::path::absolute(dir).expect("cannot resolve the Windows profile directory")
+            });
+            cli
+        };
         let profile_paths =
             crate::profile_paths::ProfilePaths::resolve(cli.profile_dir.as_deref());
+        #[cfg(windows)]
+        crate::windows_startup::install_log(&profile_paths);
         // The shard root the config search uses must come from the flag or the
         // env directly: it is what tells us WHERE to look, so it cannot itself
         // wait on the file we have not read yet.

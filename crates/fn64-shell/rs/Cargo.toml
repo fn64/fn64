@@ -102,6 +102,9 @@ fn64-audio = { path = "../../fn64-audio" }
 # shell a title-neutral local name without editing the emitted manifest.
 game-recompiled = { path = "recompiled", package = "oot-recompiled" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

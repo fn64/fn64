@@ -22,7 +22,10 @@ impl ProfilePaths {
     /// Resolve paths for the live process. When `profile_dir` is `Some(dir)`,
     /// all config, save, and ROM storage is isolated strictly inside `dir`.
     pub fn resolve(profile_dir: Option<&Path>) -> Self {
-        Self::resolve_with_platform_dirs(profile_dir, dirs::config_dir(), dirs::data_dir())
+        let data = dirs::data_dir();
+        #[cfg(windows)]
+        let data = data.or_else(|| Some(crate::windows_startup::launch_dir().join(".fn64")));
+        Self::resolve_with_platform_dirs(profile_dir, dirs::config_dir(), data)
     }
 
     /// Pure constructor taking platform dirs explicitly so tests never touch

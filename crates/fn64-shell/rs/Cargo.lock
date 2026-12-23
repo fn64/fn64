@@ -912,6 +912,7 @@ dependencies = [
  "libc",
  "sha2",
  "thiserror 2.0.18",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1152,6 +1153,7 @@ dependencies = [
  "thiserror 2.0.18",
  "toml",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

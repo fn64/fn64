@@ -230,6 +230,8 @@ mod trip_report;
 mod video_config;
 #[allow(dead_code)]
 mod zoom_fill;
+#[cfg(windows)]
+mod windows_startup;
 
 /// Tests that start child processes hold this shared; a test that drops a file
 /// lock and takes it again holds it alone. A child forked in between would
@@ -245,6 +247,8 @@ fn hold_test_forks() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 fn launch_knobs() -> Option<cli::Knobs> {
+    #[cfg(windows)]
+    windows_startup::initialize();
     let knobs = cli::Knobs::from_process();
     if knobs.netplay.is_some() {
         if let Err(conflict) = knobs.check_launch_mode() {
@@ -1249,6 +1253,8 @@ mod game {
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
             let ingested = fn64_rom_intake::ingest_rom_file(&rom_path).unwrap_or_else(|e| {
                 if crate::stack::RUNTIME_ROM {
+                    #[cfg(windows)]
+                    crate::windows_startup::rom_rejected();
                     eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
                     std::process::exit(1);
                 }
@@ -1285,6 +1291,8 @@ mod game {
                     },
                 )
                 .unwrap_or_else(|error| {
+                    #[cfg(windows)]
+                    crate::windows_startup::rom_rejected();
                     eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
                     std::process::exit(1)
                 });
