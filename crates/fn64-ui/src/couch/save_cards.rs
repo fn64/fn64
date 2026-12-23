@@ -149,44 +149,54 @@ fn draw_undo_banner(
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} ·", banner.label)).strong().color(TEXT));
-                if banner.can_undo {
-                    let hover = if undo_depth == 1 {
-                        "Step back to the previous state (1 undo step available)".to_owned()
-                    } else {
-                        format!("Step back one state ({undo_depth} undo steps available)")
-                    };
-                    let button = ui
-                        .add_enabled(
-                            !banner.busy,
-                            egui::Button::new(RichText::new("Undo").strong().color(AMBER)),
-                        )
-                        .on_hover_text(hover);
-                    if button.clicked() {
-                        commands.push(CouchCommand::UndoLoad);
+            let button_padding = Vec2::new(10.0, 4.0);
+            let row_height =
+                ui.text_style_height(&egui::TextStyle::Button) + 2.0 * button_padding.y + 2.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().button_padding = button_padding;
+                    ui.label(RichText::new(banner.label).strong().color(TEXT));
+                    if banner.can_undo {
+                        let hover = if undo_depth == 1 {
+                            "Step back to the previous state (1 undo step available)".to_owned()
+                        } else {
+                            format!("Step back one state ({undo_depth} undo steps available)")
+                        };
+                        let button = ui
+                            .add_enabled(
+                                !banner.busy,
+                                egui::Button::new(RichText::new("Undo").strong().color(AMBER)),
+                            )
+                            .on_hover_text(hover);
+                        if button.clicked() {
+                            commands.push(CouchCommand::UndoLoad);
+                        }
                     }
-                }
-                if banner.can_redo {
-                    let hover = if redo_depth == 1 {
-                        "Step forward to the undone state (1 redo step available)".to_owned()
-                    } else {
-                        format!("Step forward one undone state ({redo_depth} redo steps available)")
-                    };
-                    let button = ui
-                        .add_enabled(
-                            !banner.busy,
-                            egui::Button::new(RichText::new("Redo").strong().color(TEXT)),
-                        )
-                        .on_hover_text(hover);
-                    if button.clicked() {
-                        commands.push(CouchCommand::RedoLoad);
+                    if banner.can_redo {
+                        let hover = if redo_depth == 1 {
+                            "Step forward to the undone state (1 redo step available)".to_owned()
+                        } else {
+                            format!(
+                                "Step forward one undone state ({redo_depth} redo steps available)"
+                            )
+                        };
+                        let button = ui
+                            .add_enabled(
+                                !banner.busy,
+                                egui::Button::new(RichText::new("Redo").strong().color(TEXT)),
+                            )
+                            .on_hover_text(hover);
+                        if button.clicked() {
+                            commands.push(CouchCommand::RedoLoad);
+                        }
                     }
-                }
-                if banner.busy {
-                    ui.spinner();
-                }
-            });
+                    if banner.busy {
+                        ui.spinner();
+                    }
+                },
+            );
         });
 }
 
@@ -255,12 +265,13 @@ fn draw_slot_card(
                         match card {
                             SlotCardState::Empty => {
                                 ui.label(RichText::new("Empty").color(TEXT_MUTED));
-                                slot_actions(ui, slot, active, true, false, commands);
+                                slot_actions(ui, slot, PrimaryAction::Save, true, false, commands);
                             }
                             SlotCardState::Filled {
                                 relative_time,
                                 absolute_time,
                                 play_time,
+                                loadable,
                                 ..
                             } => {
                                 ui.label(RichText::new(relative_time).color(TEXT))
@@ -273,19 +284,31 @@ fn draw_slot_card(
                                             .color(TEXT_MUTED),
                                     );
                                 }
-                                slot_actions(ui, slot, active, true, !transition_busy, commands);
+                                let primary = if loadable {
+                                    PrimaryAction::Load
+                                } else {
+                                    PrimaryAction::None
+                                };
+                                slot_actions(
+                                    ui,
+                                    slot,
+                                    primary,
+                                    true,
+                                    !transition_busy,
+                                    commands,
+                                );
                             }
                             SlotCardState::Loading { status, .. } => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(RichText::new(status).color(AMBER));
                                 });
-                                slot_actions(ui, slot, active, false, false, commands);
+                                slot_actions(ui, slot, PrimaryAction::None, false, false, commands);
                             }
                             SlotCardState::Unavailable { reason } => {
                                 ui.label(RichText::new("Unavailable").strong().color(TEXT_MUTED));
                                 ui.label(RichText::new(reason).small().color(TEXT_MUTED));
-                                slot_actions(ui, slot, active, false, false, commands);
+                                slot_actions(ui, slot, PrimaryAction::None, false, false, commands);
                             }
                         }
                     });
@@ -294,10 +317,17 @@ fn draw_slot_card(
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryAction {
+    None,
+    Save,
+    Load,
+}
+
 fn slot_actions(
     ui: &mut Ui,
     slot: StateSlot,
-    active: bool,
+    primary: PrimaryAction,
     can_save: bool,
     can_load: bool,
     commands: &mut Vec<CouchCommand>,
@@ -306,7 +336,7 @@ fn slot_actions(
         ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
         let save = ui
             .add_enabled_ui(can_save, |ui| {
-                if active {
+                if primary == PrimaryAction::Save {
                     primary_button(ui, "Save")
                 } else {
                     ui.button("Save")
@@ -316,7 +346,15 @@ fn slot_actions(
         if save.on_hover_text("F5").clicked() {
             commands.push(CouchCommand::SaveState(slot));
         }
-        let load = ui.add_enabled(can_load, egui::Button::new("Load"));
+        let load = ui
+            .add_enabled_ui(can_load, |ui| {
+                if primary == PrimaryAction::Load {
+                    primary_button(ui, "Load")
+                } else {
+                    ui.button("Load")
+                }
+            })
+            .inner;
         if load.on_hover_text("F9").clicked() {
             commands.push(CouchCommand::LoadState(slot));
         }

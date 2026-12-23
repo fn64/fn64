@@ -497,6 +497,7 @@ fn save_state_controls_act_on_the_active_slot() {
                 relative_time: "just now",
                 absolute_time: "2026-12-23 14:42:19 UTC",
                 play_time: Some("1m 10s"),
+                loadable: true,
             },
             SlotCardState::Empty,
             SlotCardState::Empty,

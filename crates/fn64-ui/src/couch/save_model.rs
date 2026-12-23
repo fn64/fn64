@@ -29,6 +29,9 @@ pub enum SlotCardState<'a> {
         absolute_time: &'a str,
         /// Guest play time where known, e.g. `"14m 05s"`.
         play_time: Option<&'a str>,
+        /// `false` when the slot's save file is damaged or incompatible; keeps
+        /// Load plain rather than highlighted while leaving Load enabled.
+        loadable: bool,
     },
     Loading {
         thumbnail: Option<ThumbnailImage<'a>>,
@@ -40,9 +43,9 @@ pub enum SlotCardState<'a> {
     },
 }
 
-/// Persistent banner shown after a load or on restart with undo history:
-/// `"Loaded slot N · Undo"`, `"Before your last load · Undo"`, or
-/// `"Undid load · Undo · Redo"`.
+/// Persistent banner shown after a load or on restart with undo/redo history:
+/// `"Loaded slot N"`, `"Before your last load"`, or `"Undid load"` alongside
+/// its Undo / Redo buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UndoBanner<'a> {
     /// Context line describing the current history position.

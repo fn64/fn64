@@ -137,6 +137,15 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// Summary of one slot file on disk for card rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotSummary {
+    pub meta: SlotMeta,
+    /// `true` when header, metadata, and payload checksums match this ROM and
+    /// format version; `false` for damaged or incompatible files left on disk.
+    pub loadable: bool,
+}
+
 /// The slots of one game: `<states>/<rom-digest>/slot-<1..4>.fn64state`.
 #[derive(Clone, Debug)]
 pub struct StateSlots {
@@ -172,15 +181,29 @@ impl StateSlots {
     /// yields `Some` with its filesystem timestamp so the card stays visible
     /// and a load attempt reports the real typed error.
     pub fn slot_metas(&self) -> [Option<SlotMeta>; 4] {
-        StateSlot::ALL.map(|slot| match self.read_meta(slot) {
-            Ok(meta) => Some(meta),
-            Err(StateFileError::Empty) => None,
-            Err(_) => {
-                let saved_at_unix_ms = std::fs::metadata(self.path(slot))
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(meta::system_time_to_unix_ms);
-                Some(SlotMeta { saved_at_unix_ms, play_time_secs: None, thumbnail: None })
+        self.slot_summaries().map(|entry| entry.map(|summary| summary.meta))
+    }
+
+    /// Read card metadata and checksum-verified loadability for every slot
+    /// without inflating RDRAM. Damaged or incompatible files still yield
+    /// `Some` with `loadable: false` so the card stays visible without
+    /// highlighting Load.
+    pub fn slot_summaries(&self) -> [Option<SlotSummary>; 4] {
+        StateSlot::ALL.map(|slot| {
+            let path = self.path(slot);
+            match meta::verify_file_integrity_and_meta(self.rom_sha256, &path) {
+                Ok(meta) => Some(SlotSummary { meta, loadable: true }),
+                Err(StateFileError::Empty) => None,
+                Err(_) => {
+                    let saved_at_unix_ms = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(meta::system_time_to_unix_ms);
+                    Some(SlotSummary {
+                        meta: SlotMeta { saved_at_unix_ms, play_time_secs: None, thumbnail: None },
+                        loadable: false,
+                    })
+                }
             }
         })
     }

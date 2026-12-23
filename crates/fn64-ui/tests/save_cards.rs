@@ -1,7 +1,7 @@
 use egui::Pos2;
 use fn64_ui::couch::{
     CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStates,
-    SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner,
+    SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, AMBER,
     THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use fn64_ui::GamepadNavEvent;
@@ -52,6 +52,47 @@ fn visit_text_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::ep
         }
         _ => {}
     }
+}
+
+fn visit_rect_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::epaint::RectShape)) {
+    match shape {
+        egui::Shape::Rect(rect) => f(rect),
+        egui::Shape::Vec(shapes) => {
+            for inner in shapes {
+                visit_rect_shapes(inner, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True when the painted button at `pos` uses the highlighted (`AMBER`) fill.
+fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
+    let mut best: Option<(f32, egui::Color32)> = None;
+    for clipped in &frame.full_output.shapes {
+        visit_rect_shapes(&clipped.shape, &mut |rect| {
+            if rect.rect.contains(pos) && rect.fill != egui::Color32::TRANSPARENT {
+                let area = rect.rect.width() * rect.rect.height();
+                if best.is_none_or(|(best_area, _)| area < best_area) {
+                    best = Some((area, rect.fill));
+                }
+            }
+        });
+    }
+    best.is_some_and(|(_, fill)| fill == AMBER)
+}
+
+/// True when the card enclosing `pos` carries the active orange (`AMBER`) outline.
+fn card_has_active_outline(frame: &CouchFrame, pos: Pos2) -> bool {
+    let mut found = false;
+    for clipped in &frame.full_output.shapes {
+        visit_rect_shapes(&clipped.shape, &mut |rect| {
+            if rect.rect.contains(pos) && rect.stroke.color == AMBER && rect.stroke.width >= 1.4 {
+                found = true;
+            }
+        });
+    }
+    found
 }
 
 fn labels_matching(frame: &CouchFrame, expected: &str) -> Vec<Pos2> {
@@ -174,6 +215,7 @@ fn filled_card_with_thumbnail_renders_metadata_hover_tooltip_and_save_load() {
                 relative_time: "4 min ago",
                 absolute_time: "2026-12-23 14:42:19 UTC",
                 play_time: Some("14m 05s"),
+                loadable: true,
             },
             SlotCardState::Empty,
             SlotCardState::Empty,
@@ -229,6 +271,7 @@ fn legacy_filled_card_without_thumbnail_or_play_time_renders_no_preview_and_acti
                 relative_time: "Yesterday",
                 absolute_time: "2026-12-22 20:15:00 UTC",
                 play_time: None,
+                loadable: true,
             },
             SlotCardState::Empty,
         ],
@@ -355,24 +398,28 @@ fn closed_drawer_does_zero_uploads_and_open_saves_tab_caches_thumbnails_by_id() 
                 relative_time: "1 min ago",
                 absolute_time: "2026-12-23 14:41:00 UTC",
                 play_time: Some("05m 00s"),
+                loadable: true,
             },
             SlotCardState::Filled {
                 thumbnail: Some(thumb(2, &slot_rgba[1])),
                 relative_time: "2 min ago",
                 absolute_time: "2026-12-23 14:40:00 UTC",
                 play_time: Some("04m 00s"),
+                loadable: true,
             },
             SlotCardState::Filled {
                 thumbnail: Some(thumb(3, &slot_rgba[2])),
                 relative_time: "3 min ago",
                 absolute_time: "2026-12-23 14:39:00 UTC",
                 play_time: Some("03m 00s"),
+                loadable: true,
             },
             SlotCardState::Filled {
                 thumbnail: Some(thumb(4, &slot_rgba[3])),
                 relative_time: "4 min ago",
                 absolute_time: "2026-12-23 14:38:00 UTC",
                 play_time: Some("02m 00s"),
+                loadable: true,
             },
         ]
     };
@@ -450,6 +497,7 @@ fn live_now_placeholder_other_tabs_and_malformed_thumbnails_do_not_upload() {
                 relative_time: "just now",
                 absolute_time: "2026-12-23 14:50:00 UTC",
                 play_time: None,
+                loadable: true,
             },
             SlotCardState::Filled {
                 thumbnail: Some(ThumbnailImage {
@@ -461,6 +509,7 @@ fn live_now_placeholder_other_tabs_and_malformed_thumbnails_do_not_upload() {
                 relative_time: "5 min ago",
                 absolute_time: "2026-12-23 14:45:00 UTC",
                 play_time: None,
+                loadable: true,
             },
             SlotCardState::Empty,
             SlotCardState::Empty,
@@ -513,7 +562,8 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &undo_only);
-    assert!(label(&frame, "Loaded slot 2 ·").is_some());
+    assert!(label(&frame, "Loaded slot 2").is_some());
+    assert!(label(&frame, "Loaded slot 2 ·").is_none());
     assert!(label(&frame, "Undo").is_some());
     assert!(label(&frame, "Redo").is_none(), "Redo appears only when redo_depth > 0");
 
@@ -544,9 +594,14 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &undo_and_redo);
-    assert!(label(&frame, "Undid load ·").is_some());
-    assert!(label(&frame, "Undo").is_some());
-    assert!(label(&frame, "Redo").is_some());
+    let label_pos = label(&frame, "Undid load").expect("Undid load label without trailing dot");
+    assert!(label(&frame, "Undid load ·").is_none());
+    let undo_btn = label(&frame, "Undo").expect("Undo button");
+    let redo_btn = label(&frame, "Redo").expect("Redo button");
+    assert!(
+        (label_pos.y - undo_btn.y).abs() <= 1.5 && (label_pos.y - redo_btn.y).abs() <= 1.5,
+        "Undid load ({label_pos:?}) must align vertically with Undo ({undo_btn:?}) and Redo ({redo_btn:?})"
+    );
 
     // Verify Redo hover tooltip cleanly (without egui's post-click tooltip
     // suppression from the Undo click above).
@@ -584,9 +639,32 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &redo_only);
-    assert!(label(&frame, "Back to pre-load state ·").is_some());
+    assert!(label(&frame, "Back to pre-load state").is_some());
+    assert!(label(&frame, "Back to pre-load state ·").is_none());
     assert!(label(&frame, "Undo").is_none());
     assert!(label(&frame, "Redo").is_some());
+
+    // Restart banner ("Before your last load") has no trailing dot and aligns vertically.
+    let restart = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        undo_banner: Some(UndoBanner {
+            label: "Before your last load",
+            can_undo: true,
+            can_redo: false,
+            busy: false,
+        }),
+        undo_depth: 1,
+        redo_depth: 0,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &restart);
+    let restart_label = label(&frame, "Before your last load").expect("restart label");
+    assert!(label(&frame, "Before your last load ·").is_none());
+    let restart_undo = label(&frame, "Undo").expect("restart Undo");
+    assert!(
+        (restart_label.y - restart_undo.y).abs() <= 1.5,
+        "Before your last load ({restart_label:?}) must align vertically with Undo ({restart_undo:?})"
+    );
 
     // Busy transition disables Undo, Redo, and slot Load buttons.
     let busy = game_with_saves(Some(SaveStates {
@@ -597,6 +675,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
                 relative_time: "just now",
                 absolute_time: "2026-12-23 14:42:19 UTC",
                 play_time: None,
+                loadable: true,
             },
             SlotCardState::Empty,
             SlotCardState::Empty,
@@ -682,4 +761,111 @@ fn clicking_slot_header_selects_inactive_slot_and_gamepad_cycles_all_drawer_tabs
         game_frame(&mut ui, &snapshot).commands,
         [CouchCommand::SelectStateSlot(StateSlot::Three)]
     );
+}
+
+#[test]
+fn primary_button_highlighting_matches_occupied_empty_unloadable_and_loading_slots() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+
+    // Idle drawer with all four slot kinds (active slot 1 occupied, inactive
+    // slot 2 occupied, inactive slot 3 empty, inactive slot 4 unloadable).
+    let idle = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "1 min ago",
+                absolute_time: "2026-12-23 14:41:00 UTC",
+                play_time: Some("5m 00s"),
+                loadable: true,
+            },
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "2 min ago",
+                absolute_time: "2026-12-23 14:40:00 UTC",
+                play_time: None,
+                loadable: true,
+            },
+            SlotCardState::Empty,
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "yesterday",
+                absolute_time: "2026-12-22 14:00:00 UTC",
+                play_time: None,
+                loadable: false,
+            },
+        ],
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &idle);
+
+    // Active slot 1 keeps its orange outline; inactive slots do not.
+    assert!(card_has_active_outline(&frame, label(&frame, "Slot 1").unwrap()));
+    assert!(!card_has_active_outline(&frame, label(&frame, "Slot 2").unwrap()));
+    assert!(!card_has_active_outline(&frame, label(&frame, "Slot 3").unwrap()));
+    assert!(!card_has_active_outline(&frame, label(&frame, "Slot 4").unwrap()));
+
+    // Slot 1 (active, occupied, loadable): Save plain, Load highlighted; Save before Load.
+    let s1_save = slot_action_pos(&frame, StateSlot::One, "Save");
+    let s1_load = slot_action_pos(&frame, StateSlot::One, "Load");
+    assert!(s1_save.x < s1_load.x, "button order stays Save then Load");
+    assert!(!button_is_highlighted(&frame, s1_save));
+    assert!(button_is_highlighted(&frame, s1_load));
+
+    // Slot 2 (inactive, occupied, loadable): Save plain, Load highlighted.
+    let s2_save = slot_action_pos(&frame, StateSlot::Two, "Save");
+    let s2_load = slot_action_pos(&frame, StateSlot::Two, "Load");
+    assert!(!button_is_highlighted(&frame, s2_save));
+    assert!(button_is_highlighted(&frame, s2_load));
+
+    // Slot 3 (inactive, empty): Save highlighted, Load plain.
+    let s3_save = slot_action_pos(&frame, StateSlot::Three, "Save");
+    let s3_load = slot_action_pos(&frame, StateSlot::Three, "Load");
+    assert!(button_is_highlighted(&frame, s3_save));
+    assert!(!button_is_highlighted(&frame, s3_load));
+
+    // Slot 4 (occupied, unloadable): neither Save nor Load highlighted, but both stay enabled.
+    let s4_save = slot_action_pos(&frame, StateSlot::Four, "Save");
+    let s4_load = slot_action_pos(&frame, StateSlot::Four, "Load");
+    assert!(!button_is_highlighted(&frame, s4_save));
+    assert!(!button_is_highlighted(&frame, s4_load));
+    click_pos(&mut ui, s4_load);
+    assert_eq!(
+        game_frame(&mut ui, &idle).commands,
+        [CouchCommand::LoadState(StateSlot::Four)]
+    );
+    click_pos(&mut ui, s4_save);
+    assert_eq!(
+        game_frame(&mut ui, &idle).commands,
+        [CouchCommand::SaveState(StateSlot::Four)]
+    );
+
+    // Active empty slot + loading slot: active empty highlights Save (and keeps
+    // orange outline); loading slot highlights neither button and disables both.
+    let loading = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [
+            SlotCardState::Empty,
+            SlotCardState::Loading {
+                thumbnail: None,
+                status: "Loading…",
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &loading);
+    assert!(card_has_active_outline(&frame, label(&frame, "Slot 1").unwrap()));
+    assert!(button_is_highlighted(&frame, slot_action_pos(&frame, StateSlot::One, "Save")));
+    assert!(!button_is_highlighted(&frame, slot_action_pos(&frame, StateSlot::One, "Load")));
+    assert!(!button_is_highlighted(&frame, slot_action_pos(&frame, StateSlot::Two, "Save")));
+    assert!(!button_is_highlighted(&frame, slot_action_pos(&frame, StateSlot::Two, "Load")));
+    click_slot_action(&mut ui, &frame, StateSlot::Two, "Save");
+    assert!(game_frame(&mut ui, &loading).commands.is_empty());
+    click_slot_action(&mut ui, &frame, StateSlot::Two, "Load");
+    assert!(game_frame(&mut ui, &loading).commands.is_empty());
 }

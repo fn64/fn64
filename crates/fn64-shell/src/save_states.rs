@@ -35,6 +35,7 @@ pub struct BoardSlot {
     pub saved_at: SystemTime,
     pub play_time_secs: Option<u64>,
     pub thumbnail: Option<Thumbnail>,
+    pub loadable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +189,13 @@ impl SaveStateBoard {
     }
 
     #[cfg(fn64_runtime_rom)]
+    fn set_slot_loadable(&self, slot: StateSlot, loadable: bool) {
+        if let Some(info) = &mut self.lock().snapshot.slots[slot.index()] {
+            info.loadable = loadable;
+        }
+    }
+
+    #[cfg(fn64_runtime_rom)]
     fn set_history_state(
         &self,
         banner: Option<BoardUndoBanner>,
@@ -237,7 +245,7 @@ mod session {
     use crate::save_file::ControllerPakFile;
     use fn64_session::save_states::{
         capture_session, write_atomically, LoadableState, SaveBlocker, SaveStateError, SlotMeta,
-        StateFileError, StateSlots, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
+        SlotSummary, StateFileError, StateSlots, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::io;
@@ -269,7 +277,7 @@ mod session {
         ) -> Self {
             let undo = UndoRing::open(slots.undo_dir(), slots.rom_sha256());
             let board = SaveStateBoard::default();
-            let initial_slots = metas_to_board_slots(slots.slot_metas());
+            let initial_slots = summaries_to_board_slots(slots.slot_summaries());
             let initial_banner = (!undo.is_empty() || undo.has_redo()).then(|| {
                 let label = if !undo.is_empty() {
                     "Before your last load"
@@ -331,6 +339,7 @@ mod session {
                         saved_at,
                         play_time_secs,
                         thumbnail,
+                        loadable: true,
                     };
                     let slots = self.slots.clone();
                     let write = move || slots.write_with_meta(session_slot(slot), &meta, &payload);
@@ -371,7 +380,12 @@ mod session {
                     self.refresh_play_time();
                     self.board.post(format!("Loaded {}", slot_name(slot)), false);
                 }
-                Err(error) => self.report_failed("load", slot, error.as_ref()),
+                Err(error) => {
+                    if is_unloadable_slot_error(error.as_ref()) {
+                        self.board.set_slot_loadable(slot, false);
+                    }
+                    self.report_failed("load", slot, error.as_ref());
+                }
             }
             loaded.is_ok()
         }
@@ -598,13 +612,45 @@ mod session {
         Ok(())
     }
 
-    fn metas_to_board_slots(metas: [Option<SlotMeta>; 4]) -> [Option<BoardSlot>; 4] {
-        metas.map(|meta| {
-            let meta = meta?;
+    fn is_unloadable_slot_error(error: &(dyn Error + 'static)) -> bool {
+        if let Some(file_err) = error.downcast_ref::<StateFileError>() {
+            return matches!(
+                file_err,
+                StateFileError::NotAState
+                    | StateFileError::OtherFormat { .. }
+                    | StateFileError::OtherRom
+                    | StateFileError::Damaged
+            );
+        }
+        if let Some(state_err) = error.downcast_ref::<SaveStateError>() {
+            return matches!(
+                state_err,
+                SaveStateError::Malformed(_) | SaveStateError::Incompatible(_)
+            );
+        }
+        if let Some(undo_err) = error.downcast_ref::<fn64_session::save_states::UndoLoadError<io::Error>>() {
+            return matches!(
+                undo_err,
+                fn64_session::save_states::UndoLoadError::Restore(
+                    SaveStateError::Malformed(_) | SaveStateError::Incompatible(_)
+                )
+            );
+        }
+        false
+    }
+
+    fn summaries_to_board_slots(summaries: [Option<SlotSummary>; 4]) -> [Option<BoardSlot>; 4] {
+        summaries.map(|summary| {
+            let summary = summary?;
             Some(BoardSlot {
-                saved_at: meta.saved_at().unwrap_or(SystemTime::UNIX_EPOCH),
-                play_time_secs: meta.play_time_secs,
-                thumbnail: meta.thumbnail.as_ref().map(Thumbnail::from_slot_thumbnail),
+                saved_at: summary.meta.saved_at().unwrap_or(SystemTime::UNIX_EPOCH),
+                play_time_secs: summary.meta.play_time_secs,
+                thumbnail: summary
+                    .meta
+                    .thumbnail
+                    .as_ref()
+                    .map(Thumbnail::from_slot_thumbnail),
+                loadable: summary.loadable,
             })
         })
     }
@@ -1083,6 +1129,39 @@ mod session {
                 );
                 assert!(states.redo_load(None));
                 assert_eq!(capture_session().expect("after redo"), undone_state);
+            });
+        }
+
+        #[test]
+        fn damaged_or_incompatible_slot_is_marked_unloadable() {
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x61; 32];
+                let rom_sha_hex = "61".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+
+                // Write a valid slot to Slot 1 and a damaged file to Slot 2.
+                let mut states = SaveStates::new(slots.clone(), save_path.clone(), Rc::downgrade(&pak_file));
+                states.save(StateSlot::One, None);
+                states.finish();
+                std::fs::write(slots.path(fn64_session::save_states::StateSlot::Two), b"corrupt")
+                    .expect("write damaged slot 2");
+
+                // Reopen: Slot 1 is loadable, Slot 2 is occupied but loadable == false.
+                let mut reopened = SaveStates::new(slots, save_path, Rc::downgrade(&pak_file));
+                let snap = reopened.board().snapshot();
+                assert!(snap.slots[0].as_ref().expect("slot 1").loadable);
+                assert!(!snap.slots[1].as_ref().expect("slot 2").loadable);
+
+                // Runtime save-device incompatibility on Load also marks Slot 1 unloadable.
+                fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                    fn64_runtime::SaveType::Eeprom16k,
+                )));
+                assert!(!reopened.load(StateSlot::One, None));
+                assert!(!reopened.board().snapshot().slots[0].as_ref().expect("slot 1").loadable);
             });
         }
     }

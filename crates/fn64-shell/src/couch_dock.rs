@@ -227,11 +227,12 @@ impl CouchDock {
                 }
             }
             match (&board.slots[idx], &card_text[idx]) {
-                (Some(_), Some((rel, abs, play_time))) => SlotCardState::Filled {
+                (Some(info), Some((rel, abs, play_time))) => SlotCardState::Filled {
                     thumbnail: thumb,
                     relative_time: rel.as_str(),
                     absolute_time: abs.as_str(),
                     play_time: play_time.as_deref(),
+                    loadable: info.loadable,
                 },
                 _ => SlotCardState::Empty,
             }
@@ -465,18 +466,11 @@ mod tests {
         Thumbnail::from_rgba(rgba).expect("valid 160x120 thumbnail")
     }
 
-    /// Headless wgpu render of the Couch Drawer's Saves tab. Set
-    /// `SAVE_CARDS_PNG_OUT=/path/to/out.png` to write the rendered image for
-    /// visual inspection.
-    #[test]
-    #[ignore = "requires a host graphics adapter"]
-    fn render_saves_drawer_to_png() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
-            .expect("host graphics adapter");
-        let (device, queue) =
-            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
-                .expect("host graphics device");
+    fn render_drawer_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        snapshot: crate::save_states::BoardSnapshot,
+    ) -> (u32, u32, Vec<u8>) {
         let (width, height) = (1600u32, 900u32);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -496,43 +490,7 @@ mod tests {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let board = SaveStateBoard::default();
-        let now = SystemTime::now();
-        {
-            use crate::save_states::{BoardSlot, BoardUndoBanner, PendingSlotOp};
-            let thumb1 = synthetic_scene_thumb(40);
-            let thumb3 = synthetic_scene_thumb(140);
-            board.set_test_snapshot(crate::save_states::BoardSnapshot {
-                availability: BoardAvailability::Available,
-                slots: [
-                    Some(BoardSlot {
-                        saved_at: now - Duration::from_secs(180),
-                        play_time_secs: Some(750),
-                        thumbnail: Some(thumb1),
-                    }),
-                    Some(BoardSlot {
-                        saved_at: now - Duration::from_secs(90_000),
-                        play_time_secs: None,
-                        thumbnail: None,
-                    }),
-                    Some(BoardSlot {
-                        saved_at: now - Duration::from_secs(3600),
-                        play_time_secs: Some(3660),
-                        thumbnail: Some(thumb3),
-                    }),
-                    None,
-                ],
-                pending_slot: Some((StateSlot::Three, PendingSlotOp::Loading)),
-                undo_banner: Some(BoardUndoBanner {
-                    label: "Undid load".to_owned(),
-                    can_undo: true,
-                    can_redo: true,
-                    busy: false,
-                }),
-                undo_depth: 2,
-                redo_depth: 1,
-                live_play_time_secs: Some(845),
-            });
-        }
+        board.set_test_snapshot(snapshot);
 
         let mut dock = CouchDock::new();
         dock.select_drawer_tab(DrawerTab::Saves);
@@ -558,7 +516,7 @@ mod tests {
 
         // Run two frames so egui finishes layout measurement and texture uploads.
         for _ in 0..2 {
-            let _ = dock.run(&device, &queue, format, (width, height), 1.0, &host);
+            let _ = dock.run(device, queue, format, (width, height), 1.0, &host);
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -583,14 +541,13 @@ mod tests {
                     multiview_mask: None,
                 });
             }
-            dock.encode(&device, &queue, &mut encoder, &view);
+            dock.encode(device, queue, &mut encoder, &view);
             queue.submit(std::iter::once(encoder.finish()));
             dock.finish();
         }
 
-        let rgba = crate::present::read_texture_rgba8(&device, &queue, &target, width, height)
+        let rgba = crate::present::read_texture_rgba8(device, queue, &target, width, height)
             .expect("readback rendered drawer");
-        // Verify the drawer region (right quarter, x >= 1200) received non-clear pixels.
         let non_bg = (0..height as usize)
             .flat_map(|y| (1200..width as usize).map(move |x| (x, y)))
             .filter(|&(x, y)| {
@@ -599,15 +556,108 @@ mod tests {
             })
             .count();
         assert!(non_bg > 10_000, "drawer rendered too few visible pixels: {non_bg}");
+        (width, height, rgba)
+    }
 
+    /// Headless wgpu render of the Couch Drawer's Saves tab in both idle and
+    /// loading states. Set `SAVE_CARDS_PNG_OUT` (idle) and/or
+    /// `SAVE_CARDS_LOADING_PNG_OUT` (loading) to write PNGs for visual inspection.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_saves_drawer_to_png() {
+        use crate::save_states::{BoardSlot, BoardUndoBanner, PendingSlotOp};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+            .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+
+        let now = SystemTime::now();
+        let thumb1 = synthetic_scene_thumb(40);
+        let thumb3 = synthetic_scene_thumb(140);
+
+        // 1. Idle state: occupied loadable (active), empty, unloadable, and Undo/Redo row.
+        let idle_snapshot = crate::save_states::BoardSnapshot {
+            availability: BoardAvailability::Available,
+            slots: [
+                Some(BoardSlot {
+                    saved_at: now - Duration::from_secs(180),
+                    play_time_secs: Some(750),
+                    thumbnail: Some(thumb1.clone()),
+                    loadable: true,
+                }),
+                None,
+                Some(BoardSlot {
+                    saved_at: now - Duration::from_secs(90_000),
+                    play_time_secs: None,
+                    thumbnail: None,
+                    loadable: false,
+                }),
+                Some(BoardSlot {
+                    saved_at: now - Duration::from_secs(3600),
+                    play_time_secs: Some(3660),
+                    thumbnail: Some(thumb3.clone()),
+                    loadable: true,
+                }),
+            ],
+            pending_slot: None,
+            undo_banner: Some(BoardUndoBanner {
+                label: "Undid load".to_owned(),
+                can_undo: true,
+                can_redo: true,
+                busy: false,
+            }),
+            undo_depth: 2,
+            redo_depth: 1,
+            live_play_time_secs: Some(845),
+        };
+        let (w, h, idle_rgba) = render_drawer_frame(&device, &queue, idle_snapshot);
         if let Ok(path) = std::env::var("SAVE_CARDS_PNG_OUT") {
+            fn64_render_reference::png_dump::write_png(std::path::Path::new(&path), w, h, &idle_rgba)
+                .expect("write idle drawer PNG");
+        }
+
+        // 2. Loading state: Slot 3 is loading while Slot 1 is occupied and Slot 2 is empty.
+        let loading_snapshot = crate::save_states::BoardSnapshot {
+            availability: BoardAvailability::Available,
+            slots: [
+                Some(BoardSlot {
+                    saved_at: now - Duration::from_secs(180),
+                    play_time_secs: Some(750),
+                    thumbnail: Some(thumb1),
+                    loadable: true,
+                }),
+                None,
+                Some(BoardSlot {
+                    saved_at: now - Duration::from_secs(3600),
+                    play_time_secs: Some(3660),
+                    thumbnail: Some(thumb3),
+                    loadable: true,
+                }),
+                None,
+            ],
+            pending_slot: Some((StateSlot::Three, PendingSlotOp::Loading)),
+            undo_banner: Some(BoardUndoBanner {
+                label: "Before your last load".to_owned(),
+                can_undo: true,
+                can_redo: false,
+                busy: true,
+            }),
+            undo_depth: 1,
+            redo_depth: 0,
+            live_play_time_secs: Some(845),
+        };
+        let (w, h, loading_rgba) = render_drawer_frame(&device, &queue, loading_snapshot);
+        if let Ok(path) = std::env::var("SAVE_CARDS_LOADING_PNG_OUT") {
             fn64_render_reference::png_dump::write_png(
                 std::path::Path::new(&path),
-                width,
-                height,
-                &rgba,
+                w,
+                h,
+                &loading_rgba,
             )
-            .expect("write drawer PNG");
+            .expect("write loading drawer PNG");
         }
     }
 }
