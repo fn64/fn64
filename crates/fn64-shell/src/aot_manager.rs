@@ -1978,10 +1978,11 @@ mod tests {
             .partition(|line| line.contains("fn64.aot-probe.stage.v1"));
         let stages_read: Vec<_> = stages.iter().map(|line| BuildLine::parse(line)).collect();
         assert_eq!(stages_read, [None, Some(BuildLine::Compiling)]);
+        // Only a verdict on the game is stored.
         let failures = [
-            "not supported yet (discovery rejected)",
-            "the system stopped the compiler",
-            "compiler error",
+            ("not supported yet (discovery rejected)", true),
+            ("the system stopped the compiler", false),
+            ("compiler error", true),
         ];
         assert_eq!(ends.len(), 1 + failures.len());
         for (end, failure) in ends
@@ -1996,10 +1997,13 @@ mod tests {
             let manager = bench.manager();
             manager.request([rom.clone()]);
             until(end, || match (manager.phase(&rom), failure) {
-                (Some(Phase::Failed(reason)), Some(failure)) => reason.starts_with(failure),
+                (Some(Phase::Failed(reason)), Some((failure, _))) => reason.starts_with(failure),
                 (phase, None) => phase == Some(Phase::Ready),
                 _ => false,
             });
+            let stored = bench.cache(REVISION).failure(&rom_sha256(&rom).unwrap());
+            let expected = failure.is_some_and(|(_, stored)| stored);
+            assert_eq!(stored.exists(), expected, "{end}");
         }
     }
 

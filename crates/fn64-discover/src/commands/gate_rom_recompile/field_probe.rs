@@ -666,8 +666,10 @@ mod tests {
         let failed = |error: BuildError| {
             let (mut record, _) = failure_record(args.profile, error);
             // A stamped test binary names its own.
-            record["fn64_sha"] = REVISION.into();
-            record["dirty"] = "false".into();
+            for (name, value) in [("fn64_sha", REVISION), ("dirty", "false")] {
+                assert!(record[name].is_string(), "{name} in {record}");
+                record[name] = value.into();
+            }
             record
         };
         let lines = [
