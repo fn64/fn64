@@ -193,9 +193,12 @@ runs in the dynamic runtime.
 when a turn ends, so a load and its use must share a turn in both or in neither.
 `fn64_cpu_runtime_codegen::TurnBlock` applies the dynamic lane's rules: a block
 ends after 64 instructions, at a 4 KiB page, after a transfer pair or a system
-instruction, and before proven resident code. A runner compares all the words of
-a turn with live memory before it retires the first, and the rest of them again
-behind a store. If a word differs, the dynamic lane takes the whole turn.
+instruction, and before proven resident code. A runner compares every word with
+live memory before the turn starts. A mismatch sends the whole turn to the
+dynamic lane. After each load or store, the runner rechecks the remaining words
+if a write could have reached them. A device callback always triggers this
+comparison. If a word changed, execution resumes at the first unretired
+instruction with the cycles for the prefix already charged.
 
 The dynamic lane also takes every entry that native code can't reproduce for
 certain:

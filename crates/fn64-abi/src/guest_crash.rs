@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn a_panicking_export_inside_a_guest_thread_poisons_the_session_instead_of_aborting() {
         install_crash_panic_hook();
-        let mut rdram = vec![0u8; 0x1000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
         boot(&mut rdram, crashing_entry, 1, 10);
         boot(&mut rdram, bystander_entry, 2, 5);
 
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(summary.reclaimed_coroutines, 1);
         assert_eq!(session_crash(), None);
 
-        let mut rdram = vec![0u8; 0x1000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
         boot(&mut rdram, bystander_entry, 2, 5);
         assert_eq!(try_run_to_idle(), Ok(()));
         assert_eq!(BYSTANDER_RUNS.with(Cell::get), 1, "the next session runs normally");

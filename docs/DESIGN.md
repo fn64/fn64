@@ -2670,6 +2670,18 @@ automatic executable detection, and a real translator/pack plus boot
 registration remain open, so this does not make real-ROM transplant/resume
 available by itself.
 
+Dynamic blocks and guarded direct-mapped native turns use the same write
+mark (`fn64-cpu-runtime`, `runtime/host.rs` and `turn.rs`). It captures both
+declared writes and potential raw writers on the emulation thread. A device
+callback can replace code even during a load without touching watched bytes.
+After such a callback both lanes compare the entire unretired suffix, including
+the delay slot, before continuing. A mismatch resumes at the first unretired
+PC with the prefix already charged. Dynamic words keep their individual
+physical addresses. Only declared writes alone permit a native page filter.
+Registered live RDRAM has a thread owner, checked on view creation and at
+DMA and nested publication boundaries. Scratch copies can travel to workers.
+This guard does not establish ownership of a subsequent linked turn.
+
 Each block program allocates successor links on first use. A link caches the
 runner and artifact for an admitted PC in one immutable bank. The bank ID
 identifies its code generation. Links survive checkpoints, so a short visit

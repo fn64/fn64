@@ -1143,6 +1143,8 @@ struct HostState {
     /// starts record their call-local pointer/required extent directly.
     runtime_rdram: *mut u8,
     runtime_rdram_len: usize,
+    #[cfg(feature = "recomp-rs")]
+    rdram_owner: Option<fn64_cpu_runtime::runtime::RdramOwner>,
     /// Canonical bootstrap owns its process allocation here so no caller can
     /// retain a mutable `Vec` or raw-pointer lifetime after validation.
     ///
@@ -1331,6 +1333,8 @@ impl Default for HostState {
             active_vi_y_scale: 1.0,
             runtime_rdram: std::ptr::null_mut(),
             runtime_rdram_len: 0,
+            #[cfg(feature = "recomp-rs")]
+            rdram_owner: None,
             #[cfg(feature = "recomp-rs")]
             owned_runtime_rdram: None,
             rsp_boot_images: std::collections::HashMap::new(),
@@ -1593,6 +1597,8 @@ fn classify_host_evidence_fields(host: &HostState) {
         active_vi_y_scale: _,
         runtime_rdram: _,
         runtime_rdram_len: _,
+        #[cfg(feature = "recomp-rs")]
+        rdram_owner: _,
         #[cfg(feature = "recomp-rs")]
             owned_runtime_rdram: _,
         rsp_boot_images: _,

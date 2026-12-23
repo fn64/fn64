@@ -499,7 +499,7 @@ fn typed_halfword_write_multiplexes_invalidation_and_renderer_once() {
 fn live_block_program_owns_thread_dispatch_and_charges_instruction_time() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x100];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let mut program = BlockProgram::new();
     let mut region = ExecutableRegion::new(LIVE_ENTRY, GuestPc::new(LIVE_NEXT.get() + 4));
     LIVE_ACTIVE_BANK.with(|active| active.set(LIVE_BANK));
@@ -557,7 +557,7 @@ fn live_block_program_owns_thread_dispatch_and_charges_instruction_time() {
 fn canonical_catalog_boot_owns_dispatch_host_lookup_and_evidence() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1008];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1008);
     let mut program = BlockProgram::new();
     program
         .register(
@@ -646,7 +646,7 @@ fn canonical_catalog_boot_owns_dispatch_host_lookup_and_evidence() {
 fn canonical_catalog_scheduler_reaches_a_one_instruction_limit() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1008];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x1008);
     let bank = BankId::new(0xca71);
     let entry = GuestPc::new(0x8000_0100);
     let mut program = BlockProgram::new();
@@ -743,7 +743,7 @@ fn boot_with_external_write(checkpoint: impl Fn()) {
     let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);
     let resume = GuestPc::new(INSTALL_PC.get() + 0x18);
     let host_pc = GuestPc::new(INSTALL_PC.get() + 0x100);
-    let mut bytes = vec![0u8; 0x8000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x8000);
     let jal = 0x0c00_0000 | ((host_pc.get() >> 2) & 0x03ff_ffff);
     put_physical_word(&mut bytes, dynamic_pc.get() & 0x1fff_ffff, jal);
     put_physical_word(
@@ -902,7 +902,7 @@ fn boot_with_pi_dma(checkpoint: impl Fn()) {
     rom[0x20] = 2;
     crate::load_rom_with_fixed_pi_latency(rom, 1);
 
-    let mut bytes = vec![0u8; 0x8000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x8000);
     let jal = 0x0c00_0000 | ((host_pc.get() >> 2) & 0x03ff_ffff);
     put_physical_word(&mut bytes, dynamic_pc.get() & 0x1fff_ffff, jal);
     put_physical_word(
@@ -1087,7 +1087,7 @@ fn boot_with_pi_dma(checkpoint: impl Fn()) {
 fn canonical_generation_boot_activates_explicit_physical_backing() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1008];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1008);
     let image = [0x24, 0x02, 0x00, 0x01, 0x03, 0xe0, 0x00, 0x08];
     for (index, byte) in image.iter().copied().enumerate() {
         bytes[(0x80 + index) ^ 3] = byte;

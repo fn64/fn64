@@ -163,6 +163,73 @@ impl WrittenBytes {
     }
 }
 
+/// The allocation belongs to one emulation thread. Worker copies may travel,
+/// but publishing them must advance the same TLS that validated the turn.
+pub struct RdramOwner {
+    base: usize,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+static LIVE_RDRAM: std::sync::Mutex<Vec<(std::ops::Range<usize>, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static LOCAL_RDRAM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+impl RdramOwner {
+    pub fn register(base: *const u8, len: usize) -> Self {
+        let base = base.addr();
+        let range = base..base.checked_add(len).expect("RDRAM address overflow");
+        assert!(LOCAL_RDRAM.get().is_none(), "RDRAM already registered");
+        let mut live = LIVE_RDRAM.lock().unwrap();
+        if live
+            .iter()
+            .any(|(r, _)| r.start < range.end && range.start < r.end)
+        {
+            drop(live);
+            panic!("overlapping live RDRAM registrations");
+        }
+        LOCAL_RDRAM.set(Some(base));
+        live.push((range, std::thread::current().id()));
+        Self {
+            base,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Unregistered scratch storage is private to the caller.
+    pub fn assert_publisher(base: *const u8) {
+        if LOCAL_RDRAM.get() == Some(base.addr()) {
+            return;
+        }
+        let owner = LIVE_RDRAM
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(range, _)| range.contains(&base.addr()))
+            .map(|(_, owner)| *owner);
+        if let Some(owner) = owner {
+            assert_eq!(
+                owner,
+                std::thread::current().id(),
+                "live RDRAM publication off the emulation thread"
+            );
+        }
+    }
+}
+
+impl Drop for RdramOwner {
+    fn drop(&mut self) {
+        let _ = LOCAL_RDRAM.try_with(|base| base.set(None));
+        let mut live = LIVE_RDRAM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|(range, _)| range.start != self.base);
+        LIVE_RDRAM.clear_poison();
+    }
+}
+
 pub struct Rdram<'a> {
     mem: &'a mut [u8],
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
@@ -838,41 +905,46 @@ pub fn guest_write_epoch() -> u64 {
     EXECUTION.with(|execution| execution.guest_writes.epoch.get())
 }
 
-/// One instant in this thread's guest writes.
-#[derive(Clone, Copy, Debug)]
+/// A declared write names its pages. Raw callbacks can only invalidate the
+/// entire view. Both kinds of publication are local to the emulation thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestWriteMark {
     epoch: u64,
     external_writers: u64,
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 impl GuestWriteMark {
     #[inline]
-    pub(crate) fn now() -> Self {
-        EXECUTION.with(|execution| Self {
-            epoch: execution.guest_writes.epoch.get(),
-            external_writers: execution.guest_writes.external_writers.get(),
-        })
+    fn capture(state: &GuestWriteState) -> Self {
+        Self {
+            epoch: state.epoch.get(),
+            external_writers: state.external_writers.get(),
+            _not_send: std::marker::PhantomData,
+        }
     }
 
-    /// Whether no write has been declared since the mark.
     #[inline]
-    pub(crate) fn is_current(&self) -> bool {
-        guest_write_epoch() == self.epoch
+    pub(crate) fn now() -> Self {
+        EXECUTION.with(|execution| Self::capture(&execution.guest_writes))
     }
 
-    /// Move the mark to now, returning whether the bytes of `physical` may have
-    /// been written since: a declared write to one of its pages, or any point
-    /// where an undeclared writer could have run.
+    /// Only a direct-mapped turn can use one contiguous physical range.
+    #[inline]
     pub(crate) fn renew(&mut self, physical: std::ops::Range<u32>) -> bool {
-        let now = Self::now();
-        let since = std::mem::replace(self, now);
-        let pages = physical.start as usize >> 12..(physical.end as usize).div_ceil(1 << 12);
-        now.external_writers != since.external_writers
-            || EXECUTION.with(|execution| {
-                execution.guest_writes.page_epochs[pages]
+        EXECUTION.with(|execution| {
+            let state = &execution.guest_writes;
+            let now = Self::capture(state);
+            if now == *self {
+                return false;
+            }
+            let since = std::mem::replace(self, now);
+            let pages = physical.start as usize >> 12..(physical.end as usize).div_ceil(1 << 12);
+            now.external_writers != since.external_writers
+                || state.page_epochs[pages]
                     .iter()
                     .any(|page| page.get() > since.epoch)
-            })
+        })
     }
 }
 
@@ -1350,6 +1422,7 @@ impl<'a> Rdram<'a> {
     /// shorter buffers simply make more addresses fall out of bounds (a loud
     /// panic on access) rather than corrupting host memory.
     pub fn new(mem: &'a mut [u8]) -> Self {
+        RdramOwner::assert_publisher(mem.as_ptr());
         note_external_rdram_writer();
         Rdram {
             mem,
@@ -2683,4 +2756,40 @@ enum SpMemoryCaching {
 struct SpMemoryAlias {
     canonical: u64,
     caching: SpMemoryCaching,
+}
+
+#[test]
+fn owner_releases_poisoned_registry_on_unwind() {
+    // Poisoning this process-wide registry must not affect parallel tests.
+    const CHILD: &str = "RDRAM_UNWIND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::host::owner_releases_poisoned_registry_on_unwind",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mem = [0_u8; 4];
+    let register = || RdramOwner::register(mem.as_ptr(), mem.len());
+    let unwind = std::panic::catch_unwind(|| {
+        let _owner = register();
+        // The lock guard drops first, poisoning the registry before the owner drops.
+        let _live = LIVE_RDRAM.lock().unwrap();
+        panic!("unwind with live owner");
+    });
+    assert_eq!(
+        unwind.unwrap_err().downcast_ref::<&str>(),
+        Some(&"unwind with live owner")
+    );
+    assert!(!LIVE_RDRAM.is_poisoned());
+    drop(register());
 }

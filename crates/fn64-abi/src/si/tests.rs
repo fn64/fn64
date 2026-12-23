@@ -207,7 +207,7 @@ fn os_cont_set_ch_limits_high_level_buffers_but_not_raw_channel_addressing() {
 #[test]
 fn controller_manager_enforces_initialization_and_one_time_init() {
     reset_controller_manager();
-    let mut rdram = vec![0xA5; 0x100];
+    let mut rdram = vec![0xA5; 0x100].leak();
 
     let mut set_before_init = ctx_zeroed();
     set_before_init.r4 = 1;
@@ -2147,7 +2147,7 @@ fn malformed_raw_accessory_address_crc_traps_with_address_context() {
 fn os_cont_init_swizzles_status_and_writes_single_bitfield_byte() {
     reset_controller_manager();
     // data at offset 0x40 (16 bytes = 4 OSContStatus), bitfield at 0x80.
-    let mut rdram = vec![0xEEu8; 256]; // 0xEE sentinel: catch stray writes.
+    let mut rdram = vec![0xEEu8; 256].leak(); // 0xEE sentinel: catch stray writes.
     assert_eq!(
         run_controller_init(&mut rdram, 0x8000_0008, 0x8000_0080, 0x8000_0040, 351,),
         0

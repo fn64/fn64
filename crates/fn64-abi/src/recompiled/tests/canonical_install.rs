@@ -164,7 +164,7 @@ fn run_active_generation_rsp_dma_kick_test(
     });
     with_host(|host| *host = crate::HostState::default());
 
-    let mut bytes = vec![0u8; 0x8000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x8000);
     for (index, byte) in image_a.iter().copied().enumerate() {
         bytes[(CODE_PHYS as usize + index) ^ 3] = byte;
     }
@@ -2527,7 +2527,7 @@ fn canonical_unified_executable_write_publishes_before_continuation() {
         HostFunctionCatalogV1::new(Vec::new()).unwrap(),
         ProgramArtifactIdentity::new([0xe2; 32]),
     );
-    let mut storage = vec![0; 0x8000];
+    let storage = crate::test_support::process_lifetime_rdram_with_len(0x8000);
     let thread_id = 0xca82;
 
     // SAFETY: `storage` remains live until the installed thread returns.

@@ -164,13 +164,13 @@ fn non_routine_exceptions_sample_word_status_fcsr_and_operands_once_per_site() {
 }
 
 /// Everything the guest can see after the vector-write scenario.
-fn vector_write_scenario() -> (Vec<BlockRun>, String, Vec<u8>) {
+fn vector_write_scenario() -> (Vec<BlockRun>, String, &'static [u8]) {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     let mut rom = vec![0u8; 0x1000];
     rom[..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44]);
     crate::load_rom(rom);
-    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(RDRAM_BYTES);
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
 
@@ -294,7 +294,7 @@ fn bad_pointer_child() {
     }
     fn64_diag::arm();
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(RDRAM_BYTES);
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
     let mut ctx = RsContext::new();
@@ -367,14 +367,14 @@ fn every_sample_names_the_operand_source_and_call_context() {
 
 /// Writes into and around 0x1000..0x1200 through the CPU, both CPU-started
 /// DMA engines and an undeclared store, with VI interrupts in between.
-fn ram_write_scenario() -> (Vec<BlockRun>, String, Vec<u8>) {
+fn ram_write_scenario() -> (Vec<BlockRun>, String, &'static [u8]) {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     let mut rom = vec![0u8; 0x1000];
     rom[..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44]);
     crate::load_rom(rom);
     // The retrace presents, so this one needs a full memory and a renderer.
-    let mut bytes = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let mut bytes = crate::test_support::process_lifetime_rdram();
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
     crate::set_render_backend(Box::new(crate::test_support::CompleteRenderBackend), length);
@@ -982,7 +982,7 @@ fn split_ranges_child() {
         return;
     }
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(RDRAM_BYTES);
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
     let words: Vec<(u32, u32)> = (0x1000..0x1040).step_by(4).map(|at| (at, 0x0101_0101 + at)).collect();
@@ -1118,7 +1118,7 @@ fn normal_exceptions_child() {
     if !crate::diag_env::diag_env_present(CHILD) {
         return;
     }
-    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(RDRAM_BYTES);
     unsafe { crate::register_process_rdram(bytes.as_mut_ptr(), bytes.len()) };
     let mem = Rdram::new(&mut bytes);
     for _ in 0..STORM_ENTRIES + 10 {
@@ -1144,7 +1144,7 @@ fn storm_child() {
     if !crate::diag_env::diag_env_present(CHILD) {
         return;
     }
-    let mut bytes = vec![0u8; RDRAM_BYTES];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(RDRAM_BYTES);
     unsafe { crate::register_process_rdram(bytes.as_mut_ptr(), bytes.len()) };
     let mem = Rdram::new(&mut bytes);
     let mut ctx = RsContext::new();

@@ -378,7 +378,9 @@ pub fn host_kernel_work_deadline() -> Option<u64> {
 ///
 /// # Safety
 /// `rdram` must address `rdram_len` live bytes until every guest coroutine and
-/// device request has stopped using the process allocation.
+/// device request has stopped using the process allocation and teardown has
+/// released its publication owner. A test returning before thread-local
+/// teardown must keep the allocation alive through that teardown.
 pub unsafe fn register_process_rdram(rdram: *mut u8, rdram_len: usize) {
     assert!(!rdram.is_null(), "process RDRAM pointer must be non-null");
     assert!(rdram_len > 0, "process RDRAM length must be nonzero");
@@ -391,6 +393,10 @@ pub unsafe fn register_process_rdram(rdram: *mut u8, rdram_len: usize) {
                 host.runtime_rdram_len,
             );
         }
+        #[cfg(feature = "recomp-rs")]
+        host.rdram_owner.get_or_insert_with(|| {
+            fn64_cpu_runtime::runtime::RdramOwner::register(rdram, rdram_len)
+        });
         host.runtime_rdram = rdram;
         host.runtime_rdram_len = rdram_len;
         host.native_execution_destinations.clear();
@@ -1080,6 +1086,7 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
         host.runtime_rdram_len = 0;
         #[cfg(feature = "recomp-rs")]
         {
+            host.rdram_owner = None;
             host.owned_runtime_rdram = None;
         }
     });
@@ -1386,7 +1393,7 @@ mod tests {
     #[test]
     fn scheduler_mirror_publishes_registered_guest_osthread_pointer() {
         reset_evidence_owners();
-        let mut storage = vec![0u8; 0x1000];
+        let storage = crate::test_support::process_lifetime_rdram_with_len(0x1000);
         unsafe { register_process_rdram(storage.as_mut_ptr(), storage.len()) };
         set_guest_running_thread_global(0x8000_0100);
         with_host(|host| {
@@ -1430,7 +1437,9 @@ mod tests {
     #[should_panic(expected = "does not cover the required 0x800000-byte physical device")]
     fn registered_physical_rdram_copy_rejects_partial_registration() {
         reset_evidence_owners();
-        let mut storage = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE - 4];
+        let storage = crate::test_support::process_lifetime_rdram_with_len(
+            fn64_runtime::rdram::DEFAULT_RDRAM_SIZE - 4,
+        );
         unsafe { register_process_rdram(storage.as_mut_ptr(), storage.len()) };
         let _ = copy_registered_physical_rdram_logical();
     }
@@ -1480,7 +1489,7 @@ mod tests {
     fn peripheral_evidence_accessor_combines_executor_and_manager_owners() {
         with_executor(|executor| *executor = fn64_runtime::Executor::new());
         with_host(|host| *host = HostState::default());
-        let mut rdram = vec![0; 0x1000];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
         unsafe { register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         crate::si::set_controller_port_state(
             0,
@@ -1700,7 +1709,7 @@ mod tests {
         assert_ne!(current, previous);
         previous = current;
 
-        let mut rdram = vec![0; 0x400];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x400);
         unsafe { register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         current = host_evidence_snapshot();
         assert_ne!(current, previous);
@@ -1755,7 +1764,7 @@ mod tests {
     #[test]
     fn process_rdram_registration_updates_the_shared_runtime_owner() {
         reset_evidence_owners();
-        let mut bytes = vec![0u8; 0x100];
+        let bytes = crate::test_support::process_lifetime_rdram_with_len(0x100);
         with_host(|host| {
             host.native_execution_destinations
                 .push(NativeExecutionDestinationEvent {
@@ -1782,7 +1791,7 @@ mod tests {
     #[test]
     fn process_rdram_registration_rejects_a_replacement_allocation() {
         reset_evidence_owners();
-        let mut first = vec![0u8; 0x100];
+        let first = crate::test_support::process_lifetime_rdram_with_len(0x100);
         let mut replacement = vec![0u8; 0x100];
         unsafe { register_process_rdram(first.as_mut_ptr(), first.len()) };
 

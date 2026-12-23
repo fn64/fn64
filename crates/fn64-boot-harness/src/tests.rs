@@ -1,8 +1,8 @@
 use super::*;
 
 thread_local! {
-    static BOUNDARY_RDRAM: std::cell::RefCell<Box<[u8]>> =
-        std::cell::RefCell::new(vec![0; rdram_len()].into_boxed_slice());
+    static BOUNDARY_RDRAM: std::cell::RefCell<&'static mut [u8]> =
+        std::cell::RefCell::new(vec![0; rdram_len()].leak());
 }
 
 struct BoundaryRenderBackend;
@@ -56,9 +56,8 @@ fn boundary_rdram() -> (*mut u8, usize) {
 
 pub(super) fn install_boundary_render_backend() {
     let (rdram, rdram_len) = boundary_rdram();
-    // SAFETY: BOUNDARY_RDRAM owns a fixed-size boxed allocation for the
-    // lifetime of this test thread. The allocation is never resized or
-    // replaced, and boot_thread0 tests below reuse this exact pointer.
+    // SAFETY: BOUNDARY_RDRAM outlives thread-local HostState teardown.
+    // The boot_thread0 tests reuse the same fixed allocation.
     unsafe { fn64_abi::register_process_rdram(rdram, rdram_len) };
     fn64_abi::set_render_backend(Box::new(BoundaryRenderBackend), rdram_len);
 }

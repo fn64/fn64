@@ -735,7 +735,7 @@ fn run_synthetic_guest(
         SIM_LOD_FROM_POLL.set(profile.lod_sim_override_from_poll);
         GUEST_FRAMES_DONE.set(0);
 
-        let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+        let rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
         configure_tv_type(TvType::Ntsc);
 
         // Configure renderer variant.

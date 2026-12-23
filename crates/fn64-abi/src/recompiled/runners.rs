@@ -1017,12 +1017,11 @@ pub(super) fn dispatch_unified_catalog_slice(
             }
         };
 
-        // Dynamic turns run `#![forbid(unsafe_code)]` Rust in `fn64-cpu-runtime`
-        // and cannot mutate guest RDRAM without advancing `guest_write_epoch()`
-        // or enqueueing a pending host/DMA write. Skip inner-loop barrier
-        // reconciliation on write-free dynamic turns; static turns, any writing
-        // dynamic turn, and the outer slice exit in `run_catalog_block_program_dynamic`
-        // still run `invalidate_pending_physical_writes` unconditionally.
+        // A device callback can copy into RDRAM without advancing the declared
+        // write epoch or queuing a write. Such copies commit their own changes
+        // and retire affected images. A dynamic turn can skip reconciliation
+        // here if no declared or pending write or unsealed mutation remains.
+        // Static turns and the outer slice exit always reconcile.
         // Also omit the redundant back-to-back `reconcile_before_dispatch`:
         // `invalidate_pending_physical_writes` already leaves baseline == live
         // RDRAM and re-arms the barrier.

@@ -540,7 +540,7 @@ mod tests {
             exec.set_event_mesg(5, mq_addr, 0xCAFE);
         });
 
-        let mut rdram = vec![0u8; 0x80];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x80);
         unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         with_host(|host| {
             assert!(host.controller_manager.initialize());
@@ -658,7 +658,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut rdram = vec![0u8; 0x80];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x80);
         unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
         unsafe { storage.write_u8(RdramAddr::from_gpr(RESULT_VRAM), 0xA5) };
@@ -738,7 +738,7 @@ mod tests {
     fn pfs_is_plug_transaction_is_evidence_complete_before_and_after_si_completion() {
         with_executor(|exec| *exec = fn64_runtime::Executor::new());
         with_host(|host| *host = HostState::default());
-        let mut rdram = vec![0u8; 0x80];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x80);
         unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         let transaction = PfsIsPlugTransaction {
             thread: 304,

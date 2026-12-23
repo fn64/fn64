@@ -6,7 +6,7 @@ fn canonical_publication_binds_prepared_generation_continuation() {
     with_host(|host| *host = crate::HostState::default());
     let generation_word = 0x2402_0091u32;
     let generation_image = generation_word.to_be_bytes();
-    let mut bytes = vec![0u8; 0x7000];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x7000);
     for (index, byte) in generation_image.iter().copied().enumerate() {
         bytes[(0x80 + index) ^ 3] = byte;
     }
@@ -121,7 +121,7 @@ fn host_memory_api_write_is_journaled_as_host_abi() {
     with_host(|host| *host = crate::HostState::default());
     let image_a = 0x2402_0001u32.to_be_bytes();
     let image_b = 0x2402_0002u32.to_be_bytes();
-    let mut bytes = vec![0u8; 0x6004];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x6004);
     for (index, byte) in image_a.iter().copied().enumerate() {
         bytes[(0x80 + index) ^ 3] = byte;
     }
@@ -252,7 +252,7 @@ fn canonical_generation_cpu_write_retires_a_before_b_executes() {
     with_host(|host| *host = crate::HostState::default());
     let image_a = 0x2402_0001u32.to_be_bytes();
     let image_b = 0x2402_0002u32.to_be_bytes();
-    let mut bytes = vec![0u8; 0x6004];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x6004);
     for (index, byte) in image_a.iter().copied().enumerate() {
         bytes[(0x80 + index) ^ 3] = byte;
     }
@@ -388,7 +388,7 @@ fn interpreter_cpu_store_retires_generation_before_its_next_instruction() {
     with_host(|host| *host = crate::HostState::default());
     REWRITE_BUILDS.with(|builds| builds.borrow_mut().clear());
     REWRITE_B_ENTRIES.with(|entries| entries.borrow_mut().clear());
-    let mut bytes = vec![0u8; 0x200];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x200);
     fn64_cpu_runtime::set_write_observer(None);
     fn64_cpu_runtime::set_guest_write_boundary_observer(None);
     {
@@ -500,7 +500,7 @@ fn pi_dma_rebuilds_executable_region_before_completion_is_observable() {
     let mut rom = vec![0u8; 0x100];
     rom[0x20..0x28].copy_from_slice(&[0x3c, 0x08, 0x12, 0x34, 0x35, 0x08, 0x56, 0x78]);
     crate::load_rom_with_fixed_pi_latency(rom, 5);
-    let mut bytes = vec![0u8; 0x200];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x200);
     let mut program = BlockProgram::new();
     let mut region = ExecutableRegion::new(DMA_ENTRY, GuestPc::new(DMA_ENTRY.get() + 8));
     region

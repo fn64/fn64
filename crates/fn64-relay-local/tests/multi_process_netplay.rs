@@ -478,7 +478,7 @@ fn multi_process_netplay_worker() {
     }
 
     let started = Instant::now();
-    let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+    let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
     {
         let mut view = RdramViewMut::from_storage(&mut rdram);
         view.write_logical_bytes(RdramAddr::from_offset(SAVE_SCRATCH_ADDR), &active_save);

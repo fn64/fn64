@@ -717,7 +717,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             }
             continue;
         }
-        let write_epoch_before = crate::runtime::guest_write_epoch();
+        let writes = crate::runtime::GuestWriteMark::now();
         match interp.straight(
             FaultSite {
                 pc,
@@ -744,13 +744,11 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 {
                     return Ok(run);
                 }
-                // SMC guard: if this straight instruction wrote guest memory,
-                // revalidate the ENTIRE remaining suffix of this block (including
+                // SMC guard: a device callback can also replace code during a load.
+                // Revalidate the ENTIRE remaining suffix of this block (including
                 // PC+8 and any trailing delay slot) against live RDRAM before
                 // continuing.
-                if crate::runtime::guest_write_epoch() != write_epoch_before
-                    && i + 1 < instrs.len()
-                {
+                if i + 1 < instrs.len() && crate::runtime::GuestWriteMark::now() != writes {
                     let suffix_intact = instrs[i + 1..]
                         .iter()
                         .all(|rem| mem.try_load_physical_w(rem.pa.get()) == Some(rem.word));

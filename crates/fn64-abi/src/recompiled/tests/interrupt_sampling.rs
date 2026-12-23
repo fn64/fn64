@@ -87,7 +87,7 @@ fn run_from(entry: GuestPc, mi_mask: u32, pending: bool) -> Option<(bool, u32)> 
     with_host(|host| *host = crate::HostState::default());
     THREAD_RAN.with(|ran| ran.set(false));
     VECTORED.with(|at| at.set(None));
-    let mut bytes = vec![0u8; 0x1000];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let boot = test_boot_context(entry);
     crate::pi::set_mi_interrupt_mask(mi_mask);
     if pending {

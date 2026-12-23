@@ -905,7 +905,7 @@ mod tests {
             SYNTH_DONE.set(0);
             SYNTH_SIM_CHANGE_AT.set(sim_change_at);
 
-            let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+            let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
             // Seed deterministic boot-save bytes into a guest scratch slot so
             // boot_save_snapshot participates directly in RDRAM state digests.
             if let Some(save) = save_cloned.as_deref() {

@@ -595,10 +595,11 @@ impl FixedTurn {
 /// lengths are fixed: the turn entered at word `k` retires `turns[k].words`, a
 /// delay slot in `delay_lookahead` included, unless the host interrupts it.
 ///
-/// The runner checks all of a turn's words before it retires the first, and
-/// again behind a store, as the dynamic lane does for a basic block. It
-/// refuses an entry without a turn, and every entry outside kernel mode, where
-/// the dynamic lane takes an address error on the fetch.
+/// The runner checks all words before the turn starts. After each load or
+/// store it checks whether a write could have changed the remaining words
+/// and compares them again if needed, as the dynamic lane does. It refuses
+/// an entry without a turn and every entry outside kernel mode, where the
+/// dynamic lane takes an address error on the fetch.
 pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     shard: &DenseBankShardInput<'_>,
     turns: &[FixedTurn],

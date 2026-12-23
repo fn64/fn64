@@ -1943,7 +1943,7 @@ mod tests {
     }
 
     fn run_post_decompression_scenario() -> DynamicHostBindingEvidenceSnapshotV1 {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x3c08_8000, // lui $t0, 0x8000
             0x3508_9000, // ori $t0, $t0, 0x9000
@@ -2098,7 +2098,7 @@ mod tests {
 
     #[test]
     fn tlb_mapped_generation_binds_its_mapped_entry_and_running_thread_global() {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         put_code(&mut storage, &mapped_call_code(true));
 
         install_dynamic_test_program(Vec::new(), &mut storage);
@@ -2280,7 +2280,7 @@ mod tests {
 
     #[test]
     fn a_tlb_alias_of_a_bound_kseg0_routine_calls_the_host_shim() {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         put_code(&mut storage, &mapped_call_code(false));
         // Guest code at the bound routine would fault if it ever ran.
         put_word_storage(&mut storage, DYNAMIC_SHIM_PA, SENTINEL_UNSUPPORTED_WORD);
@@ -2311,7 +2311,7 @@ mod tests {
 
     #[test]
     fn a_written_code_line_is_unsettled_until_the_next_resolution_scans_it() {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         install_dynamic_test_program(Vec::new(), &mut storage);
         let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
         let ctx = RsContext::new();
@@ -2342,7 +2342,7 @@ mod tests {
 
     #[test]
     fn overwriting_non_entry_backing_line_evicts_stale_dynamic_binding() {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x3c08_8000, // lui $t0, 0x8000
             0x3508_9000, // ori $t0, $t0, 0x9000
@@ -2463,7 +2463,7 @@ mod tests {
             }
         }
 
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x3c08_8000, // lui $t0, 0x8000
             0x3508_9000, // ori $t0, $t0, 0x9000
@@ -2615,7 +2615,7 @@ mod tests {
             }
         }
 
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         // Pre-populate anchor routine (guest returns 0x11), aux word, and dependent (guest returns 0x22).
         put_word_storage(&mut storage, DYNAMIC_SHIM_PA, 0x2402_0011);
         put_word_storage(&mut storage, DYNAMIC_SHIM_PA + 4, 0x03e0_0008);
@@ -2747,7 +2747,7 @@ mod tests {
 
     #[test]
     fn post_pi_dma_notification_triggers_dynamic_recognition_before_first_call() {
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x27bd_ffe8, // addiu $sp, $sp, -24
             0xafbf_0014, // sw $ra, 20($sp)
@@ -2814,7 +2814,7 @@ mod tests {
 
         // Part 1: Calling an UNRELATED routine in the same generation succeeds
         // and records the ambiguity without guessing.
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let unrelated_caller = [
             0x27bd_ffe8,
             0xafbf_0014,
@@ -2859,7 +2859,7 @@ mod tests {
 
         // Part 2 (M3): Calling an AMBIGUOUS candidate PC must trap loudly
         // instead of silently falling back to guest execution.
-        let mut storage_ambig = vec![0u8; 0x10000];
+        let mut storage_ambig = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let ambig_caller = [
             0x27bd_ffe8,
             0xafbf_0014,
@@ -2892,7 +2892,7 @@ mod tests {
         );
 
         // Part 3: Attempting to override an immutable static binding traps loudly.
-        let mut storage2 = vec![0u8; 0x10000];
+        let mut storage2 = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         for (idx, &word) in ambig_caller.iter().enumerate() {
             put_word_storage(
                 &mut storage2,
@@ -2933,7 +2933,7 @@ mod tests {
         //    plain guest code returning `0x99`.
         // 3. On resume, `BlockExit::HostCall` re-validates `DYNAMIC_SHIM_PC`,
         //    evicts the stale dynamic binding, and executes the new guest routine.
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x27bd_ffe8, // addiu $sp, $sp, -24
             0xafbf_0014, // sw $ra, 20($sp)
@@ -3031,7 +3031,7 @@ mod tests {
             }
         }
 
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         let code = [
             0x27bd_ffe8,
             0xafbf_0014,
@@ -3234,7 +3234,7 @@ mod tests {
             _ => DYNAMIC_SHIM_PC,
         };
         AOT_TARGET.with(|t| t.set(target));
-        let mut storage = vec![0u8; 0x10000];
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
         install_aot_caller_program(&mut storage, target, generations);
         with_host(|host| host.thread_handle_vrams.insert(0xd100, AOT_THREAD_HANDLE));
         match scenario {

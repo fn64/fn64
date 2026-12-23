@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn canonical_publication_static_break_replaces_exact_with_parked_fault() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1000];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let thread_id = 0xb4eb;
 
     // SAFETY: `bytes` remains live while the deliberately stopped thread
@@ -31,7 +31,7 @@ pub(super) fn canonical_publication_static_break_replaces_exact_with_parked_faul
 fn canonical_publication_dynamic_break_replaces_exact_with_parked_fault() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1000];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let thread_id = 0xb4ec;
 
     // SAFETY: `bytes` remains live while the deliberately stopped thread
@@ -57,7 +57,7 @@ fn canonical_publication_dynamic_break_replaces_exact_with_parked_fault() {
 fn block_program_vectors_mid_function_break_instead_of_panicking() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let mut program = BlockProgram::new();
     program
         .register(
@@ -117,7 +117,7 @@ fn checkpoint_due_pi_enters_ip2_handler_before_the_next_guest_block() {
     let mut rom = vec![0u8; 0x100];
     rom[0x20..0x24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
     crate::load_rom_with_fixed_pi_latency(rom, 5);
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let mut program = BlockProgram::new();
     program
         .register(
@@ -184,7 +184,7 @@ fn host_kernel_does_not_enter_the_guest_ip2_handler() {
     let mut rom = vec![0u8; 0x100];
     rom[0x20..0x24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
     crate::load_rom_with_fixed_pi_latency(rom, 5);
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let mut program = BlockProgram::new();
     program
         .register(
@@ -235,7 +235,7 @@ fn host_kernel_does_not_enter_the_guest_ip2_handler() {
 fn checkpoint_count_compare_match_enters_ip7_and_compare_write_acks_it() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    let mut bytes = vec![0u8; 0x100];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let mut program = BlockProgram::new();
     program
         .register(
@@ -397,7 +397,7 @@ fn thread0_boot_path_transitions_fpcsr_only_at_os_initialize() {
     crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
     crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
     BOOT_FPCSR_OBSERVATIONS.with(|observed| observed.borrow_mut().clear());
-    let mut bytes = [0u8; 8];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(8);
 
     unsafe {
         boot_thread0(
@@ -437,7 +437,7 @@ fn captured_function_lane_derives_entry_and_restores_cpu_before_dispatch() {
     FUNCTION_BOOT_EXPECTED.with(|expected| *expected.borrow_mut() = Some(boot.clone()));
     FUNCTION_BOOT_LOOKUPS.with(|lookups| lookups.borrow_mut().clear());
     FUNCTION_BOOT_OBSERVATIONS.with(|observations| observations.borrow_mut().clear());
-    let mut bytes = [0u8; 8];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(8);
 
     unsafe {
         boot_thread0_with_boot_context(
@@ -480,7 +480,7 @@ fn captured_function_lane_rejects_identity_before_lookup_or_executor_mutation() 
     let mut boot = test_boot_context(entry);
     boot.normalized_rom_sha256 = Sha256Digest::from_bytes([0x99; 32]);
     FUNCTION_BOOT_LOOKUPS.with(|lookups| lookups.borrow_mut().clear());
-    let mut bytes = [0u8; 8];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(8);
 
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         boot_thread0_with_boot_context(
@@ -647,7 +647,7 @@ fn cartridge_write_latch_function_lane_charges_each_read_once() {
             crate::test_support::RETAIL_PI_DOM1,
         )
     });
-    let mut bytes = [0; 8];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(8);
     unsafe {
         boot_thread0(bytes.as_mut_ptr(), bytes.len(), evidence_lookup, entry, 1, 10);
     }

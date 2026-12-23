@@ -992,6 +992,7 @@ pub(crate) fn begin_catalog_nested_writer(
     rdram: &[u8],
     operation: &'static str,
 ) -> CatalogNestedWriterTransactionV1 {
+    fn64_cpu_runtime::runtime::RdramOwner::assert_publisher(rdram.as_ptr());
     clean_handoff::set_post_yield_executor_clean(false);
     clean_handoff::clear_host_tx_hints();
     let thread = crate::ACTIVE_THREAD_ID.with(Cell::get);

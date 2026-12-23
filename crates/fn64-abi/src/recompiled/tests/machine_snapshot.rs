@@ -112,7 +112,7 @@ fn machine_snapshots_child() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     crate::load_rom(vec![0x5a; 0x4000]);
-    let mut bytes = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let mut bytes = crate::test_support::process_lifetime_rdram();
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
     crate::set_render_backend(Box::new(crate::test_support::CompleteRenderBackend), length);
@@ -192,7 +192,7 @@ fn folder_swap_child() {
     if !crate::diag_env::diag_env_present(CHILD) {
         return;
     }
-    let mut bytes = vec![0u8; 0x1_0000];
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(0x1_0000);
     let (pointer, length) = (bytes.as_mut_ptr(), bytes.len());
     unsafe { crate::register_process_rdram(pointer, length) };
     let folder = PathBuf::from(crate::diag_env::diag_env("FN64_EXC_SNAPSHOTS").unwrap());

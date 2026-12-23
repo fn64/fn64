@@ -98,7 +98,7 @@ fn boot_spin(bytes: &mut [u8], delay: u32, budget: u32) -> ThreadId {
 /// scheduler steps until virtual time reaches it. Returns `(steps, time when
 /// it was reached)`.
 fn steps_to_timer_deadline(delay: u32, budget: u32) -> (u32, u64) {
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let thread_id = boot_spin(&mut bytes, delay, budget);
     let start = crate::sim_time();
     with_executor(|executor| {
@@ -162,7 +162,7 @@ fn a_spin_whose_delay_slot_has_an_effect_runs_every_iteration() {
 
 #[test]
 fn an_interrupt_unmasked_on_the_way_into_the_spin_is_taken_after_one_iteration() {
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     let thread_id = boot_spin(&mut bytes, NOP, 4096);
     with_executor(|executor| executor.restore_cp0_clock(0, 0, true));
     STATUS_ON_ENTRY.with(|status| status.set(Some(1 | CpuInterruptLine::TIMER.cause_bit())));

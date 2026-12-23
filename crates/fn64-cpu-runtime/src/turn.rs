@@ -37,21 +37,23 @@ impl VerifiedTurn {
         retired: u32,
         mem: &Rdram<'_>,
     ) -> bool {
-        self.writes.is_current() || self.recheck(next, &words[retired as usize..], mem)
+        let rest = &words[retired as usize..];
+        let start = physical(next);
+        let previous = self.writes;
+        if self.writes.renew(start..start + 4 * rest.len() as u32) {
+            return Self::recheck(start, rest, mem);
+        }
+        debug_assert!(
+            self.writes == previous || mem.holds_words(start, rest),
+            "code at {next} changed without a write epoch"
+        );
+        true
     }
 
     #[cold]
     #[inline(never)]
-    fn recheck(&mut self, next: GuestPc, rest: &[u32], mem: &Rdram<'_>) -> bool {
-        let start = physical(next);
-        if self.writes.renew(start..start + 4 * rest.len() as u32) {
-            return mem.holds_words(start, rest);
-        }
-        debug_assert!(
-            mem.holds_words(start, rest),
-            "code at {next} changed without a write epoch"
-        );
-        true
+    fn recheck(start: u32, rest: &[u32], mem: &Rdram<'_>) -> bool {
+        mem.holds_words(start, rest)
     }
 }
 

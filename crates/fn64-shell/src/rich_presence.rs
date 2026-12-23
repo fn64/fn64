@@ -1869,7 +1869,7 @@ mod tests {
             std::thread::spawn(move || {
                 SYNTH_DONE.set(0);
 
-                let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+                let rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
                 configure_tv_type(TvType::Ntsc);
                 let mut backend = ReferenceBackend::new();
                 backend.create(&RenderConfig::ntsc(32, 16)).unwrap();

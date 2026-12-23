@@ -642,8 +642,13 @@ fn external_write_gateways_attribute_the_exact_fixed_denominator() {
     OBSERVED_WRITES.with(|writes| writes.borrow_mut().clear());
     let previous = super::set_write_observer(Some(observe_write));
 
-    for (index, (_, gateway)) in gateways.iter().enumerate() {
+    for (index, (channel, gateway)) in gateways.iter().enumerate() {
+        let before = super::GuestWriteMark::now();
+        let mut turn = before;
         gateway(0x1000 + index as u32 * 4, 4);
+        assert_ne!(before, super::GuestWriteMark::now(), "{channel:?}");
+        assert!(turn.renew(0x1000..0x1020), "{channel:?}");
+        assert!(!turn.renew(0x1000..0x1020), "{channel:?}");
     }
     // Preserve the existing zero-length notification behavior: it is not
     // a byte-producing event and therefore enters neither observer.

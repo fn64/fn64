@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod turn_writes;
+
 #[allow(unused_variables, unused_mut, unused_labels, unused_parens, clippy::all)]
 #[rustfmt::skip]
 mod emitted {
@@ -480,6 +482,33 @@ fn call_with_registers(
     let call = booted.call_with(pc, sp, a0);
     fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
     call
+}
+
+#[test]
+fn renderer_copy_during_an_emitted_load_replaces_the_consumer() {
+    let calls = in_both_builds([1, 0, 0], |booted| {
+        vec![call_with_registers(
+            booted,
+            IMAGE_PC,
+            [REGISTER, 0],
+            |_| {
+                track_rdp_renderer_mutation(live_storage(), |bytes| {
+                    put_physical_word(bytes, 0x9004, ADDIU_T1_5);
+                });
+                Some(21)
+            },
+            |_, _| false,
+        )]
+    });
+    assert_eq!(
+        calls[0],
+        Call {
+            v0: 7,
+            t1: 5,
+            instructions: 6,
+            stall: LINE_MISS,
+        }
+    );
 }
 
 #[test]

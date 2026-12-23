@@ -415,8 +415,8 @@ thread_local! {
     /// scenario in a run must present the same pointer and length. Holding one
     /// buffer per test thread satisfies that; it is zeroed between scenarios so
     /// each still starts from a clean guest memory image.
-    static SCENARIO_RDRAM: std::cell::RefCell<Box<[u8]>> =
-        std::cell::RefCell::new(vec![0u8; RDRAM_BYTES].into_boxed_slice());
+    static SCENARIO_RDRAM: std::cell::RefCell<&'static mut [u8]> =
+        std::cell::RefCell::new(vec![0u8; RDRAM_BYTES].leak());
 }
 
 /// A borrow of this thread's scenario rdram, zeroed for a fresh scenario.

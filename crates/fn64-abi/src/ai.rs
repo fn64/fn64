@@ -1055,7 +1055,7 @@ mod tests {
         configure_ntsc();
         crate::pi::set_mi_interrupt_mask(fn64_runtime::InterruptSource::Ai.bit());
 
-        let mut rdram = vec![0x5Au8; RDRAM_LEN];
+        let rdram = vec![0x5Au8; RDRAM_LEN].leak();
         unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         let samples_seen = Arc::new(Mutex::new(Vec::new()));
         let dma_events = Arc::new(Mutex::new(Vec::new()));
@@ -1317,7 +1317,7 @@ mod tests {
     fn raw_ai_8kib_boundary_delivers_live_pcm_from_carried_page() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let expected_first: [i16; 4] = [973, 973, -342, -341];
         // Keep 0x2000..0x4000 zeroed and place live PCM at 0x4000..0x6000.
         // Guest libultra writes 0x4000/0x2000 first (setting the 8 KiB carry),
@@ -1350,7 +1350,7 @@ mod tests {
     fn os_ai_set_next_buffer_recomp_round_trips_8kib_boundary_via_hdwr_bug_workaround() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let expected_first: [i16; 4] = [1551, -1951, 545, 1744];
         seed_guest_pcm_samples(&mut rdram, 0x4000, &expected_first);
         let captured = install_capture_audio_backend(&mut rdram);
@@ -1378,7 +1378,7 @@ mod tests {
     fn mixed_raw_mmio_and_managed_ai_keep_hardware_carry_and_hdwr_bug_flag_separate() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let at_2000: [i16; 4] = [111, -111, 222, -222];
         let at_4000: [i16; 4] = [333, -333, 444, -444];
         let at_6000: [i16; 4] = [555, -555, 666, -666];
@@ -1449,7 +1449,7 @@ mod tests {
     fn os_ai_set_next_buffer_recomp_masked_zero_preserves_hdwr_bug_flag() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let at_4000: [i16; 4] = [701, -701, 802, -802];
         seed_guest_pcm_samples(&mut rdram, 0x4000, &at_4000);
         let captured = install_capture_audio_backend(&mut rdram);
@@ -1516,7 +1516,7 @@ mod tests {
     fn os_ai_set_next_buffer_recomp_fifo_full_retry_does_not_corrupt_flags() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let at_6000: [i16; 4] = [919, -919, 1020, -1020];
         seed_guest_pcm_samples(&mut rdram, 0x6000, &at_6000);
         let captured = install_capture_audio_backend(&mut rdram);
@@ -1575,7 +1575,7 @@ mod tests {
     fn os_ai_set_next_buffer_recomp_kseg0_base_wraps_physical_subtraction_and_restores_zero() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let at_zero: [i16; 4] = [1234, -1234, 2345, -2345];
         seed_guest_pcm_samples(&mut rdram, 0x0000, &at_zero);
         let captured = install_capture_audio_backend(&mut rdram);
@@ -1611,7 +1611,7 @@ mod tests {
     fn raw_mmio_full_fifo_nonzero_write_ignores_without_panicking() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let at_6000: [i16; 4] = [414, -414, 515, -515];
         seed_guest_pcm_samples(&mut rdram, 0x6000, &at_6000);
         let captured = install_capture_audio_backend(&mut rdram);
@@ -1658,7 +1658,7 @@ mod tests {
     fn raw_mmio_full_fifo_zero_len_after_arm_vi_retrace_does_not_panic() {
         configure_ntsc();
         crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
-        let mut rdram = vec![0u8; 0x10_000];
+        let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x10_000);
         let captured = install_capture_audio_backend(&mut rdram);
 
         assert!(crate::pi::write_raw_mmio_word(0xA450_0010, 0x08a4));

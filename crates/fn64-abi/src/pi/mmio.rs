@@ -756,6 +756,8 @@ pub(crate) fn start_timed_pi_dma(
         // the completion queue: they issue a burst of fills and dispatch the
         // RSP task immediately, counting on the bytes being there.
         assert!(!rdram.is_null(), "PI DMA with a null RDRAM pointer");
+        #[cfg(feature = "recomp-rs")]
+        fn64_cpu_runtime::runtime::RdramOwner::assert_publisher(rdram);
         let mut committed = notify_committed_dma_write;
         // SAFETY: same contract as advance_device_time_step's adapter --
         // the shim caller owns this live RDRAM allocation and no second

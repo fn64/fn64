@@ -459,7 +459,7 @@ fn c_lane_device_accesses_charge_the_shared_region_table() {
         host.device_fabric
             .set_pi_domain_timing(fn64_runtime::PiDomain::Domain1, RETAIL_PI_DOM1)
     });
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
     let mut steps = 0;
     while crate::run_one_step() {
@@ -505,7 +505,7 @@ fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
         exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
     });
     load_rom(vec![0; 0x100]);
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
 
     let mut routes = Vec::new();
@@ -599,7 +599,7 @@ fn masked_double_direct_pif_coalesces_to_single_retained_route_until_ack() {
         exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
     });
     load_rom(vec![0; 0x100]);
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
 
     let mut routes = Vec::new();
@@ -671,7 +671,7 @@ fn legacy_c_lane_samples_direct_pif_before_guest_continuation() {
             .set_pif_control_latency(fn64_runtime::Cycles::new(1))
     });
     LEGACY_C_DIRECT_PIF_MARKER.with(|marker| marker.set(0));
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe {
         crate::boot_thread0(
             rdram.as_mut_ptr(),
@@ -742,7 +742,7 @@ fn first_typed_resume_cannot_sample_parked_legacy_c_status() {
             .set_pif_control_latency(fn64_runtime::Cycles::new(1))
     });
     LEGACY_C_DIRECT_PIF_MARKER.with(|marker| marker.set(0));
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe {
         crate::boot_thread0(
             rdram.as_mut_ptr(),
@@ -999,7 +999,7 @@ fn cartridge_write_latch_c_coroutine_samples_before_the_read_stall() {
         host.device_fabric
             .set_pi_domain_timing(fn64_runtime::PiDomain::Domain1, RETAIL_PI_DOM1)
     });
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
     let mut steps = 0;
     while crate::run_one_step() {
@@ -2665,7 +2665,7 @@ fn flashram_deferred_pi_dma_uses_pi_event_commit_time_not_advance_window_end() {
     set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
         fn64_runtime::SaveType::FlashRam,
     )));
-    let mut rdram = vec![0u8; 0x2000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
 
     // Stage page 0 with 0x1122_3344 and start a raw PI MMIO ReadArray DMA from page 0.
@@ -3082,7 +3082,7 @@ fn guest_kernel_raw_ai_si_sp_and_dp_raise_mi_without_host_event_delivery() {
     with_host(|host| *host = HostState::default());
     crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
     load_rom(vec![0; 0x100]);
-    let mut rdram = vec![0u8; 0x1000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x1000);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
 
     // Raw AI DMA completion under GuestKernel raises MI_INTR_AI without
@@ -3169,7 +3169,7 @@ fn host_kernel_with_pi_event(event_queue: RdramAddr, rdram: &mut [u8]) {
 #[test]
 fn raw_pi_completion_posts_os_event_pi_under_host_kernel() {
     let event_queue = RdramAddr::from_offset(0x300);
-    let mut rdram = vec![0u8; 0x2000];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     host_kernel_with_pi_event(event_queue, &mut rdram);
 
     assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
@@ -3203,7 +3203,7 @@ fn raw_pi_completion_posts_os_event_pi_under_host_kernel() {
 fn managed_pi_completion_posts_only_to_its_return_queue() {
     let event_queue = RdramAddr::from_offset(0x300);
     let ret_queue = RdramAddr::from_offset(0x340);
-    let mut rdram = vec![0u8; 0x2000];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     host_kernel_with_pi_event(event_queue, &mut rdram);
     with_executor(|exec| exec.create_mesg_queue(ret_queue, 1));
 
@@ -3241,7 +3241,7 @@ fn managed_pi_completion_posts_only_to_its_return_queue() {
 #[test]
 fn raw_epi_shim_completion_posts_os_event_pi_under_host_kernel() {
     let event_queue = RdramAddr::from_offset(0x300);
-    let mut rdram = vec![0u8; 0x2000];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     host_kernel_with_pi_event(event_queue, &mut rdram);
 
     assert!(start_raw_pi_dma(
@@ -3271,7 +3271,7 @@ fn raw_epi_shim_completion_posts_os_event_pi_under_host_kernel() {
 #[test]
 fn managed_pi_completion_without_return_queue_posts_nothing() {
     let event_queue = RdramAddr::from_offset(0x300);
-    let mut rdram = vec![0u8; 0x2000];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     host_kernel_with_pi_event(event_queue, &mut rdram);
 
     start_timed_pi_dma(
@@ -3308,7 +3308,7 @@ fn managed_pi_completion_without_return_queue_posts_nothing() {
 fn raw_completion_with_queued_managed_transfer_keeps_pi_status_busy() {
     let event_queue = RdramAddr::from_offset(0x300);
     let ret_queue = RdramAddr::from_offset(0x340);
-    let mut rdram = vec![0u8; 0x2000];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     host_kernel_with_pi_event(event_queue, &mut rdram);
     with_executor(|exec| exec.create_mesg_queue(ret_queue, 1));
 
@@ -3374,7 +3374,7 @@ fn guest_kernel_raw_pi_completion_raises_mi_without_host_event_delivery() {
     crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
     with_host(|host| *host = HostState::default());
     load_rom(vec![0u8; 0x1000]);
-    let mut rdram = vec![0u8; 0x2000];
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     set_mi_interrupt_mask(fn64_runtime::InterruptSource::Pi.bit());
 
@@ -3427,7 +3427,7 @@ fn os_pi_get_status_matches_raw_pi_status_without_consuming_the_interrupt() {
         crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
         with_host(|host| *host = HostState::default());
         load_rom(vec![0u8; 0x1000]);
-        let mut rdram = vec![0u8; 0x2000];
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
         unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
         set_mi_interrupt_mask(mask);
         let start_dma = || {

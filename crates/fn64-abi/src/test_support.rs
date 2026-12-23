@@ -17,7 +17,13 @@ thread_local! {
 /// thread's first dispatch reads its `OSThread` after the creating call
 /// returns.
 pub(crate) fn process_lifetime_rdram() -> &'static mut [u8] {
-    Box::leak(vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE].into_boxed_slice())
+    process_lifetime_rdram_with_len(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+}
+
+/// A local Vec drops before the test thread's HostState. Another thread could
+/// then receive its address while the old publication owner is still registered.
+pub(crate) fn process_lifetime_rdram_with_len(len: usize) -> &'static mut [u8] {
+    vec![0; len].leak()
 }
 
 /// Set in the process [`child_test_output`] starts; a child test returns at

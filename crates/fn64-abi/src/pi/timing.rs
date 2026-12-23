@@ -873,6 +873,8 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
             // boot_thread0. This raw-pointer adapter deliberately does not
             // manufacture a second `&mut [u8]` while typed recompiled code's
             // dormant RDRAM view exists across a coroutine suspension.
+            #[cfg(feature = "recomp-rs")]
+            fn64_cpu_runtime::runtime::RdramOwner::assert_publisher(rdram);
             let mut committed = notify_committed_dma_write;
             let mut view = unsafe {
                 fn64_runtime::ProcessDmaMemory::from_raw_parts(rdram, rdram_len, &mut committed)

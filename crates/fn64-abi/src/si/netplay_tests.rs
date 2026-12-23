@@ -824,7 +824,7 @@ fn netplay_one_parsed_frame_polls_fresh_input_on_every_read_dma() {
     let _guard =
         AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
             .unwrap();
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
     let mut deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
@@ -1095,7 +1095,7 @@ fn session_bundle(ports: ControllerPortSet, poll: u64) -> InputBundle {
 fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_bytes() {
     reset();
     let (ports, ingress, _guard) = two_port_session();
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
@@ -1197,7 +1197,7 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
     let _guard =
         AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
             .unwrap();
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
@@ -1318,7 +1318,7 @@ fn shared_deadline_kinds(deadline: u64) -> Vec<fn64_runtime::ScheduledDeviceEven
 fn netplay_shared_deadline_events_after_a_missing_si_poll_wait_with_mi_registers_unchanged() {
     reset();
     let (ports, ingress, _guard) = two_port_session();
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &raw_read_packet(2));
@@ -1477,7 +1477,7 @@ fn netplay_pif_rx_format_end_admits_only_the_preceding_read() {
     block[7..9].copy_from_slice(&[0x01, 0xFE]);
     block[9..16].copy_from_slice(&raw_read_packet(1)[..7]);
     block[16] = 0xFE;
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
     let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);
@@ -1544,7 +1544,7 @@ fn netplay_malformed_controller_read_shape_completes_without_consulting_the_sour
     block[..3].copy_from_slice(&[1, 3, 0x01]);
     block[3 + 3] = 0xFE;
     block[63] = 1;
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     let base = rdram.as_mut_ptr();
     unsafe { crate::register_process_rdram(base, rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
@@ -1577,7 +1577,7 @@ fn netplay_malformed_channel_before_valid_read_admits_only_the_valid_read() {
     block[6..9].copy_from_slice(&[1, 4, 0x01]);
     block[13] = 0xFE;
     block[63] = 1;
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x100);
     unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
     write_logical_bytes(&mut rdram, 0, &block);
     let deadline = parse_then_start_raw_pif_read(&mut rdram, 0);

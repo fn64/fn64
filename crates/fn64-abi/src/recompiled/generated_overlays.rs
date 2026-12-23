@@ -9,10 +9,10 @@
 //! a live image matching no generation runs in the dynamic-mapped runtime.
 //!
 //! Which lane runs an overlay must not change guest time. Every staged runner
-//! verifies the live words of a whole turn before it retires any, and again
-//! behind a store, so a store into an active image needs no block boundary, and
-//! overlays never shorten a dynamic block. No image holds an address of the
-//! resident bank's proven code.
+//! verifies the live words before the turn starts. After each load or store,
+//! it rechecks the remaining words if a write could have reached them. A
+//! store into an active image needs no extra block boundary. Overlays never
+//! shorten a dynamic block or hold an address of the resident bank's proven code.
 
 use super::*;
 use fn64_cpu_runtime::{
