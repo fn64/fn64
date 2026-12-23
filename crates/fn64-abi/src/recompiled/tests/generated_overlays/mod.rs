@@ -393,6 +393,24 @@ fn in_both_builds(native: [u32; 3], scenario: impl Fn(&mut Booted) -> Vec<Call>)
 const LINE_MISS: u32 = fn64_cpu_runtime::cpi::ICACHE_MISS_CYCLES;
 
 #[test]
+fn perf_native_overlay_selection_and_revalidation_are_measured() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let mut booted = boot(Build::Native);
+    booted.load_image();
+    crate::record_pump_stages(true);
+    let before = crate::pump_totals().native_image_ns;
+    let _ = booted.call(IMAGE_PC);
+    assert_eq!(NATIVE_TURNS.get()[0], 1);
+    let selected = crate::pump_totals().native_image_ns;
+    assert!(selected > before);
+    let intact = live_storage().to_vec();
+    let (_, copy) = undeclared_copies()[0];
+    copy(live_storage(), &intact);
+    assert!(crate::pump_totals().native_image_ns > selected);
+    crate::record_pump_stages(false);
+}
+
+#[test]
 fn an_overlay_loaded_by_pi_dma_runs_native_until_a_run_word_changes() {
     let calls = in_both_builds([3, 0, 0], |booted| {
         booted.load_image();

@@ -1,5 +1,5 @@
 //! Extrema of sliding one-second progress. Piecewise-linear progress can
-//! change slope when either endpoint of a window crosses a completion.
+//! change slope when either endpoint of a window crosses a sample.
 
 use super::{HISTORY, SECOND};
 use serde::Serialize;
@@ -41,6 +41,11 @@ pub(super) struct Progress {
     first: Option<Point>,
     #[serde(skip)]
     points: VecDeque<Point>,
+    #[serde(skip)]
+    wall_ns: u64,
+    #[serde(skip)]
+    cycles: u64,
+    pub loads: u64,
     run: Option<Rate>,
     slowest_second: Option<Rate>,
     fastest_second: Option<Rate>,
@@ -53,12 +58,25 @@ impl Progress {
         Self {
             first: None,
             points: VecDeque::with_capacity(HISTORY),
+            wall_ns: 0,
+            cycles: 0,
+            loads: 0,
             run: None,
             slowest_second: None,
             fastest_second: None,
             max_completion_gap_ns: None,
             discontinuity: false,
         }
+    }
+
+    pub fn loaded(&mut self) {
+        self.points.clear();
+        self.first = None;
+        self.loads += 1;
+    }
+
+    pub fn slowest_end(&self) -> Option<u64> {
+        self.slowest_second.map(|s| s.end_ns)
     }
 
     fn observe(&mut self, at: u64, cycles: f64) {
@@ -71,7 +89,7 @@ impl Progress {
         }
     }
 
-    pub fn complete(&mut self, at: u64, cycle: u64) {
+    pub fn complete(&mut self, at: u64, cycle: u64, completion_gap: Option<u64>) {
         let now = Point { at, cycle };
         let Some(&prev) = self.points.back() else {
             self.first = Some(now);
@@ -88,10 +106,11 @@ impl Progress {
             self.fastest_second = None;
             return;
         }
-        self.max_completion_gap_ns =
-            Some(self.max_completion_gap_ns.unwrap_or(0).max(at - prev.at));
+        self.max_completion_gap_ns = self.max_completion_gap_ns.max(completion_gap);
+        self.wall_ns += at - prev.at;
+        self.cycles += cycle - prev.cycle;
+        self.run = Some(Rate::new(at, self.wall_ns, self.cycles as f64));
         let first = self.first.unwrap();
-        self.run = Some(Rate::new(at, at - first.at, (cycle - first.cycle) as f64));
         self.points.push_back(now);
         if at - first.at < SECOND {
             return;
@@ -119,18 +138,22 @@ mod tests {
     fn shifted_boundaries_and_whole_session_survive_wrap() {
         let mut p = Progress::new();
         let hz = fn64_runtime::CPU_CLOCK_HZ as u64;
-        p.complete(0, 0);
-        p.complete(SECOND / 2, hz / 2);
-        p.complete(SECOND * 2, hz);
+        p.complete(0, 0, None);
+        p.complete(SECOND / 2, hz / 2, Some(SECOND / 2));
+        p.complete(SECOND * 2, hz, Some(SECOND * 3 / 2));
         for i in 1..1000 {
-            p.complete(SECOND * 2 + i * SECOND / 50, hz + i * hz / 50);
+            p.complete(
+                SECOND * 2 + i * SECOND / 50,
+                hz + i * hz / 50,
+                Some(SECOND / 50),
+            );
         }
         let slowest = p.slowest_second.unwrap();
         assert!((slowest.ratio - 1. / 3.).abs() < 1e-9);
         assert_eq!(p.max_completion_gap_ns, Some(SECOND * 3 / 2));
         assert!(p.run.unwrap().ratio < 0.96);
         assert_eq!(p.fastest_second.unwrap().ratio, 1.);
-        p.complete(SECOND * 23, 1);
+        p.complete(SECOND * 23, 1, Some(SECOND));
         assert!(p.discontinuity && p.run.is_none() && p.slowest_second.is_none());
     }
 }

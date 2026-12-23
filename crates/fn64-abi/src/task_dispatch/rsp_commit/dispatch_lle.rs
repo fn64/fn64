@@ -155,6 +155,8 @@ unsafe fn run_segment(
     // for every task the RSP interpreter runs, not just the graphics ones.
     let non_gfx_started =
         (!recognize_graphics_microcode && time_pump_stages()).then(std::time::Instant::now);
+    let join_time = || RENDER_JOIN_WAIT_NS.get() + RENDER_JOIN_WAIT_RDP_DEADLINE_NS.get();
+    let joins_before = gfx_started.or(non_gfx_started).map(|_| join_time());
     let mut rsp_execution_ns = 0u64;
     let mut raw_rdp_ns = 0u64;
 
@@ -190,10 +192,13 @@ unsafe fn run_segment(
     };
     let paced = pollable && task_addr.is_none() && audio_task;
     let finish_segment = |suspended, steps: u64, interpreter_ns, rdp_ns| {
-        let Some(start) = gfx_started.or(non_gfx_started) else {
+        let (Some(start), Some(before)) = (gfx_started.or(non_gfx_started), joins_before) else {
             return;
         };
-        let elapsed = start.elapsed().as_nanos() as u64;
+        // A dependency can join the previous DPC batch inside either exit.
+        // The join already has its own charge, including inside an executor step.
+        let joins = join_time().saturating_sub(before);
+        let elapsed = (start.elapsed().as_nanos() as u64).saturating_sub(joins);
         let kind = if paced {
             SegmentKind::PacedAudio
         } else if audio_task {
@@ -1243,6 +1248,11 @@ fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
     assert_eq!(last.steps, 4202 - 4096);
     assert_eq!(after.paced_audio.suspended.steps, first.suspended.steps);
     assert_eq!(after.non_audio.terminal.segments, 0);
+    assert_eq!(
+        pump_totals().nested_ns,
+        0,
+        "neither segment ran inside an executor step"
+    );
     for part in [first.suspended, last] {
         assert!(part.interpreter_ns > 0 && part.interpreter_ns <= part.wall_ns);
     }

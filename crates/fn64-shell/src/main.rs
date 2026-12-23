@@ -2064,7 +2064,7 @@ mod game {
             println!(
                 "[fn64-shell] engine: {}",
                 if runs_native_code {
-                    "native (this ROM's resident code is compiled; overlays run dynamically)"
+                    "native (compiled resident code and available native overlays, with dynamic fallback)"
                 } else {
                     "dynamic"
                 }
@@ -3977,14 +3977,18 @@ mod game {
                 fn64_abi::vi_field_interval()
                     .expect("typed television standard must keep VI armed"),
             );
-            self.perf.finish(perf_start, pump_wall, following_field);
+            let following_edge = fn64_abi::next_vi_instant()
+                .expect("completed VI pump must schedule its following edge");
+            let following_deadline = wall_clock.deadline(following_edge);
+            self.perf.complete(
+                perf_start,
+                pump_wall,
+                following_field,
+                Some((following_deadline, following_edge)),
+            );
             // Outside `pump_wall`, so the diagnostic byte traversal is not
             // charged to emulated work; includes the bounded window's final pump.
             let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
-            let following_deadline = wall_clock.deadline(
-                fn64_abi::next_vi_instant()
-                    .expect("completed VI pump must schedule its following edge"),
-            );
             // Pump cost, not frame interval: a breach here is a real missed
             // deadline (see `print_present_heartbeat`).
             if pump_wall > following_field {
@@ -4121,6 +4125,7 @@ mod game {
         /// here that paces or compares against them starts over.
         #[cfg(not(fn64_game_linked))]
         fn follow_loaded_timeline(&mut self) {
+            self.perf.loaded();
             self.emulated_wall_clock = None;
             self.boot_held_advance = None;
             self.last_swap_count = fn64_abi::vi_swap_count();
@@ -4975,16 +4980,15 @@ mod game {
         // Stop the measurement at the last guest field. Formatting a long census can
         // outlast the device's remaining audio and introduce a teardown-only underrun.
         if let Some(output) = &shell.perf_report {
-            shell
-                .perf
-                .save(
-                    output,
-                    &shell.identity,
-                    shell.active_renderer,
-                    shell.audio_enabled,
-                    &shell.video,
-                )
-                .unwrap_or_else(|err| panic!("fn64-shell performance report: {err}"));
+            if let Err(err) = shell.perf.save(
+                output,
+                &shell.identity,
+                shell.active_renderer,
+                shell.audio_enabled,
+                &shell.video,
+            ) {
+                eprintln!("fn64-shell performance report: {err}");
+            }
         }
         shell.pump_census.report_once(shell.active_renderer);
         if let Some(mut netplay) = shell.netplay.take() {

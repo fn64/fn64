@@ -1300,6 +1300,15 @@ pub(super) fn wait_for_batch_body(gate: &GateHandles) {
 
 #[test]
 fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers() {
+    join_prior_owner(false);
+}
+
+#[test]
+fn perf_join_inside_an_rsp_segment_is_charged_once() {
+    join_prior_owner(true);
+}
+
+fn join_prior_owner(measure: bool) {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -1340,7 +1349,28 @@ fn lle_poll_raw_graphics_joins_the_prior_owner_before_committing_dpc_registers()
         );
     });
     crate::pi::set_live_sp_pc(0);
+    if measure {
+        crate::record_pump_stages(true);
+        crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(true);
+        crate::task_dispatch::set_before_blocking_render_join_hook(|| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        });
+    }
+    let before = crate::pump_totals();
+    let start = std::time::Instant::now();
     unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    if measure {
+        let wall = start.elapsed().as_nanos() as u64;
+        let after = crate::pump_totals();
+        crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(false);
+        crate::record_pump_stages(false);
+        let joined = after.join_ns - before.join_ns;
+        let segment = after.rsp.non_audio.terminal.wall_ns - before.rsp.non_audio.terminal.wall_ns;
+        assert!(joined >= 30_000_000);
+        assert!(segment > 0);
+        assert_eq!(after.nested_ns - before.nested_ns, segment + joined);
+        assert!(segment + joined <= wall);
+    }
     gate.entered
         .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();

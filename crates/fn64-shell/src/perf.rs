@@ -6,7 +6,7 @@ use crate::pump_census::PumpSample;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -146,8 +146,18 @@ enum GapCause {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StartCause {
+    BetweenPumps,
+}
+
 #[derive(Clone, Copy, Default, Debug, Serialize)]
 struct Row {
+    segment: u64,
+    deadline_ns: Option<u64>,
+    deadline_cycle: Option<u64>,
+    next_start_cause: Option<StartCause>,
     guest_cycle: Option<u64>,
     gap_cause: Option<GapCause>,
     dropped_slots: Option<u64>,
@@ -176,6 +186,7 @@ struct Row {
     worker_busy_ns: u64,
     new_blocks: u64,
     translation_ns: u64,
+    native_image_ns: u64,
     pipelines: u64,
     pipeline_ns: u64,
     queued_frames: Option<u32>,
@@ -188,6 +199,10 @@ struct Row {
 }
 
 impl Row {
+    fn progress_at(&self) -> u64 {
+        self.end_ns.max(self.deadline_ns.unwrap_or_default())
+    }
+
     fn excess(&self) -> u64 {
         self.wall_ns.saturating_sub(self.budget_ns)
     }
@@ -197,23 +212,30 @@ impl Row {
             return None;
         }
         let dominates = |span: u64| span > self.wall_ns / 2;
-        let first = self.translation_ns.saturating_add(self.pipeline_ns);
+        let code = self.translation_ns.saturating_add(self.native_image_ns);
+        let first = code.saturating_add(self.pipeline_ns);
         let off_cpu = self.cpu_ns.map(|cpu| self.wall_ns.saturating_sub(cpu));
-        // A blocking join is also off CPU. Only the unexplained remainder
+        // Joins and pipeline compilation may block. Only the unexplained remainder
         // is independent evidence that the thread was not running.
         Some(
             if self.guest_ns + self.sound_ns + self.drawing_wait_ns > self.wall_ns {
                 Cause::Unknown
-            } else if off_cpu.is_some_and(|off| dominates(off.saturating_sub(self.drawing_wait_ns)))
-            {
-                Cause::OffCpu
             } else if dominates(self.drawing_wait_ns) {
                 Cause::DrawingWait
-            } else if dominates(self.sound_ns) {
-                Cause::Sound
+            } else if off_cpu.is_none() {
+                Cause::Unknown
+            } else if off_cpu.is_some_and(|off| {
+                dominates(
+                    off.saturating_sub(self.drawing_wait_ns)
+                        .saturating_sub(self.pipeline_ns),
+                )
+            }) {
+                Cause::OffCpu
             } else if dominates(first) {
                 Cause::FirstVisit
-            } else if dominates(self.guest_ns.saturating_sub(self.translation_ns)) {
+            } else if dominates(self.sound_ns) {
+                Cause::Sound
+            } else if dominates(self.guest_ns.saturating_sub(code)) {
                 Cause::Guest
             } else if dominates(self.other_ns.saturating_sub(self.pipeline_ns)) {
                 Cause::Other
@@ -235,19 +257,25 @@ struct Second {
 }
 
 #[derive(Clone, Copy)]
-pub struct Start {
+pub struct Snapshot {
+    at: Instant,
     cpu: Option<Duration>,
     totals: fn64_abi::PumpTotals,
     pipeline_ns: u64,
+    pipelines: u64,
     build_running: bool,
 }
 
-impl Start {
-    pub fn now() -> Self {
+impl Snapshot {
+    pub fn at(at: Instant) -> Self {
+        let cpu = fn64_abi::thread_cpu_time();
+        let (pipelines, pipeline_ns) = fn64_render_wgpu::pipeline_totals();
         Self {
-            cpu: fn64_abi::thread_cpu_time(),
+            at,
+            cpu,
             totals: fn64_abi::pump_totals(),
-            pipeline_ns: fn64_render_wgpu::pipeline_totals().1,
+            pipelines,
+            pipeline_ns,
             build_running: BUILD_RUNNING.load(Ordering::Relaxed),
         }
     }
@@ -259,6 +287,8 @@ pub struct Recorder {
     engine: Engine,
     recent: VecDeque<Row>,
     incidents: VecDeque<Row>,
+    slowest_second_rows: VecDeque<Row>,
+    between_pumps: u64,
     retain_until: Option<u64>,
     overwritten: u64,
     pumps: u64,
@@ -297,6 +327,8 @@ impl Recorder {
             engine,
             recent: VecDeque::with_capacity(HISTORY),
             incidents: VecDeque::with_capacity(RETAINED),
+            slowest_second_rows: VecDeque::with_capacity(HISTORY),
+            between_pumps: 0,
             retain_until: None,
             overwritten: 0,
             pumps: 0,
@@ -331,7 +363,7 @@ impl Recorder {
         self.wait = Some(wait);
     }
 
-    pub fn begin(&mut self, started: Instant, deadline: Instant) -> Option<Start> {
+    pub fn begin(&mut self, started: Instant, deadline: Instant) -> Option<Snapshot> {
         if let Some(mode) = self.probe {
             if mode == crate::cli::PerfProbe::ClockOnly {
                 let _ = std::hint::black_box(fn64_abi::thread_cpu_time());
@@ -339,22 +371,44 @@ impl Recorder {
             return None;
         }
         self.next_start(started, deadline);
-        Some(Start::now())
+        Some(Snapshot::at(started))
+    }
+
+    pub fn loaded(&mut self) {
+        self.progress.loaded();
+        self.wait = None;
     }
 
     fn next_start(&mut self, started: Instant, deadline: Instant) {
-        let debt = Some(ns(started.saturating_duration_since(deadline)));
+        let Some(previous) = self.recent.back() else {
+            return;
+        };
+        if previous.next_start_debt_ns.is_some() || previous.segment != self.progress.loads {
+            return;
+        }
+        let previous_end = previous.end_ns;
+        let debt = ns(started.saturating_duration_since(deadline));
+        let late = debt > previous.budget_ns;
         for row in [
             self.recent.back_mut(),
             self.incidents.back_mut(),
+            self.slowest_second_rows.back_mut(),
             self.slowest.as_mut(),
         ]
         .into_iter()
         .flatten()
         {
             if row.pump == self.pumps && row.next_start_debt_ns.is_none() {
-                row.next_start_debt_ns = debt;
+                row.next_start_debt_ns = Some(debt);
+                row.next_start_cause = late.then_some(StartCause::BetweenPumps);
             }
+        }
+        if late {
+            self.between_pumps += 1;
+            self.incident(
+                previous_end,
+                ns(started.saturating_duration_since(self.epoch)),
+            );
         }
     }
 
@@ -371,34 +425,54 @@ impl Recorder {
         }
     }
 
-    pub fn finish(&mut self, start: Option<Start>, wall: Duration, budget: Duration) {
+    pub fn complete(
+        &mut self,
+        start: Option<Snapshot>,
+        wall: Duration,
+        budget: Duration,
+        deadline: Option<(Instant, fn64_runtime::EmulatedInstant)>,
+    ) {
         let Some(start) = start else {
             if self.probe == Some(crate::cli::PerfProbe::ClockOnly) {
                 let _ = std::hint::black_box(fn64_abi::thread_cpu_time());
             }
             return;
         };
-        let cpu_ns = fn64_abi::thread_cpu_time()
+        self.finish(start, Snapshot::at(start.at + wall), budget, deadline);
+    }
+
+    fn finish(
+        &mut self,
+        start: Snapshot,
+        finish: Snapshot,
+        budget: Duration,
+        deadline: Option<(Instant, fn64_runtime::EmulatedInstant)>,
+    ) {
+        let wall = finish.at.duration_since(start.at);
+        let cpu_ns = finish
+            .cpu
             .zip(start.cpu)
             .and_then(|(end, begin)| end.checked_sub(begin))
             .map(ns);
-        let totals = fn64_abi::pump_totals();
+        let totals = finish.totals;
         let (sample, rsp) = PumpSample::for_recorder(start.totals, totals, ns(wall));
         let guest_ns = sample
             .executor_ns
             .saturating_sub(totals.nested_ns.saturating_sub(start.totals.nested_ns));
         let drawing_wait_ns = sample.render_join_wait_ns + sample.render_join_wait_rdp_deadline_ns;
-        let (pipelines, pipeline_ns) = fn64_render_wgpu::pipeline_totals();
+        let pipelines = finish.pipelines;
         let observed = fn64_abi::audio_stream_health();
         let health = observed.unwrap_or_default();
         let window = WINDOW_REPLACEMENTS.load(Ordering::Relaxed) - self.window_origin;
         let delta = |now: u64, last: u64| now.checked_sub(last).unwrap_or(now);
         let slots = health.underrun_sample_slots.get();
         let contention = health.contention_sample_slots.get();
-        let end = Instant::now();
+        let end = finish.at;
         self.completed_at = Some(end);
         let row = Row {
             end_ns: ns(end.duration_since(self.epoch)),
+            deadline_ns: deadline.map(|(at, _)| ns(at.saturating_duration_since(self.epoch))),
+            deadline_cycle: deadline.map(|(_, edge)| edge.get()),
             guest_cycle: Some(fn64_abi::emulated_now().get()),
             correction_ppm: health.last_correction_ppm,
             inserted_ns: observed.map(|_| delta(health.inserted_ns, self.last_audio.inserted_ns)),
@@ -428,18 +502,21 @@ impl Recorder {
                 .saturating_sub(guest_ns + drawing_wait_ns + sample.audio_lle_ns),
             worker_busy_ns: totals.worker_ns.saturating_sub(self.last_worker),
             new_blocks: totals.new_blocks.saturating_sub(start.totals.new_blocks),
+            native_image_ns: totals
+                .native_image_ns
+                .saturating_sub(start.totals.native_image_ns),
             translation_ns: totals
                 .translation_ns
                 .saturating_sub(start.totals.translation_ns),
             pipelines: pipelines.saturating_sub(self.last_pipelines),
-            pipeline_ns: pipeline_ns.saturating_sub(start.pipeline_ns),
+            pipeline_ns: finish.pipeline_ns.saturating_sub(start.pipeline_ns),
             queued_frames: fn64_abi::audio_frames_remaining(),
             gap_slots: observed.map(|_| delta(slots, self.last_audio.underrun_sample_slots.get())),
             contention_slots: observed
                 .map(|_| delta(contention, self.last_audio.contention_sample_slots.get())),
             present_interval_ns: self.interval.take(),
             thermal: Thermal::read(),
-            build_running: start.build_running || BUILD_RUNNING.load(Ordering::Relaxed),
+            build_running: start.build_running || finish.build_running,
             ..Row::default()
         };
         self.last_mailbox = self.mailbox_replacements;
@@ -460,10 +537,26 @@ impl Recorder {
         self.incidents.push_back(row);
     }
 
+    fn incident(&mut self, from: u64, through: u64) {
+        if self.retain_until.is_none_or(|end| end <= from) {
+            let last = self.incidents.back().map_or(0, |r| r.pump);
+            for i in 0..self.recent.len() {
+                let before = self.recent[i];
+                if before.pump > last && before.end_ns + CONTEXT >= from {
+                    self.retain(before);
+                }
+            }
+        }
+        self.retain_until = Some(self.retain_until.unwrap_or_default().max(through + CONTEXT));
+    }
+
     fn record(&mut self, mut row: Row) {
         row.target_field_hz = (row.budget_ns != 0).then(|| SECOND as f64 / row.budget_ns as f64);
-        if let Some(cycle) = row.guest_cycle {
-            self.progress.complete(row.end_ns, cycle);
+        row.segment = self.progress.loads;
+        let old_slowest = self.progress.slowest_end();
+        if let Some(cycle) = row.deadline_cycle.or(row.guest_cycle) {
+            let gap = self.recent.back().map(|r| row.end_ns - r.end_ns);
+            self.progress.complete(row.progress_at(), cycle, gap);
         }
         self.audio_observed |= row.gap_slots.is_some();
         self.dropped_slots += row.dropped_slots.unwrap_or_default();
@@ -495,16 +588,7 @@ impl Recorder {
             || row.mailbox_replacements > 0
             || row.window_replacements > 0
         {
-            if self.retain_until.is_none_or(|end| end < row.end_ns) {
-                let last = self.incidents.back().map_or(0, |r| r.pump);
-                for i in 0..self.recent.len() {
-                    let before = self.recent[i];
-                    if before.pump > last && before.end_ns + CONTEXT >= row.end_ns {
-                        self.retain(before);
-                    }
-                }
-            }
-            self.retain_until = Some(row.end_ns + CONTEXT);
+            self.incident(row.end_ns, row.end_ns);
         }
         if self.retain_until.is_some_and(|end| row.end_ns <= end) {
             self.retain(row);
@@ -513,6 +597,23 @@ impl Recorder {
             self.recent.pop_front();
         }
         self.recent.push_back(row);
+        if self.progress.slowest_end() != old_slowest {
+            self.slowest_second_rows.clear();
+            if let Some(end) = self.progress.slowest_end() {
+                // Include the two samples bracketing the interpolated limits.
+                for sample in self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.segment == row.segment)
+                {
+                    self.slowest_second_rows.push_front(*sample);
+                    if sample.progress_at() <= end - SECOND {
+                        break;
+                    }
+                }
+            }
+        }
 
         let mut window = Second {
             start_ns: row.end_ns.saturating_sub(SECOND),
@@ -548,7 +649,7 @@ impl Recorder {
         renderer: &'static str,
         audio_enabled: bool,
         video: &crate::video_config::VideoConfig,
-    ) -> io::Result<()> {
+    ) -> io::Result<PathBuf> {
         let revision = option_env!("FN64_AOT_CACHE_REVISION")
             .filter(|s| valid_revision(s))
             .or_else(|| option_env!("FN64_BUILD_SHA").filter(|s| valid_revision(s)));
@@ -561,6 +662,7 @@ impl Recorder {
             #[serde(flatten)]
             summary: serde_json::Value,
             incidents: &'a VecDeque<Row>,
+            slowest_second_rows: &'a VecDeque<Row>,
             recent: &'a VecDeque<Row>,
         }
         let summary = serde_json::json!({
@@ -584,6 +686,7 @@ impl Recorder {
             "pumps": self.pumps,
             "late_by_cause": counts,
             "progress": self.progress,
+            "between_pumps": self.between_pumps,
             "gap_pumps": self.audio_observed.then_some(self.gap_pumps),
             "gap_slots": self.audio_observed.then_some(self.gap_slots),
             "dropped_slots": self.audio_observed.then_some(self.dropped_slots),
@@ -602,12 +705,34 @@ impl Recorder {
         let report = Report {
             summary,
             incidents: &self.incidents,
+            slowest_second_rows: &self.slowest_second_rows,
             recent: &self.recent,
         };
-        let mut output = std::io::BufWriter::new(std::fs::File::create_new(path)?);
-        serde_json::to_writer(&mut output, &report)?;
-        std::io::Write::flush(&mut output)
+        let bytes = serde_json::to_vec(&report)?;
+        let (saved, mut file) = new_report(path)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        Ok(saved)
     }
+}
+
+fn new_report(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    let mut candidate = path.to_owned();
+    for index in 1u64.. {
+        match std::fs::File::create_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let mut name = path.file_stem().ok_or(err)?.to_owned();
+                name.push(format!("-{index}"));
+                if let Some(extension) = path.extension() {
+                    name.push(".");
+                    name.push(extension);
+                }
+                candidate.set_file_name(name);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 fn valid_revision(s: &str) -> bool {

@@ -193,17 +193,18 @@ fn exports_only_whitelisted_fields_and_session_totals() {
     assert_eq!(json["display_time"], "unknown");
     assert_eq!(json["playback_speed"], "unknown");
     assert!(json["recent"][0]["correction_ppm"].is_null());
-    assert_eq!(json["late_by_cause"]["sound"], 2);
+    assert_eq!(json["late_by_cause"]["unknown"], 3);
     assert_eq!(json["worst_second"]["excess_ns"], 28_000_000);
     assert_eq!(json["slowest_pump"]["pump"], 700);
     assert_eq!(json["gap_slots"], 80);
     assert_eq!(json["slowest_pump"]["gap_cause"], "underrun");
-    assert_eq!(
-        rec.save(&output, &id, "wgpu", true, &video)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::AlreadyExists
-    );
+    for i in 1..=2 {
+        let saved = rec.save(&output, &id, "wgpu", true, &video).unwrap();
+        assert_eq!(saved, temp.path().join(format!("sensitive-{i}.json")));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), raw);
+    }
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), raw);
+    assert!(!json["slowest_second_rows"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -219,7 +220,12 @@ fn target_follows_live_vi_registers_and_tv_clock() {
         fn64_abi::configure_tv_type(tv);
         fn64_abi::program_vi_mode_timing(h, v);
         let budget = crate::timing::vi_field_wall_duration(fn64_abi::vi_field_interval().unwrap());
-        rec.finish(Some(Start::now()), Duration::ZERO, budget);
+        rec.complete(
+            Some(Snapshot::at(Instant::now())),
+            Duration::ZERO,
+            budget,
+            None,
+        );
         let actual = rec.recent.back().unwrap().target_field_hz.unwrap();
         let expected = 2.0 * f64::from(tv.vi_clock_hz()) / f64::from((h + 1) * (v + 1));
         assert!((actual - expected).abs() < 0.0001);
@@ -235,10 +241,11 @@ fn present_interval_is_consumed_once() {
     rec.submitted(t, None);
     rec.submitted(t + Duration::from_millis(32), Some(t));
     for expected in [Some(32_000_000), None] {
-        rec.finish(
-            Some(Start::now()),
+        rec.complete(
+            Some(Snapshot::at(Instant::now())),
             Duration::ZERO,
             Duration::from_millis(16),
+            None,
         );
         let row = rec.recent.back().unwrap();
         assert_eq!(row.present_interval_ns, expected);
@@ -300,7 +307,7 @@ fn sleeping_thread_is_off_cpu() {
     let t = Instant::now();
     let start = rec.begin(t, t);
     std::thread::sleep(Duration::from_millis(30));
-    rec.finish(start, t.elapsed(), Duration::from_millis(16));
+    rec.complete(start, t.elapsed(), Duration::from_millis(16), None);
     assert_eq!(rec.recent[0].late_cause, Some(Cause::OffCpu));
 }
 
@@ -350,7 +357,7 @@ fn perf_cost_three_arms() {
                     let wall = Instant::now();
                     let start = rec.begin(wall, wall);
                     run(steps);
-                    rec.finish(start, wall.elapsed(), Duration::from_millis(16));
+                    rec.complete(start, wall.elapsed(), Duration::from_millis(16), None);
                 }
                 let elapsed = ns(cpu()-t) / 8;
                 std::hint::black_box(&rec);
@@ -377,4 +384,191 @@ fn perf_cost_three_arms() {
             100. * pair_ns / off as f64, 100. * (full as f64 / off as f64 - 1.));
         let _ = fn64_abi::teardown_and_reset_session();
     }).join().unwrap();
+}
+
+#[test]
+fn finish_splits_nested_work_and_requires_evidence() {
+    const MS: u64 = 1_000_000;
+    let mut rec = Recorder::new(Engine::Native, None);
+    let mut plant = |wall: u64,
+                     cpu: Option<u64>,
+                     executor: u64,
+                     nested: u64,
+                     audio: u64,
+                     join: u64,
+                     pipeline: u64| {
+        let start = Snapshot {
+            cpu: Some(Duration::ZERO),
+            totals: Default::default(),
+            pipeline_ns: 0,
+            ..Snapshot::at(rec.completed_at.unwrap_or(rec.epoch))
+        };
+        let mut end = start;
+        end.at += Duration::from_millis(wall);
+        end.cpu = cpu.map(Duration::from_millis);
+        end.totals.executor_ns = executor * MS;
+        end.totals.nested_ns = nested * MS;
+        end.totals.join_ns = join * MS;
+        end.totals.rsp.paced_audio.suspended.wall_ns = audio * MS;
+        end.pipeline_ns = pipeline * MS;
+        rec.finish(start, end, Duration::from_millis(16), None);
+        let row = *rec.recent.back().unwrap();
+        assert_eq!(row.guest_ns, (executor - nested) * MS);
+        assert_eq!(row.sound_ns, audio * MS);
+        assert_eq!(row.drawing_wait_ns, join * MS);
+        row
+    };
+    // 20 ms in the guest, 3 in graphics, 14 joining the previous batch.
+    let row = plant(37, Some(23), 37, 17, 0, 14, 0);
+    assert_eq!(row.late_cause, Some(Cause::Guest));
+    assert_eq!(row.other_ns, 3 * MS);
+    let row = plant(34, Some(20), 34, 20, 6, 14, 0);
+    assert_eq!(row.late_cause, Some(Cause::Unknown));
+    assert_eq!(row.other_ns, 0);
+    // Of the 18 ms of sound work only 3 ran inside the executor.
+    assert_eq!(
+        plant(30, Some(30), 15, 3, 18, 0, 0).late_cause,
+        Some(Cause::Sound)
+    );
+    assert_eq!(
+        plant(30, Some(30), 29, 0, 5, 0, 0).late_cause,
+        Some(Cause::Unknown)
+    );
+    assert_eq!(
+        plant(30, Some(10), 30, 12, 0, 12, 0).late_cause,
+        Some(Cause::Guest)
+    );
+    assert_eq!(
+        plant(30, Some(0), 0, 0, 0, 0, 30).late_cause,
+        Some(Cause::FirstVisit)
+    );
+    assert_eq!(
+        plant(30, None, 30, 0, 0, 0, 0).late_cause,
+        Some(Cause::Unknown)
+    );
+    assert_eq!(
+        plant(30, None, 0, 0, 0, 30, 0).late_cause,
+        Some(Cause::DrawingWait)
+    );
+}
+
+#[test]
+fn a_late_start_alone_keeps_both_sides_after_wrap() {
+    let mut rec = Recorder::new(Engine::Dynamic, None);
+    for i in 1..=600 {
+        rec.record(pump(i));
+    }
+    let scheduled = rec.epoch + Duration::from_millis(601 * 16);
+    let started = scheduled + Duration::from_millis(500);
+    rec.next_start(started, scheduled);
+    rec.next_start(started, scheduled);
+    for i in 601..1600 {
+        let mut row = pump(i);
+        row.end_ns += SECOND / 2;
+        rec.record(row);
+    }
+    assert_eq!(rec.between_pumps, 1);
+    assert_eq!(rec.late.iter().sum::<u64>(), 0);
+    assert_eq!(rec.incidents.front().unwrap().pump, 475);
+    assert_eq!(rec.incidents.back().unwrap().pump, 726);
+    assert_eq!(
+        rec.incidents[125].next_start_cause,
+        Some(StartCause::BetweenPumps)
+    );
+    assert_eq!(rec.incidents[125].next_start_debt_ns, Some(SECOND / 2));
+}
+
+#[test]
+fn deadlines_absorb_jitter_but_preserve_a_real_deficit() {
+    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let hz = fn64_runtime::CPU_CLOCK_HZ as u64;
+    let edge = |i| fn64_runtime::EmulatedInstant::new(i * hz * 16 / 1000);
+    let mut clock = crate::timing::EmulatedWallClock::new(edge(0u64), rec.epoch);
+    let mut field = |rec: &mut Recorder, i: u64, work: u64, late: u64| {
+        let at = rec.epoch + Duration::from_millis(i * 16 + late);
+        let scheduled = clock.deadline(edge(i));
+        let moved = clock.forgive_lag(scheduled, at);
+        assert_eq!(moved, i >= 154);
+        let start = rec.begin(at, scheduled).unwrap();
+        let end = Snapshot {
+            at: start.at + Duration::from_millis(work),
+            ..start
+        };
+        rec.finish(
+            start,
+            end,
+            Duration::from_millis(16),
+            Some((clock.deadline(edge(i + 1)), edge(i + 1))),
+        );
+    };
+    for i in 0..150 {
+        field(&mut rec, i, if i == 75 { 14 } else { 1 }, 0);
+    }
+    let rates = serde_json::to_value(&rec.progress).unwrap();
+    for rate in ["run", "slowest_second", "fastest_second"] {
+        assert_eq!(rates[rate]["ratio"], 1.0);
+    }
+    // One second of guest time per two real seconds, despite repeated pacing reanchors.
+    for i in 150..350 {
+        field(&mut rec, i, 32, (i - 150) * 16);
+    }
+    let rates = serde_json::to_value(&rec.progress).unwrap();
+    assert_eq!(rates["slowest_second"]["ratio"], 0.5);
+    assert_eq!(rates["run"]["ratio"], 349. / 549.);
+    let first = rec.slowest_second_rows.front().unwrap().pump;
+    let last = rec.slowest_second_rows.back().unwrap().pump;
+    for i in 350..4000 {
+        field(&mut rec, i, 32, (i - 150) * 16);
+    }
+    assert!(rec.incidents.front().unwrap().pump > last);
+    assert_eq!(rec.slowest_second_rows.front().unwrap().pump, first);
+    assert_eq!(rec.slowest_second_rows.back().unwrap().pump, last);
+    assert!(rec.slowest_second_rows.len() >= 32);
+}
+
+#[test]
+fn loads_undo_and_redo_keep_independent_speed_segments() {
+    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let hz = fn64_runtime::CPU_CLOCK_HZ as u64;
+    for (index, (base, percent)) in [(0, 75), (120, 75), (1, 50), (125, 100)]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            rec.loaded();
+        }
+        for i in 0..=100 {
+            rec.record(Row {
+                end_ns: index as u64 * 10 * SECOND + i * SECOND / 50,
+                guest_cycle: Some(base * hz + i * hz * percent / 5000),
+                ..pump(i)
+            });
+        }
+        if index == 1 {
+            let rates = serde_json::to_value(&rec.progress).unwrap();
+            assert_eq!(rates["run"]["ratio"], 0.75);
+            assert_eq!(rates["fastest_second"]["ratio"], 0.75);
+        }
+    }
+    let rates = serde_json::to_value(&rec.progress).unwrap();
+    assert_eq!(rates["loads"], 3);
+    assert_eq!(rates["run"]["ratio"], 0.75);
+    assert_eq!(rates["slowest_second"]["ratio"], 0.5);
+    assert_eq!(rates["fastest_second"]["ratio"], 1.0);
+    assert!(rec.slowest_second_rows.iter().all(|r| r.segment == 2));
+}
+
+#[test]
+fn native_image_selection_inside_the_executor_is_first_visit_work() {
+    let mut rec = Recorder::new(Engine::Native, None);
+    let mut start = Snapshot::at(rec.epoch);
+    start.cpu = Some(Duration::ZERO);
+    let mut end = start;
+    let elapsed = Duration::from_nanos(STALL);
+    end.at += elapsed;
+    end.cpu = Some(elapsed);
+    end.totals.executor_ns += STALL;
+    end.totals.native_image_ns += STALL;
+    rec.finish(start, end, Duration::from_millis(16), None);
+    assert_eq!(rec.recent[0].late_cause, Some(Cause::FirstVisit));
 }

@@ -94,18 +94,29 @@ fn image_and_live<'a>(
 }
 
 /// Index of a word of `generation`'s image that live memory contradicts,
-/// searching from `from` and wrapping.
+/// searching from the previous witness and wrapping.
 fn differing_word(
     generation: &PrecompiledGeneration,
     evidence: &BlockProgramEvidenceSnapshot,
     mem: &Rdram<'_>,
-    from: usize,
+    witness: Option<usize>,
 ) -> Option<usize> {
     let (words, live) = image_and_live(generation, evidence, mem.as_slice())?;
     let differs = |&index: &usize| {
         !fn64_cpu_runtime::storage_holds_words(&live[index * 4..][..4], &words[index..=index])
     };
-    (from..words.len()).chain(0..from).find(differs)
+    let Some(from) = witness else {
+        // The initial search runs inside the activation timer.
+        return (0..words.len()).find(differs);
+    };
+    if differs(&from) {
+        return Some(from);
+    }
+    // A changed witness needs another scan. The common one-word check
+    // above never reads the clock.
+    crate::task_dispatch::measure_native_image(|| {
+        (from + 1..words.len()).chain(0..from).find(differs)
+    })
 }
 
 impl AdoptedOverlays {
@@ -202,7 +213,7 @@ impl AdoptedOverlays {
         let mut any = false;
         for generation in candidates(catalog, pc) {
             let witness = known.witnesses.get_mut(&generation.id())?;
-            *witness = differing_word(generation, evidence, mem, *witness)?;
+            *witness = differing_word(generation, evidence, mem, Some(*witness))?;
             any = true;
         }
         any.then_some(known.last)
@@ -229,7 +240,7 @@ impl AdoptedOverlays {
         });
         known.last = miss;
         for generation in candidates(catalog, pc) {
-            if let Some(word) = differing_word(generation, evidence, mem, 0) {
+            if let Some(word) = differing_word(generation, evidence, mem, None) {
                 known.witnesses.insert(generation.id(), word);
             }
         }

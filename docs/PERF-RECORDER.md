@@ -2,8 +2,11 @@
 
 The interactive shell measures completed real-time VI pumps. Ordinary play
 keeps a fixed history in memory. To save it, pass `--perf-report <FILE>`
-when launching a game. Choose a new file in an existing directory. A clean
-exit writes one local JSON document. An existing file is never replaced.
+when launching a game. Choose a file in an existing directory. A clean
+exit writes one local JSON document. Existing files are never replaced.
+If `session.json` exists the writer tries `session-1.json`, `session-2.json`
+and so on using exclusive creation. A write failure logs an error and
+shutdown continues.
 There is no upload. Boot steps, interrupted netplay attempts and headless
 diagnostic loops are outside this measurement.
 
@@ -23,31 +26,41 @@ as unknown. Neither establishes a pass.
 | `schema` | `fn64.performance.v1` |
 | `game` | First 12 lowercase hex digits of the normalized ROM SHA-256 |
 | `engine_revision`, `mac_model` | Native cache revision or source HEAD when available, and macOS hardware model |
-| `engine` | `dynamic` or `native` resident program. Native sessions can also run dynamic overlays. |
+| `engine` | `dynamic` or `native` resident program. Native covers compiled resident code and native overlay images, with dynamic fallback. |
 | `settings` | Effective renderer, requested audio output, render scale, MSAA, presentation frame rate, VI deblur and CRT mode at export |
 | `pumps`, `late_by_cause` | Session pump count and counts of budget breaches by primary cause |
+| `between_pumps` | Count of starts late by more than one field budget, independent of work overruns |
 | `gap_pumps`, `gap_slots` | Pumps observing new host silence and total interleaved output sample slots lost |
-| `progress` | Run, slowest and fastest sliding second rates with their end timestamps, maximum completion gap and discontinuity flag |
+| `progress` | Run, slowest and fastest sliding second rates with their end timestamps, maximum raw completion gap, load count and discontinuity flag |
 | `inserted_ns`, `removed_ns`, `dropped_slots` | Session totals of actual splice durations and dropped output slots. Audio counters are null without stream observations. |
 | `mailbox_replacements`, `window_replacements` | Payloads replaced before the window took them, and after take but before staging. These can include intentional holds. |
 | `submissions`, `max_picture_age_ns` | Successful host submissions and maximum observed age at submission |
 | `worst_second` | Trailing window ending at a pump with the greatest sum of positive wall minus budget, breaking ties by gap slots then pump count. Includes start and end, pumps, late count, excess and gap slots. |
+| `slowest_second_rows` | Samples bracketing and inside the slowest speed window, retained separately even when incidents wrap |
 | `slowest_pump` | Maximum wall-time row, retained independently of wrap |
-| `recent`, `incidents` | Up to 512 latest pumps and 2,048 rows around incidents. Each late pump, audio gap, drop or replacement saves two seconds before and after, bounded by available history. Overlapping incidents coalesce. Join arrays by one-based `pump`. |
+| `recent`, `incidents` | Up to 512 latest pumps and 2,048 rows around incidents. Each late pump, delayed start, audio gap, drop or replacement saves two seconds before and after, bounded by available history. Overlapping incidents coalesce. Join arrays by one-based `pump`. |
 | `overwritten_incident_rows` | Rows evicted from incident storage. Session counts survive eviction. |
 
-For speed use `progress.slowest_second`. Progress uses emulated master cycles
-sampled at field completion (`guest_cycle`) divided by the runtime CPU clock
-frequency. The wall clock is independent of pacing reanchors. From the first
-through last completed pump, interpolate between adjacent points and check
-windows ending at each completion and one second after each completion.
-The ratio is guest seconds per real second. A window shorter than one
-second has no extrema. Non-increasing timestamps, a guest clock rollback or
+For speed use `progress.slowest_second`. Each pump has until the following
+VI edge to finish. Pair that edge's master clock value (`deadline_cycle`)
+with the later of its wall deadline (`deadline_ns`) and the actual finish
+(`end_ns`). A 14 ms pump among 1 ms pumps costs no speed if all meet their
+deadlines. A late pump counts at its actual finish. `guest_cycle` retains
+the raw clock at completion. A pacing reanchor never resets progress.
+
+The ratio is elapsed guest cycles divided by the runtime CPU clock
+frequency and elapsed wall seconds. Interpolate between adjacent samples,
+checking windows ending at each sample and one second after each sample.
+Load, undo and redo start a new `segment` and increment `progress.loads`.
+Windows never cross these boundaries. Run speed sums guest time and wall
+time separately across segments, omitting the jump itself. Both extremes
+survive. A segment shorter than one second contributes only to run speed.
+
+Within a segment, non-increasing timestamps, guest clock rollback or
 exhausting the 512-point interpolation buffer invalidate the rates. This
 measurement excludes unfinished stalls after the last observed completion.
-The raw endpoint gap remains visible. `outside_native_share` is unknown pending
-pre-batching instruction accounting. Engine selection alone cannot prove
-native coverage.
+`outside_native_share` is unknown pending pre-batching instruction accounting.
+Engine selection alone cannot prove native coverage.
 
 The separate `worst_second` is a work-overrun metric. It does not infer display speed
 or include time asleep between fields. Inspect the cadence fields for a
@@ -76,14 +89,22 @@ thread's scheduled time during pump work, when the OS supplies it.
   stage. It never adds to wall time.
 - `rsp` separates paced audio, other audio and non-audio, each with suspended
   and terminal exits. Each bucket counts segments, wall and interpreter
-  nanoseconds and new steps. A resume excludes steps already counted.
+  nanoseconds and new steps. Segment wall time excludes drawing joins inside
+  that segment. A resume excludes steps already counted.
   The legacy census uses its broader non-graphics LLE definition.
 - `new_blocks` and `translation_ns` measure new dynamic basic-block admissions.
+  Timing begins after both cache lookups miss and excludes decoding and key
+  lookup. `native_image_ns` measures native image selection, including hashing
+  and mismatch recording, revalidation after copies and searching again
+  when a mismatched word changes. Rechecking an unchanged word skips timing.
   `pipelines` counts wgpu pipeline creations on all threads since the last
   sample. Only synchronous creation on the pump thread contributes
   `pipeline_ns`. These durations overlap stages.
 - `next_start_debt_ns` is the following start's lateness against the scheduled
-  deadline before reanchoring. The last row has no successor. `wait` describes
+  deadline before reanchoring. Debt greater than this row's `budget_ns`
+  sets `next_start_cause` to `between_pumps` and retains context around both
+  sides of the delay. This locates a delay without inferring its cause.
+  The last row of each segment has no successor. `wait` describes
   the last positive timed receive before a pump. It records `intended_wait_ns`
   and `wake_reason`. Only a timeout yields `timeout_return_late_ns`, measured
   immediately after receive, before processing commands.
@@ -110,13 +131,17 @@ thread's scheduled time during pump work, when the OS supplies it.
 `late_cause` is null at or below budget. A cause must occupy more than half
 the wall interval. The first qualifying cause wins in this order.
 
-1. `off_cpu` uses wall minus CPU minus known drawing waits. Voluntary blocking
-   and descheduling cannot be distinguished by this clock.
-2. `drawing_wait` uses both join classes.
-3. `sound` uses all audio segments.
-4. `first_visit` uses measured translation and synchronous pipeline time.
-5. `guest` excludes translation. `other` excludes pipeline work.
-6. `unknown` covers mixed or inconsistent measurements.
+1. Inconsistent stage totals give `unknown`.
+2. `drawing_wait` uses both join classes. With no CPU clock every other
+   case is `unknown`.
+3. `off_cpu` uses wall minus CPU minus drawing waits and synchronous
+   pipeline time. Voluntary blocking and descheduling cannot be
+   distinguished by this clock.
+4. `first_visit` uses measured block admission, native image checks and
+   synchronous pipeline time.
+5. `sound` uses all audio segments.
+6. `guest` excludes block admission and image checks. `other` excludes pipeline work.
+7. `unknown` covers mixed measurements.
 
 ## Validation
 

@@ -1014,7 +1014,6 @@ impl DynamicMappedUnitCatalogV1 {
         let (unit_index, disposition) = match l1_hit {
             Some(hit) => hit,
             None => {
-                let started = block_admissions().map(|_| std::time::Instant::now());
                 let primary_instr = decode(primary.word);
                 match self.resolve_or_admit_basic_block_slow(
                     entry_va,
@@ -1026,17 +1025,7 @@ impl DynamicMappedUnitCatalogV1 {
                     &mut stop_before_pc,
                     &mut reserved_by_static_program,
                 ) {
-                    Ok(admitted) => {
-                        if let (Some(start), AdmissionDisposition::NewlyAdmitted) =
-                            (started, admitted.1)
-                        {
-                            let elapsed = start.elapsed().as_nanos() as u64;
-                            ADMISSIONS.set(
-                                block_admissions().map(|(count, ns)| (count + 1, ns + elapsed)),
-                            );
-                        }
-                        admitted
-                    }
+                    Ok(admitted) => admitted,
                     Err(DynamicMappedErrorV1::Fetch { .. })
                         if primary_instr.has_delay_slot()
                             && !budget
@@ -1233,6 +1222,9 @@ impl DynamicMappedUnitCatalogV1 {
             }
         }
 
+        // A miss in L1 may still reuse a decoded block by key. Only time
+        // installation once both lookups have missed.
+        let started = block_admissions().map(|_| std::time::Instant::now());
         let identity = block_key.into_unit_identity();
         let (bank, newly_admitted) = self.admit_identity(identity, reserved_by_static_program)?;
         let unit_index = self
@@ -1240,6 +1232,10 @@ impl DynamicMappedUnitCatalogV1 {
             .insert(block_key, bank, identity, &decoded[..len], terminator)
             .expect("admit_identity left room for one block");
         let disposition = if newly_admitted {
+            if let Some(start) = started {
+                let elapsed = start.elapsed().as_nanos() as u64;
+                ADMISSIONS.set(block_admissions().map(|(count, ns)| (count + 1, ns + elapsed)));
+            }
             AdmissionDisposition::NewlyAdmitted
         } else {
             AdmissionDisposition::Reused
@@ -3197,7 +3193,12 @@ mod dynamic_mapped_tests {
         assert_eq!(first.0, 1);
         assert_eq!(execute(&mut mem), first);
         mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_99);
-        assert_eq!(execute(&mut mem).0, 2);
+        let second = execute(&mut mem);
+        assert_eq!(second.0, 2);
+        // Restore the original words. L1 points at the second block but
+        // the first is still admitted and can be promoted by key.
+        mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_1);
+        assert_eq!(execute(&mut mem), second);
         measure_block_admissions(false);
     }
 

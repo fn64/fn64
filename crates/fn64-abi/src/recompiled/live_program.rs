@@ -2791,14 +2791,21 @@ impl CanonicalLiveBlockProgramV1 {
         {
             return Err(miss);
         }
-        generations
-            .activate_for_fetch(target_pc, mem)
-            .map(|resolution| resolution.entry)
-            .inspect_err(|&miss| {
-                if let Some(overlays) = overlays {
-                    overlays.remember_miss(&generations, evidence, target_pc, mem, miss);
-                }
-            })
+        let mut activate = || {
+            generations
+                .activate_for_fetch(target_pc, mem)
+                .map(|resolution| resolution.entry)
+                .inspect_err(|&miss| {
+                    if let Some(overlays) = overlays {
+                        overlays.remember_miss(&generations, evidence, target_pc, mem, miss);
+                    }
+                })
+        };
+        if overlays.is_some() {
+            crate::task_dispatch::measure_native_image(activate)
+        } else {
+            activate()
+        }
     }
 
     /// Drop the native overlays a renderer, RSP or save-state copy replaced. The
@@ -2806,7 +2813,9 @@ impl CanonicalLiveBlockProgramV1 {
     pub(super) fn retire_changed_overlays(&self, storage: &[u8]) {
         if let (Some(overlays), Some(generations)) = (&self.install.overlays, &self.generations) {
             let evidence = self.install.program_evidence();
-            overlays.retire_changed_images(&mut generations.borrow_mut(), evidence, storage);
+            crate::task_dispatch::measure_native_image(|| {
+                overlays.retire_changed_images(&mut generations.borrow_mut(), evidence, storage);
+            });
         }
     }
 

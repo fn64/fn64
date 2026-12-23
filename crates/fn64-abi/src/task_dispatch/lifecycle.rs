@@ -1677,6 +1677,7 @@ thread_local! {
     static RECORD_PUMPS: Cell<bool> = const { Cell::new(false) };
     static RSP_SEGMENTS: Cell<RspSegments> = Cell::new(RspSegments::default());
     static NESTED_STAGE_NS: Cell<u64> = const { Cell::new(0) };
+    static NATIVE_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
 }
 
 // The desktop runs one emulation session per process. Charge completed batches
@@ -1687,6 +1688,16 @@ pub fn record_pump_stages(enabled: bool) {
     RECORD_PUMPS.set(enabled);
     #[cfg(feature = "dynamic-mapped-runtime")]
     fn64_cpu_runtime::fetch::measure_block_admissions(enabled);
+}
+
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn measure_native_image<T>(check: impl FnOnce() -> T) -> T {
+    let started = RECORD_PUMPS.get().then(std::time::Instant::now);
+    let result = check();
+    if let Some(start) = started {
+        NATIVE_IMAGE_NS.set(NATIVE_IMAGE_NS.get() + start.elapsed().as_nanos() as u64);
+    }
+    result
 }
 
 pub(crate) fn time_pump_stages() -> bool {
@@ -1764,6 +1775,7 @@ pub struct PumpTotals {
     pub worker_ns: u64,
     pub new_blocks: u64,
     pub translation_ns: u64,
+    pub native_image_ns: u64,
 }
 
 /// Non-destructive subset of phase_timing. No worker lock or max reset.
@@ -1780,6 +1792,7 @@ pub fn pump_totals() -> PumpTotals {
         join_ns: RENDER_JOIN_WAIT_NS.get(),
         deadline_ns: RENDER_JOIN_WAIT_RDP_DEADLINE_NS.get(),
         worker_ns: WORKER_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed),
+        native_image_ns: NATIVE_IMAGE_NS.get(),
         new_blocks,
         translation_ns,
     }
@@ -2548,6 +2561,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
 
     RSP_SEGMENTS.set(RspSegments::default());
     NESTED_STAGE_NS.set(0);
+    NATIVE_IMAGE_NS.set(0);
     EXECUTOR_NS.with(|cell| cell.set(0));
     EXECUTOR_CALLS.with(|cell| cell.set(0));
     EXEC_MIRROR_NS.with(|cell| cell.set(0));

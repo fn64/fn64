@@ -48,3 +48,18 @@ impl PipelineDevice for wgpu::Device {
         timed(|| self.create_render_pipeline(desc))
     }
 }
+
+#[test]
+fn perf_pipeline_work_on_another_thread_only_changes_the_count() {
+    let (count, local) = pipeline_totals();
+    let worker_ns = std::thread::spawn(|| {
+        timed(|| std::thread::sleep(std::time::Duration::from_millis(30)));
+        pipeline_totals().1
+    })
+    .join()
+    .unwrap();
+    let (after, current) = pipeline_totals();
+    assert!(worker_ns >= 30_000_000);
+    assert!(after > count);
+    assert_eq!(current, local);
+}

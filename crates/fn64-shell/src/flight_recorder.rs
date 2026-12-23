@@ -986,8 +986,8 @@ mod tests {
 
             let mut perf =
                 measure.then(|| crate::perf::Recorder::new(crate::perf::Engine::Native, None));
-            let mut field_start = perf.as_ref().map(|_| crate::perf::Start::now());
             let mut wall = std::time::Instant::now();
+            let mut field_start = perf.as_ref().map(|_| crate::perf::Snapshot::at(wall));
             let mut trace = Vec::new();
             let mut checkpoints = Vec::new();
             let mut captured = 0u64;
@@ -1002,10 +1002,11 @@ mod tests {
                         None
                     );
                     if let Some(perf) = &mut perf {
-                        perf.finish(
+                        perf.complete(
                             field_start.take(),
                             wall.elapsed(),
                             std::time::Duration::from_millis(17),
+                            None,
                         );
                     }
                     trace.push(fn64_boot_harness::field_replay::fnv1a_64(&rdram));
@@ -1015,7 +1016,7 @@ mod tests {
                         digest_sha256_hex: encode_hex(digest.as_bytes()),
                     });
                     wall = std::time::Instant::now();
-                    field_start = perf.as_ref().map(|_| crate::perf::Start::now());
+                    field_start = perf.as_ref().map(|_| crate::perf::Snapshot::at(wall));
                     captured = done;
                     if captured == SYNTH_POLLS {
                         if let Some(vi_deadline) = fn64_abi::next_vi_deadline() {
