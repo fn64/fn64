@@ -154,7 +154,8 @@ Keyboard and hot-plugged gamepads work out of the box. **F1** opens settings,
 including gamepad rebinding. **F2** saves the game viewport at its displayed
 pixel size, camera aspect, and filter. The screenshot includes the game's
 HUD and excludes the settings overlay, shell HUD, and surrounding black
-bars. **F3** toggles the stack/FPS HUD. With that HUD visible on the supported
+bars. **F3** toggles the stack/FPS HUD (a build with no
+linked game always starts with it off unless `--hud` is given). With that HUD visible on the supported
 NWXE cartridge using wgpu, **F4** cycles Native, 2×, and 4× when F4 is
 unbound in the game keymap. **F11** toggles fullscreen and **Esc** exits.
 In settings, **F1**/**F2**/**F3** select Input/Video/Audio, and **Esc**

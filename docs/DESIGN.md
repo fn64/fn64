@@ -1007,7 +1007,8 @@ and drag and drop. ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
 takes the right quarter of the window and the frame is fitted into the rest;
-opening the settings overlay hides it. Chat is a local echo, and the drawer
+opening the settings overlay hides it. A saved HUD choice is not applied at
+launch on this lane, so nothing covers the game until F3. Chat is a local echo, and the drawer
 says so for online play, texture packs, export and V-Sync, none of which it
 drives. The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write

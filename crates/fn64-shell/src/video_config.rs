@@ -484,6 +484,13 @@ impl VideoConfig {
         self.hud = visible;
     }
 
+    /// Keep the HUD off this launch unless `--hud` asked for it. The saved
+    /// choice is untouched, and F3 or the settings panel still turns it on.
+    #[cfg_attr(fn64_game_linked, allow(dead_code))]
+    pub fn start_with_hud_hidden(&mut self) {
+        self.hud_override.get_or_insert(false);
+    }
+
     pub fn input_overlay_visible(&self) -> bool {
         self.input_overlay_override.unwrap_or(self.input_overlay)
     }
@@ -1321,6 +1328,26 @@ mod tests {
         assert_eq!(reloaded.game_resolution(), RenderResolution::Quadruple);
         reloaded.rom_sha = Some(second);
         assert_eq!(reloaded.game_resolution(), RenderResolution::Native);
+    }
+
+    #[test]
+    fn a_saved_hud_stays_hidden_at_launch_until_asked_for() {
+        let mut video = VideoConfig {
+            hud: true,
+            ..VideoConfig::default()
+        };
+        video.start_with_hud_hidden();
+        assert!(!video.hud_visible());
+        assert!(video.hud);
+        video.set_hud(true);
+        assert!(video.hud_visible());
+
+        let mut requested = VideoConfig {
+            hud_override: Some(true),
+            ..VideoConfig::default()
+        };
+        requested.start_with_hud_hidden();
+        assert!(requested.hud_visible());
     }
 
     #[test]

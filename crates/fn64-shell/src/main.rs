@@ -1198,6 +1198,10 @@ mod game {
             );
             video.rom_sha = Some(identity.id().to_owned());
             video.hud_override = session_video.hud;
+            // With the Couch Drawer carrying telemetry, a saved HUD choice
+            // does not cover the game at launch.
+            #[cfg(not(fn64_game_linked))]
+            video.start_with_hud_hidden();
             video.input_overlay_override = session_video.input_overlay;
             video.resolution_override = session_video
                 .render_scale
