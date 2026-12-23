@@ -169,6 +169,9 @@ address, and `overlay_banks.rs` plans the images:
 - **Overlay images.** Each overlay's declared text, or the hull of its proven
   blocks, is cut into runs of code pages, at most 64 KiB each. A page with an
   undecodable word or few control transfers counts as data and is left out.
+  An image covers the delay slot of every branch it holds. If a run ends in a
+  branch whose delay slot lies outside it, that branch and the straight-line code
+  before it stay dynamic.
 - **Resident gaps.** Pages between two proven resident blocks that pass the same
   test. They usually hold functions reached only through pointers.
 - **Boot pieces.** What IPL3 copies into the overlay slots, about a page per

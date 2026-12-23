@@ -10,6 +10,16 @@ const OVERLAY_WORDS: [u32; 4] = [
     0,
     0,
 ];
+/// Loaded right behind the image but not part of it: the generator ends an image
+/// before a branch whose delay slot it does not cover. A jump to the image, with
+/// `addiu v1, zero, 3` in its delay slot.
+const TAIL_WORDS: [u32; 2] = [
+    0x0800_0000 | (OVERLAY_PC.get() >> 2 & 0x03ff_ffff),
+    0x2403_0003,
+];
+const TAIL_PC: GuestPc = GuestPc::new(OVERLAY_PC.get() + OVERLAY_WORDS.len() as u32 * 4);
+/// The same delay slot patched to load 5.
+const PATCHED_DELAY_WORD: u32 = 0x2403_0005;
 /// The same overlay patched to load 9.
 const PATCHED_WORD: u32 = 0x2402_0009;
 const RESIDENT_ARTIFACT: ProgramArtifactIdentity = ProgramArtifactIdentity::new([0xe1; 32]);
@@ -107,7 +117,7 @@ fn boot_with_overlay() -> CanonicalLiveBlockProgramV1 {
     NATIVE_RUNS.with(|runs| runs.set(0));
     let mut rom = vec![0; 0x200];
     rom[0x20..0x24].copy_from_slice(&RESIDENT_WORD.to_be_bytes());
-    for (index, word) in OVERLAY_WORDS.iter().enumerate() {
+    for (index, word) in OVERLAY_WORDS.iter().chain(&TAIL_WORDS).enumerate() {
         let at = OVERLAY_ROM as usize + index * 4;
         rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
     }
@@ -151,7 +161,7 @@ fn load_overlay_by_pi_dma(done: u64) {
     ));
     assert!(write_raw_mmio(
         0xffff_ffff_a460_000c,
-        OVERLAY_WORDS.len() as u32 * 4 - 1
+        (OVERLAY_WORDS.len() + TAIL_WORDS.len()) as u32 * 4 - 1
     ));
     crate::pi::advance_device_time(done);
     assert_eq!(overlay_word(), OVERLAY_WORDS[0], "the PI DMA did not land");
@@ -167,17 +177,28 @@ fn overlay_word() -> u32 {
 /// `(v0, instructions charged)` after entering the overlay from the resident
 /// bank.
 fn enter_overlay(live: &CanonicalLiveBlockProgramV1, patch: Option<u32>) -> (u32, u32) {
+    let patch = patch.map(|word| (OVERLAY_PC, word));
+    let (ctx, instructions) = enter(live, OVERLAY_PC, patch);
+    (ctx.r_u32(2), instructions)
+}
+
+/// The registers and the instructions charged after entering `pc` from the
+/// resident bank.
+fn enter(
+    live: &CanonicalLiveBlockProgramV1,
+    pc: GuestPc,
+    patch: Option<(GuestPc, u32)>,
+) -> (RsContext, u32) {
     let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
     // SAFETY: the host owns this allocation until the test resets it, and the
     // booted coroutine never runs.
     let mut mem = Rdram::new(unsafe { std::slice::from_raw_parts_mut(rdram, len) });
     let mut ctx = RsContext::new();
-    if let Some(word) = patch {
-        mem.store_w(0xffff_ffff_0000_0000 | u64::from(OVERLAY_PC.get()), word);
+    if let Some((at, word)) = patch {
+        mem.store_w(0xffff_ffff_0000_0000 | u64::from(at.get()), word);
     }
     live.invalidate_pending_physical_writes(&mem);
-    let target =
-        resolve_unified_catalog_target(live, INSTALL_BANK, OVERLAY_PC, &ctx, &mem).unwrap();
+    let target = resolve_unified_catalog_target(live, INSTALL_BANK, pc, &ctx, &mem).unwrap();
     let run = dispatch_unified_catalog_slice(
         live,
         target,
@@ -187,7 +208,7 @@ fn enter_overlay(live: &CanonicalLiveBlockProgramV1, patch: Option<u32>) -> (u32
     )
     .unwrap();
     assert_eq!(run.exit, BlockExit::ThreadReturn);
-    (ctx.r_u32(2), run.instructions)
+    (ctx, run.instructions)
 }
 
 fn native_runs() -> u32 {
@@ -219,6 +240,29 @@ fn an_overlay_loaded_by_pi_dma_runs_native_until_it_is_modified() {
     load_overlay_by_pi_dma(20_000);
     assert_eq!(enter_overlay(&live, None), (7, 4));
     assert_eq!(native_runs(), 2);
+}
+
+#[test]
+fn a_branch_severed_from_the_image_runs_its_live_delay_slot() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let live = boot_with_overlay();
+    let delay_slot = GuestPc::new(TAIL_PC.get() + 4);
+    // The tail runs dynamically and hands over to the native image, whose own
+    // bytes never change here.
+    let mut runs = 0;
+    let mut enter_tail = |patch, loaded| {
+        let (ctx, instructions) = enter(&live, TAIL_PC, patch);
+        runs += 1;
+        assert_eq!((ctx.r_u32(3), ctx.r_u32(2), instructions), (loaded, 7, 6));
+        assert_eq!(native_runs(), runs);
+    };
+
+    load_overlay_by_pi_dma(10_000);
+    enter_tail(None, 3);
+    enter_tail(Some((delay_slot, PATCHED_DELAY_WORD)), 5);
+    enter_tail(None, 5);
+    load_overlay_by_pi_dma(20_000);
+    enter_tail(None, 3);
 }
 
 #[test]
