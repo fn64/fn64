@@ -119,6 +119,7 @@ pub struct Presenter {
     adapter_info: wgpu::AdapterInfo,
     /// Whether the device meets presentation geometry's requirements.
     geometry_device: bool,
+    dock: Option<crate::couch_dock::CouchDock>,
 }
 
 /// Where the staged field's bytes live.
@@ -329,6 +330,7 @@ impl Presenter {
             backend: adapter.get_info().backend,
             adapter_info: adapter.get_info(),
             geometry_device,
+            dock: None,
             staged: Staged::Host,
             device,
             queue,
@@ -446,6 +448,43 @@ impl Presenter {
         if let SurfaceAccess::Nonblocking(worker) = &self.surface {
             worker.set_occluded(occluded);
         }
+    }
+
+    pub(crate) fn set_dock(&mut self, dock: crate::couch_dock::CouchDock) {
+        self.dock = Some(dock);
+    }
+
+    pub(crate) fn dock_mut(&mut self) -> Option<&mut crate::couch_dock::CouchDock> {
+        self.dock.as_mut()
+    }
+
+    /// See [`crate::couch_dock::CouchDock::game_area`].
+    pub(crate) fn game_area(
+        &self,
+        surface: (u32, u32),
+        shape: crate::video_config::FrameShape,
+    ) -> Option<fn64_ui::couch::ViewportRect> {
+        self.dock.as_ref()?.game_area(surface, shape)
+    }
+
+    /// Run one Couch Drawer frame. The next presentation paints it.
+    pub(crate) fn run_dock(
+        &mut self,
+        size: (u32, u32),
+        scale: f32,
+        host: &crate::couch_dock::DockHost<'_>,
+    ) -> (Vec<fn64_ui::couch::CouchCommand>, bool) {
+        let Some(dock) = self.dock.as_mut() else {
+            return (Vec::new(), false);
+        };
+        dock.run(
+            &self.device,
+            &self.queue,
+            self.surface_format,
+            size,
+            scale,
+            host,
+        )
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -710,6 +749,9 @@ impl Presenter {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 encode(&mut encoder, &view, &self.device, &self.queue);
+                if let Some(dock) = self.dock.as_mut() {
+                    dock.encode(&self.device, &self.queue, &mut encoder, &view);
+                }
                 self.queue.submit(std::iter::once(encoder.finish()));
                 self.queue.present(surface_texture);
                 if matches!(self.staged, Staged::PendingCopy(_)) {
@@ -717,6 +759,9 @@ impl Presenter {
                 }
             },
         )?;
+        if let Some(dock) = self.dock.as_mut() {
+            dock.finish();
+        }
         if reconfigure {
             self.configure_surface();
         }

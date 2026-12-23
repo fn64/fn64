@@ -7,6 +7,7 @@ use super::protocol::{
     video_key, EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo,
     Stage, UiState, VideoKey,
 };
+use crate::couch_dock::{CouchDock, DockHost};
 use crate::emulation_session::{EmulationSession, SessionEvent};
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
 use crate::gamepad::Gamepads;
@@ -15,6 +16,8 @@ use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
+use crate::video_config::RenderResolution;
+use fn64_ui::couch::{CouchCommand, GameAspect, InternalResolution};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -65,6 +68,7 @@ pub(super) struct WindowApp {
     staged_render_scale: u32,
     staged_heartbeat_due: bool,
     staged_visualizer_state: Option<ControllerVisualizerState>,
+    save_chip: String,
     hud_line: Option<String>,
     started: bool,
     sent_ui: Option<UiState>,
@@ -127,6 +131,7 @@ impl WindowApp {
             staged_render_scale: 1,
             staged_heartbeat_due: false,
             staged_visualizer_state: None,
+            save_chip: ready.save_chip,
             hud_line: None,
             started: false,
             sent_ui: None,
@@ -414,6 +419,11 @@ impl WindowApp {
             return;
         };
         let fresh = self.pending.take();
+        if fresh.is_some() {
+            if let Some(dock) = presenter.dock_mut() {
+                dock.count_frame();
+            }
+        }
         let mut record = None;
         if let Some(frame) = fresh {
             record = Some(frame.record);
@@ -435,6 +445,10 @@ impl WindowApp {
             return;
         };
         let overlay_open_before = self.overlay.open;
+        self.run_dock(event_loop);
+        if event_loop.exiting() {
+            return;
+        }
         let input_visualizer = self
             .video
             .input_overlay_visible()
@@ -577,6 +591,114 @@ impl WindowApp {
         }
     }
 
+    /// Run the Couch Drawer for this presentation and act on what it reports.
+    fn run_dock(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
+            return;
+        };
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let Some(dock) = presenter.dock_mut() else {
+            return;
+        };
+        dock.set_suspended(self.overlay.open);
+        let (commands, repaint) = presenter.run_dock(
+            (size.width.max(1), size.height.max(1)),
+            scale,
+            &DockHost {
+                video: &self.video,
+                port_mask: self.gamepads.connected_port_mask(),
+                save_chip: Some(&self.save_chip),
+            },
+        );
+        if repaint {
+            window.request_redraw();
+        }
+        for command in commands {
+            self.apply_couch_command(event_loop, command);
+        }
+    }
+
+    fn couch_note(&mut self, text: &str) {
+        if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+            dock.note(text);
+        }
+    }
+
+    fn apply_couch_command(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
+        match command {
+            CouchCommand::RomDropped(path) => {
+                #[cfg(not(fn64_game_linked))]
+                self.switch_rom(event_loop, path);
+                #[cfg(fn64_game_linked)]
+                let _ = (event_loop, path);
+                return;
+            }
+            CouchCommand::SendChat(text) => {
+                if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+                    dock.chat(text);
+                }
+            }
+            CouchCommand::SetDrawerOpen(_) => self.invalidate_present_cache(),
+            CouchCommand::SetResolution(resolution) => {
+                let resolution = match resolution {
+                    InternalResolution::Original => RenderResolution::Native,
+                    InternalResolution::Double => RenderResolution::Double,
+                    InternalResolution::Quadruple => RenderResolution::Quadruple,
+                };
+                match crate::widescreen::profile_id() {
+                    Some(id) if self.video.geometry_control.is_some() => {
+                        self.video.set_game_resolution(id, resolution);
+                        self.video.save();
+                        self.invalidate_present_cache();
+                    }
+                    _ => self.couch_note(
+                        "Internal resolution needs a title profile; this ROM renders at its original size.",
+                    ),
+                }
+            }
+            CouchCommand::SetAspect(aspect) => {
+                if crate::widescreen::profile_id().is_some() {
+                    self.couch_note("This title's camera is set in settings (F1).");
+                } else {
+                    self.video.zoom_fill = aspect == GameAspect::SixteenNine;
+                    self.video.save();
+                    self.invalidate_present_cache();
+                }
+            }
+            CouchCommand::SetFilter(filter) => {
+                crate::couch_dock::apply_filter(&mut self.video, filter);
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetVsync(_) => {
+                self.couch_note("V-Sync stays on in this build.");
+            }
+            CouchCommand::CopyRoomLink
+            | CouchCommand::InvitePort { .. }
+            | CouchCommand::HostOnline { .. }
+            | CouchCommand::JoinRoom { .. } => {
+                self.couch_note("Online rooms are not available yet.");
+            }
+            CouchCommand::AddTexturePackDialog
+            | CouchCommand::TexturePackDropped(_)
+            | CouchCommand::SetTexturePack { .. } => {
+                self.couch_note("Texture packs are not available from the drawer yet.");
+            }
+            CouchCommand::SetEngineMode(_) | CouchCommand::ExportStandaloneApp => {
+                self.couch_note("Native export is not available yet.");
+            }
+            // Mute state lives in the dock (there is no voice chat to mute);
+            // the rest are home-view commands.
+            CouchCommand::SetMuted(_)
+            | CouchCommand::SetDeafened(_)
+            | CouchCommand::SetPushToTalk(_)
+            | CouchCommand::OpenRomDialog
+            | CouchCommand::Play { .. } => return,
+        }
+        self.request_redraw_if_visible();
+    }
+
     /// Save the game viewport with the physical size and filter used in this window.
     fn save_screenshot(&mut self) {
         use crate::screenshot::CaptureError;
@@ -605,12 +727,11 @@ impl WindowApp {
             let renderer = self
                 .frame_presenter
                 .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
-            let shot = renderer.screenshot(
-                presenter,
-                (size.width, size.height),
-                &self.video,
-                host.as_deref(),
-            )?;
+            let surface = (size.width, size.height);
+            let shown = presenter
+                .game_area(surface, self.video.frame_shape())
+                .map_or(surface, |area| (area.width, area.height));
+            let shot = renderer.screenshot(presenter, shown, &self.video, host.as_deref())?;
             let path = crate::screenshot::capture(
                 dir,
                 &file,
@@ -650,6 +771,13 @@ impl WindowApp {
                 let (n, d) = aspect.ratio();
                 height * f64::from(n) / f64::from(d)
             }
+        };
+        let docked = cfg!(all(fn64_runtime_rom, not(fn64_game_linked))) && !self.census_armed;
+        // 16:9, so a 4:3 frame and the open drawer fill the window exactly.
+        let (width, height) = if docked {
+            (1280.0, 720.0)
+        } else {
+            (width, height)
         };
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
@@ -719,6 +847,9 @@ impl WindowApp {
                         return;
                     }
                 }
+                if docked {
+                    px.set_dock(CouchDock::new());
+                }
                 self.presenter = Some(px);
                 self.frame_presenter = Some(frame_presenter);
                 if self.overlay.before_game && !self.surface_occluded {
@@ -748,6 +879,32 @@ impl WindowApp {
                 && !matches!(event, WindowEvent::RedrawRequested)
             {
                 window.request_redraw();
+            }
+        }
+        // The drawer sees input first: Tab toggles it, and keys typed into
+        // its chat must not drive the game or close the app.
+        if let (Some(window), Some(dock)) = (
+            &self.window,
+            self.presenter.as_mut().and_then(Presenter::dock_mut),
+        ) {
+            let consumed = dock.on_window_event(&event, window.scale_factor() as f32);
+            if (dock.visible() || consumed)
+                && matches!(
+                    event,
+                    WindowEvent::CursorMoved { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::HoveredFile(_)
+                        | WindowEvent::HoveredFileCancelled
+                        | WindowEvent::DroppedFile(_)
+                )
+            {
+                window.request_redraw();
+            }
+            // With a drawer, drops arrive as its `RomDropped` command.
+            if consumed || matches!(event, WindowEvent::DroppedFile(_)) {
+                return;
             }
         }
         match event {

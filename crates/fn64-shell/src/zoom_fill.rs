@@ -33,6 +33,24 @@ pub fn presentation_viewport_for_video(
     )
 }
 
+/// [`presentation_viewport_for_video`] inside `area`, or across the whole
+/// surface when no drawer boxes the game.
+pub fn docked_viewport(
+    surface_size: (u32, u32),
+    area: Option<fn64_ui::couch::ViewportRect>,
+    source_size: (u32, u32),
+    video: &VideoConfig,
+) -> PresentationViewport {
+    let Some(area) = area else {
+        return presentation_viewport_for_video(surface_size, source_size, video);
+    };
+    let mut viewport =
+        presentation_viewport_for_video((area.width, area.height), source_size, video);
+    viewport.x += area.x;
+    viewport.y += area.y;
+    viewport
+}
+
 pub struct FramePresenter {
     chain: fn64_render_wgpu::PostProcessChain,
     source_size: (u32, u32),
@@ -163,7 +181,8 @@ impl FramePresenter {
     ) -> Result<PresentOutcome, PresentError> {
         presenter.set_hdr_mode(video.effective_hdr().presentation());
         self.refresh_texture(presenter);
-        let viewport = presentation_viewport_for_video(surface_size, self.source_size, video);
+        let area = presenter.game_area(surface_size, video.frame_shape());
+        let viewport = docked_viewport(surface_size, area, self.source_size, video);
         let config = video.post_process_config();
         let output_encoding = presenter.output_encoding();
         presenter.render_with(|encoder, target, _device, _queue| {

@@ -102,6 +102,9 @@ fn linked_capture_dir(knobs: &cli::Knobs) -> Option<&std::path::Path> {
 
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod controller_replay;
+/// The in-game Couch Drawer docked beside the game frame.
+#[allow(dead_code)]
+mod couch_dock;
 /// Content-free UI demo: the real presentation path driven by a synthetic
 /// RDRAM field, so a checkout with no game content can still open the window.
 #[cfg(not(fn64_game_linked))]
@@ -180,6 +183,9 @@ mod rich_presence;
 mod rom_drop;
 #[allow(dead_code)]
 mod rom_linker;
+/// Recent and discovered ROMs for the home view.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod rom_shelf;
 /// Where a ROM's save file lives: pure path derivation, split from the I/O
 /// that opens it.
 #[allow(dead_code)]
@@ -320,7 +326,7 @@ fn main() {
             fn64_abi::install_crash_panic_hook();
             game::run(&knobs);
         } else {
-            rom_drop::run();
+            rom_drop::run(knobs.profile_paths());
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -786,6 +792,7 @@ mod game {
     /// [`window::WindowApp`].
     struct Shell {
         identity: crate::game_identity::GameIdentity,
+        save_chip: fn64_boot_harness::CartridgeSaveChip,
         title_settings: Option<crate::title::TitleSettingsState>,
         flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
         /// Presentation-only wgpu geometry/texture-pack control handle (present
@@ -1989,6 +1996,7 @@ mod game {
             };
 
             let shell = BootedShell::new(Shell {
+                save_chip,
                 controller_replay,
                 netplay,
                 in_flight_field: None,
@@ -3860,6 +3868,7 @@ mod game {
             let profile_paths = knobs.profile_paths();
             ReadyInfo {
                 title: self.identity.display_title().to_owned(),
+                save_chip: format!("{:?}", self.save_chip),
                 icon_rgba: self.identity.icon_rgba(crate::app_identity::ICON_SIZE),
                 video: self.video.clone(),
                 audio: self.audio.clone(),
@@ -4456,6 +4465,12 @@ mod game {
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         };
+        #[cfg(not(fn64_game_linked))]
+        if let Some(rom) = &effective_knobs.rom {
+            if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
+                eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
+            }
+        }
         let mut app = WindowApp::new(session, ready, effective_knobs.settings);
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Err(e) = event_loop.run_app(&mut app) {

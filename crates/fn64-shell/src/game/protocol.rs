@@ -8,6 +8,8 @@ use std::time::Instant;
 /// Boot results the window needs before it can open.
 pub(super) struct ReadyInfo {
     pub title: String,
+    /// The booted cartridge's save device, for the Couch Drawer.
+    pub save_chip: String,
     pub icon_rgba: Vec<u8>,
     pub video: VideoConfig,
     /// Loaded host audio presentation preferences (single load from boot, with

@@ -421,8 +421,9 @@ impl Overlay {
                 target_height.max(1),
             ));
         }
-        let viewport = crate::zoom_fill::presentation_viewport_for_video(
+        let viewport = crate::zoom_fill::docked_viewport(
             (width, height),
+            presenter.game_area((width, height), video.frame_shape()),
             frame_presenter.source_size(),
             video,
         );
@@ -1000,7 +1001,7 @@ fn hdr_mode_from_ui(mode: fn64_ui::HdrMode) -> HdrMode {
     }
 }
 
-fn frame_rate_to_ui(target: FrameRateTarget) -> fn64_ui::FrameRateTarget {
+pub(crate) fn frame_rate_to_ui(target: FrameRateTarget) -> fn64_ui::FrameRateTarget {
     match target {
         FrameRateTarget::Native => fn64_ui::FrameRateTarget::Native,
         FrameRateTarget::Hz30 => fn64_ui::FrameRateTarget::Hz30,

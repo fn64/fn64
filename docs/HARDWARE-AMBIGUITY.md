@@ -717,7 +717,7 @@ that path.
   measured SP exit banks, retaining the separate 6105/7105 RSP handoff.
   Unmeasured images retain their existing boot state. The k10 probe flag
   `--diag-ipl3-stage2` now reports the default installation.
-  See `Ipl3Build::stage2`, `Ipl3Build::sp_exit` and `tools/corpus-reel/src/boot.rs`.
+  See `Ipl3Build::stage2`, `Ipl3Build::sp_exit` and `crates/fn64-session/src/start.rs`.
 - **Sources:** local observations of each build's IPL3 bytes in the corpus
   (docs/CLEAN-ROOM.md, measured ROM observations). Each build copies ROM
   `[start, end)` from SP DMEM to KSEG1 RDRAM and jumps there: 6101

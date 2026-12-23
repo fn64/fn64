@@ -1,6 +1,7 @@
 //! The window an unlinked build opens when no ROM was given.
 //!
-//! It shows `fn64-ui`'s [`Library`] and boots whatever ROM is dropped on it.
+//! It shows `fn64-ui`'s Couch Console ([`CouchUi::run_home`]) and boots a ROM
+//! dropped on it, picked in the file dialog, or played from the shelf.
 //! `fn64-abi` state and winit's event loop are both once-per-process, so
 //! booting is a [`crate::relaunch`] with `--rom <path>`, exactly like the ROM
 //! linker. The file is vetted here first, on a worker thread, so a file that
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fn64_ui::winit_input::WinitInputTranslator;
-use fn64_ui::{Library, LibraryCommand, LibrarySnapshot};
+use fn64_ui::couch::{
+    CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, CouchUi, PortOccupant,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -21,8 +23,8 @@ use winit::window::{Window, WindowId};
 
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
-
-const DROP_PROMPT: &str = "Drop a .z64, .n64 or .v64 ROM on this window to play it.";
+use crate::profile_paths::ProfilePaths;
+use crate::rom_shelf::ShelfRom;
 
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(32);
@@ -43,12 +45,40 @@ enum Outcome {
     Failed(String),
 }
 
-struct Vetted(Result<PathBuf, String>);
+enum Wake {
+    Vetted(Result<PathBuf, String>),
+    /// The file dialog closed; `None` is a cancel.
+    Picked(Result<Option<PathBuf>, String>),
+}
+
+/// The platform's own file dialog, run off the event loop.
+fn pick_rom() -> Result<Option<PathBuf>, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("No file dialog on this platform: drop a ROM on the window.".to_owned());
+    }
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose file with prompt \"Choose a Nintendo 64 ROM\")",
+        ])
+        .output()
+        .map_err(|error| format!("cannot open the file dialog: {error}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "the chosen path is not UTF-8: drop the file instead".to_owned())?;
+    let path = path.trim_end_matches('\n');
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
 
 struct RomDropApp {
-    proxy: EventLoopProxy<Vetted>,
-    library: Library,
-    input: WinitInputTranslator,
+    proxy: EventLoopProxy<Wake>,
+    couch: CouchUi,
+    shelf: Vec<ShelfRom>,
+    shelf_ids: Vec<String>,
+    status: Option<String>,
+    picking: bool,
     gamepads: Gamepads,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
@@ -74,6 +104,7 @@ impl RomDropApp {
             return;
         }
         self.error = None;
+        self.status = None;
         self.vetting = Some(format!("Checking {}…", path.display()));
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
@@ -84,11 +115,53 @@ impl RomDropApp {
                 let result = std::panic::catch_unwind(|| vet_rom(&path))
                     .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())));
                 // A closed loop has nobody left to tell.
-                let _ = proxy.send_event(Vetted(result));
+                let _ = proxy.send_event(Wake::Vetted(result));
             });
         if let Err(error) = spawned {
             self.vetting = None;
             self.error = Some(format!("cannot start the ROM check: {error}"));
+        }
+        self.request_redraw();
+    }
+
+    fn open_dialog(&mut self) {
+        if self.picking {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("fn64-rom-pick".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Wake::Picked(pick_rom()));
+            });
+        match spawned {
+            Ok(_) => self.picking = true,
+            Err(error) => self.error = Some(format!("cannot open the file dialog: {error}")),
+        }
+    }
+
+    fn apply(&mut self, command: CouchCommand) {
+        match command {
+            CouchCommand::RomDropped(path) => self.vet(path),
+            CouchCommand::Play { id } => {
+                let path = id
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| self.shelf.get(index))
+                    .map(|rom| rom.path.clone());
+                if let Some(path) = path {
+                    self.vet(path);
+                }
+            }
+            CouchCommand::OpenRomDialog => self.open_dialog(),
+            CouchCommand::HostOnline { .. }
+            | CouchCommand::JoinRoom { .. }
+            | CouchCommand::CopyRoomLink
+            | CouchCommand::InvitePort { .. } => {
+                self.status = Some("Online play is not available yet.".to_owned());
+            }
+            // In-game drawer commands.
+            _ => return,
         }
         self.request_redraw();
     }
@@ -99,38 +172,66 @@ impl RomDropApp {
         };
         let size = window.inner_size();
         let extent = (size.width.max(1), size.height.max(1));
-        let snapshot = LibrarySnapshot {
-            status: Some(self.vetting.as_deref().unwrap_or(DROP_PROMPT)),
+        let controller = self.gamepads.active_name();
+        let mask = self.gamepads.connected_port_mask();
+        let names = ["You", "Player 2", "Player 3", "Player 4"];
+        let games: Vec<CouchGame<'_>> = self
+            .shelf
+            .iter()
+            .zip(&self.shelf_ids)
+            .map(|(rom, id)| CouchGame {
+                id,
+                title: &rom.title,
+                detail: Some(rom.detail),
+                content_hash: "",
+            })
+            .collect();
+        let snapshot = CouchHomeSnapshot {
+            games: &games,
+            ports: std::array::from_fn(|port| {
+                if mask & (1 << port) == 0 {
+                    CouchPort::default()
+                } else {
+                    CouchPort {
+                        occupant: PortOccupant::Local,
+                        name: names[port],
+                        ready: true,
+                        ..CouchPort::default()
+                    }
+                }
+            }),
+            controller: controller.as_deref(),
+            room: None,
+            status: self.vetting.as_deref().or(self.status.as_deref()),
             error: self.error.as_deref(),
-            ..Default::default()
         };
         let frame = self
-            .library
-            .run_frame(extent, window.scale_factor() as f32, &snapshot);
+            .couch
+            .run_home(extent, window.scale_factor() as f32, &snapshot);
         if frame.needs_immediate_repaint {
             window.request_redraw();
         }
-        let prepared = self.library.prepare_gpu_frame(
+        let prepared = self.couch.prepare_gpu_frame(
             presenter.device(),
             presenter.queue(),
             presenter.surface_texture_format(),
             frame.full_output,
             extent,
         );
-        let library = &mut self.library;
+        let couch = &mut self.couch;
         let rendered = presenter.render_with(|encoder, target, device, queue| {
-            library.encode_gpu_frame(device, queue, encoder, target, &prepared);
+            couch.encode_gpu_frame(device, queue, encoder, target, &prepared);
         });
-        self.library.finish_gpu_frame(prepared);
+        self.couch.finish_gpu_frame(prepared);
         if let Err(error) = rendered {
             self.finish(
                 event_loop,
-                Outcome::Failed(format!("library render failed: {error}")),
+                Outcome::Failed(format!("home render failed: {error}")),
             );
             return;
         }
-        if frame.commands.contains(&LibraryCommand::Quit) {
-            self.finish(event_loop, Outcome::Quit);
+        for command in frame.commands {
+            self.apply(command);
         }
     }
 
@@ -138,8 +239,8 @@ impl RomDropApp {
         let attributes = Window::default_attributes()
             .with_title("fn64")
             .with_window_icon(Some(crate::app_identity::window_icon()))
-            .with_inner_size(LogicalSize::new(960.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 340.0));
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 480.0));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -148,17 +249,15 @@ impl RomDropApp {
         crate::app_identity::install_platform_application_icon();
         let presenter = Presenter::new(Arc::clone(&window), 320, 240)
             .map_err(|error| format!("cannot create the presentation surface: {error}"))?;
-        self.library
-            .prepare_wgpu(presenter.device(), presenter.surface_texture_format());
         window.request_redraw();
-        println!("[fn64-shell] no ROM given -- {DROP_PROMPT}");
+        println!("[fn64-shell] no ROM given -- drop a .z64, .n64 or .v64 ROM on the window");
         self.window = Some(window);
         self.presenter = Some(presenter);
         Ok(())
     }
 }
 
-impl ApplicationHandler<Vetted> for RomDropApp {
+impl ApplicationHandler<Wake> for RomDropApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             if let Err(error) = self.open_window(event_loop) {
@@ -167,13 +266,22 @@ impl ApplicationHandler<Vetted> for RomDropApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, Vetted(result): Vetted) {
-        self.vetting = None;
-        match result {
-            Ok(path) => self.finish(event_loop, Outcome::Boot(path)),
-            Err(error) => {
-                eprintln!("[fn64-shell] dropped file rejected: {error}");
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
+        match wake {
+            Wake::Vetted(Ok(path)) => self.finish(event_loop, Outcome::Boot(path)),
+            Wake::Vetted(Err(error)) => {
+                eprintln!("[fn64-shell] ROM rejected: {error}");
+                self.vetting = None;
                 self.error = Some(error);
+                self.request_redraw();
+            }
+            Wake::Picked(picked) => {
+                self.picking = false;
+                match picked {
+                    Ok(Some(path)) => self.vet(path),
+                    Ok(None) => {}
+                    Err(error) => self.error = Some(error),
+                }
                 self.request_redraw();
             }
         }
@@ -181,17 +289,7 @@ impl ApplicationHandler<Vetted> for RomDropApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested
-            | WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key: PhysicalKey::Code(KeyCode::Escape),
-                        state: ElementState::Pressed,
-                        ..
-                    },
-                ..
-            } => self.finish(event_loop, Outcome::Quit),
-            WindowEvent::DroppedFile(path) => self.vet(path),
+            WindowEvent::CloseRequested => self.finish(event_loop, Outcome::Quit),
             WindowEvent::Resized(size) => {
                 if let Some(presenter) = &mut self.presenter {
                     presenter.resize_surface(size.width.max(1), size.height.max(1));
@@ -201,15 +299,25 @@ impl ApplicationHandler<Vetted> for RomDropApp {
             WindowEvent::RedrawRequested => self.paint(event_loop),
             other => {
                 let Some(window) = &self.window else { return };
-                let mut events = Vec::new();
-                self.input
-                    .translate(&other, window.scale_factor() as f32, true, &mut events);
-                if !events.is_empty() {
-                    for event in events {
-                        self.library.push_event(event);
+                let consumed = self
+                    .couch
+                    .on_window_event(&other, window.scale_factor() as f32);
+                let escape = matches!(
+                    other,
+                    WindowEvent::KeyboardInput {
+                        event: KeyEvent {
+                            physical_key: PhysicalKey::Code(KeyCode::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                        ..
                     }
-                    window.request_redraw();
+                );
+                if escape && !consumed {
+                    self.finish(event_loop, Outcome::Quit);
+                    return;
                 }
+                window.request_redraw();
             }
         }
     }
@@ -218,7 +326,7 @@ impl ApplicationHandler<Vetted> for RomDropApp {
         self.gamepads.poll();
         let mut consumed = false;
         for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
-            consumed |= self.library.handle_gamepad_nav(event);
+            consumed |= self.couch.handle_gamepad_nav(event);
         }
         if consumed {
             self.request_redraw();
@@ -228,14 +336,19 @@ impl ApplicationHandler<Vetted> for RomDropApp {
 }
 
 /// Run the window, then relaunch into the chosen ROM or exit the process.
-pub fn run() -> ! {
-    let event_loop = EventLoop::<Vetted>::with_user_event()
+pub fn run(paths: ProfilePaths) -> ! {
+    let shelf = crate::rom_shelf::discover(&paths);
+    let shelf_ids = (0..shelf.len()).map(|index| index.to_string()).collect();
+    let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
     let mut app = RomDropApp {
         proxy: event_loop.create_proxy(),
-        library: Library::new(),
-        input: WinitInputTranslator::new(),
+        couch: CouchUi::new(),
+        shelf,
+        shelf_ids,
+        status: None,
+        picking: false,
         gamepads: Gamepads::new(),
         window: None,
         presenter: None,

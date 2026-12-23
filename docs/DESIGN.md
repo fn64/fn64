@@ -1001,9 +1001,15 @@ own kernel is a single host thread whose idle loop never yields, so a field
 steps the guest until its clock crosses a VI interrupt
 (`pump_guest_kernel_field`) instead of jumping to the edge and draining. With
 no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
-view and accepts a dropped file. ABI state and the event loop are
-once-per-process, so a drop, there or on a running game, is vetted and then
-relaunches the process with `--rom`. The save chip is a guess unless
+view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
+`roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS),
+and drag and drop. ABI state and the event loop are once-per-process, so a
+choice, there or a drop on a running game, is vetted and then relaunches the
+process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
+takes the right quarter of the window and the frame is fitted into the rest;
+opening the settings overlay hides it. Chat is a local echo, and the drawer
+says so for online play, texture packs, export and V-Sync, none of which it
+drives. The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write
 and a file of another device's size is refused.
 
