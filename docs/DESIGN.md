@@ -1896,6 +1896,15 @@ each entry translates the first word live, the other words share its page, and
 a delay slot on the next page is translated and compared every time. Debug
 builds repeat the full checks and assert that they agree.
 
+The catalog holds at most 131,072 units. It grows with every distinct word
+sequence and with every address a slice resumes at inside a block, so a long
+session fills it even when its code never changes. Admitting a unit to a full
+catalog evicts every unit first, together with its proofs. Bank, identity,
+decoding and stalls are functions of the live words, so a unit admitted again is
+the same unit. A refused admission evicts nothing. Unit ids are reused after an
+eviction, so telemetry finds its aggregate by identity and uses the id only as a
+hint. A session that never fills the catalog never evicts.
+
 Per-block execution telemetry is off unless the session calls
 `set_dynamic_mapped_execution_telemetry_enabled`; reading it while it is off
 panics.
@@ -3380,8 +3389,8 @@ scheduler's own contract.
 The dynamic catalog runner also batches a self-branch whose delay slot is
 `ADDIU r,r,1` or `DADDIU r,r,1` (`r` not `$zero`), under the same stopping
 rule. The count is guest-visible, so the bytes alone are not enough: a longer
-block can end in the loop and take the last catalog slot, and the standalone
-pair is then refused before it counts again. A batch needs a slice that both
+block can end in the loop, and the standalone pair is then refused before it
+counts again if a static program reserves its bank. A batch needs a slice that both
 started and ended at the pair's own content-derived bank, which means one
 whole yield, resolve, dispatch round trip already ran singly. It also needs an
 `AdmittedCounterLoop`, which only

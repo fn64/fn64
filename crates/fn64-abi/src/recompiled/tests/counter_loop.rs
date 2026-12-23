@@ -407,21 +407,25 @@ fn longer_block(delay: u32) -> [(u32, u32); 3] {
     ]
 }
 
+/// The longer block and the pair evict each other, and the slab index each
+/// one's telemetry was recorded under is reused by the other.
 #[test]
-fn a_full_catalog_invents_no_increment() {
+fn a_full_catalog_runs_and_counts_like_a_roomy_one() {
     for delay in [ADDIU_T0, DADDIU_T0] {
-        let guest = Guest::boot(&longer_block(delay), LOOP_PC - 4, 0, 4096);
-        guest.limit_catalog(1);
-        let (last, message) = run_to_trap(&guest);
-        assert!(message.contains("bounded capacity of 1 units"), "{message}");
-        assert_eq!(last.cpu.gprs[T0], 1, "the longer block's own delay slot");
-        assert_eq!(
-            last.at,
-            1 + 3 + u64::from(2 * fn64_cpu_runtime::cpi::ICACHE_MISS_CYCLES)
-        );
-        let evidence = copy_dynamic_mapped_execution_telemetry_v1();
-        assert_eq!(evidence.aggregates.len(), 1);
-        assert_eq!(evidence.aggregates[0].charged_instructions, 3);
+        for budget in [SINGLY, 3, 4096] {
+            let run = |capacity| {
+                let guest = Guest::boot(&longer_block(delay), LOOP_PC - 4, 0, budget);
+                guest.limit_catalog(capacity);
+                guest.arm_timer(1001, 777);
+                let trace = guest.trace_until(20_001);
+                (trace, copy_dynamic_mapped_execution_telemetry_v1())
+            };
+            let (roomy, roomy_evidence) = run(8);
+            let (full, full_evidence) = run(1);
+            assert_eq!(full, roomy);
+            assert_eq!(full_evidence, roomy_evidence);
+            assert_eq!(full_evidence.aggregates.len(), 2);
+        }
     }
 }
 
@@ -461,38 +465,26 @@ fn a_longer_block_batches_only_after_the_pair_has_run_on_its_own() {
 
 #[test]
 fn a_changed_pair_does_not_batch_until_it_is_admitted_again() {
-    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
-    guest.step_until_batched();
-    for delay in [DADDIU_T0, ADDIU_T0] {
-        guest.put(LOOP_PC + 4, delay);
-        let before = guest.t0();
-        assert_eq!(
-            guest.step().cpu.gprs[T0],
-            before + 1,
-            "{delay:#010x} is new here"
-        );
+    for capacity in [8, 1] {
+        let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+        guest.limit_catalog(capacity);
         guest.step_until_batched();
+        for delay in [DADDIU_T0, ADDIU_T0] {
+            guest.put(LOOP_PC + 4, delay);
+            let before = guest.t0();
+            assert_eq!(
+                guest.step().cpu.gprs[T0],
+                before + 1,
+                "{delay:#010x} is new here"
+            );
+            guest.step_until_batched();
+        }
+        guest.put(LOOP_PC + 4, 0x2508_0002); // addiu $t0,$t0,2
+        for _ in 0..5 {
+            let before = guest.t0();
+            assert_eq!(guest.step().cpu.gprs[T0], before + 2);
+        }
     }
-    guest.put(LOOP_PC + 4, 0x2508_0002); // addiu $t0,$t0,2
-    for _ in 0..5 {
-        let before = guest.t0();
-        assert_eq!(guest.step().cpu.gprs[T0], before + 2);
-    }
-}
-
-#[test]
-fn a_changed_pair_refused_by_a_full_catalog_invents_no_increment() {
-    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
-    guest.limit_catalog(1);
-    guest.step_until_batched();
-    let before = guest.checkpoint();
-    guest.put(LOOP_PC + 4, DADDIU_T0);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        guest.step();
-    }));
-    let message = panic_message(result);
-    assert!(message.contains("bounded capacity of 1 units"), "{message}");
-    assert_eq!(guest.t0(), before.cpu.gprs[T0]);
 }
 
 #[test]

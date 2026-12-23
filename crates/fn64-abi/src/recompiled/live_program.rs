@@ -1693,7 +1693,7 @@ impl CanonicalLiveBlockProgramV1 {
         attempted_entry: ExecutionKey,
         run: &fn64_cpu_runtime::DynamicMappedFastRunV1,
     ) {
-        self.record_dynamic_execution_slot(
+        self.record_dynamic_unit_execution(
             run.unit_id as usize,
             attempted_entry,
             run.identity,
@@ -1713,7 +1713,7 @@ impl CanonicalLiveBlockProgramV1 {
         let Some(unit_index) = run.unit_index else {
             return;
         };
-        self.record_dynamic_execution_slot(
+        self.record_dynamic_unit_execution(
             unit_index.as_usize(),
             attempted_entry,
             run.identity,
@@ -1732,7 +1732,7 @@ impl CanonicalLiveBlockProgramV1 {
         spin: &fn64_cpu_runtime::idle_spin::AdmittedCounterLoop,
         iterations: std::num::NonZeroU32,
     ) {
-        self.record_dynamic_execution_slot(
+        self.record_dynamic_unit_execution(
             spin.unit_index().as_usize(),
             spin.entry(),
             spin.identity(),
@@ -1752,22 +1752,10 @@ impl CanonicalLiveBlockProgramV1 {
         attempted_entry: ExecutionKey,
         run: &fn64_cpu_runtime::DynamicMappedRunV1,
     ) {
-        let slot = {
-            let mut aggregates = self.dynamic_execution_aggregates.borrow_mut();
-            if let Some(&existing) = aggregates.test_slots_by_identity.get(&run.identity) {
-                existing
-            } else {
-                let next_slot = aggregates.by_unit_id.len();
-                if aggregates.count < DYNAMIC_EXECUTION_AGGREGATE_CAPACITY {
-                    aggregates
-                        .test_slots_by_identity
-                        .insert(run.identity, next_slot);
-                }
-                next_slot
-            }
-        };
-        self.record_dynamic_execution_slot(
-            slot,
+        // An owned run carries no unit id; identity alone must find its slot.
+        const NO_UNIT_ID: usize = 0;
+        self.record_dynamic_unit_execution(
+            NO_UNIT_ID,
             attempted_entry,
             run.identity,
             run.entry,
@@ -1778,9 +1766,9 @@ impl CanonicalLiveBlockProgramV1 {
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]
-    fn record_dynamic_execution_slot(
+    fn record_dynamic_unit_execution(
         &self,
-        slot: usize,
+        unit_id: usize,
         attempted_entry: ExecutionKey,
         identity: fn64_cpu_runtime::DynamicMappedUnitIdentityV1,
         admitted_entry: ExecutionKey,
@@ -1805,8 +1793,11 @@ impl CanonicalLiveBlockProgramV1 {
             .as_ref()
             .and_then(|state| state.borrow().entries.last().map(|entry| entry.sequence));
         let mut aggregates = self.dynamic_execution_aggregates.borrow_mut();
-        if slot >= aggregates.by_unit_id.len() || aggregates.by_unit_id[slot].is_none() {
-            if aggregates.count >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY {
+        let known = aggregates.find(unit_id, identity);
+        let slot = if let Some(slot) = known {
+            slot
+        } else {
+            if aggregates.aggregates.len() >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY {
                 self.dynamic_dropped_identity_activations.set(
                     self.dynamic_dropped_identity_activations
                         .get()
@@ -1829,10 +1820,7 @@ impl CanonicalLiveBlockProgramV1 {
                 }
                 return;
             }
-            if slot >= aggregates.by_unit_id.len() {
-                aggregates.by_unit_id.resize(slot + 1, None);
-            }
-            aggregates.by_unit_id[slot] = Some(DynamicMappedExecutionAggregateV1 {
+            let aggregate = DynamicMappedExecutionAggregateV1 {
                 identity,
                 admitted_entry,
                 instructions: instructions.clone().collect(),
@@ -1843,16 +1831,10 @@ impl CanonicalLiveBlockProgramV1 {
                 first_mutation_sequence: mutation_sequence,
                 last_mutation_sequence: mutation_sequence,
                 last_exit: block_run.exit,
-            });
-            aggregates.count += 1;
-        }
-        let aggregate = aggregates.by_unit_id[slot]
-            .as_mut()
-            .expect("dynamic execution aggregate slot populated");
-        debug_assert_eq!(
-            aggregate.identity, identity,
-            "dynamic unit_id changed its content-bound identity"
-        );
+            };
+            aggregates.insert(unit_id, aggregate)
+        };
+        let aggregate = &mut aggregates.aggregates[slot];
         assert_eq!(
             aggregate.admitted_entry.bank, admitted_entry.bank,
             "dynamic identity changed its content-derived bank"

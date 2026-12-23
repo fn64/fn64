@@ -481,14 +481,16 @@ mod admitted_counter_loop_tests {
         let mut bench = Bench::new(B_SELF, ADDIU_T0, 1);
         let longer = bench.run(SOURCE, LOOP_PC - 4, |_| false).unwrap();
         assert_eq!(longer.pc, GuestPc::new(LOOP_PC));
-        assert_eq!(bench.catalog.admitted_len(), 1, "it took the last slot");
+        assert_eq!(bench.catalog.admitted_len(), 1, "it took the only slot");
         assert_eq!(bench.witness(longer), None);
         assert_eq!(bench.catalog.admitted_len(), 1, "asking admits nothing");
-        assert_eq!(
-            bench.run(longer.bank, LOOP_PC, |_| false),
-            Err(DynamicMappedErrorV1::CatalogCapacityExceeded { capacity: 1 })
-        );
         assert_eq!(bench.ctx.r(T0), 1, "only the longer block's own increment");
+
+        let pair = bench.run(longer.bank, LOOP_PC, |_| false).unwrap();
+        assert_eq!(bench.ctx.r(T0), 2);
+        assert!(bench.witness(pair).is_some());
+        bench.run(SOURCE, LOOP_PC - 4, |_| false).unwrap();
+        assert_eq!(bench.witness(pair), None, "the longer block evicted it");
     }
 
     #[test]

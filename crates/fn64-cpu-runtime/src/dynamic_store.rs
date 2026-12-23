@@ -128,7 +128,8 @@ const fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Strongly-typed dense slab index into a [`DynamicUnitStore`].
+/// Strongly-typed dense slab index into a [`DynamicUnitStore`]. It names a
+/// block only until the store is next cleared, then another block may hold it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnitIndex(u32);
 
@@ -266,6 +267,10 @@ pub trait DynamicUnitStore {
         terminator: BlockTerminatorKind,
     ) -> Option<UnitIndex>;
 
+    /// Forgets every block and everything proven about it, keeping the
+    /// allocations. Every [`UnitIndex`] issued before is void.
+    fn clear(&mut self);
+
     /// Number of stored basic blocks.
     fn len(&self) -> usize;
 
@@ -399,6 +404,29 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
         self.l2_by_key.insert(key, index);
         self.l1_by_pa0[instrs[0].pa.l1_slot()] = Some(index);
         Some(index)
+    }
+
+    fn clear(&mut self) {
+        // Destructured so a new field cannot be left holding a dead index.
+        let Self {
+            instr_slab,
+            stall_slab,
+            span_slab,
+            line_slab,
+            headers,
+            validations,
+            l1_by_pa0,
+            l2_by_key,
+            capacity: _,
+        } = self;
+        instr_slab.clear();
+        stall_slab.clear();
+        span_slab.clear();
+        line_slab.clear();
+        headers.clear();
+        validations.clear();
+        l1_by_pa0.fill(None);
+        l2_by_key.clear();
     }
 
     fn len(&self) -> usize {

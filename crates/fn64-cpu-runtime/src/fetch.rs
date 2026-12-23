@@ -434,12 +434,6 @@ impl DynamicMappedBlockViewV1<'_> {
 pub enum DynamicMappedErrorV1 {
     #[error("dynamic mapped execution has zero semantic identity")]
     ZeroSemanticsIdentity,
-    #[error(
-        "dynamic mapped identity catalog reached its bounded capacity of {capacity} units"
-    )]
-    CatalogCapacityExceeded {
-        capacity: usize,
-    },
     #[error("{fault} after {attempted_instructions} attempted instruction fetch(es)")]
     Fetch {
         fault: CpuFault,
@@ -490,6 +484,12 @@ struct AdmittedDynamicUnit {
 /// catalog caches pre-decoded units and their content-bound identities keyed on
 /// live `(pa, word)` tuples so repeated executions and A→B→A reuse verify live
 /// words without re-running SHA-256 or MIPS decoding.
+///
+/// The catalog is a cache: admitting a unit when it is full first evicts every
+/// unit. Guest results do not depend on it, because bank, identity, decoding
+/// and stalls are all functions of the live words and are derived again on
+/// re-admission. Eviction depends only on the sequence of activations, so a
+/// repeated run evicts at the same points.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub struct DynamicMappedUnitCatalogV1 {
     semantics_identity: [u8; 32],
@@ -499,10 +499,12 @@ pub struct DynamicMappedUnitCatalogV1 {
     l2_by_key: HashMap<RawDynamicUnitKey, u32>,
     block_store: SlabDynamicUnitStore,
     capacity: NonZeroUsize,
+    evictions: u64,
 }
 
 /// Prevent a self-modifying workload from growing host memory without bound.
-/// Saturation is loud so a caller cannot mistake a partial run for closure.
+/// Rewritten code is not the only source of growth: every address a slice
+/// resumes at inside a block admits that block's suffix as a unit of its own.
 ///
 /// Gated with the `impl` below that is its only consumer: ungated, a default
 /// build compiles a constant with no user and warns.
@@ -549,6 +551,7 @@ impl DynamicMappedUnitCatalogV1 {
             l2_by_key: HashMap::new(),
             block_store: SlabDynamicUnitStore::new(capacity),
             capacity,
+            evictions: 0,
         })
     }
 
@@ -574,7 +577,8 @@ impl DynamicMappedUnitCatalogV1 {
     }
 
     /// [`Self::activate_and_run`] returning a stack-only [`DynamicMappedFastRunV1`]
-    /// with the unit's dense catalog id and zero per-turn heap allocation.
+    /// with the unit's dense catalog id and zero per-turn heap allocation. The
+    /// id is reused after an eviction.
     pub fn activate_and_run_fast(
         &mut self,
         attempted_entry: ExecutionKey,
@@ -1202,18 +1206,12 @@ impl DynamicMappedUnitCatalogV1 {
             }
         }
 
-        // Atomic admission: verify slab capacity BEFORE mutating `identities_by_bank`.
-        if self.block_store.len() >= self.block_store.capacity() {
-            return Err(DynamicMappedErrorV1::CatalogCapacityExceeded {
-                capacity: self.capacity.get(),
-            });
-        }
         let identity = block_key.into_unit_identity();
         let (bank, newly_admitted) = self.admit_identity(identity, reserved_by_static_program)?;
         let unit_index = self
             .block_store
             .insert(block_key, bank, identity, &decoded[..len], terminator)
-            .expect("slab capacity was pre-checked before admit_identity");
+            .expect("admit_identity left room for one block");
         let disposition = if newly_admitted {
             AdmissionDisposition::NewlyAdmitted
         } else {
@@ -1300,6 +1298,37 @@ impl DynamicMappedUnitCatalogV1 {
         Ok((unit_id, newly_admitted))
     }
 
+    /// Whether one more unit of either kind might not fit. The two lanes share
+    /// `identities_by_bank` but store units separately.
+    fn is_full(&self) -> bool {
+        let capacity = self.capacity.get();
+        self.identities_by_bank.len() >= capacity
+            || self.units.len() >= capacity
+            || self.block_store.len() >= capacity
+    }
+
+    fn evict_all(&mut self) {
+        // Destructured so a new field cannot be left holding a dead unit id.
+        let Self {
+            semantics_identity: _,
+            identities_by_bank,
+            units,
+            l1_by_pa0,
+            l2_by_key,
+            block_store,
+            capacity: _,
+            evictions,
+        } = self;
+        identities_by_bank.clear();
+        units.clear();
+        l1_by_pa0.fill(u32::MAX);
+        l2_by_key.clear();
+        block_store.clear();
+        *evictions += 1;
+    }
+
+    /// Admit `identity` and leave room to store one unit of either kind, which
+    /// may evict every other unit. A refusal evicts nothing.
     fn admit_identity(
         &mut self,
         identity: DynamicMappedUnitIdentityV1,
@@ -1316,13 +1345,10 @@ impl DynamicMappedUnitCatalogV1 {
                 reserved_by_static_program: reserved,
             });
         }
-        if registered_identity.is_none() && self.identities_by_bank.len() >= self.capacity.get() {
-            return Err(DynamicMappedErrorV1::CatalogCapacityExceeded {
-                capacity: self.capacity.get(),
-            });
+        if self.is_full() {
+            self.evict_all();
         }
-        let newly_admitted = registered_identity.is_none();
-        self.identities_by_bank.insert(bank, identity);
+        let newly_admitted = self.identities_by_bank.insert(bank, identity).is_none();
         Ok((bank, newly_admitted))
     }
 
@@ -1330,7 +1356,7 @@ impl DynamicMappedUnitCatalogV1 {
     /// exact two-instruction unit under `at.bank` for the live words.
     ///
     /// Read-only, so it cannot admit the pair it asks about: a pair reached
-    /// only through the tail of a longer block, refused for capacity or a bank
+    /// only through the tail of a longer block, evicted, refused for a bank
     /// collision, or whose words or mapping have changed yields `None`, and
     /// its next iteration takes the ordinary admission path.
     pub fn admitted_counter_loop(
@@ -1388,16 +1414,23 @@ impl DynamicMappedUnitCatalogV1 {
         })
     }
 
+    /// The identity `bank` projects, while a unit of it is resident.
     pub fn identity_for_bank(&self, bank: BankId) -> Option<DynamicMappedUnitIdentityV1> {
         self.identities_by_bank.get(&bank).copied()
     }
 
+    /// How many identities are resident. Falls when the catalog evicts.
     pub fn admitted_len(&self) -> usize {
         self.identities_by_bank.len()
     }
 
     pub const fn capacity(&self) -> usize {
         self.capacity.get()
+    }
+
+    /// How many times a full catalog has evicted its units.
+    pub const fn evictions(&self) -> u64 {
+        self.evictions
     }
 }
 
@@ -2307,42 +2340,168 @@ mod dynamic_mapped_tests {
         assert_eq!(colliding_catalog.admitted_len(), 0);
     }
 
-    #[test]
-    fn dynamic_identity_catalog_capacity_is_loud_and_does_not_grow() {
-        let mut bytes = vec![0; 0x100];
-        put_word(&mut bytes, 0x40, 0x2442_0001);
-        put_word(&mut bytes, 0x44, 0x2463_0001);
-        let mut mem = Rdram::new(&mut bytes);
-        let mut ctx = RecompContext::new();
-        let mut catalog =
-            DynamicMappedUnitCatalogV1::new_with_capacity(SEMANTICS, NonZeroUsize::new(1).unwrap())
-                .unwrap();
+    /// Every word sequence is `[ori $t1,$t1,1; addiu $v0,$zero,imm; jr ra; nop]`,
+    /// so a stale or misindexed unit shows up as a wrong `$v0`.
+    fn put_generation(mem: &mut Rdram<'_>, physical: u32, imm: u32) {
+        let base = 0xffff_ffff_8000_0000 | u64::from(physical);
+        for (offset, word) in [0x3529_0001, 0x2402_0000 | imm, 0x03e0_0008, 0]
+            .into_iter()
+            .enumerate()
+        {
+            mem.store_w(base + 4 * offset as u64, word);
+        }
+    }
 
-        catalog
-            .activate_and_run(
-                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0040)),
-                InstructionBudget::new(2).unwrap(),
-                &mut ctx,
-                &mut mem,
-                |_| false,
+    #[test]
+    fn a_saturated_catalog_replays_exactly_like_an_unsaturated_one() {
+        const CAPACITY: usize = 5;
+        let replay = |capacity: usize| {
+            crate::cpi::reset_icache();
+            crate::take_mmio_stall_cycles();
+            let mut bytes = vec![0; 0x4000];
+            let mut mem = Rdram::new(&mut bytes);
+            let mut ctx = RecompContext::new();
+            ctx.set_r(31, 0xffff_ffff_8000_2000);
+            let mut catalog = DynamicMappedUnitCatalogV1::new_with_capacity(
+                SEMANTICS,
+                NonZeroUsize::new(capacity).unwrap(),
             )
             .unwrap();
-        let error = catalog
-            .activate_and_run(
-                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0044)),
-                InstructionBudget::new(2).unwrap(),
-                &mut ctx,
-                &mut mem,
-                |_| false,
-            )
-            .unwrap_err();
+            let mut trace = Vec::new();
+            // Two pages, three generations each, revisited: every eviction is
+            // followed by a return to words the catalog has seen before.
+            for step in 0..240u32 {
+                let physical = 0x2000 + 0x1000 * (step % 2);
+                let imm = 1 + step / 2 % 3;
+                if step % 4 < 2 {
+                    put_generation(&mut mem, physical, imm);
+                }
+                let expected = mem.load_w(0xffff_ffff_8000_0004 | u64::from(physical)) & 0xffff;
+                for (alias, pc) in [(0x8000_0000, 0), (0xa000_0000, 0), (0x8000_0000, 4)] {
+                    ctx.set_r(2, 0);
+                    let entry =
+                        ExecutionKey::new(ATTEMPT_BANK, GuestPc::new((alias | physical) + pc));
+                    let budget = InstructionBudget::new(16).unwrap();
+                    // Repeat, so the second run may use the first one's proof.
+                    for _ in 0..2 {
+                        let view = catalog
+                            .activate_and_run_basic_block_view_at_revision(
+                                entry,
+                                budget,
+                                &mut ctx,
+                                &mut mem,
+                                StaticCatalogRevision::new(0),
+                                |_| false,
+                                |_| false,
+                            )
+                            .unwrap();
+                        trace.push((
+                            view.entry,
+                            view.identity,
+                            view.instruction_identities().collect::<Vec<_>>(),
+                            view.run,
+                            ctx.evidence_snapshot_v1(),
+                            crate::take_mmio_stall_cycles(),
+                        ));
+                        assert_eq!(ctx.r_u32(2), expected as u32);
+                    }
+                    let unit = catalog
+                        .activate_and_run(entry, budget, &mut ctx, &mut mem, |_| false)
+                        .unwrap();
+                    trace.push((
+                        unit.entry,
+                        unit.identity,
+                        unit.instructions,
+                        unit.run,
+                        ctx.evidence_snapshot_v1(),
+                        crate::take_mmio_stall_cycles(),
+                    ));
+                    assert!(catalog.admitted_len() <= capacity);
+                    assert!(catalog.units.len() <= capacity);
+                    assert!(catalog.block_store.len() <= capacity);
+                }
+            }
+            (trace, bytes, catalog.evictions())
+        };
 
-        assert_eq!(
-            error,
-            DynamicMappedErrorV1::CatalogCapacityExceeded { capacity: 1 }
-        );
+        let (unsaturated, unsaturated_memory, none) = replay(1024);
+        assert_eq!(none, 0);
+        for capacity in [1, 2, CAPACITY] {
+            let (saturated, memory, evictions) = replay(capacity);
+            assert!(evictions > 10, "capacity {capacity}: {evictions}");
+            assert!(saturated == unsaturated, "capacity {capacity}");
+            assert_eq!(memory, unsaturated_memory);
+        }
+    }
+
+    #[test]
+    fn a_refused_admission_does_not_evict() {
+        let mut bytes = vec![0; 0x4000];
+        let mut mem = Rdram::new(&mut bytes);
+        put_generation(&mut mem, 0x2000, 1);
+        put_generation(&mut mem, 0x3000, 2);
+        let mut ctx = RecompContext::new();
+        let mut catalog =
+            DynamicMappedUnitCatalogV1::new_with_capacity(SEMANTICS, NonZeroUsize::MIN).unwrap();
+        let mut run = |pc: u32, reserved: bool| {
+            let bank = catalog
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc)),
+                    InstructionBudget::new(16).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    |_| false,
+                    |_| reserved,
+                )
+                .map(|run| run.entry.bank);
+            (bank, catalog.evictions())
+        };
+        let (first, _) = run(0x8000_2000, false);
+        let (refused, evictions) = run(0x8000_3000, true);
+        assert!(matches!(
+            refused,
+            Err(DynamicMappedErrorV1::BankCollision { .. })
+        ));
+        assert_eq!(evictions, 0);
         assert_eq!(catalog.admitted_len(), 1);
-        assert_eq!(catalog.capacity(), 1);
+        assert!(catalog.identity_for_bank(first.unwrap()).is_some());
+    }
+
+    /// A long session of code rewriting at the shipped capacity.
+    #[test]
+    fn a_rewritten_block_runs_past_the_default_capacity() {
+        let mut bytes = vec![0; 0x4000];
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let capacity = catalog.capacity() as u32;
+        let mut run = |generation: u32| {
+            let physical = 0x2000 + 0x100 * (generation >> 15);
+            let imm = generation & 0x7fff;
+            put_generation(&mut mem, physical, imm);
+            let view = catalog
+                .activate_and_run_basic_block_view_at_revision(
+                    ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0000 | physical)),
+                    InstructionBudget::new(16).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    StaticCatalogRevision::new(0),
+                    |_| false,
+                    |_| false,
+                )
+                .unwrap_or_else(|error| panic!("generation {generation}: {error}"));
+            let ran = (view.entry, view.identity, view.run);
+            assert_eq!(ctx.r_u32(2), imm, "generation {generation}");
+            (ran, catalog.admitted_len(), catalog.evictions())
+        };
+        let (first, _, _) = run(0);
+        for generation in 1..capacity {
+            run(generation);
+        }
+        assert_eq!(run(0), (first, capacity as usize, 0));
+        assert_eq!(run(capacity).1, 1);
+        assert_eq!(run(0), (first, 2, 1), "re-admission is content-exact");
+        assert_eq!(run(0), (first, 2, 1));
     }
 
     #[test]

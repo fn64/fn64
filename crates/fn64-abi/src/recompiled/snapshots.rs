@@ -802,14 +802,11 @@ pub fn copy_dynamic_mapped_execution_telemetry_v1() -> DynamicMappedExecutionTel
         let state = state.borrow();
         (state.journal_root_sha256, state.entries.len() as u64)
     });
-    let mut aggregates: Vec<DynamicMappedExecutionAggregateV1> = live
+    let mut aggregates = live
         .dynamic_execution_aggregates
         .borrow()
-        .by_unit_id
-        .iter()
-        .flatten()
-        .cloned()
-        .collect();
+        .aggregates
+        .clone();
     aggregates.sort_by_key(|aggregate| aggregate.identity);
     DynamicMappedExecutionTelemetryV1 {
         resolver_install_sha256: resolver_install_definition_sha256(&live.install),

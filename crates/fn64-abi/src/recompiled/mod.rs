@@ -443,10 +443,45 @@ pub(super) struct LiveBlockProgram {
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[derive(Default)]
 struct DynamicExecutionAggregatesV1 {
-    by_unit_id: Vec<Option<DynamicMappedExecutionAggregateV1>>,
-    count: usize,
-    #[cfg(test)]
-    test_slots_by_identity: BTreeMap<fn64_cpu_runtime::DynamicMappedUnitIdentityV1, usize>,
+    aggregates: Vec<DynamicMappedExecutionAggregateV1>,
+    slot_by_identity:
+        std::collections::HashMap<fn64_cpu_runtime::DynamicMappedUnitIdentityV1, usize>,
+    /// Where each catalog unit id was last found in `aggregates`. Only a hint:
+    /// the catalog gives an evicted unit's id to another identity.
+    slot_by_unit_id: Vec<Option<usize>>,
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+impl DynamicExecutionAggregatesV1 {
+    fn find(
+        &mut self,
+        unit_id: usize,
+        identity: fn64_cpu_runtime::DynamicMappedUnitIdentityV1,
+    ) -> Option<usize> {
+        if let Some(&Some(slot)) = self.slot_by_unit_id.get(unit_id) {
+            if self.aggregates[slot].identity == identity {
+                return Some(slot);
+            }
+        }
+        let slot = *self.slot_by_identity.get(&identity)?;
+        self.remember(unit_id, slot);
+        Some(slot)
+    }
+
+    fn insert(&mut self, unit_id: usize, aggregate: DynamicMappedExecutionAggregateV1) -> usize {
+        let slot = self.aggregates.len();
+        self.slot_by_identity.insert(aggregate.identity, slot);
+        self.aggregates.push(aggregate);
+        self.remember(unit_id, slot);
+        slot
+    }
+
+    fn remember(&mut self, unit_id: usize, slot: usize) {
+        if unit_id >= self.slot_by_unit_id.len() {
+            self.slot_by_unit_id.resize(unit_id + 1, None);
+        }
+        self.slot_by_unit_id[unit_id] = Some(slot);
+    }
 }
 
 /// Immutable canonical install shared by thread 0 and every spawned OSThread.

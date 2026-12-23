@@ -1203,9 +1203,9 @@ fn further_spin_iterations(
 /// [`retire_inert_idle_spin`]'s; this decides whether the next iteration is
 /// certain to repeat this one.
 ///
-/// Exact interleaving closed: a longer block ends in the loop and takes the
-/// last catalog slot, so the standalone pair it yields to is refused (full
-/// catalog, or a reserved bank) and the run stops with one increment. A batch
+/// Exact interleaving closed: a longer block ends in the loop, and the
+/// standalone pair it yields to is refused because a static program reserves
+/// its bank, so the run stops with one increment. A batch
 /// at that first yield would have counted iterations that never ran.
 ///
 /// So the first two turns always run singly. The longer block's yield names
