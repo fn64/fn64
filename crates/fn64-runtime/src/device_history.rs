@@ -69,6 +69,8 @@ pub struct DeviceHistory {
     pub interrupt_edges: VecDeque<InterruptEdge>,
     /// PI transfers whose bytes landed while they wait to start.
     copied_early: VecDeque<(EmulatedInstant, PiDmaRequest)>,
+    /// How many that wait ahead of those lost their time to the bound.
+    early_copies_dropped: u64,
     /// The next [`DeviceTraceKind::PiBytesCommitted`] repeats an early copy.
     repeats_early_copy: bool,
 }
@@ -130,15 +132,28 @@ impl DeviceHistory {
         }
     }
 
-    /// The transfer just started had its bytes copied before. The time stays
-    /// unknown when that copy was not seen.
+    fn copied_before_start(&mut self, at: EmulatedInstant, request: PiDmaRequest) {
+        if self.copied_early.len() == EARLY_COPIES_KEPT {
+            self.early_copies_dropped += 1;
+        }
+        push_bounded(&mut self.copied_early, EARLY_COPIES_KEPT, (at, request));
+    }
+
+    /// The transfer just started had its bytes copied before. They start in
+    /// the order of their copies. The time stays unknown when that copy was
+    /// not seen or its time was dropped.
     fn started_after_copy(&mut self, request: &PiDmaRequest) {
         self.repeats_early_copy = true;
-        // bounded-n: EARLY_COPIES_KEPT
-        let copy = self.copied_early.iter().position(|(_, copied)| copied == request);
-        if let Some((at, _)) = copy.and_then(|index| self.copied_early.remove(index)) {
+        if self.early_copies_dropped > 0 {
+            self.early_copies_dropped -= 1;
+        } else if let Some((at, _)) = self.copied_early.pop_front_if(|(_, copied)| copied == request) {
             self.finish(OperationClass::Pi, at, |op| &mut op.bytes);
         }
+    }
+
+    fn forget_early_copies(&mut self) {
+        self.copied_early.clear();
+        self.early_copies_dropped = 0;
     }
 
     fn note(&mut self, at: EmulatedInstant, kind: DeviceTraceKind) {
@@ -203,12 +218,12 @@ pub(crate) fn note(at: EmulatedInstant, kind: &DeviceTraceKind) {
 
 /// A PI transfer's bytes landed at `at`, before the PI could start it.
 pub(crate) fn note_early_pi_copy(at: EmulatedInstant, request: PiDmaRequest) {
-    with_history(|history| push_bounded(&mut history.copied_early, EARLY_COPIES_KEPT, (at, request)));
+    with_history(|history| history.copied_before_start(at, request));
 }
 
 /// The transfers that were waiting to start never will.
 pub fn forget_early_pi_copies() {
-    with_history(|history| history.copied_early.clear());
+    with_history(DeviceHistory::forget_early_copies);
 }
 
 /// The PI transfer just started is one of those, about to be recorded as
@@ -304,7 +319,7 @@ mod tests {
         };
         let DeviceTraceKind::PiDmaStarted(request) = pi(8) else { unreachable!() };
         let mut history = DeviceHistory::default();
-        push_bounded(&mut history.copied_early, EARLY_COPIES_KEPT, (at(7), request));
+        history.copied_before_start(at(7), request);
         assert_eq!(committed(&mut history, request), Some((at(20), Some(at(7)), Some(at(30)))));
         // Its copy was not seen, so no time is claimed for it.
         assert_eq!(committed(&mut history, request), Some((at(20), None, Some(at(30)))));
@@ -312,5 +327,12 @@ mod tests {
         history.note(at(40), pi(8));
         history.note(at(44), DeviceTraceKind::PiBytesCommitted(request));
         assert_eq!(history.operations(OperationClass::Pi).back().unwrap().bytes, Some(at(44)));
+        // Dropped times count only for the transfers that were waiting then.
+        for _ in 0..=EARLY_COPIES_KEPT {
+            history.copied_before_start(at(50), request);
+        }
+        history.forget_early_copies();
+        history.copied_before_start(at(51), request);
+        assert_eq!(committed(&mut history, request).unwrap().1, Some(at(51)));
     }
 }

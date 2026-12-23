@@ -1244,7 +1244,8 @@ impl Load {
 /// Find what produced `wanted` in the straight line that ends before `end`,
 /// following plain moves. The search stops at a control transfer or its delay
 /// slot, so nothing on the way can have run in another order, except by a
-/// jump into the middle. `in_delay_slot` says `end` itself is one: then the
+/// jump into the middle. It also stops at a conditional move into `wanted`:
+/// whether that moved is not in the words. `in_delay_slot` says `end` itself is one: then the
 /// transfer before it ran first, and writes at most its link register.
 fn definition(
     end: GuestPc,
@@ -1285,6 +1286,9 @@ fn definition(
         let Some(half) = written.iter().position(|&part| part == Some(wanted)) else {
             continue;
         };
+        if is_conditional_move(word) {
+            return None;
+        }
         if let Some(source) = move_source(word) {
             wanted = Part::Gpr(source);
             continue;
@@ -1368,6 +1372,12 @@ fn written_register(word: u32) -> Option<Register> {
         _ => return None,
     };
     (written != Register::Gpr(0)).then_some(written)
+}
+
+/// MOVF MOVT MOVZ MOVN, `.S` or `.D`. The CPU core has no integer ones: they
+/// raise Reserved Instruction.
+const fn is_conditional_move(word: u32) -> bool {
+    word >> 26 == 0x11 && matches!((word >> 21) & 31, 0x10 | 0x11) && matches!(word & 0x3f, 0x11..=0x13)
 }
 
 /// The source of `move rd, rs`: OR, ADDU or DADDU with `$zero`.
@@ -1528,6 +1538,32 @@ mod tests {
                     written.contains(&part),
                     "{word:08x} {part:?} fr={fr}"
                 );
+            }
+        }
+    }
+
+    /// MOVF MOVT MOVZ MOVN leave `fd` alone when their condition fails, which
+    /// the words do not say.
+    #[test]
+    fn a_conditional_move_ends_the_search_for_what_it_may_have_written() {
+        const LDC1_F12_8_A0: u32 = 0xd48c_0008;
+        const LDC1_F2_8_A0: u32 = 0xd482_0008;
+        let low = |index| Part::Fgr { index, high: false };
+        let high = |index| Part::Fgr { index, high: true };
+        // `<move>.<fmt> f12,f14` on condition 0 or `$zero`.
+        for word in [0x4600_7311, 0x4601_7311, 0x4600_7312, 0x4600_7313] {
+            for fr in [false, true] {
+                let single = [0, LDC1_F12_8_A0, LDC1_F2_8_A0, word];
+                assert_eq!(defined(&single, false, low(12), fr), None, "{word:08x} fr={fr}");
+                let double = [0, LDC1_F12_8_A0, LDC1_F2_8_A0, word | 1 << 21];
+                for part in [low(12), high(12)] {
+                    assert_eq!(defined(&double, false, part, fr), None, "{word:08x}.d {part:?} fr={fr}");
+                }
+                // What it cannot write is still found behind it.
+                for words in [single, double] {
+                    assert_eq!(defined(&words, false, low(2), fr), Some((2, Some((4, 8)))));
+                }
+                assert_eq!(defined(&single, false, high(12), fr), Some((1, Some((4, 8)))));
             }
         }
     }

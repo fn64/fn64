@@ -181,16 +181,14 @@ struct Snapshots {
 /// A folder that is empty and only its owner can read, outside every git
 /// checkout, because the files hold guest data. It is resolved once: files
 /// are created relative to the open folder, whatever its path names later.
-pub(super) struct PrivateFolder {
-    #[cfg(unix)]
-    folder: std::fs::File,
-    #[cfg(not(unix))]
-    folder: std::path::PathBuf,
-}
+#[cfg(unix)]
+pub(super) struct PrivateFolder(std::fs::File);
 
+#[cfg(unix)]
 impl PrivateFolder {
     /// The error says what is wrong without naming the folder.
     pub(super) fn open(path: &str) -> Result<Self, String> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let path = std::fs::canonicalize(path).map_err(|error| format!("cannot be opened: {error}"))?;
         if path.ancestors().any(|folder| folder.join(".git").exists()) {
             return Err("is inside a git checkout".to_owned());
@@ -200,47 +198,49 @@ impl PrivateFolder {
         if entries.next().is_some() {
             return Err("is not empty".to_owned());
         }
-        #[cfg(unix)]
-        let folder = {
-            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-            let folder = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&path)
-                .map_err(|error| format!("cannot be opened: {error}"))?;
-            let entry = folder.metadata().map_err(|error| format!("cannot be read: {error}"))?;
-            if entry.permissions().mode() & 0o077 != 0 {
-                return Err("is open to other users; chmod 700 it".to_owned());
-            }
-            folder
-        };
-        #[cfg(not(unix))]
-        let folder = path;
-        Ok(Self { folder })
+        let folder = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|error| format!("cannot be opened: {error}"))?;
+        let entry = folder.metadata().map_err(|error| format!("cannot be read: {error}"))?;
+        if entry.permissions().mode() & 0o077 != 0 {
+            return Err("is open to other users; chmod 700 it".to_owned());
+        }
+        Ok(Self(folder))
     }
 
     /// A new file only its owner can read. An existing name is an error, a
     /// link included.
     fn create(&self, name: &str) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::fd::{AsRawFd as _, FromRawFd as _};
-            const OWNER_ONLY: libc::c_uint = 0o600;
-            let name = std::ffi::CString::new(name)?;
-            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            // SAFETY: `name` is NUL-terminated and the folder's descriptor is
-            // open for the whole call.
-            let file = unsafe { libc::openat(self.folder.as_raw_fd(), name.as_ptr(), flags, OWNER_ONLY) };
-            if file < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `openat` just returned this descriptor; nothing else
-            // owns it.
-            unsafe { std::fs::File::from_raw_fd(file) }
-        };
-        #[cfg(not(unix))]
-        let file = std::fs::File::create_new(self.folder.join(name))?;
-        Ok(std::io::BufWriter::new(file))
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        const OWNER_ONLY: libc::c_uint = 0o600;
+        let name = std::ffi::CString::new(name)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is NUL-terminated and the folder's descriptor is
+        // open for the whole call.
+        let file = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags, OWNER_ONLY) };
+        if file < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `openat` just returned this descriptor; nothing else owns it.
+        Ok(std::io::BufWriter::new(unsafe { std::fs::File::from_raw_fd(file) }))
+    }
+}
+
+/// There is none where this crate cannot check who reads a folder and create
+/// files relative to it, so snapshots stay off there.
+#[cfg(not(unix))]
+pub(super) enum PrivateFolder {}
+
+#[cfg(not(unix))]
+impl PrivateFolder {
+    pub(super) fn open(_path: &str) -> Result<Self, String> {
+        Err("cannot be checked for privacy on this system".to_owned())
+    }
+
+    fn create(&self, _name: &str) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+        match *self {}
     }
 }
 
@@ -434,7 +434,7 @@ fn direct_mapped(live: RdramView<'_>, pointer: u32, size: u32) -> Option<u32> {
     let physical = pointer & 0x1fff_ffff;
     (matches!(pointer >> 29, 4 | 5)
         && pointer % 4 == 0
-        && (physical as usize) < live.len().saturating_sub(size as usize))
+        && (physical as usize).checked_add(size as usize).is_some_and(|end| end <= live.len()))
     .then_some(physical)
 }
 
@@ -856,6 +856,8 @@ mod tests {
         let nothing = (0x3f00, 0);
         assert_eq!(wait(0, 0, nothing), Some(("receive", 0x8000_1000, 0, 8)));
         assert_eq!(wait(4, 8, nothing), Some(("send", 0x8000_1000, 8, 8)));
+        // The messages end where RDRAM does.
+        assert_eq!(wait(4, 8, (0x1014, 0x8000_3fe0)), Some(("send", 0x8000_1000, 8, 8)));
         // Behind another thread on the list.
         let mut bytes = vec![0u8; 0x4000];
         let mut live = fn64_runtime::RdramViewMut::from_storage(&mut bytes);
@@ -870,7 +872,7 @@ mod tests {
             (4, 8, (0x1008, 9)),          // more messages than fit
             (4, 8, (0x100c, 8)),          // first message past the end
             (4, 8, (0x1014, 0x0000_3000)), // no pointer to the messages
-            (4, 8, (0x1014, 0x8000_3ff0)), // messages past the end of RDRAM
+            (4, 8, (0x1014, 0x8000_3fe4)), // messages past the end of RDRAM
             (4, 8, (0x1004, 0x8000_2200)), // another thread on the list
         ] {
             assert_eq!(wait(list, valid, change), None, "{list} {valid} {change:x?}");

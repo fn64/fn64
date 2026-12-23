@@ -123,8 +123,9 @@ enable the FPU lazily. The fields are:
   `12.lo` but `ft` from `13.lo`. An odd doubleword operand of FR=0 arithmetic
   has no defined place and prints `undefined`.
 - `<name>.def`: the instruction that produced that register's value, as
-  `<pc>:<word>`. Plain moves are followed. For a delay slot it can be the
-  linking branch or jump before it.
+  `<pc>:<word>`. Plain moves are followed. A conditional move that may have
+  written the register ends the search, and nothing is printed. For a delay
+  slot it can be the linking branch or jump before it.
 - `<name>.mem`: when that instruction is a load whose base register still
   holds the same value, each word it took a wanted byte from, as
   `<physical>:<word now>:<last write>`. The address translates as it did for
@@ -215,7 +216,9 @@ history belong to one timeline. Run without the switches to load.
   readable by its owner alone and be outside every git checkout, because the
   files hold guest data. Otherwise a warning names the reason, no snapshot is
   taken and the run goes on. The folder is resolved once, at boot, and an
-  existing file or link in it is never written. A snapshot is taken at:
+  existing file or link in it is never written. On systems other than Unix the
+  folder cannot be checked, so this switch is always off, with that warning.
+  A snapshot is taken at:
   - each `exc.sample` (`<kind>` is the exception's name), up to 32. This one
     needs the census armed.
   - `stall`: 60 fields in a row in which no RSP task, SI transfer or AI buffer

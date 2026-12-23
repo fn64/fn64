@@ -224,29 +224,44 @@ fn diagnostics_child() {
     lines.iter().for_each(|line| println!("LINE {line}"));
 }
 
+/// Two folders for snapshots, which exist only on Unix.
+fn snapshot_folders() -> Vec<tempfile::TempDir> {
+    #[cfg(not(unix))]
+    return Vec::new();
+    #[cfg(unix)]
+    [(); 2]
+        .map(|()| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let folder = tempfile::tempdir().expect("tempdir");
+            std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only folder");
+            folder
+        })
+        .into()
+}
+
+fn snapshots(folder: &tempfile::TempDir) -> (&str, &str) {
+    ("FN64_EXC_SNAPSHOTS", folder.path().to_str().expect("UTF-8 path"))
+}
+
 /// Their records follow one timeline, so a load has no place in them. Apart
 /// from that refusal the guest cannot tell that any of them is on.
 #[test]
 fn exception_diagnostics_refuse_a_load_and_change_nothing_else() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let folders = [(); 2].map(|()| {
-        let folder = tempfile::tempdir().expect("tempdir");
-        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("owner-only folder");
-        folder
-    });
-    let snapshots = |run: usize| {
-        ("FN64_EXC_SNAPSHOTS", folders[run].path().to_str().expect("UTF-8 path"))
-    };
     let vectors = ("FN64_EXC_VECTOR_WATCH", "1");
     let storm = ("FN64_EXC_STORM_CUTOFF", "1");
     let ram = ("FN64_EXC_RAM_WATCH", "0x0..0x800000");
-    let switches: [&[_]; 6] =
-        [&[], &[vectors], &[ram], &[storm], &[snapshots(0)], &[vectors, ram, storm, snapshots(1)]];
-    let runs = std::thread::scope(|scope| {
-        switches
-            .map(|env| scope.spawn(move || diagnostics_run(env)))
-            .map(|run| run.join().expect("run"))
+    let mut switches =
+        vec![vec![], vec![vectors], vec![ram], vec![storm], vec![vectors, ram, storm]];
+    let folders = snapshot_folders();
+    if let [alone, with_all] = &folders[..] {
+        switches[4].push(snapshots(with_all));
+        switches.push(vec![snapshots(alone)]);
+    }
+    let runs: Vec<_> = std::thread::scope(|scope| {
+        let runs: Vec<_> =
+            switches.iter().map(|env| scope.spawn(move || diagnostics_run(env))).collect();
+        runs.into_iter().map(|run| run.join().expect("run")).collect()
     });
     let (off, on) = runs.split_first().expect("runs");
     assert_eq!(off[0], "loaded");

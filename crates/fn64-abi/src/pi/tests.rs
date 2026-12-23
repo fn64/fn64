@@ -1350,6 +1350,49 @@ fn managed_pi_dma_serializes_concurrent_callers_fifo() {
     assert_eq!(times, [(0, Some(0), Some(5)), (5, Some(0), Some(10))]);
 }
 
+/// More equal requests can wait than the history keeps copy times for. The
+/// ones without a kept time must not take a later one's.
+#[test]
+fn a_queued_pi_transfer_never_takes_the_copy_time_of_an_equal_later_one() {
+    load_rom_with_fixed_pi_latency(vec![0x5a; 0x100], 5);
+    fn64_runtime::device_history::keep(true);
+    let mut rdram = vec![0u8; 0x1000];
+    let cart_handle = install_cart_handle(&mut rdram, 0x800);
+    with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_offset(0x300), 1));
+    let mut request = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+    for (at, word) in [(0x104, 0x8000_0300), (0x108, 0x8000_0400), (0x10c, 0x20), (0x110, 4)] {
+        request.write_u32(RdramAddr::from_offset(at), word);
+    }
+    let mut start = |times: usize| {
+        for _ in 0..times {
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = cart_handle;
+            ctx.r5 = 0x8000_0100;
+            unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+            assert_eq!(ctx.r2, 0);
+        }
+    };
+    start(2);
+    advance_virtual_time(1);
+    start(64);
+    assert_eq!(with_host(|host| host.pending_pi_completions.len()), 66);
+
+    let queue = RdramAddr::from_offset(0x300);
+    let mut times = Vec::new();
+    for deadline in [5, 10, 15] {
+        advance_virtual_time(deadline);
+        let delivered = with_executor(|exec| exec.recv_mesg(99, queue, false));
+        assert_eq!(delivered, fn64_runtime::RecvMesgOutcome::Delivered(0));
+        let history = fn64_runtime::device_history::snapshot().expect("a history");
+        let last = history.operations(fn64_runtime::device_history::OperationClass::Pi).back().copied();
+        times.push(last.map(|op| (op.started.get(), op.bytes.map(|at| at.get()))));
+    }
+    fn64_runtime::device_history::keep(false);
+    with_host(|host| *host = HostState::default());
+    // 65 waited and 64 times were kept: the first one's, 0, is gone.
+    assert_eq!(times, [Some((5, None)), Some((10, Some(1))), Some((15, Some(1)))]);
+}
+
 #[test]
 fn mi_authority_exists_before_cartridge_rom_is_installed() {
     let source = fn64_runtime::InterruptSource::Sp;

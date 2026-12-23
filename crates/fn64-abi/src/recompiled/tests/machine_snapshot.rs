@@ -1,7 +1,9 @@
 use super::exception_forensics::execute;
 use super::guest_exception::{child_output, CHILD};
 use super::*;
+#[cfg(unix)]
 use crate::test_support::marked;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 const BASE: u64 = 0xffff_ffff_8000_0000;
@@ -17,6 +19,7 @@ const QUEUE: u32 = 0x3000;
 /// Full, with AUDIO on its senders' list.
 const FULL_QUEUE: u32 = 0x3040;
 const THREAD_LIST_TAIL: u32 = 0x3080;
+#[cfg(unix)]
 const SWAP_TO: &str = "MACHINE_SNAPSHOT_TEST_SWAP_TO";
 
 /// The fields a libultra dispatcher and this diagnostic read of an `OSThread`.
@@ -183,6 +186,7 @@ fn machine_snapshots_child() {
 }
 
 /// Replaces the snapshot folder by a link to another one, then ends the run.
+#[cfg(unix)]
 #[test]
 fn folder_swap_child() {
     if !crate::diag_env::diag_env_present(CHILD) {
@@ -199,6 +203,7 @@ fn folder_swap_child() {
 
 /// A new folder for one test, in the system's temporary folder: this crate's
 /// own is inside the checkout, which the switch refuses.
+#[cfg(unix)]
 fn folder(name: &str, mode: u32) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let path = std::env::temp_dir().join(format!("fn64-{name}-{}", std::process::id()));
@@ -208,11 +213,13 @@ fn folder(name: &str, mode: u32) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn read(folder: &Path, name: &str) -> String {
     std::fs::read_to_string(folder.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
 /// The rows of `"name":[...]`, which are written one to a line.
+#[cfg(unix)]
 fn rows<'a>(json: &'a str, name: &str) -> Vec<&'a str> {
     let (_, list) = json.split_once(&format!("\n\"{name}\":[")).expect("the list");
     let mut rows: Vec<&str> = list.lines().skip(1).take_while(|line| line.starts_with(' ')).collect();
@@ -221,6 +228,7 @@ fn rows<'a>(json: &'a str, name: &str) -> Vec<&'a str> {
     rows.iter().map(|row| row.trim().trim_end_matches(',')).collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn snapshots_say_what_the_machine_was_doing_and_change_nothing_the_guest_sees() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -311,6 +319,7 @@ fn snapshots_say_what_the_machine_was_doing_and_change_nothing_the_guest_sees() 
 
 /// A folder that will not do turns the snapshots off and says why. The run
 /// goes on, and nothing is written there.
+#[cfg(unix)]
 #[test]
 fn a_snapshot_folder_must_be_private_empty_and_outside_a_checkout() {
     let open = folder("snapshots-open", 0o755);
@@ -339,6 +348,7 @@ fn a_snapshot_folder_must_be_private_empty_and_outside_a_checkout() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn snapshots_stay_in_the_folder_that_was_checked() {
     let folder = folder("snapshots-swapped", 0o700);
@@ -358,4 +368,19 @@ fn snapshots_stay_in_the_folder_that_was_checked() {
     for folder in [checkout, moved] {
         std::fs::remove_dir_all(folder).unwrap();
     }
+}
+
+/// The folder is one that would do on Unix.
+#[cfg(not(unix))]
+#[test]
+fn snapshots_are_off_where_no_folder_can_be_checked() {
+    let folder = std::env::temp_dir().join(format!("fn64-snapshots-unchecked-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let (_, stderr) = child_output(
+        "machine_snapshot::machine_snapshots_child",
+        &[("FN64_EXC_RAM_WATCH", "0x0..0x800000"), ("FN64_EXC_SNAPSHOTS", folder.to_str().unwrap())],
+    );
+    assert!(stderr.contains("FN64_EXC_SNAPSHOTS is off: its folder cannot be checked for privacy"), "{stderr}");
+    assert!(stderr.contains("[exception-forensics] vector_writes="), "the RAM watch is on: {stderr}");
+    std::fs::remove_dir(folder).expect("still empty");
 }

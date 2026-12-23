@@ -811,20 +811,22 @@ fn operand_sources_child() {
     }
 }
 
+/// The operands and their sources in the sample at `epc`, which sit between
+/// its word and its call context.
+fn sampled_sources(stdout: &str, epc: u32) -> &str {
+    let epc = format!(" epc={epc:08x} ");
+    let sample = stdout
+        .lines()
+        .find(|line| line.contains("ROW exc.sample:") && line.contains(&epc))
+        .unwrap_or_else(|| panic!("no{epc}in {stdout}"));
+    let (_, sources) = sample.split_once(" word=").expect("word");
+    sources.split_once(" word.by=").expect("word.by").0
+}
+
 #[test]
 fn an_operand_source_is_the_instruction_and_memory_that_really_supplied_it() {
     let (stdout, _) = child_output("exception_forensics::operand_sources_child", &[]);
-    let sample = |epc: u32| {
-        let epc = format!(" epc={epc:08x} ");
-        let mut samples = stdout
-            .lines()
-            .filter(|line| line.contains("ROW exc.sample:") && line.contains(&epc));
-        let sample = samples.next().unwrap_or_else(|| panic!("no{epc}in {stdout}"));
-        // The sources sit between the operands and the call context.
-        let (_, sources) = sample.split_once(" word=").expect("word");
-        let (sources, _) = sources.split_once(" word.by=").expect("word.by");
-        sources.to_owned()
-    };
+    let sample = |epc| sampled_sources(&stdout, epc);
     let pc = case_pc;
     let mut wrong = Vec::new();
     for (epc, expected) in [
@@ -895,6 +897,83 @@ fn an_operand_source_is_the_instruction_and_memory_that_really_supplied_it() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `(load f12, move f12 from f2, divide f12 by f14)`, the move on `$zero` or
+/// on a clear FP condition, and whether that moves.
+const CONDITIONAL_MOVES: [(u32, u32, u32, bool); 8] = [
+    (LWC1_F12_16_A0, 0x4600_1311, DIV_S_F4_F12_F14, true), // MOVF.S
+    (LWC1_F12_16_A0, 0x4601_1311, DIV_S_F4_F12_F14, false), // MOVT.S
+    (LWC1_F12_16_A0, 0x4600_1312, DIV_S_F4_F12_F14, true), // MOVZ.S
+    (LWC1_F12_16_A0, 0x4600_1313, DIV_S_F4_F12_F14, false), // MOVN.S
+    (LDC1_F12_16_A0, 0x4620_1311, DIV_D_F4_F12_F14, true), // MOVF.D
+    (LDC1_F12_16_A0, 0x4621_1311, DIV_D_F4_F12_F14, false), // MOVT.D
+    (LDC1_F12_16_A0, 0x4620_1312, DIV_D_F4_F12_F14, true), // MOVZ.D
+    (LDC1_F12_16_A0, 0x4620_1313, DIV_D_F4_F12_F14, false), // MOVN.D
+];
+const LDC1_F12_16_A0: u32 = 0xd48c_0010;
+const CONDITIONAL_MOVE_FR: &str = "EXCEPTION_FORENSICS_TEST_FR";
+
+#[test]
+fn conditional_moves_child() {
+    if !crate::diag_env::diag_env_present(CHILD) {
+        return;
+    }
+    fn64_diag::arm();
+    let mut bytes = vec![0u8; RDRAM_BYTES];
+    poke_words(&mut bytes, &[(0x1010, 0x3fc0_0000), (0x1014, 0x4040_0000)]);
+    let fr = crate::diag_env::diag_env_present(CONDITIONAL_MOVE_FR);
+    for (case, (load, conditional, divide, _)) in CONDITIONAL_MOVES.into_iter().enumerate() {
+        let mut fpu = fpu_context(fr, &[(2, 0x4000_0000_4000_0000)]);
+        fpu.set_r(4, BASE | 0x1000);
+        sample_case(case, &[load, conditional, divide], fpu, &mut bytes);
+    }
+    for entry in fn64_diag::snapshot() {
+        println!("\nROW {}", entry.id);
+    }
+}
+
+/// Which of the two instructions supplied `f12` shows in its value and not in
+/// the words, so neither is named.
+#[test]
+fn an_operand_a_conditional_move_may_have_written_has_no_named_source() {
+    let mut wrong = Vec::new();
+    for env in [&[][..], &[(CONDITIONAL_MOVE_FR, "1")]] {
+        let (stdout, _) = child_output("exception_forensics::conditional_moves_child", env);
+        for (case, (_, word, _, moves)) in CONDITIONAL_MOVES.into_iter().enumerate() {
+            let value = match (word >> 21 & 1 == 1, moves) {
+                (false, true) => ":s=40000000(2.0)",
+                (false, false) => ":s=3fc00000(1.5)",
+                (true, true) => ":d=4000000040000000(",
+                (true, false) => ":d=3fc0000040400000(",
+            };
+            let sources = sampled_sources(&stdout, case_pc(case, 2));
+            if !sources.contains(value) || sources.contains(".def=") || sources.contains(".mem=") {
+                wrong.push(format!("{word:08x} {env:?}: {sources}\n expected {value} and no source"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The integer conditional moves came after MIPS III. They write nothing here,
+/// so the search for a source need not know them.
+#[test]
+fn an_integer_conditional_move_is_a_reserved_instruction() {
+    const RESERVED_INSTRUCTION: u32 = 10;
+    // MOVZ and MOVN a1,a2 on `$zero` and on a2, MOVF and MOVT a1,a2.
+    for word in [0x00c0_280a, 0x00c6_280a, 0x00c0_280b, 0x00c6_280b, 0x00c0_2801, 0x00c1_2801] {
+        let mut bytes = vec![0u8; RDRAM_BYTES];
+        let mut ctx = RsContext::new();
+        ctx.set_r(5, 1);
+        ctx.set_r(6, 2);
+        let run = execute(&[word], &mut ctx, &mut Rdram::new(&mut bytes));
+        let BlockExit::Fault(fault) = run.exit else {
+            panic!("{word:08x}: expected a fault, got {:?}", run.exit);
+        };
+        fault.enter_exception(&mut ctx);
+        assert_eq!((ctx.cop0_cause >> 2 & 31, ctx.r(5)), (RESERVED_INSTRUCTION, 1), "{word:08x}");
+    }
 }
 
 #[test]
