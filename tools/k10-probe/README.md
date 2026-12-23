@@ -99,6 +99,13 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   `field` advances by `max(1, vi delta)` per pump, so `vi` is the continuity
   check. `rdram` is FNV-1a over all of RDRAM. Two runs of one commit match row
   for row; a diff between commits is a behavior change.
+- With both `--field-trace` and `--record`, `dynamic_readmissions` gives one
+  object per trace row. Each counts rejected dynamic L1 candidates for the
+  same physical entry. The category describes why the old block ended.
+  For example, changing its first word can increment `static_entry` even
+  when the static stop is unchanged. Rejections count even if decoding
+  fails. Cold slots and address collisions are excluded. These counters stay
+  out of the trace so cache activity cannot cause a guest-state diff.
 - `--cpu-trace` appends eight digests to every row. They cover the registers a save
   state stores, as each parked guest thread holds them where the row is written, and
   change nothing else in the row or the run:

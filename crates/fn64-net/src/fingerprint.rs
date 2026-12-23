@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 /// same ROM, settings and inputs. Builds no longer compare executable bytes,
 /// so this is the only handshake signal that two engines simulate differently;
 /// a missed bump surfaces later as a digest desync.
-pub const SIMULATION_PROTOCOL_VERSION: u16 = 3;
+pub const SIMULATION_PROTOCOL_VERSION: u16 = 4;
 
 const LAYOUT_VERSION: u8 = 2;
 const HEADER_LEN: usize = 4;
@@ -161,7 +161,7 @@ mod tests {
         let bytes = *identity().fingerprint().as_bytes();
         assert_eq!(
             crate::hex(&bytes),
-            "02030003c86c4a4b3830b7bce003eecb6bc5d351ebde3426ed73306144cf380e"
+            "02040003042ebadecd34269709a8eb7c4b52b52c24e409c6effcd00f7be5ef5e"
         );
     }
 

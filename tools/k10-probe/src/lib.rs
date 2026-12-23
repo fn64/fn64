@@ -559,6 +559,10 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut drain = fn64_boot_harness::GuestDrain::default();
     let mut vi_fields_pumped: u64 = 0;
     let mut last_heartbeat_field: u64 = 0;
+    let mut readmissions = field_trace.as_ref().map(|_| {
+        fn64_cpu_runtime::dynamic_store::take_dynamic_readmissions();
+        Vec::new()
+    });
     let mut frame_hashes = (field_trace.is_some() || replay.is_some()).then(Vec::new);
     let mut pumps: u64 = 0;
     let mut timed_out = false;
@@ -644,6 +648,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             first_gfx_field,
             first_nonuniform_field,
         });
+        if let Some(counts) = &mut readmissions {
+            counts.push(fn64_cpu_runtime::dynamic_store::take_dynamic_readmissions());
+        }
         if let Some(trace) = field_trace.as_mut() {
             write_field_trace_row(
                 trace,
@@ -971,6 +978,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         if let Some(replay) = &replay {
             record["field_cpu_ns"] = serde_json::json!(replay.cpu_ns());
             record["field_replay_sha256"] = serde_json::json!(replay.input_sha256());
+        }
+        if let Some(counts) = readmissions {
+            record["dynamic_readmissions"] = serde_json::json!(counts);
         }
         write_record(file, &record);
     }

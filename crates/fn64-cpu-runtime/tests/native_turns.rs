@@ -340,7 +340,8 @@ fn a_turn_is_never_split_between_the_lanes() {
             &[(0x8000_20fc, ADDU_T1)],
             (9 * LINE_MISS + 1, 14, 1),
         ),
-        // The dynamic lane keeps the 63 instructions of the first pass.
+        // Restoring the consumer discards the first pass's 63-word cut.
+        // The load and its use now share a turn and incur one interlock.
         full(
             7,
             "the word past a cached block patched back",
@@ -349,7 +350,7 @@ fn a_turn_is_never_split_between_the_lanes() {
             &[(0x8000_20fc, J_LIMIT)],
             &[(2, 0x8000_20fc, ADDU_T1)],
             CU1,
-            (9 * LINE_MISS, 14, 1),
+            (9 * LINE_MISS + 1, 14, 1),
         ),
         full(
             8,

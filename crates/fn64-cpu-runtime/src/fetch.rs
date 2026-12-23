@@ -20,9 +20,9 @@ use crate::decode;
 use crate::decoder::Instruction;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::dynamic_store::{
-    AdmissionDisposition, BlockKey64, BlockTerminatorKind, BlockValidation, DecodedDynamicInstr,
-    DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore, StaticAdmission,
-    StaticCatalogRevision, UnitIndex,
+    AdmissionDisposition, BlockEnd, BlockKey64, BlockTerminatorKind, BlockValidation,
+    DecodedDynamicInstr, DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore,
+    StaticAdmission, StaticCatalogRevision, UnitIndex,
 };
 use crate::execution::{
     BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
@@ -905,7 +905,7 @@ impl DynamicMappedUnitCatalogV1 {
         if let Some(cached_idx) = self.block_store.lookup_l1(pa0) {
             // A block's non-delay words and its same-page delay slot share
             // `pa0`'s page, so one page stamp covers every word checked below.
-            let proven = self.block_store.validation(cached_idx);
+            let (proven, end) = self.block_store.validation(cached_idx);
             let admission_proven =
                 current.admission.is_some() && proven.admission == current.admission;
             let words_proven = current.words.is_some() && proven.words == current.words;
@@ -946,6 +946,52 @@ impl DynamicMappedUnitCatalogV1 {
                 // Verify all non-delay physical words in the same page.
                 if check_words && block.instrs[1..non_delay_len].iter().any(word_changed) {
                     return None;
+                }
+                // The excluded branch is on the entry page, but its missing
+                // delay slot can be on another page with a new TLB mapping.
+                let offset = non_delay_len as u32 * 4;
+                let next = entry_va.wrapping_add_bytes(offset);
+                match end {
+                    BlockEnd::StaticEntry => {
+                        if (!admission_proven || cfg!(debug_assertions)) && !stop_before_pc(next) {
+                            assert!(!admission_proven, "static entry lost without a new revision");
+                            return None;
+                        }
+                    }
+                    BlockEnd::ExcludedPair(word) | BlockEnd::MissingDelay(word) => {
+                        if check_words && mem.try_load_physical_w(pa0.get() + offset) != Some(word)
+                        {
+                            assert!(!words_proven, "excluded branch changed without a write epoch");
+                            return None;
+                        }
+                        if matches!(end, BlockEnd::MissingDelay(_))
+                            && snapshot_live_instruction(
+                                ctx,
+                                mem,
+                                attempted_entry.bank,
+                                InstructionFetchSite::delay_slot(next.to_guest_pc()),
+                            )
+                            .is_ok()
+                        {
+                            return None;
+                        }
+                    }
+                    BlockEnd::MissingInstruction => {
+                        if snapshot_live_instruction(
+                            ctx,
+                            mem,
+                            attempted_entry.bank,
+                            InstructionFetchSite::primary(next.to_guest_pc()),
+                        )
+                        .is_ok()
+                        {
+                            return None;
+                        }
+                    }
+                    BlockEnd::IncludedPair
+                    | BlockEnd::Terminator
+                    | BlockEnd::Page
+                    | BlockEnd::Limit => {}
                 }
                 let needs_tlb_delay_check =
                     if block.terminator == BlockTerminatorKind::BranchWithDelaySlot {
@@ -1004,10 +1050,15 @@ impl DynamicMappedUnitCatalogV1 {
                         });
                     }
                     if !(admission_proven && words_proven) {
-                        self.block_store.set_validation(cached_idx, current);
+                        self.block_store.set_validation(cached_idx, current, end);
                     }
                     l1_hit = Some((cached_idx, AdmissionDisposition::Reused));
                 }
+            }
+            if l1_hit.is_none()
+                && self.block_store.get(cached_idx).is_some_and(|b| b.instrs[0].pa == pa0)
+            {
+                end.record_readmission();
             }
         }
 
@@ -1025,7 +1076,10 @@ impl DynamicMappedUnitCatalogV1 {
                     &mut stop_before_pc,
                     &mut reserved_by_static_program,
                 ) {
-                    Ok(admitted) => admitted,
+                    Ok((index, disposition, end)) => {
+                        self.block_store.set_validation(index, current, end);
+                        (index, disposition)
+                    }
                     Err(DynamicMappedErrorV1::Fetch { .. })
                         if primary_instr.has_delay_slot()
                             && !budget
@@ -1113,7 +1167,7 @@ impl DynamicMappedUnitCatalogV1 {
         mem: &Rdram<'_>,
         stop_before_pc: &mut impl FnMut(GuestVAddr) -> bool,
         reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
-    ) -> Result<(UnitIndex, AdmissionDisposition), DynamicMappedErrorV1> {
+    ) -> Result<(UnitIndex, AdmissionDisposition, BlockEnd), DynamicMappedErrorV1> {
         let mut decoded = [DecodedDynamicInstr::new(
             PhysicalWordAddr::try_new(primary.physical_address).unwrap(),
             primary.word,
@@ -1123,9 +1177,7 @@ impl DynamicMappedUnitCatalogV1 {
             [(PhysicalWordAddr::try_new(primary.physical_address).unwrap(), primary.word);
                 MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
         let mut len = 1usize;
-        let mut terminator = BlockTerminatorKind::StraightOnly;
-
-        if decoded[0].instr.has_delay_slot() {
+        let end = if decoded[0].instr.has_delay_slot() {
             let delay = snapshot_live_instruction(
                 ctx,
                 mem,
@@ -1137,16 +1189,24 @@ impl DynamicMappedUnitCatalogV1 {
             decoded[1] = DecodedDynamicInstr::new(delay_pa, delay.word, crate::decode(delay.word));
             key_words[1] = (delay_pa, delay.word);
             len = 2;
-            terminator = BlockTerminatorKind::BranchWithDelaySlot;
-        } else if !decoded[0].instr.terminates_dynamic_basic_block() {
+            BlockEnd::IncludedPair
+        } else if decoded[0].instr.terminates_dynamic_basic_block() {
+            BlockEnd::Terminator
+        } else {
             // Walk straight-line instructions within the same 4 KiB page up to
             // MAX_DYNAMIC_BLOCK_INSTRUCTIONS (reserving room for a trailing
             // 2-instruction branch+delay pair if encountered).
             let mut cur_va = entry_va.wrapping_add_bytes(4);
-            while len < MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+            loop {
+                if len == MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                    break BlockEnd::Limit;
+                }
                 // Never cross a 4 KiB page boundary or swallow a static entry.
-                if cur_va.page_offset() == 0 || stop_before_pc(cur_va) {
-                    break;
+                if cur_va.page_offset() == 0 {
+                    break BlockEnd::Page;
+                }
+                if stop_before_pc(cur_va) {
+                    break BlockEnd::StaticEntry;
                 }
                 let Ok(next_live) = snapshot_live_instruction(
                     ctx,
@@ -1154,7 +1214,7 @@ impl DynamicMappedUnitCatalogV1 {
                     attempted_entry.bank,
                     InstructionFetchSite::primary(cur_va.to_guest_pc()),
                 ) else {
-                    break;
+                    break BlockEnd::MissingInstruction;
                 };
                 let next_pa = PhysicalWordAddr::try_new(next_live.physical_address)
                     .expect("translated instruction PA is word-aligned");
@@ -1162,7 +1222,7 @@ impl DynamicMappedUnitCatalogV1 {
                 if next_instr.has_delay_slot() {
                     // Only include a trailing branch+delay pair if both fit.
                     if len + 2 > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
-                        break;
+                        break BlockEnd::ExcludedPair(next_live.word);
                     }
                     let Ok(delay_live) = snapshot_live_instruction(
                         ctx,
@@ -1170,7 +1230,7 @@ impl DynamicMappedUnitCatalogV1 {
                         attempted_entry.bank,
                         InstructionFetchSite::delay_slot(cur_va.to_guest_pc()),
                     ) else {
-                        break;
+                        break BlockEnd::MissingDelay(next_live.word);
                     };
                     let delay_pa = PhysicalWordAddr::try_new(delay_live.physical_address)
                         .expect("translated delay slot PA is word-aligned");
@@ -1183,18 +1243,22 @@ impl DynamicMappedUnitCatalogV1 {
                     );
                     key_words[len + 1] = (delay_pa, delay_live.word);
                     len += 2;
-                    terminator = BlockTerminatorKind::BranchWithDelaySlot;
-                    break;
+                    break BlockEnd::IncludedPair;
                 }
                 decoded[len] = DecodedDynamicInstr::new(next_pa, next_live.word, next_instr);
                 key_words[len] = (next_pa, next_live.word);
                 len += 1;
                 if next_instr.terminates_dynamic_basic_block() {
-                    break;
+                    break BlockEnd::Terminator;
                 }
                 cur_va = cur_va.wrapping_add_bytes(4);
             }
-        }
+        };
+        let terminator = if end == BlockEnd::IncludedPair {
+            BlockTerminatorKind::BranchWithDelaySlot
+        } else {
+            BlockTerminatorKind::StraightOnly
+        };
 
         let block_key = BlockKey64::from_words(&self.semantics_identity, &key_words[..len]);
         let pa0 = decoded[0].pa;
@@ -1217,7 +1281,7 @@ impl DynamicMappedUnitCatalogV1 {
                         });
                     }
                     self.block_store.promote_l1(pa0, existing_idx);
-                    return Ok((existing_idx, AdmissionDisposition::Reused));
+                    return Ok((existing_idx, AdmissionDisposition::Reused, end));
                 }
             }
         }
@@ -1240,7 +1304,7 @@ impl DynamicMappedUnitCatalogV1 {
         } else {
             AdmissionDisposition::Reused
         };
-        Ok((unit_index, disposition))
+        Ok((unit_index, disposition, end))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3164,6 +3228,126 @@ mod dynamic_mapped_tests {
             )
             .unwrap();
         view.run.instructions
+    }
+
+    #[test]
+    fn revalidate_short_end_without_readmitting_unchanged_prefixes() {
+        use crate::dynamic_store::{take_dynamic_readmissions, DynamicReadmissions};
+        let mut bytes = vec![0; 0x4000];
+        put_word(&mut bytes, 0x20fc, 0x0800_0800);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |revision, stop, mem: &mut Rdram<'_>| {
+            let block = catalog
+                .activate_and_run_basic_block_view_at_revision(
+                    ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                    InstructionBudget::new(64).unwrap(),
+                    &mut ctx,
+                    mem,
+                    StaticCatalogRevision::new(revision),
+                    |va| stop && va.get() == 0x8000_20fc,
+                    |_| false,
+                )
+                .unwrap();
+            block.run.instructions
+        };
+        take_dynamic_readmissions();
+        for revision in [1, 1, 2] {
+            assert_eq!(run(revision, true, &mut mem), 63);
+        }
+        assert_eq!(take_dynamic_readmissions(), DynamicReadmissions::default());
+
+        // Removing the stop leaves the same 63-word key, now dependent on
+        // the excluded branch. L2 reuse must update the end proof as well.
+        for _ in 0..2 {
+            assert_eq!(run(3, false, &mut mem), 63);
+        }
+        mem.store_w(0xffff_ffff_8000_2f00, 7);
+        assert_eq!(run(3, false, &mut mem), 63);
+        mem.store_w(0xffff_ffff_8000_20fc, 0);
+        assert_eq!(run(3, false, &mut mem), 64);
+        assert_eq!(
+            take_dynamic_readmissions(),
+            DynamicReadmissions {
+                static_entry: 1,
+                excluded_pair: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(take_dynamic_readmissions(), DynamicReadmissions::default());
+    }
+
+    #[test]
+    fn unavailable_ends_that_still_hold_are_reused() {
+        use crate::dynamic_store::take_dynamic_readmissions;
+        let mut bytes = vec![0; 0x7ff8];
+        put_word(&mut bytes, 0x2ff8, 0x8fa8_0000); // lw t0, 0(sp)
+        put_word(&mut bytes, 0x2ffc, 0x1100_0001); // beq t0, zero, +1
+        let mut mem = Rdram::new(&mut bytes);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        take_dynamic_readmissions();
+        for i in 0..10 {
+            // The delay page is unmapped. The second block runs out of backing.
+            for (pc, expected) in [(0x2ff8, 1), (0x8000_7ff0, 2)] {
+                let mut ctx = RecompContext::new();
+                ctx.initialize_invalid_tlb_entries();
+                ctx.tlb_entries[0] = TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: 0x2000,
+                    entry_lo0: entry_lo(0x2000, true),
+                    entry_lo1: entry_lo(0, false),
+                };
+                ctx.set_r(29, 0xffff_ffff_8000_1000);
+                if i % 3 == 0 {
+                    crate::note_external_rdram_writer();
+                }
+                assert_eq!(
+                    run_at_revision(&mut catalog, pc, i / 4, None, &mut ctx, &mut mem),
+                    expected
+                );
+            }
+        }
+        assert_eq!(take_dynamic_readmissions(), Default::default());
+    }
+
+    #[test]
+    fn readmissions_exclude_l1_collisions_but_count_same_entry_rejections() {
+        use crate::dynamic_store::{
+            take_dynamic_readmissions, DynamicReadmissions, DYNAMIC_BLOCK_L1_SLOTS,
+        };
+        let a = 0x2000;
+        let b = a + 4 * DYNAMIC_BLOCK_L1_SLOTS as u32;
+        assert_eq!(
+            PhysicalWordAddr::try_new(a).unwrap().l1_slot(),
+            PhysicalWordAddr::try_new(b).unwrap().l1_slot()
+        );
+        let mut bytes = vec![0; b as usize + 16];
+        put_straight_block(&mut bytes, a, 0);
+        put_straight_block(&mut bytes, b, 0);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |pa, mem: &mut Rdram<'_>| {
+            let pc = 0x8000_0000 | pa;
+            assert_eq!(run_at_revision(&mut catalog, pc, 1, None, &mut ctx, mem), 4);
+            ctx.r_u32(2)
+        };
+        take_dynamic_readmissions();
+        for pa in [a, b, a] {
+            assert_eq!(run(pa, &mut mem), 1);
+        }
+        assert_eq!(take_dynamic_readmissions(), DynamicReadmissions::default());
+
+        mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_99);
+        assert_eq!(run(a, &mut mem), 99);
+        assert_eq!(
+            take_dynamic_readmissions(),
+            DynamicReadmissions {
+                included_pair: 1,
+                ..Default::default()
+            }
+        );
     }
 
     const ADDIU_V0_1: u32 = 0x2402_0001;

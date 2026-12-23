@@ -2682,6 +2682,23 @@ Registered live RDRAM has a thread owner, checked on view creation and at
 DMA and nested publication boundaries. Scratch copies can travel to workers.
 This guard does not establish ownership of a subsequent linked turn.
 
+A dynamic cache hit must stop where a fresh decode would (`fetch.rs`).
+The slab key describes only included words. Admission records a separate
+end reason, refreshed even when the same key returns through L2. Included
+pairs, terminating instructions, the 64-word limit and the page boundary
+need no extra check. Static stops use the entry and catalog revision.
+An excluded pair depends on its branch word on the entry page. A failed
+lookahead retries the missing fetch, including live translation of a delay
+slot, and checks that its branch still matches. A changed dependency sends
+the block back through admission before any work is charged. This keeps
+load-use stalls, Count offsets and budget cuts independent of cache history
+across aliases, eviction, save load and undo.
+
+With `--field-trace`, the K10 run record's `dynamic_readmissions` array
+counts rejected same-physical-entry L1 candidates by their previous end
+reason per pump. Cold entries and slot collisions are excluded. These
+diagnostics stay outside the guest trace and simulation state.
+
 Each block program allocates successor links on first use. A link caches the
 runner and artifact for an admitted PC in one immutable bank. The bank ID
 identifies its code generation. Links survive checkpoints, so a short visit

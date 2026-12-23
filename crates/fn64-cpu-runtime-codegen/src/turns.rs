@@ -185,10 +185,9 @@ impl TurnBlock<'_> {
             {
                 return Some((len, false));
             }
-            // Whether the block ends here or takes one more instruction depends
-            // on that instruction: a transfer no longer fits. The turn does not
-            // check a word it does not run, and the dynamic lane keeps running a
-            // cached block of 63 after the word behind it has changed.
+            // Word 64 fits alone, but a transfer and its delay slot do not.
+            // The dynamic lane revalidates the excluded word on a cache hit.
+            // A fixed turn checks only words it runs, so decline this entry.
             if len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
                 return None;
             }

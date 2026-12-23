@@ -222,6 +222,64 @@ pub(crate) struct StaticAdmission {
     pub(crate) revision: StaticCatalogRevision,
 }
 
+/// A slab key covers executed words only. These additional facts explain why
+/// decoding stopped, and can change even when an L2 lookup finds the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockEnd {
+    IncludedPair,
+    Terminator,
+    Limit,
+    Page,
+    StaticEntry,
+    ExcludedPair(u32),
+    MissingInstruction,
+    MissingDelay(u32),
+}
+
+/// Slow admissions after rejecting a cached block for the same physical
+/// entry, by its previous end. Cold slots and L1 collisions are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DynamicReadmissions {
+    pub included_pair: u64,
+    pub terminator: u64,
+    pub limit: u64,
+    pub page: u64,
+    pub static_entry: u64,
+    pub excluded_pair: u64,
+    pub missing_instruction: u64,
+    pub missing_delay: u64,
+}
+
+thread_local! {
+    static READMISSIONS: std::cell::Cell<DynamicReadmissions> = Default::default();
+}
+
+/// Drain this emulation thread's counts since the last sample.
+pub fn take_dynamic_readmissions() -> DynamicReadmissions {
+    READMISSIONS.take()
+}
+
+impl BlockEnd {
+    #[cold]
+    pub(crate) fn record_readmission(self) {
+        READMISSIONS.with(|cell| {
+            let mut counts = cell.get();
+            let counter = match self {
+                Self::IncludedPair => &mut counts.included_pair,
+                Self::Terminator => &mut counts.terminator,
+                Self::Limit => &mut counts.limit,
+                Self::Page => &mut counts.page,
+                Self::StaticEntry => &mut counts.static_entry,
+                Self::ExcludedPair(_) => &mut counts.excluded_pair,
+                Self::MissingInstruction => &mut counts.missing_instruction,
+                Self::MissingDelay(_) => &mut counts.missing_delay,
+            };
+            *counter += 1;
+            cell.set(counts);
+        });
+    }
+}
+
 /// What was last proven about one block, and the state it was proven in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BlockValidation {
@@ -289,7 +347,7 @@ pub struct SlabDynamicUnitStore {
     span_slab: Vec<u8>,
     line_slab: Vec<crate::cpi::ICacheLine>,
     headers: Vec<SlabBlockHeader>,
-    validations: Vec<BlockValidation>,
+    validations: Vec<Option<(BlockValidation, BlockEnd)>>,
     l1_by_pa0: Box<[Option<UnitIndex>; DYNAMIC_BLOCK_L1_SLOTS]>,
     l2_by_key: HashMap<BlockKey64, UnitIndex>,
     capacity: NonZeroUsize,
@@ -314,13 +372,18 @@ impl SlabDynamicUnitStore {
     }
 
     #[inline]
-    pub(crate) fn validation(&self, index: UnitIndex) -> BlockValidation {
-        self.validations[index.as_usize()]
+    pub(crate) fn validation(&self, index: UnitIndex) -> (BlockValidation, BlockEnd) {
+        self.validations[index.as_usize()].expect("admitted block has a decode boundary")
     }
 
     #[inline]
-    pub(crate) fn set_validation(&mut self, index: UnitIndex, validation: BlockValidation) {
-        self.validations[index.as_usize()] = validation;
+    pub(crate) fn set_validation(
+        &mut self,
+        index: UnitIndex,
+        validation: BlockValidation,
+        end: BlockEnd,
+    ) {
+        self.validations[index.as_usize()] = Some((validation, end));
     }
 
     /// Total pre-decoded instructions stored across all basic blocks in the slab.
@@ -396,7 +459,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
             line_offset,
             line_len,
         });
-        self.validations.push(BlockValidation::default());
+        self.validations.push(None);
         self.line_slab.extend(lines);
         self.span_slab.extend(spanned);
         self.l2_by_key.insert(key, index);

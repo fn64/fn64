@@ -1602,3 +1602,6 @@ mod resident_boundary;
 pub(in crate::recompiled) use c_adapter::{
     change_bev_shim, change_fr_shim, no_op_fpr_shim, write_f5_word_shim,
 };
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod cache_history;
