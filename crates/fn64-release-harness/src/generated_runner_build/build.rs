@@ -1116,6 +1116,7 @@ pub(super) fn emitter_source_sha256(workspace: &Path) -> Result<String, Generate
         "src/lib.rs",
         "src/emit/mod.rs",
         "src/emit/ops.rs",
+        "src/turns.rs",
     ] {
         push_bytes(&mut digest, label.as_bytes());
         let source = crate::private_fs::read_regular_stable(
