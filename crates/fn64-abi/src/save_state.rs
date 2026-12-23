@@ -31,7 +31,8 @@ use std::collections::HashMap;
 
 /// Raise when the encoding of any saved owner changes.
 /// Version 2 stores FR=0 pairs in the two halves of the even physical FPR.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3 adds reserved RDP image format tags 5–7.
+pub const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {

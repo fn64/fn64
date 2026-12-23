@@ -977,9 +977,29 @@ pub(crate) mod save_codec {
     state_struct!(SetConvertState { k0, k1, k2, k3, k4, k5 });
     state_struct!(SetKeyRState { width_r, center_r, scale_r });
     state_struct!(SetKeyGbState { width_g, width_b, center_g, scale_g, center_b, scale_b });
-    state_enum!(ImageFormat {
-        0 => Rgba, 1 => Yuv, 2 => ColorIndex, 3 => IntensityAlpha, 4 => Intensity,
-    });
+    impl StateCodec for ImageFormat {
+        fn encode(&self, out: &mut Vec<u8>) {
+            out.push(match self {
+                Self::Rgba => 0,
+                Self::Yuv => 1,
+                Self::ColorIndex => 2,
+                Self::IntensityAlpha => 3,
+                Self::Intensity => 4,
+                Self::Reserved(format) => format.wire_code(),
+            });
+        }
+
+        fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+            // The register masks high bits. A save must reject them.
+            match u8::decode(input)? {
+                tag @ 0..=7 => Ok(Self::from_wire(u32::from(tag))),
+                value => Err(StateDecodeError::InvalidValue {
+                    what: "ImageFormat",
+                    value: u64::from(value),
+                }),
+            }
+        }
+    }
     state_enum!(PixelSize { 0 => Bits4, 1 => Bits8, 2 => Bits16, 3 => Bits32 });
 
     /// Everything [`RdpState`] holds except the host's target height and the

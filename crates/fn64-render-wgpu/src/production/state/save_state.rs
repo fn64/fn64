@@ -90,3 +90,60 @@ impl WgpuBackend {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImageFormat;
+    use fn64_render::ReservedImageFormat;
+    use fn64_runtime::state_codec::StateDecodeError;
+
+    #[test]
+    fn image_save_tags_are_single_bytes_and_reject_high_bits() {
+        use ImageFormat::*;
+        for (tag, format) in [
+            (0, Rgba),
+            (1, Yuv),
+            (2, ColorIndex),
+            (3, IntensityAlpha),
+            (4, Intensity),
+            (5, Reserved(ReservedImageFormat::Format5)),
+            (6, Reserved(ReservedImageFormat::Format6)),
+            (7, Reserved(ReservedImageFormat::Format7)),
+        ] {
+            assert_eq!(encode_state(&format), [tag]);
+            assert_eq!(decode_state::<ImageFormat>(&[tag]), Ok(format));
+        }
+        for tag in 8..=u8::MAX {
+            assert_eq!(
+                decode_state::<ImageFormat>(&[tag]),
+                Err(StateDecodeError::InvalidValue {
+                    what: "ImageFormat",
+                    value: u64::from(tag),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn image_save_reserved_texture_survives_renderer_restore() {
+        use crate::tmem::TextureImage;
+        use fn64_render_ir::{PhysicalAddress, PhysicalMemoryLayout};
+
+        let (mut source, _source_session) = WgpuBackend::try_new().unwrap();
+        let image = TextureImage::from_wire(
+            ImageFormat::Reserved(ReservedImageFormat::Format6),
+            crate::PixelSize::Bits16,
+            16,
+            PhysicalAddress::try_new(0x200).unwrap(),
+            PhysicalMemoryLayout::try_new(0x800000).unwrap(),
+        );
+        source.rdp_state.tmem_mut().set_texture_image(image);
+        let mut ram = vec![0; 0x800000];
+        let saved = source.save_renderer(&mut ram).unwrap();
+        let (mut restored, _restored_session) = WgpuBackend::try_new().unwrap();
+        restored.load_renderer(&saved).unwrap();
+        assert_eq!(restored.rdp_state.tmem().texture_image(), Some(image));
+        assert_eq!(restored.save_renderer(&mut ram).unwrap(), saved);
+    }
+}

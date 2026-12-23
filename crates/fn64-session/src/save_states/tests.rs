@@ -415,23 +415,28 @@ fn a_state_file_opens_only_for_its_own_game() {
 }
 
 #[test]
-fn both_envelopes_reject_the_previous_fr_zero_register_layout() {
+fn both_envelopes_refuse_old_state_formats_without_rewriting_the_slot() {
     let root = tempfile::tempdir().expect("temp dir");
-    let path = root.path().join("old.fn64state");
+    let slots = StateSlots::new(root.path(), ROM);
+    let path = slots.path(StateSlot::One);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     for mut file in [
         encode_file(ROM, b"session"),
         encode_file_with_meta(ROM, &SlotMeta::default(), b"session"),
     ] {
-        file[8..12].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(
-            decode_file_with_meta(ROM, &file),
-            Err(StateFileError::OtherFormat { found: 1 })
-        ));
-        std::fs::write(&path, &file).unwrap();
-        assert!(matches!(
-            read_file_meta(ROM, &path),
-            Err(StateFileError::OtherFormat { found: 1 })
-        ));
+        for version in [1u32, 2] {
+            file[8..12].copy_from_slice(&version.to_le_bytes());
+            std::fs::write(&path, &file).unwrap();
+            assert!(matches!(
+                slots.read(StateSlot::One),
+                Err(StateFileError::OtherFormat { found }) if found == version
+            ));
+            assert!(matches!(
+                read_file_meta(ROM, &path),
+                Err(StateFileError::OtherFormat { found }) if found == version
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+        }
     }
 }
 
