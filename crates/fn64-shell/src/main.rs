@@ -196,7 +196,6 @@ mod rom_shelf;
 /// that opens it.
 #[allow(dead_code)]
 mod save_file;
-#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod save_states;
 #[allow(dead_code)]
