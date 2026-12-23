@@ -228,10 +228,10 @@ mod title;
 mod trip_report;
 #[allow(dead_code)]
 mod video_config;
-#[allow(dead_code)]
-mod zoom_fill;
 #[cfg(windows)]
 mod windows_startup;
+#[allow(dead_code)]
+mod zoom_fill;
 
 /// Tests that start child processes hold this shared; a test that drops a file
 /// lock and takes it again holds it alone. A child forked in between would

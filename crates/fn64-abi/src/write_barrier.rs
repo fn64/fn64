@@ -2063,10 +2063,7 @@ pub mod guard {
         let first: Arc<[(u32, u32)]> = Arc::from([(4, 16)]);
         let second: Arc<[(u32, u32)]> = Arc::from([(8, 20)]);
         bind_shared(a.as_ptr(), a.len(), &first);
-        if !active() {
-            teardown();
-            return;
-        }
+        assert!(active(), "requested native binding is unavailable");
         for (base, len, watched) in [
             (a.as_ptr(), a.len(), &first),
             (a.as_ptr(), a.len(), &second),
@@ -2982,6 +2979,7 @@ mod tests {
     /// leaves the region protected, "the barrier is down" and "the region is
     /// writable" are no longer the same statement, and this is the method that
     /// promises the second one.
+    #[cfg(target_os = "macos")]
     #[test]
     fn force_disarm_leaves_the_region_writable_after_a_clean_boundary() {
         if !requested() {
@@ -3175,6 +3173,7 @@ mod tests {
     /// write-free one -- so the compared set never shrinks below the writable
     /// set. After `HOT_REARM_INTERVAL` boundaries the page goes back to
     /// `PROT_READ` and faults again.
+    #[cfg(target_os = "macos")]
     #[test]
     fn hot_page_promotes_eliminates_faults_stays_reported_and_rearms_after_interval() {
         if !requested() {
@@ -3334,6 +3333,7 @@ mod tests {
 
     /// A promoted hot page that mixes watched code sub-ranges with unwatched
     /// mutable data reports ONLY the watched sub-ranges, never the full page.
+    #[cfg(target_os = "macos")]
     #[test]
     fn promoted_hot_page_reports_only_watched_sub_ranges() {
         if !requested() {

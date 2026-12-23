@@ -77,3 +77,110 @@ fn windows_write_watch_consumes_unions_invalidates_and_rebinds() {
     assert_eq!(guard::dirty_spans(), None);
     guard::teardown();
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod native {
+    use super::*;
+    use fn64_abi::write_barrier::{active_write_tracker, guard, WriteTracker};
+
+    fn armed(len: usize, ranges: &[(u32, u32)]) -> ProcessRdram {
+        let mut ram = ProcessRdram::new(len);
+        assert_eq!(active_write_tracker().mode(), BarrierMode::WriteWatch);
+        guard::bind(ram.as_mut_ptr(), len, ranges);
+        guard::arm_after_proven_clean();
+        assert!(guard::active());
+        assert_eq!(guard::dirty_spans(), Some(vec![]));
+        ram
+    }
+
+    fn diff(live: &[u8], base: &[u8], ranges: &[(u32, u32)]) -> Vec<u32> {
+        ranges
+            .iter()
+            .flat_map(|&(lo, hi)| lo..hi)
+            .filter(|&i| live[i as usize] != base[i as usize])
+            .collect()
+    }
+
+    #[test]
+    fn random_writes_match_the_full_scan() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..60 {
+            let len = 8 * 4096 + (next() % 4096) as usize;
+            let ranges = [
+                (5, 4090),
+                (4096, 4100),
+                (9000, 20481),
+                (len as u32 - 200, len as u32),
+            ];
+            let mut ram = armed(len, &ranges);
+            let mut baseline = ram.to_vec();
+            for step in 0..120 {
+                for _ in 0..next() % 4 {
+                    ram[next() as usize % len] = next() as u8;
+                }
+                let action = next() % 6;
+                match action {
+                    0 => guard::disarm_and_capture(),
+                    1 => guard::invalidate(),
+                    _ => {}
+                }
+                for _ in 0..next() % 3 {
+                    ram[next() as usize % len] = next() as u8;
+                }
+                let spans = guard::dirty_spans();
+                if action == 1 {
+                    assert_eq!(spans, None);
+                } else {
+                    let spans = spans.expect("unexpected scan fallback");
+                    assert_eq!(
+                        diff(&ram, &baseline, &spans),
+                        diff(&ram, &baseline, &ranges),
+                        "case {case}, step {step}"
+                    );
+                }
+                baseline.copy_from_slice(&ram);
+                guard::arm_after_proven_clean();
+                assert!(guard::active());
+            }
+            guard::teardown();
+        }
+    }
+
+    #[test]
+    fn every_page_dirty_including_one_byte_tail() {
+        let len = 4 * 4096 + 1;
+        let mut ram = armed(len, &[(0, len as u32)]);
+        ram.fill(7);
+        assert_eq!(guard::dirty_spans(), Some(vec![(0, len as u32)]));
+        guard::teardown();
+    }
+
+    #[test]
+    fn second_thread_writes_survive_repeated_arms() {
+        let mut ram = armed(8192, &[(0, 8192)]);
+        std::thread::scope(|scope| {
+            let (request, requests) = std::sync::mpsc::sync_channel(0);
+            let (ack, replies) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                for value in requests {
+                    ram[4096] = value;
+                    ack.send(()).unwrap();
+                }
+            });
+            for value in 1..=128 {
+                assert_eq!(guard::dirty_spans(), Some(vec![]));
+                request.send(value).unwrap();
+                replies.recv().unwrap();
+                guard::arm_after_proven_clean();
+                assert_eq!(guard::dirty_spans(), Some(vec![(4096, 8192)]));
+            }
+        });
+        guard::teardown();
+    }
+}

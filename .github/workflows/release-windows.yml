@@ -28,22 +28,31 @@ jobs:
       - name: Check all Windows targets
         run: cargo check --locked --workspace --all-targets --target $env:TARGET
       - name: Check code page invalidation across writes, views and revisions
-        run: cargo test --locked --target $env:TARGET -p fn64-cpu-runtime --lib verified_block_is_rechecked
-      - name: Exercise the native allocation and reset lifecycle
-        run: cargo test --locked --target $env:TARGET -p fn64-abi --features dynamic-mapped-runtime --test write_barrier_host
-      - name: Compare guarded mutations to full scans and replay recorded observations
+        run: >-
+          python scripts/windows-test-filter.py --target $env:TARGET -p fn64-cpu-runtime --lib --
+          verified_block_is_rechecked=3
+      - name: Exercise native write watch against full scans and cross-thread writes
+        run: >-
+          python scripts/windows-test-filter.py --target $env:TARGET -p fn64-abi
+          --features dynamic-mapped-runtime --test write_barrier_host --
+          windows_write_watch_consumes=1 random_writes_match_the_full_scan=1
+          every_page_dirty_including_one_byte_tail=1 second_thread_writes_survive_repeated_arms=1
+      - name: Check guard invalidation, syscall failures and recorded observations
         env:
           FN64_MPROTECT_BARRIER: "1"
         run: >-
-          cargo test --locked --target $env:TARGET -p fn64-abi --features dynamic-mapped-runtime --lib --
-          --test-threads=1 write_watch::tests shared_binding_rechecks_layout_allocation_and_length
-          barrier_restricted_changed_ranges_match_the_full_scan a_caught_
-          host_flush_with_an_unanswering_view recorded_black_box_observations_replay
-      - name: Check dialog results, build metadata and fresh-process replay
+          python scripts/windows-test-filter.py --target $env:TARGET -p fn64-abi
+          --features dynamic-mapped-runtime --lib --
+          write_watch::tests=2 write_watch::native::tests=3
+          shared_binding_rechecks_layout_allocation_and_length=1
+          guard_invalidate_after_a_capture=1 guard_force_disarm_after_a_clean_arm=1
+          barrier_restricted_changed_ranges_match_the_full_scan=1 a_caught_=2
+          host_flush_with_an_unanswering_view=1 recorded_black_box_observations_replay=1
+      - name: Check picker, startup, DX12 compiler lookup and fresh-process replay
         run: >-
-          cargo test --locked --target $env:TARGET -p fn64-shell --bin fn64 --
-          --test-threads=1 windows_picker::tests print_build_info_flag_parses
-          flight_recorder_replays_deterministically_on_a_fresh_os_process
+          python scripts/windows-test-filter.py --target $env:TARGET -p fn64-shell --bin fn64 --
+          windows_picker::tests=4 windows_startup::tests=2 print_build_info_flag_parses=1
+          flight_recorder_replays_deterministically_on_a_fresh_os_process=1
       - name: Test staging and audit failures
         run: python scripts/test-package-windows.py
       - name: Build the unlinked release executable

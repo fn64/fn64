@@ -79,15 +79,22 @@ mod tests {
     #[test]
     fn restores_directory_for_selection_cancel_and_error() {
         // Process-wide current directory changes belong in a private child.
-        if std::env::var_os("FN64_PICKER_TEST_CHILD").is_none() {
-            let _forks = crate::hold_test_forks();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "rom_drop::windows_picker::tests::restores_directory_for_selection_cancel_and_error"])
-                .env("FN64_PICKER_TEST_CHILD", "1")
-                .status().unwrap();
-            assert!(status.success());
-            return;
-        }
+        let _forks = crate::hold_test_forks();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rom_drop::windows_picker::tests::directory_worker",
+                "--ignored",
+            ])
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    #[ignore = "run in the picker test's child process"]
+    fn directory_worker() {
         let saved = std::env::current_dir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         for outcome in [(true, 0), (false, 0), (false, 123)] {

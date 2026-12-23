@@ -79,6 +79,15 @@ Windows build is [the manual desktop workflow](../.github/workflows/release-wind
 It never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
 for the audit boundary and physical PC checks. It does not change the portable matrix.
 
+[The Windows test runner](../scripts/windows-test-filter.py) counts passing
+libtest lines per filter. A missing, ignored or renamed test cannot count as
+a pass. Minimum totals are 3 CPU invalidation, 4 native allocation and write
+tracking, 13 ABI unit, and 8 shell tests. The native allocation suite compares
+random writes against full scans and requires dirty spans on every valid
+capture. ABI tests inject query and reset failures and force a second thread
+to write immediately after a query. Only the test binary intercepts those
+calls. The shell suite checks system FXC lookup after DLL search restrictions.
+
 The Windows lanes did not go anywhere. `feature-lanes.json` lists them under `paused_oses`
 (`oses` is what runs on push); the matrix never emits them, but the coverage lint still checks both
 lists, and a tracked entry for `windows-latest` still needs an issue number. The full `scripts/local-gate.sh` runs

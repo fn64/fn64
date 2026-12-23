@@ -53,12 +53,14 @@ mod native {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex, Weak};
     use windows_sys::Win32::System::{
-        Memory::{
-            GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE,
-            MEM_RESERVE, PAGE_READWRITE,
-        },
+        Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE},
         SystemServices::{MEM_WRITE_WATCH, WRITE_WATCH_FLAG_RESET},
     };
+
+    #[cfg(test)]
+    use tests::{get_write_watch as GetWriteWatch, reset_write_watch as ResetWriteWatch};
+    #[cfg(not(test))]
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
 
     // bind receives raw addresses, including ordinary heap buffers. Only a
     // registered allocation can grant a lease, and only one reader may reset
@@ -220,6 +222,123 @@ mod native {
                 return DirtyOutcome::Unknown;
             }
             DirtyOutcome::Captured
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::write_barrier::PageAlignedRdram;
+        use std::cell::Cell;
+        use windows_sys::Win32::System::Memory;
+
+        enum Probe {
+            FailReset,
+            FailQuery,
+            AfterQuery(Box<dyn FnOnce()>),
+        }
+
+        thread_local! {
+            static NEXT: Cell<Option<Probe>> = const { Cell::new(None) };
+        }
+
+        pub(super) unsafe fn reset_write_watch(base: *const c_void, len: usize) -> u32 {
+            if let Some(probe) = NEXT.take() {
+                assert!(matches!(probe, Probe::FailReset));
+                return 1;
+            }
+            unsafe { Memory::ResetWriteWatch(base, len) }
+        }
+
+        pub(super) unsafe fn get_write_watch(
+            flags: u32,
+            base: *const c_void,
+            len: usize,
+            addresses: *mut *mut c_void,
+            count: *mut usize,
+            size: *mut u32,
+        ) -> u32 {
+            let probe = NEXT.take();
+            if matches!(probe, Some(Probe::FailQuery)) {
+                return 1;
+            }
+            let result = unsafe { Memory::GetWriteWatch(flags, base, len, addresses, count, size) };
+            if let Some(Probe::AfterQuery(write)) = probe {
+                write();
+            }
+            result
+        }
+
+        const RANGE: &[(u32, u32)] = &[(0, PAGE as u32)];
+
+        fn binding() -> (PageAlignedRdram, Watch) {
+            let ram = PageAlignedRdram::new(PAGE).expect("MEM_WRITE_WATCH");
+            let watch = Watch::bind(ram.as_ptr() as usize, PAGE).expect("exclusive binding");
+            (ram, watch)
+        }
+
+        #[test]
+        fn failed_reset_requires_full_scan_until_rebind() {
+            let (_ram, mut watch) = binding();
+            NEXT.set(Some(Probe::FailReset));
+            watch.arm();
+            watch.arm();
+            assert!(watch.failed());
+            assert!(matches!(
+                watch.capture(RANGE, &mut vec![]),
+                DirtyOutcome::Unknown
+            ));
+        }
+
+        #[test]
+        fn failed_query_never_proves_a_clean_page() {
+            let (mut ram, mut watch) = binding();
+            watch.arm();
+            assert!(!watch.failed());
+            ram[0] = 1;
+            NEXT.set(Some(Probe::FailQuery));
+            assert!(matches!(
+                watch.capture(RANGE, &mut vec![]),
+                DirtyOutcome::Unknown
+            ));
+            watch.arm();
+            assert!(watch.failed());
+        }
+
+        #[test]
+        fn writer_immediately_after_query_belongs_to_the_next_capture() {
+            let (mut ram, mut watch) = binding();
+            watch.arm();
+            assert!(!watch.failed());
+            let (request, ready) = std::sync::mpsc::sync_channel(0);
+            let (done, written) = std::sync::mpsc::sync_channel(0);
+            std::thread::scope(|scope| {
+                let byte = &mut ram[0];
+                scope.spawn(move || {
+                    // A regression that skips the query must fail, not hang the suite.
+                    ready
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    *byte = 1;
+                    done.send(()).unwrap();
+                });
+                // A second ResetWriteWatch after GetWriteWatch would erase this write.
+                NEXT.set(Some(Probe::AfterQuery(Box::new(move || {
+                    request.send(()).unwrap();
+                    written.recv().unwrap();
+                }))));
+                let mut spans = vec![];
+                assert!(matches!(
+                    watch.capture(RANGE, &mut spans),
+                    DirtyOutcome::Captured
+                ));
+                assert!(spans.is_empty());
+                assert!(matches!(
+                    watch.capture(RANGE, &mut spans),
+                    DirtyOutcome::Captured
+                ));
+                assert_eq!(spans, RANGE);
+            });
         }
     }
 }
