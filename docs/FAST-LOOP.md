@@ -1477,7 +1477,9 @@ The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
 
-To stop a screen, send SIGINT or SIGTERM to the launcher. Wait for it
+To stop a screen, send SIGINT or SIGTERM to the launcher. Closing the
+terminal also stops it on SIGHUP unless the launcher inherited an ignored
+SIGHUP, as with `nohup`. Wait for it
 to stop the build or replays and remove both temporary worktrees. The
 active run records `stopped.json`. A stopped screen leaves no receipt
 and appends a stopped attempt to the failure history. Benchmarks never

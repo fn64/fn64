@@ -229,6 +229,38 @@ class Approval(fixtures.Landing):
                 self.change(path)
                 self.land(refused=False)
 
+    def test_decision_switch_boolean(self):
+        policy = json.loads((screen.ROOT / receipt.ENFORCEMENT).read_bytes())
+        self.assertIs(type(policy["enforce"]), bool)
+
+    def check_runner_lists(self, root, loaded, sources):
+        if not json.loads((root / receipt.ENFORCEMENT).read_bytes())["enforce"]:
+            return
+        self.assertEqual(loaded, receipt.PYTHON_RUNNER)
+        self.assertEqual(sources, {p for p in receipt.BUILD_RUNNER if p.startswith("tools/stage-d/src/")})
+
+    def test_decision_list_enforcement(self):
+        self.git("switch", "-q", "main")
+        self.base = self.change(receipt.ENFORCEMENT, '{"enforce":false}')
+        self.git("switch", "-qc", "extend")
+        sources = {p for p in receipt.BUILD_RUNNER if p.startswith("tools/stage-d/src/")}
+        module = "scripts/extra.py"
+        source = "tools/stage-d/src/extra.rs"
+        self.change(source)
+        self.land(refused=False)
+        self.change(module, "")
+        self.change("scripts/runtime_run.py", "import extra\n")
+        self.land(refused=False)
+        for loaded, files in ((receipt.PYTHON_RUNNER, sources | {source}),
+                              (receipt.PYTHON_RUNNER | {module}, sources)):
+            with self.subTest(extra=(loaded | files) - receipt.PROTECTED):
+                policy = self.root / receipt.ENFORCEMENT
+                policy.write_text('{"enforce":false}')
+                self.check_runner_lists(self.root, loaded, files)
+                policy.write_text('{"enforce":true}')
+                with self.assertRaises(AssertionError):
+                    self.check_runner_lists(self.root, loaded, files)
+
     def test_decision_loaded_files(self):
         root = screen.ROOT
         code = """
@@ -242,11 +274,10 @@ for m in sys.modules.copy().values():
         print(Path(f).relative_to(Path.cwd()))
 """
         loaded = subprocess.check_output([sys.executable, "-I", "-B", "-c", code], cwd=root, text=True)
-        self.assertEqual(set(loaded.splitlines()), receipt.PYTHON_RUNNER)
         for path in (root / receipt.GUARD_FILE, screen.POLICY, screen.paired.CRITERIA_PATH, *screen.paired.SCORER_PATHS):
             self.assertIn(str(path.relative_to(root)), receipt.PROTECTED)
         sources = {str(p.relative_to(root)) for p in (root / "tools/stage-d/src").rglob("*.rs")}
-        self.assertEqual(sources, {p for p in receipt.BUILD_RUNNER if p.startswith("tools/stage-d/src/")})
+        self.check_runner_lists(root, set(loaded.splitlines()), sources)
         for path in receipt.PROTECTED - {"tools/stage-d/build.rs"}:
             self.assertTrue((root / path).is_file(), path)
 

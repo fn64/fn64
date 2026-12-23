@@ -62,6 +62,8 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, stop)
     root = tempfile.mkdtemp(dir=home, prefix="runner-")
     git("worktree", "add", "-q", "--detach", root, base)
     try:

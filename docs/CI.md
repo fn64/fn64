@@ -264,7 +264,10 @@ the rule for its own landing. While off, ordinary changes and replay
 tooling need no runtime receipt or approval. Changing the switch, the
 three verification modules (`runtime_main.py`, `runtime_receipt.py`,
 `runtime_scope.py`) or the marked landing calls still needs a signed
-decision. Manual screens remain available with their usual checks.
+decision. While enforcement is off, the protected source and import
+lists can fall behind. A manual screen still refuses to issue a receipt
+if it loads an unlisted module from the checkout. The tree that enables
+enforcement must list every Stage D source and every loaded runner module.
 
 With enforcement on, before spending a Cargo gate, `scripts/land.sh` checks the exact commit
 after any Allow-Revert amendment against the fetched main. The procedure
@@ -386,14 +389,16 @@ Rehearse the transition with a real full gate against a separate isolated
 origin starting at old main. After independent review and authorization,
 reserve the train for this lane alone. Old main has no verifier. Its train
 will check no runtime receipts or approvals for any lane in that batch.
-From the clean reviewed branch, run old main's launcher with its re-exec
-disabled for this transition only. The following commands can push main.
+Set `REVIEWED_SHA` to the full commit ID from the final review. From the
+clean reviewed branch, run old main's launcher with its re-exec disabled
+for this transition only. The following commands can push main.
 
 ```sh
 set -eu
 git fetch -q origin +refs/heads/main:refs/remotes/origin/main
 base=$(git rev-parse refs/remotes/origin/main)
 tip=$(git rev-parse HEAD)
+test "$tip" = "${REVIEWED_SHA:?set the reviewed 40-character commit ID}"
 git merge-base --is-ancestor "$base" "$tip"
 test -z "$(git status --porcelain)"
 test -z "$(git ls-tree "$base" -- scripts/runtime_main.py)"
@@ -404,6 +409,10 @@ FN64_GATE_RUN=1 bash "$launcher" --full
 git fetch -q origin +refs/heads/main:refs/remotes/origin/main
 test "$(git rev-parse refs/remotes/origin/main)" = "$tip"
 ```
+
+If main moves while the launcher waits, the train can rebase and land the
+change under a different SHA. The final comparison then exits 1. Fetch
+and inspect main before retrying to see whether the change already landed.
 
 Resume normal `scripts/land.sh` immediately after adoption. Never use
 the transition procedure to bypass a screen once main has the verifier.

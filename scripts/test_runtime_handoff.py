@@ -275,6 +275,10 @@ class Handoff(fixtures.Approval):
         self.assertFalse(receipt.path_for(self.base, head).exists())
 
     def test_cli_signals(self):
+        # exec resets caught signals to default, even if this test started under nohup.
+        if signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, lambda *_: None)
+            self.addCleanup(signal.signal, signal.SIGHUP, signal.SIG_IGN)
         self.git("switch", "-q", "main")
         self.base = self.change("scripts/probe-at-main.sh", 'python3 "$HOME/.local/state/pm/fn64-corpus-audit/runtime-screen/pause.py" & wait')
         self.git("switch", "-qc", "signals")
@@ -295,18 +299,27 @@ class Handoff(fixtures.Approval):
             if where == "survivor":
                 Path(".git/info/attributes").write_text("later filter=wait\n")
                 self.git("config", "filter.wait.smudge", f'python3 "{home}/pause.py"')
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                with self.subTest(where=where, sig=sig):
+            cases = [(signal.SIGTERM, False), (signal.SIGINT, False), (signal.SIGHUP, False)]
+            if where == "capture":
+                cases.append((signal.SIGTERM, True))
+            for sig, nohup in cases:
+                with self.subTest(where=where, sig=sig, nohup=nohup):
                     for path in home.glob("*.ready"):
                         path.unlink()
-                    with subprocess.Popen([sys.executable, START, "--window-hours", "24"],
-                                          start_new_session=True, stdout=subprocess.DEVNULL,
+                    cmd = [sys.executable, START, "--window-hours", "24"]
+                    if nohup:
+                        cmd.insert(0, "nohup")
+                    with subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL) as proc:
                         deadline = time.monotonic() + 20
                         while not list(home.glob("*.ready")) and time.monotonic() < deadline and proc.poll() is None:
                             time.sleep(.02)
                         ready = list(home.glob("*.ready"))
                         survivor = list(home.glob("*/survivor/.git"))
+                        if nohup:
+                            proc.send_signal(signal.SIGHUP)
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                proc.wait(timeout=.25)
                         proc.send_signal(sig)
                         self.assertEqual(proc.wait(timeout=6), 128 + sig)
                         self.assertTrue(ready)
