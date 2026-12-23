@@ -1,6 +1,38 @@
-# Desktop Release Packaging (macOS Apple Silicon)
+# Desktop Release Packaging
 
-This document covers building and packaging the portable, content-free `fn64.app` and `.dmg` for Apple silicon (`aarch64-apple-darwin`).
+## Windows x64 preview
+
+Run [Windows x64 desktop preview](../.github/workflows/release-windows.yml) manually
+on GitHub Actions. It targets `x86_64-pc-windows-msvc` only. Download
+`fn64-windows-x64.zip`, extract all three files and open `fn64.exe`. Choose a
+local image or drop it onto the home window. The unsigned build runs the
+runtime-ROM lane. It ships no native build engine, installer or game data.
+
+The first run must pass the Windows workspace check, actual write-watch lifecycle
+and mutation tests, picker tests, recorded observations and fresh-process replay.
+It must link the release binary, run the staged binary with `--print-build-info`,
+then upload the verified zip. Cross-checking from macOS exercises none of the
+Windows system calls.
+
+[The packager](../scripts/package-windows.py) checks the x64 GUI header, requires
+explicit null linked title and engine revision plus the runtime-ROM feature,
+and reuses the macOS file, host-path and private name audits. Only the executable
+and both licenses are staged. The zip is read back and compared byte for byte
+with that set. The hosted runner has no private denylist. Only an unsigned
+`--ci-preview` on Actions can proceed with a warning when it is absent. A hit
+always fails. Recheck with the private list before distribution. These checks
+do not compare against any private image bytes.
+
+On a clean x64 PC without a development toolchain, verify DLL availability,
+console-free launch, picker cancellation and selection from a Unicode path,
+drag and drop, relaunch, DX12 presentation, WASAPI, keyboard and controller,
+and exit. Compare a fixed input recording and checkpoints with default write
+watch and with `FN64_MPROTECT_BARRIER=0`. Measure boundary cost on the same
+machine before claiming a speedup.
+
+## macOS Apple silicon
+
+The following sections cover the portable, content-free `fn64.app` and `.dmg` for Apple silicon (`aarch64-apple-darwin`).
 
 ## Boundary: Desktop App vs. Per-Game Bundles
 

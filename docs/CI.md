@@ -2,7 +2,7 @@
 
 fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
 `ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, and on
-Windows only in the local Studio VM (see below).
+Windows in the local Studio VM and a manual x64 packaging workflow (see below).
 fn64 lands from local branches (`scripts/land.sh`); GitHub CI is the post-push signal on `main`
 and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 
@@ -13,6 +13,7 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `ci.yml` `cargo nextest (workspace)` | Linux | default features, whole workspace |
 | `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
+| `release-windows.yml` | Windows x64, manual dispatch only | native write tracking, picker and replay tests, release link and audited unsigned preview zip |
 | `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
 | `scheduled-main.yml` | same as the two rows above | `ci.yml` and `portable-tests.yml` on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
@@ -73,9 +74,10 @@ build-script crates).
 
 ## Windows CI
 
-Windows CI paused (Jeremy 2026-12-14); Windows runs only in the local Studio VM until ready, then re-enabled on the fn64-studio-win runner.
-
-No workflow builds anything on a GitHub-hosted Windows runner, on push, nightly, or by dispatch.
+Automatic Windows lanes remain paused (Jeremy 2026-12-14). The only hosted
+Windows build is [the manual desktop workflow](../.github/workflows/release-windows.yml).
+It never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
+for the audit boundary and physical PC checks. It does not change the portable matrix.
 
 The Windows lanes did not go anywhere. `feature-lanes.json` lists them under `paused_oses`
 (`oses` is what runs on push); the matrix never emits them, but the coverage lint still checks both
@@ -100,7 +102,7 @@ an SDK version. Only the Windows check receives these compiler settings.
 ## Lanes are data
 
 `.github/ci/feature-lanes.json` lists every lane, the cargo command lines in it, and the operating
-systems it runs on (`oses` per push; `paused_oses`, Windows, nowhere on GitHub). `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
+systems it runs on (`oses` per push and `paused_oses` outside the matrix). `scripts/ci-feature-lanes.py` runs a lane, emits the workflow matrix, and lints
 coverage: every workspace crate must be in a test command, and every non-default feature must be
 tested or listed under `excluded` with a reason. Adding a feature to a crate without a lane fails
 `doc-drift lint`. `scripts/local-gate.sh` runs the same lanes on the local host. A lane's `local` field says
@@ -391,6 +393,6 @@ Proposals only; none is in this PR.
 3. Medium: `fn64-abi` write barrier on Linux, Windows x64 qualification; DX12 shader compile
    (`fn64-compute-triangle-hot-color`, issue 285); Server SKUs in the release harness.
 4. Large: Vulkan and DX12 presentation parity with Metal's worker-thread present; QoS and scheduler
-   equivalents; RT64 oracle on Windows; per-target release goldens; Linux and Windows packaging.
+   equivalents; RT64 oracle on Windows; per-target release goldens; Linux packaging and signed Windows distribution.
 
 Open issues are the `cross-platform` label: `scripts/ci-main-status.sh --issues`.

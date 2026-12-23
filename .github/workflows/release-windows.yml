@@ -1,0 +1,77 @@
+name: Windows x64 desktop preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "6"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Check all Windows targets
+        run: cargo check --locked --workspace --all-targets --target $env:TARGET
+      - name: Check code page invalidation across writes, views and revisions
+        run: cargo test --locked --target $env:TARGET -p fn64-cpu-runtime --lib verified_block_is_rechecked
+      - name: Exercise the native allocation and reset lifecycle
+        run: cargo test --locked --target $env:TARGET -p fn64-abi --features dynamic-mapped-runtime --test write_barrier_host
+      - name: Compare guarded mutations to full scans and replay recorded observations
+        env:
+          FN64_MPROTECT_BARRIER: "1"
+        run: >-
+          cargo test --locked --target $env:TARGET -p fn64-abi --features dynamic-mapped-runtime --lib --
+          --test-threads=1 write_watch::tests shared_binding_rechecks_layout_allocation_and_length
+          barrier_restricted_changed_ranges_match_the_full_scan a_caught_
+          host_flush_with_an_unanswering_view recorded_black_box_observations_replay
+      - name: Check dialog results, build metadata and fresh-process replay
+        run: >-
+          cargo test --locked --target $env:TARGET -p fn64-shell --bin fn64 --
+          --test-threads=1 windows_picker::tests print_build_info_flag_parses
+          flight_recorder_replays_deterministically_on_a_fresh_os_process
+      - name: Test staging and audit failures
+        run: python scripts/test-package-windows.py
+      - name: Build the unlinked release executable
+        shell: pwsh
+        run: |
+          foreach ($key in @('RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
+                             'CFLAGS', 'CXXFLAGS', 'FN64_AOT_CACHE_REVISION', 'FN64_BUILD_SHA',
+                             'RECOMPILED_DIR', 'RECOMP_H_DIR', 'ROM', 'FN64_RECOMP',
+                             'FN64_APP_TITLE', 'FN64_BOOT_CONTEXT')) {
+            Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+          }
+          $cargoHome = $env:CARGO_HOME ?? "$HOME\.cargo"
+          $rustupHome = $env:RUSTUP_HOME ?? "$HOME\.rustup"
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$HOME=/builder",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE\target=/target"
+          ) -join [char]31
+          cargo build --locked --release --target $env:TARGET -p fn64-shell --bin fn64
+      - name: Audit and verify the unsigned preview zip
+        run: >-
+          python scripts/package-windows.py --ci-preview
+          --binary target/x86_64-pc-windows-msvc/release/fn64.exe
+          --output dist/fn64-windows-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/fn64-windows-x64.zip
+          archive: false
+          if-no-files-found: error

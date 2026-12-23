@@ -191,9 +191,13 @@ def collect_bundle_files(bundle_path: Path) -> tuple[list[Path], list[str]]:
     return files, violations
 
 
-def scan_content_free_bundle(bundle_path: Path) -> tuple[bool, list[str]]:
-    """Verify a content-free fn64.app bundle exists, has Contents/MacOS/fn64,
-    zero bad symlinks, and contains ONLY files on the exact packager allowlist."""
+def scan_content_free_bundle(
+    bundle_path: Path,
+    *,
+    allowlist: frozenset[str] = CONTENT_FREE_BUNDLE_ALLOWLIST,
+    required: tuple[str, ...] = CONTENT_FREE_REQUIRED_FILES,
+) -> tuple[bool, list[str]]:
+    """Check the packager's file set, required entries, extensions and symlinks."""
     if not bundle_path.exists() and not bundle_path.is_symlink():
         return (False, [f"bundle path does not exist: {bundle_path}"])
     if bundle_path.is_symlink():
@@ -211,10 +215,10 @@ def scan_content_free_bundle(bundle_path: Path) -> tuple[bool, list[str]]:
         rel_files.add(rel)
         if path.suffix.lower() in FORBIDDEN_EXTENSIONS:
             violations.append(f"forbidden ROM/archive/save file present in bundle: {rel}")
-        if rel not in CONTENT_FREE_BUNDLE_ALLOWLIST:
+        if rel not in allowlist:
             violations.append(f"unexpected file not in content-free bundle allowlist: {rel}")
 
-    for req in CONTENT_FREE_REQUIRED_FILES:
+    for req in required:
         if req not in rel_files:
             violations.append(f"required content-free bundle file missing: {req}")
 
