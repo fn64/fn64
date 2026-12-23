@@ -270,6 +270,23 @@ class Landing(unittest.TestCase):
         self.assertEqual(order[180][:2], [slow] * 2)
         self.assertEqual(order[25][::2], keys[::-1])
 
+    def test_rebased_empty_window(self):
+        self.replay_fixture()
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-22T15:00:00Z"):
+            head = self.change("runtime")
+            cutoff = 1797984000  # December 23 UTC
+            self.assertEqual(screen.closed_tip(self.base, head, cutoff), head)
+            self.git("switch", "-q", "main")
+            base = self.change("docs/note.md")
+            self.git("switch", "-q", "lane")
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-23T00:20:00Z"):
+            self.git("rebase", "-q", "main")
+        tip = self.git("rev-parse", "HEAD")
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        self.assertEqual(screen.window(out, base, tip, 24, now=cutoff + 15 * 3600), 2)
+        self.assertFalse(self.built)
+        self.assertFalse(receipt.path_for(base, tip).exists())
+
     def test_bisect_unstable(self):
         self.replay_fixture()
         commits = [self.change(f"runtime/{i}") for i in range(4)]

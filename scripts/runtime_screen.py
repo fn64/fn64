@@ -553,6 +553,11 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
     stage_d.write_json(out / "window.json", {"hours": hours, "cutoff": cutoff, "base": base,
                                              "reviewed": head, "tip": tip})
     if not receipt.eligible(base, tip):
+        if receipt.eligible(base, head):
+            print("no closed runtime window: runtime commits remain after the cutoff. "
+                  "A rebase resets committer dates. Wait for the next window or screen HEAD explicitly.",
+                  file=sys.stderr)
+            return 2
         print("no closed runtime window")
         return 0
     if tip != head:

@@ -1429,7 +1429,10 @@ Collect reviewed changes on a dedicated linear branch based on fetched
 main. At the daily UTC boundary run `python3 scripts/runtime_screen.py
 --window-hours 24` there. Use 12 for two windows a day. This foreground
 command includes the backlog through the last closed boundary, stopping
-before the first commit dated at or after it by committer time. It switches
+before the first commit dated at or after it by committer time. A rebase
+can move every runtime commit past the cutoff. An empty window with
+runtime changes pending exits 2 without a receipt. Use the next window
+or screen the reviewed HEAD explicitly in a reserved slot. The command switches
 to a new local branch if there is a pending suffix. A window containing
 runner, policy or guard edits requires a CoS signature for the exact
 closed tip. A loss stops that window before ejection. Review the failure,
