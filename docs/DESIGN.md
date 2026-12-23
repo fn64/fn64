@@ -1022,12 +1022,14 @@ Windows release builds use the GUI subsystem. Debug builds retain a console.
 The picker saves and restores the process working directory, since Microsoft
 documents [OFN_NOCHANGEDIR](https://learn.microsoft.com/windows/win32/api/commdlg/ns-commdlg-openfilenamew)
 as ineffective for this dialog. Windows resolves the profile root before
-opening the UI and relaunches from the initial directory. Before loading
+opening the UI. Invalid profile arguments produce a CLI error. Relaunches
+and netplay match runners start in the initial directory. Before loading
 backends, [SetDefaultDllDirectories](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories)
 limits bare DLL searches to the application directory and System32. This
 keeps the DX12 Auto compiler's local DXC and system FXC routes available.
-The Windows profile log (`fn64.log`) records timestamps, panic line numbers
-and ROM rejection events. It omits panic payloads, paths and titles.
+The Windows profile log (`fn64.log`) records timestamps, panic source file
+basenames and line numbers, and ROM rejection events. It omits panic
+payloads, directories and titles.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)

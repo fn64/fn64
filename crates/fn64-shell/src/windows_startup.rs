@@ -40,8 +40,11 @@ pub fn install_log(paths: &ProfilePaths) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Panic payloads, paths and thread names can include user content.
-        let line = info.location().map_or(0, |site| site.line());
-        append(format_args!("panic (source line {line})"));
+        let (file, line) = info.location().map_or(("unknown", 0), |site| {
+            let file = Path::new(site.file()).file_name().and_then(|s| s.to_str());
+            (file.unwrap_or("unknown"), site.line())
+        });
+        append(format_args!("panic ({file}:{line})"));
         previous(info);
     }));
 }
@@ -75,6 +78,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_processes_use_launch_directory() {
+        initialize();
+        let child = crate::relaunch::child_command(&std::env::current_exe().unwrap(), &[]);
+        assert_eq!(child.get_current_dir(), Some(launch_dir()));
+    }
+
+    #[test]
     fn system_dx12_compiler_remains_available() {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         initialize();
@@ -95,7 +105,8 @@ mod tests {
         let _ = std::panic::catch_unwind(|| panic!("private marker"));
         rom_rejected();
         let log = std::fs::read_to_string(dir.path().join("fn64.log")).unwrap();
-        assert!(log.contains("panic (source line "));
+        assert!(log.contains("panic (windows_startup.rs:"));
+        assert!(!log.contains(['/', '\\']));
         assert!(log.contains("ROM rejected"));
         assert!(!log.contains("private marker"));
         assert!(!log.contains(dir.path().to_str().unwrap()));

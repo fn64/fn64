@@ -82,11 +82,13 @@ for the audit boundary and physical PC checks. It does not change the portable m
 [The Windows test runner](../scripts/windows-test-filter.py) counts passing
 libtest lines per filter. A missing, ignored or renamed test cannot count as
 a pass. Minimum totals are 3 CPU invalidation, 4 native allocation and write
-tracking, 13 ABI unit, and 8 shell tests. The native allocation suite compares
+tracking, 13 ABI unit, and 10 shell tests. The native allocation suite compares
 random writes against full scans and requires dirty spans on every valid
 capture. ABI tests inject query and reset failures and force a second thread
 to write immediately after a query. Only the test binary intercepts those
-calls. The shell suite checks system FXC lookup after DLL search restrictions.
+calls. The shell suite checks system FXC lookup after DLL search restrictions,
+the child working directory and empty profile arguments. Python runs in UTF-8
+mode throughout the Windows job.
 
 The Windows lanes did not go anywhere. `feature-lanes.json` lists them under `paused_oses`
 (`oses` is what runs on push); the matrix never emits them, but the coverage lint still checks both

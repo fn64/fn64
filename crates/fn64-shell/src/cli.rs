@@ -1816,7 +1816,15 @@ impl Knobs {
         let cli = {
             let mut cli = cli;
             cli.profile_dir = cli.profile_dir.map(|dir| {
-                std::path::absolute(dir).expect("cannot resolve the Windows profile directory")
+                use clap::CommandFactory;
+                std::path::absolute(dir).unwrap_or_else(|error| {
+                    Cli::command()
+                        .error(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!("cannot resolve --profile-dir: {error}"),
+                        )
+                        .exit()
+                })
             });
             cli
         };
@@ -3330,6 +3338,15 @@ mod tests {
         let parsed: FileConfig =
             toml::from_str("[game.not-a-sha]\ncamera = \"widescreen\"\n").expect("parses table");
         let _ = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+    }
+
+    #[test]
+    fn empty_profile_dir_is_a_cli_error() {
+        for args in [&["--profile-dir", ""][..], &["--profile-dir="][..]] {
+            let error = Cli::try_parse_from(["fn64"].iter().chain(args)).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+            assert!(error.to_string().contains("--profile-dir"));
+        }
     }
 
     #[test]

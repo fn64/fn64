@@ -67,6 +67,15 @@ pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
     kept
 }
 
+/// Relaunch and room runners must not inherit a file dialog's temporary cwd.
+pub fn child_command(exe: &Path, args: &[OsString]) -> std::process::Command {
+    let mut child = std::process::Command::new(exe);
+    child.args(args);
+    #[cfg(windows)]
+    child.current_dir(crate::windows_startup::launch_dir());
+    child
+}
+
 /// Replace the current process image with a fresh invocation of the current
 /// executable (optionally supplying `--rom <path>`). See [`exec`].
 pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
@@ -129,10 +138,7 @@ pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
 
     #[cfg(not(unix))]
     {
-        let mut child = std::process::Command::new(exe);
-        #[cfg(windows)]
-        child.current_dir(crate::windows_startup::launch_dir());
-        match child.args(&argv[1..]).spawn() {
+        match child_command(exe, &argv[1..]).spawn() {
             Ok(_) => std::process::exit(0),
             Err(err) => err,
         }

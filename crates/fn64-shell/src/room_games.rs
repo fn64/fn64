@@ -206,9 +206,8 @@ impl GameHost for ShellGames {
             Some(self.prepare_match_dir(spec)?)
         };
         let own: Vec<OsString> = std::env::args_os().collect();
-        std::process::Command::new(std::env::current_exe()?)
-            .args(runner_args(&own, &rom, match_dir.as_deref(), spec))
-            .spawn()
+        let args = runner_args(&own, &rom, match_dir.as_deref(), spec);
+        crate::relaunch::child_command(&std::env::current_exe()?, &args).spawn()
     }
 
     fn runner_exited(&mut self) {

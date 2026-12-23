@@ -11,6 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 75
     env:
+      PYTHONUTF8: "1"
       CARGO_BUILD_JOBS: "6"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -51,7 +52,8 @@ jobs:
       - name: Check picker, startup, DX12 compiler lookup and fresh-process replay
         run: >-
           python scripts/windows-test-filter.py --target $env:TARGET -p fn64-shell --bin fn64 --
-          windows_picker::tests=4 windows_startup::tests=2 print_build_info_flag_parses=1
+          windows_picker::tests=4 windows_startup::tests=3 print_build_info_flag_parses=1
+          empty_profile_dir_is_a_cli_error=1
           flight_recorder_replays_deterministically_on_a_fresh_os_process=1
       - name: Test staging and audit failures
         run: python scripts/test-package-windows.py

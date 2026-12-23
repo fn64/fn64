@@ -108,10 +108,10 @@ mod native {
     impl Drop for Mapping {
         fn drop(&mut self) {
             // SAFETY: last owner of the entire VirtualAlloc reservation.
-            assert_ne!(
-                unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) },
-                0
-            );
+            let freed = unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+            if !std::thread::panicking() {
+                assert_ne!(freed, 0, "VirtualFree failed for watched RDRAM");
+            }
         }
     }
 
