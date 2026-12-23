@@ -357,6 +357,17 @@ pub fn next_device_deadline() -> Option<u64> {
     [device, host_kernel, timer].into_iter().flatten().min()
 }
 
+/// When the pending HostKernel operation completes, if there is one.
+/// [`run_one_step`] commits it before resuming a guest. A lockstep host commits
+/// it separately so that a controller poll reached on the way is observed
+/// before that guest step whether or not its input had to be awaited.
+pub fn host_kernel_work_deadline() -> Option<u64> {
+    with_executor(|exec| {
+        exec.host_kernel_work_deadline()
+            .map(fn64_runtime::EmulatedInstant::get)
+    })
+}
+
 /// Register the one process-wide RDRAM allocation with every runtime owner.
 ///
 /// # Safety
@@ -2190,11 +2201,10 @@ mod simulation_digest {
             return Err(IncompleteRdram { byte_len });
         }
 
-        if crate::task_dispatch::HLE_RENDER_CONTINUATION.with_borrow(Option::is_some)
-            || crate::task_dispatch::async_lle_render_pending()
-        {
+        if crate::task_dispatch::HLE_RENDER_CONTINUATION.with_borrow(Option::is_some) {
             return Err(RendererInFlight);
         }
+        let batch_handed_off = crate::task_dispatch::async_lle_render_pending();
         with_host(|host| {
             let fabric = &mut host.device_fabric;
             if fabric.snapshot().now.get() != executor.sim_time {
@@ -2202,10 +2212,21 @@ mod simulation_digest {
             }
             // A pending submission also owns rollback counters and an early DMA
             // completion latch which the public fabric snapshot cannot represent.
-            if fabric.pending_dpc_submission().is_some()
-                || fabric.outstanding_dpc_retirement().is_some()
-            {
-                return Err(RendererInFlight);
+            //
+            // Exact interleaving: a batch handed to the renderer worker is
+            // the exception. The worker holds no guest borrow; its RDRAM
+            // writes and DPC state are published on this thread when the batch
+            // joins, at an instant fixed by guest time. Until then guest state
+            // is the same however far the worker has run, so peers compare the
+            // batch's command range here and its pixels at the first poll after
+            // it retires. The field exists only then; every other digest keeps
+            // its encoding.
+            let submission = fabric.pending_dpc_submission();
+            let retirement = fabric.outstanding_dpc_retirement();
+            match (batch_handed_off, submission, retirement) {
+                (false, None, None) => {}
+                (true, Some(submission), Some(_)) => state.field(&submission),
+                _ => return Err(RendererInFlight),
             }
             if matches!(
                 host.rsp_interpreter_state,

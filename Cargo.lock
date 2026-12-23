@@ -1045,6 +1045,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-net"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "fn64-runtime",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-recomp"
 version = "0.0.0"
 dependencies = [
@@ -1241,6 +1251,7 @@ dependencies = [
  "fn64-app",
  "fn64-audio",
  "fn64-boot-harness",
+ "fn64-net",
  "fn64-render",
  "fn64-render-reference",
  "fn64-render-rt64",

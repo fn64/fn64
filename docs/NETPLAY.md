@@ -6,8 +6,10 @@ tests exercise two independent simulations. Separate runtime tests exercise
 real UDP sockets through a fault-injecting relay with deterministic inputs and
 fixture digests. The interactive shell wires the netplay CLI, handshake, and
 lockstep pump on top of those primitives, and a ROM-free test runs the shell's
-session module against real SI/PIF and RDRAM in two OS processes. Live
-linked-game netplay playback (both C and rs lanes) has not yet been executed.
+session module against real SI/PIF and RDRAM in two OS processes. The desktop
+app also plays a real ROM on its dynamic lane in two processes, through the
+[`fn64-net` bridge](#bridge). Linked-game playback (C and rs lanes) has not yet
+been executed.
 
 ## Scope
 
@@ -184,7 +186,11 @@ scheduled OS timers, and the executor's representable thread, interrupt, and
 message-queue state. It binds MI, SI/PIF, PI, VI, AI, SP, and DP registers,
 RSP memory and exposed interpreter registers, queued device events and
 deadlines, PI/SI manager completion latches, cartridge save bytes, pending
-EEPROM writes, and the FlashRAM command sequencer.
+EEPROM writes, and the FlashRAM command sequencer. When a raw-DPC batch has
+been handed to the renderer worker, the digest binds the batch's command range
+and retirement deadline. The worker's RDRAM writes are published only when the
+batch joins, at an instant fixed by guest time, so its progress cannot change a
+digest; its pixels are compared at the first poll after it retires.
 Controller identities, rumble, Controller Pak memory, Transfer Pak state, VRU
 state, and the last committed bundle and read ordinals also enter the digest.
 The poll gate contributes its session, fixed port set, poll counts, and next
@@ -192,10 +198,11 @@ poll ordinal.
 
 The digest requires an installed authoritative gate and a registered physical
 RDRAM device. An input wait, poisoned source, uncommitted time target, active
-guest, or in-flight renderer or RSP transaction returns a typed error. Digest
+guest, HLE render continuation, half-admitted DPC submission, or unpaced RSP
+transaction returns a typed error. Digest
 capture leaves the source, guest clock, and devices at the same boundary.
-Per-poll digest runtime over 8 MiB of RDRAM has not been benchmarked yet, so
-choosing per-poll vs. periodic cadence belongs to the session layer.
+See [Real-game evidence](#real-game-evidence) for its measured cost. Choosing
+per-poll or periodic cadence belongs to the session layer.
 
 Live `PifModel` pad samples, future input ingress, wait retry counts, host
 pointers and file paths, wall-clock timestamps, and renderer, audio, and trace
@@ -248,12 +255,16 @@ on one peer produces a desync report at the same diverging poll on both peers.
 
 Both peers preconfigure loopback addresses, complementary host and guest roles,
 and one fresh session identity. `HandshakeConfig` binds the ROM SHA-256, a
-fingerprint of the runtime build and exact linked game program, television
-standard, active ports and their ownership, input delay, reorder capacity, and
+build fingerprint (see [Semantic build
+fingerprint](#semantic-build-fingerprint)), television standard, active ports and their ownership, input delay, reorder capacity, and
 `SimulationPolicyDigest`. The caller supplies the fingerprints. The policy
 commitment covers gameplay-affecting configuration such as initial accessory
 configuration and compatibility or timing policy. Include renderer settings
 in that commitment when they affect guest-visible timing or state.
+
+Fields are compared in order, and the build fingerprint last, because it covers
+the ROM, television standard and policy and would otherwise hide which one
+differs.
 
 The active port set is nonempty. Host and guest masks are disjoint and their
 union equals the active set. Either peer may have an empty assignment. Because
@@ -329,13 +340,13 @@ ABI loopback test covers guest digest capture.
 
 ## Interactive shell
 
-Run two copies of the same linked executable with the same normalized ROM and
-matching boot settings. Supply complementary roles, each peer's loopback UDP
+Run two copies of the desktop app with `--rom`, or of a linked executable, with
+the same normalized ROM and matching boot settings. Supply complementary roles, each peer's loopback UDP
 address, and a fresh 32-hex-digit session ID shared by both peers. For example:
 
 ```sh
-fn64 --netplay-role host --netplay-bind 127.0.0.1:7000 --netplay-peer 127.0.0.1:7001 --netplay-session 0123456789abcdef0123456789abcdef
-fn64 --netplay-role guest --netplay-bind 127.0.0.1:7001 --netplay-peer 127.0.0.1:7000 --netplay-session 0123456789abcdef0123456789abcdef
+fn64 --rom game.z64 --netplay-role host --netplay-bind 127.0.0.1:7000 --netplay-peer 127.0.0.1:7001 --netplay-session 0123456789abcdef0123456789abcdef
+fn64 --rom game.z64 --netplay-role guest --netplay-bind 127.0.0.1:7001 --netplay-peer 127.0.0.1:7000 --netplay-session 0123456789abcdef0123456789abcdef
 ```
 
 By default the host owns P1, the guest owns P2, and inputs are delayed two
@@ -362,15 +373,17 @@ with its primary keyboard/gamepad out of the box. While netplay is active,
 simulation-scoped overlay settings (such as widescreen camera) and in-place
 restart are locked.
 
-The handshake uses the normalized ROM SHA-256 and a versioned build
-fingerprint over the shell package version, the compiled lane, a SHA-256 of
-the running executable (which contains the linked program and manifest), and
-the resolved renderer and its wgpu options when applicable. Executables built
-separately may differ byte-for-byte and reject each other. A separate
-versioned simulation-policy digest covers the applied title settings,
-active ports, whether P1 has a Controller Pak, cartridge save chip, TV
-standard, boot handles, resident-section setting, and the identity-checked IPL3
-boot context on the rs lane. Host-local presentation resolution is excluded
+`--netplay-soak-fields N` runs an unattended soak. The owned ports play a fixed
+input script that depends only on the port and poll ordinal. After `N` VI fields
+the shell stops advancing, waits until every committed digest is compared, and
+exits. Every netplay session reports its digest cost and poll rate on exit.
+
+The handshake carries the normalized ROM SHA-256, television standard, semantic
+build fingerprint, and simulation-policy digest. The versioned policy digest
+covers the applied title settings, active ports, whether P1 has a Controller
+Pak, the execution lane (`dynamic`, `native`, `linked-c`, or `linked-rs`), the
+resolved renderer and its wgpu options, boot handles, resident-section setting,
+and the identity-checked IPL3 boot context on the rs lane. Host-local presentation resolution is excluded
 from the simulation policy. The committed-state digest covers the installed
 save and accessory bytes. Use isolated profiles with matching starting save and
 Pak images when running both peers on one machine.
@@ -394,6 +407,49 @@ contribution. Resuming from a network stall re-anchors an already-established
 VI wall clock so elapsed wall time during the stall does not schedule a burst
 of fields. A terminal protocol or digest error ends the session with nonzero
 status. Desync diagnostics carry the ordinal and both hex digests.
+
+On the desktop app's guest-kernel lane, a field that stops at a missing poll
+keeps its drain state and chosen time target, and commits pending HostKernel
+work as its own step. A peer that waited therefore captures its digest at the
+same instant as one that did not. New inputs and digests are sent when they are
+queued; `--netplay-retry-ms` paces only repeats.
+
+### Semantic build fingerprint
+
+`fn64-net` computes fingerprint v2, which replaces a SHA-256 of the running
+executable. Separately compiled builds can therefore match. Its 32 bytes are:
+
+| Bytes | Content |
+| --- | --- |
+| 0 | Fingerprint layout, `2` |
+| 1–2 | `SIMULATION_PROTOCOL_VERSION`, little-endian |
+| 3 | Save type: none, EEPROM 4k, EEPROM 16k, banked SRAM, FlashRAM (`0`–`4`) |
+| 4–31 | First 28 bytes of a SHA-256 over bytes 0–3, the wire protocol version, simulation-policy digest, television standard, and ROM SHA-256 |
+
+The fingerprint no longer detects that two builds contain different code. A
+change that moves guest-visible state or timing must bump
+`SIMULATION_PROTOCOL_VERSION`. If the bump is missed, the peers connect and the
+per-poll digest stops them at the first difference.
+
+### Bridge
+
+`fn64-net-bridge` stands between two runners. Each runner still speaks the
+two-party version 1 protocol, to the bridge's address instead of its peer's:
+
+```sh
+fn64-net-bridge --session <HEX32> \
+  --host-listen 127.0.0.1:7100 --host-runner 127.0.0.1:7000 \
+  --guest-listen 127.0.0.1:7101 --guest-runner 127.0.0.1:7001
+```
+
+The bridge holds every offer until all peers have offered the same session, ROM,
+television standard, simulation protocol, save type, settings digest and
+fingerprint, so no runner can accept early. On a mismatch it rejects both
+runners and prints the field with both values. It then relays datagrams
+unchanged, drops input for ports its sender does not own, and compares both
+digest streams itself. It binds loopback only and routes exactly two peers. The
+admission gate takes any number of peers; merging the inputs of three or four is
+a later slice.
 
 ### Two-process evidence
 
@@ -421,6 +477,27 @@ polls at the injection point so it can check both reports at that boundary.
 An additional eight-poll case uses zero delay, the minimum two-slot window,
 and a guest that owns no ports. All eight digests and the final digest match.
 
+### Real-game evidence
+
+`scripts/netplay-loopback-soak.py --rom <path> --fields 36000` starts the bridge
+and two `fn64` processes with separate empty profiles and no audio. It passes
+only if both runners finish every field, all committed polls were compared by
+both runners and by the bridge, and no digest differed. Measured on 2026-12-23
+on one Apple silicon Mac, release build, `dynamic` lane, `wgpu` renderer, delay
+2, with other builds running:
+
+| Workload | Fields | Digests compared | Mismatches | Seconds | Polls/s | Digest µs (mean / p50 / p99 / max) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title A, polls every field | 36,000 | 35,997 | 0 | 642.5 | 56.03 | 3710 / 3570 / 4933 / 12126 |
+| Title A, polls every field | 1,800 | 1,797 | 0 | 30.3 | 59.27 | 2939 / 2859 / 3369 / 9600 |
+| Title B, polls every 2–3 fields | 1,800 | 753 | 0 | 35.3 | 21.33 | 3706 / 3564 / 4759 / 7051 |
+
+Digest and rate columns are the host's. At one poll per field the digest takes
+about a fifth of the 16.7 ms field, so the long run fell short of full speed on
+the loaded machine. Giving the guest a different ROM ends both runners before
+their first poll, and the bridge prints both ROM digests. The input script
+presses buttons blindly; which scenes it reached was not recorded.
+
 ## Remaining integration and explicit nonclaims
 
 - **No linked-game netplay run yet:** The two-process soak covers
@@ -429,10 +506,10 @@ and a guest that owns no ports. All eight digests and the final digest match.
   `#[cfg(fn64_game_linked)]` shell pump (`pump_field`, `boot_step`, `emu_pump`,
   `schedule`) has no automated linked-ROM test yet, and no two-process session
   has been run on a linked C-lane or rs-lane title.
-- **In-flight renderer at SI boundary:** In a linked game an SI completion
-  during asynchronous DPC work can return `RendererInFlight` from digest
-  capture. The shell reports that error and stops loudly, without skipping or
-  recapturing the poll.
+- **One machine:** Both real-game peers ran the same executable on one Mac.
+  Separately compiled builds and different CPUs or GPUs are admitted but not
+  yet proven to simulate identically. No `native` lane session has been run, and
+  a `native` peer does not match a `dynamic` one; pass `--no-native` to both.
 - **Guest-initiated time advances:** Guest-initiated advances (for example,
   EEPROM busy-wait shims) still trap if they reach a poll whose input has not
   arrived.
@@ -444,9 +521,6 @@ and a guest that owns no ports. All eight digests and the final digest match.
   transports separately; connecting those transports to the shell pump, peer
   discovery, NAT traversal, and bounded duplicate-receipt history remain future
   stages.
-- **Send latency:** Queued inputs and digests are transmitted on the next
-  transport `tick()` (up to `retry-ms` later), which is unmeasured on live
-  60 Hz games.
 - **Bounded history:** The ABI retains only the most recently committed poll,
   the coordinator compares within a bounded window, and the UDP adapter's
   duplicate receipt history still grows with session length.
@@ -494,10 +568,10 @@ this input queue.
 3. **Done:** Socket-free delayed-bundle exchange and per-poll digest comparison.
 4. **Done:** Versioned loopback UDP, strict handshake, configurable retry
    policy, and two real endpoints under relay-injected faults.
-5. **Partial (wiring + synthetic two-process soak done; linked-game playback
-   and LAN sockets pending):** Interactive shell CLI/pump wiring and a
-   ROM-free, separate-process loopback differential with real SI/PIF polls and
-   digest comparison. Real linked-game two-process session evidence (including
+5. **Partial (wiring, synthetic two-process soak and desktop dynamic-lane
+   playback done; linked-game playback and LAN sockets pending):** Interactive
+   shell CLI/pump wiring, a ROM-free, separate-process loopback differential
+   with real SI/PIF polls and digest comparison, and the bridged real-game soak. Real linked-game two-process session evidence (including
    rendering and VI pacing) and non-loopback LAN support remain open.
 
 None of those stages should couple renderer presentation or audio-device

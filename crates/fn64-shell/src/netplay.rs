@@ -1,13 +1,15 @@
 //! The emulation thread owns the UDP session and its authoritative SI gate.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use fn64_abi::{
     AuthoritativeControllerInput, AuthoritativeInputInstallError, SimulationStateDigestError,
 };
 use fn64_boot_harness::CartridgeSaveChip;
+pub use fn64_net::{hex, parse_hex};
+use fn64_net::{SaveTypeMode, SemanticIdentity};
 use fn64_runtime::multiplayer::transport::{
     LoopbackUdpTransport, UdpRetryPolicy, UdpTransportError, UdpTransportEvent, UdpTransportStats,
 };
@@ -24,6 +26,9 @@ use fn64_runtime::{
     InputBundleError, InputDelay, InputSourceError, NetplaySessionId, PortState, TvType,
 };
 use sha2::{Digest, Sha256};
+
+/// How long a finished soak keeps answering its peer.
+const SOAK_LINGER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -58,6 +63,11 @@ pub struct NetplayCliRaw {
     /// Wall-clock handshake timeout in milliseconds (default 10000).
     #[arg(long = "netplay-handshake-timeout-ms", value_name = "MS")]
     handshake_timeout_ms: Option<u32>,
+    /// Unattended determinism soak: drive the owned ports from a fixed input
+    /// script, then exit after this many VI fields once every digest matched.
+    #[arg(long = "netplay-soak-fields", value_name = "FIELDS")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soak_fields: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +81,7 @@ pub struct NetplayConfig {
     ownership: PortOwnership,
     retry_interval: Duration,
     handshake_timeout: Duration,
+    soak_fields: Option<NonZeroU64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +123,7 @@ impl NetplayCliRaw {
         let guest_ports = self.guest_ports.or(file.guest_ports);
         let retry_ms = self.retry_ms.or(file.retry_ms);
         let handshake_timeout_ms = self.handshake_timeout_ms.or(file.handshake_timeout_ms);
+        let soak_fields = self.soak_fields.or(file.soak_fields);
 
         if !file_present
             && ![
@@ -125,6 +137,7 @@ impl NetplayCliRaw {
                 guest_ports.is_some(),
                 retry_ms.is_some(),
                 handshake_timeout_ms.is_some(),
+                soak_fields.is_some(),
             ]
             .into_iter()
             .any(|specified| specified)
@@ -175,9 +188,10 @@ impl NetplayCliRaw {
             ownership,
             retry_interval: Duration::from_millis(u64::from(retry_ms)),
             handshake_timeout: Duration::from_millis(u64::from(handshake_timeout_ms)),
+            soak_fields,
         };
         // The public compatibility check includes the runtime's shape checks.
-        let shape = config.handshake(
+        let shape = config.handshake_with(
             [0; 32],
             [0; 32],
             SimulationPolicyDigest::from_bytes([0; 32]),
@@ -226,26 +240,6 @@ fn parse_ports(value: &str) -> Option<ControllerPortSet> {
     Some(ports)
 }
 
-pub fn parse_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != 2 * N || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; N];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(output, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    output
-}
-
 impl NetplayConfig {
     pub fn role(self) -> NetplayPeer {
         self.role
@@ -291,7 +285,18 @@ impl NetplayConfig {
         )
     }
 
-    pub fn handshake(
+    /// The offer for a game with this identity. The runtime-build field
+    /// carries its semantic fingerprint, not a hash of this executable.
+    pub fn handshake(self, identity: SemanticIdentity) -> HandshakeConfig {
+        self.handshake_with(
+            identity.rom_sha256,
+            *identity.fingerprint().as_bytes(),
+            identity.simulation_settings,
+            identity.tv_type,
+        )
+    }
+
+    fn handshake_with(
         self,
         rom_sha256: [u8; 32],
         runtime_build: [u8; 32],
@@ -350,6 +355,7 @@ impl NetplayConfig {
                     .try_into()
                     .expect("validated handshake timeout"),
             ),
+            soak_fields: self.soak_fields,
         };
         toml::to_string(&raw).expect("serialize validated netplay config")
     }
@@ -365,46 +371,124 @@ fn hash_fields(domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub fn runtime_fingerprint(lane: &str, program_identity: &[u8], renderer: &str) -> [u8; 32] {
-    hash_fields(
-        b"fn64-shell-netplay-build-v1",
-        &[
-            env!("CARGO_PKG_VERSION").as_bytes(),
-            lane.as_bytes(),
-            program_identity,
-            renderer.as_bytes(),
-        ],
-    )
+/// How guest instructions execute. Lanes charge guest time at different block
+/// boundaries, so peers must run the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Each build constructs only the lanes it can run.
+pub enum ExecutionLane {
+    LinkedC,
+    LinkedRust,
+    Dynamic,
+    Native,
 }
 
-pub fn simulation_policy(
-    title_digest: Option<[u8; 32]>,
-    ports: ControllerPortSet,
-    controller_pak: bool,
-    save_chip: CartridgeSaveChip,
-    tv_type: TvType,
-    boot_policy: &[u8],
-) -> SimulationPolicyDigest {
-    let save_tag = match save_chip {
-        CartridgeSaveChip::None => 0,
-        CartridgeSaveChip::Eeprom4k => 1,
-        CartridgeSaveChip::Eeprom16k => 2,
-        CartridgeSaveChip::SramBanked => 3,
-        CartridgeSaveChip::FlashRam => 4,
-    };
-    SimulationPolicyDigest::from_bytes(hash_fields(
-        b"fn64-shell-netplay-policy-v1",
-        &[
-            title_digest.as_ref().map_or(&[][..], |digest| &digest[..]),
+impl ExecutionLane {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::LinkedC => "linked-c",
+            Self::LinkedRust => "linked-rs",
+            Self::Dynamic => "dynamic",
+            Self::Native => "native",
+        }
+    }
+}
+
+/// Host choices that change guest-visible state or timing. Values the
+/// handshake compares on its own (ROM, TV type, save type) stay out, so that a
+/// mismatch in one of them is reported by name.
+pub struct SimulationSettings<'a> {
+    pub title_digest: Option<[u8; 32]>,
+    pub ports: ControllerPortSet,
+    pub controller_pak: bool,
+    pub lane: ExecutionLane,
+    pub renderer: &'a str,
+    pub boot_policy: &'a [u8],
+}
+
+impl SimulationSettings<'_> {
+    pub fn digest(&self) -> SimulationPolicyDigest {
+        SimulationPolicyDigest::from_bytes(hash_fields(
+            b"fn64-shell-netplay-policy-v2",
             &[
-                ports.bits(),
-                u8::from(controller_pak),
-                save_tag,
-                tv_type as u8,
+                self.title_digest
+                    .as_ref()
+                    .map_or(&[][..], |digest| &digest[..]),
+                &[self.ports.bits(), u8::from(self.controller_pak)],
+                self.lane.name().as_bytes(),
+                self.renderer.as_bytes(),
+                self.boot_policy,
             ],
-            boot_policy,
-        ],
-    ))
+        ))
+    }
+}
+
+pub fn save_type_mode(chip: CartridgeSaveChip) -> SaveTypeMode {
+    match chip {
+        CartridgeSaveChip::None => SaveTypeMode::None,
+        CartridgeSaveChip::Eeprom4k => SaveTypeMode::Eeprom4k,
+        CartridgeSaveChip::Eeprom16k => SaveTypeMode::Eeprom16k,
+        CartridgeSaveChip::SramBanked => SaveTypeMode::SramBanked,
+        CartridgeSaveChip::FlashRam => SaveTypeMode::FlashRam,
+    }
+}
+
+/// Input for `port` at one poll of an unattended soak: a new stick direction
+/// every half second or so, with Start and A tapped to move through menus.
+fn soak_pad(port: ControllerPort, ordinal: ControllerPollOrdinal) -> ContInput {
+    const START: u16 = 0x1000;
+    const BUTTONS: [u16; 6] = [0x8000, 0x4000, 0x8000, 0x2000, 0x0010, 0x0008];
+    let poll = ordinal.get();
+    let step = poll / 32;
+    // SplitMix64, so the script needs no state and each port differs.
+    let mut mix = (step * 4 + port.index() as u64).wrapping_add(1);
+    mix = mix.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mix = (mix ^ (mix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mix ^= mix >> 27;
+    let held = poll % 32 < 8;
+    let button = match (held, step % 8) {
+        (false, _) => 0,
+        (true, 0) => START,
+        (true, _) => BUTTONS[(mix % BUTTONS.len() as u64) as usize],
+    };
+    let axis = |byte: u64| (byte % 161) as i16 - 80;
+    ContInput {
+        button,
+        stick_x: axis(mix >> 32 & 0xff) as i8,
+        stick_y: axis(mix >> 40 & 0xff) as i8,
+    }
+}
+
+/// Cost of the committed-state digest, one sample per poll.
+#[derive(Default)]
+struct DigestCost {
+    samples_us: Vec<u32>,
+}
+
+impl DigestCost {
+    fn record(&mut self, elapsed: Duration) {
+        self.samples_us
+            .push(u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX));
+    }
+
+    /// Mean, median, 99th percentile and maximum, in microseconds.
+    fn summary(&self) -> Option<[u32; 4]> {
+        let mut sorted = self.samples_us.clone();
+        sorted.sort_unstable();
+        let last = sorted.len().checked_sub(1)?;
+        let total: u64 = sorted.iter().copied().map(u64::from).sum();
+        let mean = u32::try_from(total / sorted.len() as u64).expect("a mean of u32 values");
+        let at = |index: usize| sorted[index];
+        Some([mean, at(last / 2), at(last * 99 / 100), at(last)])
+    }
+}
+
+/// Where an unattended soak stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoakStatus {
+    Running,
+    /// Every field ran; still exchanging the last digests. Do not advance.
+    Draining,
+    Finished,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -486,10 +570,17 @@ pub struct NetplaySession {
     pending_digest: Option<PendingDigest>,
     pending_input: Option<InputBundle>,
     prefix_queued: bool,
+    /// Something was queued since the last transmission.
+    unsent: bool,
     first_poll_at: Option<Instant>,
     next_tick_at: Option<Instant>,
     next_commit: ControllerPollOrdinal,
     last_local_digest: Option<SimulationStateDigest>,
+    digest_cost: DigestCost,
+    commit_span: Option<(Instant, Instant)>,
+    completed_fields: u64,
+    /// When a finished soak first saw every digest matched.
+    drained_at: Option<Instant>,
     stopped: bool,
 }
 
@@ -508,7 +599,7 @@ impl NetplaySession {
     ) -> Result<Self, NetplayError> {
         validate_addresses(socket.local_addr()?, config.peer)?;
         if handshake
-            != config.handshake(
+            != config.handshake_with(
                 handshake.rom_sha256,
                 handshake.runtime_build,
                 handshake.simulation_policy,
@@ -546,10 +637,15 @@ impl NetplaySession {
             pending_digest: None,
             pending_input: None,
             prefix_queued: false,
+            unsent: false,
             first_poll_at: None,
             next_tick_at: None,
             next_commit: ControllerPollOrdinal::ZERO,
             last_local_digest: None,
+            digest_cost: DigestCost::default(),
+            commit_span: None,
+            completed_fields: 0,
+            drained_at: None,
             stopped: false,
         })
     }
@@ -560,6 +656,20 @@ impl NetplaySession {
         mut sample_local: impl FnMut(ControllerPort) -> ContInput,
     ) -> Result<NetplayStatus, NetplayError> {
         let result = self.drive_network(now, &mut sample_local);
+        if self.soak_ran_every_field()
+            && self.matched_polls() == self.committed_polls()
+            && matches!(
+                result,
+                Err(NetplayError::Transport(UdpTransportError::Disconnected(
+                    DisconnectReason::Finished
+                )))
+            )
+        {
+            // The peer finished the same soak first; nothing is left to compare.
+            self.stopped = true;
+            self.drained_at = now.checked_sub(SOAK_LINGER);
+            return Ok(NetplayStatus::Stalled);
+        }
         self.finish_operation(result)
     }
 
@@ -606,7 +716,7 @@ impl NetplaySession {
             self.queue_startup(sample_local)?;
         }
         self.flush_pending()?;
-        if tick_due && self.next_tick_at.is_some_and(|at| now >= at) {
+        if self.unsent || (tick_due && self.next_tick_at.is_some_and(|at| now >= at)) {
             self.tick(now)?;
         }
         if self.has_backpressure()
@@ -617,8 +727,37 @@ impl NetplaySession {
         Ok(NetplayStatus::Ready)
     }
 
+    /// Count one completed VI field.
+    pub fn note_field(&mut self) {
+        self.completed_fields += 1;
+    }
+
+    fn soak_ran_every_field(&self) -> bool {
+        self.config
+            .soak_fields
+            .is_some_and(|fields| self.completed_fields >= fields.get())
+    }
+
+    /// Call after `poll_network`. A soak ends only once every committed poll
+    /// has been compared, and stays a little longer so the peer can finish.
+    pub fn soak_status(&mut self, now: Instant) -> SoakStatus {
+        if !self.soak_ran_every_field() {
+            return SoakStatus::Running;
+        }
+        if self.matched_polls() != self.committed_polls() || self.has_backpressure() {
+            return SoakStatus::Draining;
+        }
+        let drained_at = *self.drained_at.get_or_insert(now);
+        if now.saturating_duration_since(drained_at) >= SOAK_LINGER {
+            SoakStatus::Finished
+        } else {
+            SoakStatus::Draining
+        }
+    }
+
     fn tick(&mut self, now: Instant) -> Result<(), NetplayError> {
         self.transport.tick()?;
+        self.unsent = false;
         self.next_tick_at = Some(now + self.config.retry_interval);
         Ok(())
     }
@@ -634,6 +773,7 @@ impl NetplaySession {
                     ContInput::default()
                 })?;
                 self.transport.queue_input(neutral)?;
+                self.unsent = true;
             }
             self.pending_input =
                 Some(self.local_input(ControllerPollOrdinal::new(delay), sample_local)?);
@@ -647,13 +787,18 @@ impl NetplaySession {
         ordinal: ControllerPollOrdinal,
         sample_local: &mut impl FnMut(ControllerPort) -> ContInput,
     ) -> Result<InputBundle, InputBundleError> {
+        let soaking = self.config.soak_fields.is_some();
         InputBundle::try_new(
             self.config.session,
             ordinal,
-            self.config
-                .local_ports()
-                .iter()
-                .map(|port| (port, sample_local(port))),
+            self.config.local_ports().iter().map(|port| {
+                let pad = if soaking {
+                    soak_pad(port, ordinal)
+                } else {
+                    sample_local(port)
+                };
+                (port, pad)
+            }),
         )
     }
 
@@ -685,12 +830,16 @@ impl NetplaySession {
                 if self.has_backpressure() {
                     return Err(NetplayError::AdvanceWhileStalled(poll.ordinal));
                 }
+                let started = Instant::now();
                 let digest = fn64_abi::simulation_state_digest().map_err(|source| {
                     NetplayError::DigestCapture {
                         ordinal: poll.ordinal,
                         source,
                     }
                 })?;
+                let finished = Instant::now();
+                self.digest_cost.record(finished - started);
+                self.commit_span.get_or_insert((started, started)).1 = started;
                 self.last_local_digest = Some(digest);
                 self.next_commit = poll
                     .ordinal
@@ -711,6 +860,11 @@ impl NetplaySession {
                     if self.pending_digest.is_none() {
                         self.flush_pending()?;
                     }
+                }
+                // The peer may already be waiting for this input. The retry
+                // interval paces only repeats.
+                if self.unsent {
+                    self.tick(Instant::now())?;
                 }
             }
         }
@@ -734,14 +888,20 @@ impl NetplaySession {
         }
         if let Some(PendingDigest::Send(report)) = self.pending_digest {
             match self.transport.queue_digest(report) {
-                Ok(()) => self.pending_digest = None,
+                Ok(()) => {
+                    self.pending_digest = None;
+                    self.unsent = true;
+                }
                 Err(UdpTransportError::SendWindowFull { .. }) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
         }
         if let Some(bundle) = self.pending_input {
             match self.transport.queue_input(bundle) {
-                Ok(()) => self.pending_input = None,
+                Ok(()) => {
+                    self.pending_input = None;
+                    self.unsent = true;
+                }
                 Err(
                     UdpTransportError::SendWindowFull { .. }
                     | UdpTransportError::OutsideWindow { .. },
@@ -835,6 +995,24 @@ impl NetplaySession {
         self.last_local_digest
     }
 
+    /// Digest cost and poll rate for the exit report.
+    pub fn cost_report(&self) -> Option<String> {
+        let [mean, p50, p99, max] = self.digest_cost.summary()?;
+        let (first, last) = self.commit_span?;
+        let seconds = (last - first).as_secs_f64();
+        let intervals = self.digest_cost.samples_us.len() - 1;
+        let rate = if seconds > 0.0 {
+            intervals as f64 / seconds
+        } else {
+            0.0
+        };
+        Some(format!(
+            "digest_us mean={mean} p50={p50} p99={p99} max={max} polls_per_second={rate:.2} \
+             poll_seconds={seconds:.1} fields={}",
+            self.completed_fields
+        ))
+    }
+
     pub fn stats(&self) -> UdpTransportStats {
         self.transport.stats()
     }
@@ -850,6 +1028,7 @@ impl NetplaySession {
     pub fn is_stalled(&self) -> bool {
         !self.is_established()
             || self.has_backpressure()
+            || self.soak_ran_every_field()
             || fn64_abi::controller_input_wait().is_some()
     }
 
@@ -982,30 +1161,83 @@ mod tests {
     }
 
     #[test]
-    fn build_and_simulation_fingerprints_bind_their_declared_inputs() {
-        let build = runtime_fingerprint("c", b"program", "reference");
-        for distinct in [
-            runtime_fingerprint("rs", b"program", "reference"),
-            runtime_fingerprint("c", b"other-program", "reference"),
-            runtime_fingerprint("c", b"program", "wgpu"),
-        ] {
-            assert_ne!(build, distinct);
-        }
+    fn simulation_settings_bind_every_declared_input() {
         let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
-        let other_ports = ControllerPortSet::from_ports([ControllerPort::PORT_2]);
-        let policy = |title, ports, pak, save, tv| {
-            simulation_policy(Some([title; 32]), ports, pak, save, tv, &[])
+        let base = || SimulationSettings {
+            title_digest: Some([1; 32]),
+            ports,
+            controller_pak: false,
+            lane: ExecutionLane::Dynamic,
+            renderer: "wgpu",
+            boot_policy: &[],
         };
-        let base = policy(1, ports, false, CartridgeSaveChip::None, TvType::Ntsc);
+        assert_eq!(base().digest(), base().digest());
         for distinct in [
-            policy(2, ports, false, CartridgeSaveChip::None, TvType::Ntsc),
-            policy(1, other_ports, false, CartridgeSaveChip::None, TvType::Ntsc),
-            policy(1, ports, true, CartridgeSaveChip::None, TvType::Ntsc),
-            policy(1, ports, false, CartridgeSaveChip::FlashRam, TvType::Ntsc),
-            policy(1, ports, false, CartridgeSaveChip::None, TvType::Pal),
+            SimulationSettings {
+                title_digest: Some([2; 32]),
+                ..base()
+            },
+            SimulationSettings {
+                ports: ControllerPortSet::from_ports([ControllerPort::PORT_2]),
+                ..base()
+            },
+            SimulationSettings {
+                controller_pak: true,
+                ..base()
+            },
+            SimulationSettings {
+                lane: ExecutionLane::Native,
+                ..base()
+            },
+            SimulationSettings {
+                renderer: "reference",
+                ..base()
+            },
+            SimulationSettings {
+                boot_policy: &[1],
+                ..base()
+            },
         ] {
-            assert_ne!(base, distinct);
+            assert_ne!(base().digest(), distinct.digest());
         }
+    }
+
+    #[test]
+    fn the_offer_carries_a_fingerprint_of_the_game_and_not_of_the_executable() {
+        let identity = SemanticIdentity {
+            rom_sha256: [3; 32],
+            tv_type: TvType::Pal,
+            save_type: save_type_mode(CartridgeSaveChip::FlashRam),
+            simulation_settings: SimulationPolicyDigest::from_bytes([4; 32]),
+        };
+        let offer = raw().resolve(None).unwrap().unwrap().handshake(identity);
+        assert_eq!(offer.runtime_build, *identity.fingerprint().as_bytes());
+        assert_eq!((offer.rom_sha256, offer.tv_type), ([3; 32], TvType::Pal));
+        assert_eq!(offer.simulation_policy, identity.simulation_settings);
+    }
+
+    #[test]
+    fn soak_input_is_a_pure_function_of_port_and_poll() {
+        let pads = |port| {
+            (0..512)
+                .map(|poll| soak_pad(port, ControllerPollOrdinal::new(poll)))
+                .collect::<Vec<_>>()
+        };
+        let first = pads(ControllerPort::PORT_1);
+        assert_eq!(first, pads(ControllerPort::PORT_1));
+        assert_ne!(first, pads(ControllerPort::PORT_2));
+        assert!(first.iter().any(|pad| pad.button == 0x1000));
+        assert!(first.iter().any(|pad| pad.button == 0));
+    }
+
+    #[test]
+    fn digest_cost_reports_mean_median_tail_and_maximum() {
+        let mut cost = DigestCost::default();
+        assert_eq!(cost.summary(), None);
+        for us in 1..=101 {
+            cost.record(Duration::from_micros(us));
+        }
+        assert_eq!(cost.summary(), Some([51, 51, 100, 101]));
     }
 
     #[test]

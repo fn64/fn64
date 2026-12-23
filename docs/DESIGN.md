@@ -41,6 +41,7 @@ fn64-timing-trace producer-neutral typed device-timing wire and DeviceFabric cap
 fn64-discover-core ROM discovery library: symbol/section metadata without a decomp (Phase D)
 fn64-discover  ROM discovery CLI; re-exports fn64-discover-core so `fn64_discover::*` paths are stable
 fn64-inspect   headless CLI, library, and MCP/JSON-RPC bridge for display-list, TMEM, interactive RDRAM diff, call-census, and TitlePlugin hook inspection
+fn64-net       netplay session identity, all-peer admission, and the loopback bridge between two-party runners
 fn64-relay-local self-hostable WebSocket relay, WS/Direct LAN lockstep transport, and test proxy
 ```
 
@@ -52,7 +53,7 @@ The workspace's normal dependency graph is one-way. Edges come from
 dependencies.
 
 ```
-fn64-shell ──> fn64-abi, fn64-app, fn64-audio, fn64-boot-harness, fn64-render,
+fn64-shell ──> fn64-abi, fn64-app, fn64-audio, fn64-boot-harness, fn64-net, fn64-render,
                fn64-render-reference, fn64-render-rt64, fn64-render-wgpu,
                fn64-rom-intake, fn64-runtime, fn64-session*, fn64-timing-trace, fn64-ui
 fn64-session ──> fn64-abi, fn64-audio, fn64-cpu-runtime, fn64-discover-core, fn64-render,
@@ -78,6 +79,7 @@ fn64-discover-core ──> fn64-abi, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
 fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
 fn64-timing-trace ──> fn64-runtime
 fn64-inspect ──> fn64-render-ir, fn64-runtime
+fn64-net ──> fn64-runtime
 fn64-relay-local ──> fn64-runtime
 fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui, fn64-app
                have no normal workspace dependencies

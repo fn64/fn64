@@ -62,7 +62,7 @@ pub struct HandshakeConfig {
     pub session: NetplaySessionId,
     pub protocol_version: u16,
     pub rom_sha256: [u8; 32],
-    /// Fingerprint of the deterministic runtime build and exact linked game program.
+    /// Caller-supplied fingerprint of the simulation both builds must run.
     pub runtime_build: [u8; 32],
     pub tv_type: TvType,
     pub ports: ControllerPortSet,
@@ -82,7 +82,6 @@ impl HandshakeConfig {
             ),
             (self.session == remote.session, SessionIdentity),
             (self.rom_sha256 == remote.rom_sha256, RomIdentity),
-            (self.runtime_build == remote.runtime_build, RuntimeBuild),
             (self.tv_type == remote.tv_type, TvType),
             (self.ports == remote.ports, PortSet),
             (self.ownership == remote.ownership, PortOwnership),
@@ -92,6 +91,9 @@ impl HandshakeConfig {
                 self.simulation_policy == remote.simulation_policy,
                 SimulationPolicy,
             ),
+            // Last: the fingerprint also covers the fields above, and would
+            // otherwise hide which of them differs.
+            (self.runtime_build == remote.runtime_build, RuntimeBuild),
         ] {
             if !matches {
                 return Err(mismatch);
@@ -142,7 +144,7 @@ pub enum HandshakeMismatch {
     SessionIdentity = 2,
     #[error("ROM identities differ")]
     RomIdentity = 3,
-    #[error("runtime build fingerprints differ")]
+    #[error("build fingerprints differ (simulation protocol or save type)")]
     RuntimeBuild = 4,
     #[error("TV standards differ")]
     TvType = 5,

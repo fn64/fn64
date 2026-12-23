@@ -46,6 +46,8 @@ fn64-session = { path = "../fn64-session", optional = true }
 # launch policy, and the AppFlow switch state machine (Stage 8b).
 fn64-app = { path = "../fn64-app" }
 fn64-ui = { path = "../fn64-ui" }
+# Semantic build fingerprint for the netplay handshake.
+fn64-net = { path = "../fn64-net" }
 fn64-render = { path = "../fn64-render" }
 fn64-render-reference = { path = "../fn64-render-reference" }
 fn64-render-rt64 = { path = "../fn64-render-rt64" }

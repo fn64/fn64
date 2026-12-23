@@ -1,0 +1,17 @@
+[package]
+name = "fn64-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Netplay session identity (semantic build fingerprint v2), all-peer admission, and the loopback bridge between two-party game runners."
+
+[[bin]]
+name = "fn64-net-bridge"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fn64-runtime = { path = "../fn64-runtime" }
+sha2 = "0.10"
+thiserror.workspace = true

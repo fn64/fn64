@@ -129,6 +129,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-discover-core` | ROM discovery library: symbol/section metadata without a decomp |
 | `fn64-discover` | ROM discovery CLI (`fn64-discover` binary); re-exports `fn64-discover-core` |
 | `fn64-inspect` | Agent-accessible headless CLI, library, and MCP/JSON-RPC bridge (`serve`) for display-list/TMEM dumps, interactive RDRAM diffing (`rdram-watch`, `rdram-diff`), call census (`call-census`), and hook/profile discovery (`scan-hooks`) |
+| `fn64-net` | Netplay session identity (semantic build fingerprint v2), all-peer admission, and the `fn64-net-bridge` loopback bridge between two-party game runners |
 | `fn64-relay-local` | Self-hostable/CI Rust WebSocket relay mirroring `infra/fn64-relay`, unified WS/Direct LAN lockstep transport, session coordinator, and fault-injecting test proxy |
 
 `fn64-recomp` was once "planned, once the runtime earns it" — it exists and

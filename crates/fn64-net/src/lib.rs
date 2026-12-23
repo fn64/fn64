@@ -1,0 +1,37 @@
+//! Session coordination above `fn64-runtime`'s two-party netplay protocol.
+//!
+//! A game runner speaks `FN64NP01` to one opposite peer on loopback. The
+//! bridge stands in for that peer, so more peers can be added behind it
+//! without changing the runner or `fn64-runtime`. This slice routes two.
+
+pub mod admission;
+pub mod bridge;
+pub mod fingerprint;
+pub mod loopback;
+
+pub use admission::{Admission, AdmissionGate, IdentityField, IdentityMismatch, PeerId};
+pub use bridge::{BridgeStats, DigestTally, Outbound, TwoPartyBridge};
+pub use fingerprint::{
+    SaveTypeMode, SemanticFingerprint, SemanticIdentity, SIMULATION_PROTOCOL_VERSION,
+};
+pub use loopback::{BridgeOutcome, BridgeReport, LoopbackBridge, SeatAddresses};
+
+pub fn parse_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != 2 * N || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    output
+}

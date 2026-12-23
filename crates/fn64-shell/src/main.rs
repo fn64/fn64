@@ -370,11 +370,19 @@ fn run_unlinked() {
         std::process::exit(2);
     }
     if knobs.netplay.is_some() {
-        eprintln!(
-            "[fn64-shell] --netplay-* requires a linked game; {}",
-            intake::contract_notice()
-        );
-        std::process::exit(2);
+        #[cfg(not(fn64_runtime_rom))]
+        {
+            eprintln!(
+                "[fn64-shell] --netplay-* requires a linked game; {}",
+                intake::contract_notice()
+            );
+            std::process::exit(2);
+        }
+        #[cfg(fn64_runtime_rom)]
+        if knobs.rom.is_none() {
+            eprintln!("[fn64-shell] --netplay-* requires --rom <path>");
+            std::process::exit(2);
+        }
     }
     if knobs.debug.export_video.is_some() {
         eprintln!(
@@ -728,7 +736,7 @@ mod game {
         GuestCheckpoint, HeartbeatCadence,
     };
     use crate::input_map::{InputConfig, PadState};
-    use crate::netplay::{AdvanceDisposition, NetplayError, NetplaySession, NetplayStatus};
+    use crate::netplay::{AdvanceDisposition, NetplayError, NetplaySession, NetplayStatus, SoakStatus};
     use crate::pump_census::CallbackPhase;
     #[cfg(fn64_game_linked)]
     use crate::timing::subfield_device_deadline;
@@ -850,11 +858,29 @@ mod game {
         }
     }
 
-    #[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+    #[cfg(fn64_game_linked)]
     struct InFlightFieldPump {
         drain: RetraceDrain,
         retrace: Option<u64>,
         held_advance: Option<u64>,
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    struct InFlightFieldPump {
+        drain: RetraceDrain,
+        start_vi_interrupts: u64,
+        held_advance: Option<HeldAdvance>,
+    }
+
+    /// A time target chosen before a netplay wait. It is reached exactly as
+    /// chosen, so a peer that waited and one that did not stop at the same
+    /// instants.
+    #[cfg(not(fn64_game_linked))]
+    #[derive(Clone, Copy)]
+    enum HeldAdvance {
+        /// Nothing was runnable; the idle thread gets another turn afterwards.
+        Idle(u64),
+        HostKernel(u64),
     }
 
     /// Everything the guest side of a session owns: the booted game, guest
@@ -1963,9 +1989,11 @@ mod game {
                 .then(|| crate::native_program::take_for(identity.id()))
                 .flatten();
             #[cfg(not(fn64_game_linked))]
+            let runs_native_code = generated.is_some();
+            #[cfg(not(fn64_game_linked))]
             println!(
                 "[fn64-shell] engine: {}",
-                if generated.is_some() {
+                if runs_native_code {
                     "native (this ROM's resident code is compiled; overlays run dynamically)"
                 } else {
                     "dynamic"
@@ -2011,34 +2039,39 @@ mod game {
                     );
                     std::process::exit(2);
                 }
-                use sha2::Digest as _;
                 let install = || -> Result<NetplaySession, NetplayError> {
-                    let path = std::env::current_exe()?;
-                    let mut executable = std::fs::File::open(path)?;
-                    let mut program_hash = sha2::Sha256::new();
-                    std::io::copy(&mut executable, &mut program_hash)?;
-                    let program_hash = program_hash.finalize();
+                    use crate::netplay::ExecutionLane;
                     let renderer = if active_renderer == "wgpu" {
                         format!("{active_renderer}:{:?}", knobs.render.wgpu)
                     } else {
                         active_renderer.to_owned()
                     };
-                    let runtime_build = crate::netplay::runtime_fingerprint(
-                        knobs.recomp.as_str(),
-                        &program_hash,
-                        &renderer,
-                    );
-                    let policy = crate::netplay::simulation_policy(
-                        Some(digest),
-                        config.ports(),
-                        enable_controller_pak,
-                        save_chip,
+                    #[cfg(fn64_game_linked)]
+                    let lane = match knobs.recomp {
+                        crate::cli::RecompLane::C => ExecutionLane::LinkedC,
+                        crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
+                    };
+                    #[cfg(not(fn64_game_linked))]
+                    let lane = if runs_native_code {
+                        ExecutionLane::Native
+                    } else {
+                        ExecutionLane::Dynamic
+                    };
+                    let settings = crate::netplay::SimulationSettings {
+                        title_digest: Some(digest),
+                        ports: config.ports(),
+                        controller_pak: enable_controller_pak,
+                        lane,
+                        renderer: &renderer,
+                        boot_policy: &netplay_boot_policy,
+                    };
+                    let handshake = config.handshake(fn64_net::SemanticIdentity {
+                        rom_sha256: crate::netplay::parse_hex(identity.id())
+                            .expect("validated game identity is a SHA-256"),
                         tv_type,
-                        &netplay_boot_policy,
-                    );
-                    let rom_sha256 = crate::netplay::parse_hex(identity.id())
-                        .expect("validated game identity is a SHA-256");
-                    let handshake = config.handshake(rom_sha256, runtime_build, policy, tv_type);
+                        save_type: crate::netplay::save_type_mode(save_chip),
+                        simulation_settings: settings.digest(),
+                    });
                     NetplaySession::install(config, handshake)
                 };
                 install().unwrap_or_else(|error| {
@@ -2239,9 +2272,10 @@ mod game {
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
             #[cfg(not(fn64_game_linked))]
-            return self.pump_guest_kernel_field();
+            let field = self.pump_guest_kernel_field();
             #[cfg(fn64_game_linked)]
-            self.pump_field()
+            let field = self.pump_field();
+            field
                 .expect("headless field pump has no netplay session")
                 .expect("headless field pump cannot stall on netplay")
         }
@@ -2307,48 +2341,88 @@ mod game {
         /// it woke, which relies on host-scheduled guest threads going idle.
         /// Here thread 0 is the whole guest, its idle loop included, so it
         /// never quiesces and jumping the clock would drop its CPU time.
+        ///
+        /// Under netplay the field can stop at a controller poll whose input has
+        /// not arrived; it returns `None` and the next call resumes it.
         #[cfg(not(fn64_game_linked))]
-        fn pump_guest_kernel_field(&mut self) -> RetraceOutcome {
-            self.applied_port_mask = sync_pif_ports(
-                self.applied_port_mask,
-                self.port_mask.load_mask(),
-                self.port_count,
-                fn64_abi::set_controller_port_state,
-            );
+        fn pump_guest_kernel_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
             let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
-            let start = vi_interrupts();
-            let mut drain = RetraceDrain::new(fn64_abi::vi_swap_count());
-            while vi_interrupts() == start {
-                self.push_live_pads();
-                let next_priority = fn64_abi::next_runnable_priority();
-                let guest_thread_started = fn64_abi::has_started_guest_thread();
-                let stepped = drain.before_step(next_priority, guest_thread_started)
-                    == DrainDecision::Step
-                    && {
-                        let _phase = fn64_abi::host_execution_phase(
-                            fn64_audio::HostExecutionPhase::GuestStep,
-                        );
-                        fn64_abi::run_one_step()
-                    };
-                if stepped {
+            let lockstep = self.netplay.is_some();
+            let mut field = self.in_flight_field.take().unwrap_or_else(|| {
+                if !lockstep {
+                    self.applied_port_mask = sync_pif_ports(
+                        self.applied_port_mask,
+                        self.port_mask.load_mask(),
+                        self.port_count,
+                        fn64_abi::set_controller_port_state,
+                    );
+                }
+                InFlightFieldPump {
+                    drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
+                    start_vi_interrupts: vi_interrupts(),
+                    held_advance: None,
+                }
+            });
+            loop {
+                let disposition = if let Some(held) = field.held_advance {
+                    let (HeldAdvance::Idle(target) | HeldAdvance::HostKernel(target)) = held;
+                    let (reached, disposition) = self.advance_device(target)?;
+                    if reached {
+                        field.held_advance = None;
+                        if matches!(held, HeldAdvance::Idle(_)) {
+                            field.drain.rearm_idle();
+                        }
+                    }
+                    disposition
+                } else if lockstep && fn64_abi::controller_input_wait().is_some() {
+                    self.resume_held_step_wait()?
+                } else if vi_interrupts() != field.start_vi_interrupts {
+                    break;
+                } else if let Some(target) =
+                    lockstep.then(fn64_abi::host_kernel_work_deadline).flatten()
+                {
+                    // `run_one_step` would commit this before resuming a guest.
+                    // A wait there would put the digest on the other side of
+                    // that guest step from a peer whose input was ready.
+                    field.held_advance =
+                        Some(HeldAdvance::HostKernel(target.max(fn64_abi::sim_time())));
+                    continue;
+                } else {
+                    if !lockstep {
+                        self.push_live_pads();
+                    }
+                    let next_priority = fn64_abi::next_runnable_priority();
+                    let guest_thread_started = fn64_abi::has_started_guest_thread();
+                    let stepped = field.drain.before_step(next_priority, guest_thread_started)
+                        == DrainDecision::Step
+                        && {
+                            let _phase = fn64_abi::host_execution_phase(
+                                fn64_audio::HostExecutionPhase::GuestStep,
+                            );
+                            fn64_abi::run_one_step()
+                        };
+                    if !stepped {
+                        let deadline = fn64_abi::next_device_deadline()
+                            .expect("typed television standard must keep VI armed");
+                        field.held_advance =
+                            Some(HeldAdvance::Idle(deadline.max(fn64_abi::sim_time())));
+                        continue;
+                    }
                     let priority = next_priority.expect("drain authorized a step without work");
-                    drain.record_step(priority, guest_thread_started);
+                    field.drain.record_step(priority, guest_thread_started);
                     assert!(
-                        drain.steps() < STEPS_PER_PUMP,
+                        field.drain.steps() < STEPS_PER_PUMP,
                         "fn64-shell: guest reached {STEPS_PER_PUMP} scheduling steps without a VI interrupt"
                     );
-                } else {
-                    let _phase = fn64_abi::host_execution_phase(
-                        fn64_audio::HostExecutionPhase::DeviceAdvance,
-                    );
-                    let deadline = fn64_abi::next_device_deadline()
-                        .expect("typed television standard must keep VI armed");
-                    fn64_abi::advance_virtual_time(deadline.max(fn64_abi::sim_time()));
-                    drain.rearm_idle();
+                    self.after_advance()?
+                };
+                if disposition == AdvanceDisposition::Stalled {
+                    self.in_flight_field = Some(field);
+                    return Ok(None);
                 }
             }
             self.publish_rumble();
-            drain.finish(fn64_abi::vi_swap_count())
+            Ok(Some(field.drain.finish(fn64_abi::vi_swap_count())))
         }
 
         /// Push controller levels the window changed since the last step.
@@ -3668,6 +3742,16 @@ mod game {
             if self.netplay.is_some() && fn64_abi::controller_input_wait().is_some() {
                 return self.resume_held_step_wait();
             }
+            #[cfg(not(fn64_game_linked))]
+            if let Some(target) = self
+                .netplay
+                .is_some()
+                .then(fn64_abi::host_kernel_work_deadline)
+                .flatten()
+            {
+                self.boot_held_advance = Some(target.max(fn64_abi::sim_time()));
+                return Ok(AdvanceDisposition::Ready);
+            }
             let stepped = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
@@ -3719,11 +3803,17 @@ mod game {
             let now_t = std::time::Instant::now();
             if let Some(netplay) = &mut self.netplay {
                 let config = *netplay.config();
-                match netplay.poll_network(now_t, |port| {
+                let status = netplay.poll_network(now_t, |port| {
                     Self::sample_netplay_pad(config, &self.pad_latch, port)
-                }) {
-                    Ok(NetplayStatus::Ready) => {}
-                    Ok(NetplayStatus::Handshaking | NetplayStatus::Stalled) => {
+                });
+                let soak = netplay.soak_status(now_t);
+                match status {
+                    Ok(NetplayStatus::Ready) if soak == SoakStatus::Running => {}
+                    Ok(_) if soak == SoakStatus::Finished => {
+                        self.exit_path = "netplay-soak-complete";
+                        return Flow::Exit;
+                    }
+                    Ok(_) => {
                         self.netplay_was_stalled = true;
                         return Flow::Continue;
                     }
@@ -3769,7 +3859,7 @@ mod game {
             #[cfg(fn64_game_linked)]
             let field = self.pump_field();
             #[cfg(not(fn64_game_linked))]
-            let field = Ok(Some(self.pump_guest_kernel_field()));
+            let field = self.pump_guest_kernel_field();
             let outcome = match field {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
@@ -3778,6 +3868,9 @@ mod game {
                 }
                 Err(error) => return self.exit_netplay(error),
             };
+            if let Some(netplay) = &mut self.netplay {
+                netplay.note_field();
+            }
             self.resume_netplay_clock(std::time::Instant::now());
             let wall_clock = self
                 .emulated_wall_clock
@@ -4807,6 +4900,9 @@ mod game {
                 netplay.config().role(), netplay.committed_polls(), netplay.matched_polls(),
                 stats.sent, stats.duplicates, stats.discarded,
             );
+            if let Some(cost) = netplay.cost_report() {
+                eprintln!("[fn64-netplay] {cost}");
+            }
         }
         drop(shell.controller_replay.take());
         let stats = shell.present_cache.stats();

@@ -30,6 +30,7 @@ members = [
     "crates/fn64-discover",
     "crates/fn64-inspect",
     "crates/fn64-relay-local",
+    "crates/fn64-net",
 ]
 # Exclude the inert RT64 characterization portfolio from bare `cargo` commands
 # so everyday dev loops skip compiling ~146k LOC of characterization tests;
@@ -64,6 +65,7 @@ default-members = [
     "crates/fn64-discover",
     "crates/fn64-inspect",
     "crates/fn64-relay-local",
+    "crates/fn64-net",
 ]
 
 [workspace.package]

@@ -294,20 +294,22 @@ fn netplay_soak_child_worker() {
     let mut rdram = Rdram::new(DEFAULT_RDRAM_SIZE);
     // SAFETY: rdram stays live through the fixture and the session's teardown.
     unsafe { fn64_abi::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
-    let policy = netplay::simulation_policy(
-        Some([u8::from(guest && matches!(scenario, Scenario::HandshakeMismatch)); 32]),
-        config.ports(),
-        false,
-        fn64_boot_harness::CartridgeSaveChip::None,
-        TvType::Ntsc,
-        &[],
-    );
-    let handshake = config.handshake(
-        [0; 32],
-        netplay::runtime_fingerprint("fixture", b"raw-si", "none"),
-        policy,
-        TvType::Ntsc,
-    );
+    let settings = netplay::SimulationSettings {
+        title_digest: Some(
+            [u8::from(guest && matches!(scenario, Scenario::HandshakeMismatch)); 32],
+        ),
+        ports: config.ports(),
+        controller_pak: false,
+        lane: netplay::ExecutionLane::Dynamic,
+        renderer: "none",
+        boot_policy: &[],
+    };
+    let handshake = config.handshake(fn64_net::SemanticIdentity {
+        rom_sha256: [0; 32],
+        tv_type: TvType::Ntsc,
+        save_type: netplay::save_type_mode(fn64_boot_harness::CartridgeSaveChip::None),
+        simulation_settings: settings.digest(),
+    });
     let mut session = NetplaySession::install_with_socket(socket, config, handshake).unwrap();
     if !guest && matches!(scenario, Scenario::Match) {
         assert_eq!(
@@ -625,6 +627,6 @@ fn netplay_cli_rejects_non_loopback_peer() {
 
 #[cfg(not(fn64_game_linked))]
 #[test]
-fn netplay_cli_requires_a_linked_game_to_launch() {
-    assert_cli_rejected(&CLI, "--netplay-* requires a linked game");
+fn netplay_cli_needs_a_rom_but_not_a_linked_game() {
+    assert_cli_rejected(&CLI, "--netplay-* requires --rom");
 }

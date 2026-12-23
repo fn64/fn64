@@ -312,3 +312,58 @@ fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirem
     drop(gate);
     teardown();
 }
+
+/// Exact interleaving closed: the worker is inside a handed-off batch, then
+/// has finished it, while the emulation thread is still short of the
+/// retirement deadline. Neither instant may change the digest a peer reports.
+#[test]
+fn a_digest_during_a_handed_off_batch_ignores_worker_progress_and_binds_the_batch() {
+    let sample = |sp_rsp_cycles| {
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        let gate = register_gated_threaded_backend(rdram.len());
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+        });
+        let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+        let (_ingress, source) = bounded_input_loopback(
+            SESSION,
+            ports,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            ControllerPollOrdinal::ZERO,
+        )
+        .unwrap();
+        let guard = crate::AuthoritativeControllerInput::install(
+            Box::new(source),
+            SESSION,
+            ports,
+            ControllerPollOrdinal::ZERO,
+        )
+        .unwrap();
+        let idle = crate::simulation_state_digest().unwrap();
+        let parked = start_gated_batch(&mut rdram, &gate, sp_rsp_cycles);
+        crate::advance_virtual_time(parked.deadline - 1);
+
+        let forbidden = forbid_blocking_join("a digest before the retirement deadline");
+        let working = crate::simulation_state_digest().unwrap();
+        gate.release.send(()).unwrap();
+        gate.finished.recv().unwrap();
+        assert_eq!(crate::simulation_state_digest().unwrap(), working);
+        assert!(crate::task_dispatch::async_lle_render_pending());
+        forbidden.disarm();
+
+        crate::advance_virtual_time(parked.deadline);
+        let retired = crate::simulation_state_digest().unwrap();
+        assert_ne!(working, idle);
+        assert_ne!(working, retired);
+        drop(guard);
+        drop(gate);
+        teardown();
+        (working, retired)
+    };
+    // ABI state is thread-local, and only a fresh thread starts the executor
+    // and device clocks together.
+    let fresh = || std::thread::spawn(move || sample(SP_RSP_CYCLES)).join().unwrap();
+    assert_eq!(fresh(), fresh());
+}
