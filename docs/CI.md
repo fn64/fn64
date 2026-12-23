@@ -389,22 +389,31 @@ Rehearse the transition with a real full gate against a separate isolated
 origin starting at old main. After independent review and authorization,
 reserve the train for this lane alone. Old main has no verifier. Its train
 will check no runtime receipts or approvals for any lane in that batch.
-Set `REVIEWED_SHA` to the full commit ID from the final review. From the
-clean reviewed branch, run old main's launcher with its re-exec disabled
-for this transition only. The following commands can push main.
+If the branch is rebased after review, the reviewer of the rebased tip
+compares the two series with
+`git range-diff "$old_base..$reviewed_tip" "$new_base..$rebased_tip"`.
+Once the reviewer confirms the changes match, set `REVIEWED_SHA` to the
+new full commit ID. Otherwise keep the landing on hold. With no rebase,
+use the full commit ID from the final review.
+
+From the clean reviewed branch, run old main's launcher with its re-exec
+disabled for this transition only. The following commands can push main.
 
 ```sh
 set -eu
 git fetch -q origin +refs/heads/main:refs/remotes/origin/main
 base=$(git rev-parse refs/remotes/origin/main)
 tip=$(git rev-parse HEAD)
-test "$tip" = "${REVIEWED_SHA:?set the reviewed 40-character commit ID}"
+if [ "$tip" != "${REVIEWED_SHA:-}" ]; then
+  echo "First landing refused because REVIEWED_SHA is unset or differs from HEAD ($tip)." >&2
+  exit 1
+fi
 git merge-base --is-ancestor "$base" "$tip"
 test -z "$(git status --porcelain)"
 test -z "$(git ls-tree "$base" -- scripts/runtime_main.py)"
 launcher=$(mktemp)
 trap 'rm -f "$launcher"' EXIT
-git show "$base:scripts/land.sh" > "$launcher"
+git show "${base}:scripts/land.sh" > "$launcher"
 FN64_GATE_RUN=1 bash "$launcher" --full
 git fetch -q origin +refs/heads/main:refs/remotes/origin/main
 test "$(git rev-parse refs/remotes/origin/main)" = "$tip"

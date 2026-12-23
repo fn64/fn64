@@ -1,4 +1,5 @@
 """Main owns approval decisions, even when the candidate edits the verifier."""
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,27 @@ from unittest.mock import patch
 import runtime_receipt as receipt
 import runtime_run as screen
 import test_runtime_receipt as fixtures
+
+
+def enforced(root: Path) -> bool:
+    return json.loads((root / receipt.ENFORCEMENT).read_bytes())["enforce"]
+
+
+@cache
+def runner_modules(root: Path) -> frozenset[str]:
+    """Probe the checkout in isolation so test imports cannot enter the fixture."""
+    code = """
+from pathlib import Path
+import sys
+sys.path.insert(0, 'scripts')
+import runtime_screen, runtime_run, runtime_main
+for m in sys.modules.copy().values():
+    f = getattr(m, '__file__', None)
+    if f and Path(f).is_relative_to(Path.cwd()):
+        print(Path(f).relative_to(Path.cwd()))
+"""
+    loaded = subprocess.check_output([sys.executable, "-I", "-S", "-B", "-c", code], cwd=root, text=True)
+    return frozenset(loaded.splitlines())
 
 
 class Approval(fixtures.Landing):
@@ -230,14 +252,15 @@ class Approval(fixtures.Landing):
                 self.land(refused=False)
 
     def test_decision_switch_boolean(self):
-        policy = json.loads((screen.ROOT / receipt.ENFORCEMENT).read_bytes())
-        self.assertIs(type(policy["enforce"]), bool)
+        self.assertIs(type(enforced(screen.ROOT)), bool)
 
     def check_runner_lists(self, root, loaded, sources):
-        if not json.loads((root / receipt.ENFORCEMENT).read_bytes())["enforce"]:
+        if not enforced(root):
             return
         self.assertEqual(loaded, receipt.PYTHON_RUNNER)
         self.assertEqual(sources, {p for p in receipt.BUILD_RUNNER if p.startswith("tools/stage-d/src/")})
+        for path in receipt.PROTECTED - {"tools/stage-d/build.rs"}:
+            self.assertTrue((root / path).is_file(), path)
 
     def test_decision_list_enforcement(self):
         self.git("switch", "-q", "main")
@@ -258,28 +281,33 @@ class Approval(fixtures.Landing):
                 policy.write_text('{"enforce":false}')
                 self.check_runner_lists(self.root, loaded, files)
                 policy.write_text('{"enforce":true}')
-                with self.assertRaises(AssertionError):
+                with self.assertRaisesRegex(AssertionError, "extra"):
                     self.check_runner_lists(self.root, loaded, files)
+
+    def test_decision_missing_listed_file(self):
+        path = "scripts/probe-at-main.sh"
+        sources = {p for p in receipt.BUILD_RUNNER if p.startswith("tools/stage-d/src/")}
+        with patch.object(receipt, "PROTECTED", {path}):
+            for replacement in (None, "scripts/renamed.sh"):
+                with self.subTest(replacement=replacement):
+                    Path(path).touch()
+                    if replacement:
+                        Path(path).rename(replacement)
+                    else:
+                        Path(path).unlink()
+                    policy = self.root / receipt.ENFORCEMENT
+                    policy.write_text('{"enforce":false}')
+                    self.check_runner_lists(self.root, receipt.PYTHON_RUNNER, sources)
+                    policy.write_text('{"enforce":true}')
+                    with self.assertRaisesRegex(AssertionError, path):
+                        self.check_runner_lists(self.root, receipt.PYTHON_RUNNER, sources)
 
     def test_decision_loaded_files(self):
         root = screen.ROOT
-        code = """
-from pathlib import Path
-import sys
-sys.path.insert(0, 'scripts')
-import runtime_screen, runtime_run, runtime_main
-for m in sys.modules.copy().values():
-    f = getattr(m, '__file__', None)
-    if f and Path(f).is_relative_to(Path.cwd()):
-        print(Path(f).relative_to(Path.cwd()))
-"""
-        loaded = subprocess.check_output([sys.executable, "-I", "-B", "-c", code], cwd=root, text=True)
         for path in (root / receipt.GUARD_FILE, screen.POLICY, screen.paired.CRITERIA_PATH, *screen.paired.SCORER_PATHS):
             self.assertIn(str(path.relative_to(root)), receipt.PROTECTED)
         sources = {str(p.relative_to(root)) for p in (root / "tools/stage-d/src").rglob("*.rs")}
-        self.check_runner_lists(root, set(loaded.splitlines()), sources)
-        for path in receipt.PROTECTED - {"tools/stage-d/build.rs"}:
-            self.assertTrue((root / path).is_file(), path)
+        self.check_runner_lists(root, runner_modules(root), sources)
 
     def test_decision_only_main_verifies(self):
         for name in ("runtime_main", "runtime_receipt", "runtime_scope"):

@@ -81,13 +81,25 @@ class Handoff(fixtures.Approval):
         del os.environ["FN64_GATE_RUN"]
         os.environ["GIT_COMMITTER_DATE"] = "2026-12-22T15:00:00Z"
         self.git("switch", "-q", "main")
-        for path in receipt.PROTECTED:
-            if not Path(path).exists() and (screen.ROOT / path).is_file():
-                Path(path).parent.mkdir(exist_ok=True, parents=True)
-                shutil.copy2(screen.ROOT / path, path)
+        self.copy_runner(screen.ROOT)
         self.git("add", "scripts", "tools")
         self.base = self.change(RUN, Path(RUN).read_text() + FIXTURE)
         self.git("switch", "-qc", "reviewed")
+
+    def copy_runner(self, root: Path):
+        loaded = fixtures.runner_modules(root)
+        extra = loaded - receipt.PYTHON_RUNNER
+        if extra and not fixtures.enforced(root):
+            # Only the disposable issuer and its in-process verifier get the draft inventory.
+            verifier = Path("scripts/runtime_receipt.py")
+            update = f"PYTHON_RUNNER.update({sorted(extra)!r})\n"
+            verifier.write_text(verifier.read_text().replace("PROTECTED = ", update + "PROTECTED = ", 1))
+            self.enterContext(patch.object(receipt, "PYTHON_RUNNER", receipt.PYTHON_RUNNER | extra))
+            self.enterContext(patch.object(receipt, "PROTECTED", receipt.PROTECTED | extra))
+        for path in receipt.PROTECTED | loaded:
+            if not Path(path).exists() and (root / path).is_file():
+                Path(path).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(root / path, path)
 
     def launch(self, *args, cwd=".", piped=False, direct=False, expect=0):
         lane = self.git("rev-parse", "HEAD")
@@ -205,6 +217,39 @@ class Handoff(fixtures.Approval):
         self.git("switch", "-q", "main")
         self.base = self.change("scripts/paired.py", Path(receipt.SCORER_FILES[0]).read_text())
         self.refuse_shadow_module()
+
+    def test_cli_helper_imports(self):
+        self.git("switch", "-q", "main")
+        source = self.root / "source"
+        for folder in ("scripts", "tools", ".github"):
+            shutil.copytree(folder, source / folder)
+        shutil.copy2(screen.ROOT / RUN, source / RUN)
+        helpers = {
+            RUN: "scripts/handoff_runner_fixture.py",
+            "tools/corpus-ledger/nightly.py": "tools/corpus-ledger/handoff_nightly_fixture.py",
+        }
+        for owner, helper in helpers.items():
+            (source / helper).touch()
+            for path in (source / owner, Path(owner)):
+                with path.open("a") as module:
+                    print(f"\nimport {Path(helper).stem}", file=module)
+
+        self.copy_runner(source)
+        self.git("add", "scripts", "tools")
+        self.base = self.change("enabled")
+        self.refuse_shadow_module()
+
+        self.git("switch", "-q", "main")
+        (source / receipt.ENFORCEMENT).write_text('{"enforce":false}')
+        self.copy_runner(source)
+        self.git("commit", "-qm", "draft inventory", "--", "scripts/runtime_receipt.py")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "draft")
+        head = self.change("good")
+        self.launch()
+        receipt.verify(self.base, head)
+        audit = json.loads((receipt.HOME / "imports.json").read_bytes())
+        self.assertLessEqual(set(helpers.values()), set(audit["loaded"]))
 
     def test_cli_unprotected_symlink(self):
         self.git("switch", "-q", "main")
