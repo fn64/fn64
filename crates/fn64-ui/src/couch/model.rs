@@ -28,6 +28,8 @@ pub enum NativeStatus<'a> {
     Queued,
     Discovering,
     Compiling,
+    /// Started, and waiting for something more urgent to finish.
+    Paused,
     Ready,
     Failed {
         reason: &'a str,
@@ -39,9 +41,10 @@ impl NativeStatus<'_> {
         match self {
             Self::Unavailable => None,
             Self::InstantReady => Some("Instant Ready"),
-            Self::Queued => Some("Queued"),
-            Self::Discovering => Some("Discovering…"),
-            Self::Compiling => Some("Compiling Native…"),
+            Self::Queued => Some("Waiting to build"),
+            Self::Discovering => Some("Reading the game…"),
+            Self::Compiling => Some("Building native version…"),
+            Self::Paused => Some("Build paused"),
             Self::Ready => Some("Native Ready"),
             Self::Failed { .. } => Some("Native Failed"),
         }
@@ -53,7 +56,10 @@ impl NativeStatus<'_> {
     }
 
     pub const fn in_progress(self) -> bool {
-        matches!(self, Self::Queued | Self::Discovering | Self::Compiling)
+        matches!(
+            self,
+            Self::Queued | Self::Discovering | Self::Compiling | Self::Paused
+        )
     }
 }
 
@@ -142,6 +148,9 @@ pub struct RoomInfo<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
     pub games: &'a [CouchGame<'a>],
+    /// Whether games are compiled without being asked for; `None` when this
+    /// build cannot compile games.
+    pub automatic_native: Option<bool>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -302,6 +311,8 @@ pub struct GameSnapshot<'a> {
     pub export: ExportStatus<'a>,
     /// The running game's native build. `engine` says what is running now.
     pub native: NativeStatus<'a>,
+    /// See [`CouchHomeSnapshot::automatic_native`].
+    pub automatic_native: Option<bool>,
     /// `None` when this session cannot save its state.
     pub save_states: Option<SaveStates<'a>>,
     pub toast: Option<Toast<'a>>,
@@ -326,6 +337,8 @@ pub enum CouchCommand {
     },
     /// Compile every listed game that has no native code yet.
     CompileAllNative,
+    /// Compile games without being asked, or stop doing so.
+    SetAutomaticNative(bool),
     /// Host a room for this game, or switch the hosted room to it.
     HostOnline {
         id: String,

@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::aot_policy::Source;
 use crate::profile_paths::ProfilePaths;
 
 const RECENT_LIMIT: usize = 12;
@@ -13,7 +14,17 @@ const SHELF_LIMIT: usize = 256;
 pub struct ShelfRom {
     pub path: PathBuf,
     pub title: String,
-    pub detail: &'static str,
+    pub source: Source,
+}
+
+impl ShelfRom {
+    pub fn detail(&self) -> &'static str {
+        match self.source {
+            Source::Played => "Recently played",
+            Source::Added => "Added by you",
+            Source::Found => "Found on this Mac",
+        }
+    }
 }
 
 fn recent_file(paths: &ProfilePaths) -> PathBuf {
@@ -25,7 +36,7 @@ fn added_file(paths: &ProfilePaths) -> PathBuf {
     paths.roms_dir().with_file_name("added-roms.json")
 }
 
-/// Native builds that were interrupted when a game started.
+/// Native builds the player asked for that fn64 quit before finishing.
 fn unfinished_builds_file(paths: &ProfilePaths) -> PathBuf {
     paths
         .roms_dir()
@@ -83,6 +94,20 @@ fn roms_in(folder: &Path) -> Vec<PathBuf> {
 
 pub fn save_unfinished_builds(paths: &ProfilePaths, roms: &[PathBuf]) -> std::io::Result<()> {
     save_list(&unfinished_builds_file(paths), roms)
+}
+
+/// Add to the saved list, for a process that did not read it.
+pub fn add_unfinished_builds(paths: &ProfilePaths, roms: &[PathBuf]) -> std::io::Result<()> {
+    if roms.is_empty() {
+        return Ok(());
+    }
+    let mut unfinished = load_unfinished_builds(paths);
+    for rom in roms {
+        if !unfinished.contains(rom) {
+            unfinished.push(rom.clone());
+        }
+    }
+    save_unfinished_builds(paths, &unfinished)
 }
 
 pub fn load_unfinished_builds(paths: &ProfilePaths) -> Vec<PathBuf> {
@@ -147,7 +172,7 @@ fn with_subfolders(folder: &Path) -> Vec<PathBuf> {
     folders
 }
 
-fn entry(path: PathBuf, detail: &'static str) -> ShelfRom {
+fn entry(path: PathBuf, source: Source) -> ShelfRom {
     let title = path.file_stem().map_or_else(
         || path.display().to_string(),
         |stem| stem.to_string_lossy().into_owned(),
@@ -155,7 +180,7 @@ fn entry(path: PathBuf, detail: &'static str) -> ShelfRom {
     ShelfRom {
         path,
         title,
-        detail,
+        source,
     }
 }
 
@@ -163,16 +188,16 @@ fn collect(recent: Vec<PathBuf>, added: Vec<PathBuf>, folders: &[PathBuf]) -> Ve
     let mut shelf: Vec<ShelfRom> = recent
         .into_iter()
         .filter(|path| path.is_file())
-        .map(|path| entry(path, "Recently played"))
+        .map(|path| entry(path, Source::Played))
         .collect();
     let added = added
         .iter()
         .flat_map(|path| roms_at(path))
-        .map(|path| entry(path, "Added by you"));
+        .map(|path| entry(path, Source::Added));
     let found = folders
         .iter()
         .flat_map(|folder| roms_in(folder))
-        .map(|path| entry(path, "Found on this Mac"));
+        .map(|path| entry(path, Source::Found));
     for rom in added.chain(found) {
         if shelf.iter().all(|known| known.path != rom.path) {
             shelf.push(rom);
@@ -211,7 +236,7 @@ mod tests {
         let shelf = discover(&paths);
         let titles: Vec<_> = shelf.iter().map(|rom| rom.title.as_str()).collect();
         assert_eq!(titles, ["beta", "alpha"]);
-        assert_eq!(shelf[0].detail, "Recently played");
+        assert_eq!(shelf[0].detail(), "Recently played");
     }
 
     #[test]
@@ -237,10 +262,11 @@ mod tests {
         add(&paths, &[games.path().to_path_buf()]).unwrap();
         add(&paths, &[top.clone(), games.path().to_path_buf()]).unwrap();
         let listed: Vec<_> = discover(&paths).into_iter().map(|rom| rom.path).collect();
-        assert_eq!(listed, [top.clone(), sub]);
+        assert_eq!(listed, [top.clone(), sub.clone()]);
 
         assert!(load_unfinished_builds(&paths).is_empty());
         save_unfinished_builds(&paths, std::slice::from_ref(&top)).unwrap();
-        assert_eq!(load_unfinished_builds(&paths), [top]);
+        add_unfinished_builds(&paths, &[top.clone(), sub.clone()]).unwrap();
+        assert_eq!(load_unfinished_builds(&paths), [top, sub]);
     }
 }

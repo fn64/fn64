@@ -5,7 +5,7 @@ use egui::{
     Vec2,
 };
 
-use super::model::{CouchPort, NativeStatus, PortOccupant, Toast};
+use super::model::{CouchCommand, CouchPort, NativeStatus, PortOccupant, Toast};
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 
 /// Text tab with an amber underline when selected.
@@ -71,6 +71,23 @@ pub(super) fn native_status(ui: &mut Ui, status: NativeStatus<'_>, verbose: bool
     let response = ui.add(egui::Label::new(RichText::new(text).small().color(color)).truncate());
     if let NativeStatus::Failed { reason } = status {
         response.on_hover_text(reason);
+    }
+}
+
+/// The one switch for builds nobody asked for. Hidden without an engine.
+pub(super) fn automatic_native_switch(
+    ui: &mut Ui,
+    automatic: Option<bool>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let Some(mut on) = automatic else {
+        return;
+    };
+    let label = RichText::new("Build native versions automatically")
+        .color(TEXT_MUTED)
+        .small();
+    if ui.checkbox(&mut on, label).changed() {
+        commands.push(CouchCommand::SetAutomaticNative(on));
     }
 }
 

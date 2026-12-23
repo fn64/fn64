@@ -33,6 +33,7 @@ pub struct DockHost<'a> {
     pub save_chip: Option<&'a str>,
     pub engine: EngineMode,
     pub native: NativeStatus<'a>,
+    pub automatic_native: Option<bool>,
     pub save_states: &'a SaveStateBoard,
     pub state_slot: StateSlot,
 }
@@ -307,6 +308,7 @@ impl CouchDock {
             fps: self.fps,
             engine: host.engine,
             native: host.native,
+            automatic_native: host.automatic_native,
             visuals: visuals(host.video),
             frame_rate: Some(crate::overlay::frame_rate_to_ui(
                 host.video.effective_frame_rate(),
@@ -582,6 +584,7 @@ mod tests {
             save_chip: Some("EEPROM 4K"),
             engine: EngineMode::InstantPlay,
             native: NativeStatus::InstantReady,
+            automatic_native: None,
             save_states: &board,
             state_slot: StateSlot::One,
         };

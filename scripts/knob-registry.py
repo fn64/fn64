@@ -241,6 +241,12 @@ def render_doc(occurrences: dict[str, Occurrence], knobs: dict[str, dict[str, st
         "A `[netplay]` table containing only `relay-url` configures the lobby "
         "without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).",
         "",
+        "The `[native]` table has no flags. `automatic` (default `true`) compiles games "
+        "the player added or played without being asked. `beside-game` (default `hold`) says "
+        "what those builds do while a solo game runs: `hold` stops them, `background` runs "
+        "one at a time under the system's background policy. See "
+        "Automatic native builds in [DESIGN](DESIGN.md).",
+        "",
         "## Environment variables",
         "",
         f"{len(rows)} distinct `FN64_*` names read in non-test code under "

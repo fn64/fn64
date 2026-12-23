@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::aot_policy::BesideGame;
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
     AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
@@ -498,6 +499,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub netplay: Option<FileNetplay>,
     #[serde(default)]
+    pub native: FileNative,
+    #[serde(default)]
     pub wgpu: FileWgpu,
     /// Optional legacy-imported input configuration (`[input]`).
     #[serde(default)]
@@ -725,6 +728,56 @@ pub struct FileNetplay {
     pub session: NetplayCliRaw,
 }
 
+/// The `[native]` table: games compiled on this machine.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FileNative {
+    #[serde(default)]
+    pub automatic: Option<bool>,
+    #[serde(default)]
+    pub beside_game: Option<BesideGame>,
+}
+
+/// When games are compiled to native code. Set only in `fn64.toml`; the app
+/// has a switch for `automatic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeKnobs {
+    /// Compile games the player added or played, without being asked.
+    pub automatic: bool,
+    pub beside_game: BesideGame,
+}
+
+impl Default for NativeKnobs {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            beside_game: BesideGame::default(),
+        }
+    }
+}
+
+/// Save `[native] automatic` in the `fn64.toml` at `file`, keeping the rest.
+pub fn save_automatic_native(file: &Path, on: bool) -> std::io::Result<()> {
+    let malformed = |error: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite malformed {}: {error}", file.display()),
+        )
+    };
+    let mut root: toml::Table = match std::fs::read_to_string(file) {
+        Ok(text) => toml::from_str(&text).map_err(|error| malformed(&error))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error),
+    };
+    root.entry("native")
+        .or_insert_with(|| toml::Table::new().into())
+        .as_table_mut()
+        .ok_or_else(|| malformed(&"`native` is not a table"))?
+        .insert("automatic".into(), on.into());
+    let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    crate::video_config::write_atomic(file, &text)
+}
+
 pub(crate) const DEFAULT_RELAY_URL: &str = "ws://127.0.0.1:8787";
 
 /// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
@@ -779,6 +832,7 @@ pub struct Knobs {
     pub diagnostics: DiagnosticKnobs,
     pub debug: DebugKnobs,
     pub netplay_relay_url: String,
+    pub native: NativeKnobs,
     /// Ignore a cached native build of `rom`.
     pub no_native: bool,
     pub settings: bool,
@@ -824,6 +878,7 @@ impl PartialEq for Knobs {
             && self.diagnostics == other.diagnostics
             && self.debug == other.debug
             && self.netplay_relay_url == other.netplay_relay_url
+            && self.native == other.native
             && self.no_native == other.no_native
             && self.settings == other.settings
             && self.demo == other.demo
@@ -1121,6 +1176,7 @@ impl Default for Knobs {
             },
             debug: DebugKnobs::default(),
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
+            native: NativeKnobs::default(),
             no_native: false,
             settings: false,
             demo: false,
@@ -1669,6 +1725,10 @@ impl Knobs {
                 .relay_url
                 .or(relay_url)
                 .unwrap_or(default.netplay_relay_url),
+            native: NativeKnobs {
+                automatic: file.native.automatic.unwrap_or(default.native.automatic),
+                beside_game: file.native.beside_game.unwrap_or(default.native.beside_game),
+            },
             no_native: cli.no_native,
             settings: cli.settings,
             demo: cli.demo,
@@ -1822,6 +1882,14 @@ impl Knobs {
     /// `--profile-dir` isolation when set.
     pub fn profile_paths(&self) -> crate::profile_paths::ProfilePaths {
         crate::profile_paths::ProfilePaths::resolve(self.profile_dir.as_deref())
+    }
+
+    /// The `fn64.toml` a changed setting is saved to: the one this run read,
+    /// or the profile's.
+    pub fn config_file(&self) -> Option<PathBuf> {
+        self.config_source_path
+            .clone()
+            .or_else(|| self.profile_paths().fn64_toml_path())
     }
 
     /// Resolve from the real process: parse `argv`, optionally run one-time
@@ -2135,6 +2203,12 @@ impl Knobs {
         if let Some(netplay) = self.netplay {
             out.push_str(&netplay.to_toml());
         }
+
+        out.push_str("\n[native]\n");
+        out.push_str(&format!("automatic = {}\n", self.native.automatic));
+        let beside_game =
+            toml::Value::try_from(self.native.beside_game).expect("serialize beside-game");
+        out.push_str(&format!("beside-game = {beside_game}\n"));
 
         out.push_str("\n[diagnostics]\n");
         match &self.diagnostics.present_cache {
@@ -3879,6 +3953,40 @@ mod tests {
                 "--ffmpeg-bin"
             ))
         );
+    }
+
+    #[test]
+    fn automatic_native_builds_default_on_and_the_switch_keeps_other_settings() {
+        let knobs = |text: &str| {
+            let file = toml::from_str(text).unwrap();
+            Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None)
+        };
+        let default = knobs("");
+        assert_eq!(
+            default.native,
+            NativeKnobs {
+                automatic: true,
+                beside_game: BesideGame::Hold
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fn64.toml");
+        std::fs::write(
+            &file,
+            "[native]\nbeside-game = \"background\"\n[audio]\nmuted = true\n",
+        )
+        .unwrap();
+        for on in [false, true] {
+            save_automatic_native(&file, on).unwrap();
+            let saved = knobs(&std::fs::read_to_string(&file).unwrap());
+            assert_eq!(saved.native.automatic, on);
+            assert_eq!(saved.native.beside_game, BesideGame::Background);
+            assert_eq!(saved.audio.muted, Some(true));
+            assert_eq!(knobs(&saved.to_toml()).native, saved.native);
+        }
+        std::fs::write(&file, "native = [").unwrap();
+        assert!(save_automatic_native(&file, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "native = [");
     }
 
     #[test]

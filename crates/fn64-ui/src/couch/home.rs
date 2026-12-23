@@ -10,7 +10,7 @@ use super::model::{
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
-    card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
+    automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
     tab, COMPILE_NATIVE,
 };
 
@@ -197,6 +197,7 @@ fn draw_library(
         {
             commands.push(CouchCommand::CompileAllNative);
         }
+        automatic_native_switch(ui, snapshot.automatic_native, commands);
     });
     if snapshot.games.is_empty() {
         ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));

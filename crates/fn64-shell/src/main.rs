@@ -84,6 +84,14 @@
 /// Local native compilation of ROMs, and the cache of its results.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod aot_manager;
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod aot_guard;
+/// What native compilation to do when; data only.
+#[allow(dead_code)]
+mod aot_policy;
+/// Whether a game is being played on this profile, across processes.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod play_lease;
 #[allow(dead_code)]
 mod app_identity;
 #[allow(dead_code)]
@@ -421,9 +429,17 @@ fn run_unlinked() {
     {
         if knobs.rom.is_some() || knobs.diagnostics.input_probe.is_some() {
             fn64_abi::install_crash_panic_hook();
+            // Held until this process exits or is replaced.
+            let _playing = play_lease::PlayLease::take(&knobs.profile_paths()).inspect_err(
+                |error| {
+                    eprintln!(
+                        "[fn64-shell] other fn64 windows cannot see this game running: {error}"
+                    );
+                },
+            );
             game::run(&knobs);
         } else {
-            rom_drop::run(knobs.profile_paths(), knobs.netplay_relay_url);
+            rom_drop::run(&knobs);
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -4918,7 +4934,7 @@ mod game {
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = &effective_knobs.rom {
             let running = crate::native_program::running();
-            app.offer_native_build(&effective_knobs.profile_paths(), rom, running);
+            app.offer_native_build(&effective_knobs, rom, running);
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Err(e) = event_loop.run_app(&mut app) {

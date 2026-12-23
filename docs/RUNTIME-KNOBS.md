@@ -30,6 +30,8 @@ These options resolve from the CLI, then `fn64.toml`, then defaults. They have n
 
 A `[netplay]` table containing only `relay-url` configures the lobby without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).
 
+The `[native]` table has no flags. `automatic` (default `true`) compiles games the player added or played without being asked. `beside-game` (default `hold`) says what those builds do while a solo game runs: `hold` stops them, `background` runs one at a time under the system's background policy. See Automatic native builds in [DESIGN](DESIGN.md).
+
 ## Environment variables
 
 301 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.

@@ -6,7 +6,8 @@
 //! booting is a [`crate::relaunch`] with `--rom <path>`, exactly like the ROM
 //! linker. That relaunch enters the ROM's native build if one is cached.
 //! Several ROMs or a folder dropped at once are not a request to play: they
-//! join the shelf and the native build queue ([`crate::aot_manager`]).
+//! join the shelf, whose games are compiled in the background
+//! ([`crate::aot_manager`]).
 //! In an online room this window stays open instead: it owns the relay
 //! connection and the chat, and runs each match as a child process
 //! ([`crate::room_games`]), so a crashed game leaves the room intact.
@@ -31,7 +32,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::aot_manager::{AotManager, Phase};
+use crate::aot_manager::{AotManager, Phase, Shelved};
+use crate::aot_policy::Play;
+use crate::cli::{Knobs, NativeKnobs};
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
@@ -117,6 +120,8 @@ fn pick_rom() -> Result<Option<PathBuf>, String> {
 struct RomDropApp {
     paths: ProfilePaths,
     native: AotManager,
+    /// Where the automatic-build setting is saved.
+    config_file: Option<PathBuf>,
     proxy: EventLoopProxy<Wake>,
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
@@ -133,8 +138,6 @@ struct RomDropApp {
     room: Option<Room>,
     known: KnownGames,
     player_name: Option<MemberName>,
-    /// Native builds put off while a match needs the CPU.
-    paused_builds: Option<Vec<PathBuf>>,
     /// Command (macOS) or Control is down.
     shortcut_held: bool,
 }
@@ -199,12 +202,11 @@ impl RomDropApp {
                     .err()
                     .map(|error| format!("cannot remember the added ROMs: {error}"));
                 self.refresh_shelf();
-                self.compile(roms);
-                if self.native.unavailable().is_none() {
-                    self.status = Some(format!(
-                        "Added {count} ROMs. Compiling in the background; starting a game pauses it."
-                    ));
-                }
+                self.status = Some(if self.native.may_build_automatically() {
+                    format!("Added {count} ROMs. Building their native versions in the background.")
+                } else {
+                    format!("Added {count} ROMs.")
+                });
             }
         }
         self.request_redraw();
@@ -213,10 +215,7 @@ impl RomDropApp {
     fn refresh_shelf(&mut self) {
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
-        if self.paused_builds.is_none() {
-            self.native
-                .scan(self.shelf.iter().map(|rom| rom.path.clone()));
-        }
+        self.native.shelve(shelved(&self.shelf));
         if let Some(room) = &mut self.room {
             room.searched = None;
         }
@@ -227,7 +226,18 @@ impl RomDropApp {
         if let Some(reason) = self.native.unavailable() {
             self.status = Some(format!("Cannot compile natively: {reason}."));
         }
-        self.native.enqueue(roms);
+        self.native.request(roms);
+    }
+
+    fn set_automatic_native(&mut self, on: bool) {
+        self.native.set_automatic(on);
+        let saved = match &self.config_file {
+            Some(file) => crate::cli::save_automatic_native(file, on),
+            None => Err(std::io::Error::other("this system has no settings folder")),
+        };
+        if let Err(error) = saved {
+            self.error = Some(format!("Cannot save this setting: {error}"));
+        }
     }
 
     fn shelf_path(&self, id: &str) -> Option<PathBuf> {
@@ -266,6 +276,7 @@ impl RomDropApp {
                     .collect();
                 self.compile(roms);
             }
+            CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
             CouchCommand::Play { .. } if self.room.is_some() => {
                 self.status = Some("Leave the room to play on your own.".to_owned());
             }
@@ -433,18 +444,9 @@ impl RomDropApp {
 
     /// A match gets the CPU that native builds would use.
     fn set_match_running(&mut self, running: bool) {
-        if running && self.paused_builds.is_none() {
-            self.paused_builds = Some(self.native.shutdown());
-        } else if !running {
-            if let Some(paused) = self.paused_builds.take() {
-                self.native = native_builds(&self.paths, &self.proxy);
-                self.native
-                    .scan(self.shelf.iter().map(|rom| rom.path.clone()));
-                self.native.enqueue(paused);
-            }
-            if let Some(window) = &self.window {
-                window.set_visible(true);
-            }
+        self.native.set_play(if running { Play::Match } else { Play::Nothing });
+        if let Some(window) = self.window.as_ref().filter(|_| !running) {
+            window.set_visible(true);
         }
     }
 
@@ -470,7 +472,7 @@ impl RomDropApp {
             .map(|((rom, id), phase)| CouchGame {
                 id,
                 title: &rom.title,
-                detail: Some(rom.detail),
+                detail: Some(rom.detail()),
                 content_hash: "",
                 native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
             })
@@ -498,6 +500,7 @@ impl RomDropApp {
         };
         let snapshot = CouchHomeSnapshot {
             games: &games,
+            automatic_native: self.native.automatic(),
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen.as_ref().map(|screen| screen.info(&members)),
@@ -704,9 +707,24 @@ fn shelf_ids(shelf: &[ShelfRom]) -> Vec<String> {
         .collect()
 }
 
-fn native_builds(paths: &ProfilePaths, proxy: &EventLoopProxy<Wake>) -> AotManager {
+/// The shelf as the native builds see it.
+pub fn shelved(shelf: &[ShelfRom]) -> Vec<Shelved> {
+    shelf
+        .iter()
+        .map(|rom| Shelved {
+            path: rom.path.clone(),
+            source: rom.source,
+        })
+        .collect()
+}
+
+fn native_builds(
+    paths: &ProfilePaths,
+    knobs: NativeKnobs,
+    proxy: &EventLoopProxy<Wake>,
+) -> AotManager {
     let proxy = std::sync::Mutex::new(proxy.clone());
-    AotManager::new(paths, move || {
+    AotManager::new(paths, knobs, Play::Nothing, move || {
         // A closed loop has nobody left to tell.
         let _ = proxy
             .lock()
@@ -732,7 +750,8 @@ fn save_player_name(paths: &ProfilePaths, name: Option<&MemberName>) -> std::io:
 }
 
 /// Run the window, then relaunch into the chosen ROM or exit the process.
-pub fn run(paths: ProfilePaths, relay_url: String) -> ! {
+pub fn run(knobs: &Knobs) -> ! {
+    let paths = knobs.profile_paths();
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
@@ -741,7 +760,8 @@ pub fn run(paths: ProfilePaths, relay_url: String) -> ! {
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
     let mut app = RomDropApp {
-        native: native_builds(&paths, &proxy),
+        native: native_builds(&paths, knobs.native, &proxy),
+        config_file: knobs.config_file(),
         paths,
         proxy,
         couch,
@@ -755,27 +775,24 @@ pub fn run(paths: ProfilePaths, relay_url: String) -> ! {
         vetting: None,
         error: None,
         outcome: Outcome::Quit,
-        relay_url,
+        relay_url: knobs.netplay_relay_url.clone(),
         room: None,
         known: KnownGames::default(),
         player_name,
-        paused_builds: None,
         shortcut_held: false,
     };
     app.refresh_shelf();
     let mut unfinished = crate::rom_shelf::load_unfinished_builds(&app.paths);
     unfinished.retain(|rom| rom.is_file());
-    app.native.enqueue(unfinished);
+    app.native.request(unfinished);
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Outcome::Failed(format!("event loop error: {error}"));
     }
     // Leaves the room and stops a running match; `process::exit` would not.
     app.room = None;
-    // The game about to start gets the CPU; the next home view resumes these.
-    let unfinished = match app.paused_builds.take() {
-        Some(paused) => paused,
-        None => app.native.shutdown(),
-    };
+    // The game about to start gets the CPU. Automatic builds need no record:
+    // whichever process next hosts builds finds them again.
+    let unfinished = app.native.shutdown();
     if let Err(error) = crate::rom_shelf::save_unfinished_builds(&app.paths, &unfinished) {
         eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
     }

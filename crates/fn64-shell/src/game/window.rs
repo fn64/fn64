@@ -101,6 +101,11 @@ struct NativeBuild {
     rom: std::path::PathBuf,
     /// This process already runs it.
     running: bool,
+    /// Nothing compiles during a match.
+    in_match: bool,
+    paths: crate::profile_paths::ProfilePaths,
+    /// Where the automatic-build setting is saved.
+    config_file: Option<std::path::PathBuf>,
 }
 
 impl WindowApp {
@@ -178,28 +183,60 @@ impl WindowApp {
         }
     }
 
-    /// Let the drawer report and start this ROM's native build.
+    /// Build this ROM natively, then the rest of the shelf, as far as the
+    /// settings allow beside a game. The drawer reports and starts builds.
     #[cfg(not(fn64_game_linked))]
     pub(super) fn offer_native_build(
         &mut self,
-        paths: &crate::profile_paths::ProfilePaths,
+        knobs: &crate::cli::Knobs,
         rom: &std::path::Path,
         running: bool,
     ) {
+        use crate::aot_manager::{AotManager, Shelved};
+        use crate::aot_policy::{Play, Source};
+        let paths = knobs.profile_paths();
+        // As the shelf names it, so both mean the same game.
+        let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
+        let in_match = knobs.netplay.is_some();
+        let play = if in_match { Play::Match } else { Play::Solo };
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let notify = changed.clone();
-        let builds = crate::aot_manager::AotManager::new(paths, move || {
+        let builds = AotManager::new(&paths, knobs.native, play, move || {
             notify.store(true, std::sync::atomic::Ordering::Release);
         });
-        if !running {
-            builds.scan([rom.to_path_buf()]);
+        let mut shelf = vec![Shelved {
+            path: rom.clone(),
+            source: Source::Played,
+        }];
+        if builds.may_build_automatically() {
+            let others = crate::rom_drop::shelved(&crate::rom_shelf::discover(&paths));
+            shelf.extend(others.into_iter().filter(|game| game.path != rom));
         }
+        builds.shelve(shelf);
         self.native = Some(NativeBuild {
             changed,
             builds,
-            rom: rom.to_path_buf(),
+            rom,
             running,
+            in_match,
+            paths,
+            config_file: knobs.config_file(),
         });
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    fn set_automatic_native(&mut self, on: bool) {
+        let Some(native) = &self.native else {
+            return;
+        };
+        native.builds.set_automatic(on);
+        let saved = match &native.config_file {
+            Some(file) => crate::cli::save_automatic_native(file, on),
+            None => Err(std::io::Error::other("this system has no settings folder")),
+        };
+        if let Err(error) = saved {
+            self.couch_note(&format!("Cannot save this setting: {error}"));
+        }
     }
 
     #[cfg(not(fn64_game_linked))]
@@ -217,8 +254,13 @@ impl WindowApp {
                     let text = format!("Cannot compile natively: {reason}.");
                     self.couch_note(&text);
                 } else if native.builds.phase(&native.rom) != Some(Phase::Ready) {
-                    native.builds.enqueue([native.rom.clone()]);
-                    self.couch_note("Compiling in the background; keep playing.");
+                    native.builds.request([native.rom.clone()]);
+                    let note = if native.in_match {
+                        "The native version will be built after this match."
+                    } else {
+                        "Building in the background; keep playing."
+                    };
+                    self.couch_note(note);
                 } else if self.census_armed {
                     self.couch_note("This measured run ends at its pump budget.");
                 } else {
@@ -291,7 +333,13 @@ impl WindowApp {
     pub(super) fn finish(&mut self) -> Option<ExitReport> {
         // A build must not outlive this process image into a restart.
         #[cfg(not(fn64_game_linked))]
-        drop(self.native.take());
+        if let Some(native) = self.native.take() {
+            let unfinished = native.builds.shutdown();
+            let saved = crate::rom_shelf::add_unfinished_builds(&native.paths, &unfinished);
+            if let Err(error) = saved {
+                eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
+            }
+        }
         self.join_session();
         match self.joined.take()? {
             Ok(report) => Some(report),
@@ -709,12 +757,20 @@ impl WindowApp {
             .map_or(NativeStatus::Unavailable, |phase| phase.to_ui());
         #[cfg(fn64_game_linked)]
         let (engine, native) = (EngineMode::InstantPlay, NativeStatus::Unavailable);
+        #[cfg(not(fn64_game_linked))]
+        let automatic_native = self
+            .native
+            .as_ref()
+            .and_then(|native| native.builds.automatic());
+        #[cfg(fn64_game_linked)]
+        let automatic_native = None;
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
             &DockHost {
                 engine,
                 native,
+                automatic_native,
                 video: &self.video,
                 port_mask: self.gamepads.connected_port_mask(),
                 save_chip: Some(&self.save_chip),
@@ -848,6 +904,10 @@ impl WindowApp {
             CouchCommand::SetEngineMode(_) => {
                 self.couch_note("This build is linked to one engine.");
             }
+            #[cfg(not(fn64_game_linked))]
+            CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
+            #[cfg(fn64_game_linked)]
+            CouchCommand::SetAutomaticNative(_) => return,
             CouchCommand::SelectStateSlot(slot) => self.state_slot = slot,
             CouchCommand::SaveState(slot) => self.dispatch_save_state(slot),
             CouchCommand::LoadState(slot) => self.dispatch_load_state(slot),

@@ -1054,16 +1054,14 @@ generation activation: the shards check each live instruction word, so code
 replaced under the bank exits as `ImageChanged` instead of running stale.
 `scripts/install-desktop-app.sh` builds the app and its engine (generator,
 shell library, toolchain path) from one clean revision into
-`<data>/fn64/aot-engine/<revision>`. Builds run two to four at a time as
-subprocesses in their own process groups. Each compiles a private copy of the
+`<data>/fn64/aot-engine/<revision>`. Each build compiles a private copy of the
 ROM bytes that were hashed, and a result is stored only if the ROM digest the
 builder reports matches. Finished games are
 `<data>/fn64/aot-cache/<rom sha256>/fn64-<rom sha256>`
 with a receipt naming the engine revision and the executable's digest. Another
 revision or a damaged file is a miss. A native game never starts itself again:
 if its cache entry turns out to hold another ROM's code, it drops the entry and
-boots dynamically. Starting a game from the home view kills running builds, and
-the next home view resumes them. A native build is faster, not a 60 fps
+boots dynamically. A native build is faster, not a 60 fps
 guarantee. On an M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced
 window at 59.6 fields/s (33.9 on the dynamic engine before this change), but
 9,000 fields that reach its attract-mode matches average 17.5 ms and 54.4
@@ -1074,6 +1072,44 @@ attract matches. The dynamic engine diverged from itself at the same field when
 `--diag-entry-count` moved the entry Count from 0 to 5000. Native games embed
 code derived from the user's ROM and are tuned to the local CPU: they are
 private and must not be distributed.
+
+**Automatic native builds.** `aot_policy.rs` decides what to build, in what
+order and when to yield. It is pure; `aot_manager.rs` builds, publishes and
+carries its decisions out. The queue is not saved: every process that hosts
+builds derives it from the shelf and the cache. A game is built because it was
+played or added and has no build, or because its build is another engine's.
+Games only found in a folder wait until they are played. The most recently
+played go first. What the player asks for goes before all of these and may
+borrow the place of an automatic build, which then resumes. A refused or failed
+game leaves `failed.json` beside its build and is tried again only by another
+engine or on request.
+
+- **Beside a game.** Nothing is compiled during a match. While a solo game runs
+  on the profile, in any process, requested builds run one at a time under the
+  system's background policy (`taskpolicy -b`, `nice 19` on Linux).
+  `[native] beside-game` in `fn64.toml` says whether automatic ones do the same
+  (`background`) or wait (`hold`, the default until its cost to play has been
+  measured). A game holds a shared lock on `<data>/fn64/playing.lock`, which the
+  kernel drops if it crashes; other `--profile-dir` profiles are not seen.
+- **Pausing** stops the builder's process group with `SIGSTOP`, so its work is
+  kept. Its memory is too, until the system compresses it.
+- **Quitting and crashing.** Each build has a guard, a shell process waiting on
+  a pipe held by fn64 (`aot_guard.rs`). When fn64 ends or replaces its image,
+  the guard kills the group, stopped or not. Play replaces the home window, so
+  it ends that window's builds. The game's own process then goes on with the
+  current game first, where the policy allows. Finished shards are reused;
+  discovery and the final link start over.
+- **One switch.** `[native] automatic`, shown on the shelf and in the drawer's
+  Export tab, is on by default. Off kills and forgets every automatic build of
+  that process at once. Without an engine nothing is shown or built.
+- **Disk.** A game keeps one build. The old engine's is replaced by the new one
+  once that is finished. An unfinished build's shards stay in the game's
+  `scratch` folder until it is published or fails. Leftovers of dead builds are
+  removed when the home window opens. Only `aot-cache` is ever cleaned; old
+  engines are the installer's.
+
+[Switching to a finished build during play](plans/switch-to-native-now.md) is
+only proposed.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread

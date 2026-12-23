@@ -10,7 +10,7 @@ use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_saves_tab, SaveCardsState};
 use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
 use super::widgets::{
-    card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
+    automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
     segmented, tab, COMPILE_NATIVE,
 };
 
@@ -340,6 +340,7 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
             }
         }
     }
+    automatic_native_switch(ui, snapshot.automatic_native, commands);
     ui.add_space(10.0);
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -385,8 +385,8 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     };
     let frame = home_frame(&mut ui, &busy);
     for text in [
-        "Compiling Native…",
-        "Queued",
+        "Building native version…",
+        "Waiting to build",
         "2 native builds to go",
         "Play Now",
     ] {
@@ -408,6 +408,32 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     assert!(label(&frame, "Native Failed: discovery rejected").is_some());
     assert!(label(&frame, "Native Ready").is_some());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
+}
+
+#[test]
+fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
+    const SWITCH: &str = "Build native versions automatically";
+    let mut ui = CouchUi::new();
+    assert!(label(&home_frame(&mut ui, &home()), SWITCH).is_none());
+    ui.select_drawer_tab(DrawerTab::Export);
+    assert!(label(&game_frame(&mut ui, &game()), SWITCH).is_none());
+    for on in [true, false] {
+        let expected = [CouchCommand::SetAutomaticNative(!on)];
+        let snapshot = CouchHomeSnapshot {
+            automatic_native: Some(on),
+            ..home()
+        };
+        let frame = home_frame(&mut ui, &snapshot);
+        click(&mut ui, &frame, SWITCH);
+        assert_eq!(home_frame(&mut ui, &snapshot).commands, expected);
+        let snapshot = GameSnapshot {
+            automatic_native: Some(on),
+            ..game()
+        };
+        let frame = game_frame(&mut ui, &snapshot);
+        click(&mut ui, &frame, SWITCH);
+        assert_eq!(game_frame(&mut ui, &snapshot).commands, expected);
+    }
 }
 
 #[test]
