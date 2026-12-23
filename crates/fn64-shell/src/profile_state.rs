@@ -108,13 +108,18 @@ impl ProfileState {
 }
 
 fn is_held(file: &Path) -> io::Result<bool> {
+    is_held_after(file, || std::thread::sleep(Duration::from_millis(1)))
+}
+
+/// Calls `pause` after each try that finds it held.
+fn is_held_after(file: &Path, mut pause: impl FnMut()) -> io::Result<bool> {
     let lock = open(file)?;
     // Two windows looking at the same instant refuse each other; a game
     // refuses every time.
     for _ in 0..3 {
         match lock.try_lock() {
             Ok(()) => return Ok(false),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            Err(TryLockError::WouldBlock) => pause(),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -148,19 +153,17 @@ mod tests {
 
     #[test]
     fn two_windows_looking_at_once_do_not_take_each_other_for_a_game() {
-        let _forks = crate::hold_test_forks();
+        let _alone = crate::TEST_FORKS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("playing.lock");
         let other = open(&file).unwrap();
-        // The other window is inside its own look when this one starts.
         other.try_lock().unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_micros(500));
-                drop(other);
-            });
-            assert!(!is_held(&file).unwrap());
-        });
+        assert!(is_held(&file).unwrap(), "a game does not let go");
+        // The other window is inside its own look when this one starts.
+        let mut other = Some(other);
+        assert!(!is_held_after(&file, || drop(other.take())).unwrap());
     }
 
     #[test]

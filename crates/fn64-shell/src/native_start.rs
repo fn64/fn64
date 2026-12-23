@@ -36,7 +36,7 @@ pub enum Next {
 pub struct Marker {
     path: PathBuf,
     /// Outlives an exec, with the lock on it.
-    _held: File,
+    held: File,
 }
 
 /// Decide about starting `build`, a native game in the cache folder `game`.
@@ -55,10 +55,15 @@ pub fn next(game: &Path, build: &str) -> io::Result<Next> {
         ([], _) => {
             let path = game.join(format!("{marker}{}", std::process::id()));
             let held = new_file(&path)?;
-            held.lock()?;
+            let marker = Marker { path, held };
+            let ready = marker.held.lock();
             #[cfg(unix)]
-            unix::pass_on(&held)?;
-            Ok(Next::Native(Marker { path, _held: held }))
+            let ready = ready.and_then(|()| unix::pass_on(&marker.held));
+            match ready {
+                Ok(()) => Ok(Next::Native(marker)),
+                // Left behind, it would read as a crash.
+                Err(error) => marker.give_up().and(Err(error)),
+            }
         }
         ([one], false) => std::fs::rename(one, crashed).map(|()| Next::Dynamic),
         _ => Ok(Next::Never),
@@ -153,6 +158,7 @@ mod unix {
         // What the game starts must not go on holding the lock after it.
         let fd = std::fs::read_to_string(&marker).ok();
         if let Some(fd) = fd.and_then(|fd| fd.parse().ok()) {
+            // Only fails if it is not open, and then nothing inherits it.
             if let Err(error) = set_descriptor_flags(fd, libc::FD_CLOEXEC) {
                 eprintln!("[fn64-shell] cannot keep a native start to this process: {error}");
             }

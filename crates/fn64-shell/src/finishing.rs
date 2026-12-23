@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::aot_manager::AotManager;
-use crate::aot_policy::{BesideGame, Play};
+use crate::aot_policy::Play;
 use crate::cli::Knobs;
 
 const OPTION: &str = "--finish-native-build";
@@ -49,7 +49,7 @@ pub fn run(knobs: &Knobs) {
     };
     // As the shelf names it.
     let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
-    // It always gives way to a game, whatever `beside-game` says.
     let (paths, config_file) = (knobs.profile_paths(), knobs.config_file());
-    AotManager::new(&paths, config_file, BesideGame::Hold, Play::Nothing, || {}).finish(rom);
+    let beside_game = knobs.native.beside_game;
+    AotManager::new(&paths, config_file, beside_game, Play::Nothing, || {}).finish(rom);
 }

@@ -1127,9 +1127,12 @@ write, lasts only until the process that saw it ends.
   it gets the focus, so a game played elsewhere shows up as building: its own
   build of it waits for the other process's lock on the game. To stop that
   process the window writes a word into the lock file, which the lock's holder
-  empties when it starts and looks at every 250 ms. Any other process waiting
-  for the lock sees it too and does not take over. A stopped game is left alone
-  until the player asks for it or opens fn64 again.
+  looks at every 250 ms. A build that gets the lock at once empties the file.
+  One that had to wait for it finds the word and does not take over, unless the
+  player asked for it after that: a requested build empties the file when it
+  starts to wait, and only a later Stop ends it. No build of a window takes the
+  lock while a Stop of that window is on its way there. A stopped game is left
+  alone until the player asks for it or opens fn64 again.
 - **Quitting and crashing.** Each build is a process group (`aot_guard.rs`).
   fn64 kills what is left of it when the builder exits or has to stop, and reaps
   the builder only afterwards, so the group's id cannot have been reused. For
