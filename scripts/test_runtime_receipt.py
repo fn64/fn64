@@ -147,6 +147,11 @@ class Landing(unittest.TestCase):
     def replay_fixture(self):
         del os.environ["FN64_GATE_RUN"]
         self.enterContext(patch.object(stage_d, "run_slot_prefix", return_value=["fixture"]))
+        # Verify the fixture checkout's pins even when its runner files change.
+        self.enterContext(patch.object(screen.paired, "SCORER_PATHS",
+                                       tuple(self.root / f for f in receipt.SCORER_FILES)))
+        self.enterContext(patch.object(screen.paired, "CRITERIA_PATH", self.root / receipt.CRITERIA_FILE))
+        self.enterContext(patch.object(screen, "POLICY", self.root / receipt.POLICY_FILE))
         self.enterContext(patch.object(screen.budget, "timings", side_effect=lambda keys: (
             dict.fromkeys(keys, 1), dict.fromkeys(keys, 2), len(keys))))
         self.built = []

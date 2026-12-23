@@ -35,7 +35,10 @@ class Approval(fixtures.Landing):
     def test_decision_signed_window(self):
         self.replay_fixture()
         self.change("runtime")
-        head = self.change("tools/corpus-ledger/nightly.py")
+        self.change(receipt.POLICY_FILE, Path(receipt.POLICY_FILE).read_text() + "\n")
+        scorer = receipt.SCORER_FILES[0]
+        head = self.change(scorer, Path(scorer).read_text() + "\n# signed fixture\n")
+
         def attempt():
             out = Path(tempfile.mkdtemp(dir=receipt.HOME))
             return screen.window(out, self.base, head, 24, now=10**10)
