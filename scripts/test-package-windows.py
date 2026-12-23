@@ -16,13 +16,25 @@ pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
 
 
-def synthetic_pe() -> bytes:
-    image = bytearray(512)
+def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> bytes:
+    image = bytearray(1024)
     image[:2] = b"MZ"
     struct.pack_into("<I", image, 60, 128)
     struct.pack_into("<4sH", image, 128, b"PE\0\0", 0x8664)
     struct.pack_into("<H", image, 152, 0x20B)
     struct.pack_into("<H", image, 220, 2)
+    struct.pack_into("<H", image, 134, 1)
+    struct.pack_into("<H", image, 148, 240)
+    struct.pack_into("<I", image, 152 + 108, 16)
+    struct.pack_into("<II", image, 152 + 112 + 8, 4096, 40)
+    struct.pack_into("<IIII", image, 392 + 8, 512, 4096, 512, 512)
+    struct.pack_into("<I", image, 512 + 12, 4096 + 128)
+    if delayed:
+        struct.pack_into("<II", image, 152 + 112 + 13 * 8, 4096 + 48, 64)
+        struct.pack_into("<II", image, 512 + 48, 1, 4096 + 192)
+        image[704:704 + len(dll)] = dll
+        dll = b"KERNEL32.dll"
+    image[640:640 + len(dll)] = dll
     return bytes(image)
 
 
@@ -61,6 +73,22 @@ class WindowsPackageTests(unittest.TestCase):
                 self.package()
         self.run.assert_not_called()
         self.assertFalse(self.output.exists())
+
+    def test_vc_runtime_imports_fail_before_execution(self):
+        for dll in (b"VCRUNTIME140.dll", b"msvcp140_1.DLL", b"api-ms-win-crt-runtime-l1-1-0.dll"):
+            for delayed in (False, True):
+                with self.subTest(dll=dll, delayed=delayed):
+                    self.binary.write_bytes(synthetic_pe(dll, delayed=delayed))
+                    with self.assertRaisesRegex(ValueError, "runtime"):
+                        self.package()
+        self.run.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_bad_import_pointer_is_not_an_empty_import_list(self):
+        data = bytearray(synthetic_pe())
+        struct.pack_into("<I", data, 512 + 12, 0xffffffff)
+        with self.assertRaises(ValueError):
+            pack.check_pe(data)
 
     def test_build_info_must_explicitly_report_unlinked_and_unstamped(self):
         for field, value in [("linked_title", "synthetic"), ("engine_revision", "test"), ("features", [])]:

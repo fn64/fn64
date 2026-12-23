@@ -30,6 +30,50 @@ desktop = load_script("package-desktop-app")
 audit = load_script("clean-ip-bundle-audit")
 
 
+def imported_dlls(blob: bytes, pe: int) -> list[bytes]:
+    """Microsoft PE Format, PE32+ data directories, import and delay-load tables."""
+    optional = pe + 24
+    size = struct.unpack_from("<H", blob, pe + 20)[0]
+    count = struct.unpack_from("<H", blob, pe + 6)[0]
+    sections = optional + size
+    if size < 112 or sections + count * 40 > len(blob):
+        raise ValueError("invalid PE headers")
+    directories = struct.unpack_from("<I", blob, optional + 108)[0]
+    if not 2 <= directories <= (size - 112) // 8:
+        raise ValueError("invalid PE directory count")
+
+    def region(rva: int) -> memoryview:
+        for section in range(sections, sections + count * 40, 40):
+            start, length, raw = struct.unpack_from("<III", blob, section + 12)
+            if start <= rva < start + length and raw + length <= len(blob):
+                return memoryview(blob)[raw + rva - start:raw + length]
+        raise ValueError("unmapped PE import address")
+
+    names = []
+    for index, width, name_offset in ((1, 20, 12), (13, 32, 4)):
+        if index >= directories:
+            continue
+        rva, length = struct.unpack_from("<II", blob, optional + 112 + 8 * index)
+        if not rva and not length:
+            continue
+        table = region(rva)
+        if length > len(table):
+            raise ValueError("truncated PE import table")
+        for pos in range(0, length - width + 1, width):
+            if not any(table[pos:pos + width]):
+                break
+            name_rva = struct.unpack_from("<I", table, pos + name_offset)[0]
+            name, end, _ = bytes(region(name_rva)[:4096]).partition(b"\0")
+            if not name or not end:
+                raise ValueError("invalid PE import name")
+            names.append(name)
+        else:
+            raise ValueError("unterminated PE import table")
+    if not names:
+        raise ValueError("missing PE imports")
+    return names
+
+
 def check_pe(blob: bytes) -> None:
     # Microsoft PE Format, COFF Machine, PE32+ magic and Windows GUI Subsystem.
     if len(blob) < 64 or blob[:2] != b"MZ":
@@ -40,6 +84,9 @@ def check_pe(blob: bytes) -> None:
             or blob[optional:optional + 2] != b"\x0b\x02"
             or blob[optional + 68:optional + 70] != b"\x02\0"):
         raise ValueError("expected a Windows x64 GUI executable")
+    for dll in imported_dlls(blob, pe):
+        if dll.lower().startswith((b"vcruntime", b"msvcp", b"api-ms-win-crt")):
+            raise ValueError("external Visual C++ runtime import in desktop executable")
 
 
 def check_build_info(executable: Path) -> None:

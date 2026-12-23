@@ -8,6 +8,11 @@ on GitHub Actions. It targets `x86_64-pc-windows-msvc` only. Download
 local image or drop it onto the home window. The unsigned build runs the
 runtime-ROM lane. It ships no native build engine, installer or game data.
 
+The release build combines `-Ctarget-feature=+crt-static` with the existing
+path remaps. The packager reads the PE import and delay-load directories
+and refuses VCRUNTIME, MSVCP and api-ms-win-crt dependencies before trying
+to run the executable, even if the builder has those DLLs installed.
+
 The first run must pass the Windows workspace check, actual write-watch lifecycle
 and mutation tests, picker tests, recorded observations and fresh-process replay.
 It must link the release binary, run the staged binary with `--print-build-info`,

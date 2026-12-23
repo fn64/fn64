@@ -58,6 +58,7 @@ jobs:
           $cargoHome = $env:CARGO_HOME ?? "$HOME\.cargo"
           $rustupHome = $env:RUSTUP_HOME ?? "$HOME\.rustup"
           $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "-Ctarget-feature=+crt-static",
             "--remap-path-prefix=$HOME=/builder",
             "--remap-path-prefix=$cargoHome=/cargo",
             "--remap-path-prefix=$rustupHome=/rustup",
