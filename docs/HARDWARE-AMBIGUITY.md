@@ -306,7 +306,7 @@ that path.
 
 ## 3. CP0 Count at game entry
 
-- **Candidate (#959):** use the software estimate in
+- **Decision (#959):** `tools/corpus-reel/src/boot_clock.rs` applies the estimate in
   [IPL3 elapsed Count](DESIGN.md#ipl3-elapsed-count) for the five observed
   builds. Keep zero for unmeasured builds and honor explicit diagnostic
   overrides. Every replayed build resets Count before RDRAM setup, so

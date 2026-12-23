@@ -59,7 +59,8 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
     --sample-wait-pc      execution-destination history and spin telemetry
     --only-guest-kernel   exit without running when the boot is HostKernel (only with --host-kernel)
-    --diag-entry-count TICKS  diagnostic: CP0 Count at game entry (default 0;
+    --diag-entry-count TICKS  override entry CP0 Count (default IPL3 estimate,
+                          zero for unmeasured builds, see
                           docs/HARDWARE-AMBIGUITY.md#3-cp0-count-at-game-entry)
     --diag-ipl3-stage2    diagnostic: report the installed IPL3 build's stage 2 in low RDRAM, the osCicId
                           it stores and its SP DMEM/IMEM exit state
