@@ -5,26 +5,36 @@
 //! whether or not anyone reads it, so the columns cannot change the run. The
 //! registers are the ones a save state stores (`RecompContextEvidenceSnapshotV1`).
 //!
-//! Interrupts that arrived after the checkpoint reach Cause only when the thread
-//! resumes. [`Pending`] reads them from their owners, with the live Count.
+//! The runner overwrites Count, Compare and the RCP and timer bits of Cause when
+//! the thread resumes. Until then it holds the values of its last sample, which
+//! depend on where its slices ended. The columns leave those copies out and take
+//! the live values from their owners instead ([`Pending`]).
+//!
+//! Only GuestKernel sessions qualify. Under HostKernel a thread can stop inside a
+//! host call, where its registers are not published.
 //!
 //! Left out, because they describe the program that ran rather than the
 //! machine, and so differ between a dynamic and a generated build of one ROM:
 //! - The bank of every execution key. Each build numbers its own banks. The PC
 //!   of the key is kept.
-//! - The kind of exit a slice stopped with. It says how the dispatcher finds
-//!   the next block. The kind of publication is kept.
+//! - The kind of exit a slice stopped with, where the thread simply goes on at
+//!   that PC. It says how the dispatcher finds the next block. An exception that
+//!   is still to be taken, an access that stops the host, and the end of the
+//!   thread are kept.
+//! - Faults about a bank or about generated code, except for their PC.
 //! - The continuation a generated build prepared before it yielded. It is a
 //!   bank-qualified copy of the PC.
 //! - The length of the last slice. The running instruction total is kept.
-//! - The kind of a parked fault, which can name a bank. Its PC is kept.
 
 use fn64_abi::recompiled::{CanonicalThreadCheckpointEvidenceV1, CanonicalThreadPublicationV1};
 use fn64_boot_harness::field_replay::fnv1a_64;
-use fn64_cpu_runtime::{BlockExit, RecompContextEvidenceSnapshotV1, TlbEntryRaw};
+use fn64_cpu_runtime::{
+    BlockExit, CpuFault, CpuFaultKind, CpuInterruptLine, RecompContextEvidenceSnapshotV1,
+    TlbEntryRaw,
+};
 use fn64_runtime::{
     state_codec::{encode_state, StateCodec},
-    ThreadId,
+    DeviceSnapshot, ExecutorControlEvidenceSnapshot, ThreadId,
 };
 
 /// The clock and interrupt lines the next guest instruction will see.
@@ -41,8 +51,13 @@ pub struct Pending {
 
 impl Pending {
     pub fn read() -> Self {
-        let executor = fn64_abi::executor_control_evidence_snapshot();
-        let device = fn64_abi::device_snapshot();
+        Self::of(
+            &fn64_abi::executor_control_evidence_snapshot(),
+            &fn64_abi::device_snapshot(),
+        )
+    }
+
+    fn of(executor: &ExecutorControlEvidenceSnapshot, device: &DeviceSnapshot) -> Self {
         Self {
             count: executor.cp0_count,
             count_phase: executor.cp0_count_phase,
@@ -73,13 +88,15 @@ impl Pending {
 /// One FNV-1a digest per column, over canonical little-endian bytes.
 #[derive(Default)]
 struct Columns {
-    /// Thread, publication kind, resume PC, and instructions run so far.
+    /// Thread, publication kind, how and where it goes on, and instructions run
+    /// so far.
     flow: Vec<u8>,
     /// GPRs, HI, LO and the LL reservation.
     gpr: Vec<u8>,
     /// Physical FPRs, FCSR and the FPU condition.
     fpu: Vec<u8>,
-    /// Status, Cause, EPC, ErrorEPC, BadVAddr, Context and XContext.
+    /// Status, Cause, EPC, ErrorEPC, BadVAddr, Context and XContext, and an
+    /// exception the thread takes when it resumes.
     exc: Vec<u8>,
     /// Every other COP0 register, the TLB and the OS interrupt mask.
     sys: Vec<u8>,
@@ -99,33 +116,66 @@ impl Columns {
                 pending_exit,
                 prepared_continuation: _,
             }) => {
-                self.flow(0, *thread, exit_pcs(pending_exit), Some(*total));
+                self.flow(0, *thread, Next::after(pending_exit), Some(*total));
                 self.cpu(cpu);
+                self.fault(match pending_exit {
+                    BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => Some(fault),
+                    _ => None,
+                });
             }
-            Publication::OpaqueHostInFlight {
-                thread,
-                target,
-                resume,
-            } => self.flow(1, *thread, [target.get(), resume.pc.get()], None),
+            Publication::OpaqueHostInFlight { thread, .. } => panic!(
+                "--cpu-trace: thread {thread} is inside a host call, so its registers are unknown"
+            ),
             Publication::ParkedFaultOpaque {
                 thread,
                 post_exception_cpu,
                 fault,
                 canonical_charged_instructions_at_publication: total,
             } => {
-                self.flow(2, *thread, [fault.at.pc.get(), 0], Some(*total));
+                self.flow(1, *thread, Next::At([fault.at.pc.get(), 0]), Some(*total));
                 self.cpu(post_exception_cpu);
+                self.fault(Some(fault));
             }
             Publication::Returned { thread, cpu } => {
-                self.flow(3, *thread, [0, 0], None);
+                self.flow(2, *thread, Next::End, None);
                 self.cpu(cpu);
+                self.fault(None);
             }
         }
     }
 
-    fn flow(&mut self, kind: u8, thread: ThreadId, pcs: [u32; 2], instructions: Option<u64>) {
+    fn flow(&mut self, kind: u8, thread: ThreadId, next: Next, instructions: Option<u64>) {
+        let pcs = match next {
+            Next::At(pcs) => Some(pcs),
+            Next::End => None,
+        };
         (kind, thread).encode(&mut self.flow);
         (pcs, instructions).encode(&mut self.flow);
+    }
+
+    /// The runner publishes a fault before it enters the exception, so Cause and
+    /// EPC do not show it yet.
+    fn fault(&mut self, fault: Option<&CpuFault>) {
+        let out = &mut self.exc;
+        match fault.map(|fault| fault.kind) {
+            Some(CpuFaultKind::Exception {
+                exception,
+                epc,
+                branch_delay,
+                instruction_code,
+                bad_vaddr,
+                coprocessor,
+            }) => {
+                // The variant, not its Cause code: a refill and an invalid entry
+                // share the code and not the vector.
+                (1u8, exception as u8, branch_delay).encode(out);
+                (epc.get(), instruction_code).encode(out);
+                (bad_vaddr, coprocessor).encode(out);
+            }
+            Some(CpuFaultKind::MemoryFault { addr }) => (2u8, addr).encode(out),
+            Some(CpuFaultKind::UnsupportedInstruction { word }) => (3u8, word).encode(out),
+            _ => 0u8.encode(out),
+        }
     }
 
     // No `..`: a new register does not compile until it has a column.
@@ -138,8 +188,9 @@ impl Columns {
             fpu_cond,
             fcsr,
             ll_reservation,
-            cop0_count,
-            cop0_compare,
+            // Copies from the last interrupt sample. `Pending` has the live ones.
+            cop0_count: _,
+            cop0_compare: _,
             cop0_count_write,
             cop0_compare_write,
             cop0_cond,
@@ -170,11 +221,11 @@ impl Columns {
 
         (physical_fgrs, fcsr, fpu_cond).encode(&mut self.fpu);
 
-        (cop0_status, cop0_cause).encode(&mut self.exc);
+        let sampled = CpuInterruptLine::RCP.cause_bit() | CpuInterruptLine::TIMER.cause_bit();
+        (cop0_status, cop0_cause & !sampled).encode(&mut self.exc);
         (cop0_epc, cop0_error_epc).encode(&mut self.exc);
         (cop0_badvaddr, cop0_context, cop0_xcontext).encode(&mut self.exc);
 
-        (cop0_count, cop0_compare).encode(&mut self.sys);
         (cop0_count_write, cop0_compare_write).encode(&mut self.sys);
         (cop0_cond, cop0_index, cop0_wired).encode(&mut self.sys);
         (cop0_entry_lo0, cop0_entry_lo1).encode(&mut self.sys);
@@ -197,24 +248,35 @@ impl Columns {
     }
 }
 
-/// Where the slice that ended in `exit` goes on, and where a call returns to.
-fn exit_pcs(exit: &BlockExit) -> [u32; 2] {
-    match *exit {
-        BlockExit::Transfer(at)
-        | BlockExit::ExecutableWrite { resume: at, .. }
-        | BlockExit::ImageChanged { at, .. }
-        | BlockExit::Checkpoint(at)
-        | BlockExit::Yield(at) => [at.pc.get(), 0],
-        BlockExit::ResolveTransfer { target_pc, .. } => [target_pc.get(), 0],
-        BlockExit::ResolveCall {
-            target_pc, resume, ..
-        }
-        | BlockExit::ExecutableWriteResolveCall {
-            target_pc, resume, ..
-        } => [target_pc.get(), resume.pc.get()],
-        BlockExit::HostCall { vram, resume } => [vram.get(), resume.pc.get()],
-        BlockExit::ExecutableWriteFault(fault) | BlockExit::Fault(fault) => [fault.at.pc.get(), 0],
-        BlockExit::ThreadReturn => [0, 0],
+/// How a parked thread goes on.
+enum Next {
+    /// At the first PC. A call returns to the second.
+    At([u32; 2]),
+    /// It does not: the thread entry returned.
+    End,
+}
+
+impl Next {
+    fn after(exit: &BlockExit) -> Self {
+        Self::At(match *exit {
+            BlockExit::Transfer(at)
+            | BlockExit::ExecutableWrite { resume: at, .. }
+            | BlockExit::ImageChanged { at, .. }
+            | BlockExit::Checkpoint(at)
+            | BlockExit::Yield(at) => [at.pc.get(), 0],
+            BlockExit::ResolveTransfer { target_pc, .. } => [target_pc.get(), 0],
+            BlockExit::ResolveCall {
+                target_pc, resume, ..
+            }
+            | BlockExit::ExecutableWriteResolveCall {
+                target_pc, resume, ..
+            } => [target_pc.get(), resume.pc.get()],
+            BlockExit::HostCall { vram, resume } => [vram.get(), resume.pc.get()],
+            BlockExit::ExecutableWriteFault(fault) | BlockExit::Fault(fault) => {
+                [fault.at.pc.get(), 0]
+            }
+            BlockExit::ThreadReturn => return Self::End,
+        })
     }
 }
 
@@ -288,6 +350,7 @@ mod tests {
     }
 
     type Plant = fn(&mut RecompContextEvidenceSnapshotV1);
+    type Plant2 = fn(&mut TlbEntryRaw);
 
     /// Flip one bit of every register in turn.
     #[test]
@@ -296,8 +359,6 @@ mod tests {
             (
                 "cpu_gpr",
                 &[
-                    |cpu| cpu.gprs[1] ^= 1,
-                    |cpu| cpu.gprs[31] ^= 1 << 63,
                     |cpu| cpu.hi ^= 1,
                     |cpu| cpu.lo ^= 1,
                     |cpu| cpu.ll_reservation = Some((0, 0)),
@@ -305,18 +366,15 @@ mod tests {
             ),
             (
                 "cpu_fpu",
-                &[
-                    |cpu| cpu.physical_fgrs[0] ^= 1,
-                    |cpu| cpu.physical_fgrs[31] ^= 1 << 63,
-                    |cpu| cpu.fcsr ^= 1,
-                    |cpu| cpu.fpu_cond ^= true,
-                ],
+                &[|cpu| cpu.fcsr ^= 1, |cpu| cpu.fpu_cond ^= true],
             ),
             (
                 "cpu_exc",
                 &[
                     |cpu| cpu.cop0_status ^= 1,
-                    |cpu| cpu.cop0_cause ^= 1,
+                    |cpu| cpu.cop0_cause ^= 1 << 2,
+                    |cpu| cpu.cop0_cause ^= 1 << 8,
+                    |cpu| cpu.cop0_cause ^= 1 << 31,
                     |cpu| cpu.cop0_epc ^= 1,
                     |cpu| cpu.cop0_error_epc ^= 1,
                     |cpu| cpu.cop0_badvaddr ^= 1,
@@ -327,16 +385,10 @@ mod tests {
             (
                 "cpu_sys",
                 &[
-                    |cpu| cpu.cop0_count ^= 1,
-                    |cpu| cpu.cop0_compare ^= 1,
                     |cpu| cpu.cop0_count_write = Some(0),
                     |cpu| cpu.cop0_compare_write = Some(0),
                     |cpu| cpu.cop0_cond ^= true,
                     |cpu| cpu.cop0_index ^= 1,
-                    |cpu| cpu.tlb_entries[0].page_mask ^= 1,
-                    |cpu| cpu.tlb_entries[31].entry_hi ^= 1,
-                    |cpu| cpu.tlb_entries[31].entry_lo0 ^= 1,
-                    |cpu| cpu.tlb_entries[31].entry_lo1 ^= 1,
                     |cpu| cpu.cop0_entry_lo0 ^= 1,
                     |cpu| cpu.cop0_entry_lo1 ^= 1,
                     |cpu| cpu.cop0_page_mask ^= 1,
@@ -363,14 +415,44 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            changed(&columns(
-                &[thread(cpu())],
-                &[0, 0, 1, 0],
-                Pending::default()
-            )),
-            ["cpu_icache"]
-        );
+        for index in 0..32 {
+            let moves = |plant: &dyn Fn(&mut RecompContextEvidenceSnapshotV1)| {
+                let mut planted = cpu();
+                plant(&mut planted);
+                changed(&columns(&[thread(planted)], &[0; 4], Pending::default()))
+            };
+            assert_eq!(
+                moves(&|cpu| cpu.gprs[index] ^= 1 << 63),
+                ["cpu_gpr"],
+                "{index}"
+            );
+            assert_eq!(
+                moves(&|cpu| cpu.physical_fgrs[index] ^= 1 << 63),
+                ["cpu_fpu"],
+                "{index}"
+            );
+            let tlb: [Plant2; 4] = [
+                |entry| entry.page_mask ^= 1,
+                |entry| entry.entry_hi ^= 1 << 63,
+                |entry| entry.entry_lo0 ^= 1,
+                |entry| entry.entry_lo1 ^= 1,
+            ];
+            for plant in tlb {
+                assert_eq!(
+                    moves(&|cpu| plant(&mut cpu.tlb_entries[index])),
+                    ["cpu_sys"],
+                    "{index}"
+                );
+            }
+        }
+        for line in 0..4 {
+            let mut tags = [0; 4];
+            tags[line] = 1;
+            assert_eq!(
+                changed(&columns(&[thread(cpu())], &tags, Pending::default())),
+                ["cpu_icache"]
+            );
+        }
         let quiet = Pending::default();
         for pending in [
             Pending { count: 1, ..quiet },
@@ -438,6 +520,142 @@ mod tests {
         .is_empty());
     }
 
+    fn stopped_with(pending_exit: BlockExit) -> String {
+        let CanonicalThreadPublicationV1::Exact(checkpoint) = thread(cpu()) else {
+            unreachable!()
+        };
+        let checkpoint = CanonicalThreadCheckpointEvidenceV1 {
+            pending_exit,
+            ..checkpoint
+        };
+        columns(
+            &[CanonicalThreadPublicationV1::Exact(checkpoint)],
+            &[0; 4],
+            Pending::default(),
+        )
+    }
+
+    /// The checkpoint is published before the exception is entered.
+    #[test]
+    fn a_pending_exception_shows_before_it_is_taken() {
+        use fn64_cpu_runtime::CpuException::*;
+        let at = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let exception = |exception, epc, branch_delay, bad_vaddr, coprocessor| CpuFault {
+            at,
+            kind: CpuFaultKind::Exception {
+                exception,
+                epc: GuestPc::new(epc),
+                branch_delay,
+                instruction_code: 0,
+                bad_vaddr,
+                coprocessor,
+            },
+        };
+        let faults = [
+            exception(Syscall, 0x8000_1000, false, None, None),
+            exception(Breakpoint, 0x8000_1000, false, None, None),
+            exception(Syscall, 0x8000_0ffc, false, None, None),
+            exception(Syscall, 0x8000_1000, true, None, None),
+            exception(CoprocessorUnusable, 0x8000_1000, false, None, Some(1)),
+            exception(CoprocessorUnusable, 0x8000_1000, false, None, Some(2)),
+            // One Cause code, three vectors.
+            exception(TlbRefillLoad, 0x8000_1000, false, Some(0), None),
+            exception(XTlbRefillLoad, 0x8000_1000, false, Some(0), None),
+            exception(TlbInvalidLoad, 0x8000_1000, false, Some(0), None),
+            exception(TlbInvalidLoad, 0x8000_1000, false, Some(8), None),
+            CpuFault {
+                at,
+                kind: CpuFaultKind::MemoryFault { addr: 0 },
+            },
+            CpuFault {
+                at,
+                kind: CpuFaultKind::UnsupportedInstruction { word: 0 },
+            },
+        ];
+        let mut rows = vec![stopped_with(BlockExit::Checkpoint(at))];
+        for fault in faults {
+            let row = stopped_with(BlockExit::Fault(fault));
+            assert_eq!(changed(&row), ["cpu_exc"], "{fault:?}");
+            assert_eq!(row, stopped_with(BlockExit::ExecutableWriteFault(fault)));
+            rows.push(row);
+        }
+        let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), rows.len());
+        // A bank error is about the build. The thread goes on at its PC.
+        let bank_error = CpuFault {
+            at,
+            kind: CpuFaultKind::NoActiveGeneration,
+        };
+        assert!(changed(&stopped_with(BlockExit::Fault(bank_error))).is_empty());
+    }
+
+    #[test]
+    fn the_end_of_a_thread_is_not_a_jump_to_zero() {
+        let zero = ExecutionKey::new(BankId::new(1), GuestPc::new(0));
+        assert_ne!(
+            stopped_with(BlockExit::ThreadReturn),
+            stopped_with(BlockExit::Checkpoint(zero))
+        );
+    }
+
+    /// Two ways to cut the same 64 instructions into slices. The runner samples
+    /// Count, Compare and the interrupt lines at the start of each.
+    #[test]
+    fn where_the_last_slice_started_does_not_show() {
+        let run = |slices: &[(u32, u32, u32)]| {
+            let mut ctx = RecompContext::new();
+            for &(length, count, sampled_lines) in slices {
+                ctx.synchronize_cop0_timing(count, 0, count / 2);
+                ctx.cop0_cause = ctx.cop0_cause & !0x8400 | sampled_lines;
+                ctx.advance_cop0_random(length);
+            }
+            let live = Pending {
+                count: 132,
+                ..Pending::default()
+            };
+            columns(&[thread(ctx.evidence_snapshot_v1())], &[0; 4], live)
+        };
+        let whole = run(&[(64, 100, 0)]);
+        assert_eq!(whole, run(&[(32, 100, 0), (32, 116, 0)]));
+        assert_eq!(whole, run(&[(32, 100, 0), (32, 116, 0x0400)]), "IP2");
+        assert_eq!(whole, run(&[(32, 100, 0), (32, 116, 0x8000)]), "IP7");
+    }
+
+    #[test]
+    fn the_live_clock_and_interrupt_lines_are_read_from_their_owners() {
+        let before = Pending::read();
+        fn64_abi::advance_virtual_time(fn64_abi::sim_time() + 7);
+        let after = Pending::read();
+        assert_eq!(after.count.wrapping_sub(before.count), 3);
+        assert_ne!(after.count_phase, before.count_phase);
+
+        let mut executor = fn64_abi::executor_control_evidence_snapshot();
+        let mut device = fn64_abi::device_snapshot();
+        (executor.cp0_compare, executor.cp0_timer_pending) = (5, true);
+        (device.mi_pending, device.mi_mask) = (6, 7);
+        let Pending {
+            count,
+            count_phase,
+            compare,
+            timer,
+            mi_pending,
+            mi_mask,
+        } = Pending::of(&executor, &device);
+        assert_eq!((count, count_phase), (after.count, after.count_phase));
+        assert_eq!((compare, timer, mi_pending, mi_mask), (5, true, 6, 7));
+    }
+
+    #[test]
+    #[should_panic(expected = "thread 3 is inside a host call")]
+    fn a_thread_without_registers_is_refused() {
+        let opaque = CanonicalThreadPublicationV1::OpaqueHostInFlight {
+            thread: 3,
+            target: GuestPc::new(0x8000_1000),
+            resume: ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1008)),
+        };
+        columns(&[thread(cpu()), opaque], &[0; 4], Pending::default());
+    }
+
     /// The comparison script names the field and the column of a planted change.
     #[test]
     fn the_comparison_reports_the_planted_field() {
@@ -495,7 +713,7 @@ mod tests {
         };
         assert_eq!(first(|_| {}), "None");
         assert_eq!(first(|cpu| cpu.cop0_epc ^= 4), "(4, 'cpu_exc')");
-        assert_eq!(first(|cpu| cpu.cop0_cause ^= 1 << 15), "(4, 'cpu_exc')");
+        assert_eq!(first(|cpu| cpu.cop0_cause ^= 1 << 8), "(4, 'cpu_exc')");
         assert_eq!(first(|cpu| cpu.cop0_status ^= 2), "(4, 'cpu_exc')");
         assert_eq!(first(|cpu| cpu.gprs[8] ^= 1), "(4, 'cpu_gpr')");
         std::fs::remove_dir_all(&folder).unwrap();

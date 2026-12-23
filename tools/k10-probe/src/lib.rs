@@ -500,6 +500,10 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         "--rom {} changed between the probe's read and boot's",
         rom_path.display()
     );
+    assert!(
+        !cpu_trace || !booted.host_kernel,
+        "--cpu-trace needs GuestKernel: a thread inside a host call publishes no registers"
+    );
     if device_trace {
         fn64_abi::set_device_trace_enabled(true);
     }

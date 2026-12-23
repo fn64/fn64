@@ -77,12 +77,16 @@ class ComparisonTests(unittest.TestCase):
                     list(fields.trace_rows(trace))
 
     def paired(self, *, truncate=False, malformed=False, mismatch=False, timed_fail=False,
-               swapped=False, missed_frame=False, stalled_control=False, slotted=False):
+               swapped=False, missed_frame=False, stalled_control=False, slotted=False,
+               cpu=None, record=None):
+        """`cpu(mode, pump, columns)` edits the CPU columns of one row, and `record(mode, record)` a record."""
         with tempfile.TemporaryDirectory() as folder:
             args = SimpleNamespace(dynamic=Path("dynamic"), aot=Path("aot"), rom=Path("synthetic"),
                                    out=Path(folder), fields=2, timeout_secs=5, measure=True,
                                    run_slot=Path("build-slot.mjs") if slotted else None)
-            admitted = []
+            if cpu:
+                args.cpu_trace, args.measure = True, False
+            admitted, record_edit = [], record
 
             def simulate(command, **kwargs):
                 if slotted:
@@ -109,6 +113,9 @@ class ComparisonTests(unittest.TestCase):
                         record.update(vi_irqs=0, observed_vi=0, fields_per_second=0.0)
                 elif swapped and not traced:
                     record["profile"] = "play-o3"
+                self.assertEqual("--cpu-trace" in command, bool(cpu) and traced)
+                if record_edit:
+                    record_edit(mode, record)
                 path = Path(command[command.index("--record") + 1])
                 path.write_text("{" if malformed and mode == "dynamic" else json.dumps(record))
                 if traced:
@@ -118,6 +125,10 @@ class ComparisonTests(unittest.TestCase):
                             full = row | {"present_hash": frame * 16, "rdram": "b" * 16}
                             if stalled_control and mode == "dynamic":
                                 full["vi"] = "0"
+                            if cpu:
+                                columns = dict.fromkeys(fields.CPU_KEYS, "0" * 16)
+                                cpu(mode, int(row["pump"]), columns)
+                                full |= columns
                             print(" ".join(f"{k}={v}" for k, v in full.items()), file=stream)
                         if truncate and mode == "dynamic":
                             stream.write("pump=3 field=")
@@ -138,6 +149,49 @@ class ComparisonTests(unittest.TestCase):
             if slotted:
                 self.assertEqual(admitted, ["dynamic", "aot", "aot", "dynamic"])
             return rc, summary
+
+    def cpu_pair(self, edit=lambda *_: None, record=None):
+        def clean(mode, data):
+            data.update(dirty="false", kernel_authority="guest")
+            if record:
+                record(mode, data)
+        return self.paired(cpu=edit, record=clean)
+
+    def test_cpu_columns_decide_the_verdict(self):
+        rc, summary = self.cpu_pair()
+        self.assertEqual((rc, summary["first_cpu_differences"]), (0, {}))
+        for key in fields.CPU_KEYS:
+            def edit(mode, pump, columns):
+                if mode == "aot" and pump == 2:
+                    columns[key] = "1".rjust(16, "0")
+            rc, summary = self.cpu_pair(edit)
+            self.assertEqual((rc, summary["first_cpu_differences"]), (1, {key: 2}))
+            self.assertIsNone(summary["first_trace_difference"])
+
+    def test_a_missing_cpu_column_is_no_verdict(self):
+        for key in fields.CPU_KEYS:
+            for lanes in (("aot",), ("dynamic",), ("aot", "dynamic")):
+                def edit(mode, pump, columns):
+                    if mode in lanes and pump == 2:
+                        del columns[key]
+                rc, summary = self.cpu_pair(edit)
+                self.assertEqual(rc, 2, (key, lanes))
+                self.assertEqual(summary["complete"], {m: m not in lanes for m in ("dynamic", "aot")})
+                # The rows that are left agree. None of the columns differs.
+                self.assertEqual(summary["first_cpu_differences"], {})
+
+    def test_cpu_comparison_needs_clean_builds_and_guest_kernel(self):
+        for key, value in (("dirty", "true"), ("dirty", "unknown"), ("dirty", None),
+                           ("kernel_authority", "host"), ("kernel_authority", None)):
+            for lanes in (("aot",), ("dynamic", "aot")):
+                def edit(mode, data):
+                    if mode in lanes:
+                        data[key] = value
+                rc, summary = self.cpu_pair(record=edit)
+                self.assertEqual((rc, summary["same_inputs"]), (2, False), (key, value, lanes))
+        # Without CPU columns equal stamps still pass, as before.
+        self.assertEqual(self.record["dirty"], "true")
+        self.assertEqual(self.paired()[0], 0)
 
     def test_each_probe_acquires_its_own_run_slot(self):
         self.assertEqual(self.paired(slotted=True)[0], 0)

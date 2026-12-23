@@ -157,12 +157,20 @@ def same_inputs(left: dict, right: dict) -> bool:
                for key in ("rom_sha256", "file_sha256", "fn64_sha", "dirty", "requested"))
 
 
+def cpu_comparable(record: dict) -> bool:
+    # Two edits of one commit share its dirty stamp. HostKernel threads can stop
+    # where their registers are not published.
+    return record.get("dirty") == "false" and record.get("kernel_authority") == "guest"
+
+
 def compare(args: argparse.Namespace) -> tuple[int, dict]:
     dynamic, left = run_probe(args, "dynamic", traced=True)
     aot, right = run_probe(args, "aot", traced=True)
     completed = {mode: complete(record, rows, mode, args.fields)
                  for mode, record, rows in (("dynamic", dynamic, left), ("aot", aot, right))}
     comparable = same_inputs(dynamic, aot)
+    if cpu_keys(args):
+        comparable = comparable and cpu_comparable(dynamic) and cpu_comparable(aot)
     # K10 preserves the last published hash across pumps. Its run record distinguishes
     # a repeated delivery from a pump with no new frame. Crashes may leave only text.
     delivery = ()
@@ -186,7 +194,8 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
     if cpu_keys(args):
         # One known difference must not hide the others, so report every column.
         summary["first_cpu_differences"] = {
-            key: difference["pump"] for key in CPU_KEYS if (difference := first_difference(left, right, (key,)))
+            key: difference["pump"] for key in CPU_KEYS
+            if "dynamic_vs_aot" in (difference := first_difference(left, right, (key,)) or {})
         }
     if not comparable or not all(completed.values()):
         return 2, summary
