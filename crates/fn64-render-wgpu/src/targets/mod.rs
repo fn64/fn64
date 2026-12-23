@@ -74,7 +74,8 @@ pub(crate) use texrect::{
 pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
-    PresentationStatusCheck, ResolvedFragmentBlendParams,
+    HostDepthCompare, HostDrawState, HostReplay, PresentationStatusCheck,
+    ResolvedFragmentBlendParams, HOST_WORDS,
 };
 pub use triangle_pipeline::{
     ComputeCoverageTriangle, RasterVertex, TriangleDrawOutput, TriangleFixture,

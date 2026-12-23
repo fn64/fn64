@@ -4134,3 +4134,43 @@ fn rgba32_with_dither_filter_bit_16_is_a_hardware_noop_without_extra_halo_row() 
     assert_eq!(dither.height, plain.height);
     assert_eq!(dither.rgba8, plain.rgba8);
 }
+
+/// Eight dots on the left and seven on the right of a standard line, and the
+/// clamped side's band waived, worked from the register image.
+#[test]
+fn guard_bands_blank_eight_left_and_seven_right_dots_of_the_active_line() {
+    let window = |v_sync: u32, h_start: u32, h_end: u32| {
+        let mut words =
+            live_registers(0x0302, 0x1000, 320, h_start, h_end, 37, 511, 512, 1024).words();
+        words[6] = v_sync;
+        visible_columns(ViScanoutRegisters::from_words(words))
+    };
+    assert_eq!(window(525, 108, 748), 8..633, "NTSC");
+    assert_eq!(window(625, 128, 768), 8..633, "PAL");
+    assert_eq!(window(525, 128, 728), 8..593, "a window inside the line");
+    assert_eq!(window(525, 98, 748), 10..643, "left clamped");
+    assert_eq!(window(525, 108, 758), 8..640, "right clamped");
+    assert_eq!(window(525, 0, 16), 0..16, "no active dot");
+}
+
+#[test]
+fn guard_band_blanking_clears_a_last_column_strip_and_nothing_else() {
+    let registers = live_registers(0x0302, 0x1000, 320, 108, 748, 37, 41, 512, 1024);
+    let (width, height) = (640, 2);
+    let mut field = PresentedField {
+        presentation: presentation(registers),
+        width,
+        height,
+        rgba8: [200, 100, 50, 255].repeat((width * height) as usize),
+    };
+    blank_guard_bands(&mut field);
+    for (index, pixel) in field.rgba8.chunks_exact(4).enumerate() {
+        let column = index as u32 % width;
+        let expected = if (8..633).contains(&column) {
+            [200, 100, 50, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        assert_eq!(pixel, expected, "column {column}");
+    }
+}

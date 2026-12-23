@@ -154,10 +154,40 @@ not write, so the evicted key's next write seeds from RDRAM at a generation
 above the retired watermark. A transaction whose own targets hold every
 resident installs past that count; its targets never overlap, so installed
 RDRAM bounds them. The larger set persists until overlapping installs or
-invalidation remove residents. Presentation geometry keeps a bank only for a key the
-registry holds. `TargetError::RegistryFull` remains only for a full registry
+invalidation remove residents. `TargetError::RegistryFull` remains only for a full registry
 whose unpinned residents are ahead of RDRAM under
 `DpcReadbackMode::DeferredGpuResident`.
+
+### Host-resolution replay
+
+`production/presentation_geometry/replay.rs` keeps, per color target, the guest
+image its current scene began on plus every draw since. `host_draw.rs` turns
+that history into fixtures and
+`shaders/presentation_host_fragment.wgsl` rasters them at the chosen scale.
+The guest raster never reads the result.
+
+- **Depth.** A fill of a Z image starts a depth history and later depth writes
+  extend it. A target that binds the Z image replays the depth it lacks with
+  color masked. Compare modes map to four fixed-function tests; decal uses a
+  depth bias in place of `DeltaZ`.
+- **Blending.** Every blender program reduces to `X + k * memory`, so one
+  fixed-function blend state covers them all in one render pass. The `A` input
+  is truncated to five bits, as in the RDP.
+- **Scenes.** After a field is presented, the first draw marks where the next
+  scene may begin. A draw against freshly cleared depth cuts there, which keeps
+  a background drawn before the depth clear.
+- **Guest-painted pixels.** A packet's captured framebuffer seed replaces the
+  history when it differs from the last published image.
+- **1× fallback.** A field stays native when the RDP drew nothing into it, when
+  its bytes no longer match guest RDRAM, or when a step can't be represented:
+  YUV texels, draws in fill mode, partial fills with two different halfwords,
+  combined fills that read texels or depth, draws into 8-bit targets, depth
+  with no known clear, or more than 16,384 triangles.
+  `FN64_GEOMETRY_TRACE` records each refusal and lost history. These are lane
+  limits, not reference refusals.
+
+Interlaced scissors draw every line, and noise is per guest pixel
+(`docs/HARDWARE-AMBIGUITY.md` entry 11).
 
 ### Combiner `NOISE`, `G_AC_DITHER` and combined-fill texels
 
@@ -170,17 +200,16 @@ combiner carries a `Noise` operand and takes the value per pixel. It is fn64
 policy, not the silicon generator (`docs/HARDWARE-AMBIGUITY.md` entry 11),
 and each draw counts the `Unmodeled` diag `rdp.combiner_noise_policy`. The
 GPU tile raster, its CPU twin and HLE decline a `NOISE` program
-(`RdpRasterError::UnsupportedCombinerNoise`), and the HD geometry span
-declines a one-cycle program reading `NOISE`, `K4`, `K5` or `KEY_*`, which its
-shader feeds as zero. A combined `FillRectangle`
+(`RdpRasterError::UnsupportedCombinerNoise`). The host-resolution replay
+draws it with a noise value of its own. A combined `FillRectangle`
 reads the zero texel for `TEXEL0` and `TEXEL1` alike, counted as
 `rdp.fill_rect_texel_zero` (entry 12).
 
 `G_AC_DITHER` compares a fragment's alpha against the same per-fragment
 byte (`targets::fragment::DitherSample`, `alpha * 256 > byte * 255`) on
 those three executors, each draw counting `rdp.alpha_compare_dither_policy`
-(entry 13). The HD geometry span declines it, the diagnostic GPU triangle
-draw refuses it by name, and the batch raster lanes keep
+(entry 13). The host-resolution replay compares against its own noise, the
+diagnostic GPU triangle draw refuses it by name, and the batch raster lanes keep
 `NoiseThresholdUnavailable`.
 
 ### Depth-buffered raw triangles and durable `SetZImage`

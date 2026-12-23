@@ -45,32 +45,43 @@ fn mapping(
     let axes = regs.resample();
     let extent = key.extent();
     let (width, height) = (field.width(), field.height());
+    // `Direct` shows the multisampled raster, whose resolve stands in for the
+    // VI's silhouette and divot filters; the shader applies gamma, and each
+    // interlaced field's own origin and offset place its lines. `NativeMean`
+    // compares the raster with the VI's own colors, so it needs a field those
+    // filters left alone.
+    let plain = filter.pixel_type == ViPixelType::Rgba16
+        && filter.antialias_mode == ViAaMode::ResampleOnly
+        && !filter.gamma
+        && !filter.gamma_dither
+        && !filter.divot
+        && axes.field == ViScanoutField::Progressive;
     if !mode.supports(scale)
         || presentation.blanked
         || presentation.fade.is_some()
         || presentation.repeat_line
         || width == 0
         || height == 0
-        || filter.pixel_type != ViPixelType::Rgba16
-        || key.format() != ColorTargetFormat::Rgba16
-        || filter.antialias_mode != ViAaMode::ResampleOnly
-        || filter.gamma
-        || filter.gamma_dither
-        || filter.divot
-        || axes.field != ViScanoutField::Progressive
+        || !matches!(
+            (filter.pixel_type, key.format()),
+            (ViPixelType::Rgba16, ColorTargetFormat::Rgba16)
+                | (ViPixelType::Rgba32, ColorTargetFormat::Rgba32)
+        )
+        || mode == PresentationComposeMode::NativeMean && !plain
         || regs.width() != extent.width()
     {
         return Err(UnsupportedScanout);
     }
     let stride = extent.width();
+    let bytes_per_pixel = key.format().bytes_per_pixel();
     let bytes_offset = regs
         .origin()
         .checked_sub(key.address().get())
         .ok_or(UnsupportedScanout)?;
-    if bytes_offset % (stride * 2) != 0 {
+    if bytes_offset % (stride * bytes_per_pixel) != 0 {
         return Err(UnsupportedScanout);
     }
-    let source_y = bytes_offset / (stride * 2);
+    let source_y = bytes_offset / (stride * bytes_per_pixel);
     let geometry_width = stride.checked_mul(scale).ok_or(UnsupportedScanout)?;
     let geometry_height = extent
         .height()
@@ -92,6 +103,26 @@ fn mapping(
     })
 }
 
+/// The rows of `key` the VI samples for `field`, clamped to the target.
+pub(super) fn source_rows(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+) -> std::ops::Range<u32> {
+    let height = key.extent().height();
+    let Some(regs) = field.presentation().scanout.registers() else {
+        return 0..height;
+    };
+    let stride = key.extent().width() * key.format().bytes_per_pixel();
+    let first = regs.origin().saturating_sub(key.address().get()) / stride;
+    let axis = regs.resample().y;
+    let last = (u64::from(axis.offset_u2_10())
+        + u64::from(field.height().saturating_sub(1)) * u64::from(axis.step_u2_10()))
+        >> ViScaleAxis::FRACTION_BITS;
+    // One further row feeds the vertical interpolation.
+    let limit = (u64::from(first) + last + 2).min(u64::from(height)) as u32;
+    first.min(limit)..limit
+}
+
 /// The exact sampling inputs of one compose, narrowed for device upload.
 ///
 /// `NativeMean` holds one nearest geometry index per output sample. `Direct`
@@ -107,6 +138,8 @@ pub(super) struct ComposeTables {
     /// The required geometry raster extent.
     pub geometry_width: u32,
     pub geometry_height: u32,
+    /// The VI maps the field through its gamma curve.
+    pub gamma: bool,
 }
 
 pub(super) fn tables(
@@ -145,6 +178,7 @@ pub(super) fn tables(
         native_width: field.width(),
         native_height: field.height(),
         geometry_width,
+        gamma: field.presentation().scanout.filters().gamma,
         geometry_height: u32::try_from(map.bytes / 4 / map.stride)
             .map_err(|_| UnsupportedScanout)?,
     })

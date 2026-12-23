@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use super::device::GpuDevice;
+use super::host_replay::{HostDrawState, HOST_BLOCK_BYTES};
 use super::params::{
     fragment_alpha_compare_params_bytes, fragment_blend_params_bytes,
     fragment_combine_params_bytes, fragment_coverage_params_bytes, fragment_material_params_bytes,
@@ -54,6 +55,7 @@ pub(super) struct FixtureLayout {
     stride: u64,
     pool_validity: u64,
     pool_stride: u64,
+    host_stride: u64,
 }
 
 impl FixtureLayout {
@@ -73,6 +75,7 @@ impl FixtureLayout {
             stride,
             pool_validity,
             pool_stride: pool_validity + SIZES[VALIDITY].next_multiple_of(alignment),
+            host_stride: HOST_BLOCK_BYTES.next_multiple_of(alignment),
         }
     }
 
@@ -290,6 +293,13 @@ struct FixturePage {
     buffer: wgpu::Buffer,
     entries: Box<[u32]>,
     nonreading_groups: Box<[Option<(u32, wgpu::BindGroup)>]>,
+    host: Option<HostPage>,
+}
+
+/// One host-replay block per draw slot, and the bind groups naming them.
+struct HostPage {
+    buffer: wgpu::Buffer,
+    groups: Box<[Option<(u32, wgpu::BindGroup)>]>,
 }
 
 pub(super) struct FixtureUpload {
@@ -338,6 +348,7 @@ impl FixtureUpload {
                     buffer,
                     entries: vec![0; capacity].into_boxed_slice(),
                     nonreading_groups: vec![None; capacity].into_boxed_slice(),
+                    host: None,
                 };
                 if i == self.pages.len() {
                     self.pages.push(page);
@@ -364,6 +375,47 @@ impl FixtureUpload {
         self.pool.flush(layout, device, queue);
     }
 
+    /// Upload one host-replay block per draw of the last [`Self::upload`].
+    pub(super) fn upload_host(
+        &mut self,
+        layout: &FixtureLayout,
+        gpu: &GpuDevice,
+        states: &[HostDrawState],
+    ) {
+        let stride = layout.host_stride as usize;
+        for (page, draws) in self.pages.iter_mut().zip(states.chunks(DRAWS_PER_PAGE)) {
+            let host = page.host.get_or_insert_with(|| {
+                let capacity = page.nonreading_groups.len();
+                HostPage {
+                    buffer: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("fn64-host-replay-page"),
+                        size: layout.host_stride * capacity as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    groups: vec![None; capacity].into_boxed_slice(),
+                }
+            });
+            self.scratch.resize(draws.len() * stride, 0);
+            for (bytes, state) in self.scratch.chunks_exact_mut(stride).zip(draws) {
+                for (out, word) in bytes.chunks_exact_mut(4).zip(state.words) {
+                    out.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            gpu.queue.write_buffer(&host.buffer, 0, &self.scratch);
+        }
+    }
+
+    pub(super) fn host_bind_group(
+        &mut self,
+        index: usize,
+        layout: &FixtureLayout,
+        device: &wgpu::Device,
+        group_layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::BindGroup {
+        self.group(index, layout, device, group_layout, None, None, true)
+    }
+
     pub(super) fn bind_group(
         &mut self,
         index: usize,
@@ -373,19 +425,41 @@ impl FixtureUpload {
         dummy_framebuffer: &wgpu::Buffer,
         snapshot: Option<&wgpu::Buffer>,
     ) -> wgpu::BindGroup {
+        self.group(
+            index,
+            layout,
+            device,
+            group_layout,
+            Some(dummy_framebuffer),
+            snapshot,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &mut self,
+        index: usize,
+        layout: &FixtureLayout,
+        device: &wgpu::Device,
+        group_layout: &wgpu::BindGroupLayout,
+        dummy_framebuffer: Option<&wgpu::Buffer>,
+        snapshot: Option<&wgpu::Buffer>,
+        host: bool,
+    ) -> wgpu::BindGroup {
         let page = &mut self.pages[index / DRAWS_PER_PAGE];
         let slot = index % DRAWS_PER_PAGE;
         let entry = page.entries[slot];
         let pool = &self.pool.buffers[entry as usize / DRAWS_PER_PAGE];
         let pool_slot = (entry as usize % DRAWS_PER_PAGE) as u64;
         let page_buffer = &page.buffer;
-        let build = |framebuffer: &wgpu::Buffer| {
+        let build = |framebuffer: wgpu::BufferBinding<'_>| {
             let entries = std::array::from_fn::<_, 10, _>(|binding| {
                 let (buffer, offset) = match binding {
                     9 => {
                         return wgpu::BindGroupEntry {
                             binding: 9,
-                            resource: framebuffer.as_entire_binding(),
+                            resource: wgpu::BindingResource::Buffer(framebuffer.clone()),
                         };
                     }
                     TMEM => (pool, layout.pool_stride * pool_slot),
@@ -413,13 +487,35 @@ impl FixtureUpload {
 
         // Only the permanent dummy framebuffer binding survives the submission.
         // A destination-reading draw binds this field's ordered snapshot.
+        if host {
+            let page_host = page
+                .host
+                .as_mut()
+                .expect("host blocks precede their bind groups");
+            return match &page_host.groups[slot] {
+                Some((cached, group)) if *cached == entry => group.clone(),
+                _ => {
+                    let group = build(wgpu::BufferBinding {
+                        buffer: &page_host.buffer,
+                        offset: layout.host_stride * slot as u64,
+                        size: wgpu::BufferSize::new(HOST_BLOCK_BYTES),
+                    });
+                    page_host.groups[slot] = Some((entry, group.clone()));
+                    group
+                }
+            };
+        }
         if let Some(framebuffer) = snapshot {
-            return build(framebuffer);
+            return build(framebuffer.as_entire_buffer_binding());
         }
         match &page.nonreading_groups[slot] {
             Some((cached, group)) if *cached == entry => group.clone(),
             _ => {
-                let group = build(dummy_framebuffer);
+                let group = build(
+                    dummy_framebuffer
+                        .expect("a guest draw binds a framebuffer")
+                        .as_entire_buffer_binding(),
+                );
                 page.nonreading_groups[slot] = Some((entry, group.clone()));
                 group
             }

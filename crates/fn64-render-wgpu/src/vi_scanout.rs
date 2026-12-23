@@ -660,6 +660,67 @@ pub(crate) fn scan_out_rgba5551_source_field(
     fn64_render::PresentedSourceField::rgba5551(vi, origin, stride, height, rgba8).map(Some)
 }
 
+/// The active output columns a display shows.
+///
+/// The VI blanks the first eight and last seven dots of the active line. A
+/// window reaching past the 640-dot active area loses the dots outside it
+/// instead: paraLLEl-RDP's `video_interface.cpp` waives the guard band on a
+/// side it had to clamp ("reference weirdness"), which this follows. PAL and
+/// NTSC lines start their active area at different dots, told apart by V_SYNC
+/// as that file does. A window with no active dot programs no display mode, so
+/// it keeps its columns.
+pub(crate) fn visible_columns(registers: ViScanoutRegisters) -> std::ops::Range<u32> {
+    const ACTIVE_DOTS: i32 = 640;
+    const NTSC_ACTIVE_START: i32 = 108;
+    const PAL_ACTIVE_START: i32 = 128;
+    const NTSC_V_SYNC: u32 = 525;
+    const V_SYNC_WORD: usize = 6;
+    let Some(window) = registers.active_window() else {
+        return 0..0;
+    };
+    let width = window.output_width();
+    let pal = registers.words()[V_SYNC_WORD] & 0x3ff > NTSC_V_SYNC + 25;
+    let active = if pal {
+        PAL_ACTIVE_START
+    } else {
+        NTSC_ACTIVE_START
+    };
+    let start = (window.horizontal_register() >> 16) as i32 - active;
+    let end = start + width as i32;
+    if end <= 0 || start >= ACTIVE_DOTS {
+        return 0..width;
+    }
+    let first = if start < 0 { -start } else { 8 };
+    let limit = if end > ACTIVE_DOTS {
+        ACTIVE_DOTS - start
+    } else {
+        width as i32 - 7
+    };
+    let first = first.clamp(0, width as i32) as u32;
+    first..(limit.max(0) as u32).clamp(first, width)
+}
+
+/// Black out every pixel of `field` a display's guard bands hide.
+pub(crate) fn blank_guard_bands(field: &mut PresentedField) {
+    let Some(registers) = field.presentation.scanout.registers() else {
+        return;
+    };
+    let visible = visible_columns(registers);
+    if field.width == 0 {
+        return;
+    }
+    let (start, end) = (visible.start as usize * 4, visible.end as usize * 4);
+    for row in field.rgba8.chunks_exact_mut(field.width as usize * 4) {
+        let (head, tail) = row.split_at_mut(end);
+        for pixel in head[..start]
+            .chunks_exact_mut(4)
+            .chain(tail.chunks_exact_mut(4))
+        {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn scan_out_guest_rdram(
     vi: ViPresentation,

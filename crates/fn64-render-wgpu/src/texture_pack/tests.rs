@@ -798,20 +798,26 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
             mapped_at_creation: false,
         });
         let raster = pipe
-            .draw_presentation_resident_with_options(draws, msaa, pack, |encoder, color| {
-                encoder.copy_texture_to_buffer(
-                    color.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(padded_bpr),
-                            rows_per_image: Some(extent.height),
+            .draw_presentation_resident_with_policy(
+                draws,
+                msaa,
+                pack,
+                crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+                |encoder, color| {
+                    encoder.copy_texture_to_buffer(
+                        color.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_bpr),
+                                rows_per_image: Some(extent.height),
+                            },
                         },
-                    },
-                    color.size(),
-                );
-            })
+                        color.size(),
+                    );
+                },
+            )
             .expect("presentation draw");
         pipe.reset_geometry_span();
         assert_eq!(

@@ -439,6 +439,18 @@ fn vertex_wgsl_parses_and_validates_under_closed_naga_profile() {
 }
 
 #[test]
+fn host_replay_fragment_wgsl_parses_and_validates_under_closed_naga_profile() {
+    let source = crate::shader_manifest::host_replay_fragment_wgsl();
+    let module = naga::front::wgsl::parse_str(&source).unwrap();
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap();
+}
+
+#[test]
 fn combined_fragment_wgsl_parses_and_validates_under_closed_naga_profile() {
     let source = crate::shader_manifest::triangle_pipeline_fragment_wgsl();
     let module = naga::front::wgsl::parse_str(&source).unwrap();

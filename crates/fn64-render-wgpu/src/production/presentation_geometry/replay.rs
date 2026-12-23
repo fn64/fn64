@@ -1,0 +1,1056 @@
+//! Host-resolution replay plans and the per-target histories they build.
+//!
+//! Planning walks one decoded packet and names, in command order, which color
+//! target each fill and draw reaches and which Z image it tests. Publication
+//! folds those steps into one [`Bank`] per color target and one
+//! [`DepthLineage`] per Z image. A lineage starts at a Z clear and keeps every
+//! later depth write, so a bank whose attachment does not hold that depth is
+//! brought up to date by replaying the lineage with color masked. No guest
+//! depth is ever read back or resampled.
+//!
+//! A step the replay cannot represent drops that target's bank. The next
+//! packet restarts it from the target's published guest bytes, so a CPU-drawn
+//! effect costs resolution, never correctness.
+
+use super::DrawInputs;
+use crate::state::CycleType;
+use crate::tmem::{TileBindingParams, TmemLoadKind};
+use crate::{
+    ColorTargetFormat, ColorTargetKey, FillColor, PrimitiveClip, RawDpcCommandKind as Cmd,
+    RdpState, RetrievedTriangleDraw, TriangleTargetExtent,
+};
+use fn64_render::{NeutralTriangleVertex, RectViewportPixels, TriangleSource};
+use std::{collections::HashMap, sync::Arc};
+
+/// Draws one bank or lineage may hold. A 4x raster of this many draws is still
+/// one submission; past it the target restarts from its guest bytes.
+pub(super) const MAX_DRAWS: usize = 16_384;
+/// A presented bank this long restarts at its next draw even when nothing
+/// clears it, so a title that never clears does not replay many frames.
+const RESTART_DRAWS: usize = 2_048;
+/// Color targets whose histories are kept, the least recently drawn dropped.
+const MAX_TARGETS: usize = 8;
+
+/// Half-open guest pixel rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl Rect {
+    pub(super) const fn whole(extent: TriangleTargetExtent) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: extent.width,
+            y1: extent.height,
+        }
+    }
+    fn of(key: ColorTargetKey) -> Self {
+        Self::whole(TriangleTargetExtent {
+            width: key.extent().width(),
+            height: key.extent().height(),
+        })
+    }
+    pub(super) const fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+    const fn contains(self, other: Self) -> bool {
+        other.is_empty()
+            || self.x0 <= other.x0
+                && self.y0 <= other.y0
+                && self.x1 >= other.x1
+                && self.y1 >= other.y1
+    }
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+    fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+    const EMPTY: Self = Self {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+    };
+}
+
+/// The pixels a scissor admits. Field-mode scissors admit every line: the
+/// skipped lines belong to the other field, which the host image also shows.
+pub(super) fn scissor_rect(scissor: Option<crate::targets::RdpScissorRect>, whole: Rect) -> Rect {
+    scissor.map_or(whole, |s| {
+        whole.intersect(Rect {
+            x0: s.first_column(),
+            y0: u32::from(s.upper_left_y()).div_ceil(4),
+            x1: s.column_limit(),
+            y1: u32::from(s.lower_right_y()).div_ceil(4),
+        })
+    })
+}
+
+/// The tile table and level count one textured draw selects from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DrawTiles {
+    pub table: [TileBindingParams; 8],
+    pub base: u8,
+    pub max_level: u8,
+}
+
+/// Why a target's history could not take a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Loss {
+    /// An intensity target, a draw in fill mode, or a YUV texture.
+    UnsupportedDraw,
+    /// A partial fill whose register packs two colors.
+    PackedFill,
+    /// The target has no published guest bytes to restart from.
+    NoGuestBytes,
+    /// Depth no Z clear in the history accounts for.
+    UnknownDepth,
+    TooManyDraws,
+    /// An earlier step of the same packet lost this history.
+    AlreadyLost,
+}
+
+#[derive(Clone, Debug)]
+enum StepKind {
+    Fill {
+        rect: Rect,
+        color: FillColor,
+    },
+    /// `triangles[first..first + tiles.len()]` of the packet.
+    Draw {
+        first: usize,
+        tiles: Vec<Arc<DrawTiles>>,
+    },
+    /// Rectangles filled through the combiner and blender.
+    Shaded(Vec<RetrievedTriangleDraw>),
+    Unsupported,
+}
+
+#[derive(Clone, Debug)]
+struct Step {
+    key: ColorTargetKey,
+    /// The Z image a draw compares or updates.
+    depth: Option<DepthUse>,
+    covers: Rect,
+    kind: StepKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DepthUse {
+    address: u32,
+    updates: bool,
+}
+
+/// One packet's host-resolution replay, in command order.
+#[derive(Clone, Debug)]
+pub(in crate::production) struct MemberPlan {
+    pub(super) stamp: u64,
+    steps: Vec<Step>,
+    triangles: usize,
+    /// Each target's guest bytes from before the packet, where it read them.
+    backgrounds: Vec<(ColorTargetKey, Arc<Vec<u8>>)>,
+}
+
+impl MemberPlan {
+    pub(in crate::production) fn from_decode(
+        decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
+        state: &RdpState,
+        stamp: u64,
+        rows: impl Fn(crate::ColorImage) -> u32,
+    ) -> Self {
+        let bind = |image: Option<crate::ColorImage>| {
+            image.and_then(|image| ColorTargetKey::bind_color_image(image, rows(image)).ok())
+        };
+        let mut target = bind(state.color_image());
+        let mut z_image = state.z_image().map(|z| z.address().get());
+        let mut mode = state.other_mode();
+        let mut combine = state.combine();
+        let mut scissor = state.scissor();
+        let mut fill = state.fill_color();
+        let mut env = state.env_color();
+        let mut prim = state.prim_color();
+        let mut blend = state.blend_color();
+        let mut fog = state.fog_color();
+        let mut prim_depth = state.prim_depth();
+        let mut table: [_; 8] = std::array::from_fn(|index| {
+            let tile = state
+                .tmem()
+                .tile(crate::TileIndex::try_new(index as u8).expect("eight tile slots"));
+            (tile.descriptor(), tile.size())
+        });
+        let mut shared: Option<Arc<DrawTiles>> = None;
+        let mut plan = Self {
+            stamp,
+            steps: Vec::new(),
+            triangles: 0,
+            backgrounds: Vec::new(),
+        };
+        for (index, command) in decoded.commands().iter().enumerate() {
+            match command.kind() {
+                Cmd::SetColorImage(image) => target = bind(Some(image)),
+                Cmd::SetZImage(image) => z_image = Some(image.address().get()),
+                Cmd::SetOtherMode(value) => mode = value,
+                Cmd::SetCombine(value) => combine = value,
+                Cmd::SetFillColor(value) => fill = Some(value),
+                Cmd::SetEnvColor(value) => env = value,
+                Cmd::SetPrimColor(value) => prim = value,
+                Cmd::SetBlendColor(value) => blend = value,
+                Cmd::SetFogColor(value) => fog = value,
+                Cmd::SetPrimDepth(value) => prim_depth = Some(value),
+                Cmd::SetScissor(s) => {
+                    scissor = Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
+                        s.mode,
+                        s.ulx as u16,
+                        s.uly as u16,
+                        s.lrx as u16,
+                        s.lry as u16,
+                    ))
+                }
+                Cmd::SetTile { tile, descriptor } => {
+                    table[tile.array_index()].0 = Some(descriptor);
+                    shared = None;
+                }
+                Cmd::SetTileSize { tile, size } => {
+                    table[tile.array_index()].1 = Some(size);
+                    shared = None;
+                }
+                Cmd::LoadTile(load) | Cmd::LoadTlut(load) => {
+                    if let TmemLoadKind::Tile { bounds } | TmemLoadKind::Tlut { bounds, .. } =
+                        load.kind()
+                    {
+                        table[load.tile().array_index()].1 = Some(bounds);
+                        shared = None;
+                    }
+                }
+                Cmd::FillRectangle(rect) => {
+                    let Some(key) = target else { continue };
+                    let PrimitiveClip::Visible(pixels) = crate::resolve_fill_pixel_rectangle(
+                        rect.upper_left_x(),
+                        rect.upper_left_y(),
+                        rect.lower_right_x(),
+                        rect.lower_right_y(),
+                    ) else {
+                        continue;
+                    };
+                    let whole = Rect::of(key);
+                    let clip = scissor_rect(scissor, whole);
+                    match (mode.cycle_type(), fill) {
+                        (CycleType::Fill, Some(color)) => {
+                            let covers = clip.intersect(Rect {
+                                x0: pixels.x0(),
+                                y0: pixels.y0(),
+                                x1: pixels.x1() + 1,
+                                y1: pixels.y1() + 1,
+                            });
+                            if !covers.is_empty() {
+                                plan.push(
+                                    key,
+                                    None,
+                                    covers,
+                                    StepKind::Fill {
+                                        rect: covers,
+                                        color,
+                                    },
+                                );
+                            }
+                        }
+                        (CycleType::OneCycle | CycleType::TwoCycle, _)
+                            if !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+                                && !combine.references_texels_in_first_cycle() =>
+                        {
+                            // Outside fill mode the lower-right edge is exclusive.
+                            let viewport = RectViewportPixels {
+                                left: i32::from(rect.upper_left_x()) >> 2,
+                                top: i32::from(rect.upper_left_y()) >> 2,
+                                right: i32::from(rect.lower_right_x()) >> 2,
+                                bottom: i32::from(rect.lower_right_y()) >> 2,
+                            };
+                            if viewport.left >= viewport.right || viewport.top >= viewport.bottom {
+                                continue;
+                            }
+                            let draws =
+                                rectangle_vertices().map(|vertices| RetrievedTriangleDraw {
+                                    vertices,
+                                    source: TriangleSource::TextureRectangle,
+                                    viewport: Some(viewport),
+                                    other_mode: mode,
+                                    combine_params: combine,
+                                    tile_binding: TileBindingParams::unbound(),
+                                    blend_color: blend,
+                                    env_color: env,
+                                    prim_color: prim,
+                                    fog_color: fog,
+                                    scissor,
+                                    prim_depth,
+                                    combiner_constants: Default::default(),
+                                });
+                            plan.push(key, None, clip, StepKind::Shaded(draws.to_vec()));
+                        }
+                        _ => plan.push(key, None, clip, StepKind::Unsupported),
+                    }
+                }
+                Cmd::RawTriangle(_) | Cmd::TextureRectangle(_) => {
+                    let (count, tile, level) = match command.kind() {
+                        Cmd::RawTriangle(t) => (1, t.tile().array_index() as u8, t.level()),
+                        Cmd::TextureRectangle(rect) => {
+                            if crate::raw_dpc::texture_rectangle_vertices(rect, mode.cycle_type())
+                                .is_none()
+                                || matches!(
+                                    decoded.resource_plan().bind_span_footprint(index as u32),
+                                    Ok(Some(PrimitiveClip::Empty))
+                                )
+                            {
+                                continue;
+                            }
+                            (2, rect.tile(), 0)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let first = plan.triangles;
+                    plan.triangles += count;
+                    let Some(key) = target else { continue };
+                    let covers = scissor_rect(scissor, Rect::of(key));
+                    let yuv = matches!(
+                        table[usize::from(tile & 7)].0,
+                        Some(descriptor) if descriptor.format() == crate::ImageFormat::Yuv
+                    );
+                    let supported = key.format() != ColorTargetFormat::Index8
+                        && mode.cycle_type() != CycleType::Fill
+                        && !yuv;
+                    let depth = (mode.depth_compare_enabled() || mode.depth_update_enabled())
+                        .then_some(z_image)
+                        .flatten()
+                        .map(|address| DepthUse {
+                            address,
+                            updates: mode.depth_update_enabled(),
+                        });
+                    if !supported {
+                        plan.push(key, depth, covers, StepKind::Unsupported);
+                        continue;
+                    }
+                    let tiles = match &shared {
+                        Some(tiles) if tiles.base == tile && tiles.max_level == level => {
+                            Arc::clone(tiles)
+                        }
+                        _ => {
+                            let tiles = Arc::new(DrawTiles {
+                                table: table.map(|entry| match entry {
+                                    (Some(descriptor), Some(size)) => {
+                                        TileBindingParams::bound(descriptor, size)
+                                    }
+                                    _ => TileBindingParams::unbound(),
+                                }),
+                                base: tile,
+                                max_level: level,
+                            });
+                            shared = Some(Arc::clone(&tiles));
+                            tiles
+                        }
+                    };
+                    plan.push_draw(key, depth, covers, first, vec![tiles; count]);
+                }
+                _ => {}
+            }
+        }
+        plan
+    }
+
+    fn push(&mut self, key: ColorTargetKey, depth: Option<DepthUse>, covers: Rect, kind: StepKind) {
+        self.steps.push(Step {
+            key,
+            depth,
+            covers,
+            kind,
+        });
+    }
+
+    /// Extend the preceding draw step when only triangles separate the two.
+    fn push_draw(
+        &mut self,
+        key: ColorTargetKey,
+        depth: Option<DepthUse>,
+        covers: Rect,
+        first: usize,
+        mut added: Vec<Arc<DrawTiles>>,
+    ) {
+        if let Some(Step {
+            key: last_key,
+            depth: last_depth,
+            covers: last_covers,
+            kind: StepKind::Draw { tiles, .. },
+        }) = self.steps.last_mut()
+        {
+            if *last_key == key && *last_depth == depth && *last_covers == covers {
+                tiles.append(&mut added);
+                return;
+            }
+        }
+        self.push(
+            key,
+            depth,
+            covers,
+            StepKind::Draw {
+                first,
+                tiles: added,
+            },
+        );
+    }
+
+    /// Keep the target seeds this packet captured from guest memory. A target
+    /// the backend still holds declares no such read.
+    pub(in crate::production) fn capture_backgrounds(
+        &mut self,
+        visit: impl FnOnce(&mut IgnorePlan, &mut Backgrounds),
+    ) {
+        let mut captured = Backgrounds {
+            keys: Vec::new(),
+            found: Vec::new(),
+        };
+        for step in &self.steps {
+            if !captured.keys.contains(&step.key) {
+                captured.keys.push(step.key);
+            }
+        }
+        visit(&mut IgnorePlan, &mut captured);
+        self.backgrounds = captured.found;
+    }
+
+    /// Whether the packet's draws and their TMEM images are needed to replay it.
+    pub(in crate::production) fn draws(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step.kind, StepKind::Draw { .. }))
+    }
+
+    /// For a packet of fills alone, whether one covers all of `key`.
+    pub(super) fn clears_only(&self, key: ColorTargetKey) -> Option<bool> {
+        let whole = Rect::of(key);
+        let mut clears = false;
+        for step in &self.steps {
+            let StepKind::Fill { rect, .. } = &step.kind else {
+                return None;
+            };
+            clears |= step.key == key && rect.contains(whole);
+        }
+        Some(clears)
+    }
+
+    /// The span of rows the packet can have written in `key`.
+    fn written_rows(&self, key: ColorTargetKey) -> std::ops::Range<u32> {
+        let covers = self
+            .steps
+            .iter()
+            .filter(|step| step.key == key)
+            .fold(Rect::EMPTY, |rows, step| rows.union(step.covers));
+        covers.y0..covers.y1
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub(super) const fn triangles(&self) -> usize {
+        self.triangles
+    }
+
+    /// The tiles of every triangle, in packet order.
+    pub(super) fn tiles(&self) -> Vec<Option<Arc<DrawTiles>>> {
+        let mut all = vec![None; self.triangles];
+        for step in &self.steps {
+            if let StepKind::Draw { first, tiles, .. } = &step.kind {
+                for (slot, tiles) in all[*first..].iter_mut().zip(tiles) {
+                    *slot = Some(Arc::clone(tiles));
+                }
+            }
+        }
+        all
+    }
+}
+
+/// The execution view needs a plan visitor; backgrounds need only the reads.
+pub(in crate::production) struct IgnorePlan;
+
+impl fn64_render::ExactRawDpcPlanVisitor for IgnorePlan {
+    fn command(&mut self, _: fn64_render::RawDpcSemanticCommandRef<'_>) {}
+    fn access(&mut self, _: fn64_render_ir::ResourceAccess) {}
+}
+
+pub(in crate::production) struct Backgrounds {
+    keys: Vec<ColorTargetKey>,
+    found: Vec<(ColorTargetKey, Arc<Vec<u8>>)>,
+}
+
+impl fn64_render::RawDpcExecutionView<IgnorePlan> for Backgrounds {
+    fn plan_visited(&mut self, _: &mut IgnorePlan) {}
+    fn captured_reads(&mut self, reads: &[fn64_render_ir::CapturedGuestRead]) {
+        for &key in &self.keys {
+            let seed = reads.iter().find(|captured| {
+                captured.read().range() == key.range()
+                    && captured.read().resource() == fn64_render_ir::RdramResource::ColorFramebuffer
+            });
+            if let Some(seed) = seed {
+                self.found.push((key, Arc::new(seed.bytes().to_vec())));
+            }
+        }
+    }
+    fn submitted_packet(&mut self, _: &fn64_render_ir::WorkloadPacket) {}
+}
+
+/// Two triangles covering the NDC square their viewport places.
+fn rectangle_vertices() -> [[NeutralTriangleVertex; 3]; 2] {
+    let at = |x, y| NeutralTriangleVertex {
+        x,
+        y,
+        z: 0.0,
+        w: 1.0,
+        color: [0.0; 4],
+        texcoord: [0.0; 2],
+    };
+    [
+        [at(-1.0, 1.0), at(-1.0, -1.0), at(1.0, 1.0)],
+        [at(1.0, 1.0), at(-1.0, -1.0), at(1.0, -1.0)],
+    ]
+}
+
+/// One replayed operation on a color target's attachments.
+#[derive(Clone)]
+pub(super) enum Op {
+    Draws {
+        inputs: Arc<DrawInputs>,
+        first: usize,
+        count: usize,
+        /// Replays a depth lineage: color writes are masked.
+        depth_only: bool,
+    },
+    Fill {
+        rect: Rect,
+        rgba: [u8; 4],
+    },
+    DepthFill {
+        rect: Rect,
+        depth: f32,
+    },
+}
+
+impl Op {
+    const fn draws(&self) -> usize {
+        match self {
+            Self::Draws { count, .. } => *count,
+            Self::Fill { .. } | Self::DepthFill { .. } => 2,
+        }
+    }
+}
+
+/// Every depth write a Z image received since it was last cleared.
+struct DepthLineage {
+    /// Pixels whose depth the lineage knows: the clear's rectangle.
+    known: Rect,
+    width: u32,
+    ops: Vec<Op>,
+    count: usize,
+    version: u64,
+}
+
+/// One color target's published host-resolution history.
+pub(super) struct Bank {
+    pub key: ColorTargetKey,
+    pub generation: u64,
+    pub seed: Arc<Vec<u8>>,
+    pub ops: Arc<Vec<Op>>,
+    /// A retrace offered this bank since its last draw.
+    pub presented: bool,
+    count: usize,
+    /// Pixels written since the seed.
+    touched: Rect,
+    /// The Z image and lineage version the depth attachment holds.
+    depth: Option<(u32, u64)>,
+    scene: Option<Scene>,
+}
+
+/// Where the draws after a presentation begin, and the image they began on.
+struct Scene {
+    seed: Arc<Vec<u8>>,
+    first: usize,
+    count: usize,
+}
+
+/// A target's latest published guest bytes.
+pub(super) struct Published {
+    pub generation: u64,
+    pub bytes: Arc<Vec<u8>>,
+    commit: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Histories {
+    banks: Vec<Bank>,
+    published: HashMap<ColorTargetKey, Published>,
+    depth: HashMap<u32, DepthLineage>,
+    versions: u64,
+    commits: u64,
+}
+
+impl Histories {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn banks_mut(&mut self) -> &mut [Bank] {
+        &mut self.banks
+    }
+
+    pub(super) fn published(&self, key: ColorTargetKey) -> Option<&Published> {
+        self.published.get(&key)
+    }
+
+    fn drop_bank(&mut self, key: ColorTargetKey) {
+        self.banks.retain(|bank| bank.key != key);
+    }
+
+    /// Fold one committed packet into the histories. `targets` holds each
+    /// color target it published, that target's final guest bytes, and how
+    /// many generations the packet advanced it.
+    ///
+    /// Returns whether every step was represented.
+    pub(super) fn commit(
+        &mut self,
+        packet: Option<(&MemberPlan, &Arc<DrawInputs>)>,
+        targets: Vec<(ColorTargetKey, u64, u64, Arc<Vec<u8>>)>,
+    ) -> bool {
+        for (key, generation, advanced, _) in &targets {
+            let continues = |held: u64| held.checked_add(*advanced) == Some(*generation);
+            self.banks
+                .retain(|bank| bank.key != *key || continues(bank.generation));
+            self.published
+                .retain(|held, last| held != key || continues(last.generation));
+        }
+        // Guest memory that differs from the last publication was written by
+        // the guest itself: that image is the target's new background.
+        for (key, before) in packet.iter().flat_map(|(plan, _)| &plan.backgrounds) {
+            if self
+                .published
+                .get(key)
+                .is_none_or(|last| last.bytes != *before)
+            {
+                self.drop_bank(*key);
+                self.published.insert(
+                    *key,
+                    Published {
+                        generation: 0,
+                        bytes: Arc::clone(before),
+                        commit: self.commits,
+                    },
+                );
+            }
+        }
+        for (key, _, _, bytes) in &targets {
+            let rows = match packet {
+                Some((plan, _)) => plan.written_rows(*key),
+                None => 0..key.extent().height(),
+            };
+            self.overwrite(*key, rows, bytes);
+        }
+        let mut complete = packet.is_some();
+        match packet {
+            Some((plan, inputs)) => {
+                let mut lost: Vec<ColorTargetKey> = Vec::new();
+                for step in &plan.steps {
+                    // A step whose target published nothing drew no pixel.
+                    if !targets.iter().any(|(key, ..)| *key == step.key) {
+                        continue;
+                    }
+                    let restarts = matches!(
+                        &step.kind,
+                        StepKind::Fill { rect, .. } if rect.contains(Rect::of(step.key))
+                    );
+                    if restarts {
+                        lost.retain(|key| *key != step.key);
+                    }
+                    let applied = if lost.contains(&step.key) {
+                        Err(Loss::AlreadyLost)
+                    } else {
+                        self.apply(step, inputs)
+                    };
+                    if let Err(loss) = applied {
+                        super::trace::record(
+                            super::trace::Kind::HistoryLost,
+                            super::trace::NONE,
+                            loss as u64,
+                            u64::from(step.key.address().get()),
+                        );
+                        complete = false;
+                        self.drop_bank(step.key);
+                        if !lost.contains(&step.key) {
+                            lost.push(step.key);
+                        }
+                        if let Some(depth) = step.depth.filter(|depth| depth.updates) {
+                            self.depth.remove(&depth.address);
+                        }
+                    }
+                }
+            }
+            None => {
+                for (key, ..) in &targets {
+                    self.drop_bank(*key);
+                    self.depth.remove(&key.address().get());
+                }
+            }
+        }
+        for (key, generation, _, bytes) in targets {
+            if let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == key) {
+                bank.generation = generation;
+            }
+            self.commits += 1;
+            let commit = self.commits;
+            self.published.insert(
+                key,
+                Published {
+                    generation,
+                    bytes,
+                    commit,
+                },
+            );
+        }
+        while self.published.len() > MAX_TARGETS {
+            let oldest = self
+                .published
+                .iter()
+                .min_by_key(|(_, last)| last.commit)
+                .map(|(key, _)| *key)
+                .expect("more targets than the limit");
+            self.published.remove(&oldest);
+            self.drop_bank(oldest);
+        }
+        complete
+    }
+
+    /// `rows` of `writer` now hold `bytes`. Declared extents of neighboring
+    /// framebuffers can overlap, so only the bytes written count: a history
+    /// that drew them is over, and any other sees them as its own background.
+    fn overwrite(&mut self, writer: ColorTargetKey, rows: std::ops::Range<u32>, bytes: &[u8]) {
+        let written = byte_rows(writer, rows);
+        let base = writer.address().get();
+        let patch = |other: ColorTargetKey, held: &mut Arc<Vec<u8>>| {
+            let start = written.start.max(other.address().get());
+            let end = written.end.min(other.range().end());
+            if start < end {
+                let own = other.address().get();
+                Arc::make_mut(held)[(start - own) as usize..(end - own) as usize]
+                    .copy_from_slice(&bytes[(start - base) as usize..(end - base) as usize]);
+            }
+        };
+        self.banks.retain_mut(|bank| {
+            if bank.key == writer {
+                return true;
+            }
+            let drawn = byte_rows(bank.key, bank.touched.y0..bank.touched.y1);
+            if drawn.start < written.end && written.start < drawn.end {
+                return false;
+            }
+            patch(bank.key, &mut bank.seed);
+            true
+        });
+        for (key, last) in &mut self.published {
+            if *key != writer {
+                patch(*key, &mut last.bytes);
+            }
+        }
+    }
+
+    fn apply(&mut self, step: &Step, inputs: &Arc<DrawInputs>) -> Result<(), Loss> {
+        match &step.kind {
+            StepKind::Unsupported => {
+                self.depth.remove(&step.key.address().get());
+                Err(Loss::UnsupportedDraw)
+            }
+            StepKind::Fill { rect, color } => self.fill(step.key, *rect, *color),
+            StepKind::Draw { first, tiles } => {
+                let op = Op::Draws {
+                    inputs: Arc::clone(inputs),
+                    first: *first,
+                    count: tiles.len(),
+                    depth_only: false,
+                };
+                self.draw(step, op)
+            }
+            StepKind::Shaded(draws) => {
+                let op = Op::Draws {
+                    inputs: Arc::new(DrawInputs::untextured(draws.clone())),
+                    first: 0,
+                    count: draws.len(),
+                    depth_only: false,
+                };
+                self.draw(step, op)
+            }
+        }
+    }
+
+    fn fill(&mut self, key: ColorTargetKey, rect: Rect, color: FillColor) -> Result<(), Loss> {
+        self.fill_depth(key, rect, color);
+        let whole = Rect::of(key);
+        if rect.contains(whole) {
+            self.drop_bank(key);
+            let seed = clear_seed(key, color).ok_or(Loss::UnsupportedDraw)?;
+            self.banks.push(Bank::new(key, Arc::new(seed)));
+            return Ok(());
+        }
+        let rgba = uniform_fill(key.format(), color).ok_or(Loss::PackedFill)?;
+        self.begin_scene(key);
+        let bank = self.bank(key).ok_or(Loss::NoGuestBytes)?;
+        if rect.contains(bank.touched) {
+            *bank = Bank::new(key, Arc::clone(&bank.seed));
+        }
+        bank.push(Op::Fill { rect, rgba });
+        bank.touched = bank.touched.union(rect);
+        bank.within_limit()
+    }
+
+    /// Any fill may be a Z clear: the image it writes names itself a Z image
+    /// only when a later draw binds it.
+    fn fill_depth(&mut self, key: ColorTargetKey, rect: Rect, color: FillColor) {
+        let address = key.address().get();
+        let halves = [(color.value() >> 16) as u16, color.value() as u16];
+        if key.format() != ColorTargetFormat::Rgba16 || halves[0] != halves[1] {
+            self.depth.remove(&address);
+            return;
+        }
+        let working = crate::depth_mode::decode_z(halves[0] >> 2);
+        // The clear value is the last one the encoding holds; a host clear to
+        // the far plane admits everything it admits.
+        let depth = if working >= 0x3_ffff {
+            1.0
+        } else {
+            working as f32 / 262_144.0
+        };
+        let op = Op::DepthFill { rect, depth };
+        self.versions += 1;
+        let version = self.versions;
+        match self.depth.get_mut(&address) {
+            Some(lineage)
+                if lineage.width == key.extent().width() && !rect.contains(lineage.known) =>
+            {
+                lineage.ops.push(op);
+                lineage.count += 2;
+                lineage.version = version;
+            }
+            _ => {
+                self.depth.insert(
+                    address,
+                    DepthLineage {
+                        known: rect,
+                        width: key.extent().width(),
+                        ops: vec![op],
+                        count: 2,
+                        version,
+                    },
+                );
+            }
+        }
+    }
+
+    /// A presented image ends where the next draw begins. Whether that draw
+    /// opens a new scene shows only at its first use of freshly cleared
+    /// depth, after any depthless background: remember where to cut.
+    fn begin_scene(&mut self, key: ColorTargetKey) {
+        let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == key) else {
+            return;
+        };
+        if !std::mem::take(&mut bank.presented) {
+            return;
+        }
+        let Some(last) = self.published.get(&key) else {
+            return;
+        };
+        let scene = Scene {
+            seed: Arc::clone(&last.bytes),
+            first: bank.ops.len(),
+            count: bank.count,
+        };
+        if bank.count > RESTART_DRAWS {
+            bank.cut(scene);
+        } else {
+            bank.scene = Some(scene);
+        }
+    }
+
+    /// `key`'s bank, restarted from its published guest bytes if it has none.
+    fn bank(&mut self, key: ColorTargetKey) -> Option<&mut Bank> {
+        if !self.banks.iter().any(|bank| bank.key == key) {
+            let seed = Arc::clone(&self.published.get(&key)?.bytes);
+            self.banks.push(Bank::new(key, seed));
+        }
+        self.banks.iter_mut().find(|bank| bank.key == key)
+    }
+
+    fn draw(&mut self, step: &Step, op: Op) -> Result<(), Loss> {
+        // Color drawn over a Z image leaves depth no fill describes.
+        self.depth.remove(&step.key.address().get());
+        if step.covers.is_empty() {
+            return Ok(());
+        }
+        let lineage = match step.depth {
+            None => None,
+            Some(used) => match self.depth.get(&used.address) {
+                Some(lineage)
+                    if lineage.width == step.key.extent().width()
+                        && lineage.known.contains(step.covers) =>
+                {
+                    if lineage.count + op.draws() > MAX_DRAWS {
+                        return Err(Loss::TooManyDraws);
+                    }
+                    Some((used, lineage.version, lineage.ops.clone()))
+                }
+                _ => return Err(Loss::UnknownDepth),
+            },
+        };
+        self.begin_scene(step.key);
+        if let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == step.key) {
+            if let Some((used, version, ops)) = &lineage {
+                let new_depth = bank.depth != Some((used.address, *version))
+                    && ops.iter().all(|op| matches!(op, Op::DepthFill { .. }));
+                match bank.scene.take() {
+                    Some(scene) if new_depth => bank.cut(scene),
+                    _ => {}
+                }
+            }
+        }
+        self.versions += 1;
+        let next = self.versions;
+        let bank = self.bank(step.key).ok_or(Loss::NoGuestBytes)?;
+        if let Some((used, version, ops)) = lineage {
+            if bank.depth != Some((used.address, version)) {
+                for op in ops {
+                    bank.push(op.depth_only());
+                }
+                bank.depth = Some((used.address, version));
+            }
+            if used.updates {
+                bank.depth = Some((used.address, next));
+            }
+        }
+        bank.push(op.clone());
+        bank.touched = bank.touched.union(step.covers);
+        let fits = bank.within_limit();
+        if let Some(used) = step.depth.filter(|used| used.updates) {
+            let lineage = self
+                .depth
+                .get_mut(&used.address)
+                .expect("the lineage admitted this draw");
+            lineage.count += op.draws();
+            lineage.ops.push(op);
+            lineage.version = next;
+        }
+        fits
+    }
+}
+
+impl Bank {
+    fn new(key: ColorTargetKey, seed: Arc<Vec<u8>>) -> Self {
+        Self {
+            key,
+            generation: 0,
+            seed,
+            ops: Arc::default(),
+            presented: false,
+            count: 0,
+            touched: Rect::EMPTY,
+            depth: None,
+            scene: None,
+        }
+    }
+
+    /// Forget everything drawn before `scene`.
+    fn cut(&mut self, scene: Scene) {
+        self.seed = scene.seed;
+        Arc::make_mut(&mut self.ops).drain(..scene.first);
+        self.count -= scene.count;
+        self.depth = None;
+        self.scene = None;
+    }
+
+    const fn within_limit(&self) -> Result<(), Loss> {
+        if self.count <= MAX_DRAWS {
+            Ok(())
+        } else {
+            Err(Loss::TooManyDraws)
+        }
+    }
+
+    fn push(&mut self, op: Op) {
+        self.count += op.draws();
+        Arc::make_mut(&mut self.ops).push(op);
+    }
+}
+
+impl Op {
+    fn depth_only(self) -> Self {
+        match self {
+            Self::Draws {
+                inputs,
+                first,
+                count,
+                ..
+            } => Self::Draws {
+                inputs,
+                first,
+                count,
+                depth_only: true,
+            },
+            other => other,
+        }
+    }
+}
+
+fn byte_rows(key: ColorTargetKey, rows: std::ops::Range<u32>) -> std::ops::Range<u32> {
+    let stride = key.extent().width() * key.format().bytes_per_pixel();
+    let base = key.address().get();
+    base + rows.start * stride..base + rows.end * stride
+}
+
+/// The one color a fill writes, when both halves of its register agree.
+fn uniform_fill(format: ColorTargetFormat, color: FillColor) -> Option<[u8; 4]> {
+    let word = color.value();
+    match format {
+        ColorTargetFormat::Rgba16 => ((word >> 16) == (word & 0xffff))
+            .then(|| fn64_render::presented_rgba5551_to_rgba8888(word as u16)),
+        ColorTargetFormat::Rgba32 => Some(word.to_be_bytes()),
+        ColorTargetFormat::Index8 => None,
+    }
+}
+
+/// The guest bytes a complete clear leaves.
+fn clear_seed(key: ColorTargetKey, color: FillColor) -> Option<Vec<u8>> {
+    match key.format() {
+        ColorTargetFormat::Rgba16 => Some(super::rgba16_clear_seed(key, color)),
+        ColorTargetFormat::Rgba32 => Some(
+            color
+                .value()
+                .to_be_bytes()
+                .repeat(key.extent().pixels() as usize),
+        ),
+        ColorTargetFormat::Index8 => None,
+    }
+}

@@ -1,0 +1,354 @@
+//! End-to-end evidence for the host-resolution replay: guest packets go
+//! through planning, execution and publication, a VI field is presented, and
+//! the high-resolution image that field receives is checked against geometry
+//! worked out from the packet's own coefficients.
+
+use super::*;
+use crate::{PresentationGeometryScale, PresentationMsaa};
+use fn64_render::{
+    PresentRequest, PresentedPostViFieldAvailability, ViPresentation, ViScanoutRegisters,
+    ViScanoutState,
+};
+
+const Z_ADDRESS: u32 = 0x3000;
+const RED: u32 = 0xff00_00ff;
+const GREEN: u32 = 0x00ff_00ff;
+const BLUE: u32 = 0x0000_ffff;
+const ONE_CYCLE: u32 = 0;
+const TWO_CYCLE: u32 = 1;
+const Z_COMPARE_UPDATE: u32 = 0x30;
+/// `FORCE_BL` with `IN * IN_A + MEM * (1 - IN_A)` in both cycles.
+const TRANSLUCENT: u32 = 0x0050_4240;
+
+struct Guest {
+    backend: WgpuBackend,
+    session: RawDpcAbiSession,
+    /// Logical-order guest memory.
+    memory: Vec<u8>,
+}
+
+impl Guest {
+    fn new(scale: PresentationGeometryScale) -> Self {
+        let (mut backend, session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut backend);
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let control = backend.presentation_geometry_control();
+        control.set_msaa(PresentationMsaa::Off);
+        control.set_scale(Some(scale));
+        Self {
+            backend,
+            session,
+            memory: vec![0; LAYOUT_BYTES as usize],
+        }
+    }
+
+    fn submit(&mut self, words: Vec<u32>) {
+        let planned = self
+            .backend
+            .plan_raw_dpc(self.session.plan_request(capture(words)))
+            .unwrap();
+        let reads = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let start = read.range().start().get() as usize;
+                    let end = start + read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, self.memory[start..end].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = self.session.finalize_and_submit(planned, reads).unwrap();
+        let submission = bound.submission();
+        let prepared = self.backend.execute_raw_dpc(bound).unwrap();
+        let writes = self.backend.staged_guest_render_target_writes(submission);
+        let committed = self
+            .session
+            .commit_guest_render_target_writes(prepared, writes.clone())
+            .unwrap();
+        let payloads = self.backend.committed_guest_render_target_bytes(submission);
+        for (write, bytes) in writes.iter().zip(&payloads) {
+            let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                panic!("a render target lives in RDRAM");
+            };
+            let start = range.start().get() as usize;
+            self.memory[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        self.backend
+            .publish_raw_dpc(self.session.seal_publication(committed, ready).unwrap());
+    }
+
+    fn present(&mut self) -> Image {
+        let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        fn64_runtime::RdramViewMut::from_storage(&mut storage)
+            .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &self.memory);
+        let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0202;
+        words[1] = FILL_TARGET_ADDRESS;
+        words[2] = FILL_TARGET_WIDTH;
+        words[9] = FILL_TARGET_WIDTH;
+        words[10] = FILL_TARGET_HEIGHT * 2;
+        words[12] = 1024;
+        words[13] = 1024;
+        self.backend
+            .present(PresentRequest::live(
+                ViPresentation {
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+            ))
+            .unwrap();
+        let PresentedPostViFieldAvailability::Ready(native) =
+            self.backend.take_presented_post_vi_field()
+        else {
+            panic!("the native field is always delivered");
+        };
+        let field = self
+            .backend
+            .presentation_geometry_control()
+            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .unwrap();
+        let high = field.presentation_geometry().expect("a replayed field");
+        Image {
+            width: high.width(),
+            height: high.height(),
+            rgba: high.rgba8().to_vec(),
+        }
+    }
+}
+
+struct Image {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Image {
+    fn at(&self, x: u32, y: u32) -> [u8; 3] {
+        let start = ((y * self.width + x) * 4) as usize;
+        self.rgba[start..start + 3].try_into().unwrap()
+    }
+}
+
+fn color_target() -> [u32; 2] {
+    set_color_image_rgba16()
+}
+
+fn clear(address: u32, halfword: u32) -> Vec<u32> {
+    [
+        [
+            word(SET_COLOR_IMAGE, (2 << 19) | (FILL_TARGET_WIDTH - 1)),
+            address,
+        ],
+        fill_cycle_other_mode(0),
+        set_fill_color(halfword << 16 | halfword),
+        fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1),
+    ]
+    .concat()
+}
+
+fn solid(cycle: u32, low: u32, color: u32) -> Vec<u32> {
+    let mut words = [
+        [word(0x3e, 0), Z_ADDRESS],
+        color_target(),
+        set_other_mode(cycle, low),
+        // PRIMITIVE, color and alpha, in both combiner cycles.
+        [word(0x3c, 0x00ff_ffff), 0xfffd_f6db],
+    ]
+    .concat();
+    words.extend(set_prim_color(0, 0, color));
+    words
+}
+
+/// Columns `0..right` of every row, with depth `z + dzdx * x + dzdy * y`: the
+/// two triangles either side of the diagonal from upper right to lower left.
+fn deep_box(right: i32, z: i32, dzdx: i32, dzdy: i32) -> Vec<u32> {
+    let bottom = crate::wire_words::line(FILL_TARGET_HEIGHT as i16);
+    let diagonal = -(right << 16) / FILL_TARGET_HEIGHT as i32;
+    // The first has a flat top, so its middle vertex is at the first row and
+    // the diagonal is its lower edge.
+    [(true, 0, 0), (false, right, bottom)]
+        .into_iter()
+        .flat_map(|(left_major, major, ym)| {
+            let edges = crate::wire_words::EdgeWords {
+                lft: left_major,
+                yl: bottom,
+                ym,
+                yh: 0,
+                xh: crate::wire_words::px(major),
+                xm: crate::wire_words::px(right),
+                dxmdy: diagonal,
+                xl: crate::wire_words::px(right - major),
+                dxldy: diagonal,
+                ..crate::wire_words::EdgeWords::zeroed()
+            };
+            let mut words = edges.words(0, 0x09).to_vec();
+            words.extend([z + dzdx * major, dzdx, dzdy, dzdy].map(|value| (value << 16) as u32));
+            words
+        })
+        .collect()
+}
+
+fn whole_rectangle() -> [u32; 2] {
+    fill_rectangle(0, 0, FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT)
+}
+
+fn occluded_scene(scale: PresentationGeometryScale, cycle: u32) -> Image {
+    let mut guest = Guest::new(scale);
+    // Four packets: the replay carries depth from one into the next.
+    guest.submit([clear(Z_ADDRESS, 0xfffc), clear(FILL_TARGET_ADDRESS, 1)].concat());
+    let width = FILL_TARGET_WIDTH as i32;
+    guest.submit(
+        [
+            solid(cycle, Z_COMPARE_UPDATE, GREEN),
+            deep_box(width, 0x4000, 0, 0),
+        ]
+        .concat(),
+    );
+    // 0x2000 + 0x400 x - 0x200 y is nearer than 0x4000 left of x = 8 + y / 2.
+    guest.submit(
+        [
+            solid(cycle, Z_COMPARE_UPDATE, RED),
+            deep_box(width, 0x2000, 0x400, -0x200),
+        ]
+        .concat(),
+    );
+    guest.submit(
+        [
+            solid(cycle, Z_COMPARE_UPDATE, BLUE),
+            deep_box(width, 0x7000, 0, 0),
+        ]
+        .concat(),
+    );
+    guest.present()
+}
+
+#[test]
+fn depth_buffered_surfaces_intersect_at_host_resolution() {
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for cycle in [ONE_CYCLE, TWO_CYCLE] {
+            let image = occluded_scene(scale, cycle);
+            let s = scale.factor();
+            assert_eq!(
+                (image.width, image.height),
+                (FILL_TARGET_WIDTH * s, FILL_TARGET_HEIGHT * s)
+            );
+            let mut crossings = std::collections::BTreeSet::new();
+            for y in 0..image.height {
+                let row: Vec<_> = (0..image.width).map(|x| image.at(x, y)).collect();
+                let crossing = row.iter().take_while(|rgb| rgb[0] > 240).count() as u32;
+                for (x, rgb) in row.iter().enumerate() {
+                    let (red, green) = if (x as u32) < crossing {
+                        (255, 0)
+                    } else {
+                        (0, 255)
+                    };
+                    assert_eq!(*rgb, [red, green, 0], "{s}x cycle {cycle} at ({x},{y})");
+                }
+                let expected = 8.0 * s as f32 + (y as f32 + 0.5) / 2.0;
+                assert!(
+                    (crossing as f32 - expected).abs() <= 1.0,
+                    "{s}x row {y}: surfaces cross at {crossing}, expected {expected}"
+                );
+                crossings.insert(crossing);
+            }
+            // The guest raster can hold at most one crossing per guest row.
+            assert!(
+                crossings.len() as u32 >= image.height / 2,
+                "{s}x: {} distinct crossings",
+                crossings.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn depth_occlusion_ignores_submission_order() {
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        let mut guest = Guest::new(scale);
+        guest.submit(
+            [
+                clear(Z_ADDRESS, 0xfffc),
+                clear(FILL_TARGET_ADDRESS, 1),
+                solid(ONE_CYCLE, Z_COMPARE_UPDATE, RED),
+                deep_box(6, 0x1000, 0, 0),
+                solid(ONE_CYCLE, Z_COMPARE_UPDATE, GREEN),
+                deep_box(12, 0x4000, 0, 0),
+            ]
+            .concat(),
+        );
+        let image = guest.present();
+        let s = scale.factor();
+        for y in 0..image.height {
+            for x in 0..image.width {
+                let expected = match x / s {
+                    0..=5 => [255, 0, 0],
+                    6..=11 => [0, 255, 0],
+                    _ => [0, 0, 0],
+                };
+                assert_eq!(image.at(x, y), expected, "{s}x at ({x},{y})");
+            }
+        }
+    }
+}
+
+/// A frame draws its background before it first uses the depth buffer. The
+/// replay must keep that background when the depth clear shows it a new scene,
+/// or each translucent layer lands on the preceding frame's.
+#[test]
+fn a_new_scene_keeps_the_background_drawn_before_its_depth_clear() {
+    let mut guest = Guest::new(PresentationGeometryScale::X2);
+    guest.submit(clear(FILL_TARGET_ADDRESS, 1));
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        guest.submit(
+            [
+                solid(ONE_CYCLE, 0, BLUE),
+                whole_rectangle().to_vec(),
+                clear(Z_ADDRESS, 0xfffc),
+                solid(ONE_CYCLE, Z_COMPARE_UPDATE, GREEN),
+                deep_box(4, 0x4000, 0, 0),
+                solid(ONE_CYCLE, TRANSLUCENT, 0xffff_ff80),
+                whole_rectangle().to_vec(),
+            ]
+            .concat(),
+        );
+        frames.push(guest.present());
+    }
+    // Five-bit A is 16 of 31, so white covers 132 of 255.
+    let background = frames[0].at(24, 8);
+    assert!(
+        background[0].abs_diff(132) <= 1 && background[2] == 255,
+        "{background:?}"
+    );
+    for frame in &frames[1..] {
+        assert_eq!(frame.rgba, frames[0].rgba);
+    }
+}
+
+#[test]
+fn pixels_the_guest_cpu_painted_stay_behind_replayed_draws() {
+    let mut guest = Guest::new(PresentationGeometryScale::X2);
+    let target = FILL_TARGET_ADDRESS as usize
+        ..(FILL_TARGET_ADDRESS + FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 2) as usize;
+    for pixel in guest.memory[target].chunks_exact_mut(2) {
+        pixel.copy_from_slice(&0x07c1u16.to_be_bytes());
+    }
+    guest.submit(
+        [
+            clear(Z_ADDRESS, 0xfffc),
+            solid(ONE_CYCLE, Z_COMPARE_UPDATE, RED),
+            deep_box(4, 0x4000, 0, 0),
+        ]
+        .concat(),
+    );
+    let image = guest.present();
+    assert_eq!(image.at(2, 8), [255, 0, 0]);
+    let [red, green, blue] = image.at(20, 8);
+    assert!(red == 0 && green >= 248 && blue == 0);
+}

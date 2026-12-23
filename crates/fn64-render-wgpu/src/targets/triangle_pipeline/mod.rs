@@ -127,6 +127,7 @@ mod device;
 mod error;
 mod fixture_upload;
 mod hd_textures;
+mod host_replay;
 mod params;
 mod presentation;
 mod readback;
@@ -149,6 +150,7 @@ pub(crate) use compute::{ComputeHotColorBatch, ComputeHotColorDispatch};
 pub(crate) use device::depth_pipeline_index;
 pub use device::{TrianglePipelineDeviceOutcome, UninitializedTrianglePipeline};
 pub use error::TrianglePipelineError;
+pub(crate) use host_replay::{HostDepthCompare, HostDrawState, HostReplay, HOST_WORDS};
 #[cfg(test)]
 pub use params::fixed_fixture_other_mode;
 pub(crate) use params::{admitted_triangle_fixture, ResolvedFragmentBlendParams};

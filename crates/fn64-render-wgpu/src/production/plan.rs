@@ -625,6 +625,7 @@ pub(super) fn plan_raw_dpc_inner(
 
 /// A replay window has one color/depth attachment pair. Check every binding in
 /// command order, including ones the packet switches away from before its end.
+#[cfg(feature = "host-gpu-tests")]
 pub(super) fn validate_geometry_span_packet(
     decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
     state: &RdpState,
@@ -635,6 +636,7 @@ pub(super) fn validate_geometry_span_packet(
 
 /// Whether a one-cycle program (the only mode a geometry span draws) reads a
 /// color input `triangle_pipeline_fragment.wgsl` feeds as a literal zero.
+#[cfg(feature = "host-gpu-tests")]
 fn one_cycle_reads_unsupplied_combiner_input(combine: crate::CombineParams) -> bool {
     use crate::combiner::{ColorInput, ColorInputSlot};
     [ColorInputSlot::A, ColorInputSlot::B, ColorInputSlot::C, ColorInputSlot::D]
@@ -651,6 +653,7 @@ fn one_cycle_reads_unsupplied_combiner_input(combine: crate::CombineParams) -> b
         })
 }
 
+#[cfg(feature = "host-gpu-tests")]
 pub(super) fn validate_geometry_after_clear(
     decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
     state: &RdpState,

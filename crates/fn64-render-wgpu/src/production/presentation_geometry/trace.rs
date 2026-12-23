@@ -22,6 +22,8 @@ pub enum Kind {
     SubmitRefused,
     /// Render thread: `prepare_field` refused. a = refusal discriminant.
     OfferRefused,
+    /// Emulation thread: a target's replay history restarted. a = `replay::Loss`, b = target address.
+    HistoryLost,
     /// Worker: job taken from pending. a = 1 when its epoch is already stale.
     JobStart,
     /// Worker: GPU raster finished. a = raster ns, b = 1 when the cached raster was reused.

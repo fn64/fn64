@@ -572,7 +572,7 @@ impl RawDpcResourcePlan {
     /// `None` means no footprint could be planned. `PrimitiveClip::Empty`
     /// records a proven zero-pixel draw so the texrect adapter can keep its
     /// zero-count span.
-    fn bind_span_footprint(
+    pub(crate) fn bind_span_footprint(
         &self,
         command_index: u32,
     ) -> Result<Option<crate::PrimitiveClip<&[ResourceAccess]>>, FillAccessSpanError> {

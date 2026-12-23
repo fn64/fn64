@@ -626,9 +626,10 @@ that path.
   combined fill) evaluate it; every draw that reads it counts the
   `Unmodeled` diag `rdp.combiner_noise_policy`. The GPU tile raster, its CPU
   twin and HLE decline such a draw (`RdpRasterError::UnsupportedCombinerNoise`),
-  and so does the HD geometry span (its shader feeds `NOISE`, `K4`, `K5` and
-  `KEY_*` as zero), so the guest-resolution image always comes from a CPU
-  executor.
+  so the guest-resolution image always comes from a CPU executor. The
+  host-resolution replay (`host_noise` in
+  `shaders/presentation_host_fragment.wgsl`) hashes the guest pixel position
+  alone, so its grain is fixed in place.
 - **Alternatives:** refuse the draw (fn64's behavior before this entry: it
   aborted the render task); a constant per draw (a flat color where hardware
   shows grain); a sequential stream like fn64-render-reference's
@@ -682,10 +683,10 @@ that path.
   executors (raw triangle, texture rectangle, combined fill) evaluate it,
   and each such draw counts the `Unmodeled` diag
   `rdp.alpha_compare_dither_policy`. The GPU tile raster and its CPU twin
-  still refuse the mode (`NoiseThresholdUnavailable`). The HD geometry span
-  declines it, and the diagnostic GPU triangle draw refuses it by name
-  (`WgpuRawDpcExecutionError::AlphaCompareDither`), since neither has a
-  noise feed. These are GPU lane gaps. The reference raster admits the
+  still refuse the mode (`NoiseThresholdUnavailable`), and the diagnostic GPU
+  triangle draw refuses it by name
+  (`WgpuRawDpcExecutionError::AlphaCompareDither`). These are GPU lane gaps.
+  The host-resolution replay compares against its own noise (entry 11). The reference raster admits the
   mode. The plan collector used to panic on every such triangle.
 - **Alternatives:** an independent sample (the comparison and combiner
   `NOISE` would then disagree where a program reads both); a threshold
@@ -940,3 +941,20 @@ that path.
 
   Settle by capturing PIF RAM on real N64 hardware for an unknown command,
   RX lengths 0, 1, 3, 5 and TX length 2 on a controller and an EEPROM.
+
+## 21. VI horizontal guard bands
+
+- **Decision.** `visible_columns` in `crates/fn64-render-wgpu/src/vi_scanout.rs`
+  shows a display the active line without its first eight and last seven dots.
+  The active line starts at dot 108, or 128 when `V_SYNC` exceeds 550. A window
+  that starts before or ends after the 640 active dots loses only the dots
+  outside. A window with no active dot keeps all its columns, because no
+  display mode programs one.
+- **Evidence.** paraLLEl-RDP (MIT) `video_interface.cpp`, `analyze_line`,
+  gives the 8 and 7, both offsets and the `V_SYNC` test. It waives the band on
+  a clamped side and comments that this "doesn't really make sense".
+- **Alternatives.** Keep the bands on a clamped side, or blank nothing.
+- **Affected ROMs.** Any title that leaves stray pixels in its last source
+  column. Raw frame hashes are unaffected.
+- **Capture.** Record composite or RGB output of a solid white framebuffer for
+  `H_START` windows 108-748, 98-748 and 108-758, and count the lit dots.

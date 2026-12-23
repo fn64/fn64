@@ -268,12 +268,24 @@ impl GpuComposer {
         image
     }
 
-    /// Upload the native field and axis tables and choose an output image.
+    #[cfg(test)]
     pub(super) fn prepare(
         &mut self,
         native_rgba8: &[u8],
         tables: &ComposeTables,
         scale: u32,
+    ) -> PreparedCompose {
+        self.prepare_visible(native_rgba8, tables, scale, 0..tables.native_width)
+    }
+
+    /// Upload the native field and axis tables and choose an output image.
+    /// Native columns outside `visible` compose to black.
+    pub(super) fn prepare_visible(
+        &mut self,
+        native_rgba8: &[u8],
+        tables: &ComposeTables,
+        scale: u32,
+        visible: std::ops::Range<u32>,
     ) -> PreparedCompose {
         assert_eq!(
             native_rgba8.len(),
@@ -292,7 +304,9 @@ impl GpuComposer {
             tables.ys.len(),
             (tables.native_height * scale * words) as usize
         );
-        let params: Vec<u8> = [tables.native_width, tables.native_height, scale, 0]
+        // Columns are at most 1023: bit 0 gamma, then two eleven-bit bounds.
+        let output = u32::from(tables.gamma) | visible.start << 1 | visible.end << 12;
+        let params: Vec<u8> = [tables.native_width, tables.native_height, scale, output]
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();

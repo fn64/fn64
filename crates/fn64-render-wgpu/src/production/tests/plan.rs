@@ -5,7 +5,7 @@
 use super::*;
 
 #[test]
-fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_feedback() {
+fn geometry_admits_partial_clears_fills_after_draws_and_texture_feedback() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     backend
         .rdp_state
@@ -34,7 +34,7 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
     let complete = [clear.clone(), fill_rectangle(0, 4, last_x, last_y).to_vec()].concat();
     let draw = flat_triangle_packet_words();
     assert!(admits([complete.clone(), draw.clone()].concat()));
-    assert!(!admits(
+    assert!(admits(
         [
             clear.clone(),
             fill_rectangle(0, 5, last_x, last_y).to_vec(),
@@ -42,7 +42,7 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
         ]
         .concat()
     ));
-    assert!(!admits(
+    assert!(admits(
         [
             clear,
             set_fill_color(0xffffffff).to_vec(),
@@ -51,7 +51,7 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
         ]
         .concat()
     ));
-    assert!(!admits(
+    assert!(admits(
         [
             complete.clone(),
             draw.clone(),
@@ -60,7 +60,7 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
         ]
         .concat()
     ));
-    for (source, expected) in [(0x200, true), (FILL_TARGET_ADDRESS, false)] {
+    for source in [0x200, FILL_TARGET_ADDRESS] {
         let texture = [
             set_texture_image(0, 2, 8, source),
             set_tile(7, 2, 0),
@@ -68,11 +68,11 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
             [word(LOAD_BLOCK, 0), 7 << 24 | 3 << 12 | 0x0800],
         ]
         .concat();
-        assert_eq!(
-            admits([complete.clone(), texture, draw.clone()].concat()),
-            expected
-        );
+        // The replay samples TMEM as the guest loaded it, so a target can
+        // feed its own texture.
+        assert!(admits([complete.clone(), texture, draw.clone()].concat()));
     }
+    assert!(!admits(complete), "fills alone draw nothing textured");
 }
 
 #[cfg(feature = "host-gpu-tests")]

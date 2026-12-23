@@ -2,6 +2,8 @@
 
 mod detail;
 mod gpu_compose;
+mod host_draw;
+mod replay;
 mod trace;
 mod worker;
 
@@ -10,12 +12,11 @@ pub use trace::SelectRow as GeometryTraceSelect;
 
 use super::WgpuBackend;
 use crate::targets::ResidentColorTarget;
-use crate::{
-    ColorTargetKey, RawDpcCommandKind as Cmd, RdpState, RetrievedTriangleDraw, TmemGpuProjection,
-    TriangleTargetExtent,
-};
+use crate::{ColorTargetKey, RetrievedTriangleDraw, TmemGpuProjection, TriangleTargetExtent};
 use fn64_render::PresentationGeometryUnavailable as Refusal;
 use fn64_render_ir::{CompletedWrite, ResourceRegion, SubmissionIdentity};
+pub(super) use replay::MemberPlan;
+use replay::{DrawTiles, Histories, Op};
 use std::{borrow::Cow, collections::HashMap};
 
 use std::sync::{atomic::Ordering, Arc};
@@ -274,6 +275,19 @@ impl PresentationGeometryControl {
         stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
     }
 
+    /// Blank the VI's horizontal guard bands in delivered post-VI fields and
+    /// composed images. Guest memory, source fields and diagnostic fields
+    /// keep every column.
+    pub fn set_vi_edge_blanking(&self, enabled: bool) {
+        if self.0.vi_edge_blanking.swap(enabled, Ordering::AcqRel) != enabled {
+            self.bump_generation();
+        }
+    }
+
+    pub fn vi_edge_blanking(&self) -> bool {
+        self.0.vi_edge_blanking.load(Ordering::Acquire)
+    }
+
     /// Presentation-only target frame rate (`Native`, `30 Hz`, `60 Hz`, `120 Hz`)
     /// for host display pacing and camera/model/HUD transform interpolation
     /// between guest ticks.
@@ -461,10 +475,7 @@ pub(super) struct LiveGeometry {
 pub(super) struct CommittedGeometry {
     control: PresentationGeometryControl,
     stamp: Option<u64>,
-    banks: Vec<PublishedBank>,
-    /// `(key, generation)` of every resident in the backend's color-target
-    /// registry as of the latest publication.
-    residents: Vec<(ColorTargetKey, u64)>,
+    histories: Histories,
     last_refusal: Refusal,
     worker_started: bool,
     previous_eligible: bool,
@@ -495,147 +506,12 @@ impl LiveGeometry {
         CommittedGeometry {
             control: self.control.clone(),
             stamp: None,
-            banks: Vec::new(),
-            residents: Vec::new(),
+            histories: Histories::default(),
             last_refusal: Refusal::default(),
             worker_started: false,
             previous_eligible: false,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct MemberPlan {
-    stamp: u64,
-    kind: MemberKind,
-}
-
-#[derive(Clone, Copy)]
-enum MemberKind {
-    Fill(ColorTargetKey),
-    Draw(ColorTargetKey, bool, Option<crate::FillColor>),
-    Other,
-}
-
-impl MemberPlan {
-    pub(super) fn from_decode(
-        decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
-        state: &RdpState,
-        stamp: u64,
-        rows: impl Fn(crate::ColorImage) -> u32,
-    ) -> Self {
-        let mut image = state.color_image();
-        let mut target = None;
-        let mut fill = false;
-        let mut draw = false;
-        let mut world = false;
-        for cmd in decoded.commands() {
-            match cmd.kind() {
-                Cmd::SetColorImage(next) => {
-                    image = Some(next);
-                    continue;
-                }
-                Cmd::FillRectangle(_) => fill = true,
-                Cmd::RawTriangle(_) => {
-                    draw = true;
-                    world = true
-                }
-                Cmd::TextureRectangle(_) => draw = true,
-                _ => continue,
-            }
-            let key =
-                image.and_then(|image| ColorTargetKey::bind_color_image(image, rows(image)).ok());
-            if key.is_none() || target.is_some() && target != key {
-                return Self {
-                    stamp,
-                    kind: MemberKind::Other,
-                };
-            }
-            target = key;
-        }
-        let kind = match (target, fill, draw) {
-            (Some(key), _, _) if key.format() == crate::ColorTargetFormat::Index8 => {
-                MemberKind::Other
-            }
-            (Some(key), true, false) => MemberKind::Fill(key),
-            (Some(key), false, true)
-                if super::plan::validate_geometry_span_packet(decoded, state, key).is_ok() =>
-            {
-                MemberKind::Draw(key, world, None)
-            }
-            (Some(key), true, true) => match preceding_clear(decoded, state, key) {
-                Some((value, index))
-                    if super::plan::validate_geometry_after_clear(
-                        decoded,
-                        state,
-                        key,
-                        Some(index),
-                    )
-                    .is_ok() =>
-                {
-                    MemberKind::Draw(key, world, Some(value))
-                }
-                _ => MemberKind::Other,
-            },
-            _ => MemberKind::Other,
-        };
-        Self { stamp, kind }
-    }
-    pub(super) fn draws(self) -> bool {
-        matches!(self.kind, MemberKind::Draw(..))
-    }
-}
-
-// A packet boundary can fall immediately after the clear or after its first world
-// draw. The seed belongs before that draw in both cases, even when it blends.
-fn preceding_clear(
-    decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
-    state: &RdpState,
-    key: ColorTargetKey,
-) -> Option<(crate::FillColor, usize)> {
-    if key.format() != crate::ColorTargetFormat::Rgba16 {
-        return None;
-    }
-    let mut mode = state.other_mode();
-    let mut fill_color = state.fill_color();
-    let mut value = None;
-    let mut next_y = 0;
-    for (index, command) in decoded.commands().iter().enumerate() {
-        match command.kind() {
-            Cmd::SetOtherMode(m) => mode = m,
-            Cmd::SetFillColor(color) => fill_color = Some(color),
-            Cmd::FillRectangle(rect) => {
-                let color = fill_color?;
-                if mode.cycle_type() != crate::CycleType::Fill
-                    || value.is_some_and(|prior| prior != color)
-                {
-                    return None;
-                }
-                let crate::PrimitiveClip::Visible(rect) = crate::resolve_fill_pixel_rectangle(
-                    rect.upper_left_x(),
-                    rect.upper_left_y(),
-                    rect.lower_right_x(),
-                    rect.lower_right_y(),
-                ) else {
-                    return None;
-                };
-                if rect.x0() != 0
-                    || rect.width() != key.extent().width()
-                    || rect.y0() != next_y
-                    || rect.y1() >= key.extent().height()
-                {
-                    return None;
-                }
-                value = Some(color);
-                next_y = rect.y1() + 1;
-            }
-            Cmd::RawTriangle(_) | Cmd::TextureRectangle(_) => {
-                return (next_y == key.extent().height()).then_some((value?, index))
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn rgba16_clear_seed(key: ColorTargetKey, color: crate::FillColor) -> Vec<u8> {
@@ -654,30 +530,51 @@ fn rgba16_clear_seed(key: ColorTargetKey, color: crate::FillColor) -> Vec<u8> {
 
 pub(super) struct PreparedMember(SubmissionIdentity, PreparedGeometry);
 
-enum PreparedGeometry {
-    Fill(ColorTargetKey),
-    Draw(
-        ColorTargetKey,
-        bool,
-        Option<crate::FillColor>,
-        Arc<DrawInputs>,
-    ),
+struct PreparedGeometry {
+    plan: MemberPlan,
+    inputs: Arc<DrawInputs>,
 }
 
-struct PublishedBank {
-    key: ColorTargetKey,
-    generation: u64,
-    /// The registry resident's bytes at `generation`.
-    resident: Arc<Vec<u8>>,
-    seed: Arc<Vec<u8>>,
-    draws: Arc<Vec<Arc<DrawInputs>>>,
-    count: usize,
-    has_world: bool,
-}
-
+/// One packet's draws. Adjacent draws sharing a TMEM image share its index.
 struct DrawInputs {
     triangles: Vec<RetrievedTriangleDraw>,
-    tmem: Vec<TmemGpuProjection>,
+    images: Vec<TmemGpuProjection>,
+    image: Vec<u32>,
+    tiles: Vec<Option<Arc<DrawTiles>>>,
+}
+
+impl DrawInputs {
+    fn new(
+        triangles: Vec<RetrievedTriangleDraw>,
+        tmem: &[TmemGpuProjection],
+        tiles: Vec<Option<Arc<DrawTiles>>>,
+    ) -> Self {
+        let mut images: Vec<TmemGpuProjection> = Vec::new();
+        let image = tmem
+            .iter()
+            .map(|projection| {
+                if images.last() != Some(projection) {
+                    images.push(*projection);
+                }
+                images.len() as u32 - 1
+            })
+            .collect();
+        Self {
+            triangles,
+            images,
+            image,
+            tiles,
+        }
+    }
+
+    fn untextured(triangles: Vec<RetrievedTriangleDraw>) -> Self {
+        Self {
+            image: vec![0; triangles.len()],
+            tiles: vec![None; triangles.len()],
+            images: vec![host_draw::BLANK_TMEM],
+            triangles,
+        }
+    }
 }
 
 struct PublishedGeometry {
@@ -686,10 +583,9 @@ struct PublishedGeometry {
     scale: PresentationGeometryScale,
     mode: PresentationComposeMode,
     seed: Arc<Vec<u8>>,
-    draws: Arc<Vec<Arc<DrawInputs>>>,
+    draws: Arc<Vec<Op>>,
 }
 
-const MAX_FIXTURES: usize = 2048;
 /// 8x of a 480x240 target is 3840x1920. The presentation status reduce
 /// packs a pixel index below 2^24, which this bound keeps clear.
 const MAX_RASTER_PIXELS: u64 = 4096 * 2048;
@@ -760,29 +656,26 @@ impl LiveGeometry {
         tmem: Option<Cow<'a, [TmemGpuProjection]>>,
     ) -> Option<PreparedMember> {
         let plan = plan?;
-        let (stamp, scale) = self.requested()?;
-        if plan.stamp != stamp {
+        let (stamp, _) = self.requested()?;
+        if plan.stamp != stamp || plan.is_empty() {
             return None;
         }
-        let op = match plan.kind {
-            MemberKind::Fill(key) if extents(key, scale).is_some() => PreparedGeometry::Fill(key),
-            MemberKind::Draw(key, world, clear)
-                if !triangles.is_empty() && triangles.len() <= MAX_FIXTURES =>
-            {
-                extents(key, scale)?;
-                PreparedGeometry::Draw(
-                    key,
-                    world,
-                    clear,
-                    Arc::new(DrawInputs {
-                        triangles: triangles.into_owned(),
-                        tmem: tmem?.into_owned(),
-                    }),
-                )
+        let inputs = if plan.draws() {
+            let tmem = tmem?;
+            if triangles.len() != plan.triangles() || tmem.len() != triangles.len() {
+                return None;
             }
-            _ => return None,
+            DrawInputs::new(triangles.into_owned(), &tmem, plan.tiles())
+        } else {
+            DrawInputs::new(Vec::new(), &[], Vec::new())
         };
-        Some(PreparedMember(submission, op))
+        Some(PreparedMember(
+            submission,
+            PreparedGeometry {
+                plan,
+                inputs: Arc::new(inputs),
+            },
+        ))
     }
 
     pub(super) fn accept(&mut self, members: impl IntoIterator<Item = PreparedMember>) {
@@ -801,7 +694,7 @@ impl CommittedGeometry {
         let request = requested_scale(&self.control);
         let stamp = request.map(|(stamp, _)| stamp);
         if self.stamp != stamp {
-            self.banks.clear();
+            self.histories.clear();
             self.last_refusal = Refusal::AwaitingPublishedTarget;
             self.stamp = stamp;
         }
@@ -816,121 +709,64 @@ impl CommittedGeometry {
         self.control.vi_deblur()
     }
 
-    /// Mirror the registry's residents after a publication, and drop every
-    /// bank whose key the registry no longer holds: `prepare_field` needs its
-    /// exact `(key, generation)` resident, and a returning key resumes above
-    /// the retired watermark, so such a bank is never presented again.
-    pub(super) fn set_residents(
-        &mut self,
-        residents: impl IntoIterator<Item = (ColorTargetKey, u64)>,
-    ) {
-        self.residents.clear();
-        self.residents.extend(residents);
-        let residents = &self.residents;
-        self.banks
-            .retain(|bank| residents.iter().any(|(key, _)| *key == bank.key));
+    pub(in crate::production) fn vi_edge_blanking(&self) -> bool {
+        self.control.vi_edge_blanking()
     }
 
     /// Move `submission`'s prepared member out of `preparation` and fold it
-    /// into the published banks.
+    /// into the published histories. `targets` holds every color target the
+    /// packet published with the generations it advanced, the final one last.
     pub(super) fn publish(
         &mut self,
         preparation: &mut LiveGeometry,
         submission: SubmissionIdentity,
-        resident: &ResidentColorTarget,
+        targets: &[(&ResidentColorTarget, u64)],
         writes: &[CompletedWrite],
     ) {
         if preparation.sync().is_none() || self.sync().is_none() {
             return;
         }
-        let key = resident.key();
-        let generation = resident.generation().get();
-        // An overlapping rebind invalidates the old bank even when it has a different width or format.
-        self.banks.retain(|bank| {
-            bank.key == key
-                || bank.key.range().end() <= key.address().get()
-                || key.range().end() <= bank.key.address().get()
+        let packet = preparation.pending.remove(&submission).filter(|packet| {
+            // A complete clear restarts a history, so its commit must agree.
+            let &[(only, _)] = targets else { return true };
+            packet
+                .plan
+                .clears_only(only.key())
+                .is_none_or(|clears| !clears)
+                || complete_fill(only.key(), writes)
         });
-        let op = preparation.pending.remove(&submission);
-        let mut seed_draw = None;
-        let resident_bytes = || {
-            Arc::new(
-                resident
+        let targets = targets
+            .iter()
+            .map(|(resident, advanced)| {
+                let bytes = resident
                     .try_device_bytes()
                     .expect("publish_raw_dpc materialized deferred resident before geometry.publish")
                     .device_bytes()
-                    .to_vec(),
-            )
-        };
-        let seed = match &op {
-            Some(PreparedGeometry::Fill(planned))
-                if *planned == key && complete_fill(key, writes) =>
-            {
-                let bytes = resident_bytes();
-                Some((Arc::clone(&bytes), bytes))
-            }
-            Some(PreparedGeometry::Draw(planned, world, Some(clear), inputs))
-                if *planned == key && complete_fill(key, writes) =>
-            {
-                seed_draw = Some((*world, Arc::clone(inputs)));
-                Some((Arc::new(rgba16_clear_seed(key, *clear)), resident_bytes()))
-            }
-            _ => None,
-        };
-        if let Some((seed, resident)) = seed {
-            self.banks.retain(|bank| bank.key != key);
-            let (has_world, draws, count) = match seed_draw {
-                Some((world, inputs)) => {
-                    let count = inputs.triangles.len();
-                    (world, vec![inputs], count)
-                }
-                None => (false, Vec::new(), 0),
-            };
-            self.banks.push(PublishedBank {
-                key,
-                generation,
-                resident,
-                seed,
-                draws: Arc::new(draws),
-                count,
-                has_world,
-            });
-            return;
-        }
-        match op {
-            Some(PreparedGeometry::Draw(planned, world, None, inputs)) if planned == key => {
-                if let Some(bank) = self.banks.iter_mut().find(|bank| {
-                    bank.key == key
-                        && bank.generation.checked_add(1) == Some(generation)
-                        && bank.count + inputs.triangles.len() <= MAX_FIXTURES
-                }) {
-                    bank.generation = generation;
-                    bank.resident = resident_bytes();
-                    bank.count += inputs.triangles.len();
-                    Arc::make_mut(&mut bank.draws).push(inputs);
-                    bank.has_world |= world;
-                    return;
-                }
-                self.reject(key);
-            }
-            _ => self.reject(key),
+                    .to_vec();
+                (
+                    resident.key(),
+                    resident.generation().get(),
+                    *advanced,
+                    Arc::new(bytes),
+                )
+            })
+            .collect();
+        let complete = self.histories.commit(
+            packet.as_ref().map(|packet| (&packet.plan, &packet.inputs)),
+            targets,
+        );
+        if !complete {
+            self.last_refusal = Refusal::UnsupportedTask;
         }
     }
-    fn reject(&mut self, key: ColorTargetKey) {
-        self.banks.retain(|bank| bank.key != key);
-        self.last_refusal = Refusal::UnsupportedTask;
-    }
+
+    /// A packet that published no color target changed no pixel.
     pub(super) fn finish_unpublished(
         &mut self,
         preparation: &mut LiveGeometry,
         submission: SubmissionIdentity,
     ) {
-        if let Some(op) = preparation.pending.remove(&submission) {
-            let key = match op {
-                PreparedGeometry::Fill(key) | PreparedGeometry::Draw(key, ..) => key,
-            };
-            self.reject(key);
-        }
+        preparation.pending.remove(&submission);
     }
 }
 
@@ -980,13 +816,16 @@ fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
 
 fn physical_bytes_match(
     key: ColorTargetKey,
+    rows: std::ops::Range<u32>,
     bytes: &[u8],
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
 ) -> bool {
     if key.range().end() as usize > memory.len() || key.range().len() as usize != bytes.len() {
         return false;
     }
-    let start = key.address().get();
+    let stride = key.extent().width() * key.format().bytes_per_pixel();
+    let start = key.address().get() + rows.start * stride;
+    let bytes = &bytes[(rows.start * stride) as usize..(rows.end * stride) as usize];
     if start.is_multiple_of(4) && bytes.len().is_multiple_of(4) {
         bytes.chunks_exact(4).enumerate().all(|(i, b)| {
             memory.read_u32(fn64_runtime::RdramAddr::from_offset(start + i as u32 * 4))
@@ -1008,30 +847,30 @@ impl CommittedGeometry {
         let (stamp, scale) = self.sync().ok_or(Refusal::NotRequested)?;
         let vi = field.presentation();
         let regs = vi.scanout.registers().ok_or(Refusal::UnsupportedScanout)?;
-        if vi.blanked || vi.fade.is_some() || vi.repeat_line || regs.resample().field.interlaced() {
+        if vi.blanked || vi.fade.is_some() || vi.repeat_line {
             return Err(Refusal::UnsupportedScanout);
         }
         let bank = self
-            .banks
+            .histories
+            .banks_mut()
             .iter_mut()
-            .find(|bank| {
+            .filter(|bank| {
                 bank.key.address().get() <= regs.origin()
                     && regs.origin() < bank.key.range().end()
                     && bank.key.extent().width() == regs.width()
             })
+            // Declared extents can overlap; the nearest base owns the origin.
+            .max_by_key(|bank| bank.key.address().get())
             .ok_or(self.last_refusal)?;
+        bank.presented = true;
         let mode = stamp_mode(stamp);
+        extents(bank.key, scale).ok_or(Refusal::UnsupportedScanout)?;
         if !detail::supports(field, bank.key, scale.factor(), mode) {
             return Err(Refusal::UnsupportedScanout);
         }
-        if !bank.has_world {
+        // Nothing the RDP drew is on screen: guest pixels are the image.
+        if bank.ops.is_empty() {
             return Err(Refusal::AwaitingPublishedTarget);
-        }
-        if !self.residents.contains(&(bank.key, bank.generation)) {
-            return Err(Refusal::AwaitingPublishedTarget);
-        }
-        if !physical_bytes_match(bank.key, &bank.resident, memory) {
-            return Err(Refusal::GuestFramebufferChanged);
         }
         let geometry = PublishedGeometry {
             key: bank.key,
@@ -1039,8 +878,16 @@ impl CommittedGeometry {
             scale,
             mode,
             seed: Arc::clone(&bank.seed),
-            draws: Arc::clone(&bank.draws),
+            draws: Arc::clone(&bank.ops),
         };
+        let resident = self
+            .histories
+            .published(geometry.key)
+            .ok_or(Refusal::AwaitingPublishedTarget)?;
+        let rows = detail::source_rows(field, geometry.key);
+        if !physical_bytes_match(geometry.key, rows, &resident.bytes, memory) {
+            return Err(Refusal::GuestFramebufferChanged);
+        }
         // Settings can change on the host while the retrace verifies guest bytes.
         let epoch = self.control().0.epoch();
         if epoch.scale != stamp {
@@ -1144,7 +991,7 @@ struct CachedRaster {
     stamp: u64,
     key: ColorTargetKey,
     generation: u64,
-    draws: Arc<Vec<Arc<DrawInputs>>>,
+    draws: Arc<Vec<Op>>,
     color: wgpu::Texture,
 }
 
@@ -1174,6 +1021,12 @@ fn worker_renderer(
             }
             let scale = geometry.scale.factor();
             let tables = detail::tables(&native, geometry.key, scale, geometry.mode)?;
+            let visible = shared
+                .vi_edge_blanking
+                .load(Ordering::Acquire)
+                .then(|| native.presentation().scanout.registers())
+                .flatten()
+                .map_or(0..native.width(), crate::vi_scanout::visible_columns);
             if (tables.geometry_width, tables.geometry_height) != (extent.width, extent.height) {
                 return Err(Refusal::UnsupportedScanout);
             }
@@ -1184,7 +1037,7 @@ fn worker_renderer(
                     pipeline.poll_timeout(),
                 )
             });
-            let prepared = composer.prepare(native.rgba8(), &tables, scale);
+            let prepared = composer.prepare_visible(native.rgba8(), &tables, scale, visible);
             let reuse = !shared.raster_reuse_disabled.load(Ordering::Acquire)
                 && cached.as_ref().is_some_and(|cached| {
                     cached.stamp == epoch.scale
@@ -1201,24 +1054,16 @@ fn worker_renderer(
             } else {
                 // The next raster overwrites the retained span color in place.
                 cached = None;
-                let mut fixtures = Vec::new();
-                let extents = extents(geometry.key, geometry.scale);
-                for member in geometry.draws.iter() {
-                    fixtures.extend(
-                        WgpuBackend::collect_geometry_fixtures(
-                            member.triangles.clone(),
-                            Some(member.tmem.clone()),
-                            extents,
-                        )
-                        .map_err(|_| Refusal::UnsupportedTask)?,
-                    );
-                }
-                // Only this host-resolution raster resamples sprites; the
-                // guest-path fixtures above are built with the filter off.
-                let sprite_filter = stamp_sprite_filter(epoch.scale);
-                for fixture in &mut fixtures {
-                    fixture.sprite_filter = sprite_filter;
-                }
+                let guest = extents(geometry.key, geometry.scale)
+                    .map(|(guest, _)| guest)
+                    .ok_or(Refusal::UnsupportedScanout)?;
+                // Only this host-resolution raster resamples sprites.
+                let draws = host_draw::collect(
+                    &geometry.draws,
+                    guest,
+                    scale,
+                    stamp_sprite_filter(epoch.scale),
+                );
                 let expanded;
                 let seed = match uniform_seed(&geometry) {
                     Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
@@ -1232,7 +1077,7 @@ fn worker_renderer(
                 let msaa = stamp_msaa(epoch.scale);
                 let result = WgpuBackend::submit_presentation_geometry_resident(
                     pipeline,
-                    &fixtures,
+                    &draws,
                     msaa,
                     Some(&shared.texture_pack),
                     |encoder, color| composer.encode(encoder, color, &prepared),
@@ -1246,7 +1091,12 @@ fn worker_renderer(
                         0,
                     );
                 }
-                let color = result.map_err(|_| Refusal::GpuRenderFailed)?;
+                let color = result.map_err(|error| {
+                    if trace::armed() {
+                        eprintln!("[fn64-geometry-trace] raster refused: {error}");
+                    }
+                    Refusal::GpuRenderFailed
+                })?;
                 cached = Some(CachedRaster {
                     stamp: epoch.scale,
                     key: geometry.key,
@@ -1503,12 +1353,14 @@ mod tests {
         }
         assert!(physical_bytes_match(
             key,
+            0..2,
             &bytes,
             &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
         ));
         storage[0x107 ^ 3] ^= 1;
         assert!(!physical_bytes_match(
             key,
+            0..2,
             &bytes,
             &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
         ));

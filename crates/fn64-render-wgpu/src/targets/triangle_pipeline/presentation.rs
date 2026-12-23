@@ -3,6 +3,7 @@ use std::sync::mpsc;
 use super::device::create_triangle_pipelines;
 use super::fixture_upload::FixtureLayout;
 use super::hd_textures::HdTextureGpuCache;
+use super::host_replay::{HostDrawState, HostPipelines, HostReplay};
 use super::params::validate_triangle_extent;
 use super::readback::{map_and_read, CALLBACK_TIMEOUT};
 use super::submit::{FixturePipelineKind, FixtureRunTargets};
@@ -12,7 +13,8 @@ use super::{
     DEPTH_FORMAT,
 };
 use crate::shader_manifest::{
-    presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
+    host_replay_fragment_wgsl, presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL,
+    TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 use crate::targets::ColorTargetKey;
 use crate::texture_pack::TexturePackControl;
@@ -422,6 +424,68 @@ pub(super) struct PresentationPipelines {
     pub(super) triangles_1x: [wgpu::RenderPipeline; 4],
     pub(super) hd_textures: HdTextureGpuCache,
     seed: wgpu::RenderPipeline,
+    layout: wgpu::PipelineLayout,
+    host_shaders: Option<[wgpu::ShaderModule; 2]>,
+    /// Host-replay pipelines for single-sample and 4x attachments, each built
+    /// at its first use and kept for the renderer's life.
+    host: [Option<HostPipelines>; 2],
+}
+
+impl PresentationPipelines {
+    pub(super) fn host(&self, multisampled: bool) -> &HostPipelines {
+        self.host[usize::from(multisampled)]
+            .as_ref()
+            .expect("a host replay ensures its pipelines")
+    }
+
+    fn ensure_host(&mut self, device: &wgpu::Device, multisampled: bool) {
+        let slot = &mut self.host[usize::from(multisampled)];
+        if slot.is_some() {
+            return;
+        }
+        let [vertex, fragment] = self.host_shaders.get_or_insert_with(|| {
+            let module = |label, source: String| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            };
+            [
+                module(
+                    "fn64-host-replay-vertex",
+                    screen_linear_shade(centroid_varyings(TRIANGLE_PIPELINE_VERTEX_WGSL)),
+                ),
+                module(
+                    "fn64-host-replay-fragment",
+                    screen_linear_shade(centroid_varyings(&host_replay_fragment_wgsl())),
+                ),
+            ]
+        });
+        *slot = Some(HostPipelines::new(
+            device,
+            &self.layout,
+            vertex,
+            fragment,
+            if multisampled {
+                PRESENTATION_SAMPLE_COUNT
+            } else {
+                1
+            },
+            PRESENTATION_STATUS_FORMAT,
+        ));
+    }
+}
+
+/// The RDP steps shade linearly across the screen; only texture coordinates
+/// divide by W.
+fn screen_linear_shade(source: String) -> String {
+    let declaration = "@location(1) @interpolate(perspective, centroid)";
+    assert_eq!(source.matches(declaration).count(), 1);
+    source.replacen(
+        declaration,
+        "@location(1) @interpolate(linear, centroid)",
+        1,
+    )
 }
 
 /// `presentation_status_reduce.wgsl` packs the failing pixel index above an
@@ -672,9 +736,10 @@ impl TrianglePipelineRenderer {
         Ok(())
     }
 
-    pub(crate) fn draw_presentation_resident_with_options(
+    /// Raster a whole target history at host resolution.
+    pub(crate) fn draw_host_replay_resident(
         &mut self,
-        fixtures: &[TriangleFixture],
+        replay: &HostReplay,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
@@ -683,8 +748,9 @@ impl TrianglePipelineRenderer {
         // the prior double-poll wait_for_submission + map_and_read) so every
         // draw's TMEM failure is attributed to its exact fixtures before pixels
         // are published.
-        self.draw_presentation_resident_with_policy(
-            fixtures,
+        self.draw_presentation(
+            &replay.fixtures,
+            Some(&replay.states),
             msaa,
             texture_pack,
             ReadbackPolicy::SyncDiagnostic,
@@ -692,9 +758,22 @@ impl TrianglePipelineRenderer {
         )
     }
 
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn draw_presentation_resident_with_policy(
         &mut self,
         fixtures: &[TriangleFixture],
+        msaa: crate::PresentationMsaa,
+        texture_pack: Option<&TexturePackControl>,
+        readback_policy: ReadbackPolicy,
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        self.draw_presentation(fixtures, None, msaa, texture_pack, readback_policy, append)
+    }
+
+    fn draw_presentation(
+        &mut self,
+        fixtures: &[TriangleFixture],
+        host: Option<&[HostDrawState]>,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
         readback_policy: ReadbackPolicy,
@@ -750,6 +829,12 @@ impl TrianglePipelineRenderer {
             .upload(&layout, &self.gpu, fixtures, padded_bytes_per_row / 4, true);
         let drained_on_realloc =
             self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row)?;
+        if host.is_some() {
+            self.presentation_pipelines
+                .as_mut()
+                .expect("presentation pipelines were just ensured")
+                .ensure_host(&self.gpu.device, want_msaa);
+        }
         let hd_bind_groups: Vec<wgpu::BindGroup> = {
             let hd_cache = &mut self
                 .presentation_pipelines
@@ -814,44 +899,36 @@ impl TrianglePipelineRenderer {
             if !seeded {
                 self.encode_presentation_seed(&mut encoder, &color_view, msaa_color);
             }
-            let _bind_groups = self.encode_fixture_runs(
-                &mut encoder,
-                fixtures,
-                &layout,
-                FixtureRunTargets {
-                    color_texture: &color_texture,
-                    color_view: msaa_color,
-                    resolve_view: Some(&color_view),
-                    depth_view: msaa_depth,
-                    status_view: &status_view,
-                    pipeline_kind: FixturePipelineKind::Presentation4x,
-                    hd_bind_groups: Some(&hd_bind_groups),
-                    snapshot: Some(&snapshot),
-                    padded_bytes_per_row,
-                    clear_color: false,
-                    clear_depth: !retained_depth,
-                },
-            );
+            let targets = FixtureRunTargets {
+                color_texture: &color_texture,
+                color_view: msaa_color,
+                resolve_view: Some(&color_view),
+                depth_view: msaa_depth,
+                status_view: &status_view,
+                pipeline_kind: FixturePipelineKind::Presentation4x,
+                hd_bind_groups: Some(&hd_bind_groups),
+                snapshot: Some(&snapshot),
+                padded_bytes_per_row,
+                clear_color: false,
+                clear_depth: !retained_depth,
+            };
+            self.encode_presentation_draws(&mut encoder, fixtures, host, &layout, targets);
         } else {
             self.encode_pending_span_clear(&mut encoder, &color_view);
-            let _bind_groups = self.encode_fixture_runs(
-                &mut encoder,
-                fixtures,
-                &layout,
-                FixtureRunTargets {
-                    color_texture: &color_texture,
-                    color_view: &color_view,
-                    resolve_view: None,
-                    depth_view: &span_depth_view,
-                    status_view: &status_view,
-                    pipeline_kind: FixturePipelineKind::Presentation1x,
-                    hd_bind_groups: Some(&hd_bind_groups),
-                    snapshot: Some(&snapshot),
-                    padded_bytes_per_row,
-                    clear_color: false,
-                    clear_depth: !retained_depth,
-                },
-            );
+            let targets = FixtureRunTargets {
+                color_texture: &color_texture,
+                color_view: &color_view,
+                resolve_view: None,
+                depth_view: &span_depth_view,
+                status_view: &status_view,
+                pipeline_kind: FixturePipelineKind::Presentation1x,
+                hd_bind_groups: Some(&hd_bind_groups),
+                snapshot: Some(&snapshot),
+                padded_bytes_per_row,
+                clear_color: false,
+                clear_depth: !retained_depth,
+            };
+            self.encode_presentation_draws(&mut encoder, fixtures, host, &layout, targets);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -944,6 +1021,22 @@ impl TrianglePipelineRenderer {
         })
     }
 
+    fn encode_presentation_draws(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        fixtures: &[TriangleFixture],
+        host: Option<&[HostDrawState]>,
+        layout: &FixtureLayout,
+        targets: FixtureRunTargets<'_>,
+    ) {
+        match host {
+            Some(states) => self.encode_host_replay(encoder, states, layout, targets),
+            None => {
+                self.encode_fixture_runs(encoder, fixtures, layout, targets);
+            }
+        }
+    }
+
     fn create_presentation_pipelines(&self) -> PresentationPipelines {
         let hd_textures = HdTextureGpuCache::new(&self.gpu.device, &self.gpu.queue);
         let presentation_pipeline_layout =
@@ -1034,6 +1127,9 @@ impl TrianglePipelineRenderer {
             triangles_1x,
             hd_textures,
             seed,
+            layout: presentation_pipeline_layout,
+            host_shaders: None,
+            host: [None, None],
         }
     }
 

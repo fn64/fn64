@@ -597,6 +597,8 @@ fn main() {
             .enable_presented_post_vi_field_delivery()
             .expect("enable player field delivery");
         let control = backend.presentation_geometry_control();
+        // Captured native fields are raw.
+        control.set_vi_edge_blanking(false);
         control.set_compose_mode(field.mode);
         control.set_sprite_filter(field.sprite_filter);
         control.set_scale(Some(field.scale));

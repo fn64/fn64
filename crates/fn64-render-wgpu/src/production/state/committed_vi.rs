@@ -300,6 +300,10 @@ impl CommittedViState {
         let Some(matched_key) = matched else {
             return Ok(None);
         };
+        let visible = self
+            .geometry
+            .vi_edge_blanking()
+            .then(|| crate::vi_scanout::visible_columns(registers));
         let Some((device, queue)) = self.gpu_device_queue.as_ref() else {
             return Ok(None);
         };
@@ -325,7 +329,8 @@ impl CommittedViState {
             output_dimensions,
             filters,
         };
-        let (resident_image, _receipt) = pass.scan_out_to_resident_image(request)?;
+        let (resident_image, _receipt) =
+            pass.scan_out_visible_to_resident_image(request, visible)?;
         let post_vi = fn64_render::PresentedPostViField::resident(
             vi,
             output_dimensions.width(),
@@ -465,7 +470,7 @@ impl CommittedViState {
                     self.materialize_overlapping_deferred_rdram(vi, &memory)?
                 {
                     let patched_mem = fn64_runtime::PhysicalRdramRead::from_storage(&patched);
-                    let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                    let mut field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
                         &mut self.scanout_pass,
                         vi,
                         &patched_mem,
@@ -473,6 +478,9 @@ impl CommittedViState {
                         &mut self.scanout_cache,
                         deblur,
                     )?;
+                    if self.geometry.vi_edge_blanking() {
+                        crate::vi_scanout::blank_guard_bands(&mut field);
+                    }
                     let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                         field.presentation,
                         field.width,
@@ -484,7 +492,7 @@ impl CommittedViState {
                     }
                     ScannedField::PostVi(post_vi)
                 } else {
-                    let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
+                    let mut field = crate::vi_scanout::scan_out_guest_rdram_cached_with_pass(
                         &mut self.scanout_pass,
                         vi,
                         &memory,
@@ -492,6 +500,9 @@ impl CommittedViState {
                         &mut self.scanout_cache,
                         deblur,
                     )?;
+                    if self.geometry.vi_edge_blanking() {
+                        crate::vi_scanout::blank_guard_bands(&mut field);
+                    }
                     let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                         field.presentation,
                         field.width,

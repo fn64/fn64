@@ -279,6 +279,84 @@ pub fn presentation_triangle_fragment_wgsl() -> String {
     )
 }
 
+const PRESENTATION_HOST_FRAGMENT_WGSL: &str =
+    include_str!("shaders/presentation_host_fragment.wgsl");
+
+/// The host-resolution replay's fragment shader: the presentation sampling
+/// path as a function, then `presentation_host_fragment.wgsl`. The tile
+/// binding becomes a private variable so one draw can sample two tiles.
+pub fn host_replay_fragment_wgsl() -> String {
+    let source = presentation_triangle_fragment_wgsl();
+    let replace_once = |source: String, from: &str, to: &str| {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "host replay seam {from:?} must occur exactly once"
+        );
+        source.replacen(from, to, 1)
+    };
+    let source = replace_once(
+        source,
+        "var<uniform> tmem_tile_binding: TileBindingParams;",
+        "var<uniform> host_base_tile: TileBindingParams;\n\
+         var<private> tmem_tile_binding: TileBindingParams;",
+    );
+    // The guest-path sampler decodes RGBA16 and palettes; `host_direct_texel`
+    // decodes the rest.
+    let source = replace_once(
+        source,
+        "        if tile.format != TMEM_IMAGE_FORMAT_RGBA || tile.pixel_size != TMEM_PIXEL_SIZE_BITS16 {",
+        "        if false {",
+    );
+    let source = replace_once(
+        source,
+        "    } else if tile.pixel_size == TMEM_PIXEL_SIZE_BITS32 {",
+        "    } else if false {",
+    );
+    let source = replace_once(
+        source,
+        "        if tmem_tile_binding.format != TMEM_IMAGE_FORMAT_RGBA\n            \
+         || tmem_tile_binding.pixel_size != TMEM_PIXEL_SIZE_BITS16 {",
+        "        if false {",
+    );
+    let source = replace_once(
+        source,
+        "    } else if tmem_tile_binding.pixel_size == TMEM_PIXEL_SIZE_BITS32 {",
+        "    } else if false {",
+    );
+    let source = replace_once(
+        source,
+        "    return tmem_sample_rgba16_texel(tile, column, row, out_ok);\n}",
+        "    *out_ok = true;\n    return host_direct_texel(tile, column, row);\n}",
+    );
+    // The RDP reads whatever TMEM holds. The projection stores zero for a byte
+    // no load has written, which is what the native raster reads there too.
+    let source = replace_once(
+        source,
+        "fn tmem_byte_valid(address: u32) -> bool {",
+        "fn tmem_byte_valid(address: u32) -> bool {\n    if true { return true; }",
+    );
+    let source = replace_once(
+        source,
+        "@fragment\nfn fs_main(\n    @builtin(position) position: vec4<f32>,\n    \
+         @location(0) uv: vec2<f32>,\n    @location(1) color: vec4<f32>,\n) -> FragmentOutput {",
+        "fn host_sample(uv: vec2<f32>, color: vec4<f32>) -> TmemSampleResult {",
+    );
+    let entry = source
+        .find("fn host_sample(")
+        .expect("the entry point was just renamed");
+    let end = entry
+        + source[entry..]
+            .find("    if sample.status != TMEM_SAMPLE_STATUS_OK {")
+            .expect("the sampling path ends at its status check");
+    let sampling = replace_once(
+        source[..end].to_owned(),
+        "    if fragment_combine_params.texture_referenced != 0u {",
+        "    if true {",
+    );
+    format!("{sampling}    return sample;\n}}\n\n{PRESENTATION_HOST_FRAGMENT_WGSL}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

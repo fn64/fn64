@@ -11,7 +11,9 @@ struct ComposeParams {
     width: u32,
     height: u32,
     scale: u32,
-    _pad: u32,
+    // Bit 0: VI gamma. Bits 1..12 and 12..23: the native columns outside the
+    // VI's horizontal guard bands, half open.
+    output: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ComposeParams;
@@ -48,7 +50,14 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
         + geometry_at(x1, y0) * (wx * (ONE - wy))
         + geometry_at(x0, y1) * ((ONE - wx) * wy)
         + geometry_at(x1, y1) * (wx * wy);
-    let rgb = (sum + vec3<u32>(1u << 21u)) >> vec3<u32>(22u);
+    var rgb = (sum + vec3<u32>(1u << 21u)) >> vec3<u32>(22u);
+    if (params.output & 1u) != 0u {
+        rgb = vec3<u32>(sqrt(vec3<f32>(rgb * 255u)));
+    }
+    let column = x / s;
+    if column < ((params.output >> 1u) & 0x7ffu) || column >= ((params.output >> 12u) & 0x7ffu) {
+        rgb = vec3<u32>(0u);
+    }
     let alpha = native_field[(y / s) * params.width + x / s] >> 24u;
     textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(rgb, alpha)) / 255.0);
 }

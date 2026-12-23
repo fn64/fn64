@@ -11,7 +11,9 @@ struct ComposeParams {
     width: u32,
     height: u32,
     scale: u32,
-    _pad: u32,
+    // Bits 1..12 and 12..23: the native columns outside the VI's horizontal
+    // guard bands, half open.
+    output: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ComposeParams;
@@ -100,6 +102,14 @@ fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let base = native_at(x, y);
+    if x < ((params.output >> 1u) & 0x7ffu) || x >= ((params.output >> 12u) & 0x7ffu) {
+        for (var dy = 0u; dy < s; dy++) {
+            for (var dx = 0u; dx < s; dx++) {
+                store_rgba8(x * s + dx, y * s + dy, vec4<i32>(0, 0, 0, base.w));
+            }
+        }
+        return;
+    }
     var low = base;
     var high = base;
     var palette: array<vec4<i32>, 9>;

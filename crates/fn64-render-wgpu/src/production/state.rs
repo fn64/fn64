@@ -1116,8 +1116,14 @@ impl WgpuBackend {
     /// immediately into its owned coordinator, exactly as
     /// `RawDpcBackendAuthority::into_coordinator`'s doc comment describes
     /// ("a backend obtains one exactly once, at construction").
+    ///
+    /// This is the measurement constructor: post-VI fields keep every scanned
+    /// column, so frame hashes cover the edges a display never shows. A
+    /// player host uses [`Self::try_new_with_knobs`], which blanks them.
     pub fn try_new() -> Result<(Self, RawDpcAbiSession), WgpuBackendConstructionError> {
-        Self::try_new_with_knobs(&crate::WgpuKnobs::default())
+        let (backend, session) = Self::try_new_with_knobs(&crate::WgpuKnobs::default())?;
+        backend.geometry.control().set_vi_edge_blanking(false);
+        Ok((backend, session))
     }
 
     /// Construct a backend whose probe/diagnostic policy is the host's,
@@ -1129,6 +1135,10 @@ impl WgpuBackend {
     /// variables itself, at construction, with no way for a caller to state
     /// the policy except by mutating the process environment -- which no test
     /// could do safely in a shared-process test binary.
+    ///
+    /// Post-VI fields are what a display shows: the VI's horizontal guard
+    /// bands are black
+    /// ([`crate::PresentationGeometryControl::set_vi_edge_blanking`]).
     pub fn try_new_with_knobs(
         knobs: &crate::WgpuKnobs,
     ) -> Result<(Self, RawDpcAbiSession), WgpuBackendConstructionError> {
@@ -1137,6 +1147,7 @@ impl WgpuBackend {
         let initial = PhysicalTmemState::try_new()
             .map_err(WgpuBackendConstructionError::PhysicalTmemState)?;
         let geometry = super::presentation_geometry::LiveGeometry::default();
+        geometry.control().set_vi_edge_blanking(true);
         let probes = ProbePolicy::from_knobs(knobs);
         Ok((
             Self {
@@ -2455,21 +2466,21 @@ impl WgpuBackend {
     /// same submission, and refuse the result when any fragment's TMEM sample failed.
     pub(super) fn submit_presentation_geometry_resident(
         pipeline: &mut TrianglePipelineRenderer,
-        fixtures: &[crate::targets::TriangleFixture],
+        replay: &crate::targets::HostReplay,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&crate::texture_pack::TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
         let raster = pipeline
-            .draw_presentation_resident_with_options(fixtures, msaa, texture_pack, append)
+            .draw_host_replay_resident(replay, msaa, texture_pack, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
         match raster.status {
             crate::targets::PresentationStatusCheck::Checked(Some(failure)) => {
-                Self::report_geometry_status(fixtures, failure.status)?;
+                Self::report_geometry_status(&replay.fixtures, failure.status)?;
             }
             crate::targets::PresentationStatusCheck::Checked(None) => {}
             crate::targets::PresentationStatusCheck::Unchecked => {
-                unreachable!("draw_presentation_resident_with_options always checks TMEM status");
+                unreachable!("draw_host_replay_resident always checks TMEM status");
             }
         }
         Ok(raster.color)
@@ -3178,10 +3189,19 @@ impl RawDpcBackend for WgpuBackend {
             .record_scene_pipeline(
                 crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
             );
-        let geometry = self.geometry.single.take();
-        let project_geometry = geometry.is_some_and(|plan| plan.draws());
-        let dump_native_textures =
-            !project_geometry && self.geometry.control().texture_dump_enabled();
+        let mut geometry = self.geometry.single.take();
+        if let Some(plan) = &mut geometry {
+            plan.capture_backgrounds(|plan, view| {
+                execute::PhysicalExecutionCoordinator::execution_view(
+                    &self.coordinator,
+                    &bound,
+                    plan,
+                    view,
+                );
+            });
+        }
+        let project_geometry = geometry.as_ref().is_some_and(|plan| plan.draws());
+        let dump_native_textures = self.geometry.control().texture_dump_enabled();
         let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
             && !self.probes.compute_raster_replace_enabled
             && !self.probes.compute_raster_probe_enabled;
@@ -3478,10 +3498,21 @@ impl RawDpcBackend for WgpuBackend {
             bounds
                 .iter()
                 .zip(&planned_batch.members)
-                .filter_map(|(bound, member)| Some((bound.submission(), member.geometry?)))
+                .filter_map(|(bound, member)| {
+                    let mut plan = member.geometry.clone()?;
+                    plan.capture_backgrounds(|plan, view| {
+                        execute::PhysicalExecutionCoordinator::execution_view(
+                            &self.coordinator,
+                            bound,
+                            plan,
+                            view,
+                        );
+                    });
+                    Some((bound.submission(), plan))
+                })
                 .collect()
         });
-        let geometry_for = |submission| geometry_plans.as_ref()?.get(&submission).copied();
+        let geometry_for = |submission| geometry_plans.as_ref()?.get(&submission).cloned();
         let mut compute_members = 0usize;
         let mut cpu_members = 0usize;
         {
@@ -3539,9 +3570,9 @@ impl RawDpcBackend for WgpuBackend {
                             })
                             .unwrap_or_else(|| batch.physical());
                         let geometry_plan = geometry_for(bound.submission());
-                        let project_geometry = geometry_plan.is_some_and(|plan| plan.draws());
-                        let dump_native_textures = !project_geometry
-                            && self.geometry.control().texture_dump_enabled();
+                        let project_geometry =
+                            geometry_plan.as_ref().is_some_and(|plan| plan.draws());
+                        let dump_native_textures = self.geometry.control().texture_dump_enabled();
                         let disposition = admit_task_compute_member(
                             &batch,
                             Some(physical),
@@ -3652,8 +3683,8 @@ impl RawDpcBackend for WgpuBackend {
                         if let Some((triangles, tmem)) = completed.presentation_draws {
                             let geometry_plan = geometry_for(submission);
                             let project_geometry =
-                                geometry_plan.is_some_and(|plan| plan.draws());
-                            if !project_geometry && self.geometry.control().texture_dump_enabled() {
+                                geometry_plan.as_ref().is_some_and(|plan| plan.draws());
+                            if self.geometry.control().texture_dump_enabled() {
                                 Self::enqueue_native_draws_for_texture_dump(
                                     &self.geometry.control().texture_pack(),
                                     &triangles,
@@ -3692,9 +3723,8 @@ impl RawDpcBackend for WgpuBackend {
                         && !use_gpu_rdp_raster)
                         .then_some(&mut ordered_cpu_color_batch);
                     let geometry = geometry_for(bound.submission());
-                    let project_geometry = geometry.is_some_and(|plan| plan.draws());
-                    let dump_native_textures =
-                        !project_geometry && self.geometry.control().texture_dump_enabled();
+                    let project_geometry = geometry.as_ref().is_some_and(|plan| plan.draws());
+                    let dump_native_textures = self.geometry.control().texture_dump_enabled();
                     let rdp_raster_session = if use_gpu_rdp_raster && ordered_cpu_batch.is_none() {
                         self.rdp_raster_session.as_mut()
                     } else {
@@ -4562,7 +4592,7 @@ impl RawDpcBackend for WgpuBackend {
                 }
             }
             let mut committed = self.committed_vi.lock();
-            for prior_key in prior_keys {
+            for prior_key in &prior_keys {
                 committed.invalidate_gpu_color_overlapping(prior_key.range());
             }
             if let Some((buf, sg, device, queue)) = committed_gpu_vi_surface {
@@ -4587,18 +4617,32 @@ impl RawDpcBackend for WgpuBackend {
                 committed.invalidate_gpu_color_overlapping(target_key.range());
             }
             if self.geometry.requested().is_some() {
-                if let Some(expected_sg) = registry
-                    .residents()
-                    .iter()
-                    .find(|r| r.key() == target_key)
-                    .and_then(|r| r.deferred_surface_generation())
-                {
+                // Each target once, final target last, with the generations
+                // this packet advanced it.
+                let mut published: Vec<(ColorTargetKey, u64)> = Vec::new();
+                for key in prior_keys.iter().copied().chain([target_key]) {
+                    let advanced = published
+                        .iter()
+                        .position(|(held, _)| *held == key)
+                        .map_or(0, |at| published.remove(at).1);
+                    published.push((key, advanced + 1));
+                }
+                published.retain(|(key, _)| registry.residents().iter().any(|r| r.key() == *key));
+                for &(key, _) in &published {
+                    let Some(expected_sg) = registry
+                        .residents()
+                        .iter()
+                        .find(|r| r.key() == key)
+                        .and_then(|r| r.deferred_surface_generation())
+                    else {
+                        continue;
+                    };
                     let session = self
                         .rdp_raster_session
                         .as_mut()
                         .expect("deferred GPU resident requires active GpuRdpRasterSession");
                     let (surface_gen, rb) = session
-                        .materialize_or_cached_committed(target_key)
+                        .materialize_or_cached_committed(key)
                         .unwrap_or_else(|err| {
                             panic!(
                                 "failed to materialize deferred GPU target for presentation geometry: {err}"
@@ -4610,36 +4654,31 @@ impl RawDpcBackend for WgpuBackend {
                         "deferred GPU target surface generation drifted before geometry publish"
                     );
                     registry
-                        .materialize_deferred_resident(
-                            target_key,
-                            expected_sg,
-                            rb.bytes,
-                            rb.coverage,
-                        )
+                        .materialize_deferred_resident(key, expected_sg, rb.bytes, rb.coverage)
                         .unwrap_or_else(|err| {
                             panic!(
                                 "failed to upgrade deferred resident for presentation geometry: {err}"
                             )
                         });
                 }
-                let resident = registry
-                    .residents()
+                let targets: Vec<_> = published
                     .iter()
-                    .find(|r| r.key() == target_key)
-                    .expect("just published this color target");
+                    .map(|&(key, advanced)| {
+                        let resident = registry
+                            .residents()
+                            .iter()
+                            .find(|r| r.key() == key)
+                            .expect("unpublished targets were removed above");
+                        (resident, advanced)
+                    })
+                    .collect();
                 committed.geometry.publish(
                     &mut self.geometry,
                     submission,
-                    resident,
+                    &targets,
                     &pending.guest_writes,
                 );
             }
-            committed.geometry.set_residents(
-                registry
-                    .residents()
-                    .iter()
-                    .map(|r| (r.key(), r.generation().get())),
-            );
             committed.set_hidden_coverage(registry.hidden_coverage());
             if exact_physical_coverage {
                 PublishedVisualTargetMarker::Exact(target_key)

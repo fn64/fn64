@@ -221,12 +221,9 @@ impl HdTextureGpuCache {
     /// hashing, optional non-blocking async texture dumping, and non-blocking
     /// HD override lookup/upload/binding.
     ///
-    /// Presentation geometry planning (`production::plan::validate_geometry_after_clear`)
-    /// only admits `CycleType::OneCycle` draws into `PresentationPipelines`;
-    /// `CycleType::Copy` packets route through the native path (where native
-    /// dumping gates on `CycleType::Copy || references_texels_in_first_cycle()`).
-    /// Checking `references_texels_in_first_cycle()` is therefore exact for all
-    /// presentation-pipeline fixtures.
+    /// A host-replay fixture for a `CycleType::Copy` draw carries a combiner
+    /// that reads `TEXEL0`, so `references_texels_in_first_cycle()` is exact
+    /// for every presentation fixture.
     pub(super) fn resolve_for_draw(
         &mut self,
         device: &wgpu::Device,

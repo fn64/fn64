@@ -177,9 +177,14 @@ Measurements live in the
   (`crates/fn64-render-wgpu/src/targets/raw_triangle/band_pool.rs`).
   `FN64_PARALLEL_RASTER=0` runs every draw inline as a same-binary control.
 - **HD presentation.** At 2× and 4×, `TrianglePipelineRenderer` redraws
-  admitted geometry into a host-resolution image with configurable MSAA
+  what the RDP drew into a host-resolution image with configurable MSAA
   (`PresentationMsaa::X4` by default, or `PresentationMsaa::Off` for
   single-sample; `crates/fn64-render-wgpu/src/production/presentation_geometry.rs`).
+  Each color target keeps the draws since its last scene began, and each Z
+  image keeps its clear and depth writes, so depth-buffered, two-cycle,
+  multi-packet and multi-target scenes all replay
+  ([contract](../crates/fn64-render-wgpu/README.md#host-resolution-replay)).
+  A field the RDP drew nothing into stays at 1×.
   The exact CPU raster or opt-in compute raster still owns guest-visible
   writes. **Crisp HD** uses `PresentationComposeMode::Direct` to resample
   along the VI scanout. **Native Match** uses `NativeMean` to preserve

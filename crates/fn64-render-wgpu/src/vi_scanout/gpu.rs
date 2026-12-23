@@ -360,6 +360,7 @@ impl GpuViScanoutPass {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -379,9 +380,20 @@ impl GpuViScanoutPass {
 
     /// Execute a zero-readback GPU VI scanout into a pooled `Rgba8Unorm`
     /// [`crate::GpuComposedImage`] with **0** `device.poll(Wait)` stalls.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn scan_out_to_resident_image(
         &mut self,
         request: ViScanoutRequest<'_>,
+    ) -> Result<(Arc<crate::GpuComposedImage>, ViScanoutReceipt), RenderError> {
+        self.scan_out_visible_to_resident_image(request, None)
+    }
+
+    /// [`Self::scan_out_to_resident_image`] with every output column outside
+    /// `visible` black.
+    pub(crate) fn scan_out_visible_to_resident_image(
+        &mut self,
+        request: ViScanoutRequest<'_>,
+        visible: Option<std::ops::Range<u32>>,
     ) -> Result<(Arc<crate::GpuComposedImage>, ViScanoutReceipt), RenderError> {
         let image = self.acquire_resident_output(request.output_dimensions);
         let view = image
@@ -399,6 +411,39 @@ impl GpuViScanoutPass {
         let copied_to_staging = self.encode_into_encoder(&mut encoder, &request, &target)?;
         debug_assert!(!copied_to_staging);
         self.queue.submit([encoder.finish()]);
+        if let Some(visible) = visible {
+            let (width, height) = (image.texture().width(), image.texture().height());
+            for columns in [0..visible.start, visible.end..width] {
+                if columns.is_empty() {
+                    continue;
+                }
+                let band = columns.end - columns.start;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d {
+                            x: columns.start,
+                            y: 0,
+                            z: 0,
+                        },
+                        ..image.texture().as_image_copy()
+                    },
+                    &[0, 0, 0, 255].repeat((band * height) as usize),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(band * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: band,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            // Queued writes land with the next submission; a reader's own
+            // submission may come from another thread, so flush them here.
+            self.queue.submit([]);
+        }
         Ok((
             image,
             ViScanoutReceipt {
