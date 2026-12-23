@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import test_runtime_receipt as fixtures
 import runtime_receipt as receipt
-import runtime_screen as screen
-from runtime_screen import stage_d
+import runtime_run as screen
+from runtime_run import stage_d
 
 
 class Review(fixtures.Landing):

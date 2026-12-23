@@ -14,6 +14,11 @@ class RuntimeScope(unittest.TestCase):
                        ("abi", "cpu-runtime", "render-ir", "audio", "runtime", "session", "boot-harness"))]:
             self.assertTrue(affects_execution(path), path)
 
+    def test_screen_tests_are_standalone(self):
+        self.assertFalse(affects_execution("scripts/test_runtime_fix.py"))
+        for path in ("scripts/runtime_run.py", "scripts/test_runtime_fix.sh", "nested/scripts/test_runtime_fix.py"):
+            self.assertTrue(affects_execution(path))
+
     def test_ui_and_prose(self):
         for path in ["README.md", "docs/FAST-LOOP.md", "keel/tasks/x.md",
                      "crates/fn64-ui/src/couch/theme.rs", "crates/fn64-ui/src/input_visualizer.rs"]:

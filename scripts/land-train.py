@@ -84,6 +84,7 @@ import hmac
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import signal
@@ -1416,41 +1417,16 @@ class Train:
             if good:
                 tip = tips[good - 1][1]
                 self.checkpoint()
-                # A re-stack, bisect or rejected push can replace either measured commit.
-                # Run main's verifier again even when the fast gate reused a tree receipt.
+                # runtime gate
                 if self.fixed_gate is None:
-                    initial = good
-                    while True:
-                        self.checkout(base)
-                        verify = [sys.executable, "-I", "-S", "scripts/runtime_main.py", base, tip]
-                        check = subprocess.run(verify, cwd=self.wt)
-                        if not check.returncode and (good == initial or self.gated(tip)):
-                            # An approval may expire after preflight while the prefix gates.
-                            # Treat refusal at consumption like any other uncovered prefix.
-                            self.checkpoint()
-                            self.checkout(base)
-                            check = subprocess.run([*verify, "--consume"], cwd=self.wt)
-                            if not check.returncode:
-                                break
-                        if check.returncode not in (0, 1):
-                            check.check_returncode()
-                        if check.returncode and good == 1:
-                            front = tips[0][0]
-                            self.resolve(front, "ejected", reason=(
-                                f"missing runtime coverage or approval for {base}..{tip}. "
-                                "Sync main and screen the final tip again."))
-                            ejected_shas.append(front["sha"])
-                            good = 0
-                            break
-                        # A prefix needs its own gate. Receipt coverage need not be monotone.
-                        rest.insert(0, tips[good - 1][0])
-                        good -= 1
-                        if not good:
-                            raise RuntimeError("no gated prefix with runtime coverage")
-                        tip = tips[good - 1][1]
+                    self.checkout(base)
+                    gate = runpy.run_path(str(self.wt / "scripts/runtime_main.py"))
+                    good = gate["covered_prefix"](self, base, tips, good, rest, ejected_shas)
                     if not good:
                         entries = rest
                         continue
+                    tip = tips[good - 1][1]
+                # runtime gate
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
                 self.push_err = ""
@@ -3031,7 +3007,7 @@ def self_test():
         # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
         # the holder's copy refuses every train, and the landing still goes through.
         rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text(),
-                                "scripts/runtime_main.py": "raise SystemExit(0)\n",
+                                "scripts/runtime_main.py": "def covered_prefix(t, b, tips, good, *args): return good\n",
                                 WATCH_PATH: Path(__file__).with_name("main-watch.py").read_text()}, regen=False)
         land(rms, enqueue(rms, "rmsetup"), 0)
         rmh = lane("rmh", "1")

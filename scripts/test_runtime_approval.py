@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import runtime_receipt as receipt
-import runtime_screen as screen
+import runtime_run as screen
 import test_runtime_receipt as fixtures
 
 
@@ -31,6 +31,32 @@ class Approval(fixtures.Landing):
         subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", receipt.NAMESPACE,
                         str(path)], check=True)
         return path
+
+    def test_decision_subfolder(self):
+        head = self.change("scripts/runtime_screen.py")
+        os.chdir("tools/stage-d")
+        self.assertEqual(receipt.protected_commits(self.base, head), [head])
+
+    def test_decision_fix_with_test(self):
+        self.change("scripts/runtime_screen.py")
+        head = self.change("scripts/test_runtime_new.py")
+        self.sign(head)
+        receipt.verify(self.base, head)
+
+    def test_decision_removing_preflight(self):
+        path = "scripts/land.sh"
+        head = self.change(path, "".join(line for line in Path(path).read_text().splitlines(True)
+                                         if "runtime_main.py" not in line))
+        with self.assertRaisesRegex(ValueError, "CoS decision"):
+            receipt.verify(self.base, head)
+
+    def test_decision_removing_train_verifier(self):
+        head = self.change("scripts/land-train.py", "pass")
+        with self.assertRaisesRegex(ValueError, "CoS decision"):
+            receipt.verify(self.base, head)
+        self.sign(head)
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, head)
 
     def test_decision_signed_window(self):
         self.replay_fixture()
@@ -151,7 +177,7 @@ class Approval(fixtures.Landing):
 from pathlib import Path
 import sys
 sys.path.insert(0, 'scripts')
-import runtime_screen, runtime_main
+import runtime_screen, runtime_run, runtime_main
 for m in sys.modules.copy().values():
     f = getattr(m, '__file__', None)
     if f and Path(f).is_relative_to(Path.cwd()):

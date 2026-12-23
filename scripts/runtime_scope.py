@@ -34,6 +34,8 @@ def affects_execution(path: str) -> bool:
         return False
     if str(p.parent) in {"tools/stage-d", "tools/corpus-ledger"} and p.match("test_*.py"):
         return False
+    if str(p.parent) == "scripts" and p.match("test_runtime_*.py"):
+        return False
     if path.startswith("crates/fn64-ui/src/"):
         return path.removeprefix("crates/fn64-ui/src/") not in PRESENTATION
     return True

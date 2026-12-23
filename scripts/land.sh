@@ -82,9 +82,10 @@ fi
 # With --allow-revert the check amends HEAD's message, so HEAD is read after it.
 python3 "$root/scripts/land-train.py" check-revert --sha HEAD ${revert_reason[@]+"${revert_reason[@]}"} || exit 1
 head="$(git rev-parse HEAD)"
-# Runtime receipts bind both measured trees and check any intervening main commits.
+# runtime gate
 base="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
 git show "$base:scripts/runtime_main.py" | python3 -I -S - "$base" "$head"
+# runtime gate
 tree="$(git rev-parse "$head^{tree}")"
 # local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.
 receipt_args=(--sha "$head")

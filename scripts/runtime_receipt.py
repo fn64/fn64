@@ -36,7 +36,7 @@ SCORER_FILES = ("tools/stage-d/paired.py", "tools/stage-d/stage_d.py")
 PYTHON_RUNNER = {
     *SCORER_FILES, "tools/stage-d/save_manifest.py", "tools/corpus-ledger/nightly.py",
     "scripts/runtime_budget.py", "scripts/runtime_cache.py", "scripts/runtime_scope.py", "scripts/runtime_screen.py",
-    "scripts/runtime_receipt.py", "scripts/runtime_main.py",
+    "scripts/runtime_receipt.py", "scripts/runtime_main.py", "scripts/runtime_run.py",
 }
 BUILD_RUNNER = {
     "scripts/probe-at-main.sh", "scripts/with-file-lock.py", "scripts/cargo-slot.sh",
@@ -152,15 +152,36 @@ def approval(base: str, head: str, index: str) -> tuple[Path, bytes]:
     return used, data
 
 
+def landing_edit(base: str, head: str, paths: set[str]) -> bool:
+    # Sign changes to the two verifier calls without signing every train edit.
+    for path in paths & {"scripts/land.sh", "scripts/land-train.py"}:
+        if not git("ls-tree", "--full-tree", head, "--", path):
+            return True
+        old, new = (git("show", f"{sha}:{path}").split(b"# runtime gate") for sha in (base, head))
+        if len(old) != 3 or len(new) != 3 or old[1] != new[1]:
+            return True
+    return False
+
+
+def signed_window(base: str, head: str) -> bool:
+    return bool(protected_commits(base, head)) or landing_edit(base, head, changed_files(base, head))
+
+
 def protected_commits(base: str, head: str) -> list[str]:
-    return git("rev-list", "--full-history", f"{base}..{head}", "--", *sorted(PROTECTED)).decode().splitlines()
+    paths = [f":(top){path}" for path in sorted(PROTECTED)]
+    return git("rev-list", "--full-history", f"{base}..{head}", "--", *paths).decode().splitlines()
+
+
+def runner_hash(base: str) -> str:
+    return digest(git("ls-tree", "-rz", "--full-tree", base, "--", *sorted(PROTECTED)))
 
 
 def screen_index(base: str, head: str, *, window=False) -> str:
     # A guard experiment can measure the union before review. Landing it
     # still requires a decision, including when only the panel changed.
     index = file_hash(INDEX)
-    if (index != INDEX_SHA or changed_files(base, head) & (PROTECTED - {GUARD_FILE})
+    paths = changed_files(base, head)
+    if (index != INDEX_SHA or paths & (PROTECTED - {GUARD_FILE}) or landing_edit(base, head, paths)
             or (window and protected_commits(base, head))):
         approval(base, head, index)
     return index
@@ -197,16 +218,16 @@ def eligible(base: str, head: str) -> bool:
 def binding(base: str, head: str, out: Path) -> dict:
     # The train checks from trusted main, even when the candidate updates the panel.
     def source(path: str) -> str:
-        return digest(git("show", f"{head}:{path}"))
+        return digest(git("show", f"{base}:{path}"))
 
     scorer = {Path(p).name: source(p) for p in SCORER_FILES}
     binaries = {arm: file_hash(out / "build/bin/stage-d" / sha / "fn64-stage-d")
                 for arm, sha in (("control", base), ("candidate", head))}
-    return {"schema": 3, "content": evidence_key(base, head), "shell_exercised": False,
+    return {"schema": 4, "runner": runner_hash(base), "content": evidence_key(base, head), "shell_exercised": False,
             "full_cap_secs": FULL_CAP, "index_count": INDEX_COUNT,
             "base_guards": digest(git("show", f"{base}:{GUARD_FILE}")),
             "base": base, "head": head, "run": out.name, "binaries": binaries,
-            "index": file_hash(INDEX), "guards": source(GUARD_FILE), "short_fields": SHORT,
+            "index": file_hash(INDEX), "guards": digest(git("show", f"{head}:{GUARD_FILE}")), "short_fields": SHORT,
             "policy": source(POLICY_FILE), "criteria": source(CRITERIA_FILE),
             "scorer": digest(json.dumps(scorer, sort_keys=True).encode())}
 
@@ -265,6 +286,13 @@ def proof(identity: dict, out: Path, approved_index: str | None = None) -> dict:
             "candidate_manifest": file_hash(out / "candidate.json"), "inputs": file_hash(out / "inputs.json")}
 
 
+def check_issuer(base: str) -> None:
+    top = str(Path(__file__).resolve().parents[1])
+    if (git("-C", top, "rev-parse", "HEAD").decode().strip() != base
+            or git("-C", top, "status", "--porcelain", "--untracked-files=all")):
+        raise ValueError("only unmodified main can issue a receipt")
+
+
 def issue(identity: dict, out: Path, approved_index: str | None = None, *,
           before_publish: Callable[[], None] | None = None) -> None:
     # Only the screen holding the exclusive foreground lock issues receipts.
@@ -279,6 +307,7 @@ def issue(identity: dict, out: Path, approved_index: str | None = None, *,
     tmp.write_text(json.dumps({"proof": doc, "mac": mac(doc)}, sort_keys=True))
     try:
         link.write_text(json.dumps([identity["base"], identity["head"]]))
+        check_issuer(identity["base"])
         if before_publish:
             before_publish()
         tmp.replace(dest)
@@ -293,7 +322,7 @@ def authenticated(base: str, head: str) -> dict:
     doc = signed["proof"]
     if not hmac.compare_digest(mac(doc), signed["mac"]):
         raise ValueError("invalid receipt signature")
-    if doc["base"] != base or doc["head"] != head or doc["schema"] != 3:
+    if doc["base"] != base or doc["head"] != head or doc["schema"] != 4:
         raise ValueError("wrong receipt identity")
     return doc
 
@@ -304,7 +333,7 @@ def verify(base: str, head: str, *, consume: bool = False) -> None:
     paths = changed_files(base, head)
     index = file_hash(INDEX) if INDEX.exists() else INDEX_SHA
     permit = None
-    if paths & PROTECTED or index != INDEX_SHA:
+    if paths & PROTECTED or index != INDEX_SHA or landing_edit(base, head, paths):
         permit = approval(base, head, index)
     # A signed tooling edit cannot excuse any other execution change.
     if not paths & PROTECTED or any(affects_execution(p) for p in paths - PROTECTED):

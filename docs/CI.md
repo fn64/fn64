@@ -296,7 +296,17 @@ in-scope change still needs a passing replay receipt. Guard removals
 require approval even if a screen has already measured both panels.
 The 341-input count still applies to a signed index change.
 Edits to `scripts/land.sh` or `scripts/land-train.py` require a runtime
-receipt. Approval alone cannot cover them.
+receipt. The marked runtime gate blocks in both files also require a
+signature to change or remove. Main's protected `scripts/runtime_main.py`
+owns the train's prefix verification and approval consumption.
+
+Standalone `scripts/test_runtime_*.py` files are outside runtime scope.
+A signed tooling fix can therefore land with its tests even if the screen
+it repairs cannot run. Main's existing runner judges mixed changes with
+main's policy, criteria and scorer. Both guard rotations still apply.
+Land coupled probe-format and reader updates together as signed tooling
+before screening runtime changes that rely on the new format. Schema 4
+receipts supersede earlier screens and caches.
 
 After fetching main, create a request using its verifier. Supply the
 decision reference in `COS_DECISION`. The command prints the private path.

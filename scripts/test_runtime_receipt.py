@@ -1,7 +1,5 @@
 """Drive the real land.sh preflight in a synthetic, local-only Git repository."""
-import contextlib
 import copy
-import io
 import fcntl
 import json
 import os
@@ -15,8 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import runtime_receipt as receipt
-import runtime_screen as screen
-from runtime_screen import stage_d
+import runtime_run as screen
+from runtime_run import stage_d
 
 
 class Landing(unittest.TestCase):
@@ -50,7 +48,7 @@ class Landing(unittest.TestCase):
             shutil.copy2(screen.ROOT / scripts / name, scripts)
         (scripts / "main-watch.py").write_text("")
         (scripts / "land-train.py").write_text(
-            "import sys\nraise SystemExit({'check-revert': 0, 'has-receipt': 1}[sys.argv[1]])\n")
+            "# runtime gate\n# runtime gate\nimport sys\nraise SystemExit({'check-revert': 0, 'has-receipt': 1}[sys.argv[1]])\n")
         for source in (*receipt.SCORER_FILES, receipt.POLICY_FILE, receipt.CRITERIA_FILE):
             Path(source).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(screen.ROOT / source, source)
@@ -150,11 +148,8 @@ class Landing(unittest.TestCase):
     def replay_fixture(self):
         del os.environ["FN64_GATE_RUN"]
         self.enterContext(patch.object(stage_d, "run_slot_prefix", return_value=["fixture"]))
-        # Verify the fixture checkout's pins even when its runner files change.
-        self.enterContext(patch.object(screen.paired, "SCORER_PATHS",
-                                       tuple(self.root / f for f in receipt.SCORER_FILES)))
-        self.enterContext(patch.object(screen.paired, "CRITERIA_PATH", self.root / receipt.CRITERIA_FILE))
-        self.enterContext(patch.object(screen, "POLICY", self.root / receipt.POLICY_FILE))
+        # In-process fixtures run from the lane. The CLI suite uses a real detached issuer.
+        self.enterContext(patch.object(receipt, "check_issuer"))
         self.enterContext(patch.object(screen.budget, "timings", side_effect=lambda keys: (
             dict.fromkeys(keys, 1), dict.fromkeys(keys, 2), len(keys))))
         self.built = []
@@ -431,6 +426,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         head = self.change("runtime")
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("switch", "-q", "main")
         with patch.object(screen, "HOME", receipt.HOME), \
                 patch.object(sys, "argv", ["screen", "--head", head, "--base", self.base]), \
                 patch.object(screen.budget.time, "time", return_value=1797984000 + 7 * 3600):
@@ -446,14 +443,11 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-23T01:00:00Z"):
             head = self.change("scripts/runtime_screen.py")
         out = Path(tempfile.mkdtemp(dir=receipt.HOME))
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(screen.window(out, self.base, head, 24, now=day + 15 * 3600), 2)
-        self.assertIn(f"switch to the closed tip {tip} and run its own runner", err.getvalue())
+        self.assertEqual(screen.window(out, self.base, head, 24, now=day + 15 * 3600), 0)
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
-        self.assertFalse(self.built)
-        self.assertFalse(receipt.path_for(self.base, tip).exists())
-        with self.assertRaisesRegex(ValueError, "missing receipt"):
-            receipt.verify(self.base, tip)
+        self.assertEqual(self.built, [self.base, tip])
+        receipt.verify(self.base, tip)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
 
     def test_rebased_empty_window(self):
         self.replay_fixture()
@@ -538,7 +532,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
             self.assertEqual(screen.window(out, self.base, commits[-1], 24, now=10**10), 0)
         self.assertEqual(midpoint_inputs, {receipt.file_hash(lost)})
         self.assertEqual(json.loads((out / "ejection.json").read_bytes())["commit"], culprit)
-        retained = self.git("rev-parse", "HEAD")
+        retained = self.git("rev-parse", f"screen/{out.name}-retry")
+        self.assertEqual(self.git("rev-parse", "HEAD"), commits[-1])
         self.assertEqual(self.git("rev-parse", "lane"), commits[-1])
         self.assertEqual(self.git("diff", "--name-only", "lane", retained), "runtime/5")
         receipt.verify(self.base, retained)
@@ -670,10 +665,10 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         original = path.read_bytes()
         signed = json.loads(original)
         for key in ("base", "head", "index", "guards", "policy", "criteria", "scorer", "short_fields",
-                    "result", "binaries", "diffs", "report", "schema"):
+                    "result", "binaries", "diffs", "report", "runner", "schema"):
             with self.subTest(key=key):
                 doc = copy.deepcopy(signed["proof"])
-                doc[key] = "stale"
+                doc[key] = 3 if key == "schema" else "stale"
                 path.write_text(json.dumps({"proof": doc, "mac": receipt.mac(doc)}))
                 self.land()
         path.write_text(json.dumps({**signed, "mac": "0" * 64}))

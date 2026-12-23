@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import runtime_screen as screen
-from runtime_screen import paired, stage_d
+import runtime_run as screen
+from runtime_run import paired, stage_d
 import test_paired
 
 

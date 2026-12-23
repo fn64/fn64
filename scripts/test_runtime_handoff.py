@@ -1,0 +1,260 @@
+"""Run the real handoff against a local origin with synthetic captures on main."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import runtime_receipt as receipt
+import runtime_run as screen
+import test_runtime_approval as fixtures
+
+
+# These overrides are committed only in the temporary origin. The child uses
+# its normal import path, Git worktrees, verifier and publication protocol.
+FIXTURE = '''
+import atexit
+
+@atexit.register
+def audit():
+    files = [Path(m.__file__).resolve() for m in list(sys.modules.values()) if getattr(m, "__file__", None)]
+    stage_d.write_json(HOME / "imports.json", {
+        "loaded": sorted(str(f.relative_to(ROOT)) for f in files if f.is_relative_to(ROOT)),
+        "isolated": sys.flags.isolated, "site": "site" in sys.modules, "bytecode": sys.dont_write_bytecode,
+        "private": ROOT.stat().st_mode & 0o777, "head": commit("HEAD"),
+    })
+
+class SyntheticSlot(budget.ReplaySlot):
+    def __init__(self, now=None):
+        super().__init__(1797984000 + 15 * 3600)
+
+budget.ReplaySlot = SyntheticSlot
+budget.timings = lambda keys: (dict.fromkeys(keys, 1), dict.fromkeys(keys, 2), len(keys))
+stage_d.run_slot_prefix = lambda: ["fixture"]
+
+def build(sha, out):
+    binary = out / "build/bin/stage-d" / sha / "fn64-stage-d"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(git("ls-tree", "-r", "--name-only", sha).decode() + sha)
+    return binary
+
+def capture(args, gate, path, dest, role, seconds, mute):
+    files = args.binary.read_text().splitlines()
+    if "kill" in files:
+        os.kill(os.getpid(), 9)
+    if "edit" in files:
+        (ROOT / "scripts/runtime_budget.py").write_text("# changed mid-screen")
+    n = seconds * stage_d.FPS
+    stage_d.write_json(dest / role / "run.json", {
+        "schema": stage_d.RUN_SCHEMA, "rom_sha256": receipt.file_hash(path), "policy_sha256": args.policy.name,
+        "target_fields": n, "vi_fields": n, "timed_out": False, "cap_secs": args.cap_secs, "mute_from": None,
+        "crash": None, "trace": {"frame": ["x"] * n, "polls": [0] * n, "flags": [2] * n,
+        "holds": [], "gfx_tasks": int("bad" not in files), "audio_nonzero": [0] * seconds, "ai_buffers": [0] * seconds}})
+
+stage_d.capture_role = capture
+'''
+RUN = "scripts/runtime_run.py"
+START = "scripts/runtime_screen.py"
+SHADOW = "scripts/traceback.py"
+SENTINEL = 'raise AssertionError("loaded untrusted module")'
+LATE = "2026-12-23T01:00:00Z"
+
+
+class Handoff(fixtures.Approval):
+    def setUp(self):
+        super().setUp()
+        del os.environ["FN64_GATE_RUN"]
+        os.environ["GIT_COMMITTER_DATE"] = "2026-12-22T15:00:00Z"
+        self.git("switch", "-q", "main")
+        for path in receipt.PROTECTED:
+            if not Path(path).exists() and (screen.ROOT / path).is_file():
+                Path(path).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(screen.ROOT / path, path)
+        self.git("add", "scripts", "tools")
+        self.base = self.change(RUN, Path(RUN).read_text() + FIXTURE)
+        self.git("switch", "-qc", "reviewed")
+
+    def launch(self, *args, cwd=".", piped=False, direct=False, expect=0):
+        lane = self.git("rev-parse", "HEAD")
+        before = self.git("worktree", "list", "--porcelain")
+        Path("README.md").write_text("local edits")
+        Path("untracked").write_text("local file")
+        cmd = [sys.executable, str(self.root / (RUN if direct else START))]
+        data = None
+        if piped:
+            cmd = [sys.executable, "-I", "-S", "-"]
+            data = self.git("show", f"main:{START}")
+        result = subprocess.run([*cmd, *(args or ("--window-hours", "24"))], cwd=cwd,
+                                input=data, capture_output=True, text=True, timeout=30)
+        log = result.stdout + result.stderr
+        self.assertEqual(result.returncode, expect, log[-1500:])
+        self.assertEqual(self.git("rev-parse", "HEAD"), lane)
+        self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
+        self.assertEqual(Path("README.md").read_text(), "local edits")
+        self.assertEqual(Path("untracked").read_text(), "local file")
+        return log
+
+    def test_cli_starts(self):
+        tip = self.change("bad")
+        os.environ["GIT_COMMITTER_DATE"] = LATE
+        self.change(RUN, SENTINEL)
+        self.git("worktree", "add", "-q", "--detach", "other", tip)
+        for cwd in (".", "scripts", "tools/stage-d", "other", "piped"):
+            with self.subTest(cwd=cwd):
+                log = self.launch(cwd="." if cwd == "piped" else cwd, piped=cwd == "piped", expect=1)
+                self.assertIn("runtime loss", log)
+                self.assertFalse(receipt.path_for(self.base, tip).exists())
+
+    def test_cli_explicit(self):
+        tip = self.change("bad")
+        original = Path(RUN).read_text()
+        self.change(RUN, SENTINEL)
+        self.assertIn("CoS decision", self.launch("--head", "HEAD", expect=2))
+        self.assertIn("runtime loss", self.launch("--head", tip, expect=1))
+        self.change(RUN, original)
+        self.assertIn("runtime loss", self.launch("--head", "HEAD", expect=1))
+
+    def test_cli_suffix_files(self):
+        tip = self.change("bad")
+        os.environ["GIT_COMMITTER_DATE"] = LATE
+        for path in ("docs/late.md", SHADOW, *receipt.SCORER_FILES, "tools/corpus-ledger/nightly.py",
+                     "scripts/runtime_scope.py", "scripts/runtime_cache.py", "scripts/runtime_budget.py",
+                     "scripts/runtime_main.py", receipt.GUARD_FILE, receipt.CRITERIA_FILE, "scripts/probe-at-main.sh"):
+            self.change(path, SENTINEL)
+        self.git("mv", RUN, "scripts/old_run.py")
+        self.git("commit", "-qm", "rename")
+        os.environ["GIT_COMMITTER_DATE"] = "2026-12-22T15:30:00Z"
+        self.change(RUN, SENTINEL)
+        self.git("update-index", "--chmod=+x", RUN)
+        self.git("commit", "-qm", "mode")
+        self.assertIn("runtime loss", self.launch(expect=1))
+        self.assertFalse(receipt.path_for(self.base, tip).exists())
+
+    def test_cli_cache_scope(self):
+        tip = self.change("good")
+        self.launch()
+        doc = receipt.authenticated(self.base, tip)
+        context = json.loads((receipt.HOME / doc["run"] / "candidate.json").read_bytes())["context"]
+        self.assertIsNotNone(screen.cache.previous(tip, context))
+        for path in sorted(receipt.PROTECTED):
+            with self.subTest(path=path):
+                self.git("read-tree", self.base)
+                self.git("update-index", "--add", "--cacheinfo", "100644",
+                         self.git("rev-parse", "HEAD:good"), path)
+                changed = receipt.runner_hash(self.git("write-tree"))
+                self.assertNotEqual(changed, context["runner"])
+                self.assertIsNone(screen.cache.previous(tip, {**context, "runner": changed}))
+        self.git("read-tree", "HEAD")
+        doc["schema"] = 3
+        receipt.path_for(self.base, tip).write_text(json.dumps({"proof": doc, "mac": receipt.mac(doc)}))
+        with self.assertRaisesRegex(ValueError, "wrong receipt identity"):
+            receipt.authenticated(self.base, tip)
+        self.assertIsNone(screen.cache.previous(tip, context))
+
+    def test_cli_issuer_location(self):
+        self.change("good")
+        self.git("worktree", "add", "-q", "--detach", "other", self.base)
+        self.git("worktree", "add", "-q", "--detach", "issuer", "HEAD")
+        with patch.object(receipt, "__file__", str(self.root / "issuer/scripts/runtime_receipt.py")):
+            os.chdir("other")
+            with self.assertRaisesRegex(ValueError, "unmodified main"):
+                receipt.check_issuer(self.base)
+
+    def test_cli_signed(self):
+        self.change("good")
+        self.change(receipt.POLICY_FILE, "invalid candidate policy")
+        self.change(receipt.CRITERIA_FILE, "invalid candidate criteria")
+        self.change(receipt.SCORER_FILES[0], SENTINEL)
+        head = self.change(RUN, SENTINEL)
+        self.sign(head)
+        self.launch()
+        receipt.verify(self.base, head)
+        doc = receipt.authenticated(self.base, head)
+        self.assertEqual(doc["runner"], receipt.runner_hash(self.base))
+        self.assertNotEqual(doc["runner"], receipt.runner_hash(head))
+        self.assertIsNone(screen.cache.previous(head, screen.replay_context(head)))
+        bad = self.change("bad")
+        self.sign(bad)
+        self.assertIn("runtime loss", self.launch(expect=2))
+        self.assertFalse(receipt.path_for(self.base, bad).exists())
+
+    def test_cli_imports(self):
+        self.git("switch", "-q", "main")
+        self.base = self.change(SHADOW, SENTINEL)
+        self.git("switch", "-qc", "shadow")
+        head = self.change("good")
+        self.launch()
+        receipt.verify(self.base, head)
+        audit = json.loads((receipt.HOME / "imports.json").read_bytes())
+        self.assertEqual(audit["head"], self.base)
+        self.assertEqual(audit["private"], 0o700)
+        self.assertTrue(audit["isolated"] and audit["bytecode"] and not audit["site"])
+        self.assertIn(RUN, audit["loaded"])
+        self.assertLessEqual(set(audit["loaded"]), receipt.PROTECTED)
+
+    def test_cli_survivor(self):
+        self.change("good")
+        self.change("bad")
+        tip = self.change(SHADOW, SENTINEL)
+        log = self.launch()
+        branch = self.git("branch", "--format=%(refname:short)", "--list", "screen/*")
+        self.assertTrue(branch.startswith("screen/"))
+        self.assertIn(branch, log)
+        survivor = self.git("rev-parse", branch)
+        self.assertEqual(self.git("diff", "--name-only", tip, survivor), "bad")
+        receipt.verify(self.base, survivor)
+        self.assertFalse(receipt.path_for(self.base, tip).exists())
+
+    def test_cli_direct(self):
+        self.change("good")
+        self.assertIn("start scripts/runtime_screen.py", self.launch(direct=True, expect=1))
+
+    def test_cli_removed_handoff(self):
+        for date in ("2026-12-22T16:00:00Z", LATE):
+            with self.subTest(date=date):
+                self.git("switch", "-qc", "lane-" + date[-9:-7], self.base)
+                os.environ["GIT_COMMITTER_DATE"] = "2026-12-22T15:00:00Z"
+                tip = self.change("good")
+                os.environ["GIT_COMMITTER_DATE"] = date
+                script = Path(START).read_text()
+                script = script.replace('git("worktree", "add", "-q", "--detach", root, base)',
+                                        'root = str(Path.cwd())').replace('git("worktree", "remove", "--force", root)', 'pass')
+                self.assertNotIn('git("worktree"', script)
+                head = self.change(START, script)
+                self.assertIn("from fetched main", self.launch(expect=1))
+                self.assertFalse(any(receipt.path_for(self.base, sha).exists() for sha in (tip, head)))
+
+    def test_cli_dirty_issuer(self):
+        head = self.change("edit")
+        self.launch(expect=2)
+        error, = receipt.HOME.glob("*/error.log")
+        self.assertIn("only unmodified main", error.read_text())
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_cli_kill(self):
+        head = self.change("kill")
+        self.launch(expect=247)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_cli_stale(self):
+        tip = self.change("good")
+        self.launch()
+        receipt.verify(self.base, tip)
+        self.git("switch", "-q", "main")
+        new = self.change(RUN, Path(RUN).read_text() + "\n")
+        self.git("switch", "-q", "reviewed")
+        Path("README.md").write_text("change")
+        self.git("rebase", "main")
+        with self.assertRaises(ValueError):
+            receipt.verify(new, self.git("rev-parse", "HEAD"))
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(Handoff(name) for name in vars(Handoff) if name.startswith("test_cli_"))
+
+
+if __name__ == "__main__":
+    unittest.main()

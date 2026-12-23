@@ -1379,9 +1379,21 @@ The train requires linear history. **The Stage D probe
 does not exercise shell code.** The receipt records `shell_exercised: false`.
 Check shell behavior separately when changing it.
 
-Use `python3 scripts/runtime_screen.py` at a clean HEAD based on the fetched main.
-Run from a clean environment with the Studio replay window reserved. The
-command serializes foreground screens, builds uncached binaries through
+Reserve the Studio replay window and run `python3 scripts/runtime_screen.py`
+in a clean environment. The command fetches main and screens committed HEAD
+(or `--head`) against it. It warns about local edits and leaves them alone.
+To start without using any lane files, use the fetched launcher directly.
+
+```sh
+git show refs/remotes/origin/main:scripts/runtime_screen.py | python3 -I -S - --window-hours 24
+```
+
+Only fetched main's runner executes, in a fresh private detached worktree
+with isolated Python and the standard library first. A signed change to
+the runner is screened by the old version and takes effect after landing.
+The issuer requires an unmodified main checkout. The receipt and cache
+bind the Git modes and object IDs of all protected paths on that main.
+The command serializes foreground screens, builds uncached binaries through
 probe-at-main and cargo-slot, and uses nightly's whole authorized census
 index. The 341 distinct raw keys and the SHA-256 of the exact index file
 are pinned. Changes to the index, runner, scorer, policy or criteria
@@ -1434,11 +1446,8 @@ command includes the backlog through the last closed boundary, stopping
 before the first commit dated at or after it by committer time. A rebase
 can move every runtime commit past the cutoff. An empty window with
 runtime changes pending exits 2 without a receipt. Use the next window
-or screen the reviewed HEAD explicitly in a reserved slot. For a pending
-suffix the command switches to a new local branch, unless the suffix
-touches a protected file. In that case the command exits 2 before switching.
-Check out the printed closed tip and start its own runner in a new process
-so later Python edits cannot decide the earlier receipt. A window containing
+or screen the reviewed HEAD explicitly in a reserved slot. A pending
+suffix stays on the lane. Only the closed tip is screened. A window containing
 runner, policy or guard edits requires a CoS signature for the exact
 closed tip. A loss stops that window before ejection. Review the failure,
 assemble a replacement and sign its new tip. No scheduler is installed.
@@ -1452,15 +1461,22 @@ at the culprit before writing `ejection.json`. Each survivor receipt
 includes the original run, input digest, panel, loss and ejected commit
 in its signed failed-attempt history. With
 interacting changes or nonmonotone losses this need not be the first loss.
-The command switches to a fresh branch before the failing commit, picks
-the remaining commits and screens that exact combination from scratch.
+The command creates a survivor branch in a second temporary worktree,
+picks the remaining commits and screens that exact combination from scratch.
+It prints the branch and tip. The lane stays on its original branch.
 Further losses repeat the process. Conflicts require manual review and a
 new screen. The original branch and failed evidence remain available.
-Review the surviving diff and run `scripts/land.sh` once on the printed
-passing tip. Carry forward only the pending suffix to the next window.
+Review the surviving diff and check out the printed passing tip in a clean
+worktree before running `scripts/land.sh`. Carry forward only the pending suffix to the next window.
 The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
+
+Normal exit removes the temporary worktrees. After a hard kill, inspect
+`git worktree list` for a private `runner-*` or run's `survivor` directory.
+Confirm the screen and its children have exited and check for local edits
+before removing only that worktree with `git worktree remove`. Keep the
+run evidence and any survivor branch. A retry always uses a new directory.
 
 ### Replay budget
 
