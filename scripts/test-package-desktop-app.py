@@ -32,15 +32,95 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertEqual(plist["CFBundleVersion"], "0.1.0")
         self.assertEqual(plist["LSMinimumSystemVersion"], MOD.DEFAULT_MIN_MACOS)
         self.assertEqual(plist["LSApplicationCategoryType"], "public.app-category.games")
-        self.assertTrue(plist["NSMicrophoneUsageDescription"])
+        self.assertNotIn("NSMicrophoneUsageDescription", plist)
         url_types = plist["CFBundleURLTypes"]
         self.assertEqual(len(url_types), 1)
         self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
-    def test_entitlements_audio_input_only_no_jit(self) -> None:
+    def test_entitlements_empty_until_voice_chat_and_no_jit(self) -> None:
         ent = MOD.build_entitlements()
-        self.assertEqual(ent, {"com.apple.security.device.audio-input": True})
+        self.assertEqual(ent, {})
+        self.assertNotIn("com.apple.security.device.audio-input", ent)
         self.assertNotIn("com.apple.security.cs.allow-jit", ent)
+
+    def test_host_path_scanner_catches_planted_paths_without_echoing_username(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "Users" / "secretbuilder"
+            fake_repo = root / "Code" / "fn64-work"
+            fake_home.mkdir(parents=True)
+            fake_repo.mkdir(parents=True)
+
+            bundle = root / "fn64.app"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            bin_file = bundle / "Contents/MacOS/fn64"
+            bin_file.write_bytes(b"clean binary /cargo/registry/src/crate.rs /src/main.rs")
+            self.assertEqual(
+                MOD.scan_bundle_for_host_paths(
+                    bundle,
+                    home_dir=fake_home,
+                    repo_root=fake_repo,
+                    username="secretbuilder",
+                ),
+                [],
+            )
+
+            # Plant home path, username path, and repo root path into the binary.
+            bin_file.write_bytes(
+                b"\x00"
+                + str(fake_home.resolve()).encode()
+                + b"/.cargo/registry/src/x.rs\x00"
+                + b"/Users/secretbuilder/other\x00"
+                + str(fake_repo.resolve()).encode()
+                + b"/crates/fn64-shell/src/main.rs\x00"
+            )
+            violations = MOD.scan_bundle_for_host_paths(
+                bundle,
+                home_dir=fake_home,
+                repo_root=fake_repo,
+                username="secretbuilder",
+            )
+            joined = "\n".join(violations)
+            self.assertIn("builder home directory path", joined)
+            self.assertIn("builder username in path", joined)
+            self.assertIn("builder repo root path", joined)
+            self.assertNotIn("secretbuilder", joined)
+            self.assertNotIn(str(fake_repo.resolve()), joined)
+
+    def test_title_denylist_scanner_reports_count_only_and_detects_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "fn64.app"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            bin_file = bundle / "Contents/MacOS/fn64"
+            bin_file.write_bytes(b"ordinary engine string")
+
+            present, count = MOD.scan_bundle_for_title_denylist(
+                bundle,
+                denylist_path=root / "missing-denylist.json",
+            )
+            self.assertFalse(present)
+            self.assertEqual(count, 0)
+
+            denylist_file = root / "title-denylist.json"
+            denylist_file.write_text(
+                '{"schema":"fn64.title-denylist.v1","names":["examplecanarytitle"],"cart_ids":["ZXQY"]}',
+                encoding="utf-8",
+            )
+            present, count = MOD.scan_bundle_for_title_denylist(
+                bundle,
+                denylist_path=denylist_file,
+            )
+            self.assertTrue(present)
+            self.assertEqual(count, 0)
+
+            bin_file.write_bytes(b"\x00Example Canary Title\x00ZXQY\x00")
+            present, count = MOD.scan_bundle_for_title_denylist(
+                bundle,
+                denylist_path=denylist_file,
+            )
+            self.assertTrue(present)
+            self.assertEqual(count, 2)
 
     def test_developer_id_refuses_missing_arguments(self) -> None:
         with self.assertRaisesRegex(ValueError, "--sign-identity.*--team-id.*--notary-profile"):

@@ -39,6 +39,17 @@ FORBIDDEN_EXTENSIONS = frozenset({
     ".sav", ".srm", ".eep", ".fla", ".mpk",
     ".zip", ".gz", ".7z", ".bin",
 })
+CONTENT_FREE_BUNDLE_ALLOWLIST = frozenset({
+    "Contents/Info.plist",
+    "Contents/MacOS/fn64",
+    "Contents/Resources/fn64.icns",
+    "Contents/_CodeSignature/CodeResources",
+    "Contents/CodeResources",
+})
+CONTENT_FREE_REQUIRED_FILES = (
+    "Contents/Info.plist",
+    "Contents/MacOS/fn64",
+)
 ANCHOR_STEP = 32
 ANCHOR_LEN = 8
 
@@ -181,11 +192,32 @@ def collect_bundle_files(bundle_path: Path) -> tuple[list[Path], list[str]]:
 
 
 def scan_content_free_bundle(bundle_path: Path) -> tuple[bool, list[str]]:
-    """Verify a content-free bundle has zero forbidden files and zero bad symlinks."""
-    targets, violations = collect_bundle_files(bundle_path)
+    """Verify a content-free fn64.app bundle exists, has Contents/MacOS/fn64,
+    zero bad symlinks, and contains ONLY files on the exact packager allowlist."""
+    if not bundle_path.exists() and not bundle_path.is_symlink():
+        return (False, [f"bundle path does not exist: {bundle_path}"])
+    if bundle_path.is_symlink():
+        if not bundle_path.exists():
+            return (False, [f"dangling symlink: {bundle_path}"])
+        bundle_path = bundle_path.resolve()
+    if not bundle_path.is_dir():
+        return (False, [f"content-free bundle must be an .app directory: {bundle_path}"])
+
+    bundle_root = bundle_path.resolve()
+    targets, violations = collect_bundle_files(bundle_root)
+    rel_files: set[str] = set()
     for path in targets:
+        rel = path.relative_to(bundle_root).as_posix()
+        rel_files.add(rel)
         if path.suffix.lower() in FORBIDDEN_EXTENSIONS:
-            violations.append(f"forbidden ROM/archive/save file present in bundle: {path}")
+            violations.append(f"forbidden ROM/archive/save file present in bundle: {rel}")
+        if rel not in CONTENT_FREE_BUNDLE_ALLOWLIST:
+            violations.append(f"unexpected file not in content-free bundle allowlist: {rel}")
+
+    for req in CONTENT_FREE_REQUIRED_FILES:
+        if req not in rel_files:
+            violations.append(f"required content-free bundle file missing: {req}")
+
     return (len(violations) == 0, violations)
 
 
@@ -246,9 +278,66 @@ def run_self_test() -> int:
         ok, violations = scan_bundle(rom_path, clean_dir)
         assert ok and not violations, f"clean bundle unexpectedly failed: {violations}"
 
-        # 1b. Content-free scan MUST PASS on clean bundle and FAIL on forbidden ext / dangling symlink.
-        ok, violations = scan_content_free_bundle(clean_dir)
+        # 1b. Content-free scan MUST PASS on a complete allowlisted fn64.app bundle
+        #     and MUST FAIL on missing path, empty dir, missing Contents/MacOS/fn64,
+        #     forbidden extension, non-allowlisted files (rom.dat, .sra, extensionless),
+        #     dangling symlink, and escaping symlink.
+        cf_clean = root / "fn64.app"
+        (cf_clean / "Contents/MacOS").mkdir(parents=True)
+        (cf_clean / "Contents/Resources").mkdir(parents=True)
+        (cf_clean / "Contents/_CodeSignature").mkdir(parents=True)
+        (cf_clean / "Contents/MacOS/fn64").write_bytes(b"clean desktop binary")
+        (cf_clean / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+        (cf_clean / "Contents/Resources/fn64.icns").write_bytes(b"icns")
+        (cf_clean / "Contents/_CodeSignature/CodeResources").write_text("<plist/>", encoding="utf-8")
+        ok, violations = scan_content_free_bundle(cf_clean)
         assert ok and not violations, f"content-free clean bundle failed: {violations}"
+
+        ok, violations = scan_content_free_bundle(root / "DoesNotExist.app")
+        assert not ok and any("does not exist" in v for v in violations), (
+            f"expected missing-path failure, got ok={ok}, violations={violations}"
+        )
+
+        empty_dir = root / "Empty.app"
+        empty_dir.mkdir()
+        ok, violations = scan_content_free_bundle(empty_dir)
+        assert not ok and any("Contents/MacOS/fn64" in v for v in violations), (
+            f"expected missing Contents/MacOS/fn64 failure on empty dir, got ok={ok}, violations={violations}"
+        )
+
+        for stray_name in ("rom.dat", "save.sra", "extensionless_payload", "cart.z64"):
+            cf_stray = root / f"Stray_{stray_name}.app"
+            (cf_stray / "Contents/MacOS").mkdir(parents=True)
+            (cf_stray / "Contents/Resources").mkdir(parents=True)
+            (cf_stray / "Contents/MacOS/fn64").write_bytes(b"clean")
+            (cf_stray / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+            (cf_stray / "Contents/Resources" / stray_name).write_bytes(b"extra")
+            ok, violations = scan_content_free_bundle(cf_stray)
+            assert not ok and any("allowlist" in v for v in violations), (
+                f"expected allowlist failure for {stray_name}, got ok={ok}, violations={violations}"
+            )
+
+        cf_dangling = root / "CF_Dangling.app"
+        (cf_dangling / "Contents/MacOS").mkdir(parents=True)
+        (cf_dangling / "Contents/MacOS/fn64").write_bytes(b"clean")
+        (cf_dangling / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+        os.symlink("/nonexistent/fn64-dangling-target", cf_dangling / "Contents/MacOS/link")
+        ok, violations = scan_content_free_bundle(cf_dangling)
+        assert not ok and any("dangling symlink" in v for v in violations), (
+            f"expected dangling symlink failure in content-free mode, got ok={ok}, violations={violations}"
+        )
+
+        outside_file = root / "outside.txt"
+        outside_file.write_text("outside", encoding="utf-8")
+        cf_escape = root / "CF_Escape.app"
+        (cf_escape / "Contents/MacOS").mkdir(parents=True)
+        (cf_escape / "Contents/MacOS/fn64").write_bytes(b"clean")
+        (cf_escape / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+        os.symlink(outside_file, cf_escape / "Contents/MacOS/escape")
+        ok, violations = scan_content_free_bundle(cf_escape)
+        assert not ok and any("escapes bundle root" in v for v in violations), (
+            f"expected escaping symlink failure in content-free mode, got ok={ok}, violations={violations}"
+        )
 
         # 2. Forbidden extensions (.z64, .zip, .eep) MUST FAIL.
         for ext in (".z64", ".zip", ".eep"):

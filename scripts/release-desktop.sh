@@ -14,7 +14,7 @@
 #   --team-id TEAM_ID          10-character Apple Developer Team ID.
 #   --notary-profile PROFILE   xcrun notarytool keychain profile name.
 #   --audit-rom PATH           Optional reference .z64 for 4-ordering byte scan in addition to
-#                              forbidden-extension and symlink checks.
+#                              forbidden-extension, allowlist, and symlink checks.
 #   --force                    Replace existing fn64.app / .dmg in --output-dir.
 #
 # There is deliberately NO upload or publish step in this script.
@@ -117,12 +117,43 @@ if [[ -z "$output_dir" ]]; then
   output_dir="$base_target/desktop-release/$version"
 fi
 mkdir -p "$output_dir"
+output_dir="$(cd "$output_dir" && pwd -P)"
+
+# Verify output directory safety and collision policy before building.
+python3 - "$output_dir" "$version" "$force" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location(
+    "package_desktop_app",
+    pathlib.Path("scripts/package-desktop-app.py"),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+out = pathlib.Path(sys.argv[1])
+version = sys.argv[2]
+force = sys.argv[3] == "1"
+try:
+    mod.check_output_dir_not_per_game(out)
+except ValueError as err:
+    print(f"release-desktop: {err}", file=sys.stderr)
+    sys.exit(2)
+if not force:
+    for dest in (out / "fn64.app", out / f"fn64-{version}-macos-arm64.dmg"):
+        if dest.exists() or dest.is_symlink():
+            print(
+                f"release-desktop: destination already exists: {dest} (pass --force to replace)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+PY
+
 build_log="$output_dir/build.log"
 
 # Portable, content-free, unstamped build: strip any native-CPU or linked-game env vars.
 unset RUSTFLAGS
 unset CARGO_ENCODED_RUSTFLAGS
 unset CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
+unset CFLAGS
+unset CXXFLAGS
 unset FN64_AOT_CACHE_REVISION
 unset FN64_BUILD_SHA
 unset RECOMPILED_DIR
@@ -132,9 +163,40 @@ unset FN64_RECOMP
 unset FN64_APP_TITLE
 unset FN64_BOOT_CONTEXT
 
+# Remap builder host paths (cargo home, rustup home, repo root, target dir, home dir)
+# without adding any CPU flags. Also pass -ffile-prefix-map to C/C++ build scripts.
+cargo_home_dir="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home_dir="${RUSTUP_HOME:-$HOME/.rustup}"
+sep=$'\x1f'
+remap_rustflags="--remap-path-prefix=${cargo_home_dir}=/cargo"
+remap_rustflags+="${sep}--remap-path-prefix=${rustup_home_dir}=/rustup"
+remap_rustflags+="${sep}--remap-path-prefix=${REPO_ROOT}=/src"
+remap_rustflags+="${sep}--remap-path-prefix=${portable_target}=/target"
+remap_rustflags+="${sep}--remap-path-prefix=${HOME}=/home"
+export CARGO_ENCODED_RUSTFLAGS="$remap_rustflags"
+
+prefix_c_flags="-ffile-prefix-map=${cargo_home_dir}=/cargo"
+prefix_c_flags+=" -ffile-prefix-map=${REPO_ROOT}=/src"
+prefix_c_flags+=" -ffile-prefix-map=${portable_target}=/target"
+prefix_c_flags+=" -ffile-prefix-map=${HOME}=/home"
+export CFLAGS="$prefix_c_flags"
+export CXXFLAGS="$prefix_c_flags"
+
+# Never reuse objects built without the current remapping flags (including C/C++
+# build-script artifacts whose flags Cargo does not always track across cleans).
+mkdir -p "$portable_target"
+remap_stamp_file="$portable_target/.remap-stamp"
+current_remap_stamp="$(printf '%s\n%s\n%s\n' "$CARGO_ENCODED_RUSTFLAGS" "$CFLAGS" "$CXXFLAGS" | shasum -a 256 | awk '{print $1}')"
+if [[ ! -f "$remap_stamp_file" || "$(cat "$remap_stamp_file")" != "$current_remap_stamp" ]]; then
+  echo "release-desktop: clearing portable target dir to guarantee remapped objects"
+  CARGO_TARGET_DIR="$portable_target" scripts/cargo-slot.sh clean
+  mkdir -p "$portable_target"
+  printf '%s\n' "$current_remap_stamp" >"$remap_stamp_file"
+fi
+
 echo "release-desktop: building portable aarch64-apple-darwin fn64 (version $version, signing=$signing_mode)"
 # Clean only fn64-shell in the dedicated portable target dir so build.log always
-# captures a live rustc invocation for fn64-shell to verify no -Ctarget-cpu=native.
+# captures a live rustc invocation for the fn64 binary to verify no -Ctarget-cpu=native.
 CARGO_TARGET_DIR="$portable_target" \
   scripts/cargo-slot.sh clean --release --target aarch64-apple-darwin -p fn64-shell
 
@@ -151,7 +213,7 @@ if [[ "$build_rc" -ne 0 ]]; then
 fi
 
 # Assert from the build log that zero rustc invocations used -Ctarget-cpu=native
-# and that fn64-shell was actually compiled in this log.
+# and that the fn64 binary crate itself was compiled in this log.
 python3 - "$build_log" <<'PY'
 import pathlib, re, sys
 log_path = pathlib.Path(sys.argv[1])
@@ -166,21 +228,21 @@ if native_hits:
     for hit in native_hits[:10]:
         print(f"  {hit}", file=sys.stderr)
     sys.exit(1)
-shell_rustc = [
+fn64_bin_rustc = [
     line
     for line in text.splitlines()
-    if "rustc" in line and "--crate-name fn64" in line
+    if "rustc" in line and re.search(r"--crate-name\s+fn64(?:\s|$)", line)
 ]
-if not shell_rustc:
+if not fn64_bin_rustc:
     print(
-        f"release-desktop: FAIL -- no fn64 rustc invocation found in {log_path}; "
+        f"release-desktop: FAIL -- no exact '--crate-name fn64' rustc invocation found in {log_path}; "
         "cannot assert absence of -Ctarget-cpu=native",
         file=sys.stderr,
     )
     sys.exit(1)
 print(
-    f"release-desktop: verified {len(shell_rustc)} fn64 rustc invocation(s) in {log_path} "
-    "with zero -Ctarget-cpu=native flags"
+    f"release-desktop: verified {len(fn64_bin_rustc)} exact '--crate-name fn64' rustc invocation(s) "
+    f"in {log_path} with zero -Ctarget-cpu=native flags"
 )
 PY
 
@@ -190,9 +252,17 @@ if [[ ! -x "$binary" ]]; then
   exit 1
 fi
 
+# Stage fn64.app and .dmg in a hidden temp directory; only promote them into
+# $output_dir after every post-package check passes.
+stage_dir="$(mktemp -d "$output_dir/.release-stage.XXXXXX")"
+cleanup_stage() {
+  rm -rf "$stage_dir"
+}
+trap cleanup_stage EXIT
+
 pkg_args=(
   --binary "$binary"
-  --output-dir "$output_dir"
+  --output-dir "$stage_dir"
   --version "$version"
   --signing "$signing_mode"
 )
@@ -203,18 +273,15 @@ if [[ "$signing_mode" == "developer-id" ]]; then
     --notary-profile "$notary_profile"
   )
 fi
-if [[ "$force" -eq 1 ]]; then
-  pkg_args+=(--force)
-fi
 
 pkg_out="$(python3 "$REPO_ROOT/scripts/package-desktop-app.py" "${pkg_args[@]}")"
-echo "release-desktop: packaged $pkg_out"
+echo "release-desktop: staged $pkg_out"
 
-app_path="$output_dir/fn64.app"
-dmg_path="$output_dir/fn64-$version-macos-arm64.dmg"
+staged_app="$stage_dir/fn64.app"
+staged_dmg="$stage_dir/fn64-$version-macos-arm64.dmg"
 
-# Verify --print-build-info on the packaged executable inside fn64.app.
-build_info="$("$app_path/Contents/MacOS/fn64" --print-build-info)"
+# 1. Verify --print-build-info on the packaged executable inside fn64.app.
+build_info="$("$staged_app/Contents/MacOS/fn64" --print-build-info)"
 python3 - "$build_info" <<'PY'
 import json, sys
 info = json.loads(sys.argv[1])
@@ -224,12 +291,91 @@ assert "runtime-rom" in info["features"], f"expected runtime-rom feature, got {i
 print("release-desktop: build-info verified:", json.dumps(info))
 PY
 
-# Clean-IP bundle audit on fn64.app.
+# 2. Fail if builder $HOME, username-in-path, or repo root appears in ANY bundle file.
+python3 - "$staged_app" "$REPO_ROOT" <<'PY'
+import importlib.util, os, pathlib, sys
+spec = importlib.util.spec_from_file_location(
+    "package_desktop_app",
+    pathlib.Path("scripts/package-desktop-app.py"),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+bundle = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+home_dir = pathlib.Path(os.environ["HOME"])
+violations = mod.scan_bundle_for_host_paths(
+    bundle,
+    home_dir=home_dir,
+    repo_root=repo_root,
+)
+if violations:
+    print("release-desktop: FAIL -- leaked builder host paths in bundle:", file=sys.stderr)
+    for v in violations:
+        print(f"  {v}", file=sys.stderr)
+    sys.exit(1)
+print("release-desktop: host-path check PASS (0 builder home/username/repo path matches in bundle)")
+PY
+
+# 3. Clean-IP bundle audit on fn64.app.
 if [[ -n "$audit_rom" ]]; then
-  python3 "$REPO_ROOT/scripts/clean-ip-bundle-audit.py" --rom "$audit_rom" --bundle "$app_path"
+  python3 "$REPO_ROOT/scripts/clean-ip-bundle-audit.py" --content-free --bundle "$staged_app"
+  python3 "$REPO_ROOT/scripts/clean-ip-bundle-audit.py" --rom "$audit_rom" --bundle "$staged_app"
 else
-  python3 "$REPO_ROOT/scripts/clean-ip-bundle-audit.py" --content-free --bundle "$app_path"
+  python3 "$REPO_ROOT/scripts/clean-ip-bundle-audit.py" --content-free --bundle "$staged_app"
 fi
+
+# 4. Private title-denylist check on fn64.app (count only; never prints matched strings).
+python3 - "$staged_app" "$dry_run" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location(
+    "package_desktop_app",
+    pathlib.Path("scripts/package-desktop-app.py"),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+bundle = pathlib.Path(sys.argv[1])
+is_dry_run = sys.argv[2] == "1"
+present, matches = mod.scan_bundle_for_title_denylist(bundle)
+if not present:
+    if is_dry_run:
+        print(
+            "release-desktop: WARNING -- private title denylist not found; "
+            "skipping title-string check on --dry-run (real release fails closed)",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "release-desktop: FAIL -- private title denylist not found; "
+            "refusing real release without title-string verification",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+elif matches > 0:
+    if is_dry_run:
+        print(
+            f"release-desktop: WARNING -- bundle contains {matches} title-denylist string match(es) "
+            "(allowed on --dry-run; refused on a real release)",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"release-desktop: FAIL -- bundle contains {matches} title-denylist string match(es); "
+            "refusing real release",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+else:
+    print("release-desktop: title-denylist check PASS (0 matches)")
+PY
+
+# All checks passed: atomically promote staged artifacts into $output_dir.
+app_path="$output_dir/fn64.app"
+dmg_path="$output_dir/fn64-$version-macos-arm64.dmg"
+if [[ "$force" -eq 1 ]]; then
+  rm -rf "$app_path" "$dmg_path"
+fi
+mv "$staged_app" "$app_path"
+mv "$staged_dmg" "$dmg_path"
 
 echo "release-desktop: PASS"
 echo "  app:       $app_path"

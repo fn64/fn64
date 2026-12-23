@@ -11,6 +11,12 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 - `scripts/release-desktop.sh` defaults to `<build-root>/desktop-release/<version>/`.
 - [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) explicitly refuses to write into any `--output-dir` that already contains a per-game `.app` bundle (`org.fn64.game.*`).
 
+## Bundle Metadata Notes
+
+- **Minimum OS (`LSMinimumSystemVersion`: `13.0`)**: macOS 13 Ventura is the Apple silicon baseline for the current `wgpu` 30 (Metal 3), `winit` 0.30, and `objc2` stack without maintaining legacy macOS 11/12 fallbacks.
+- **URL scheme (`fn64://`)**: `CFBundleURLTypes` registers the `fn64` scheme in `Info.plist`, but deep-link handling is not wired yet — clicking an `fn64://` link currently only opens the app. Full confirmation-card and join handling lands in slice D3.
+- **Microphone / voice chat**: `NSMicrophoneUsageDescription` and the `com.apple.security.device.audio-input` hardened-runtime entitlement are intentionally omitted today because there is no microphone capture yet. Voice chat will add both when implemented.
+
 ## How to Build
 
 ### Unsigned (Ad-Hoc) Dry-Run Build
@@ -23,12 +29,15 @@ scripts/release-desktop.sh --dry-run
 
 What this does:
 
-1. Verifies the git working tree is clean.
-2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with `RUSTFLAGS` and linked-game / AOT-revision environment variables stripped so the binary is portable (no `-Ctarget-cpu=native`), content-free (`linked_title: null`), and Instant Play only (`engine_revision: null`).
-3. Asserts from `build.log` that `fn64-shell` was compiled with zero `-Ctarget-cpu=native` flags.
-4. Packages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py), ad-hoc signed with `codesign --force --sign -` so Apple silicon can execute it locally.
+1. Verifies the git working tree is clean and the output directory is safe.
+2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with linked-game / AOT-revision / native-CPU environment variables stripped, and with `CARGO_ENCODED_RUSTFLAGS` (`--remap-path-prefix`) and `CFLAGS`/`CXXFLAGS` (`-ffile-prefix-map`) remapping Cargo home, rustup home, repo root, target dir, and builder home paths.
+3. Asserts from `build.log` that the exact `--crate-name fn64` binary was compiled with zero `-Ctarget-cpu=native` flags.
+4. Stages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign -` so Apple silicon can execute it locally.
 5. Verifies `fn64.app/Contents/MacOS/fn64 --print-build-info` reports `linked_title: null`, `engine_revision: null`, and `"runtime-rom"` in `features`.
-6. Runs [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py) (`--content-free`, or `--rom <PATH>` if `--audit-rom <PATH>` is passed) and requires exit code 0.
+6. Scans every file in `fn64.app` and fails if any builder home directory, username-in-path, or repo root path leaked into the bundle.
+7. Runs [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py) (`--content-free`, enforcing an exact allowlist of bundle files plus `Contents/MacOS/fn64`, and optionally `--rom <PATH>` if `--audit-rom <PATH>` is passed) and requires exit code 0.
+8. Runs the private title-denylist string check (reusing [`scripts/lint-clean-room-names.py`](../scripts/lint-clean-room-names.py)'s loader, reporting only the match count and never any string): warns clearly on `--dry-run`, and fails closed (refuses missing denylist or non-zero matches) on a real release.
+9. Promotes `fn64.app` and the `.dmg` into `--output-dir` only after every check passes; on any failure, nothing is left in `--output-dir`.
 
 Pass `--force` to replace existing artifacts in `--output-dir`, or `--version <X.Y.Z>` to override the workspace version from [`Cargo.toml`](../Cargo.toml). There is no upload or publish step in this script.
 
@@ -73,7 +82,7 @@ Running `fn64.app` directly from the mounted read-only `.dmg` works for testing,
 
 When built with `--signing developer-id` (the default without `--dry-run`):
 
-1. `fn64.app` is signed with `--options runtime --timestamp` and a single hardened-runtime entitlement (`com.apple.security.device.audio-input = true` for voice chat; no JIT entitlement is requested).
+1. `fn64.app` is signed with `--options runtime --timestamp` (with no entitlements until voice chat adds `com.apple.security.device.audio-input`; no JIT entitlement is requested).
 2. `codesign --verify --deep --strict` validates the bundle signature.
 3. `fn64.app` is zipped with `ditto`, submitted to Apple via `xcrun notarytool submit --wait`, stapled with `xcrun stapler staple`, validated with `xcrun stapler validate`, and checked with `spctl --assess --type execute --verbose`.
 4. The `.dmg` is built from the stapled `fn64.app`, signed with the same Developer ID identity, submitted to `notarytool`, stapled, and validated.

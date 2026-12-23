@@ -20,6 +20,7 @@ Signing modes:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -38,10 +39,8 @@ DEFAULT_ICON_RGBA = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.rgba"
 DEFAULT_MIN_MACOS = "13.0"
 BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
-MICROPHONE_USAGE_DESCRIPTION = (
-    "fn64 uses the microphone for optional voice chat during multiplayer sessions."
-)
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
+PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{4,}")
 
 
 def read_workspace_version(cargo_toml: Path = REPO_ROOT / "Cargo.toml") -> str:
@@ -106,15 +105,106 @@ def build_info_plist(
         "LSApplicationCategoryType": "public.app-category.games",
         "LSMinimumSystemVersion": min_macos_version,
         "NSHighResolutionCapable": True,
-        "NSMicrophoneUsageDescription": MICROPHONE_USAGE_DESCRIPTION,
     }
 
 
 def build_entitlements() -> dict[str, object]:
-    """Return hardened-runtime entitlements (audio input only; no JIT)."""
-    return {
-        "com.apple.security.device.audio-input": True,
-    }
+    """Return hardened-runtime entitlements (none yet; voice chat will add audio-input)."""
+    return {}
+
+
+def scan_bundle_for_host_paths(
+    bundle: Path,
+    *,
+    home_dir: Path,
+    repo_root: Path,
+    username: str | None = None,
+) -> list[str]:
+    """Scan every regular file in bundle for leaked builder host paths.
+
+    Returns redacted violation descriptions (file, category, count) and NEVER
+    includes the username, home directory, or repo root value in the output.
+    """
+    bundle_root = bundle.resolve()
+    home_bytes = os.fsencode(home_dir.resolve())
+    repo_bytes = os.fsencode(repo_root.resolve())
+    user_str = username if username is not None else home_dir.resolve().name
+    user_bytes = os.fsencode(user_str) if user_str else b""
+
+    checks: list[tuple[str, re.Pattern[bytes]]] = []
+    if home_bytes:
+        checks.append(("builder home directory path", re.compile(re.escape(home_bytes))))
+    if repo_bytes and repo_bytes != home_bytes:
+        checks.append(("builder repo root path", re.compile(re.escape(repo_bytes))))
+    if user_bytes:
+        checks.append(
+            (
+                "builder username in path",
+                re.compile(
+                    rb"[/\\]" + re.escape(user_bytes) + rb"[/\\]",
+                    re.IGNORECASE,
+                ),
+            )
+        )
+
+    violations: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current = Path(dirpath)
+        for name in filenames:
+            entry = current / name
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            rel = entry.relative_to(bundle_root).as_posix()
+            blob = entry.read_bytes()
+            for label, pattern in checks:
+                count = len(pattern.findall(blob))
+                if count:
+                    violations.append(f"{rel}: {count} {label} match(es)")
+    return violations
+
+
+def _load_clean_room_names_module():
+    mod_path = Path(__file__).with_name("lint-clean-room-names.py")
+    spec = importlib.util.spec_from_file_location("lint_clean_room_names", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load {mod_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def scan_bundle_for_title_denylist(
+    bundle: Path,
+    *,
+    denylist_path: Path | None = None,
+) -> tuple[bool, int]:
+    """Count private title-denylist matches across all files in bundle.
+
+    Reuses scripts/lint-clean-room-names.py's denylist loader. Returns
+    (denylist_present, total_match_count) and NEVER returns or logs matched strings.
+    """
+    lint_mod = _load_clean_room_names_module()
+    path = denylist_path if denylist_path is not None else lint_mod.DEFAULT_DENYLIST
+    if not path.is_file():
+        return (False, 0)
+    denylist = lint_mod.load_denylist(path)
+    bundle_root = bundle.resolve()
+    total_matches = 0
+    for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current = Path(dirpath)
+        for name in filenames:
+            entry = current / name
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            blob = entry.read_bytes()
+            for run in PRINTABLE_ASCII_RUN_RE.findall(blob):
+                text = run.decode("ascii", errors="ignore")
+                total_matches += denylist.count(text)
+    return (True, total_matches)
 
 
 def validate_signing_args(
@@ -299,24 +389,21 @@ def sign_and_notarize_bundle(
     notary_profile: str,
     work: Path,
 ) -> None:
-    entitlements_path = work / "entitlements.plist"
-    with entitlements_path.open("wb") as fh:
-        plistlib.dump(build_entitlements(), fh)
-    subprocess.run(
-        [
-            "codesign",
-            "--force",
-            "--options",
-            "runtime",
-            "--timestamp",
-            "--entitlements",
-            str(entitlements_path),
-            "--sign",
-            sign_identity,
-            str(bundle),
-        ],
-        check=True,
-    )
+    entitlements = build_entitlements()
+    codesign_cmd = [
+        "codesign",
+        "--force",
+        "--options",
+        "runtime",
+        "--timestamp",
+    ]
+    if entitlements:
+        entitlements_path = work / "entitlements.plist"
+        with entitlements_path.open("wb") as fh:
+            plistlib.dump(entitlements, fh)
+        codesign_cmd.extend(["--entitlements", str(entitlements_path)])
+    codesign_cmd.extend(["--sign", sign_identity, str(bundle)])
+    subprocess.run(codesign_cmd, check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
     notary_zip = work / "fn64-notarize.zip"
     subprocess.run(
