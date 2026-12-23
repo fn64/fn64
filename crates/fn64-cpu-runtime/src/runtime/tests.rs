@@ -1491,6 +1491,38 @@ fn guest_write_tokens_change_only_for_intersecting_pages_and_new_sessions() {
 }
 
 #[test]
+fn guest_write_epoch_keeps_advancing_past_u32_max() {
+    let previous = super::set_guest_write_boundary_observer(None);
+    super::host::seed_guest_write_epoch(u64::from(u32::MAX) - 1);
+    let mut memory = vec![0u8; super::RDRAM_LEN];
+    let mut mem = super::Rdram::new(&mut memory);
+    let untouched = super::guest_write_token(0x9000, 4);
+    let mut last_epoch = super::guest_write_epoch();
+    let mut last_token = super::guest_write_token(0x5000, 4);
+    for step in 0..4 {
+        if step % 2 == 0 {
+            mem.store_w(0xffff_ffff_8000_5000, step);
+        } else {
+            super::notify_sp_dma_write(0x4ffc, 8);
+        }
+        let (epoch, token) = (
+            super::guest_write_epoch(),
+            super::guest_write_token(0x5000, 4),
+        );
+        assert_eq!(epoch, last_epoch + 1, "write {step}");
+        assert_eq!(token, epoch, "write {step}");
+        assert_ne!(token, last_token, "write {step}");
+        (last_epoch, last_token) = (epoch, token);
+    }
+    assert!(last_epoch > u64::from(u32::MAX));
+    assert_eq!(super::guest_write_token(0x9000, 4), untouched);
+
+    super::set_guest_write_boundary_observer(previous);
+    assert_ne!(super::guest_write_token(0x9000, 4), untouched);
+    assert!(super::guest_write_epoch() > last_epoch);
+}
+
+#[test]
 fn rn_finite_fast_selection_matches_complete_instruction_state() {
     #[derive(Clone, Copy)]
     enum Op {

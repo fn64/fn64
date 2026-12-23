@@ -315,63 +315,64 @@ pub const FUNCTION_ENTRY_OBSERVATION_SCHEMA: FunctionEntryObservationSchema =
 /// instruction executes.
 pub type FunctionEntryObserver = fn(TranslatedFunctionIdentity);
 
+const RDRAM_PAGES: usize = RDRAM_LEN / 4096;
+
+/// Per-thread guest-write tracking. Every cell is const-initialized, so the
+/// store path pays one thread-local lookup and no lazy-init or borrow check.
+///
+/// `epoch` advances on every declared write and every observer replacement and
+/// is never reset, so an epoch value names one instant of the thread's life.
+/// At one write per nanosecond a `u64` lasts 584 years.
 struct GuestWriteState {
-    write_observer: Option<WriteObserver>,
-    boundary_observer: Option<GuestWriteBoundaryObserver>,
-    session: u32,
-    epoch: u32,
-    external_writers: u64,
-    page_epochs: Box<[u32; RDRAM_LEN / 4096]>,
+    write_observer: std::cell::Cell<Option<WriteObserver>>,
+    boundary_observer: std::cell::Cell<Option<GuestWriteBoundaryObserver>>,
+    epoch: std::cell::Cell<u64>,
+    external_writers: std::cell::Cell<u64>,
+    page_epochs: [std::cell::Cell<u64>; RDRAM_PAGES],
 }
 
 impl GuestWriteState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            write_observer: None,
-            boundary_observer: None,
-            session: 0,
-            epoch: 0,
-            external_writers: 0,
-            page_epochs: vec![0u32; RDRAM_LEN / 4096]
-                .into_boxed_slice()
-                .try_into()
-                .expect("RDRAM page epoch table length"),
+            write_observer: std::cell::Cell::new(None),
+            boundary_observer: std::cell::Cell::new(None),
+            epoch: std::cell::Cell::new(0),
+            external_writers: std::cell::Cell::new(0),
+            page_epochs: [const { std::cell::Cell::new(0) }; RDRAM_PAGES],
         }
     }
 
     #[inline]
-    fn mark_single_page(&mut self, offset: u32) {
-        let next = self
-            .epoch
-            .checked_add(1)
-            .expect("guest-write epoch overflow");
-        self.epoch = next;
-        let page = (offset as usize) >> 12;
-        if let Some(slot) = self.page_epochs.get_mut(page) {
-            *slot = next;
+    fn advance_epoch(&self) -> u64 {
+        let next = self.epoch.get() + 1;
+        self.epoch.set(next);
+        next
+    }
+
+    #[inline]
+    fn mark_single_page(&self, offset: u32) {
+        let next = self.advance_epoch();
+        if let Some(slot) = self.page_epochs.get((offset as usize) >> 12) {
+            slot.set(next);
         }
     }
 
     #[inline]
-    fn mark_pages(&mut self, offset: u32, len: u32) {
-        let next = self
-            .epoch
-            .checked_add(1)
-            .expect("guest-write epoch overflow");
-        self.epoch = next;
+    fn mark_pages(&self, offset: u32, len: u32) {
+        let next = self.advance_epoch();
         let start = (offset as usize) >> 12;
         let end = (offset as usize)
             .saturating_add(len as usize)
             .saturating_sub(1)
             >> 12;
         if start == end {
-            if let Some(slot) = self.page_epochs.get_mut(start) {
-                *slot = next;
+            if let Some(slot) = self.page_epochs.get(start) {
+                slot.set(next);
             }
         } else {
             let last = end.min(self.page_epochs.len() - 1);
-            for slot in &mut self.page_epochs[start..=last] {
-                *slot = next;
+            for slot in &self.page_epochs[start..=last] {
+                slot.set(next);
             }
         }
     }
@@ -422,8 +423,7 @@ thread_local! {
     static FUNCTION_ENTRY_OBSERVER: std::cell::Cell<Option<FunctionEntryObserver>> = const {
         std::cell::Cell::new(None)
     };
-    static GUEST_WRITE_STATE: std::cell::RefCell<GuestWriteState> =
-        std::cell::RefCell::new(GuestWriteState::new());
+    static GUEST_WRITE_STATE: GuestWriteState = const { GuestWriteState::new() };
 }
 
 /// Install (or clear) the current thread's host-function resolver, returning
@@ -609,7 +609,7 @@ pub fn without_mmio_stall_charges<R>(host_work: impl FnOnce() -> R) -> R {
 }
 
 pub fn set_write_observer(observer: Option<WriteObserver>) -> Option<WriteObserver> {
-    GUEST_WRITE_STATE.with(|state| std::mem::replace(&mut state.borrow_mut().write_observer, observer))
+    GUEST_WRITE_STATE.with(|state| state.write_observer.replace(observer))
 }
 
 /// Install (or clear) the current thread's checked arbitrary-PC data-load
@@ -627,19 +627,16 @@ pub fn set_guest_write_boundary_observer(
 ) -> Option<GuestWriteBoundaryObserver> {
     clear_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
     GUEST_WRITE_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.session = state
-            .session
-            .checked_add(1)
-            .expect("guest-write session overflow");
-        state.epoch = 0;
-        state.page_epochs.fill(0);
-        std::mem::replace(&mut state.boundary_observer, observer)
+        let session_start = state.advance_epoch();
+        for slot in &state.page_epochs {
+            slot.set(session_start);
+        }
+        state.boundary_observer.replace(observer)
     })
 }
 
-/// Session-qualified last-write token for a physical RDRAM range. It moves only
-/// for declared writes, so it cannot by itself prove the bytes unchanged; see
+/// Last-write token for a physical RDRAM range. It moves only for declared
+/// writes and observer replacement, and never repeats a value, so it cannot by itself prove the bytes unchanged; see
 /// [`note_external_rdram_writer`].
 pub fn guest_write_token(offset: u32, len: u32) -> u64 {
     assert!(len > 0, "guest-write token range must be nonempty");
@@ -650,17 +647,15 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
         .expect("guest-write token range overflow")
         / 4096;
     GUEST_WRITE_STATE.with(|state| {
-        let state = state.borrow();
         assert!(
             end < state.page_epochs.len(),
             "guest-write token range exceeds RDRAM"
         );
-        let page_epoch = state.page_epochs[start..=end]
+        state.page_epochs[start..=end]
             .iter()
-            .copied()
+            .map(std::cell::Cell::get)
             .max()
-            .unwrap_or(0);
-        (u64::from(state.session) << 32) | u64::from(page_epoch)
+            .unwrap_or(0)
     })
 }
 
@@ -675,8 +670,7 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CodePageStamp {
     view: RdramViewId,
-    session: u32,
-    page_epoch: u32,
+    page_epoch: u64,
     external_writers: u64,
 }
 
@@ -689,18 +683,21 @@ pub(crate) struct CodePageStamp {
 /// observer and leaves [`guest_write_token`] and [`guest_write_epoch`] alone.
 #[inline]
 pub fn note_external_rdram_writer() {
-    GUEST_WRITE_STATE.with(|state| state.borrow_mut().external_writers += 1);
+    GUEST_WRITE_STATE.with(|state| state.external_writers.set(state.external_writers.get() + 1));
 }
 
-/// Session-qualified global guest-write epoch across all of RDRAM. Changes on
-/// every guest write through [`Rdram`] or write-observer reset; callers can
+/// Global guest-write epoch across all of RDRAM. Advances on every guest write
+/// through [`Rdram`] and every boundary-observer replacement; callers can
 /// sample it across a non-unsafe dynamic turn to detect write-free turns in O(1).
 #[inline]
 pub fn guest_write_epoch() -> u64 {
-    GUEST_WRITE_STATE.with(|state| {
-        let state = state.borrow();
-        (u64::from(state.session) << 32) | u64::from(state.epoch)
-    })
+    GUEST_WRITE_STATE.with(|state| state.epoch.get())
+}
+
+/// Place this thread's epoch where a long run would have left it.
+#[cfg(test)]
+pub(crate) fn seed_guest_write_epoch(epoch: u64) {
+    GUEST_WRITE_STATE.with(|state| state.epoch.set(epoch));
 }
 
 /// Consume one post-store executable invalidation request.
@@ -933,9 +930,8 @@ fn dispatch_write_observers(
 #[inline]
 fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
     let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
-        let mut state = state.borrow_mut();
         state.mark_single_page(offset);
-        (state.write_observer, state.boundary_observer)
+        (state.write_observer.get(), state.boundary_observer.get())
     });
     if write_observer.is_some() || boundary_observer.is_some() {
         dispatch_write_observers(
@@ -956,9 +952,8 @@ fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
 fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) {
     if len != 0 {
         let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
-            let mut state = state.borrow_mut();
             state.mark_pages(offset, len);
-            (state.write_observer, state.boundary_observer)
+            (state.write_observer.get(), state.boundary_observer.get())
         });
         if matches!(
             channel,
@@ -1018,9 +1013,8 @@ pub fn notify_bootstrap_or_import_write(offset: u32, len: u32) {
 #[inline]
 fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
     let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
-        let mut state = state.borrow_mut();
         state.mark_single_page(logical_offset);
-        (state.write_observer, state.boundary_observer)
+        (state.write_observer.get(), state.boundary_observer.get())
     });
     if write_observer.is_some() || boundary_observer.is_some() {
         dispatch_write_observers(
@@ -1084,12 +1078,10 @@ impl<'a> Rdram<'a> {
     #[inline]
     pub(crate) fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
         GUEST_WRITE_STATE.with(|state| {
-            let state = state.borrow();
             Some(CodePageStamp {
                 view: self.id,
-                session: state.session,
-                page_epoch: *state.page_epochs.get(physical as usize >> 12)?,
-                external_writers: state.external_writers,
+                page_epoch: state.page_epochs.get(physical as usize >> 12)?.get(),
+                external_writers: state.external_writers.get(),
             })
         })
     }
