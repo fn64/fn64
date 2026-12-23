@@ -315,6 +315,8 @@ jobs:
       - run: python3 scripts/clean-ip-bundle-audit.py --self-test
       # local-gate: light
       - run: python3 scripts/fn64-pack.py --self-test
+      # local-gate: light
+      - run: python3 scripts/package-windows-portable.py --self-test
       # Mechanizes deny.toml's license/advisory policy (task 1.5).
       # `cargo deny check` is green: crossbeam-epoch bumped to 0.9.21
       # (clears RUSTSEC-2026-0204), RUSTSEC-2026-0194/-0195 (quick-xml,

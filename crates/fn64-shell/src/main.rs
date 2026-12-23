@@ -71,6 +71,10 @@
 //! cargo run -p fn64-shell
 //! ```
 
+// A console window behind the game is for debug builds only. The console a
+// release build is started from still gets its output: `windows_console`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // Every module below carrying #[allow(dead_code)] (app_identity,
 // device_timing_trace, frame_trip, framebuffer, gamepad, input_map, overlay,
 // presentation_trace, pump_census, screenshot, stack, timing, video_config,
@@ -189,6 +193,9 @@ mod rich_presence;
 mod rom_drop;
 #[allow(dead_code)]
 mod rom_linker;
+/// The platform's own ROM file dialog.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod rom_picker;
 /// Recent and discovered ROMs for the home view.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_shelf;
@@ -213,6 +220,13 @@ mod title;
 mod trip_report;
 #[allow(dead_code)]
 mod video_config;
+/// Terminal output from a build that has no console of its own.
+#[cfg(windows)]
+mod windows_console;
+/// The executable's icon and version details; `build.rs` is the real user.
+#[cfg(test)]
+#[path = "../windows_resource.rs"]
+mod windows_resource;
 #[allow(dead_code)]
 mod zoom_fill;
 
@@ -230,6 +244,8 @@ fn hold_test_forks() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 fn launch_knobs() -> Option<cli::Knobs> {
+    #[cfg(windows)]
+    windows_console::attach_to_parent();
     let knobs = cli::Knobs::from_process();
     if knobs.netplay.is_some() {
         if let Err(conflict) = knobs.check_launch_mode() {

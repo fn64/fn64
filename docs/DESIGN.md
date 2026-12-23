@@ -361,12 +361,26 @@ Measurements live in the
   (3) process-wide `atexit` diagnostic
   counters (`render_join_census`, `dpc_copy_census`, `session_phase_census`,
   `mprotect_census`), `write_barrier::STATE.poisoned` (latched fail-closed if
-  an unaccounted fault ever poisoned the process-wide signal handler), and
+  an unaccounted fault ever poisoned the process-wide signal handler, or
+  Windows ever refused a `GetWriteWatch`), and
   `fn64_cpu_runtime`'s optional `diagnostic-targeted-checkpoint` TLS remain
   process-scoped; and (4) process-wide OS/renderer pools outside
   `fn64-abi`/`fn64-runtime` (such as macOS Metal/GCD workqueues once a GPU
   device is created or `fn64-render-wgpu`'s lazy `band_pool`) stay
   process-scoped.
+
+**Write barrier per host.** `crates/fn64-abi/src/write_barrier.rs` tells the
+executable-mutation guard which pages were written since the last boundary, so
+it compares those and not the whole watched region. macOS write-protects the
+region and records faults. Windows allocates RDRAM with `MEM_WRITE_WATCH` and
+reads and resets the kernel's own record with one `GetWriteWatch` per watched
+span (`write_barrier/write_watch.rs`; Microsoft's `VirtualAlloc`,
+`GetWriteWatch` and `ResetWriteWatch` references). Other hosts, and
+`FN64_MPROTECT_BARRIER=0` anywhere, scan the whole region. Both barriers report
+a superset of the changed bytes, in whole pages clipped to the watched ranges,
+and both fall back to the scan on overflow or refusal. The Windows one makes
+its kernel call at every boundary, where macOS makes none for a clean one; no
+Windows timing has been measured.
 
 **Executable write tracking.** The ABI keeps each thread's registered
 physical ranges in publication order. A separate index sorts starts and
@@ -1002,7 +1016,8 @@ steps the guest until its clock crosses a VI interrupt
 (`pump_guest_kernel_field`) instead of jumping to the edge and draining. With
 no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
 view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
-`roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS),
+`roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
+Windows, `rom_picker.rs`),
 and drag and drop. ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
@@ -1017,7 +1032,8 @@ and a file of another device's size is refused.
 **Local native builds.** On this lane `crates/fn64-shell/src/aot_manager.rs`
 compiles a ROM on the user's machine and `--rom` prefers the result, whether it
 comes from the command line, the shelf, a drop or a restart (`--no-native`
-skips it once). The builder is the field builder, `fn64-discover
+skips it once). Windows has no such lane yet and always runs the dynamic
+engine. The builder is the field builder, `fn64-discover
 build-aot-probe --host shell` ([FAST-LOOP](FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)):
 the driver it links calls `run_native` in the shell itself, built as a library
 by `crates/fn64-shell/play/Cargo.toml`, so a native game is the ordinary shell

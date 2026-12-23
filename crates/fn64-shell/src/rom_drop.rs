@@ -28,6 +28,7 @@ use crate::aot_manager::{AotManager, Phase};
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
+use crate::rom_picker;
 use crate::rom_shelf::ShelfRom;
 
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
@@ -55,27 +56,6 @@ enum Wake {
     Picked(Result<Option<PathBuf>, String>),
     /// A native build moved on.
     NativePhase,
-}
-
-/// The platform's own file dialog, run off the event loop.
-fn pick_rom() -> Result<Option<PathBuf>, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("No file dialog on this platform: drop a ROM on the window.".to_owned());
-    }
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "POSIX path of (choose file with prompt \"Choose a Nintendo 64 ROM\")",
-        ])
-        .output()
-        .map_err(|error| format!("cannot open the file dialog: {error}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let path = String::from_utf8(output.stdout)
-        .map_err(|_| "the chosen path is not UTF-8: drop the file instead".to_owned())?;
-    let path = path.trim_end_matches('\n');
-    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
 struct RomDropApp {
@@ -190,10 +170,11 @@ impl RomDropApp {
             return;
         }
         let proxy = self.proxy.clone();
+        let owner = rom_picker::Owner::of(self.window.as_deref());
         let spawned = std::thread::Builder::new()
             .name("fn64-rom-pick".into())
             .spawn(move || {
-                let _ = proxy.send_event(Wake::Picked(pick_rom()));
+                let _ = proxy.send_event(Wake::Picked(rom_picker::pick_rom(owner)));
             });
         match spawned {
             Ok(_) => self.picking = true,

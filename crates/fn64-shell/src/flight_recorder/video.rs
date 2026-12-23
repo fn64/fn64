@@ -1973,7 +1973,14 @@ pub fn encode_timeline_with_ffmpeg(
         &out_tmp,
     );
 
-    let mut child = Command::new(&config.ffmpeg_bin)
+    let mut command = Command::new(&config.ffmpeg_bin);
+    #[cfg(windows)]
+    {
+        // Or a windowed build pops up a console for as long as ffmpeg runs.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

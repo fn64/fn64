@@ -2673,8 +2673,8 @@ fn assert_barrier_recorded_the_write() {
 /// empty window and accepts the unabsorbed byte.
 #[test]
 #[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs the macOS mmap/sigaction barrier"
+    not(any(target_os = "macos", windows)),
+    ignore = "needs an MMU barrier host"
 )]
 fn a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile() {
     let page = crate::write_barrier::page_size();
@@ -2704,8 +2704,8 @@ fn a_caught_reconcile_mismatch_still_traps_at_the_next_reconcile() {
 /// and `commit_changed` panicked before adopting it.
 #[test]
 #[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs the macOS mmap/sigaction barrier"
+    not(any(target_os = "macos", windows)),
+    ignore = "needs an MMU barrier host"
 )]
 fn a_caught_undeclared_commit_still_reports_the_byte_at_the_next_boundary() {
     let page = crate::write_barrier::page_size();

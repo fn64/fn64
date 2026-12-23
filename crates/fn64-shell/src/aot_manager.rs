@@ -517,7 +517,11 @@ impl AotManager {
     /// `notify` runs on a worker thread whenever a phase changes.
     pub fn new(paths: &ProfilePaths, notify: impl Fn() + Send + Sync + 'static) -> Self {
         let revision = engine_revision().unwrap_or_default();
-        let engine = if revision.is_empty() {
+        let engine = if !cfg!(unix) {
+            // The builder runs under `nice` in a process group of its own, and
+            // links with a toolchain this system does not come with.
+            Err("this system plays games on the instant engine only".to_owned())
+        } else if revision.is_empty() {
             Err("this build has no native engine: run scripts/install-desktop-app.sh".to_owned())
         } else {
             Engine::open(&paths.aot_engine_dir(), revision)

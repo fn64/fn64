@@ -55,6 +55,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "../fn64-boot-harness/build_support.rs"]
 mod build_support;
+#[path = "windows_resource.rs"]
+mod windows_resource;
 
 type ColdLookup = fn(&[u8], &str, &[u8], &str) -> String;
 
@@ -167,6 +169,7 @@ pub fn build(cold: Option<ColdLookup>) {
         // `cargo build --workspace` in a content-free checkout sees. The
         // `runtime-rom` feature boots a user's ROM through `fn64-session`.
         emit_unlinked_title_manifest(&out_dir);
+        emit_windows_resource(&out_dir);
         if env::var_os("CARGO_FEATURE_RUNTIME_ROM").is_some() {
             println!("cargo:rustc-cfg=fn64_runtime_rom");
         } else {
@@ -272,6 +275,27 @@ pub fn build(cold: Option<ColdLookup>) {
         bridge_dir.join("include/fn64_mmio_proxy.h").display()
     );
     println!("cargo:rerun-if-changed={}", recompiled_dir.display());
+}
+
+/// Give the content-free `fn64.exe` its icon and version details. The other
+/// manifests sharing this script build a library or a private game.
+fn emit_windows_resource(out_dir: &Path) {
+    let is = |name: &str, value: &str| env::var(name).as_deref() == Ok(value);
+    if !is("CARGO_PKG_NAME", "fn64-shell")
+        || !is("CARGO_CFG_TARGET_OS", "windows")
+        || !is("CARGO_CFG_TARGET_ENV", "msvc")
+    {
+        return;
+    }
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets this"));
+    let icon = manifest_dir.join("assets/fn64-app-icon.rgba");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    let version = env::var("CARGO_PKG_VERSION").expect("Cargo sets this");
+    let resource = out_dir.join("fn64.res");
+    let icon = std::fs::read(&icon).expect("read the app icon");
+    std::fs::write(&resource, windows_resource::compile(&icon, &version))
+        .expect("write the Windows resource file");
+    println!("cargo:rustc-link-arg-bins={}", resource.display());
 }
 
 fn stage_assisted_lookup(out_dir: &Path) {

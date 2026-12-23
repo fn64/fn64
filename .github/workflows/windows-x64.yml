@@ -1,0 +1,79 @@
+# Builds, tests and packages the desktop app for Windows x64: the one Windows
+# workflow on GitHub (docs/CI.md, "Windows CI"). It runs by hand or for a version
+# tag, never on a push to a branch.
+#   package  the portable zip a playtester unzips and runs.
+#   test     the suites of the crates the app is made of, then the write barrier
+#            again with the kernel's write tracking switched on.
+# The jobs are independent, so a failing test still leaves a zip to try. Treat a
+# zip from a run whose `test` job is red as unproven.
+name: Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+  # Link the C runtime in: a clean Windows does not have it.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-windows-x64
+          shared-key: package
+      - run: cargo build --locked --release -p fn64-shell --bin fn64
+      - name: Zip it
+        run: |
+          version="$(date -u +%Y%m%d)-${GITHUB_SHA::9}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          python scripts/package-windows-portable.py --exe target/x86_64-pc-windows-msvc/release/fn64.exe \
+            --version "$version" --revision "$GITHUB_SHA" --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-windows-x64
+          shared-key: test
+      - run: cargo test --locked --no-fail-fast -p fn64-abi -p fn64-runtime -p fn64-session -p fn64-shell -p fn64-ui -p fn64-app -p fn64-audio -p fn64-rom-intake
+      # One thread: the barrier under test is one per process.
+      - name: Write barrier over the kernel's write tracking
+        if: ${{ !cancelled() }}
+        env:
+          FN64_MPROTECT_BARRIER: "1"
+        run: cargo test --locked -p fn64-abi --features recomp-rs --lib -- --test-threads=1 write_barrier mutation_state live_program_b
+      - name: Write barrier at a player's defaults
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fn64-abi --features recomp-rs --test write_barrier_host

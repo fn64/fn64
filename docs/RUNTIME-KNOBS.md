@@ -70,7 +70,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-abi | `FN64_HEAP_RDRAM` | `crates/fn64-abi/src/write_barrier.rs` | 2 | unknown | diagnostic | Write-barrier heap/rdram range diagnostic control. |
 | fn64-abi | `FN64_HEARTBEAT` | `crates/fn64-abi/src/host.rs` | 3 | runtime | diagnostic | Host heartbeat/liveness logging interval. |
 | fn64-abi | `FN64_MIRROR_RECONCILE_CENSUS` | `crates/fn64-abi/src/recompiled/live_program.rs` | 2 | runtime | diagnostic | Census of live-program mirror reconciliation events. |
-| fn64-abi | `FN64_MPROTECT_BARRIER` | `crates/fn64-abi/src/write_barrier.rs` | 11 | runtime | diagnostic | Controls the mprotect write-barrier mechanism (on by default in play mode; set to 0/false/off/empty to force full memcmp scan). |
+| fn64-abi | `FN64_MPROTECT_BARRIER` | `crates/fn64-abi/src/write_barrier.rs` | 11 | runtime | diagnostic | Controls the MMU write barrier, mprotect on macOS and GetWriteWatch on Windows (on by default there in play mode; set to 0/false/off/empty to force full memcmp scan). |
 | fn64-abi | `FN64_MPROTECT_BARRIER_STATS` | `crates/fn64-abi/src/frame_census/mod.rs` | 5 | unknown | diagnostic | Enables mprotect-barrier statistics counting. |
 | fn64-abi | `FN64_MPROTECT_BARRIER_SYSCALLS` | `crates/fn64-abi/src/write_barrier.rs` | 1 | unknown | diagnostic | Counts mprotect-barrier syscalls for measurement, guarding against unverified-inference regressions. |
 | fn64-abi | `FN64_MPROTECT_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of mprotect-barrier snapshot activity. |

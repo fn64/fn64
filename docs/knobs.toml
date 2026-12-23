@@ -195,7 +195,7 @@ note = "Census of live-program mirror reconciliation events."
 
 [FN64_MPROTECT_BARRIER]
 class = "diagnostic"
-note = "Controls the mprotect write-barrier mechanism (on by default in play mode; set to 0/false/off/empty to force full memcmp scan)."
+note = "Controls the MMU write barrier, mprotect on macOS and GetWriteWatch on Windows (on by default there in play mode; set to 0/false/off/empty to force full memcmp scan)."
 
 [FN64_MPROTECT_BARRIER_STATS]
 class = "diagnostic"

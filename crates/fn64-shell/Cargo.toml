@@ -96,6 +96,11 @@ dirs = "5"
 # and execv (relaunch.rs). Already in the workspace lock graph via fn64-abi.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# The ROM file dialog (rom_picker.rs). The version wgpu, cpal and gilrs already
+# build.
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell_Common"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # winit has no macOS window-icon operation; AppKit owns the process-wide Dock
 # icon. These are the same objc2 versions/features winit 0.30 already builds.

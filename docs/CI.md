@@ -2,7 +2,7 @@
 
 fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
 `ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, and on
-Windows only in the local Studio VM (see below).
+Windows only by hand or for a version tag (see "Windows CI").
 fn64 lands from local branches (`scripts/land.sh`); GitHub CI is the post-push signal on `main`
 and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 
@@ -17,6 +17,7 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `scheduled-main.yml` | same as the two rows above | `ci.yml` and `portable-tests.yml` on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
+| `windows-x64.yml` | Windows, by dispatch or `v*` tag only | the desktop app's crates tested on Windows x64, and the portable zip (see "Windows CI") |
 
 ## Scheduled main CI
 
@@ -73,9 +74,18 @@ build-script crates).
 
 ## Windows CI
 
-Windows CI paused (Jeremy 2026-12-14); Windows runs only in the local Studio VM until ready, then re-enabled on the fn64-studio-win runner.
+Windows CI paused (Jeremy 2026-12-14): nothing builds on Windows on a branch push or nightly until it is re-enabled on the fn64-studio-win runner.
 
-No workflow builds anything on a GitHub-hosted Windows runner, on push, nightly, or by dispatch.
+The exception is `windows-x64.yml`, which runs only when someone dispatches it or pushes a `v*` tag.
+Its `package` job builds `fn64.exe` for `x86_64-pc-windows-msvc` with the C runtime linked in, checks
+it and uploads `fn64-<version>-windows-x64.zip` (`scripts/package-windows-portable.py`). Its `test` job runs the
+test suites of the crates the app is made of, then the write-barrier tests against the kernel's
+write tracking. The jobs are independent, so a zip can come from a run whose tests failed. The zip is
+unsigned and has no third-party license notices yet, so it is for playtesting, not for publishing.
+`aarch64-pc-windows-msvc` is not built: `corosensei` 0.3.4 has no backend for it.
+
+`cargo xwin build --target x86_64-pc-windows-msvc -p fn64-shell` links the same executable on macOS or Linux, and
+`cargo xwin test --no-run` links the test binaries. Neither runs them.
 
 The Windows lanes did not go anywhere. `feature-lanes.json` lists them under `paused_oses`
 (`oses` is what runs on push); the matrix never emits them, but the coverage lint still checks both

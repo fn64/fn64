@@ -767,8 +767,8 @@ fn seed_recomp_teardown_rdram(rdram: &mut [u8]) {
 
 #[test]
 #[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs the macOS mmap/sigaction barrier"
+    not(any(target_os = "macos", windows)),
+    ignore = "needs an MMU barrier host"
 )]
 fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest() {
     const CHILD_COMPLETE: &str = "recomp-rs teardown and reboot verified";
