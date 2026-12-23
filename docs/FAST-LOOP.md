@@ -42,6 +42,13 @@ FN64_RECOMPILE_REPORT="$run_dir/receipt.json" \
 nice -n 10 scripts/pipeline-slot.sh -- "$gate_bin" gate-rom-recompile
 ```
 
+The default gate build sets `CARGO_PROFILE_RELEASE_LTO=off` so the separate
+Stage A driver can link native runtime objects. Cargo fingerprints the profile
+and shard keys hash the runtime archives. The K10 and desktop shell builds
+keep their own profiles. If linking fails, the gate saves raw stderr beside
+`FN64_RECOMPILE_REPORT` as `<report>.link.<pid>.log`. Keep this file private.
+Without a report path the gate prints the full diagnostic.
+
 The Stage A gate counts [static trap stubs](DISCOVER-PLAN.md#transfers-into-memory-that-holds-no-code)
 separately. Its headline and `unsupported_destinations` count blocking
 targets only. The closure scoreboard includes the stubs.

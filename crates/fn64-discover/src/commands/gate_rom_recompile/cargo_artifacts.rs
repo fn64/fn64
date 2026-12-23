@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::commands::build_aot_probe::Host;
 
-const BUILD_HINT: &str = "capture the gate's build with cargo build --locked -p fn64-discover --bin fn64-discover --release --message-format=json > artifacts.jsonl and set FN64_CARGO_ARTIFACTS to that file";
+const BUILD_HINT: &str = "capture the gate's build with scripts/build-aot-gate.sh > artifacts.jsonl and set FN64_CARGO_ARTIFACTS to that file";
 
 #[derive(Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]

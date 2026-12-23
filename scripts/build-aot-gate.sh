@@ -70,6 +70,10 @@ fi
 if [[ $manifest != Cargo.toml ]]; then
   # Use one runtime for every field preset, including final cross-crate ThinLTO.
   flags="$flags"$'\x1f''-Cembed-bitcode=yes'
+else
+  # Stage A links these rlibs with a separate non-LTO rustc driver. Cargo's
+  # release ThinLTO otherwise leaves only LLVM bitcode for the system linker.
+  export CARGO_PROFILE_RELEASE_LTO=off
 fi
 # Only this controlled non-PGO build can participate in field executable reuse.
 export FN64_AOT_CACHE_REVISION=

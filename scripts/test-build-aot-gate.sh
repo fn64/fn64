@@ -35,6 +35,9 @@ version = "0.0.0"
 edition = "2021"
 [dependencies]
 fn64-cpu-runtime = { path = "runtime" }
+[profile.release]
+lto = "thin"
+codegen-units = 1
 TOML
   cat > "$root/runtime/Cargo.toml" <<'TOML'
 [package]
@@ -49,7 +52,7 @@ fn main() {
     std::fs::write(out.join("source.rs"), "pub fn source() -> &'static str { file!() }").unwrap();
 }
 RS
-  echo "pub fn checkout() -> &'static str { file!() }" > "$root/runtime/src/location.rs"
+  echo "#[inline(never)] pub fn checkout() -> &'static str { file!() }" > "$root/runtime/src/location.rs"
   cat > "$root/runtime/src/lib.rs" <<'RS'
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/location.rs"));
 include!(concat!(env!("OUT_DIR"), "/source.rs"));
@@ -74,6 +77,17 @@ messages = [json.loads(line) for line in Path("messages.jsonl").read_text().spli
 assert messages[-1]["reason"] == "build-finished" and messages[-1]["success"]
 archive, = (Path(f) for m in messages if m.get("target", {}).get("name") == "fn64_cpu_runtime"
             for f in m["filenames"] if f.endswith(".rlib"))
+# Cargo can link its own binary with LTO even when the standalone gate
+# driver cannot use the same release archive. Force a non-inlined call.
+import subprocess
+Path("generated_runner.rs").write_text(
+    'fn main() { assert!(fn64_cpu_runtime::checkout().ends_with("location.rs")); }'
+)
+subprocess.run(["rustc", "--edition=2021", "-C", "opt-level=1", "-C", "debuginfo=0",
+                "-C", "codegen-units=4", "--extern", f"fn64_cpu_runtime={archive}",
+                "-L", f"dependency={archive.parent}", "generated_runner.rs", "-o", "generated_runner"],
+               check=True)
+subprocess.run(["./generated_runner"], check=True)
 data = archive.read_bytes()
 assert b"/fn64/target/" in data and b"/fn64/runtime/src/location.rs" in data
 Path("digest").write_text(hashlib.sha256(data).hexdigest())

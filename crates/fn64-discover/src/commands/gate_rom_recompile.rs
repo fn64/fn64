@@ -2272,17 +2272,35 @@ fn link_driver(
         .output()
         .map_err(|error| format!("invoking rustc on the generated runner: {error}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "generated runner failed to compile: {}",
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .replace('\n', " | ")
-                .chars()
-                .take(2000)
-                .collect::<String>()
-        ));
+        let report = std::env::var_os("FN64_RECOMPILE_REPORT").map(PathBuf::from);
+        return Err(link_failure(report.as_deref(), &output.stderr));
     }
     Ok(binary)
+}
+
+fn link_failure(report: Option<&Path>, stderr: &[u8]) -> String {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    let prefix = "generated runner failed to compile";
+    let Some(report) = report else {
+        return format!("{prefix}: {diagnostic}");
+    };
+    let log = report.with_added_extension(format!("link.{}.log", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write as _;
+    if let Err(error) = options
+        .open(&log)
+        .and_then(|mut file| file.write_all(stderr))
+    {
+        return format!("{prefix} (saving linker log failed: {error}): {diagnostic}");
+    }
+    let summary = diagnostic.lines().next().unwrap_or("no linker output");
+    format!("{prefix}: {summary} (full stderr in {})", log.display())
 }
 
 fn shard_compile_jobs() -> Result<usize, String> {
@@ -2341,6 +2359,26 @@ mod tests {
                 Err("build error".into())
             );
         }
+    }
+
+    #[test]
+    fn link_failure_preserves_the_entire_diagnostic_privately() {
+        let temp = TempDirGuard::create(&std::env::temp_dir(), "fn64-link").unwrap();
+        let report = temp.path().join("receipt.json");
+        let stderr = format!("cc failed\n{}\nld: final cause\n", "x".repeat(4096));
+        let summary = link_failure(Some(&report), stderr.as_bytes());
+        let log = report.with_added_extension(format!("link.{}.log", std::process::id()));
+        assert!(summary.contains("cc failed"));
+        assert!(!summary.contains("final cause"));
+        assert_eq!(std::fs::read(&log).unwrap(), stderr.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert!(link_failure(None, stderr.as_bytes()).contains("ld: final cause"));
+        assert!(link_failure(Some(&report), b"second").contains("saving linker log failed"));
+        assert_eq!(std::fs::read(&log).unwrap(), stderr.as_bytes());
     }
 
     #[test]
