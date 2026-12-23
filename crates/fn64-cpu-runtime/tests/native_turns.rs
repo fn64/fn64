@@ -641,12 +641,13 @@ fn generated_programs_take_the_same_turns_in_both_lanes() {
         .split_whitespace()
         .filter_map(|word| word.parse().ok())
         .collect();
-    let [turns, native] = counts[..] else {
+    let [turns, native, chained] = counts[..] else {
         panic!("no turn counts in {stdout:?}");
     };
-    println!("{native} of {turns} turns ran natively");
+    println!("{native} of {turns} turns ran natively, {chained} under each dispatcher");
     // Both lanes must have had real work.
     assert!(native > turns / 3 && native < turns, "{native} of {turns}");
+    assert!(chained > 5_000, "{chained} linked turns");
 }
 
 /// Of the programs in [`every_native_form_runs_natively_and_matches`].

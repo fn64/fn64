@@ -1270,6 +1270,11 @@ where
 /// executable mapping. A virtual PC alone is never enough to choose between
 /// overlapping banks.
 pub trait TransferResolver {
+    /// Whether the program holds native images that a write can retire under a
+    /// running turn. The dispatcher then returns the transfer at the end of a turn
+    /// that asked for a lookup ([`crate::request_native_image_lookup`]).
+    const RETIRES_NATIVE_IMAGES: bool = false;
+
     fn resolve(
         &mut self,
         source_bank: BankId,

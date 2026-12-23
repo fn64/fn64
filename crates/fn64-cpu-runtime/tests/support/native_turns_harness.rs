@@ -3,9 +3,11 @@
 
 #![allow(unused_imports)]
 use fn64_cpu_runtime::{
-    BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, DynamicMappedErrorV1,
-    DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
-    RecompContextEvidenceSnapshotV1, cpi, take_mmio_stall_cycles,
+    BackedPrecompiledGenerationCatalogV1, BankId, BlockExit, BlockProgram, BlockRun,
+    CatalogBlockProgramV1, CodeBank, CpuException, CpuFault, CpuFaultKind, DynamicMappedErrorV1,
+    DynamicMappedUnitCatalogV1, ExecutionKey, GeneratedBankRunner, GuestPc, HostFunctionCatalogV1,
+    InstructionBudget, NoLateHostBindings, PrecompiledGenerationCatalog, ProgramArtifactIdentity,
+    Rdram, RecompContext, RecompContextEvidenceSnapshotV1, cpi, take_mmio_stall_cycles,
 };
 
 type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;
@@ -236,6 +238,24 @@ fn exit_name(run: &BlockRun, budget: InstructionBudget) -> String {
     }
 }
 
+/// The code, its data and the patches that come before entry.
+fn memory(program: &Program, script: &Script) -> Vec<u8> {
+    let mut storage = vec![0u8; STORAGE];
+    let mut mem = Rdram::new(&mut storage);
+    for (index, &word) in program.code.iter().enumerate() {
+        mem.store_w(direct(program.code_va + 4 * index as u32), word);
+    }
+    for index in 0..64 {
+        // Small floats, which are also harmless integers.
+        mem.store_w(direct(DATA_VA + 4 * index), 0x3f80_0000 + (index << 19));
+    }
+    mem.store_w(direct(DATA_VA), 7);
+    for &(at, word) in &script.patches {
+        mem.store_w(direct(at), word);
+    }
+    storage
+}
+
 /// Run `script`, natively where `shards` allows. Returns the native turns too.
 /// `seen` marks the words that ran natively.
 fn run(
@@ -245,22 +265,8 @@ fn run(
     shards: &[Shard],
     mut seen: Option<&mut [bool]>,
 ) -> (Outcome, u32) {
-    let mut storage = vec![0u8; STORAGE];
+    let mut storage = memory(program, script);
     let code_end = program.code_va + 4 * program.code.len() as u32;
-    {
-        let mut mem = Rdram::new(&mut storage);
-        for (index, &word) in program.code.iter().enumerate() {
-            mem.store_w(direct(program.code_va + 4 * index as u32), word);
-        }
-        for index in 0..64 {
-            // Small floats, which are also harmless integers.
-            mem.store_w(direct(DATA_VA + 4 * index), 0x3f80_0000 + (index << 19));
-        }
-        mem.store_w(direct(DATA_VA), 7);
-        for &(at, word) in &script.patches {
-            mem.store_w(direct(at), word);
-        }
-    }
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = context(program, script);
     cpi::restore_icache_tags(&lane.icache.as_slice().try_into().unwrap());
@@ -450,6 +456,155 @@ fn compare_in(
     Ok((dynamic, native_turns))
 }
 
+thread_local! {
+    static CHAINED_SHARDS: std::cell::Cell<&'static [Shard]> = const { std::cell::Cell::new(&[]) };
+}
+
+fn run_chained_shard(
+    entry: ExecutionKey,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram,
+) -> BlockRun {
+    let pc = entry.pc.get();
+    let shard = (CHAINED_SHARDS.get().iter()).find(|shard| (shard.start..shard.end).contains(&pc));
+    (shard.expect("the compiled part has no holes").run)(entry, budget, ctx, mem)
+}
+
+/// The two instances of the live block dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dispatcher {
+    Plain,
+    NativeImages,
+    /// With a request for a lookup left over at the start of every dispatch.
+    NativeImagesAfterRequest,
+}
+
+/// The compiled part of one program under a dispatcher that links its turns.
+struct Chained {
+    program: CatalogBlockProgramV1,
+    compiled: std::ops::Range<u32>,
+}
+
+impl Chained {
+    fn new(program: &'static Program) -> Self {
+        let (first, last) = (&program.shards[0], program.shards.last().unwrap());
+        let compiled = first.start..last.end;
+        let word = |va: u32| (va - program.code_va) as usize / 4;
+        let words = program.code[word(compiled.start)..word(compiled.end)].to_vec();
+        let start = GuestPc::new(compiled.start);
+        let mut blocks = BlockProgram::new();
+        blocks
+            .register(
+                CodeBank::new(BANK, start, words).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    BANK,
+                    run_chained_shard,
+                    ProgramArtifactIdentity::new([1; 32]),
+                ),
+            )
+            .unwrap();
+        let entry = ExecutionKey::new(BANK, start);
+        let budget = InstructionBudget::new(4096).unwrap();
+        CHAINED_SHARDS.set(program.shards);
+        Self {
+            program: CatalogBlockProgramV1::new(blocks, entry, budget).unwrap(),
+            compiled,
+        }
+    }
+
+    /// Everything the machine shows where the chain stops, and its block count.
+    fn run(&self, program: &Program, script: &Script, dispatcher: Dispatcher) -> (String, u32) {
+        let generations = std::cell::RefCell::new(
+            BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), vec![])
+                .unwrap(),
+        );
+        let hosts = HostFunctionCatalogV1::new(vec![]).unwrap();
+        let mut storage = memory(program, script);
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = context(program, script);
+        cpi::reset_icache();
+        take_mmio_stall_cycles();
+        fn64_cpu_runtime::discard_executable_write_boundary();
+        fn64_cpu_runtime::take_native_image_lookup();
+        let dispatch = match dispatcher {
+            Dispatcher::Plain => {
+                CatalogBlockProgramV1::dispatch_exposing_exceptions_with_generation_cell_at_budget
+            }
+            _ => CatalogBlockProgramV1::dispatch_native_images_at_budget,
+        };
+        let (mut done, mut blocks, mut pc) = (0, 0, script.entry);
+        let stop = loop {
+            let left = script
+                .instructions
+                .saturating_sub(done + fn64_cpu_runtime::mmio_stall_cycles());
+            if left == 0 || !self.compiled.contains(&pc) {
+                break format!("at {pc:#x}");
+            }
+            if dispatcher == Dispatcher::NativeImagesAfterRequest {
+                fn64_cpu_runtime::request_native_image_lookup();
+            }
+            let run = dispatch(
+                &self.program,
+                ExecutionKey::new(BANK, GuestPc::new(pc)),
+                &hosts,
+                &NoLateHostBindings,
+                &generations,
+                InstructionBudget::new(left).unwrap(),
+                &mut ctx,
+                &mut mem,
+            )
+            .unwrap();
+            done += run.instructions;
+            blocks += run.blocks;
+            match run.exit {
+                BlockExit::Transfer(key) | BlockExit::Checkpoint(key) if run.instructions > 0 => {
+                    pc = key.pc.get();
+                }
+                BlockExit::ResolveTransfer { target_pc, .. } => pc = target_pc.get(),
+                BlockExit::ResolveCall { target_pc, .. } => pc = target_pc.get(),
+                // A target outside the compiled part, however it is reported.
+                BlockExit::Fault(CpuFault {
+                    at,
+                    kind: CpuFaultKind::UnmappedPc { .. },
+                }) => break format!("at {:#x}", at.pc.get()),
+                exit => break format!("{exit:?}"),
+            }
+        };
+        drop(mem);
+        let state = format!(
+            "{stop} retired {done} blocks {blocks} stall {} {:?} {:?} {storage:?}",
+            take_mmio_stall_cycles(),
+            ctx.evidence_snapshot_v1(),
+            cpi::icache_tags()
+        );
+        (state, blocks)
+    }
+
+    /// How many turns each dispatcher linked, if they agree.
+    fn compare(&self, program: &Program, script: &Script, label: &str) -> Result<u32, String> {
+        let run = |dispatcher| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.run(program, script, dispatcher)
+            }))
+            .ok()
+        };
+        let plain = run(Dispatcher::Plain);
+        for other in [
+            Dispatcher::NativeImages,
+            Dispatcher::NativeImagesAfterRequest,
+        ] {
+            if run(other) != plain {
+                return Err(format!(
+                    "{} {label}: {other:?} differs from the plain dispatcher",
+                    program.name
+                ));
+            }
+        }
+        plain.map(|(_, blocks)| blocks).ok_or(BOTH_PANICKED.into())
+    }
+}
+
 const BOTH_PANICKED: &str = "both lanes panicked";
 
 /// Differences found so far. Every one is reported, not only the first.
@@ -522,19 +677,20 @@ const PATCHES: [u32; 10] = [
 
 fn status(rng: &mut Rng, usual: u32) -> u32 {
     match rng.below(8) {
-        0 => usual & !(1 << 29), // CU1 clear
-        1 => usual | 1 << 30,    // CU2 set
-        2 => usual | 2,          // EXL set
+        0 => usual & !(1 << 29),                 // CU1 clear
+        1 => usual | 1 << 30,                    // CU2 set
+        2 => usual | 2,                          // EXL set
         3 => usual | 1 << 3 | rng.below(2) << 1, // Supervisor mode, or not with EXL set
         _ => usual,
     }
 }
 
 fn run_generated(rounds: u64) {
-    let (mut turns, mut native) = (0, 0);
+    let (mut turns, mut native, mut chained) = (0, 0, 0);
     let mut differences = Differences::default();
     for (index, program) in PROGRAMS.iter().enumerate() {
         let mut lanes = Lanes::cold();
+        let chain = Chained::new(program);
         for round in 0..rounds {
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64) << 32 ^ (round + 1));
             for _ in 0..4 {
@@ -590,9 +746,18 @@ fn run_generated(rounds: u64) {
                 turns += dynamic.turns.len() as u32;
                 native += native_turns;
             }
+            // From the start of the compiled part as often as from the entry.
+            let entry = match rng.below(2) {
+                0 => chain.compiled.start,
+                _ => script.entry,
+            };
+            let script = Script { entry, ..script };
+            chained += differences
+                .check(chain.compare(program, &script, &label))
+                .unwrap_or(0);
         }
     }
-    println!("turns {turns} native {native}");
+    println!("turns {turns} native {native} chained {chained}");
     differences.finish();
 }
 

@@ -201,7 +201,12 @@ fn set_catalog_program_parts(
                 .borrow_mut()
                 .extend(state.borrow().watched_ranges_slice().iter().copied());
         });
-        fn64_cpu_runtime::set_guest_write_boundary_observer(Some(classify_live_executable_write));
+        let classify = if install.overlays.is_some() {
+            classify_live_write_beside_native_images
+        } else {
+            classify_live_executable_write
+        };
+        fn64_cpu_runtime::set_guest_write_boundary_observer(Some(classify));
         fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
     } else {
         fn64_cpu_runtime::set_guest_write_boundary_observer(None);
@@ -499,7 +504,6 @@ impl Drop for TranslatedDispatchGuard {
             depth.set(next);
             if next == 0 {
                 fn64_cpu_runtime::discard_executable_write_boundary();
-                fn64_cpu_runtime::take_native_image_lookup();
             }
         });
     }
@@ -517,7 +521,7 @@ pub(super) fn discard_executable_write_boundary_if_external() {
 
 /// A nested commit applies the write but cannot redirect the runner under it, so
 /// the request must outlive the commit. The dispatcher consumes it at the end of
-/// the turn, or [`TranslatedDispatchGuard`] when dispatch ends some other way.
+/// the turn, or the commit that follows every slice of translated code does.
 pub(super) fn discard_native_image_lookup_if_external() {
     if !in_translated_dispatch() {
         fn64_cpu_runtime::take_native_image_lookup();

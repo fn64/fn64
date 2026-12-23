@@ -14,6 +14,7 @@ mod emitted {
     include!("emitted.rs");
 }
 use crate::recompiled::generated_overlays::SkippedStage;
+use crate::recompiled::live_program::FORCE_NATIVE_IMAGE_DISPATCH;
 use emitted::{GAP_WORDS, IMAGE_WORDS, OTHER_IMAGE_WORDS, PROVEN_WORDS};
 
 /// Stands in for the rest of the program: control returns here.
@@ -182,6 +183,8 @@ struct Booted {
     live: CanonicalLiveBlockProgramV1,
     /// Guest time of the last PI DMA.
     time: u64,
+    /// Start every slice with a request that nothing cleared.
+    leftover_request: bool,
 }
 
 /// What a guest can tell about one call.
@@ -251,6 +254,7 @@ fn boot(build: Build) -> Booted {
     let mut booted = Booted {
         live: with_host(|host| host.canonical_recompiled_program.clone()).unwrap(),
         time: 0,
+        leftover_request: false,
     };
     booted.store(DATA_PC, 21);
     booted
@@ -304,16 +308,7 @@ impl Booted {
         ctx.set_r(4, direct(a0));
         fn64_cpu_runtime::cpi::reset_icache();
         fn64_cpu_runtime::take_mmio_stall_cycles();
-        let target =
-            resolve_unified_catalog_target(&self.live, INSTALL_BANK, pc, &ctx, &mem).unwrap();
-        let run = dispatch_unified_catalog_slice(
-            &self.live,
-            target,
-            InstructionBudget::new(4096).unwrap(),
-            &mut ctx,
-            &mut mem,
-        )
-        .unwrap();
+        let run = self.slice(pc, 4096, &mut ctx, &mut mem);
         assert_eq!(run.exit, BlockExit::ThreadReturn);
         Call {
             v0: ctx.r_u32(2),
@@ -321,6 +316,27 @@ impl Booted {
             instructions: run.instructions,
             stall: fn64_cpu_runtime::take_mmio_stall_cycles(),
         }
+    }
+
+    fn slice(
+        &self,
+        pc: GuestPc,
+        budget: u32,
+        ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> fn64_cpu_runtime::DispatchRun {
+        let target =
+            resolve_unified_catalog_target(&self.live, INSTALL_BANK, pc, ctx, mem).unwrap();
+        if self.leftover_request {
+            fn64_cpu_runtime::request_native_image_lookup();
+        }
+        let budget = InstructionBudget::new(budget).unwrap();
+        dispatch_unified_catalog_slice(&self.live, target, budget, ctx, mem).unwrap()
+    }
+
+    fn active_images(&self) -> usize {
+        let generations = self.live.generations.as_ref().unwrap().borrow();
+        generations.active_generations().len()
     }
 }
 
@@ -332,6 +348,25 @@ fn in_both_builds(native: [u32; 3], scenario: impl Fn(&mut Booted) -> Vec<Call>)
     let dynamic = scenario(&mut boot(Build::Dynamic));
     let [image, gap, _] = NATIVE_TURNS.get();
     assert_eq!([image, gap], [0, 0], "a dynamic build has neither");
+    let ran = |build, native_dispatcher, leftover_request| {
+        let mut booted = boot(build);
+        booted.leftover_request = leftover_request;
+        FORCE_NATIVE_IMAGE_DISPATCH.set(Some(native_dispatcher));
+        let calls = scenario(&mut booted);
+        FORCE_NATIVE_IMAGE_DISPATCH.set(None);
+        assert_eq!(
+            calls, dynamic,
+            "{build:?}, native dispatcher {native_dispatcher}, leftover request {leftover_request}"
+        );
+        NATIVE_TURNS.get()
+    };
+    // A guest can tell neither which dispatcher runs it nor that a request was
+    // left over. The plain one may enter a retired image, whose words match.
+    let resident_turns = ran(Build::Dynamic, false, false);
+    assert_eq!(ran(Build::Dynamic, true, false), resident_turns);
+    assert_eq!(ran(Build::Dynamic, true, true), resident_turns);
+    ran(Build::Native, false, false);
+    assert_eq!(ran(Build::Native, true, true), native);
     let calls = scenario(&mut boot(Build::Native));
     assert_eq!(calls, dynamic, "native and dynamic builds differ");
     assert_eq!(
@@ -447,6 +482,45 @@ fn a_copy_during_a_turn_does_not_let_it_chain_into_the_retired_image() {
         )]
     });
     assert_eq!((loaded[0].v0, loaded[0].instructions), (8, 7));
+}
+
+/// Whatever ends a slice, the store before it is applied and its request gone, so
+/// the next slice starts from what memory holds.
+#[test]
+fn no_slice_ends_with_a_store_into_an_image_still_pending() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let over_tail = IMAGE_PC.get() + 4 * TAIL as u32 + 0x1000;
+    let returned = |exit: BlockExit| exit == BlockExit::ThreadReturn;
+    let faulted = |exit: BlockExit| {
+        matches!(
+            exit,
+            BlockExit::Fault(CpuFault {
+                kind: CpuFaultKind::Exception { .. },
+                ..
+            })
+        )
+    };
+    // The pair behind the store does not fit into a budget of two.
+    let out_of_budget = |exit: BlockExit| matches!(exit, BlockExit::Checkpoint(at) if at.pc.get() == TWO_STORE_CHAIN_PC.get() + 4);
+    let cases: [(GuestPc, u32, u32, fn(BlockExit) -> bool); 3] = [
+        (STORE_CHAIN_PC, 0, 4096, returned),
+        (TWO_STORE_CHAIN_PC, DATA_PC + 1, 4096, faulted),
+        (TWO_STORE_CHAIN_PC, DATA_PC, 2, out_of_budget),
+    ];
+    for (pc, a0, budget, ended_by) in cases {
+        let mut booted = boot(Build::Native);
+        booted.load_image();
+        let mut mem = Rdram::new(live_storage());
+        let mut ctx = RsContext::new();
+        ctx.set_r(29, direct(over_tail));
+        ctx.set_r(4, direct(a0));
+        let run = booted.slice(pc, budget, &mut ctx, &mut mem);
+        assert!(ended_by(run.exit), "{:?}", run.exit);
+        assert_eq!(NATIVE_TURNS.get()[0], 1, "{:?}", run.exit);
+        assert_eq!(booted.active_images(), 0, "{:?}", run.exit);
+        assert!(!booted.live.has_pending_executable_writes());
+        assert!(!fn64_cpu_runtime::take_native_image_lookup());
+    }
 }
 
 /// The store retires the image only once its write is applied, and a copy that
@@ -578,11 +652,7 @@ fn a_restore_or_render_copy_retires_exactly_the_images_it_changed() {
         booted.load_image();
         let whole = booted.call(IMAGE_PC);
         let intact = live_storage().to_vec();
-        let active = |booted: &Booted| {
-            let generations = booted.live.generations.as_ref().unwrap();
-            let active = generations.borrow().active_generations().len();
-            active
-        };
+        let active = Booted::active_images;
         assert_eq!((active(&booted), NATIVE_TURNS.get()[0]), (1, 1), "{name}");
 
         // Bytes elsewhere change: the image still matches.
@@ -649,12 +719,31 @@ fn overlays_do_not_shorten_dynamic_blocks_but_proven_code_does() {
     assert!(!ends(&booted, IMAGE_PC));
     assert!(!ends(&booted, GAP_PC));
     assert!(ends(&booted, PROVEN_PC));
-    // A store into the active image asks for no slice boundary.
-    let start = IMAGE_PC.get() & 0x1fff_ffff;
-    assert_eq!(
-        booted.live.resident_backing_intersects(start, start + 4),
-        Some(false)
-    );
+    // Nor does a store into the active image or proven code end a slice, as in a
+    // dynamic build.
+    for build in [Build::Native, Build::Dynamic] {
+        let mut booted = boot(build);
+        booted.load_image();
+        booted.call(IMAGE_PC);
+        for pc in [IMAGE_PC, PROVEN_PC] {
+            let store = GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: pc.get() & 0x1fff_ffff,
+                len: 4,
+            };
+            let classify = match build {
+                Build::Native => classify_live_write_beside_native_images,
+                Build::Dynamic => classify_live_executable_write,
+            };
+            let ends = classify(store);
+            assert_eq!(ends, GuestWriteBoundary::Continue, "{build:?} {pc}");
+            assert_eq!(
+                fn64_cpu_runtime::take_native_image_lookup(),
+                build == Build::Native && pc == IMAGE_PC,
+                "{build:?} {pc}"
+            );
+        }
+    }
 }
 
 #[test]

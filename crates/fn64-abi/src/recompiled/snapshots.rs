@@ -1420,13 +1420,46 @@ fn resident_boundary_disabled() -> bool {
 }
 
 pub(super) fn classify_live_executable_write(event: GuestWriteEvent) -> GuestWriteBoundary {
+    classify_executable_write(event, |live, start, end| {
+        live.resident_backing_intersects(start, end)
+    })
+}
+
+/// [`classify_live_executable_write`] for an install with native overlays.
+///
+/// A separate observer, chosen when the catalog is installed: this runs on every
+/// guest store, and an install without overlays must not pay for them.
+pub(super) fn classify_live_write_beside_native_images(
+    event: GuestWriteEvent,
+) -> GuestWriteBoundary {
     let (start, len) = event.range();
-    let end = start.saturating_add(len);
     // Decided before the watched ranges, which a dynamic build has too: the
     // native overlays must not add a boundary to it.
-    if NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end)) {
+    if NATIVE_IMAGE_RANGES.with(|ranges| {
+        ranges
+            .borrow()
+            .overlaps(start, start.saturating_add(len))
+    }) {
         fn64_cpu_runtime::request_native_image_lookup();
     }
+    // The native images check every live word, so none can run stale, and a
+    // dynamic build has no other generation to find resident.
+    classify_executable_write(event, |live, _, _| {
+        live.generations.is_some().then_some(false)
+    })
+}
+
+#[inline(always)]
+fn classify_executable_write(
+    event: GuestWriteEvent,
+    resident_backing_intersects: impl FnOnce(
+        &CanonicalLiveBlockProgramV1,
+        u32,
+        u32,
+    ) -> Option<bool>,
+) -> GuestWriteBoundary {
+    let (start, len) = event.range();
+    let end = start.saturating_add(len);
     if !EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end)) {
         return GuestWriteBoundary::Continue;
     }
@@ -1459,7 +1492,7 @@ pub(super) fn classify_live_executable_write(event: GuestWriteEvent) -> GuestWri
     let resident = crate::try_with_host(|host| {
         host.canonical_recompiled_program
             .as_ref()
-            .and_then(|live| live.resident_backing_intersects(start, end))
+            .and_then(|live| resident_backing_intersects(live, start, end))
     })
     .flatten()
     .unwrap_or(true);

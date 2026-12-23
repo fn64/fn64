@@ -2060,6 +2060,27 @@ impl CatalogResolverInstallV1 {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_native_images_at_budget(
+        &self,
+        entry: ExecutionKey,
+        late_hosts: &dyn fn64_cpu_runtime::LateHostBindings,
+        generations: &std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>,
+        budget: InstructionBudget,
+        ctx: &mut RsContext,
+        mem: &mut Rdram<'_>,
+    ) -> Result<fn64_cpu_runtime::DispatchRun, fn64_cpu_runtime::DispatchError> {
+        self.program.dispatch_native_images_at_budget(
+            entry,
+            &self.host_functions,
+            late_hosts,
+            generations,
+            budget,
+            ctx,
+            mem,
+        )
+    }
+
     pub fn program_evidence(&self) -> &BlockProgramEvidenceSnapshot {
         self.program.evidence()
     }

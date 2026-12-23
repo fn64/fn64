@@ -223,7 +223,9 @@ asks for a lookup, and so does a renderer, RSP or save-state copy that retires a
 image. The dispatcher then returns at the end of the running turn, and the host
 retires the image before it looks the next entry up. A commit in the middle of the
 turn doesn't cancel the request. This adds no instruction boundary, so the turns
-stay those of the dynamic build.
+stay those of the dynamic build. The write observer and the block dispatcher with
+this lookup are separate instances of the same code, chosen when the catalog is
+installed. A build without overlays runs the ones without it.
 
 **Resident code stays resident.** No image holds an address of proven resident
 code, even when an overlay loads over it. That address takes the path it takes

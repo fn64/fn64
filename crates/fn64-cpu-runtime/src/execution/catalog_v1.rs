@@ -553,6 +553,30 @@ impl CatalogBlockProgramV1 {
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
     }
 
+    /// [`Self::dispatch_exposing_exceptions_with_generation_cell_at_budget`] for
+    /// generations that are native images, which a turn can retire while it runs.
+    /// A separate instance keeps the lookup out of every other dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_images_at_budget(
+        &self,
+        entry: ExecutionKey,
+        hosts: &HostFunctionCatalogV1,
+        late_hosts: &dyn LateHostBindings,
+        generations: &std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+    ) -> Result<DispatchRun, DispatchError> {
+        let mut resolver = CatalogGenerationTransferResolverV1 {
+            program: self,
+            hosts,
+            late_hosts,
+            generations: NativeImages(generations),
+        };
+        self.program
+            .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
+    }
+
     pub fn set_entry(&mut self, entry: ExecutionKey) -> Result<(), CatalogBlockProgramErrorV1> {
         Self::validate_entry(&self.program, entry)?;
         self.entry = entry;
@@ -628,6 +652,8 @@ impl TransferResolver for CatalogStaticTransferResolverV1<'_> {
 }
 
 trait GenerationCatalogAccess {
+    const RETIRES_NATIVE_IMAGES: bool = false;
+
     fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R;
 }
 
@@ -646,6 +672,17 @@ impl GenerationCatalogAccess for &std::cell::RefCell<BackedPrecompiledGeneration
     }
 }
 
+struct NativeImages<'a>(&'a std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>);
+
+impl GenerationCatalogAccess for NativeImages<'_> {
+    const RETIRES_NATIVE_IMAGES: bool = true;
+
+    #[inline]
+    fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R {
+        self.0.with_generations(f)
+    }
+}
+
 struct CatalogGenerationTransferResolverV1<'a, G> {
     program: &'a CatalogBlockProgramV1,
     hosts: &'a HostFunctionCatalogV1,
@@ -654,6 +691,8 @@ struct CatalogGenerationTransferResolverV1<'a, G> {
 }
 
 impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferResolverV1<'_, G> {
+    const RETIRES_NATIVE_IMAGES: bool = G::RETIRES_NATIVE_IMAGES;
+
     fn resolve(
         &mut self,
         source_bank: BankId,

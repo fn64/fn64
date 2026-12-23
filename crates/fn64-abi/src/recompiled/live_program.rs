@@ -1540,6 +1540,12 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs an install through the other dispatcher, to compare the two.
+    pub(super) static FORCE_NATIVE_IMAGE_DISPATCH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 impl CanonicalLiveBlockProgramV1 {
     pub(super) fn charge_canonical_instructions(&self, instructions: u32) {
         assert!(
@@ -2690,6 +2696,16 @@ impl CanonicalLiveBlockProgramV1 {
         }
     }
 
+    /// Which of the two instances of the block dispatcher runs this install.
+    #[inline]
+    fn dispatches_native_images(&self) -> bool {
+        #[cfg(test)]
+        if let Some(forced) = FORCE_NATIVE_IMAGE_DISPATCH.get() {
+            return forced;
+        }
+        self.install.overlays.is_some()
+    }
+
     pub(super) fn dispatch_exposing_exceptions_at_budget(
         &self,
         entry: ExecutionKey,
@@ -2706,6 +2722,16 @@ impl CanonicalLiveBlockProgramV1 {
         // boundary across that synchronous nested commit until the runner exits.
         let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
         if let Some(generations) = &self.generations {
+            if self.dispatches_native_images() {
+                return self.install.dispatch_native_images_at_budget(
+                    entry,
+                    self,
+                    generations.as_ref(),
+                    budget,
+                    ctx,
+                    mem,
+                );
+            }
             return self
                 .install
                 .dispatch_exposing_exceptions_with_generation_cell_at_budget(
@@ -3271,7 +3297,9 @@ impl CanonicalLiveBlockProgramV1 {
         view: Option<&fn64_runtime::RdramView<'_>>,
         reused_changed: Option<Vec<(u32, u32)>>,
     ) -> Vec<GenerationId> {
-        super::execution::discard_native_image_lookup_if_external();
+        if self.install.overlays.is_some() {
+            super::execution::discard_native_image_lookup_if_external();
+        }
         // Close the barrier's recording window once per boundary:
         // - When `(Some(view), None)` and `mutation_state` is present,
         //   `changed_ranges_from_view` -> `guard::with_dirty_spans` performs
@@ -3613,10 +3641,6 @@ impl CanonicalLiveBlockProgramV1 {
         physical_end: u32,
     ) -> Option<bool> {
         let generations = self.generations.as_ref()?;
-        if self.install.overlays.is_some() {
-            // Adopted runners check every live word, so none can run stale.
-            return Some(false);
-        }
         // `try_borrow`, never `borrow`. Every catalog mutation happens in the
         // runner between dispatches rather than under translated code, so this
         // is not expected to contend -- but "not expected" is not a safety
