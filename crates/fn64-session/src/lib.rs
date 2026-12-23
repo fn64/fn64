@@ -21,7 +21,10 @@ mod boot_clock;
 mod context;
 mod discover;
 pub mod headless;
+pub mod save_states;
 mod start;
+#[cfg(test)]
+mod synthetic_kernel;
 
 pub use discover::{DiscoverOptions, PreparedRom, SessionError};
 pub use start::{configure_interactive_observation, GeneratedProgram, InstalledRom, StartOptions};
@@ -29,3 +32,20 @@ pub use start::{configure_interactive_observation, GeneratedProgram, InstalledRo
 /// Length of the guest RDRAM allocation the ABI owns after
 /// [`InstalledRom::start`]; host backends are registered against it.
 pub const GUEST_RDRAM_LEN: usize = fn64_cpu_runtime::RDRAM_LEN;
+
+/// Run `body` as one whole session. Its ABI owners are thread-local, and the
+/// executable write barrier serves one live session per process.
+#[cfg(test)]
+pub(crate) fn on_session_thread<T: Send + 'static>(
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    static ONE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::thread::spawn(|| {
+        let result = body();
+        let _ = fn64_abi::teardown_and_reset_session();
+        result
+    })
+    .join()
+    .expect("session thread")
+}

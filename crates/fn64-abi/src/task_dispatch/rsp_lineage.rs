@@ -226,6 +226,80 @@ pub(crate) fn record_test_rsp_writer_commits_v1(
     record_rsp_writer_commits_v1(source, written);
 }
 
+fn64_runtime::state_struct!(RspTaskAdmissionGeneration { 0 });
+fn64_runtime::state_struct!(TaskMicrocodeDataIdentity { addr, size, sha256 });
+fn64_runtime::state_struct!(RspTaskLineage {
+    admission_generation,
+    original_header,
+    data_identity,
+    phase,
+});
+fn64_runtime::state_struct!(LoadedRspTask {
+    task_addr,
+    admission_generation,
+    header,
+    resumed_data_identity,
+});
+fn64_runtime::state_enum!(RspTaskLineagePhase {
+    0 => Running,
+    1 => ResumeAuthorized,
+    2 => ResumeLoaded,
+});
+fn64_runtime::state_enum!(RspInterpreterOwner {
+    0 => Task { offset offset, admission_generation admission_generation },
+    1 => RawKick { admission_generation admission_generation },
+});
+
+/// [`RspInterpreterStateEvidenceSnapshot`] without storage-bound DPC history.
+pub(crate) enum SavedRspInterpreter {
+    Reset,
+    Exact(Box<fn64_audio::rsp::runtime::RspSavedRegisters>),
+    HleCompatibility(Box<fn64_audio::rsp::runtime::RspSavedRegisters>),
+    HleCompatibilityUnavailable { owner: RspInterpreterOwner },
+    InFlight { owner: RspInterpreterOwner },
+}
+fn64_runtime::state_enum!(SavedRspInterpreter {
+    0 => Reset,
+    1 => Exact { 0 registers },
+    2 => HleCompatibility { 0 registers },
+    3 => HleCompatibilityUnavailable { owner owner },
+    4 => InFlight { owner owner },
+});
+
+impl RspInterpreterStateEvidenceSnapshot {
+    /// `None` while the RSP still holds DPC submissions.
+    pub(crate) fn save(&self) -> Option<SavedRspInterpreter> {
+        Some(match self {
+            Self::Reset => SavedRspInterpreter::Reset,
+            Self::Exact(state) => SavedRspInterpreter::Exact(Box::new(state.save_registers()?)),
+            Self::HleCompatibility(state) => {
+                SavedRspInterpreter::HleCompatibility(Box::new(state.save_registers()?))
+            }
+            &Self::HleCompatibilityUnavailable { owner } => {
+                SavedRspInterpreter::HleCompatibilityUnavailable { owner }
+            }
+            &Self::InFlight { owner } => SavedRspInterpreter::InFlight { owner },
+        })
+    }
+
+    pub(crate) fn load(saved: SavedRspInterpreter) -> Self {
+        use fn64_audio::rsp::runtime::RspArchitecturalState;
+        match saved {
+            SavedRspInterpreter::Reset => Self::Reset,
+            SavedRspInterpreter::Exact(registers) => {
+                Self::Exact(RspArchitecturalState::from_saved_registers(*registers))
+            }
+            SavedRspInterpreter::HleCompatibility(registers) => {
+                Self::HleCompatibility(RspArchitecturalState::from_saved_registers(*registers))
+            }
+            SavedRspInterpreter::HleCompatibilityUnavailable { owner } => {
+                Self::HleCompatibilityUnavailable { owner }
+            }
+            SavedRspInterpreter::InFlight { owner } => Self::InFlight { owner },
+        }
+    }
+}
+
 impl RspInterpreterOwner {
     /// An owner for an admitted task at `offset`.
     pub const fn task(offset: u32, admission_generation: RspTaskAdmissionGeneration) -> Self {

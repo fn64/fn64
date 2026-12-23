@@ -113,6 +113,45 @@ pub struct ControllerPak {
     dirty: bool,
 }
 
+/// A mounted pak's bytes and bank latch in a save state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControllerPakState {
+    raw: Box<[u8]>,
+    bank_count: ControllerPakBankCount,
+    active_bank: u8,
+}
+
+impl ControllerPakState {
+    pub(crate) fn image(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl crate::state_codec::StateCodec for ControllerPakState {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.bank_count.get().encode(out);
+        self.active_bank.encode(out);
+        out.extend_from_slice(&self.raw);
+    }
+    fn decode(
+        input: &mut crate::state_codec::StateReader<'_>,
+    ) -> Result<Self, crate::state_codec::StateDecodeError> {
+        let invalid = |what, value| crate::state_codec::StateDecodeError::InvalidValue {
+            what,
+            value: u64::from(value),
+        };
+        let banks = u8::decode(input)?;
+        let bank_count = ControllerPakBankCount::new(banks)
+            .ok_or_else(|| invalid("Controller Pak bank count", banks))?;
+        let active_bank = u8::decode(input)?;
+        if active_bank >= banks {
+            return Err(invalid("Controller Pak bank", active_bank));
+        }
+        let raw = input.take(usize::from(banks) * PFS_BANK_CAPACITY)?.into();
+        Ok(Self { raw, bank_count, active_bank })
+    }
+}
+
 impl Default for ControllerPak {
     fn default() -> Self {
         Self::with_bank_count(ControllerPakBankCount::STANDARD)
@@ -170,6 +209,26 @@ impl ControllerPak {
     /// Physical bytes shared by PFS and Joybus, in increasing bank order.
     pub fn raw_image(&self) -> &[u8] {
         &self.raw
+    }
+
+    pub(crate) fn save_state(&self) -> ControllerPakState {
+        ControllerPakState {
+            raw: self.raw.clone(),
+            bank_count: self.bank_count,
+            active_bank: self.active_bank,
+        }
+    }
+
+    /// Mount a saved pak image. Changed bytes become dirty, so the host's
+    /// next persist writes them like any guest write.
+    pub(crate) fn from_save_state(state: ControllerPakState, mounted: Option<&Self>) -> Self {
+        let unchanged = mounted.is_some_and(|pak| pak.raw == state.raw && !pak.dirty);
+        Self {
+            raw: state.raw,
+            bank_count: state.bank_count,
+            active_bank: state.active_bank,
+            dirty: !unchanged,
+        }
     }
 
     /// Persist changed physical bytes. A failed write leaves them dirty.

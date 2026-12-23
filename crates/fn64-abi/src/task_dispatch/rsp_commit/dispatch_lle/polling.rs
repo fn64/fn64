@@ -33,6 +33,13 @@ pub(crate) struct PollingTask {
     pub next_poll: u64,
 }
 
+fn64_runtime::state_enum!(RspWait { 0 => Poll { 0 poll }, 1 => Paced });
+
+#[cfg(feature = "recomp-rs")]
+mod save_state;
+#[cfg(feature = "recomp-rs")]
+pub(crate) use save_state::{load_lle_poll, save_lle_poll, SavedPollingTask};
+
 pub(super) fn suspend(task: Box<PollingTask>) {
     POLLING.with(|pending| {
         let mut slot = pending.borrow_mut();

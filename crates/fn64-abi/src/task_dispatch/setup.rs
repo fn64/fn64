@@ -759,3 +759,4 @@ pub(crate) struct PendingImemReplacement {
     pub(crate) image: [u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
     pub(crate) recognized_family: Option<Option<fn64_render::UcodeId>>,
 }
+fn64_runtime::state_struct!(PendingImemReplacement { generation, image, recognized_family });

@@ -88,6 +88,21 @@ pub const fn is_idle_drain_priority(priority: Priority, guest_thread_started: bo
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct SavedRcpInterruptMask(u8);
 
+impl crate::state_codec::StateCodec for SavedRcpInterruptMask {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.bits().encode(out);
+    }
+    fn decode(
+        input: &mut crate::state_codec::StateReader<'_>,
+    ) -> Result<Self, crate::state_codec::StateDecodeError> {
+        let bits = u8::decode(input)?;
+        Self::from_bits(bits).ok_or(crate::state_codec::StateDecodeError::InvalidValue {
+            what: "RCP interrupt mask",
+            value: u64::from(bits),
+        })
+    }
+}
+
 impl SavedRcpInterruptMask {
     pub const fn from_bits(bits: u8) -> Option<Self> {
         if bits & !0x3f == 0 {

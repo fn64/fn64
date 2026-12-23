@@ -14,5 +14,9 @@ fn64-discover-core = { path = "../fn64-discover-core", features = ["dynamic-host
 fn64-render = { path = "../fn64-render" }
 fn64-render-wgpu = { path = "../fn64-render-wgpu" }
 fn64-runtime = { path = "../fn64-runtime" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

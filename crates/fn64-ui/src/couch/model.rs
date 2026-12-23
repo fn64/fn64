@@ -189,6 +189,43 @@ pub struct ChatLine<'a> {
     pub text: &'a str,
 }
 
+/// One of the running game's four save-state slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StateSlot {
+    #[default]
+    One,
+    Two,
+    Three,
+    Four,
+}
+
+impl StateSlot {
+    pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        ["1", "2", "3", "4"][self.index()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveStates<'a> {
+    /// The slot the quick keys and the drawer's buttons act on.
+    pub active: StateSlot,
+    /// When each slot was saved, ready to show; `None` for an empty slot.
+    pub saved: [Option<&'a str>; 4],
+}
+
+/// A short message over the game. The host decides how long it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Toast<'a> {
+    pub text: &'a str,
+    pub failed: bool,
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
@@ -208,6 +245,9 @@ pub struct GameSnapshot<'a> {
     pub export: ExportStatus<'a>,
     /// The running game's native build. `engine` says what is running now.
     pub native: NativeStatus<'a>,
+    /// `None` when this session cannot save its state.
+    pub save_states: Option<SaveStates<'a>>,
+    pub toast: Option<Toast<'a>>,
 }
 
 /// Typed user actions from either Couch view.
@@ -257,6 +297,9 @@ pub enum CouchCommand {
         enabled: bool,
     },
     SetEngineMode(EngineMode),
+    SelectStateSlot(StateSlot),
+    SaveState(StateSlot),
+    LoadState(StateSlot),
     ExportStandaloneApp,
     /// Recompute the game viewport.
     SetDrawerOpen(bool),

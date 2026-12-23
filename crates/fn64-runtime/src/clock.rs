@@ -17,6 +17,8 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EmulatedInstant(u64);
 
+crate::state_struct!(EmulatedInstant { 0 });
+
 impl EmulatedInstant {
     pub const ZERO: Self = Self(0);
 

@@ -173,6 +173,16 @@ pub fn reset_icache() {
     ICACHE.with(|tags| tags.iter().for_each(|slot| slot.set(0)));
 }
 
+/// The tag of every instruction-cache line. Later fetches charge cycles by it,
+/// so a save state must carry it.
+pub fn icache_tags() -> [u32; ICACHE_LINES] {
+    ICACHE.with(|tags| std::array::from_fn(|line| tags[line].get()))
+}
+
+pub fn restore_icache_tags(saved: &[u32; ICACHE_LINES]) {
+    ICACHE.with(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
+}
+
 fn opcode(word: u32) -> u32 {
     word >> 26
 }

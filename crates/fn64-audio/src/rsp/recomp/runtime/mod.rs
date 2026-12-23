@@ -566,6 +566,59 @@ impl RspArchitecturalState {
     }
 }
 
+fn64_runtime::state_struct!(RspRdramReadEpoch { 0 });
+
+fn64_runtime::state_owner! {
+    /// The registers of an RSP with no DPC submission in flight. Submissions
+    /// and their RDRAM before-images are bound to live storage, so
+    /// [`RspArchitecturalState::save_registers`] refuses while any exist.
+    pub struct RspSavedRegisters for [] RspArchitecturalState {
+        saved {
+            gprs: [u32; 32],
+            dma_dram_address: u32,
+            dma_mem_address: u32,
+            dma_current_dram_address: u32,
+            dma_current_mem_address: u32,
+            jump_target: u32,
+            resume_address: u32,
+            resume_delay: bool,
+            vu: VuState,
+            sp_status: u32,
+            sp_semaphore: bool,
+            dma_read_length: u32,
+            dma_write_length: u32,
+            dp_start: u32,
+            dp_end: u32,
+            dp_current: u32,
+            dp_status: u32,
+            dp_clock: u32,
+            dp_busy: u32,
+            dp_pipe_busy: u32,
+            dp_tmem_busy: u32,
+            rdram_read_epoch: RspRdramReadEpoch,
+        }
+        kept {
+            dp_submissions,
+            rdram_storage_identity,
+            rdram_before_images,
+            rdram_before_image_bytes,
+        }
+    }
+}
+
+impl RspArchitecturalState {
+    pub fn save_registers(&self) -> Option<RspSavedRegisters> {
+        (self.dp_submissions.is_empty() && self.rdram_before_images.is_empty())
+            .then(|| RspSavedRegisters::capture(self))
+    }
+
+    pub fn from_saved_registers(saved: RspSavedRegisters) -> Self {
+        let mut state = RspMachine::new(&mut []).snapshot_architectural_state();
+        saved.apply(&mut state);
+        state
+    }
+}
+
 /// Complete non-memory interpreter state. Architectural state is kept as an
 /// owned value so an HLE implementation can transfer it without inheriting
 /// the diagnostic instruction count.

@@ -184,6 +184,7 @@ pub struct FlashEvidenceSnapshot {
     pub erase_setup: FlashEraseSetup,
 }
 
+#[derive(Clone)]
 pub(crate) struct FlashState {
     write_buffer: Option<[u8; FLASH_PAGE_SIZE]>,
     erase_complete: bool,
@@ -194,6 +195,30 @@ pub(crate) struct FlashState {
     mode: FlashMode,
     erase_setup: FlashEraseSetup,
 }
+
+fn64_runtime::state_struct!(FlashIdentity { flash_type, flash_maker });
+fn64_runtime::state_struct!(PendingFlashOperation { operation, ready_at });
+fn64_runtime::state_enum!(FlashOperation {
+    0 => Erase { offset offset, len len },
+    1 => Program { offset offset },
+});
+fn64_runtime::state_enum!(FlashMode {
+    0 => ReadArray,
+    1 => Status,
+    2 => SiliconId,
+    3 => LoadBytePage,
+});
+fn64_runtime::state_enum!(FlashEraseSetup { 0 => None, 1 => Chip, 2 => Sector { 0 sector } });
+fn64_runtime::state_struct!(FlashState {
+    write_buffer,
+    erase_complete,
+    status,
+    identity,
+    initialized,
+    pending,
+    mode,
+    erase_setup,
+});
 
 impl Default for FlashState {
     fn default() -> Self {

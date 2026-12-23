@@ -1216,6 +1216,7 @@ dependencies = [
 name = "fn64-session"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "fn64-abi",
  "fn64-audio",
  "fn64-cpu-runtime",
@@ -1224,6 +1225,7 @@ dependencies = [
  "fn64-render-wgpu",
  "fn64-runtime",
  "sha2",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

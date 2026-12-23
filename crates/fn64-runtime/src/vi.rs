@@ -94,6 +94,14 @@ pub struct ViState {
     retrace_phase: u32,
 }
 
+crate::state_struct!(ViState {
+    mode_ptr, next_mode_ptr, next_mode_resets_overrides, special_features,
+    next_special_features, x_scale, y_scale, next_x_scale, next_y_scale, blanked,
+    next_blanked, fade, next_fade, repeat_line, next_repeat_line, current_framebuffer,
+    next_framebuffer, swap_count, retrace_target, retrace_count, retrace_phase,
+});
+crate::state_struct!(RetraceSchedule { interval, next_due });
+
 /// Release-evidence view of every future-affecting high-level VI-manager
 /// value owned by [`ViState`]. Floating-point scales are retained as their
 /// exact IEEE-754 bit patterns so downstream canonical encoders never depend

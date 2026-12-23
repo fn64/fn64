@@ -17,7 +17,7 @@ use guest_read_arena::*;
 pub(crate) use scheduled::*;
 #[cfg(test)]
 pub(in crate::task_dispatch) use dispatch_lle::GpuResidentRspCoherenceHook;
-pub(in crate::task_dispatch) use session_dispatch::clear_gpu_resident_ranges;
+pub(crate) use session_dispatch::clear_gpu_resident_ranges;
 pub(crate) use session_dispatch::{
     has_gpu_resident_ranges, sync_and_invalidate_gpu_resident_rdram_range,
 };

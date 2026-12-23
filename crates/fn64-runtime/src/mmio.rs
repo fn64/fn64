@@ -120,7 +120,7 @@ mod base {
 /// `base::AI`): `DRAM_ADDR` @0x00, `LEN` @0x04, `CONTROL` @0x08, `STATUS`
 /// @0x0C (write-any-value clears the AI interrupt; read returns status
 /// bits), `DACRATE` @0x10, `BITRATE` @0x14.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AiRegs {
     pub dram_addr: u32,
     pub len: u32,
@@ -189,7 +189,7 @@ impl AiRegs {
 /// `vi.rs`'s `ViState` (which models the libultra `osVi*` shim-level API).
 /// Only the fields a polling loop plausibly reads are modeled: `CURRENT`
 /// (the line the video beam is on) and `STATUS`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ViRegs {
     pub current_line: u32,
     pub status: u32,
@@ -200,7 +200,7 @@ pub struct ViRegs {
 /// `PI_STATUS_ERROR = 4` (public hardware docs). This crate's real PI DMA
 /// (`rom.rs::PiDma`) completes synchronously, so `status` here always
 /// reports idle (0) -- matching "DMA proceeds" the same way `AiRegs` does.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PiRegs {
     pub dram_addr: u32,
     pub cart_addr: u32,
@@ -210,7 +210,7 @@ pub struct PiRegs {
 /// SI (Serial Interface, PIF/controller) register block. `STATUS` bit
 /// `SI_STATUS_DMA_BUSY = 1`, `SI_STATUS_IO_BUSY = 2`. This crate's SI model
 /// (`si.rs::PifModel`) is synchronous, so status always reports idle.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SiRegs {
     pub status: u32,
 }
@@ -239,7 +239,7 @@ fn apply_clear_set_pair(
 /// by default -- no real RDP command execution happens in this crate
 /// (`fn64-render`/`fn64-render-rt64` own the actual GBI interpretation, per
 /// `docs/DECOUPLING.md`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DpRegs {
     pub start: u32,
     pub end: u32,
@@ -294,7 +294,7 @@ impl DpRegs {
 /// interrupt-pending registers every other unit's interrupt line funnels
 /// through. `MI_INTR_MASK`/`MI_INTR` bit layout (public hardware docs):
 /// bit0 SP, bit1 SI, bit2 AI, bit3 VI, bit4 PI, bit5 DP.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MiRegs {
     pub intr_mask: u32,
     pub intr: u32,
@@ -331,7 +331,7 @@ impl MiRegs {
 /// `Rdram` itself stays a plain flat buffer rather than growing a special
 /// case for this range (this module is the dedicated seam instead, and
 /// `sync_into_rdram`/`sync_from_rdram` are the bridge between the two).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MmioSpace {
     pub ai: AiRegs,
     pub vi: ViRegs,
@@ -340,6 +340,14 @@ pub struct MmioSpace {
     pub dp: DpRegs,
     pub mi: MiRegs,
 }
+
+crate::state_struct!(AiRegs { dram_addr, len, control, dacrate, bitrate, dma_pending });
+crate::state_struct!(ViRegs { current_line, status });
+crate::state_struct!(PiRegs { dram_addr, cart_addr, status });
+crate::state_struct!(SiRegs { status });
+crate::state_struct!(DpRegs { start, end, current, status });
+crate::state_struct!(MiRegs { intr_mask, intr, mode });
+crate::state_struct!(MmioSpace { ai, vi, pi, si, dp, mi });
 
 /// Whether `offset` (already in `RdramAddr`-offset space -- i.e.
 /// `RdramAddr::offset()`'s return value, `real_address -

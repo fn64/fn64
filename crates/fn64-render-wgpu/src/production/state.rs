@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 mod committed_vi;
+mod save_state;
 use committed_vi::{CommittedVi, ScannedField, WgpuConcurrentViPresenter};
 
 /// The ten durable RDP draw registers the plan walk seeds from durable state
@@ -4284,6 +4285,14 @@ impl RawDpcBackend for WgpuBackend {
                 z_buffers_synced,
             })
         }
+    }
+
+    fn save_renderer_state(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {
+        self.save_renderer(rdram)
+    }
+
+    fn load_renderer_state(&mut self, state: &[u8]) -> Result<(), RenderError> {
+        self.load_renderer(state)
     }
 
     fn invalidate_gpu_resident_rdram_range(

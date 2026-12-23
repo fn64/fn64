@@ -82,6 +82,15 @@ impl CommittedViState {
         self.hidden_coverage = Some(hidden);
     }
 
+    /// Install a loaded state's hidden bits. `None` is a console that has not
+    /// drawn yet.
+    pub(in crate::production) fn replace_hidden_coverage(
+        &mut self,
+        hidden: Option<Arc<RdramHiddenCoverage>>,
+    ) {
+        self.hidden_coverage = hidden;
+    }
+
     pub(in crate::production) fn publish_gpu_color_target(
         &mut self,
         key: ColorTargetKey,

@@ -943,6 +943,177 @@ const fn signed_9(raw: u16) -> i16 {
     ((raw << 7) as i16) >> 7
 }
 
+/// Codecs for the RDP registers a save state carries.
+pub(crate) mod save_codec {
+    use super::*;
+    use fn64_render_ir::PhysicalMemoryLayout;
+    use fn64_runtime::state_codec::{StateCodec, StateDecodeError, StateReader};
+    use fn64_runtime::{state_enum, state_struct};
+
+    state_struct!(OtherMode { high, low });
+    state_struct!(FillColor { 0 });
+    state_struct!(Color4 { 0 });
+    state_struct!(PrimLod { lod_frac, lod_min });
+    state_struct!(PrimColor { lod, color });
+    state_struct!(PrimDepth { z, dz });
+    state_struct!(SetConvertState { k0, k1, k2, k3, k4, k5 });
+    state_struct!(SetKeyRState { width_r, center_r, scale_r });
+    state_struct!(SetKeyGbState { width_g, width_b, center_g, scale_g, center_b, scale_b });
+    state_enum!(ImageFormat {
+        0 => Rgba, 1 => Yuv, 2 => ColorIndex, 3 => IntensityAlpha, 4 => Intensity,
+    });
+    state_enum!(PixelSize { 0 => Bits4, 1 => Bits8, 2 => Bits16, 3 => Bits32 });
+
+    /// Everything [`RdpState`] holds except the host's target height and the
+    /// residency cache, which belong to the loading backend.
+    pub(crate) struct RdpRegisters {
+        other_mode: OtherMode,
+        color_image: Option<ColorImage>,
+        z_image: Option<ZImage>,
+        fill_color: Option<FillColor>,
+        env_color: Color4,
+        prim_color: PrimColor,
+        blend_color: Color4,
+        fog_color: Color4,
+        convert: Option<SetConvertState>,
+        key_r: Option<SetKeyRState>,
+        key_gb: Option<SetKeyGbState>,
+        prim_depth: Option<PrimDepth>,
+        combine: CombineParams,
+        scissor: Option<crate::targets::RdpScissorRect>,
+        tmem: TmemState,
+        target_rows: crate::targets::ColorImageRows,
+    }
+    state_struct!(RdpRegisters {
+        other_mode, color_image, z_image, fill_color, env_color, prim_color, blend_color,
+        fog_color, convert, key_r, key_gb, prim_depth, combine, scissor, tmem, target_rows,
+    });
+
+    impl RdpRegisters {
+        pub(crate) fn capture(state: &RdpState) -> Self {
+            let RdpState {
+                other_mode,
+                color_image,
+                z_image,
+                fill_color,
+                env_color,
+                prim_color,
+                blend_color,
+                fog_color,
+                convert,
+                key_r,
+                key_gb,
+                prim_depth,
+                combine,
+                scissor,
+                tmem,
+                color_target_height: _,
+                target_rows,
+                known_resident_targets: _,
+            } = state;
+            Self {
+                other_mode: *other_mode,
+                color_image: *color_image,
+                z_image: *z_image,
+                fill_color: *fill_color,
+                env_color: *env_color,
+                prim_color: *prim_color,
+                blend_color: *blend_color,
+                fog_color: *fog_color,
+                convert: *convert,
+                key_r: *key_r,
+                key_gb: *key_gb,
+                prim_depth: *prim_depth,
+                combine: *combine,
+                scissor: *scissor,
+                tmem: tmem.clone(),
+                target_rows: *target_rows,
+            }
+        }
+
+        pub(crate) fn apply(self, state: &mut RdpState) {
+            *state = RdpState {
+                other_mode: self.other_mode,
+                color_image: self.color_image,
+                z_image: self.z_image,
+                fill_color: self.fill_color,
+                env_color: self.env_color,
+                prim_color: self.prim_color,
+                blend_color: self.blend_color,
+                fog_color: self.fog_color,
+                convert: self.convert,
+                key_r: self.key_r,
+                key_gb: self.key_gb,
+                prim_depth: self.prim_depth,
+                combine: self.combine,
+                scissor: self.scissor,
+                tmem: self.tmem,
+                color_target_height: state.color_target_height,
+                target_rows: self.target_rows,
+                known_resident_targets: Vec::new(),
+            };
+        }
+    }
+
+    pub(crate) fn encode_layout(layout: PhysicalMemoryLayout, out: &mut Vec<u8>) {
+        layout.bytes().encode(out);
+    }
+
+    pub(crate) fn decode_layout(
+        input: &mut StateReader<'_>,
+    ) -> Result<PhysicalMemoryLayout, StateDecodeError> {
+        let bytes = u32::decode(input)?;
+        PhysicalMemoryLayout::try_new(bytes).map_err(|_| StateDecodeError::InvalidValue {
+            what: "RDRAM layout",
+            value: u64::from(bytes),
+        })
+    }
+
+    pub(crate) fn encode_address(address: PhysicalAddress, out: &mut Vec<u8>) {
+        encode_layout(address.layout(), out);
+        address.get().encode(out);
+    }
+
+    pub(crate) fn decode_address(
+        input: &mut StateReader<'_>,
+    ) -> Result<PhysicalAddress, StateDecodeError> {
+        let layout = decode_layout(input)?;
+        let address = u32::decode(input)?;
+        layout.address(address).map_err(|_| StateDecodeError::InvalidValue {
+            what: "RDP address",
+            value: u64::from(address),
+        })
+    }
+
+    impl StateCodec for ColorImage {
+        fn encode(&self, out: &mut Vec<u8>) {
+            let Self { format, size, width, address } = self;
+            format.encode(out);
+            size.encode(out);
+            width.encode(out);
+            encode_address(*address, out);
+        }
+        fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+            Ok(Self {
+                format: StateCodec::decode(input)?,
+                size: StateCodec::decode(input)?,
+                width: StateCodec::decode(input)?,
+                address: decode_address(input)?,
+            })
+        }
+    }
+
+    impl StateCodec for ZImage {
+        fn encode(&self, out: &mut Vec<u8>) {
+            let Self { address } = self;
+            encode_address(*address, out);
+        }
+        fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+            decode_address(input).map(|address| Self { address })
+        }
+    }
+}
+
 /// Durable renderer state is immutable to the decoder. A caller can publish a
 /// staged result only at a later owner-controlled commit boundary.
 #[derive(Debug, PartialEq, Eq)]

@@ -5,7 +5,7 @@ use egui::{
     Vec2,
 };
 
-use super::model::{CouchPort, NativeStatus, PortOccupant};
+use super::model::{CouchPort, NativeStatus, PortOccupant, Toast};
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 
 /// Text tab with an amber underline when selected.
@@ -154,6 +154,30 @@ pub(super) fn drop_zone(ui: &Ui, rect: Rect, hovering: bool) {
         stroke,
         StrokeKind::Inside,
     );
+}
+
+/// A pill near the top of `area`, the visible game.
+pub(super) fn draw_toast(ui: &Ui, area: Rect, toast: &Toast<'_>) {
+    let color = if toast.failed { ALERT } else { TEXT };
+    let galley = ui.painter().layout(
+        toast.text.to_owned(),
+        FontId::proportional(14.0),
+        color,
+        (area.width() - 64.0).max(80.0),
+    );
+    let pill = Rect::from_center_size(
+        Pos2::new(area.center().x, area.top() + 24.0 + galley.size().y / 2.0),
+        galley.size() + Vec2::new(28.0, 16.0),
+    );
+    ui.painter().rect(
+        pill,
+        CornerRadius::same(12),
+        SURFACE.gamma_multiply(0.92),
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let text = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), pill);
+    ui.painter().galley(text.min, galley, color);
 }
 
 pub(super) fn child_at(ui: &mut Ui, rect: Rect) -> Ui {

@@ -80,6 +80,11 @@ impl ProfilePaths {
         &self.roms_dir
     }
 
+    /// Save states: `<data_dir>/fn64/states/<rom-digest>/`.
+    pub fn states_dir(&self) -> PathBuf {
+        self.saves_dir.with_file_name("states")
+    }
+
     /// Natively compiled games. Private: they contain code derived from the
     /// user's ROMs.
     pub fn aot_cache_dir(&self) -> PathBuf {

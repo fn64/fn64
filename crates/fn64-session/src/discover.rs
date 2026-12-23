@@ -158,6 +158,11 @@ impl PreparedRom {
         self.profile.save_type()
     }
 
+    /// Digest of the normalized image, which keys this game's save states.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
     /// Lowercase hex SHA-256 of the normalized image.
     pub fn sha256_hex(&self) -> String {
         self.sha256.iter().map(|b| format!("{b:02x}")).collect()

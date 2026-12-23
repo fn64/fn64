@@ -341,7 +341,7 @@ pub struct PiDma<R: RomStorage> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingEepromWrite {
+pub(crate) struct PendingEepromWrite {
     offset: usize,
     data: [u8; EEPROM_BLOCK_SIZE],
     ready_at: Cycles,
@@ -355,6 +355,14 @@ pub struct PendingEepromWriteSnapshot {
     pub data: [u8; EEPROM_BLOCK_SIZE],
     pub ready_at: Cycles,
 }
+
+crate::state_struct!(PendingEepromWrite { offset, data, ready_at });
+crate::state_struct!(DmaCompletion { direction, dram_addr, device, len });
+crate::state_enum!(PiDeviceAddress {
+    0 => RomOffset { 0 offset },
+    1 => SramOffset { 0 offset },
+    2 => Dom1Addr3Offset { 0 offset },
+});
 
 impl<R: RomStorage> PiDma<R> {
     pub fn new(rom: R) -> Self {
@@ -447,6 +455,26 @@ impl<R: RomStorage> PiDma<R> {
                 data: pending.data,
                 ready_at: pending.ready_at,
             })
+    }
+
+    pub(crate) fn pending_eeprom_write(&self) -> Option<PendingEepromWrite> {
+        self.pending_eeprom_write
+    }
+
+    /// Install a save state's view of the save chip. Equal bytes are not
+    /// rewritten, so a load that changes nothing leaves the save file alone.
+    pub(crate) fn load_save_state(
+        &mut self,
+        bytes: Option<&[u8]>,
+        pending: Option<PendingEepromWrite>,
+    ) {
+        if let (Some(save), Some(bytes)) = (self.save.as_deref_mut(), bytes) {
+            if save.snapshot_bytes() != bytes {
+                save.write_from(0, bytes);
+            }
+        }
+        self.pending_eeprom_write = pending;
+        self.save_operations.clear();
     }
 
     fn eeprom_kind(&self) -> Result<EepromKind, EepromError> {

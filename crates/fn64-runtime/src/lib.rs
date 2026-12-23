@@ -28,6 +28,7 @@ pub mod rom;
 pub mod rsp;
 pub mod save;
 pub mod si;
+pub mod state_codec;
 pub mod thread;
 pub mod timer;
 pub mod timing_census;

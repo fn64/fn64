@@ -10,6 +10,7 @@ use super::home::{draw_home, HomeState};
 use super::layout::{compute_drawer_rect, ViewportRect};
 use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab};
 use super::theme::apply_couch_theme;
+use super::widgets::draw_toast;
 use crate::model::GamepadNavEvent;
 use crate::overlay::Overlay;
 
@@ -438,6 +439,11 @@ impl CouchUi {
         let full_output = ctx.run_ui(raw, |ui| {
             if open {
                 ptt = draw_drawer(ui, drawer_rect, snapshot, drawer, hovering, &mut commands);
+            }
+            if let Some(toast) = &snapshot.toast {
+                let screen = ui.max_rect();
+                let right = if open { drawer_rect.left() } else { screen.right() };
+                draw_toast(ui, screen.with_max_x(right), toast);
             }
         });
         if ptt != self.ptt_held {

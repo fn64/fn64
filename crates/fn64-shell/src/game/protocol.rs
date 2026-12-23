@@ -10,6 +10,8 @@ pub(super) struct ReadyInfo {
     pub title: String,
     /// The booted cartridge's save device, for the Couch Drawer.
     pub save_chip: String,
+    /// Slot times and save/load results, shared for the session's life.
+    pub save_states: crate::save_states::SaveStateBoard,
     pub icon_rgba: Vec<u8>,
     pub video: VideoConfig,
     /// Loaded host audio presentation preferences (single load from boot, with
@@ -125,6 +127,8 @@ pub(super) enum EmuCommand {
     Ui(UiState),
     Video(Box<VideoConfig>),
     InvalidatePresentCache,
+    SaveState(fn64_ui::couch::StateSlot),
+    LoadState(fn64_ui::couch::StateSlot),
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {

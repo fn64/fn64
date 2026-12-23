@@ -1542,6 +1542,16 @@ fn track_catalog_nested_mutation<R>(
     result
 }
 
+/// Replace RDRAM from a save state. Executable generations over changed bytes
+/// are journaled and invalidated like any other host write.
+pub(crate) fn track_save_state_load(rdram: &mut [u8], saved: &[u8]) {
+    track_catalog_nested_mutation(
+        rdram,
+        |rdram| rdram.copy_from_slice(saved),
+        fn64_cpu_runtime::notify_host_abi_write,
+    )
+}
+
 pub(crate) fn track_rdp_renderer_mutation<R>(
     rdram: &mut [u8],
     operation: impl FnOnce(&mut [u8]) -> R,

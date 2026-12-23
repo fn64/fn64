@@ -87,6 +87,8 @@ pub enum DmaDirection {
     FromRdram,
 }
 
+crate::state_enum!(DmaDirection { 0 => ToRdram, 1 => FromRdram });
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum TaskKind {
     Graphics,

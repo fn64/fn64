@@ -196,6 +196,9 @@ mod rom_shelf;
 /// that opens it.
 #[allow(dead_code)]
 mod save_file;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod save_states;
 #[allow(dead_code)]
 mod screenshot;
 /// What this build is running on: the recompiler lane, the renderer, and
@@ -856,6 +859,10 @@ mod game {
     struct Shell {
         identity: crate::game_identity::GameIdentity,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
+        /// `None` when no slot can belong to this session, as in netplay.
+        #[cfg(not(fn64_game_linked))]
+        save_states: Option<crate::save_states::SaveStates>,
+        save_state_board: crate::save_states::SaveStateBoard,
         title_settings: Option<crate::title::TitleSettingsState>,
         flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
         /// Presentation-only wgpu geometry/texture-pack control handle (present
@@ -1911,6 +1918,20 @@ mod game {
                     std::process::exit(2)
                 })
             });
+            #[cfg(not(fn64_game_linked))]
+            let save_states = knobs.netplay.is_none().then(|| {
+                let digest = crate::netplay::parse_hex(identity.id())
+                    .expect("a game identity is its ROM's SHA-256");
+                let save = crate::save_file::save_path_for_sha(
+                    profile_paths.saves_dir(),
+                    identity.id(),
+                );
+                crate::save_states::SaveStates::new(
+                    fn64_session::save_states::StateSlots::new(&profile_paths.states_dir(), digest),
+                    save.clone(),
+                    save.with_extension("p1.mpk"),
+                )
+            });
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]
             // SAFETY: `rdram` is owned by the returned Shell, which lives
@@ -2086,6 +2107,15 @@ mod game {
                 in_flight_field: None,
                 boot_held_advance: None,
                 netplay_was_stalled: knobs.netplay.is_some(),
+                #[cfg(not(fn64_game_linked))]
+                save_state_board: save_states
+                    .as_ref()
+                    .map(crate::save_states::SaveStates::board)
+                    .unwrap_or_default(),
+                #[cfg(fn64_game_linked)]
+                save_state_board: Default::default(),
+                #[cfg(not(fn64_game_linked))]
+                save_states,
                 identity,
                 title_settings: Some(title_settings),
                 flight_recorder,
@@ -3809,7 +3839,61 @@ mod game {
             } else if !suppress_pump_redraw {
                 self.publish_frame(endpoint);
             }
+            #[cfg(not(fn64_game_linked))]
+            if self.save_states.as_mut().is_some_and(|states| states.poll()) {
+                self.invalidate_present_cache();
+            }
             self.settle_frame_trip()
+        }
+
+        fn save_state(&mut self, slot: fn64_ui::couch::StateSlot) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                states.save(slot);
+                self.invalidate_present_cache();
+                return;
+            }
+            self.refuse_save_state("save", slot);
+        }
+
+        fn load_state(&mut self, slot: fn64_ui::couch::StateSlot) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                if states.load(slot) {
+                    self.follow_loaded_timeline();
+                }
+                self.invalidate_present_cache();
+                return;
+            }
+            self.refuse_save_state("load", slot);
+        }
+
+        fn refuse_save_state(&mut self, verb: &str, slot: fn64_ui::couch::StateSlot) {
+            self.save_state_board.post(
+                format!(
+                    "Couldn't {verb} {}: this session has no save states",
+                    crate::save_states::slot_name(slot)
+                ),
+                true,
+            );
+            self.invalidate_present_cache();
+        }
+
+        /// Guest time and counters just jumped, usually backward. Everything
+        /// here that paces or compares against them starts over.
+        #[cfg(not(fn64_game_linked))]
+        fn follow_loaded_timeline(&mut self) {
+            self.emulated_wall_clock = None;
+            self.boot_held_advance = None;
+            self.last_swap_count = fn64_abi::vi_swap_count();
+            self.last_watcher_swap_count = 0;
+            if let Some(driver) = &mut self.rdram_watcher_driver {
+                driver.reset_history();
+            }
+            self.last_interp_swap_count = 0;
+            if let Some(control) = &self.wgpu_control {
+                control.interpolation().reset_history();
+            }
         }
 
         fn report_av_sync_landmarks(&mut self) {
@@ -3955,6 +4039,7 @@ mod game {
             ReadyInfo {
                 title: self.identity.display_title().to_owned(),
                 save_chip: format!("{:?}", self.save_chip),
+                save_states: self.save_state_board.clone(),
                 icon_rgba: self.identity.icon_rgba(crate::app_identity::ICON_SIZE),
                 video: self.video.clone(),
                 audio: self.audio.clone(),
@@ -4078,7 +4163,7 @@ mod game {
                     // The window owns the settings (and is the sole live writer
                     // to `interpolation_control` after boot, preventing queued
                     // `EmuCommand::Video` messages from transiently reverting a
-                    // rapid double-F5 toggle); this thread owns the per-field
+                    // rapid double-F6 toggle); this thread owns the per-field
                     // camera derived from guest state.
                     let field_camera = self.video.field_camera;
                     self.video = *video;
@@ -4092,6 +4177,8 @@ mod game {
                     }
                 }
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
+                EmuCommand::SaveState(slot) => self.save_state(slot),
+                EmuCommand::LoadState(slot) => self.load_state(slot),
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
                     if let Some(fr) = self.flight_recorder.as_mut() {
@@ -4278,6 +4365,8 @@ mod game {
                     }
                     EmuCommand::Start { .. }
                     | EmuCommand::Video(_)
+                    | EmuCommand::SaveState(_)
+                    | EmuCommand::LoadState(_)
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );
@@ -4308,6 +4397,10 @@ mod game {
         println!("{}", crate::intake::hotkey_hint(&ready.screenshot_dir));
         endpoint.announce_ready(ready);
         run_paced(&mut *shell, &endpoint);
+        #[cfg(not(fn64_game_linked))]
+        if let Some(states) = &mut shell.save_states {
+            states.finish();
+        }
         shell.drain_final_reports(&endpoint);
         let path = shell.exit_path;
         prepare_clean_exit(&mut shell, path, &mut abi);

@@ -401,7 +401,7 @@ impl PresentationGeometryControl {
         self.0.texture_pack.wait_for_pending_overrides(timeout)
     }
 
-    fn bump_generation(&self) {
+    pub(super) fn bump_generation(&self) {
         self.0.stamp.fetch_add(STAMP_GENERATION, Ordering::AcqRel);
     }
 

@@ -16,8 +16,11 @@ use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
+use crate::save_states::SaveStateBoard;
 use crate::video_config::RenderResolution;
-use fn64_ui::couch::{CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus};
+use fn64_ui::couch::{
+    CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus, StateSlot,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -69,6 +72,9 @@ pub(super) struct WindowApp {
     staged_heartbeat_due: bool,
     staged_visualizer_state: Option<ControllerVisualizerState>,
     save_chip: String,
+    save_states: SaveStateBoard,
+    /// The slot F5, F9 and the drawer act on.
+    state_slot: StateSlot,
     hud_line: Option<String>,
     started: bool,
     sent_ui: Option<UiState>,
@@ -143,6 +149,8 @@ impl WindowApp {
             staged_heartbeat_due: false,
             staged_visualizer_state: None,
             save_chip: ready.save_chip,
+            save_states: ready.save_states,
+            state_slot: StateSlot::default(),
             hud_line: None,
             started: false,
             sent_ui: None,
@@ -540,7 +548,7 @@ impl WindowApp {
                 crate::overlay::HudReadout {
                     profile,
                     geometry_supported: self.video.geometry_control.is_some(),
-                    scale_shortcut: crate::overlay::scale_shortcut_unbound(&self.config),
+                    scale_shortcut: crate::overlay::shortcut_unbound(&self.config, KeyCode::F4),
                     geometry: crate::overlay::geometry_readout(
                         self.video
                             .geometry_control
@@ -686,6 +694,8 @@ impl WindowApp {
                 video: &self.video,
                 port_mask: self.gamepads.connected_port_mask(),
                 save_chip: Some(&self.save_chip),
+                save_states: &self.save_states,
+                state_slot: self.state_slot,
             },
         );
         if repaint {
@@ -771,6 +781,9 @@ impl WindowApp {
             CouchCommand::SetEngineMode(_) => {
                 self.couch_note("This build is linked to one engine.");
             }
+            CouchCommand::SelectStateSlot(slot) => self.state_slot = slot,
+            CouchCommand::SaveState(slot) => self.send(EmuCommand::SaveState(slot)),
+            CouchCommand::LoadState(slot) => self.send(EmuCommand::LoadState(slot)),
             CouchCommand::ExportStandaloneApp => {
                 self.couch_note("Standalone export is not available yet.");
             }
@@ -1137,7 +1150,7 @@ impl WindowApp {
             && !self.overlay.open
             && self.video.hud_visible()
             && self.video.geometry_control.is_some()
-            && crate::overlay::scale_shortcut_unbound(&self.config)
+            && crate::overlay::shortcut_unbound(&self.config, code)
         {
             if let Some(id) = self.video.resolution_key().map(str::to_owned) {
                 if pressed {
@@ -1155,9 +1168,22 @@ impl WindowApp {
                 return;
             }
         }
-        if code == KeyCode::F5
+        if matches!(code, KeyCode::F5 | KeyCode::F9)
             && !self.overlay.open
-            && crate::overlay::frame_rate_shortcut_unbound(&self.config)
+            && crate::overlay::shortcut_unbound(&self.config, code)
+        {
+            if pressed {
+                let slot = self.state_slot;
+                self.send(match code {
+                    KeyCode::F5 => EmuCommand::SaveState(slot),
+                    _ => EmuCommand::LoadState(slot),
+                });
+            }
+            return;
+        }
+        if code == KeyCode::F6
+            && !self.overlay.open
+            && crate::overlay::shortcut_unbound(&self.config, code)
         {
             if pressed {
                 let next = self.video.effective_frame_rate().cycle_next();
@@ -1166,7 +1192,7 @@ impl WindowApp {
                 self.display_pacer.set_target(next.presentation());
                 let compat = self.video.frame_rate_compatibility();
                 println!(
-                    "[fn64-shell] frame rate -> {} (F5, {}: {})",
+                    "[fn64-shell] frame rate -> {} (F6, {}: {})",
                     next.label(),
                     compat.short_badge(),
                     compat.detail_text()

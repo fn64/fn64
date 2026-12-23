@@ -1,0 +1,559 @@
+//! Whole-session save states for GuestKernel catalog sessions.
+//!
+//! Such a session has one coroutine, and it parks in a catalog runner between
+//! dispatch slices. Everything the next slice reads is then in owners this
+//! crate can reach, plus the runner's CPU context and pending exit, which
+//! [`park`] lends to the host while the coroutine is suspended. So a state is
+//! restored in place: no coroutine stack is saved or rebuilt.
+//!
+//! Host-kernel and linked-C sessions keep guest progress in native stacks and
+//! are refused.
+
+use super::*;
+use crate::recompiled::{set_shared_tlb, shared_tlb, track_save_state_load, TlbEntries};
+use crate::task_dispatch::{
+    load_lle_poll, save_lle_poll, LoadedRspTask, RspTaskAdmissionGeneration, RspTaskLineage,
+    SavedPollingTask, SavedRspInterpreter,
+};
+use fn64_cpu_runtime::{
+    BlockExit, ExecutionKey, GuestPc, RecompContext, RecompContextEvidenceSnapshotV1,
+    TlbEntryRaw,
+};
+use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
+use fn64_runtime::state_codec::{
+    decode_state, encode_state, StateBytes, StateCodec, StateDecodeError, StateReader,
+};
+pub use fn64_runtime::device::SaveBlocker;
+use fn64_runtime::device::DeviceFabricState;
+use fn64_runtime::executor::ExecutorState;
+use fn64_runtime::{state_struct, MmioSpace};
+use std::collections::HashMap;
+
+/// Raise when the encoding of any saved owner changes.
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SaveStateError {
+    #[error("not ready yet: {0}")]
+    Busy(&'static str),
+    #[error("save states are not available: {0}")]
+    Unsupported(&'static str),
+    #[error("the save state is damaged: {0}")]
+    Malformed(#[from] StateDecodeError),
+    #[error("the save state does not fit this session: {0}")]
+    Incompatible(&'static str),
+    #[error(transparent)]
+    Renderer(#[from] fn64_render::RenderError),
+}
+
+impl From<SaveBlocker> for SaveStateError {
+    fn from(blocker: SaveBlocker) -> Self {
+        match blocker {
+            SaveBlocker::Busy(reason) => Self::Busy(reason),
+            SaveBlocker::Unsupported(reason) => Self::Unsupported(reason),
+        }
+    }
+}
+
+/// The runner locals a suspended catalog coroutine resumes from.
+#[derive(Clone, Copy)]
+struct ParkedRunner {
+    ctx: *mut RecompContext,
+    exit: *mut BlockExit,
+}
+
+thread_local! {
+    static PARKED: Cell<Option<ParkedRunner>> = const { Cell::new(None) };
+}
+
+/// Lend `ctx` and `exit` to the host for as long as `suspend` keeps this
+/// coroutine off the CPU. Clears the loan on unwind too.
+pub(crate) fn park(ctx: &mut RecompContext, exit: &mut BlockExit, suspend: impl FnOnce()) {
+    struct Loan;
+    impl Drop for Loan {
+        fn drop(&mut self) {
+            PARKED.set(None);
+        }
+    }
+    PARKED.set(Some(ParkedRunner { ctx, exit }));
+    let _loan = Loan;
+    suspend();
+}
+
+/// Run `f` on the parked runner. `None` while no catalog coroutine is parked.
+fn with_parked<R>(f: impl FnOnce(&mut RecompContext, &mut BlockExit) -> R) -> Option<R> {
+    let ParkedRunner { ctx, exit } = PARKED.get()?;
+    // SAFETY: the loan is set only while `park`'s frame, which holds the
+    // unique borrows, is suspended on this thread. Host code runs between
+    // scheduling steps, so the frame cannot resume during `f`.
+    Some(unsafe { f(&mut *ctx, &mut *exit) })
+}
+
+#[derive(Clone, Copy)]
+struct SavedTlb(TlbEntries);
+
+impl StateCodec for SavedTlb {
+    fn encode(&self, out: &mut Vec<u8>) {
+        for entry in &self.0 {
+            let TlbEntryRaw { page_mask, entry_hi, entry_lo0, entry_lo1 } = entry;
+            (*page_mask, *entry_hi).encode(out);
+            (*entry_lo0, *entry_lo1).encode(out);
+        }
+    }
+    fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+        let mut entries = [TlbEntryRaw::default(); 32];
+        for entry in &mut entries {
+            let (page_mask, entry_hi) = StateCodec::decode(input)?;
+            let (entry_lo0, entry_lo1) = StateCodec::decode(input)?;
+            *entry = TlbEntryRaw { page_mask, entry_hi, entry_lo0, entry_lo1 };
+        }
+        Ok(Self(entries))
+    }
+}
+
+struct SavedCpu(RecompContextEvidenceSnapshotV1);
+
+macro_rules! cpu_codec {
+    ($($field:ident),* $(,)?) => {
+        impl StateCodec for SavedCpu {
+            fn encode(&self, out: &mut Vec<u8>) {
+                SavedTlb(self.0.tlb_entries).encode(out);
+                $(self.0.$field.encode(out);)*
+            }
+            fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+                Ok(Self(RecompContextEvidenceSnapshotV1 {
+                    tlb_entries: SavedTlb::decode(input)?.0,
+                    $($field: StateCodec::decode(input)?,)*
+                }))
+            }
+        }
+    };
+}
+cpu_codec!(
+    gprs, hi, lo, physical_fgrs, fpu_cond, fcsr, ll_reservation, cop0_count, cop0_compare,
+    cop0_count_write, cop0_compare_write, cop0_cond, cop0_status, cop0_cause, cop0_epc,
+    cop0_error_epc, cop0_badvaddr, cop0_context, cop0_xcontext, cop0_index, cop0_entry_lo0,
+    cop0_entry_lo1, cop0_page_mask, cop0_wired, cop0_entry_hi, cop0_random_phase, cop0_watch_lo,
+    cop0_watch_hi, cop0_config, cop0_tag_lo, os_interrupt_mask, thread_return_pc,
+);
+
+/// The parked runner: its CPU and where the next slice starts. The bank that
+/// PC resolves from names this session's program, not the machine, so a load
+/// keeps the live one.
+struct SavedRunner {
+    cpu: SavedCpu,
+    pc: u32,
+    shared_tlb: Option<SavedTlb>,
+    icache_tags: Vec<u32>,
+}
+state_struct!(SavedRunner { cpu, pc, shared_tlb, icache_tags });
+
+struct SavedPiCompletion {
+    request: PiDmaRequest,
+    owner: PendingPiCompletionOwner,
+    bytes_committed: bool,
+}
+state_struct!(SavedPiCompletion { request, owner, bytes_committed });
+
+enum SavedSiOwner {
+    ProcessRdram,
+    OsEvent,
+}
+fn64_runtime::state_enum!(SavedSiOwner { 0 => ProcessRdram, 1 => OsEvent });
+
+struct SavedSiCompletion {
+    request: fn64_runtime::SiDmaRequest,
+    owner: SavedSiOwner,
+}
+state_struct!(SavedSiCompletion { request, owner });
+
+/// Guest-visible [`HostState`] above the device fabric.
+struct SavedHost {
+    pending_pi_completions: Vec<SavedPiCompletion>,
+    pending_si_completion: Option<SavedSiCompletion>,
+    controller_manager: ControllerManagerState,
+    ai_next_buffer_bug_flag: bool,
+    pending_vi_mode: Option<PendingViMode>,
+    active_vi_mode: Option<PendingViMode>,
+    pending_vi_control: Option<u32>,
+    pending_vi_x_scale: Option<f32>,
+    pending_vi_y_scale: Option<f32>,
+    active_vi_x_scale: f32,
+    active_vi_y_scale: f32,
+    rsp_boot_images: HashMap<u32, Vec<u8>>,
+    loaded_rsp_task: Option<LoadedRspTask>,
+    next_rsp_task_admission_generation: RspTaskAdmissionGeneration,
+    rsp_task_lineages: HashMap<u32, RspTaskLineage>,
+    rsp_interpreter: SavedRspInterpreter,
+    flash: save::FlashState,
+    rdram_regs: pi::RdramChipRegisterFile,
+    guest_running_thread_global: Option<RdramAddr>,
+    guest_running_thread_global_mapped: Option<u32>,
+}
+state_struct!(SavedHost {
+    pending_pi_completions,
+    pending_si_completion,
+    controller_manager,
+    ai_next_buffer_bug_flag,
+    pending_vi_mode,
+    active_vi_mode,
+    pending_vi_control,
+    pending_vi_x_scale,
+    pending_vi_y_scale,
+    active_vi_x_scale,
+    active_vi_y_scale,
+    rsp_boot_images,
+    loaded_rsp_task,
+    next_rsp_task_admission_generation,
+    rsp_task_lineages,
+    rsp_interpreter,
+    flash,
+    rdram_regs,
+    guest_running_thread_global,
+    guest_running_thread_global_mapped,
+});
+
+impl SavedHost {
+    fn capture(host: &HostState) -> Result<Self, SaveBlocker> {
+        // Every other HostState field is session configuration, host policy,
+        // telemetry, or an owner saved beside this one.
+        classify_host_evidence_fields(host);
+        let (rdram, len) = (host.runtime_rdram, host.runtime_rdram_len);
+        let pending_pi_completions = host
+            .pending_pi_completions
+            .iter()
+            .map(|pending| {
+                (pending.rdram == rdram && pending.rdram_len == len)
+                    .then_some(SavedPiCompletion {
+                        request: pending.request,
+                        owner: pending.owner,
+                        bytes_committed: pending.bytes_committed,
+                    })
+                    .ok_or(SaveBlocker::Busy("a PI transfer targets a private buffer"))
+            })
+            .collect::<Result<_, _>>()?;
+        let pending_si_completion = host
+            .pending_si_completion
+            .map(|pending| {
+                let owner = match pending.owner {
+                    PendingSiCompletionOwner::ProcessRdram { .. } => SavedSiOwner::ProcessRdram,
+                    PendingSiCompletionOwner::OsEvent => SavedSiOwner::OsEvent,
+                    PendingSiCompletionOwner::PfsIsPlug(_) => {
+                        return Err(SaveBlocker::Busy("a Controller Pak probe is running"))
+                    }
+                };
+                Ok(SavedSiCompletion { request: pending.request, owner })
+            })
+            .transpose()?;
+        Ok(Self {
+            pending_pi_completions,
+            pending_si_completion,
+            controller_manager: host.controller_manager,
+            ai_next_buffer_bug_flag: host.ai_next_buffer_bug_flag,
+            pending_vi_mode: host.pending_vi_mode,
+            active_vi_mode: host.active_vi_mode,
+            pending_vi_control: host.pending_vi_control,
+            pending_vi_x_scale: host.pending_vi_x_scale,
+            pending_vi_y_scale: host.pending_vi_y_scale,
+            active_vi_x_scale: host.active_vi_x_scale,
+            active_vi_y_scale: host.active_vi_y_scale,
+            rsp_boot_images: host.rsp_boot_images.clone(),
+            loaded_rsp_task: host.loaded_rsp_task,
+            next_rsp_task_admission_generation: host.next_rsp_task_admission_generation,
+            rsp_task_lineages: host.rsp_task_lineages.clone(),
+            rsp_interpreter: host
+                .rsp_interpreter_state
+                .save()
+                .ok_or(SaveBlocker::Busy("the RSP holds an RDP submission"))?,
+            flash: host.flash.clone(),
+            rdram_regs: host.rdram_regs.clone(),
+            guest_running_thread_global: host.guest_running_thread_global,
+            guest_running_thread_global_mapped: host.guest_running_thread_global_mapped,
+        })
+    }
+
+    fn apply(self, host: &mut HostState) {
+        let (rdram, rdram_len) = (host.runtime_rdram, host.runtime_rdram_len);
+        host.pending_pi_completions = self
+            .pending_pi_completions
+            .into_iter()
+            .map(|SavedPiCompletion { request, owner, bytes_committed }| PendingPiCompletion {
+                request,
+                rdram,
+                rdram_len,
+                owner,
+                bytes_committed,
+            })
+            .collect();
+        host.pending_si_completion =
+            self.pending_si_completion.map(|SavedSiCompletion { request, owner }| {
+                PendingSiCompletion {
+                    request,
+                    owner: match owner {
+                        SavedSiOwner::ProcessRdram => {
+                            PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len }
+                        }
+                        SavedSiOwner::OsEvent => PendingSiCompletionOwner::OsEvent,
+                    },
+                }
+            });
+        host.controller_manager = self.controller_manager;
+        host.ai_next_buffer_bug_flag = self.ai_next_buffer_bug_flag;
+        host.pending_vi_mode = self.pending_vi_mode;
+        host.active_vi_mode = self.active_vi_mode;
+        host.pending_vi_control = self.pending_vi_control;
+        host.pending_vi_x_scale = self.pending_vi_x_scale;
+        host.pending_vi_y_scale = self.pending_vi_y_scale;
+        host.active_vi_x_scale = self.active_vi_x_scale;
+        host.active_vi_y_scale = self.active_vi_y_scale;
+        host.rsp_boot_images = self.rsp_boot_images;
+        host.loaded_rsp_task = self.loaded_rsp_task;
+        host.next_rsp_task_admission_generation = self.next_rsp_task_admission_generation;
+        host.rsp_task_lineages = self.rsp_task_lineages;
+        host.rsp_interpreter_state =
+            task_dispatch::RspInterpreterStateEvidenceSnapshot::load(self.rsp_interpreter);
+        host.flash = self.flash;
+        host.rdram_regs = self.rdram_regs;
+        host.guest_running_thread_global = self.guest_running_thread_global;
+        host.guest_running_thread_global_mapped = self.guest_running_thread_global_mapped;
+    }
+}
+
+struct SessionState {
+    runner: SavedRunner,
+    executor: ExecutorState,
+    fabric: DeviceFabricState,
+    host: SavedHost,
+    rsp_phase: Option<SavedPollingTask>,
+    mmio: MmioSpace,
+    renderer: Option<StateBytes>,
+    rdram: StateBytes,
+}
+state_struct!(SessionState {
+    runner,
+    executor,
+    fabric,
+    host,
+    rsp_phase,
+    mmio,
+    renderer,
+    rdram,
+});
+
+/// The exit a slice stopped at, when the next slice simply continues there.
+fn resume_key(exit: BlockExit) -> Option<ExecutionKey> {
+    match exit {
+        BlockExit::Checkpoint(next) | BlockExit::Yield(next) => Some(next),
+        _ => None,
+    }
+}
+
+/// Why the session cannot be saved or loaded right now. `Busy` clears within
+/// a few scheduling steps; `Unsupported` never does.
+///
+/// Call between scheduling steps, on the emulation thread.
+pub fn blocker() -> Option<SaveBlocker> {
+    if let Some(blocker) = with_executor(|executor| executor.save_blocker()) {
+        return Some(blocker);
+    }
+    if si::authoritative_controller_input_installed() {
+        return Some(SaveBlocker::Unsupported("a netplay session is running"));
+    }
+    if with_host(|host| host.runtime_rdram_len != DEFAULT_RDRAM_SIZE) {
+        return Some(SaveBlocker::Unsupported("this program does not run in the catalog lane"));
+    }
+    if with_parked(|_, exit| resume_key(*exit)).flatten().is_none() {
+        return Some(SaveBlocker::Busy("the CPU is not at a block boundary"));
+    }
+    if task_dispatch::HLE_RENDER_CONTINUATION.with_borrow(Option::is_some)
+        || task_dispatch::async_lle_render_pending()
+    {
+        return Some(SaveBlocker::Busy("a graphics task is rendering"));
+    }
+    with_host(|host| {
+        if !host.pending_host_interrupt_routes.is_empty() || !host.completed_pfs_is_plug.is_empty()
+        {
+            return Some(SaveBlocker::Busy("the host is delivering an interrupt"));
+        }
+        host.device_fabric.save_blocker()
+    })
+}
+
+/// Encode the session, then continue it from the encoded state, so this
+/// timeline and a later [`LoadableState::restore`] start from the same
+/// machine: anything left out of the format is reset in both.
+pub fn capture() -> Result<Vec<u8>, SaveStateError> {
+    let state = read_session()?;
+    let bytes = encode_state(&state);
+    apply(state)?;
+    Ok(bytes)
+}
+
+/// A decoded [`capture`], not yet installed.
+pub struct LoadableState(SessionState);
+
+impl LoadableState {
+    pub fn decode(bytes: &[u8]) -> Result<Self, SaveStateError> {
+        Ok(Self(decode_state(bytes)?))
+    }
+
+    /// The cartridge save device's bytes, which [`Self::restore`] writes over
+    /// the player's current ones.
+    pub fn cartridge_save(&self) -> Option<&[u8]> {
+        self.0.fabric.cartridge.bytes.as_deref()
+    }
+
+    /// Raw image of the Controller Pak in `port`, which [`Self::restore`]
+    /// mounts in place of the player's current one.
+    pub fn controller_pak_image(&self, port: usize) -> Option<&[u8]> {
+        self.0.executor.controller_pak_image(port)
+    }
+
+    /// Replace the session, which must run the cartridge the state was
+    /// captured from. An error leaves the session unchanged.
+    pub fn restore(self) -> Result<(), SaveStateError> {
+        if let Some(blocker) = blocker() {
+            return Err(blocker.into());
+        }
+        apply(self.0)?;
+        drop(vi::take_presented_source_field());
+        drop(vi::take_presented_post_vi_field());
+        restart_audio();
+        Ok(())
+    }
+}
+
+/// Move the host audio stream to the loaded timeline, starting with the DMAs
+/// that timeline already has in flight.
+fn restart_audio() {
+    let (rdram, period, (dmas, playing)) = with_host(|host| {
+        (
+            host.runtime_rdram,
+            host.device_fabric.ai_sample_period(),
+            host.device_fabric.ai_dmas_in_flight(),
+        )
+    });
+    let registered = task_dispatch::AUDIO_BACKEND.with_borrow_mut(|backend| {
+        backend.as_mut().map(|backend| backend.restart_timeline()).is_some()
+    });
+    if !registered {
+        return;
+    }
+    if let Ok(period) = period {
+        task_dispatch::notify_audio_sample_period(period);
+    }
+    for (id, request) in dmas {
+        // SAFETY: the registered RDRAM allocation covers the audio bound, and
+        // no guest runs here.
+        unsafe {
+            task_dispatch::deliver_ai_buffer(
+                rdram,
+                request.dram_addr.offset() as usize,
+                request.len as usize,
+                Some(id),
+            )
+        };
+    }
+    if let Some(start) = playing {
+        task_dispatch::notify_audio_dma_started(start);
+    }
+}
+
+fn read_session() -> Result<SessionState, SaveStateError> {
+    if let Some(blocker) = blocker() {
+        return Err(blocker.into());
+    }
+    let host = with_host(|host| SavedHost::capture(host))?;
+    let rsp_phase =
+        save_lle_poll().map_err(|()| SaveStateError::Busy("the RSP holds an RDP submission"))?;
+    // SAFETY: no guest runs until this returns; see `live_rdram`.
+    let live = unsafe { live_rdram() };
+    let renderer = task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| {
+        let Some(backend) = backend else { return Ok(None) };
+        recompiled::track_rdp_renderer_mutation(live, |rdram| {
+            backend.backend_mut("save state").save_renderer_state(rdram)
+        })
+        .map(|state| Some(StateBytes(state)))
+    })?;
+    let runner = with_parked(|ctx, exit| {
+        let next = resume_key(*exit).expect("checked by blocker");
+        SavedRunner {
+            cpu: SavedCpu(ctx.evidence_snapshot_v1()),
+            pc: next.pc.get(),
+            shared_tlb: shared_tlb().map(SavedTlb),
+            icache_tags: fn64_cpu_runtime::cpi::icache_tags().to_vec(),
+        }
+    })
+    .expect("checked by blocker");
+    Ok(SessionState {
+        runner,
+        executor: with_executor(|executor| executor.save_state()),
+        fabric: with_host(|host| host.device_fabric.save_state()),
+        host,
+        rsp_phase,
+        mmio: ai::MMIO.with_borrow(Clone::clone),
+        renderer,
+        rdram: StateBytes(live.to_vec()),
+    })
+}
+
+/// Every check that can fail runs before the first owner changes.
+fn apply(state: SessionState) -> Result<(), SaveStateError> {
+    let SessionState { runner, executor, fabric, host, rsp_phase, mmio, renderer, rdram } = state;
+    let refuse = |reason| Err(SaveStateError::Incompatible(reason));
+    let Ok(icache_tags) = runner.icache_tags.try_into() else {
+        return refuse("the instruction cache has another size");
+    };
+    if !RecompContext::accepts_evidence_snapshot_v1(&runner.cpu.0) {
+        return refuse("the CPU registers are impossible");
+    }
+    if rdram.0.len() != DEFAULT_RDRAM_SIZE {
+        return refuse("RDRAM has another size");
+    }
+    if !with_executor(|live| live.accepts_state(&executor)) {
+        return refuse("the CPU thread differs");
+    }
+    if !with_host(|live| live.device_fabric.accepts_cartridge_save(&fabric.cartridge)) {
+        return refuse("the cartridge save type differs");
+    }
+    task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| match (backend, &renderer) {
+        (Some(backend), Some(state)) => backend
+            .backend_mut("load state")
+            .load_renderer_state(&state.0)
+            .map_err(SaveStateError::from),
+        (None, None) => Ok(()),
+        _ => refuse("the renderer differs"),
+    })?;
+
+    task_dispatch::clear_gpu_resident_ranges();
+    // SAFETY: no guest runs until this returns; see `live_rdram`.
+    track_save_state_load(unsafe { live_rdram() }, &rdram.0);
+    with_executor(|live| live.load_state(executor));
+    with_host(|live| {
+        live.device_fabric.load_state(fabric);
+        host.apply(live);
+    });
+    load_lle_poll(rsp_phase);
+    ai::MMIO.set(mmio);
+    set_shared_tlb(runner.shared_tlb.map(|tlb| tlb.0));
+    fn64_cpu_runtime::cpi::restore_icache_tags(&icache_tags);
+    fn64_cpu_runtime::discard_executable_write_boundary();
+    fn64_cpu_runtime::discard_interrupt_window_boundary();
+    with_parked(|ctx, exit| {
+        ctx.restore_evidence_snapshot_v1(&runner.cpu.0);
+        let live = resume_key(*exit).expect("checked by blocker");
+        *exit = BlockExit::Checkpoint(ExecutionKey::new(live.bank, GuestPc::new(runner.pc)));
+    })
+    .expect("the runner is still parked");
+    Ok(())
+}
+
+/// # Safety
+/// The caller must be the emulation thread between scheduling steps, and must
+/// drop the slice before the guest or another owner of RDRAM runs.
+unsafe fn live_rdram<'a>() -> &'a mut [u8] {
+    let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert_eq!(len, DEFAULT_RDRAM_SIZE);
+    // SAFETY: the registered allocation lives until session teardown.
+    unsafe { std::slice::from_raw_parts_mut(rdram, len) }
+}

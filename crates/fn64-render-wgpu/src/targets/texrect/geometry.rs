@@ -303,6 +303,10 @@ pub struct RdpScissorRect {
     mode: u8,
 }
 
+fn64_runtime::state_struct!(RdpScissorRect {
+    upper_left_x, upper_left_y, lower_right_x, lower_right_y, mode,
+});
+
 impl RdpScissorRect {
     /// Latches one decoded `G_SETSCISSOR`, in the quarter-pixel units the
     /// wire carries. No rounding, no reordering: the RDP latches whatever

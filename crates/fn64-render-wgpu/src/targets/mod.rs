@@ -265,6 +265,27 @@ pub(crate) struct ColorImageRows {
     len: usize,
 }
 
+impl fn64_runtime::state_codec::StateCodec for ColorImageRows {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.live().to_vec().encode(out);
+    }
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        let live = Vec::<(u32, u32, u32)>::decode(input)?;
+        if live.len() > Self::CAPACITY {
+            return Err(fn64_runtime::state_codec::StateDecodeError::InvalidValue {
+                what: "tall color image count",
+                value: live.len() as u64,
+            });
+        }
+        let mut rows = Self::default();
+        rows.entries[..live.len()].copy_from_slice(&live);
+        rows.len = live.len();
+        Ok(rows)
+    }
+}
+
 impl ColorImageRows {
     /// Distinct tall images remembered; the least recently raised drops
     /// first. Retail games bind a handful of framebuffers.
@@ -2178,6 +2199,82 @@ pub(crate) const fn physical_ranges_overlap(a: PhysicalRange, b: PhysicalRange) 
     a_start < b_end && b_start < a_end
 }
 
+/// RDP memory state that has no guest-visible byte: the ninth bits behind
+/// color writes and the working Z behind depth writes. Pixels themselves are
+/// in RDRAM once the backend has synchronized it.
+#[derive(Clone)]
+pub(crate) struct SavedRdpMemory {
+    layout: PhysicalMemoryLayout,
+    hidden_coverage: Arc<RdramHiddenCoverage>,
+    depth_buffers: Arc<RdramDepthBuffers>,
+}
+
+impl SavedRdpMemory {
+    pub(crate) const fn layout(&self) -> PhysicalMemoryLayout {
+        self.layout
+    }
+}
+
+impl fn64_runtime::state_codec::StateCodec for SavedRdpMemory {
+    fn encode(&self, out: &mut Vec<u8>) {
+        crate::state::save_codec::encode_layout(self.layout, out);
+        self.hidden_coverage.encode_pages(out);
+        self.depth_buffers.surfaces.len().encode(out);
+        for (address, surface) in &self.depth_buffers.surfaces {
+            address.encode(out);
+            surface.extent.width.encode(out);
+            surface.extent.height.encode(out);
+            for cell in surface.cells.iter() {
+                // Z is 18 bits and the DeltaZ exponent four.
+                (cell.z | u32::from(cell.dz) << 18 | (cell.source as u32) << 22).encode(out);
+            }
+        }
+    }
+
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        use fn64_runtime::state_codec::StateDecodeError;
+        let layout = crate::state::save_codec::decode_layout(input)?;
+        let hidden_coverage = Arc::new(RdramHiddenCoverage::decode_pages(layout, input)?);
+        let mut depth_buffers = RdramDepthBuffers::default();
+        for _ in 0..usize::decode(input)? {
+            let address = u32::decode(input)?;
+            let (width, height) = <(u32, u32)>::decode(input)?;
+            let extent = ColorTargetExtent::try_new(width, height)
+                .ok()
+                .filter(|extent| u64::from(extent.pixels()) * 2 <= u64::from(layout.bytes()))
+                .ok_or(StateDecodeError::InvalidValue {
+                    what: "depth surface extent",
+                    value: u64::from(width) << 32 | u64::from(height),
+                })?;
+            let cells = (0..extent.pixels())
+                .map(|_| {
+                    let packed = u32::decode(input)?;
+                    let source = match packed >> 22 {
+                        0 => DepthCellSource::Image,
+                        // Drawn by a lane that tracks no stale Z image, so no
+                        // flush reached it. Kept as it was.
+                        1 => DepthCellSource::DrawnPending,
+                        2 => DepthCellSource::DrawnSynced,
+                        _ => {
+                            return Err(StateDecodeError::InvalidValue {
+                                what: "resident depth cell",
+                                value: u64::from(packed),
+                            })
+                        }
+                    };
+                    Ok(DepthCell { z: packed & 0x3_ffff, dz: (packed >> 18 & 0xf) as u8, source })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            depth_buffers
+                .surfaces
+                .insert(address, DepthSurface { extent, cells: Arc::new(cells) });
+        }
+        Ok(Self { layout, hidden_coverage, depth_buffers: Arc::new(depth_buffers) })
+    }
+}
+
 impl ColorTargetRegistry {
     pub fn try_new(layout: PhysicalMemoryLayout, capacity: usize) -> Result<Self, TargetError> {
         let capacity = NonZeroUsize::new(capacity).ok_or(TargetError::ZeroRegistryCapacity)?;
@@ -2190,6 +2287,27 @@ impl ColorTargetRegistry {
             hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout)),
             depth_buffers: Arc::new(RdramDepthBuffers::default()),
         })
+    }
+
+    /// Requires every GPU-resident colour and depth image to be in guest RDRAM.
+    pub(crate) fn save_rdp_memory(&self) -> SavedRdpMemory {
+        SavedRdpMemory {
+            layout: self.layout,
+            hidden_coverage: Arc::clone(&self.hidden_coverage),
+            depth_buffers: Arc::clone(&self.depth_buffers),
+        }
+    }
+
+    /// Replace the hidden RDP memory and drop every resident, so the next draw
+    /// of each target seeds from the loaded RDRAM. Generations keep rising.
+    pub(crate) fn load_rdp_memory(&mut self, saved: SavedRdpMemory) {
+        for resident in self.residents.drain(..) {
+            self.retired_watermark = self.retired_watermark.max(resident.generation.get());
+        }
+        self.transaction_pins.clear();
+        self.layout = saved.layout;
+        self.hidden_coverage = saved.hidden_coverage;
+        self.depth_buffers = saved.depth_buffers;
     }
 
     fn resident_generation(&self, key: ColorTargetKey) -> Option<TargetGeneration> {

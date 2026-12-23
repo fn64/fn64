@@ -539,6 +539,34 @@ impl RdramHiddenCoverage {
         }
     }
 
+    pub(super) fn encode_pages(&self, out: &mut Vec<u8>) {
+        use fn64_runtime::state_codec::StateCodec;
+        let live = || self.pages.iter().enumerate().filter_map(|(i, page)| Some((i, page.as_ref()?)));
+        live().count().encode(out);
+        for (index, page) in live() {
+            index.encode(out);
+            page.encode(out);
+        }
+    }
+
+    pub(super) fn decode_pages(
+        layout: PhysicalMemoryLayout,
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        use fn64_runtime::state_codec::{StateCodec, StateDecodeError};
+        let mut coverage = Self::new(layout);
+        for _ in 0..usize::decode(input)? {
+            coverage.ensure_storage();
+            let index = usize::decode(input)?;
+            let page = <[u32; Self::PAGE_SLOTS]>::decode(input)?;
+            *coverage.pages.get_mut(index).ok_or(StateDecodeError::InvalidValue {
+                what: "hidden coverage page",
+                value: index as u64,
+            })? = Some(Arc::new(page));
+        }
+        Ok(coverage)
+    }
+
     fn slot(&self, address: u32) -> Option<usize> {
         if address & 1 != 0 || address >= self.layout.bytes() {
             return None;

@@ -1517,10 +1517,13 @@ fn run_catalog_block_program_dynamic(
             if live.mutation_state.is_some() {
                 clean_handoff::set_post_yield_executor_clean(true);
             }
-            crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
+            let checkpoint = fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
                 stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
                 preemption: checkpoint_preemption(ctx),
+            };
+            crate::save_state::park(ctx, &mut dispatched.exit, || {
+                crate::suspend_active_coroutine(checkpoint);
             });
             // Resolution below translates through the TLB other threads
             // may have changed while this one was parked.
@@ -1810,10 +1813,13 @@ pub(super) fn run_catalog_block_program(
             if live.mutation_state.is_some() {
                 clean_handoff::set_post_yield_executor_clean(true);
             }
-            crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
+            let checkpoint = fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
                 stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
                 preemption: checkpoint_preemption(ctx),
+            };
+            crate::save_state::park(ctx, &mut dispatched.exit, || {
+                crate::suspend_active_coroutine(checkpoint);
             });
             // The ON-STACK cost of suspending: the journal flush and the switch
             // itself, with the time this stack spent PARKED subtracted by
@@ -2411,13 +2417,21 @@ pub(super) fn reset_for_session() {
     dispatch_census::reset_for_session();
 }
 
-type TlbEntries = [fn64_cpu_runtime::TlbEntryRaw; 32];
+pub(crate) type TlbEntries = [fn64_cpu_runtime::TlbEntryRaw; 32];
 
 thread_local! {
     /// The VR4300 has one TLB that every thread sees. Each coroutine keeps its
     /// own `RsContext`, so a dispatch slice loads this copy first and
     /// publishes its own TLB writes afterwards. `None` until the first slice.
     static SHARED_TLB: Cell<Option<TlbEntries>> = const { Cell::new(None) };
+}
+
+pub(crate) fn shared_tlb() -> Option<TlbEntries> {
+    SHARED_TLB.get()
+}
+
+pub(crate) fn set_shared_tlb(entries: Option<TlbEntries>) {
+    SHARED_TLB.set(entries);
 }
 
 /// Load the CPU-wide TLB into `ctx`; returns what the slice started from.

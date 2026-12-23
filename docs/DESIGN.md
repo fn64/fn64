@@ -294,7 +294,7 @@ Measurements live in the
   `[game.<sha256>] frame-rate`, decouples host display presentation cadence
   (`Native` / `33.33 ms` / `16.67 ms` / `8.33 ms`) from `EmulatedWallClock` /
   `VI_RETRACE` via drift-free `HostDisplayPacer` in `WindowApp`, and supports
-  live mid-gameplay switching via UI or unbound `F5` without restarting the
+  live mid-gameplay switching via UI or unbound `F6` without restarting the
   process or mutating guest VI / `fn64-audio` timing. Current nonclaims:
   automatic generic GBI 3D HLE sub-frame scene re-rendering (`alpha in (0, 1)`)
   and CPU-skinning / framebuffer-feedback / correspondence-stability detectors
@@ -1470,9 +1470,47 @@ retained the full 162-requirement denominator. It satisfied 12 assignments and
 left 150 explicit; incomplete matrix verification did not discard or relabel
 the missing requirements.
 
-#### Instruction-exact savestate transplant is NOT REPRESENTABLE here (negative result, 2026-07-14)
+#### Save states exist on the GuestKernel catalog lane only
 
-This is an architecture fact about the runtime's shape, kept here because the
+`fn64_abi::save_state` saves and restores a whole session, and
+`fn64_session::save_states` stores it in four slots per ROM, at
+`<data-dir>/fn64/states/<rom-digest>/slot-<1..4>.fn64state`. The desktop app
+binds **F5** (save), **F9** (load) and the Couch Drawer's Save States section.
+
+It works because a GuestKernel session is one coroutine that parks in a catalog
+runner between dispatch slices. The runner lends its CPU context and pending
+exit to the host while it is parked (`save_state::park`), and every other input
+to the next slice is in an owner the host can already reach. A load therefore
+overwrites the state in place. It never saves or rebuilds a coroutine stack.
+
+- **Refused, with a message:** host-kernel sessions, linked-C and whole-function
+  builds, netplay, an attached Transfer Pak or Voice unit, and a crashed guest.
+  Those keep guest progress in native stacks or in a peer. The next section
+  still applies to them.
+- **Waits:** a save or load first steps the session, for at most two fields,
+  until no RDP batch, interrupt delivery or private DMA is in flight. A
+  suspended RSP phase is saved as it is.
+- **Determinism:** a save encodes the session and then continues from the
+  encoded state, so both timelines start from the same machine. The
+  `fn64-session` test `a_loaded_session_replays_120_fields_bit_for_bit` compares
+  RDRAM, guest time and presented pixels at each of 120 fields, then the encoded
+  state. It does so for the loaded session, a new session that loads the state,
+  and a session that never saved. Host audio samples are not compared.
+- **Files:** magic, format version, ROM digest, SHA-256 of the zlib payload, then
+  the payload, replaced by rename. Another ROM, another format or any damage is
+  a typed error raised before the session changes. States do not cross format
+  versions; raise `fn64_abi::save_state::FORMAT_VERSION` with any encoding
+  change.
+- **Player saves:** a load restores the cartridge save and the port 1 Controller
+  Pak. Whichever file differs is first copied to `<file>.pre-load.bak`.
+
+#### Instruction-exact savestate transplant is NOT REPRESENTABLE on the function lanes (negative result, 2026-07-14)
+
+This section covers the whole-function, host-kernel and linked-C lanes, and
+importing another emulator's savestate. fn64's own save states, on the lane that
+can represent them, are described above.
+
+This is an architecture fact about those lanes' shape, kept here because the
 code that discovered it has been deleted (see below) and a future session must
 not re-derive it the expensive way — or, worse, re-add a mupen64plus savestate
 parser believing it closes a gap. It does not. There is no gap; there is a
@@ -1509,8 +1547,8 @@ that comparison and nothing more.
 This is a statement about the current function-granularity lane, not a permanent
 limit on fn64. `UNIVERSAL-RUNTIME-PLAN.md` defines the bank-qualified
 arbitrary-PC block lane that removes the representability wall. Until its U1
-gate passes, savestate resume remains unrepresentable and no tool may claim
-otherwise. The working-tree sparse emitter now compiles a real digest-verified
+gate passes, resuming a foreign savestate remains unrepresentable and no tool
+may claim otherwise. The working-tree sparse emitter now compiles a real digest-verified
 N64 bank without decoding holes. `BlockProgram` atomically registers the owned
 `CodeBank` with the generated callable and rechecks a sparse entry before
 invocation; emitted code supplies the bank-bound registration helper. The live

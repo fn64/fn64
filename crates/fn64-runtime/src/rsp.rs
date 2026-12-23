@@ -53,6 +53,9 @@ pub enum RspMemoryBank {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RspMemAddr(u16);
 
+crate::state_struct!(RspMemAddr { 0 });
+crate::state_struct!(RspMemory { dmem, imem, imem_generation });
+
 impl RspMemAddr {
     pub const fn from_register(value: u32) -> Self {
         Self((value & 0x1fff) as u16)
@@ -291,6 +294,12 @@ pub const OS_TASK_YIELDED: u32 = 1;
 /// DMEM offset where libultra's `osSpTaskLoad` places the 64-byte `OSTask`
 /// for rspboot (public libultra manual, RSP task-submission ABI).
 pub const OS_TASK_DMEM_OFFSET: usize = 0xfc0;
+
+crate::state_struct!(OsTaskHeader {
+    task_type, flags, ucode_boot, ucode_boot_size, ucode, ucode_size, ucode_data,
+    ucode_data_size, dram_stack, dram_stack_size, output_buff, output_buff_size,
+    data_ptr, data_size, yield_data_ptr, yield_data_size,
+});
 
 impl OsTaskHeader {
     /// Decode the big-endian `OSTask` a guest wrote at DMEM

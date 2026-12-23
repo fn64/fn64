@@ -2,18 +2,22 @@
 //! renders. [`Presenter`](crate::present::Presenter) owns one so every path
 //! that presents the game boxes the frame and paints the drawer alike.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, EngineMode, GameAspect,
-    GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, ViewFilter,
-    ViewportRect, VisualsState,
+    GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, SaveStates,
+    StateSlot, Toast, ViewFilter, ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
+use crate::save_states::{age, Notice, SaveStateBoard};
 use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
 
 const CHAT_HISTORY: usize = 100;
+const TOAST_TIME: Duration = Duration::from_secs(2);
+/// Failures say why, so they stay long enough to read.
+const FAILED_TOAST_TIME: Duration = Duration::from_secs(5);
 const FPS_WINDOW: Duration = Duration::from_secs(1);
 /// Stands in for an online room so the chat composer is usable; no drawer
 /// view prints the code.
@@ -26,6 +30,8 @@ pub struct DockHost<'a> {
     pub save_chip: Option<&'a str>,
     pub engine: EngineMode,
     pub native: NativeStatus<'a>,
+    pub save_states: &'a SaveStateBoard,
+    pub state_slot: StateSlot,
 }
 
 struct Line {
@@ -43,6 +49,7 @@ pub struct CouchDock {
     frames: u32,
     frames_since: Instant,
     fps: Option<f32>,
+    toast: Option<(Notice, Instant)>,
 }
 
 impl CouchDock {
@@ -57,6 +64,7 @@ impl CouchDock {
             frames: 0,
             frames_since: Instant::now(),
             fps: None,
+            toast: None,
         };
         dock.note("Chat is local to this screen: online rooms are not available yet.");
         dock
@@ -147,7 +155,24 @@ impl CouchDock {
                 }
             }
         });
+        while let Some(notice) = host.save_states.take_notice() {
+            self.toast = Some((notice, Instant::now()));
+        }
+        self.toast = self.toast.take().filter(|(notice, since)| {
+            let time = if notice.failed { FAILED_TOAST_TIME } else { TOAST_TIME };
+            since.elapsed() < time
+        });
+        let now = SystemTime::now();
+        let ages = host.save_states.saved_at().map(|at| at.map(|at| age(at, now)));
         let snapshot = GameSnapshot {
+            save_states: host.save_states.available().then(|| SaveStates {
+                active: host.state_slot,
+                saved: ages.each_ref().map(Option::as_deref),
+            }),
+            toast: self.toast.as_ref().map(|(notice, _)| Toast {
+                text: &notice.text,
+                failed: notice.failed,
+            }),
             ports,
             room: Some(RoomInfo { code: LOCAL_ROOM }),
             chat: &chat,
@@ -176,7 +201,10 @@ impl CouchDock {
                 self.ui
                     .prepare_gpu_frame(device, queue, format, frame.full_output, size),
             );
-        (frame.commands, frame.needs_immediate_repaint)
+        (
+            frame.commands,
+            frame.needs_immediate_repaint || self.toast.is_some(),
+        )
     }
 
     pub(crate) fn encode(

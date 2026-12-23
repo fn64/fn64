@@ -384,6 +384,27 @@ pub trait RawDpcBackend {
         Ok(GpuRangeSyncOutcome::AlreadyCoherent)
     }
 
+    /// Write every GPU-resident target back to `rdram` and encode the renderer
+    /// state RDRAM cannot express, for a save state.
+    fn save_renderer_state(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {
+        let _ = rdram;
+        Err(RenderError::Backend {
+            backend: "save-state",
+            reason: "this renderer cannot save its state".to_string(),
+        })
+    }
+
+    /// Replace the renderer state with one [`Self::save_renderer_state`]
+    /// encoded, and drop everything cached from RDRAM. An error leaves the
+    /// renderer unchanged. The caller then replaces RDRAM.
+    fn load_renderer_state(&mut self, state: &[u8]) -> Result<(), RenderError> {
+        let _ = state;
+        Err(RenderError::Backend {
+            backend: "save-state",
+            reason: "this renderer cannot load a saved state".to_string(),
+        })
+    }
+
     /// Invalidate any GPU-resident color/depth surfaces overlapping `range`
     /// after an external guest write (such as PI or RSP DMA into RDRAM) has
     /// overwritten those physical bytes.

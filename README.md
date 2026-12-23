@@ -157,7 +157,11 @@ HUD and excludes the settings overlay, shell HUD, and surrounding black
 bars. **F3** toggles the stack/FPS HUD (a build with no
 linked game always starts with it off unless `--hud` is given). With that HUD visible on the supported
 NWXE cartridge using wgpu, **F4** cycles Native, 2×, and 4× when F4 is
-unbound in the game keymap. **F11** toggles fullscreen and **Esc** exits.
+unbound in the game keymap. **F5** saves the game's state to the active slot
+and **F9** loads it; the Couch Drawer (**Tab**) picks one of four slots. Loading
+also replaces the cartridge save, after copying the current file to
+`.pre-load.bak`. Builds with a linked game and netplay have no save states.
+**F6** cycles the host frame rate. **F11** toggles fullscreen and **Esc** exits.
 In settings, **F1**/**F2**/**F3** select Input/Video/Audio, and **Esc**
 cancels a key capture or closes settings. `--frame-dump` archives raw VI
 samples for renderer comparisons.
@@ -496,7 +500,7 @@ AKI engine; that lineage is why `aki-recomp` appears in older docs. It is a
 legacy checkout fn64 is cutting loose — see ROADMAP Phase H.)
 
 The original runtime-level A/B design depended on an instruction-exact
-savestate transplant. Generated functions are the smallest resumable unit,
+savestate transplant. On the generated-function lanes, functions are the smallest resumable unit,
 which rules out that transplant (see [the design record](docs/DESIGN.md)).
 The boot ladder and the [available differential checks](docs/PARITY-METHOD.md#differential-mechanisms)
 grade behavior. [Keel](keel/) tracks launch blockers. The roadmap still tracks

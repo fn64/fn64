@@ -1,6 +1,7 @@
 use super::*;
 use crate::couch::{
     ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, NativeStatus, PortOccupant, RoomInfo,
+    SaveStates, StateSlot, Toast,
 };
 
 const WINDOW: (u32, u32) = (1600, 900);
@@ -477,4 +478,53 @@ fn only_a_focused_text_field_takes_the_keyboard() {
     game_frame(&mut ui, &game());
     assert!(ui.context().memory(|memory| memory.focused()).is_some());
     assert!(!ui.wants_keyboard_input(), "a focused button is not typing");
+}
+
+#[test]
+fn save_state_controls_act_on_the_active_slot() {
+    let mut ui = CouchUi::new();
+    let mut snapshot = game();
+    assert!(label(&game_frame(&mut ui, &snapshot), "SAVE STATES").is_none());
+
+    snapshot.save_states = Some(SaveStates {
+        active: StateSlot::Two,
+        saved: [Some("just now"), None, None, None],
+    });
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "Empty").is_some());
+    click(&mut ui, &frame, "Load");
+    assert_eq!(game_frame(&mut ui, &snapshot).commands, []);
+    click(&mut ui, &frame, "Save");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SaveState(StateSlot::Two)]
+    );
+    click(&mut ui, &frame, "1");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SelectStateSlot(StateSlot::One)]
+    );
+
+    snapshot.save_states = Some(SaveStates {
+        active: StateSlot::One,
+        ..snapshot.save_states.expect("set above")
+    });
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "just now").is_some());
+    click(&mut ui, &frame, "Load");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::LoadState(StateSlot::One)]
+    );
+}
+
+#[test]
+fn a_toast_centers_over_the_visible_game() {
+    let mut ui = CouchUi::new();
+    let mut snapshot = game();
+    snapshot.toast = Some(Toast { text: "Saved Slot 1", failed: false });
+    let x = |frame: &CouchFrame| label(frame, "Saved Slot 1").expect("toast").x;
+    assert!((x(&game_frame(&mut ui, &snapshot)) - 600.0).abs() < 2.0);
+    ui.set_drawer_open(false);
+    assert!((x(&game_frame(&mut ui, &snapshot)) - 800.0).abs() < 2.0);
 }

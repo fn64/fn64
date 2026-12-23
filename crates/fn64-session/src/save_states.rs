@@ -1,0 +1,187 @@
+//! Save-state files: four slots per ROM, named by the normalized ROM digest.
+//!
+//! The machine encoding is `fn64_abi::save_state`'s. This module wraps it in a
+//! header that refuses another game, another format or a damaged file before
+//! any of it is decoded, and waits for an instant the session can be saved at.
+
+use fn64_abi::save_state::{blocker, FORMAT_VERSION};
+pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
+use sha2::{Digest, Sha256};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+const MAGIC: [u8; 8] = *b"fn64stat";
+/// Far above any real payload; bounds what a crafted file can make us inflate.
+const MAX_PAYLOAD_BYTES: u64 = 64 << 20;
+/// Two NTSC fields of master cycles. An RDP batch or interrupt delivery that
+/// blocks a save clears well inside one.
+const MAX_SETTLE_CYCLES: u64 = 2 * 93_750_000 / 60;
+
+/// One of the four save slots of a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StateSlot {
+    #[default]
+    One,
+    Two,
+    Three,
+    Four,
+}
+
+impl StateSlot {
+    pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The number players see, from 1.
+    pub const fn number(self) -> usize {
+        self.index() + 1
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateFileError {
+    #[error("the slot is empty")]
+    Empty,
+    #[error("this file is not an fn64 save state")]
+    NotAState,
+    #[error("this save state uses format {found}; this build reads format {FORMAT_VERSION}")]
+    OtherFormat { found: u32 },
+    #[error("this save state belongs to another game")]
+    OtherRom,
+    #[error("this save state is damaged")]
+    Damaged,
+    #[error("save state file: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Wrap a captured session for `rom_sha256`.
+pub fn encode_file(rom_sha256: [u8; 32], payload: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let compressed = encoder
+        .write_all(payload)
+        .and_then(|()| encoder.finish())
+        .expect("compressing into memory cannot fail");
+    [
+        &MAGIC[..],
+        &FORMAT_VERSION.to_le_bytes(),
+        &rom_sha256,
+        &Sha256::digest(&compressed),
+        &compressed,
+    ]
+    .concat()
+}
+
+/// The captured session inside `file`, if it is an intact state of this ROM.
+pub fn decode_file(rom_sha256: [u8; 32], file: &[u8]) -> Result<Vec<u8>, StateFileError> {
+    let rest = file.strip_prefix(&MAGIC).ok_or(StateFileError::NotAState)?;
+    let (version, rest) = rest.split_first_chunk().ok_or(StateFileError::Damaged)?;
+    let found = u32::from_le_bytes(*version);
+    if found != FORMAT_VERSION {
+        return Err(StateFileError::OtherFormat { found });
+    }
+    let (saved_rom, rest) = rest.split_first_chunk::<32>().ok_or(StateFileError::Damaged)?;
+    if *saved_rom != rom_sha256 {
+        return Err(StateFileError::OtherRom);
+    }
+    let (checksum, compressed) = rest.split_first_chunk::<32>().ok_or(StateFileError::Damaged)?;
+    if Sha256::digest(compressed)[..] != checksum[..] {
+        return Err(StateFileError::Damaged);
+    }
+    let mut payload = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .take(MAX_PAYLOAD_BYTES)
+        .read_to_end(&mut payload)
+        .map_err(|_| StateFileError::Damaged)?;
+    Ok(payload)
+}
+
+/// Replace `path` whole or not at all.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = directory.join(name);
+    let written = std::fs::File::create(&temporary)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// The slots of one game: `<states>/<rom-digest>/slot-<1..4>.fn64state`.
+#[derive(Clone, Debug)]
+pub struct StateSlots {
+    directory: PathBuf,
+    rom_sha256: [u8; 32],
+}
+
+impl StateSlots {
+    pub fn new(states_dir: &Path, rom_sha256: [u8; 32]) -> Self {
+        let digest: String = rom_sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self { directory: states_dir.join(digest), rom_sha256 }
+    }
+
+    pub fn path(&self, slot: StateSlot) -> PathBuf {
+        self.directory.join(format!("slot-{}.fn64state", slot.number()))
+    }
+
+    /// When each slot was last saved; `None` for an empty one.
+    pub fn saved_at(&self) -> [Option<SystemTime>; 4] {
+        StateSlot::ALL.map(|slot| std::fs::metadata(self.path(slot)).ok()?.modified().ok())
+    }
+
+    pub fn write(&self, slot: StateSlot, payload: &[u8]) -> Result<(), StateFileError> {
+        let file = encode_file(self.rom_sha256, payload);
+        Ok(write_atomically(&self.path(slot), &file)?)
+    }
+
+    pub fn read(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
+        match std::fs::read(self.path(slot)) {
+            Ok(file) => decode_file(self.rom_sha256, &file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(StateFileError::Empty)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Step the session to the next instant it can be saved or replaced at.
+fn settle() -> Result<(), SaveStateError> {
+    let limit = fn64_abi::sim_time() + MAX_SETTLE_CYCLES;
+    loop {
+        match blocker() {
+            None => return Ok(()),
+            Some(blocker @ SaveBlocker::Busy(_)) if fn64_abi::sim_time() < limit => {
+                if !fn64_abi::run_one_step() {
+                    let Some(deadline) = fn64_abi::next_device_deadline() else {
+                        return Err(blocker.into());
+                    };
+                    fn64_abi::advance_virtual_time(deadline.max(fn64_abi::sim_time()));
+                }
+            }
+            Some(blocker) => return Err(blocker.into()),
+        }
+    }
+}
+
+/// Capture this thread's session, stepping it first if it is mid-work.
+pub fn capture_session() -> Result<Vec<u8>, SaveStateError> {
+    settle()?;
+    fn64_abi::save_state::capture()
+}
+
+/// Replace this thread's session. An error leaves it running where it was.
+pub fn restore_session(state: LoadableState) -> Result<(), SaveStateError> {
+    settle()?;
+    state.restore()
+}
+
+#[cfg(test)]
+mod tests;

@@ -24,6 +24,8 @@ pub enum TvType {
     Mpal = 2,
 }
 
+crate::state_enum!(TvType { 0 => Pal, 1 => Ntsc, 2 => Mpal });
+
 /// A destination outside the cartridge codes admitted by the release gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("unknown ROM destination code {0:#04x}")]

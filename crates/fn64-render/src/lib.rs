@@ -214,6 +214,22 @@ pub enum UcodeId {
     /// this crate's own code; it exists for a future adapter to construct.
     Other(u32),
 }
+fn64_runtime::state_enum!(UcodeId {
+    0 => Fast3d,
+    1 => F3dex,
+    2 => F3dlx,
+    3 => F3dlxRej,
+    4 => F3dex2,
+    5 => F3dex2NoN,
+    6 => F3dex2Rej,
+    7 => F3dlx2Rej,
+    8 => F3dzex2,
+    9 => S2dex,
+    10 => S2dex2,
+    11 => L3dex,
+    12 => L3dex2,
+    13 => Other { 0 id },
+});
 
 /// Exact identity of the original microcode-data image paired with one live
 /// IMEM image. The ABI owns the logical RDRAM read and supplies this typed

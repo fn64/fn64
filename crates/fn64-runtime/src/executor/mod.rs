@@ -9,7 +9,9 @@
 //! traces back to a specific rung's evidence, cited inline.
 
 mod authority;
+mod save_state;
 
+pub use save_state::ExecutorState;
 pub use authority::{GuestKernel, HostKernel, KernelAuthority, KernelAuthorityEvidenceSnapshot};
 
 use std::collections::{HashMap, HashSet};

@@ -560,6 +560,11 @@ pub trait AudioBackend {
         let _ = id;
     }
 
+    /// The guest timeline jumped, as a loaded save state makes it: discard PCM
+    /// queued from the old one and accept DMA identities from any start. The
+    /// caller then queues the DMAs in flight on the new timeline again.
+    fn restart_timeline(&mut self) {}
+
     fn sync_landmark(&self) -> Option<AudioSyncLandmark> {
         None
     }
@@ -943,6 +948,8 @@ struct RealtimeOutputSample {
 struct RealtimeOutputShared {
     samples: ArrayQueue<RealtimeOutputSample>,
     retired_through: AtomicU64,
+    /// Set when the queue was emptied for a new timeline.
+    restarted: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1063,6 +1070,7 @@ fn realtime_output_transport(
     let shared = Arc::new(RealtimeOutputShared {
         samples: ArrayQueue::new(sample_cap),
         retired_through: AtomicU64::new(0),
+        restarted: AtomicBool::new(false),
     });
     (
         RealtimeOutputProducer {
@@ -1099,6 +1107,19 @@ impl RealtimeOutputProducer {
         {
             self.dmas.pop_front();
         }
+    }
+
+    /// Drop everything queued and have the callback fade out and rebuild its
+    /// runway before it plays what is pushed next.
+    fn restart(&mut self) {
+        while self.shared.samples.pop().is_some() {}
+        self.shared
+            .retired_through
+            .fetch_max(self.next_sequence, Ordering::AcqRel);
+        self.dmas.clear();
+        // Interleaving closed: the callback may miss the empty ring if the new
+        // timeline refills it first, and would splice the two without a fade.
+        self.shared.restarted.store(true, Ordering::Release);
     }
 
     fn current_dma_bytes_remaining(&self) -> GuestDmaByteCount {
@@ -1180,6 +1201,9 @@ impl RealtimeOutputConsumer {
     }
 
     fn drain_into_f32(&mut self, output: &mut [f32]) -> DrainOutcome {
+        if self.shared.restarted.swap(false, Ordering::AcqRel) {
+            self.declick.starved = true;
+        }
         let ring_sample_slots_before = self.shared.samples.len();
         let delivery_budget = self.declick.budget(
             ring_sample_slots_before,
@@ -1489,6 +1513,11 @@ impl AudioPresentationShared {
         }
     }
 
+    fn restart(&self) {
+        self.latest_complete_dma_id.store(0, Ordering::Release);
+        self.invalidate();
+    }
+
     fn invalidate(&self) {
         self.continuity_generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
@@ -1668,6 +1697,13 @@ impl HostPcmDeliveryGate {
 }
 
 impl HostStreamStartGate {
+    /// Accept DMA identities from any start; a playing stream keeps playing.
+    fn restart(&mut self) {
+        self.queued_before_start = [None; 2];
+        self.last_queued = None;
+        self.last_started = None;
+    }
+
     fn queue_dma(
         &mut self,
         id: fn64_runtime::AiDmaId,
@@ -3726,6 +3762,13 @@ impl AudioBackend for CpalBackend {
         self.redeem_stream_start(start_authorization)
     }
 
+    fn restart_timeline(&mut self) {
+        self.ring.restart();
+        self.reset_resampler();
+        self.stream_start_gate.restart();
+        self.presentation_shared.restart();
+    }
+
     fn notify_dma_retimed(&mut self, id: fn64_runtime::AiDmaId) {
         self.presentation_shared.invalidate();
         if self.sync_probe_shared.dma_id.load(Ordering::Acquire) == id.get() {
@@ -5325,6 +5368,55 @@ mod tests {
             assert!((l - 0.5 * gain).abs() < 1e-6, "{left:?}");
             assert!((r + 0.25 * gain).abs() < 1e-6, "{right:?}");
         }
+    }
+
+    #[test]
+    fn a_restarted_timeline_fades_between_old_and_new_pcm_even_when_refilled_at_once() {
+        const RATE: u32 = 48_000;
+        let rate = HostSampleRateHz::new(RATE);
+        let (mut producer, consumer) = realtime_output_transport(RATE as usize / 2);
+        let mut consumer = consumer.with_declick(ChannelCount::STEREO, rate);
+        let bytes = GuestDmaByteCount::new(4);
+        producer.push_dma(&[i16::MAX; 9_600], bytes, OutputLandmarks::default());
+        let mut played = vec![0.0; 960];
+        consumer.drain_into_f32(&mut played);
+        producer.restart();
+        assert_eq!(producer.len(), 0);
+        producer.push_dma(&[-i16::MAX; 9_600], bytes, OutputLandmarks::default());
+        let mut block = vec![0.0; 960];
+        for _ in 0..4 {
+            consumer.drain_into_f32(&mut block);
+            played.extend_from_slice(&block);
+        }
+        assert!(played[950] > 0.99 && *played.last().unwrap() < -0.99);
+        let ramp = 1.5 / (RATE as f32 * DECLICK_RAMP_MS as f32 / 1000.0);
+        for (index, pair) in played[960 - 2..].windows(3).enumerate() {
+            let step = (pair[2] - pair[0]).abs();
+            assert!(step <= ramp, "step of {step} at slot {index}");
+        }
+    }
+
+    #[test]
+    fn a_playing_stream_accepts_earlier_dma_identities_after_a_restart() {
+        let start = |id| fn64_runtime::AiDmaStart {
+            id: fn64_runtime::AiDmaId::new(id),
+            request: fn64_runtime::AiDmaRequest {
+                dram_addr: fn64_runtime::RdramAddr::from_offset(0),
+                len: 8,
+                sample_rate_hz: 32_000,
+            },
+            started_at: fn64_runtime::EmulatedInstant::default(),
+            dacrate: 0,
+        };
+        let now = std::time::Instant::now();
+        let mut gate = HostStreamStartGate::default();
+        gate.queue_dma(fn64_runtime::AiDmaId::new(9), now);
+        let play = gate.notify_dma_started(start(9)).expect("first DMA plays the stream");
+        gate.redeem(play, || Ok(())).expect("play");
+        gate.restart();
+        assert!(gate.queue_dma(fn64_runtime::AiDmaId::new(4), now).is_none());
+        assert!(gate.notify_dma_started(start(4)).is_none());
+        assert!(matches!(gate.state, HostStreamStartState::Playing(_)));
     }
 
     #[test]

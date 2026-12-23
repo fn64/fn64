@@ -10,6 +10,7 @@ pub enum RspPoll {
     ReadDma,
     FrozenDpc,
 }
+fn64_runtime::state_enum!(RspPoll { 0 => Signal, 1 => ReadDma, 2 => FrozenDpc });
 
 impl CachedImemProgram {
     /// The tail of an exhausted slice is single-stepped to prove that a

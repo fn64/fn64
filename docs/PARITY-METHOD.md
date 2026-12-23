@@ -135,5 +135,5 @@ your claim:
 Diffing against the reference *runtime* (ultramodern et al.) is NOT a
 mechanism this repo has — `fn64-diff` implements a comparator but the
 savestate-transplant path it needed cannot work (see `docs/DESIGN.md`:
-functions are the smallest resumable unit). Do not cite a differential you did
+functions are the smallest resumable unit on the lanes it compares). Do not cite a differential you did
 not run.

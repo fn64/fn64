@@ -477,7 +477,7 @@ successful polls against a recording independently of packet arrival order.
 Delayed lockstep waits for authoritative future inputs. It does not rewind.
 The current whole-function execution lane cannot serialize or restore an
 arbitrary native coroutine continuation. `docs/DESIGN.md` records this as
-"Instruction-exact savestate transplant is NOT REPRESENTABLE here": a saved
+"Instruction-exact savestate transplant is NOT REPRESENTABLE on the function lanes": a saved
 PC normally lies inside a recompiled native function, while the lane exposes
 only whole-function entry points.
 

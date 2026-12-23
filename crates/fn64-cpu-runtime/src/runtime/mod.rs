@@ -778,6 +778,87 @@ impl RecompContext {
         }
     }
 
+    /// Whether [`Self::restore_evidence_snapshot_v1`] accepts `snapshot`:
+    /// Wired and Random must be in the range every live context keeps.
+    pub fn accepts_evidence_snapshot_v1(snapshot: &RecompContextEvidenceSnapshotV1) -> bool {
+        snapshot.cop0_wired < 32 && snapshot.cop0_random_phase < 32 - snapshot.cop0_wired
+    }
+
+    /// Replace every field [`Self::evidence_snapshot_v1`] captures, keeping
+    /// host experiment selection and diagnostic history.
+    pub fn restore_evidence_snapshot_v1(&mut self, snapshot: &RecompContextEvidenceSnapshotV1) {
+        assert!(Self::accepts_evidence_snapshot_v1(snapshot));
+        let RecompContextEvidenceSnapshotV1 {
+            gprs,
+            hi,
+            lo,
+            physical_fgrs,
+            fpu_cond,
+            fcsr,
+            ll_reservation,
+            cop0_count,
+            cop0_compare,
+            cop0_count_write,
+            cop0_compare_write,
+            cop0_cond,
+            cop0_status,
+            cop0_cause,
+            cop0_epc,
+            cop0_error_epc,
+            cop0_badvaddr,
+            cop0_context,
+            cop0_xcontext,
+            cop0_index,
+            tlb_entries,
+            cop0_entry_lo0,
+            cop0_entry_lo1,
+            cop0_page_mask,
+            cop0_wired,
+            cop0_entry_hi,
+            cop0_random_phase,
+            cop0_watch_lo,
+            cop0_watch_hi,
+            cop0_config,
+            cop0_tag_lo,
+            os_interrupt_mask,
+            thread_return_pc,
+        } = *snapshot;
+        self.set_gprs(gprs);
+        self.hi = hi;
+        self.lo = lo;
+        self.fpr.replace_physical_state(PhysicalFgrState::from_words(physical_fgrs));
+        self.fpu_cond = fpu_cond;
+        self.fcsr = fcsr;
+        self.rn_finite_fast_active = self.rn_finite_fast_selected && fcsr & 3 == 0;
+        self.ll_reservation = ll_reservation;
+        self.cop0_count = cop0_count;
+        self.cop0_compare = cop0_compare;
+        self.cop0_count_write = cop0_count_write;
+        self.cop0_compare_write = cop0_compare_write;
+        self.cop0_cond = cop0_cond;
+        self.cop0_status = cop0_status;
+        self.cop0_cause = cop0_cause;
+        self.cop0_epc = cop0_epc;
+        self.cop0_error_epc = cop0_error_epc;
+        self.cop0_badvaddr = cop0_badvaddr;
+        self.cop0_context = cop0_context;
+        self.cop0_xcontext = cop0_xcontext;
+        self.cop0_index = cop0_index;
+        self.tlb_entries = tlb_entries;
+        self.cop0_entry_lo0 = cop0_entry_lo0;
+        self.cop0_entry_lo1 = cop0_entry_lo1;
+        self.cop0_page_mask = cop0_page_mask;
+        self.cop0_wired = cop0_wired;
+        self.cop0_entry_hi = cop0_entry_hi;
+        self.cop0_random_phase = u64::from(cop0_random_phase);
+        self.cop0_watch_lo = cop0_watch_lo;
+        self.cop0_watch_hi = cop0_watch_hi;
+        self.cop0_config = Vr4300ConfigReg::from_mtc0(cop0_config);
+        self.cop0_tag_lo = cop0_tag_lo;
+        self.os_interrupt_mask = os_interrupt_mask;
+        self.thread_return_pc = thread_return_pc.and_then(core::num::NonZeroU32::new);
+    }
+
     /// Reconstruct the architectural CPU state observed at the
     /// IPL3-to-header-entry handoff.
     ///

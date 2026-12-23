@@ -256,7 +256,8 @@ impl InstalledRom {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discover::{BootBank, DiscoverOptions};
+    use crate::discover::DiscoverOptions;
+    use crate::synthetic_kernel::{synthetic_kernel, FIRST_STORE};
 
     #[test]
     fn withheld_entry_revisit_reports_missing_aot_without_retiring_instructions() {
@@ -302,30 +303,10 @@ mod tests {
         );
     }
 
-    /// `lui t0,0x8010; addiu t1,zero,0x64; sw t1,0(t0); b .; nop`
-    const STORE_AND_SPIN: [u32; 5] = [0x3c08_8010, 0x2409_0064, 0xad09_0000, 0x1000_ffff, 0];
-
-    fn synthetic_rom() -> PreparedRom {
-        let mut rom = vec![0; (IPL3_COPY_ROM_START + IPL3_COPY_LEN) as usize];
-        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        rom[8..12].copy_from_slice(&IPL3_COPY_VA_START.to_be_bytes());
-        rom[0x3b..0x3f].copy_from_slice(b"NTSE");
-        for (index, word) in STORE_AND_SPIN.iter().enumerate() {
-            let at = IPL3_COPY_ROM_START as usize + index * 4;
-            rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        let bank = BootBank {
-            rom_start: IPL3_COPY_ROM_START,
-            rom_end: IPL3_COPY_ROM_START + IPL3_COPY_LEN,
-            va_start: IPL3_COPY_VA_START,
-        };
-        PreparedRom::from_boot_bank(rom, bank, DiscoverOptions::default())
-    }
-
     #[test]
     fn a_runtime_image_executes_its_own_code_with_no_linked_title() {
-        std::thread::spawn(|| {
-            let prepared = synthetic_rom();
+        crate::on_session_thread(|| {
+            let prepared = synthetic_kernel();
             assert_eq!(prepared.cart_id(), "NTSE");
             assert_eq!(prepared.tv_type(), fn64_runtime::TvType::Ntsc);
             assert_eq!(
@@ -338,27 +319,26 @@ mod tests {
             installed.start(StartOptions::default()).expect("start");
             let stored = || {
                 fn64_abi::with_registered_physical_rdram_read(|rdram| {
-                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(0x10_0000))
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(FIRST_STORE.0 & 0xff_ffff))
                 })
                 .expect("the ABI owns guest RDRAM after start")
             };
             assert_eq!(stored(), 0);
             for _ in 0..8 {
-                assert!(fn64_abi::run_one_step());
+                if stored() == 0 {
+                    assert!(fn64_abi::run_one_step());
+                }
             }
-            assert_eq!(stored(), 0x64);
-            let _ = fn64_abi::teardown_and_reset_session();
-        })
-        .join()
-        .expect("session thread");
+            assert_eq!(stored(), FIRST_STORE.1);
+        });
     }
 
     #[test]
     fn a_generated_image_for_another_rom_is_refused() {
-        std::thread::spawn(|| {
+        crate::on_session_thread(|| {
             let code =
                 CodeBank::new(BankId::new(1), GuestPc::new(IPL3_COPY_VA_START), vec![0]).unwrap();
-            let error = synthetic_rom()
+            let error = synthetic_kernel()
                 .install()
                 .start(StartOptions {
                     generated: Some(GeneratedProgram {
@@ -371,10 +351,7 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(matches!(error, SessionError::GeneratedProgramMismatch));
-            let _ = fn64_abi::teardown_and_reset_session();
-        })
-        .join()
-        .expect("session thread");
+        });
     }
 
     #[test]

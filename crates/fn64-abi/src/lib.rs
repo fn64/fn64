@@ -728,6 +728,10 @@ enum PendingPiCompletionOwner {
     /// into `OS_EVENT_PI`, which the guest's own PI manager waits on.
     RawOsEvent,
 }
+fn64_runtime::state_enum!(PendingPiCompletionOwner {
+    0 => Managed { ret_queue ret_queue, ret_mesg ret_mesg },
+    1 => RawOsEvent,
+});
 
 #[derive(Clone, Copy)]
 struct PendingPiCompletion {
@@ -778,6 +782,7 @@ struct PendingViMode {
     registers: [u32; 14],
     fields: [[u32; 5]; 2],
 }
+fn64_runtime::state_struct!(PendingViMode { registers, fields });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPiCompletionEvidenceSnapshot {
@@ -1000,6 +1005,7 @@ struct ControllerManagerState {
     initialized: bool,
     channels: u8,
 }
+fn64_runtime::state_struct!(ControllerManagerState { initialized, channels });
 
 impl Default for ControllerManagerState {
     fn default() -> Self {
@@ -2862,6 +2868,8 @@ mod pi;
 pub mod profile;
 mod rdram_view;
 mod save;
+#[cfg(feature = "recomp-rs")]
+pub mod save_state;
 mod session_phase_census;
 mod si;
 mod softmath;

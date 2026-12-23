@@ -221,6 +221,22 @@ pub(crate) struct RdramChipRegisterFile {
     chips: [RdramChip; RDRAM_CHIP_COUNT],
 }
 
+fn64_runtime::state_struct!(RdramChip {
+    device_type,
+    device_id_reg,
+    device_id,
+    delay,
+    mode,
+    refresh_interval,
+    refresh_row,
+    ras_interval,
+    min_interval,
+    address_select,
+    device_manufacturer,
+    row,
+});
+fn64_runtime::state_struct!(RdramChipRegisterFile { chips });
+
 impl Default for RdramChipRegisterFile {
     fn default() -> Self {
         Self::post_ipl3_8mib()

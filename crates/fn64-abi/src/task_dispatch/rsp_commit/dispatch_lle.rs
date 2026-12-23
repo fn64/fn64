@@ -58,6 +58,8 @@ pub(crate) use polling::{
     abandon_lle_poll, advance_lle_poll, advance_paced_rsp, cancel_lle_poll_on_cpu_halt,
     lle_poll_pending, paced_rsp_deadline, take_poll_observation, with_paced_rsp,
 };
+#[cfg(feature = "recomp-rs")]
+pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};
 
 enum Segment {
     Atomic,

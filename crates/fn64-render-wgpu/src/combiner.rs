@@ -163,6 +163,8 @@ pub struct CombineParams {
     high: u32,
 }
 
+fn64_runtime::state_struct!(CombineParams { low, high });
+
 impl CombineParams {
     /// `RDP::setCombine`'s wire split (`src/hle/rt64_rdp.cpp:295-302`, pinned
     /// commit `5473732a822a4423b5696e7cb18fecc425a59875`): `low` is exactly

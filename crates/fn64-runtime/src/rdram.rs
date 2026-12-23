@@ -230,6 +230,8 @@ const KSEG0_BASE_SIGN_EXTENDED: u64 = 0xFFFF_FFFF_8000_0000;
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct RdramAddr(u32);
 
+crate::state_struct!(RdramAddr { 0 });
+
 impl RdramAddr {
     /// Construct directly from an already-resolved rdram-relative byte
     /// offset (e.g. a constant known to already be in this form).

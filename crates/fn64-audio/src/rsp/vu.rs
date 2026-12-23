@@ -495,6 +495,11 @@ pub fn clamp_unsigned_low(acc: &Accumulator, lane: usize) -> u16 {
     }
 }
 
+fn64_runtime::state_struct!(VuRegs { r });
+fn64_runtime::state_struct!(Accumulator { hi_mid, lo });
+fn64_runtime::state_struct!(Flags { vco, vcc, vce });
+fn64_runtime::state_struct!(VuState { regs, acc, flags, div_in, div_in_loaded, div_out });
+
 #[cfg(test)]
 mod tests {
     use super::*;

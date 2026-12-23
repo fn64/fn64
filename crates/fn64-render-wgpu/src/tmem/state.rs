@@ -41,6 +41,32 @@ pub struct TmemState {
     last_load: Option<TmemLoad>,
 }
 
+fn64_runtime::state_struct!(TileState { descriptor, size, last_load_epoch });
+
+/// `last_load` names one submission of the saving process and feeds only
+/// inspection, so it is dropped, as a committed HLE load also does.
+impl fn64_runtime::state_codec::StateCodec for TmemState {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let Self { texture_image, tiles, next_load_epoch, armed_load_sync, last_load: _ } = self;
+        texture_image.encode(out);
+        tiles.encode(out);
+        next_load_epoch.encode(out);
+        armed_load_sync.encode(out);
+    }
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        use fn64_runtime::state_codec::StateCodec;
+        Ok(Self {
+            texture_image: StateCodec::decode(input)?,
+            tiles: StateCodec::decode(input)?,
+            next_load_epoch: StateCodec::decode(input)?,
+            armed_load_sync: StateCodec::decode(input)?,
+            last_load: None,
+        })
+    }
+}
+
 impl TmemState {
     pub const fn texture_image(&self) -> Option<TextureImage> {
         self.texture_image

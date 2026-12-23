@@ -29,6 +29,8 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
         Key::Named(NamedKey::F3) => Some(KeyCode::F3),
         Key::Named(NamedKey::F4) => Some(KeyCode::F4),
         Key::Named(NamedKey::F5) => Some(KeyCode::F5),
+        Key::Named(NamedKey::F6) => Some(KeyCode::F6),
+        Key::Named(NamedKey::F9) => Some(KeyCode::F9),
         Key::Named(NamedKey::F11) => Some(KeyCode::F11),
         Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
         _ => None,
@@ -466,12 +468,9 @@ impl Overlay {
     }
 }
 
-pub fn scale_shortcut_unbound(config: &InputConfig) -> bool {
-    config.button_for_key(KeyCode::F4).is_none() && config.stick_axis(KeyCode::F4).is_none()
-}
-
-pub fn frame_rate_shortcut_unbound(config: &InputConfig) -> bool {
-    config.button_for_key(KeyCode::F5).is_none() && config.stick_axis(KeyCode::F5).is_none()
+/// Whether the player has left `code` to the shell.
+pub fn shortcut_unbound(config: &InputConfig, code: KeyCode) -> bool {
+    config.button_for_key(code).is_none() && config.stick_axis(code).is_none()
 }
 
 pub fn frame_rate_readout(
@@ -479,9 +478,9 @@ pub fn frame_rate_readout(
     compatibility: fn64_render_wgpu::FrameRateCompatibility,
 ) -> String {
     if target == FrameRateTarget::Native {
-        "Native (F5)".to_owned()
+        "Native (F6)".to_owned()
     } else {
-        format!("{} · {} (F5)", target.label(), compatibility.short_badge())
+        format!("{} · {} (F6)", target.label(), compatibility.short_badge())
     }
 }
 
@@ -1552,7 +1551,7 @@ mod tests {
             fn64_render_wgpu::ViStandard::Ntsc60,
         );
 
-        assert!(frame_rate_shortcut_unbound(&config));
+        assert!(shortcut_unbound(&config, KeyCode::F6));
         let restart = apply_commands_with_lock(
             &[fn64_ui::UiCommand::SetFrameRateTarget(
                 fn64_ui::FrameRateTarget::Hz30,

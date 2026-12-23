@@ -4,7 +4,7 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, NativeStatus, PortOccupant, ViewFilter,
+    InternalResolution, NativeStatus, PortOccupant, SaveStates, StateSlot, ViewFilter,
 };
 use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
 use super::widgets::{
@@ -142,6 +142,9 @@ fn draw_couch_tab(
                 );
                 ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
             });
+            if let Some(states) = &snapshot.save_states {
+                draw_save_states(ui, states, commands);
+            }
             ui.add_space(8.0);
             ui.label(
                 RichText::new("ROOM CHAT")
@@ -194,6 +197,26 @@ fn draw_couch_tab(
     }
     telemetry_pill(ui, snapshot);
     ptt_held
+}
+
+fn draw_save_states(ui: &mut Ui, states: &SaveStates<'_>, commands: &mut Vec<CouchCommand>) {
+    section(ui, "SAVE STATES");
+    let slots = StateSlot::ALL.map(|slot| (slot, slot.label()));
+    if let Some(slot) = segmented(ui, states.active, &slots) {
+        commands.push(CouchCommand::SelectStateSlot(slot));
+    }
+    let saved = states.saved[states.active.index()];
+    ui.horizontal_wrapped(|ui| {
+        if primary_button(ui, "Save").on_hover_text("F5").clicked() {
+            commands.push(CouchCommand::SaveState(states.active));
+        }
+        let load = ui.add_enabled(saved.is_some(), egui::Button::new("Load"));
+        if load.on_hover_text("F9").clicked() {
+            commands.push(CouchCommand::LoadState(states.active));
+        }
+        let caption = saved.unwrap_or("Empty");
+        ui.label(RichText::new(caption).small().color(TEXT_MUTED));
+    });
 }
 
 fn telemetry_pill(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {

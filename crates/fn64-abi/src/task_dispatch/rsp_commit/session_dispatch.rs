@@ -545,7 +545,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(in crate::task_dispatch) fn clear_gpu_resident_ranges() {
+pub(crate) fn clear_gpu_resident_ranges() {
     GPU_RESIDENT_RANGES.with(|cell| cell.borrow_mut().clear());
 }
 

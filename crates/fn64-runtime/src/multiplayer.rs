@@ -7,7 +7,8 @@
 //!
 //! This is not rollback netcode. The whole-function execution lane cannot
 //! serialize an arbitrary native coroutine continuation; see `docs/DESIGN.md`
-//! "Instruction-exact savestate transplant is NOT REPRESENTABLE here".
+//! "Instruction-exact savestate transplant is NOT REPRESENTABLE on the function
+//! lanes".
 
 use crate::si::ContInput;
 use std::collections::BTreeMap;

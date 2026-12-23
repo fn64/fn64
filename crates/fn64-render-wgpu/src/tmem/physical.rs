@@ -121,6 +121,15 @@ pub struct PhysicalTmemState {
     last_load_epoch: Option<TmemLoadEpoch>,
 }
 
+/// TMEM contents in a save state. Generations and identities are process-local
+/// publication bookkeeping and stay with the live state.
+pub(crate) struct SavedPhysicalTmem {
+    bytes: Box<[u8; TMEM_LEN]>,
+    valid: Box<[bool; TMEM_LEN]>,
+    last_load_epoch: Option<TmemLoadEpoch>,
+}
+fn64_runtime::state_struct!(SavedPhysicalTmem { bytes, valid, last_load_epoch });
+
 impl PhysicalTmemState {
     pub fn try_new() -> Result<Self, PhysicalTmemError> {
         let identity = NEXT_PHYSICAL_TMEM_STATE_ID
@@ -166,6 +175,26 @@ impl PhysicalTmemState {
     pub fn last_touched_generation(&self, address: u16) -> Option<u64> {
         let address = usize::from(address);
         (address < TMEM_LEN).then(|| self.last_touched_generation[address])
+    }
+
+    pub(crate) fn save_state(&self) -> SavedPhysicalTmem {
+        SavedPhysicalTmem {
+            bytes: self.bytes.clone(),
+            valid: self.valid.clone(),
+            last_load_epoch: self.last_load_epoch,
+        }
+    }
+
+    /// Install saved contents as a new generation of this state.
+    pub(crate) fn load_state(&mut self, saved: SavedPhysicalTmem) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("physical TMEM generation overflow");
+        self.bytes = saved.bytes;
+        self.valid = saved.valid;
+        self.last_load_epoch = saved.last_load_epoch;
+        self.last_touched_generation.fill(self.generation);
     }
 
     /// Snapshots durable physical TMEM into an isolated task-local shadow for

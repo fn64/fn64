@@ -36,6 +36,21 @@ impl TileIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TmemWordAddress(u16);
 
+impl fn64_runtime::state_codec::StateCodec for TmemWordAddress {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        let raw = u16::decode(input)?;
+        Self::try_new(raw).map_err(|_| fn64_runtime::state_codec::StateDecodeError::InvalidValue {
+            what: "TMEM word address",
+            value: u64::from(raw),
+        })
+    }
+}
+
 impl TmemWordAddress {
     pub fn try_new(word: u16) -> Result<Self, &'static str> {
         (word < 512)
@@ -54,6 +69,21 @@ impl TmemWordAddress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileCoordinate(u16);
+
+impl fn64_runtime::state_codec::StateCodec for TileCoordinate {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        let raw = u16::decode(input)?;
+        Self::try_new(raw).map_err(|_| fn64_runtime::state_codec::StateDecodeError::InvalidValue {
+            what: "tile coordinate",
+            value: u64::from(raw),
+        })
+    }
+}
 
 impl TileCoordinate {
     pub fn try_new(raw: u16) -> Result<Self, &'static str> {
@@ -112,6 +142,29 @@ pub struct TextureImage {
     packet_layout: PhysicalMemoryLayout,
 }
 
+impl fn64_runtime::state_codec::StateCodec for TextureImage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let Self { format, size, width, address, packet_layout } = self;
+        format.encode(out);
+        size.encode(out);
+        width.encode(out);
+        crate::state::save_codec::encode_address(*address, out);
+        crate::state::save_codec::encode_layout(*packet_layout, out);
+    }
+    fn decode(
+        input: &mut fn64_runtime::state_codec::StateReader<'_>,
+    ) -> Result<Self, fn64_runtime::state_codec::StateDecodeError> {
+        use fn64_runtime::state_codec::StateCodec;
+        Ok(Self {
+            format: StateCodec::decode(input)?,
+            size: StateCodec::decode(input)?,
+            width: StateCodec::decode(input)?,
+            address: crate::state::save_codec::decode_address(input)?,
+            packet_layout: crate::state::save_codec::decode_layout(input)?,
+        })
+    }
+}
+
 impl TextureImage {
     pub(crate) const fn from_wire(
         format: ImageFormat,
@@ -158,6 +211,8 @@ pub struct TileAddressMode {
     clamp: bool,
 }
 
+fn64_runtime::state_struct!(TileAddressMode { mirror, clamp });
+
 impl TileAddressMode {
     /// Builds the mode from already-decoded mirror/clamp flags, for callers
     /// holding `fn64_render`'s neutral `NeutralTileAddressMode` mirror
@@ -197,6 +252,10 @@ pub struct TileDescriptor {
     mask_s: u8,
     shift_s: u8,
 }
+
+fn64_runtime::state_struct!(TileDescriptor {
+    format, size, line_words, tmem, palette, t, mask_t, shift_t, s, mask_s, shift_s,
+});
 
 impl TileDescriptor {
     /// Builds a descriptor from already-decoded parts, for callers holding
@@ -308,6 +367,8 @@ pub struct TileSize {
     high_s: TileCoordinate,
     high_t: TileCoordinate,
 }
+
+fn64_runtime::state_struct!(TileSize { low_s, low_t, high_s, high_t });
 
 impl TileSize {
     /// Neutral-mirror counterpart to [`Self::from_wire`]; see
@@ -432,6 +493,8 @@ impl TmemLoadNoOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TmemLoadEpoch(NonZeroU64);
+
+fn64_runtime::state_struct!(TmemLoadEpoch { 0 });
 
 impl TmemLoadEpoch {
     pub(crate) const fn new(epoch: NonZeroU64) -> Self {

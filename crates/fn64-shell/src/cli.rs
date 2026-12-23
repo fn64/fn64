@@ -301,7 +301,7 @@ pub struct Cli {
     /// Presentation-only host display frame-rate target (`native`, `30hz`,
     /// `60hz`, or `120hz`). Decouples host presentation cadence from guest VI
     /// retrace so game logic and audio remain strictly 1.0x; live-switchable
-    /// mid-gameplay via the Video settings tab or F5.
+    /// mid-gameplay via the Video settings tab or F6.
     #[arg(long, value_enum, value_name = "TARGET")]
     pub frame_rate: Option<FrameRateTarget>,
 
