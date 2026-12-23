@@ -69,6 +69,8 @@ pub struct BoardSnapshot {
     pub undo_banner: Option<BoardUndoBanner>,
     pub undo_depth: usize,
     pub redo_depth: usize,
+    /// Why some history files on disk have no button.
+    pub history_note: Option<String>,
     pub live_play_time_secs: Option<u64>,
 }
 
@@ -146,6 +148,7 @@ impl SaveStateBoard {
         board.snapshot.undo_banner = None;
         board.snapshot.undo_depth = 0;
         board.snapshot.redo_depth = 0;
+        board.snapshot.history_note = None;
     }
 
     pub fn set_pending_slot(&self, pending: Option<(StateSlot, PendingSlotOp)>) {
@@ -206,6 +209,11 @@ impl SaveStateBoard {
         board.snapshot.undo_banner = banner;
         board.snapshot.undo_depth = undo_depth;
         board.snapshot.redo_depth = redo_depth;
+    }
+
+    #[cfg(fn64_runtime_rom)]
+    fn set_history_note(&self, note: Option<String>) {
+        self.lock().snapshot.history_note = note;
     }
 
     /// After a failed Undo or Redo: keep the banner's text, offer only what the
@@ -309,6 +317,7 @@ mod session {
                 }
             });
             board.set_available_slots(initial_slots, initial_banner, undo.len(), undo.redo_len());
+            board.set_history_note(other_versions_note(undo.other_versions()));
             Self {
                 slots,
                 undo,
@@ -491,7 +500,7 @@ mod session {
                 self.board.post(
                     format!(
                         "Skipped {skipped_unrestorable} {verb} snapshot{} that can't load with \
-                         these settings (left on disk); restored another state",
+                         this version or these settings (left on disk); restored another state",
                         plural(skipped_unrestorable)
                     ),
                     true,
@@ -602,6 +611,17 @@ mod session {
             self.board
                 .post(format!("Couldn't {verb} {}: {reason}", slot_name(slot)), true);
         }
+    }
+
+    fn other_versions_note(count: usize) -> Option<String> {
+        let (steps, them) = match count {
+            0 => return None,
+            1 => ("1 Undo/Redo step".to_owned(), "it"),
+            _ => (format!("{count} Undo/Redo steps"), "them"),
+        };
+        Some(format!(
+            "{steps} from another version of fn64 can't load in this one. fn64 keeps {them} on disk."
+        ))
     }
 
     fn safety_meta(thumbnail: Option<Thumbnail>) -> SlotMeta {

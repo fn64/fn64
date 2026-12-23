@@ -292,6 +292,7 @@ impl CouchDock {
                 undo_banner,
                 undo_depth: board.undo_depth,
                 redo_depth: board.redo_depth,
+                history_note: board.history_note.as_deref(),
             }),
             toast: self.toast.as_ref().map(|(notice, _)| Toast {
                 text: &notice.text,
@@ -682,6 +683,7 @@ mod tests {
             }),
             undo_depth: 2,
             redo_depth: 1,
+            history_note: None,
             live_play_time_secs: Some(845),
         };
         let (w, h, idle_rgba) = render_drawer_frame(&device, &queue, idle_snapshot);
@@ -718,6 +720,7 @@ mod tests {
             }),
             undo_depth: 1,
             redo_depth: 0,
+            history_note: None,
             live_play_time_secs: Some(845),
         };
         let (w, h, loading_rgba) = render_drawer_frame(&device, &queue, loading_snapshot);

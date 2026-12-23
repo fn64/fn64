@@ -93,4 +93,6 @@ pub struct SaveStates<'a> {
     pub undo_depth: usize,
     /// Entries currently held in the redo stack.
     pub redo_depth: usize,
+    /// Why some earlier Undo or Redo steps are not offered.
+    pub history_note: Option<&'a str>,
 }

@@ -62,6 +62,10 @@ pub(super) fn draw_saves_tab(
         ui.add_space(8.0);
         draw_undo_banner(ui, banner, states.undo_depth, states.redo_depth, commands);
     }
+    if let Some(note) = states.history_note {
+        ui.add_space(8.0);
+        ui.label(RichText::new(note).small().color(TEXT_MUTED));
+    }
     ui.add_space(10.0);
     ui.label(RichText::new("SAVE SLOTS").small().strong().color(TEXT_MUTED));
     ui.add_space(4.0);

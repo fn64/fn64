@@ -17,8 +17,8 @@
 //!   `Undo` first returns to before the `Load` and then to them.
 //! - `Undo` and `Redo` step one entry per press and move the replaced live state
 //!   to the other stack. They pass over an entry that cannot be read, or that
-//!   this session cannot take (another save chip, another renderer), to the next
-//!   good one. A passed-over entry leaves the stack for this run only.
+//!   this session cannot take (another fn64 version, save chip or renderer), to
+//!   the next good one. A passed-over entry leaves the stack for this run only.
 //!
 //! **Removal.** Only two steps delete a history file:
 //!
@@ -268,6 +268,7 @@ pub struct UndoRing {
     undo_entries: VecDeque<HistoryEntry>,
     redo_entries: VecDeque<HistoryEntry>,
     next_seq: u64,
+    other_versions: usize,
 }
 
 impl UndoRing {
@@ -280,6 +281,7 @@ impl UndoRing {
             undo_entries: VecDeque::new(),
             redo_entries: VecDeque::new(),
             next_seq: 1,
+            other_versions: 0,
         }
     }
 
@@ -296,8 +298,10 @@ impl UndoRing {
                     let Some(seq) = parse_seq(&path, *kind) else {
                         continue;
                     };
-                    if let Ok((meta, _)) = ring.verify(*kind, seq) {
-                        entries.push(UndoEntry { seq, meta });
+                    match ring.verify(*kind, seq) {
+                        Ok((meta, _)) => entries.push(UndoEntry { seq, meta }),
+                        Err(StateFileError::OtherFormat { .. }) => ring.other_versions += 1,
+                        Err(_) => {}
                     }
                 }
             }
@@ -327,6 +331,12 @@ impl UndoRing {
             .filter_map(|stack| Some(stack.back()?.entry.seq))
             .max()
             .unwrap_or(0)
+    }
+
+    /// History files another version of fn64 made, found by [`Self::open`].
+    /// They stay on disk and are no entries of this version.
+    pub fn other_versions(&self) -> usize {
+        self.other_versions
     }
 
     pub fn directory(&self) -> &Path {
@@ -545,7 +555,10 @@ impl UndoRing {
             let (target, checksum) = match self.read_state(source, seq) {
                 Ok(read) => read,
                 Err(error) => {
-                    damaged += 1;
+                    match error {
+                        StateFileError::OtherFormat { .. } => unrestorable += 1,
+                        _ => damaged += 1,
+                    }
                     reason = error.to_string();
                     continue;
                 }

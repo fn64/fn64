@@ -1572,7 +1572,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   damaged or that this session cannot take (another save chip, another renderer)
   to the next good one, with a player-visible notice. Passed-over entries leave
   the step count for this run and stay on disk. If none is left, the button goes
-  away.
+  away. Entries another fn64 version made are never offered; the Saves tab says
+  how many are kept. In a match no save-state owner exists, and the ABI refuses
+  to replace a session with netplay input installed.
 - **History size:** each stack always keeps its newest 8 usable entries. An older
   entry is deleted only when another entry holds the same in-game save, both
   files are hashed again right before, and this run stored the other one; an

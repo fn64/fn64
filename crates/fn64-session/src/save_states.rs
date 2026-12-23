@@ -62,7 +62,11 @@ pub enum StateFileError {
     Empty,
     #[error("this file is not an fn64 save state")]
     NotAState,
-    #[error("this save state uses format {found}; this build reads format {FORMAT_VERSION}")]
+    #[error(
+        "{} version of fn64 made this save state (format {found}; this version reads format \
+         {FORMAT_VERSION})",
+        if *found < FORMAT_VERSION { "an older" } else { "a newer" }
+    )]
     OtherFormat { found: u32 },
     #[error("this save state belongs to another game")]
     OtherRom,

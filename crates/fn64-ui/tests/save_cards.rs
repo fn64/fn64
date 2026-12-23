@@ -357,9 +357,21 @@ fn unavailable_card_lane_and_none_render_exact_reasons_without_commands() {
         availability: SaveStatesAvailability::Unavailable {
             reason: lane_reason,
         },
+        undo_banner: Some(UndoBanner {
+            label: "Undid load",
+            can_undo: true,
+            can_redo: true,
+            busy: false,
+        }),
+        undo_depth: 1,
+        redo_depth: 1,
+        history_note: Some("a note"),
         ..SaveStates::default()
     }));
     let frame = game_frame(&mut ui, &per_lane);
+    for hidden in ["Undo", "Redo", "a note"] {
+        assert!(label(&frame, hidden).is_none(), "{hidden}");
+    }
     assert!(label(&frame, "Save states unavailable").is_some());
     assert!(label(&frame, lane_reason).is_some());
     assert!(label(&frame, "SAVE SLOTS").is_none());
@@ -868,4 +880,25 @@ fn primary_button_highlighting_matches_occupied_empty_unloadable_and_loading_slo
     assert!(game_frame(&mut ui, &loading).commands.is_empty());
     click_slot_action(&mut ui, &frame, StateSlot::Two, "Load");
     assert!(game_frame(&mut ui, &loading).commands.is_empty());
+}
+
+/// Kept steps that no button offers are explained even when there is no Undo.
+#[test]
+fn history_note_is_shown_without_an_undo_banner() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let note = "1 Undo/Redo step can't load here.";
+    let mut states = SaveStates {
+        availability: SaveStatesAvailability::Available,
+        history_note: Some(note),
+        ..SaveStates::default()
+    };
+    let shown = game_with_saves(Some(states));
+    let frame = game_frame(&mut ui, &shown);
+    assert!(label(&frame, note).is_some());
+    assert!(label(&frame, "Undo").is_none());
+
+    states.history_note = None;
+    let hidden = game_with_saves(Some(states));
+    assert!(label(&game_frame(&mut ui, &hidden), note).is_none());
 }

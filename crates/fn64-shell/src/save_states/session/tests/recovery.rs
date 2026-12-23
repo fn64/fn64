@@ -473,3 +473,125 @@ fn a_stop_between_renames_keeps_every_save_reachable() {
         assert_eq!(walk(&mut states), (1..=4).map(pair).collect());
     });
 }
+
+/// States from before a format change stay on disk, are explained, and are not
+/// in the way of the ones this version made.
+#[test]
+fn entries_from_another_version_are_kept_explained_and_passed_over() {
+    let older = |mut file: Vec<u8>| {
+        file[8..12].copy_from_slice(&1u32.to_le_bytes());
+        file
+    };
+    on_shell_session_thread(move || {
+        let rig = Rig::new(0xb8);
+        put(&rig, 1, 1);
+        let kept = [
+            (undo_path(&rig, 2), older(file_with_save(&rig, 2))),
+            (undo_path(&rig, 3), older(file_with_save(&rig, 3))),
+            (redo_path(&rig, 4), older(file_with_save(&rig, 4))),
+        ];
+        let slot = fn64_session::save_states::StateSlot::One;
+        for (path, file) in kept
+            .iter()
+            .chain([&(rig.slots.path(slot), older(file_with_save(&rig, 5)))])
+        {
+            write_atomically(path, file).expect("write");
+        }
+
+        let mut states = rig.open();
+        let snap = states.board().snapshot();
+        assert_eq!((snap.undo_depth, snap.redo_depth), (1, 0));
+        assert_eq!(
+            snap.history_note.as_deref(),
+            Some(
+                "3 Undo/Redo steps from another version of fn64 can't load in this one. \
+                 fn64 keeps them on disk."
+            )
+        );
+        assert!(!snap.slots[0].as_ref().expect("slot 1").loadable);
+        assert!(!states.load(StateSlot::One, None));
+        let notice = notices(&states).pop().expect("notice");
+        assert!(
+            notice
+                .text
+                .starts_with("Couldn't load Slot 1: an older version of fn64 made this save state"),
+            "{}",
+            notice.text
+        );
+
+        assert!(states.undo_load(None));
+        assert_eq!(rig.save_on_disk(), pair(1));
+        assert!(states.redo_load(None));
+        save_slot_one(&rig, &mut states, 6);
+        for _ in 0..10 {
+            assert!(states.load(StateSlot::One, None));
+        }
+
+        // One that changes to the other version while the game runs is not
+        // called damaged.
+        let newest = states.undo.newest().expect("undo").seq;
+        let file = older(fs::read(undo_path(&rig, newest)).expect("newest"));
+        fs::write(undo_path(&rig, newest), &file).expect("write");
+        notices(&states);
+        assert!(states.undo_load(None));
+        let notice = notices(&states).pop().expect("notice");
+        assert!(
+            notice.text.contains("can't load with this version"),
+            "{}",
+            notice.text
+        );
+        for (path, file) in kept.iter().chain([&(undo_path(&rig, newest), file)]) {
+            assert_eq!(&fs::read(path).expect("kept file"), file);
+        }
+    });
+}
+
+/// A match never creates `SaveStates`. Even if one existed, the running match
+/// refuses every way to replace the session, and history is untouched.
+#[test]
+fn a_running_match_refuses_load_undo_and_redo() {
+    struct NoInput;
+    impl fn64_runtime::ControllerInputSource for NoInput {
+        fn take_for_poll(
+            &mut self,
+            _: fn64_runtime::InputPollRequest,
+        ) -> Result<fn64_runtime::InputBundle, fn64_runtime::InputSourceError> {
+            unreachable!("the guest never polls here")
+        }
+    }
+    on_shell_session_thread(|| {
+        let rig = Rig::new(0xb9);
+        let mut states = rig.open();
+        save_slot_one(&rig, &mut states, 1);
+        for value in [2, 3] {
+            rig.save_in_game(pair(value));
+            assert!(states.load(StateSlot::One, None));
+        }
+        assert!(states.undo_load(None));
+        let (files, on_disk) = (rig.history_files(), rig.save_on_disk());
+        let input = fn64_abi::AuthoritativeControllerInput::install(
+            Box::new(NoInput),
+            fn64_runtime::NetplaySessionId::from_bytes([1; 16]),
+            fn64_runtime::ControllerPortSet::from_bits(1).expect("port 1"),
+            fn64_runtime::ControllerPollOrdinal::ZERO,
+        )
+        .expect("start match input");
+        notices(&states);
+        assert!(!states.load(StateSlot::One, None));
+        assert!(!states.undo_load(None));
+        assert!(!states.redo_load(None));
+        for notice in notices(&states) {
+            assert!(
+                notice.failed && notice.text.contains("a netplay session is running"),
+                "{}",
+                notice.text
+            );
+        }
+        assert_eq!((rig.history_files(), rig.save_on_disk()), (files, on_disk));
+        assert_eq!((states.undo.len(), states.undo.redo_len()), (1, 1));
+
+        drop(input);
+        assert!(states.undo_load(None));
+        assert_eq!(rig.save_on_disk(), pair(2));
+    });
+}
