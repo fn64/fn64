@@ -108,7 +108,7 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   | `cpu_flow` | thread, how and where it goes on, instructions run so far |
   | `cpu_gpr` | GPRs, HI, LO, LL reservation |
   | `cpu_fpu` | physical FPRs, FCSR, FPU condition |
-  | `cpu_exc` | Status, Cause, EPC, ErrorEPC, BadVAddr, Context, XContext, and an exception that is still to be taken |
+  | `cpu_exc` | Status, Cause, EPC, ErrorEPC, BadVAddr, Context, XContext, and an exception or a host stop that is still to come |
   | `cpu_sys` | the other COP0 registers, the TLB, the OS interrupt mask |
   | `cpu_random` | the phase CP0 Random is read from |
   | `cpu_irq` | live Count and its phase, Compare, a pending timer interrupt, MI pending and mask |
@@ -116,9 +116,9 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
 
   A thread's own Count, Compare, Cause.IP2 and Cause.IP7 are copies from the start of
   its last slice. Only `cpu_irq`, which reads the live ones, covers them.
-  Bank numbers, how the dispatcher finds the next block, faults about generated code, a
-  prepared continuation and the last slice's length are left out, because they name the
-  build and not the machine. `src/cpu_trace.rs` gives the reason for each.
+  Bank numbers, how the dispatcher finds the next block, the reasons for faults about
+  generated code, a prepared continuation and the last slice's length are left out, because
+  they name the build and not the machine. `src/cpu_trace.rs` gives the reason for each.
 
   The flag refuses a HostKernel boot, where a thread can stop with its registers
   unpublished. `scripts/compare-aot-fields.py --cpu-trace` compares both sides with

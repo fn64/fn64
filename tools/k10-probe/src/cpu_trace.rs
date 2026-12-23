@@ -21,7 +21,8 @@
 //!   that PC. It says how the dispatcher finds the next block. An exception that
 //!   is still to be taken, an access that stops the host, and the end of the
 //!   thread are kept.
-//! - Faults about a bank or about generated code, except for their PC.
+//! - What a fault about a bank or about generated code says, except for its PC
+//!   and that it stops the host.
 //! - The continuation a generated build prepared before it yielded. It is a
 //!   bank-qualified copy of the PC.
 //! - The length of the last slice. The running instruction total is kept.
@@ -96,7 +97,7 @@ struct Columns {
     /// Physical FPRs, FCSR and the FPU condition.
     fpu: Vec<u8>,
     /// Status, Cause, EPC, ErrorEPC, BadVAddr, Context and XContext, and an
-    /// exception the thread takes when it resumes.
+    /// exception or a host stop that comes when it resumes.
     exc: Vec<u8>,
     /// Every other COP0 register, the TLB and the OS interrupt mask.
     sys: Vec<u8>,
@@ -174,7 +175,22 @@ impl Columns {
             }
             Some(CpuFaultKind::MemoryFault { addr }) => (2u8, addr).encode(out),
             Some(CpuFaultKind::UnsupportedInstruction { word }) => (3u8, word).encode(out),
-            _ => 0u8.encode(out),
+            Some(CpuFaultKind::UnbackedTransferTarget { region }) => {
+                (4u8, region as u8).encode(out);
+            }
+            // The runner recovers from these before it publishes, or stops the
+            // host. Which one it was depends on the build.
+            Some(
+                CpuFaultKind::UnalignedPc
+                | CpuFaultKind::UnknownBank
+                | CpuFaultKind::UnmappedPc { .. }
+                | CpuFaultKind::AmbiguousPc { .. }
+                | CpuFaultKind::UnmappedPhysicalInstruction { .. }
+                | CpuFaultKind::StaleInstructionIdentity { .. }
+                | CpuFaultKind::MissingAotEntry,
+            ) => 5u8.encode(out),
+            // The runner activates the generation and goes on at the PC.
+            None | Some(CpuFaultKind::NoActiveGeneration) => 0u8.encode(out),
         }
     }
 
@@ -320,6 +336,7 @@ pub fn columns(
 mod tests {
     use super::*;
     use fn64_cpu_runtime::{BankId, ExecutionKey, GuestPc, RecompContext};
+    use std::collections::BTreeSet;
     use std::process::Command;
 
     fn thread(cpu: RecompContextEvidenceSnapshotV1) -> CanonicalThreadPublicationV1 {
@@ -349,138 +366,148 @@ mod tests {
             .collect()
     }
 
-    type Plant = fn(&mut RecompContextEvidenceSnapshotV1);
-    type Plant2 = fn(&mut TlbEntryRaw);
+    type Cpu = RecompContextEvidenceSnapshotV1;
+    /// Flip the bits of a mask in one register.
+    type Flip<T> = fn(&mut T, u64);
 
-    /// Flip one bit of every register in turn.
+    /// Every bit of a register moves `column` alone, and each to another digest.
+    fn sweep(column: &str, bits: u32, row: impl Fn(u64) -> String) {
+        let mut rows = BTreeSet::new();
+        for bit in 0..bits {
+            let row = row(1 << bit);
+            assert_eq!(changed(&row), [column], "bit {bit}");
+            assert!(rows.insert(row), "{column}: bit {bit} hides behind another");
+        }
+    }
+
     #[test]
-    fn every_register_moves_its_own_column_and_no_other() {
-        let plants: &[(&str, &[Plant])] = &[
+    fn every_register_bit_moves_its_own_column_and_no_other() {
+        let of = |cpu: Cpu| columns(&[thread(cpu)], &[0; 4], Pending::default());
+        let registers: &[(&str, u32, &[Flip<Cpu>])] = &[
             (
                 "cpu_gpr",
+                64,
+                &[|cpu, bits| cpu.hi ^= bits, |cpu, bits| cpu.lo ^= bits],
+            ),
+            ("cpu_fpu", 32, &[|cpu, bits| cpu.fcsr ^= bits as u32]),
+            (
+                "cpu_exc",
+                32,
                 &[
-                    |cpu| cpu.hi ^= 1,
-                    |cpu| cpu.lo ^= 1,
-                    |cpu| cpu.ll_reservation = Some((0, 0)),
+                    |cpu, bits| cpu.cop0_status ^= bits as u32,
+                    |cpu, bits| cpu.cop0_epc ^= bits as u32,
+                    |cpu, bits| cpu.cop0_error_epc ^= bits as u32,
+                    |cpu, bits| cpu.cop0_context ^= bits as u32,
                 ],
             ),
             (
-                "cpu_fpu",
-                &[|cpu| cpu.fcsr ^= 1, |cpu| cpu.fpu_cond ^= true],
-            ),
-            (
                 "cpu_exc",
+                64,
                 &[
-                    |cpu| cpu.cop0_status ^= 1,
-                    |cpu| cpu.cop0_cause ^= 1 << 2,
-                    |cpu| cpu.cop0_cause ^= 1 << 8,
-                    |cpu| cpu.cop0_cause ^= 1 << 31,
-                    |cpu| cpu.cop0_epc ^= 1,
-                    |cpu| cpu.cop0_error_epc ^= 1,
-                    |cpu| cpu.cop0_badvaddr ^= 1,
-                    |cpu| cpu.cop0_context ^= 1,
-                    |cpu| cpu.cop0_xcontext ^= 1,
+                    |cpu, bits| cpu.cop0_badvaddr ^= bits,
+                    |cpu, bits| cpu.cop0_xcontext ^= bits,
                 ],
             ),
             (
                 "cpu_sys",
+                32,
                 &[
-                    |cpu| cpu.cop0_count_write = Some(0),
-                    |cpu| cpu.cop0_compare_write = Some(0),
-                    |cpu| cpu.cop0_cond ^= true,
-                    |cpu| cpu.cop0_index ^= 1,
-                    |cpu| cpu.cop0_entry_lo0 ^= 1,
-                    |cpu| cpu.cop0_entry_lo1 ^= 1,
-                    |cpu| cpu.cop0_page_mask ^= 1,
-                    |cpu| cpu.cop0_wired ^= 1,
-                    |cpu| cpu.cop0_entry_hi ^= 1,
-                    |cpu| cpu.cop0_watch_lo ^= 1,
-                    |cpu| cpu.cop0_watch_hi ^= 1,
-                    |cpu| cpu.cop0_config ^= 1,
-                    |cpu| cpu.cop0_tag_lo ^= 1,
-                    |cpu| cpu.os_interrupt_mask ^= 1,
-                    |cpu| cpu.thread_return_pc = Some(0),
+                    |cpu, bits| cpu.cop0_count_write = Some(bits as u32),
+                    |cpu, bits| cpu.cop0_compare_write = Some(bits as u32),
+                    |cpu, bits| cpu.cop0_index ^= bits as u32,
+                    |cpu, bits| cpu.cop0_entry_lo0 ^= bits as u32,
+                    |cpu, bits| cpu.cop0_entry_lo1 ^= bits as u32,
+                    |cpu, bits| cpu.cop0_page_mask ^= bits as u32,
+                    |cpu, bits| cpu.cop0_wired ^= bits as u32,
+                    |cpu, bits| cpu.cop0_watch_lo ^= bits as u32,
+                    |cpu, bits| cpu.cop0_watch_hi ^= bits as u32,
+                    |cpu, bits| cpu.cop0_config ^= bits as u32,
+                    |cpu, bits| cpu.cop0_tag_lo ^= bits as u32,
+                    |cpu, bits| cpu.os_interrupt_mask ^= bits as u32,
+                    |cpu, bits| cpu.thread_return_pc = Some(bits as u32),
                 ],
             ),
-            ("cpu_random", &[|cpu| cpu.cop0_random_phase ^= 1]),
+            ("cpu_sys", 64, &[|cpu, bits| cpu.cop0_entry_hi ^= bits]),
+            (
+                "cpu_random",
+                32,
+                &[|cpu, bits| cpu.cop0_random_phase ^= bits as u32],
+            ),
         ];
-        for (column, plants) in plants {
-            for (index, plant) in plants.iter().enumerate() {
-                let mut planted = cpu();
-                plant(&mut planted);
-                assert_eq!(
-                    changed(&columns(&[thread(planted)], &[0; 4], Pending::default())),
-                    [*column],
-                    "{column} plant {index}"
-                );
+        for (column, width, flips) in registers {
+            for flip in *flips {
+                sweep(column, *width, |bits| {
+                    let mut planted = cpu();
+                    flip(&mut planted, bits);
+                    of(planted)
+                });
             }
         }
         for index in 0..32 {
-            let moves = |plant: &dyn Fn(&mut RecompContextEvidenceSnapshotV1)| {
+            let with = |plant: &dyn Fn(&mut Cpu)| {
                 let mut planted = cpu();
                 plant(&mut planted);
-                changed(&columns(&[thread(planted)], &[0; 4], Pending::default()))
+                of(planted)
             };
-            assert_eq!(
-                moves(&|cpu| cpu.gprs[index] ^= 1 << 63),
-                ["cpu_gpr"],
-                "{index}"
-            );
-            assert_eq!(
-                moves(&|cpu| cpu.physical_fgrs[index] ^= 1 << 63),
-                ["cpu_fpu"],
-                "{index}"
-            );
-            let tlb: [Plant2; 4] = [
-                |entry| entry.page_mask ^= 1,
-                |entry| entry.entry_hi ^= 1 << 63,
-                |entry| entry.entry_lo0 ^= 1,
-                |entry| entry.entry_lo1 ^= 1,
+            sweep("cpu_gpr", 64, |bits| with(&|cpu| cpu.gprs[index] ^= bits));
+            sweep("cpu_fpu", 64, |bits| {
+                with(&|cpu| cpu.physical_fgrs[index] ^= bits)
+            });
+            let entry: [(u32, Flip<TlbEntryRaw>); 4] = [
+                (32, |entry, bits| entry.page_mask ^= bits as u32),
+                (64, |entry, bits| entry.entry_hi ^= bits),
+                (32, |entry, bits| entry.entry_lo0 ^= bits as u32),
+                (32, |entry, bits| entry.entry_lo1 ^= bits as u32),
             ];
-            for plant in tlb {
-                assert_eq!(
-                    moves(&|cpu| plant(&mut cpu.tlb_entries[index])),
-                    ["cpu_sys"],
-                    "{index}"
-                );
+            for (width, flip) in entry {
+                sweep("cpu_sys", width, |bits| {
+                    with(&|cpu| flip(&mut cpu.tlb_entries[index], bits))
+                });
+            }
+            // IP2 and IP7 are copies of lines that `cpu_irq` holds live.
+            let cause = changed(&with(&|cpu| cpu.cop0_cause ^= 1 << index));
+            if matches!(index, 10 | 15) {
+                assert!(cause.is_empty(), "Cause bit {index}");
+            } else {
+                assert_eq!(cause, ["cpu_exc"], "Cause bit {index}");
             }
         }
-        for line in 0..4 {
-            let mut tags = [0; 4];
-            tags[line] = 1;
-            assert_eq!(
-                changed(&columns(&[thread(cpu())], &tags, Pending::default())),
-                ["cpu_icache"]
-            );
+        // Flags, and options whose zero is not their absence.
+        let flags: [(&str, fn(&mut Cpu)); 7] = [
+            ("cpu_gpr", |cpu| cpu.ll_reservation = Some((0, 0))),
+            ("cpu_gpr", |cpu| cpu.ll_reservation = Some((1 << 63, 8))),
+            ("cpu_fpu", |cpu| cpu.fpu_cond ^= true),
+            ("cpu_sys", |cpu| cpu.cop0_cond ^= true),
+            ("cpu_sys", |cpu| cpu.cop0_count_write = Some(0)),
+            ("cpu_sys", |cpu| cpu.cop0_compare_write = Some(0)),
+            ("cpu_sys", |cpu| cpu.thread_return_pc = Some(0)),
+        ];
+        for (column, plant) in flags {
+            let mut planted = cpu();
+            plant(&mut planted);
+            assert_eq!(changed(&of(planted)), [column]);
         }
-        let quiet = Pending::default();
-        for pending in [
-            Pending { count: 1, ..quiet },
-            Pending {
-                count_phase: 1,
-                ..quiet
-            },
-            Pending {
-                compare: 1,
-                ..quiet
-            },
-            Pending {
-                timer: true,
-                ..quiet
-            },
-            Pending {
-                mi_pending: 1,
-                ..quiet
-            },
-            Pending {
-                mi_mask: 1,
-                ..quiet
-            },
-        ] {
-            assert_eq!(
-                changed(&columns(&[thread(cpu())], &[0; 4], pending)),
-                ["cpu_irq"]
-            );
+        for line in 0..4 {
+            sweep("cpu_icache", 32, |bits| {
+                let mut tags = [0; 4];
+                tags[line] = bits as u32;
+                columns(&[thread(cpu())], &tags, Pending::default())
+            });
+        }
+        let live: [(u32, Flip<Pending>); 6] = [
+            (32, |live, bits| live.count ^= bits as u32),
+            (8, |live, bits| live.count_phase ^= bits as u8),
+            (32, |live, bits| live.compare ^= bits as u32),
+            (1, |live, _| live.timer ^= true),
+            (32, |live, bits| live.mi_pending ^= bits as u32),
+            (32, |live, bits| live.mi_mask ^= bits as u32),
+        ];
+        for (width, flip) in live {
+            sweep("cpu_irq", width, |bits| {
+                let mut pending = Pending::default();
+                flip(&mut pending, bits);
+                columns(&[thread(cpu())], &[0; 4], pending)
+            });
         }
     }
 
@@ -579,14 +606,90 @@ mod tests {
             assert_eq!(row, stopped_with(BlockExit::ExecutableWriteFault(fault)));
             rows.push(row);
         }
-        let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
+        let distinct: BTreeSet<_> = rows.iter().collect();
         assert_eq!(distinct.len(), rows.len());
-        // A bank error is about the build. The thread goes on at its PC.
-        let bank_error = CpuFault {
-            at,
-            kind: CpuFaultKind::NoActiveGeneration,
+    }
+
+    #[test]
+    fn every_bit_of_a_pending_fault_shows() {
+        let at = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let kinds: [(u32, fn(u64) -> CpuFaultKind); 6] = [
+            (32, |bits| syscall(bits as u32, 0, None, None)),
+            (32, |bits| syscall(0, bits as u32, None, None)),
+            (64, |bits| syscall(0, 0, Some(bits), None)),
+            (8, |bits| syscall(0, 0, None, Some(bits as u8))),
+            (64, |addr| CpuFaultKind::MemoryFault { addr }),
+            (32, |bits| CpuFaultKind::UnsupportedInstruction {
+                word: bits as u32,
+            }),
+        ];
+        for (width, kind) in kinds {
+            sweep("cpu_exc", width, |bits| {
+                let kind = kind(bits);
+                stopped_with(BlockExit::Fault(CpuFault { at, kind }))
+            });
+        }
+    }
+
+    fn syscall(
+        epc: u32,
+        instruction_code: u32,
+        bad_vaddr: Option<u64>,
+        coprocessor: Option<u8>,
+    ) -> CpuFaultKind {
+        CpuFaultKind::Exception {
+            exception: fn64_cpu_runtime::CpuException::Syscall,
+            epc: GuestPc::new(epc),
+            branch_delay: false,
+            instruction_code,
+            bad_vaddr,
+            coprocessor,
+        }
+    }
+
+    /// The runner publishes these too, and stops when the thread resumes.
+    #[test]
+    fn a_pending_host_stop_is_not_a_checkpoint_at_the_same_pc() {
+        use fn64_cpu_runtime::UnbackedFetchRegion::*;
+        let at = ExecutionKey::new(BankId::new(1), GuestPc::new(0x83f0_23f4));
+        let checkpoint = stopped_with(BlockExit::Checkpoint(at));
+        let fault = |kind| {
+            let fault = CpuFault { at, kind };
+            let row = stopped_with(BlockExit::Fault(fault));
+            assert_eq!(row, stopped_with(BlockExit::ExecutableWriteFault(fault)));
+            row
         };
-        assert!(changed(&stopped_with(BlockExit::Fault(bank_error))).is_empty());
+        let nowhere = fault(CpuFaultKind::UnbackedTransferTarget { region: NoDevice });
+        let absent = fault(CpuFaultKind::UnbackedTransferTarget {
+            region: AbsentDevice,
+        });
+        let bank = fault(CpuFaultKind::MissingAotEntry);
+        assert_eq!(
+            BTreeSet::from([&checkpoint, &nowhere, &absent, &bank]).len(),
+            4
+        );
+        // The reason names the build. The stop does not.
+        let other_reasons = [
+            CpuFaultKind::UnalignedPc,
+            CpuFaultKind::UnknownBank,
+            CpuFaultKind::UnmappedPc {
+                bank_start: 0,
+                bank_end: 4,
+            },
+            CpuFaultKind::AmbiguousPc {
+                first_candidate: BankId::new(1),
+                second_candidate: BankId::new(2),
+                candidate_count: 2,
+            },
+            CpuFaultKind::UnmappedPhysicalInstruction {
+                physical_address: 0,
+            },
+        ];
+        for kind in other_reasons {
+            assert_eq!(fault(kind), bank, "{kind:?}");
+        }
+        // The runner recovers from this one after it published it.
+        assert_eq!(fault(CpuFaultKind::NoActiveGeneration), checkpoint);
     }
 
     #[test]
@@ -675,8 +778,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../scripts/compare-aot-fields.py"
         );
-        let first = |plant: Plant| {
-            let trace = |name: &str, plant: Plant| {
+        let first = |plant: fn(&mut Cpu)| {
+            let trace = |name: &str, plant: fn(&mut Cpu)| {
                 let rows: String = (1..=FIELDS)
                     .map(|field| {
                         let mut cpu = cpu();
