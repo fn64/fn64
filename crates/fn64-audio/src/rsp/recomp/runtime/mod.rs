@@ -1337,6 +1337,12 @@ impl<'a> RspMachine<'a> {
     /// Read one of the 16 RSP-view CP0 registers. Reading the semaphore
     /// returns its previous value and atomically sets it, as on hardware.
     pub fn read_cp0(&mut self, reg: u8) -> u32 {
+        if reg == 4 && fn64_runtime::rcp_trace::active() {
+            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::SignalRead {
+                status: self.sp_status,
+                cycle: self.pipeline.cycles(),
+            });
+        }
         match reg {
             0 => self.ctx.dma_current_mem_address,
             1 => self.ctx.dma_current_dram_address,
@@ -1403,6 +1409,12 @@ impl<'a> RspMachine<'a> {
             }
             9 => {
                 self.dp_end = value & 0x00FF_FFF8;
+                if fn64_runtime::rcp_trace::active() {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::DpcEnd {
+                        end: self.dp_end,
+                        cycle: self.pipeline.cycles(),
+                    });
+                }
                 // An XBUS range longer than DMEM cannot be a DMEM command
                 // list. END keeps its DMEM offset, so an offset at or below
                 // CURRENT fetches nothing (docs/HARDWARE-AMBIGUITY.md
@@ -1485,6 +1497,11 @@ impl<'a> RspMachine<'a> {
                 .captured_at(self.rdram_read_epoch)
                 .ended_at_step(step)
         };
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Fetch {
+            start,
+            end,
+            step: step.get(),
+        });
         self.dp_submissions.push(submission);
         // No RDP execution engine lives in fn64-audio. Model the
         // command DMA as instant so polling loops observe idle.
@@ -1493,6 +1510,12 @@ impl<'a> RspMachine<'a> {
 
     /// BREAK sets HALT and BROKE (Programmer's Guide, BREAK and Table 4-2).
     pub fn break_rsp(&mut self) {
+        if fn64_runtime::rcp_trace::active() {
+            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Break {
+                before: self.sp_status,
+                cycle: self.pipeline.cycles(),
+            });
+        }
         self.sp_status |= 0x3;
     }
 
@@ -1553,6 +1576,10 @@ impl<'a> RspMachine<'a> {
     #[inline(never)]
     fn publish_signal(&mut self, end: u64) {
         if let Some(command) = self.pending_signal.take() {
+            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::SignalWrite {
+                command,
+                cycle: end,
+            });
             // Keep an open pair across interpreter slices. Only a resolved
             // cumulative RSP cycle can be converted to a device deadline.
             let writes = self.signal_writes.as_mut().expect("active signal capture");
@@ -1914,6 +1941,15 @@ impl<'a> RspMachine<'a> {
     /// `len` is the raw length/count/skip encoding. The hardware forces the
     /// low three address bits to zero and the low three length bits to one.
     pub fn dma_read(&mut self, len: u32) -> Option<RspExitReason> {
+        if fn64_runtime::rcp_trace::active() {
+            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Dma {
+                to_rdram: false,
+                dram: self.ctx.dma_dram_address & 0x00ff_fff8,
+                sp: self.ctx.dma_mem_address,
+                descriptor: len,
+                cycle: self.pipeline.cycles(),
+            });
+        }
         self.dma_read_length = len;
         let (line_len, lines, skip) = decode_dma_length(len);
         let mut dram = self.ctx.dma_dram_address as usize & 0x00FF_FFF8;
@@ -2054,6 +2090,15 @@ impl<'a> RspMachine<'a> {
     /// effects, and the caller finishes it with
     /// [`Self::complete_imem_dma_write`].
     pub fn dma_write(&mut self, len: u32) -> Option<RspExitReason> {
+        if fn64_runtime::rcp_trace::active() {
+            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Dma {
+                to_rdram: true,
+                dram: self.ctx.dma_dram_address & 0x00ff_fff8,
+                sp: self.ctx.dma_mem_address,
+                descriptor: len,
+                cycle: self.pipeline.cycles(),
+            });
+        }
         self.dma_write_length = len;
         if self.ctx.dma_mem_address & 0x1000 != 0 {
             return Some(RspExitReason::ImemDmaWrite);

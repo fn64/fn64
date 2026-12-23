@@ -126,6 +126,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     fn commit_sp_execution_fields(&mut self, state: &RspExecutionState) {
         self.sp_pc = state.pc;
         self.sp_status = state.sp_status & !(SP_STATUS_DMA_BUSY | SP_STATUS_DMA_FULL);
+        self.observe_sp(crate::rcp_trace::SpEdge::Commit, None);
         self.sp_semaphore = state.sp_semaphore;
         self.sp_mem_addr = state.sp_dma_mem_addr;
         self.sp_dram_addr = RdramAddr::from_offset(state.sp_dma_dram_addr.offset() & 0x00ff_ffff);
@@ -139,6 +140,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     pub fn commit_rsp_execution_state(&mut self, pc: u32, status: u32) {
         self.set_sp_pc(pc);
         self.sp_status = status & !(SP_STATUS_DMA_BUSY | SP_STATUS_DMA_FULL);
+        self.observe_sp(crate::rcp_trace::SpEdge::Commit, None);
     }
 
     /// Complete the CPU-side `osSpTaskLoad` admission sequence at its shim
@@ -232,6 +234,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         sp_latency: Cycles,
     ) -> Result<(), DeviceFault> {
         if self.pending_sp.is_some() {
+            self.observe_sp(crate::rcp_trace::SpEdge::BusyLatency, None);
             return Err(DeviceFault::SpBusy);
         }
         if plan.reaches_dp_full_sync() && self.pending_dp.is_some() {
@@ -254,6 +257,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             return self.start_rcp_task_with_latency(plan, latency);
         }
         if self.pending_sp.is_some() {
+            self.observe_sp(crate::rcp_trace::SpEdge::BusySignals, None);
             return Err(DeviceFault::SpBusy);
         }
         let dp = u64::from(plan.reaches_dp_full_sync());
@@ -341,6 +345,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// once through [`Self::finish_rcp_task`].
     pub fn begin_rcp_task(&mut self) -> Result<(), DeviceFault> {
         if self.pending_sp.is_some() {
+            self.observe_sp(crate::rcp_trace::SpEdge::BusyBegin, None);
             return Err(DeviceFault::SpBusy);
         }
         let sp_token = self.next_event_sequence;
@@ -349,6 +354,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         self.pending_sp = Some(sp_token);
+        self.observe_sp(crate::rcp_trace::SpEdge::Kick, None);
         self.sp_status &= !(SP_STATUS_HALT | SP_STATUS_BROKE);
         Ok(())
     }
@@ -367,6 +373,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .values()
             .any(|event| matches!(event, DeviceEvent::Sp { token } if *token == sp_token))
         {
+            self.observe_sp(crate::rcp_trace::SpEdge::BusyFinish, None);
             return Err(DeviceFault::SpBusy);
         }
         if needs_dp && self.pending_dp.is_some() {
@@ -378,6 +385,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .ok_or(DeviceFault::DeadlineOverflow)?;
         self.events
             .insert((sp_deadline, sp_token), DeviceEvent::Sp { token: sp_token });
+        self.observe_sp(crate::rcp_trace::SpEdge::Schedule, None);
+        crate::rcp_trace::record(crate::rcp_trace::Event::Deadline {
+            token: sp_token,
+            at: sp_deadline.get(),
+        });
         if needs_dp {
             let dp_deadline = self
                 .now
@@ -455,7 +467,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             SP_DRAM_ADDR_REG => Ok(self.sp_dram_addr.offset()),
             SP_RD_LEN_REG => Ok(self.sp_rd_len),
             SP_WR_LEN_REG => Ok(self.sp_wr_len),
-            SP_STATUS_REG => Ok(self.sp_status()),
+            SP_STATUS_REG => {
+                let value = self.sp_status();
+                crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
+                Ok(value)
+            },
             SP_DMA_FULL_REG => Ok(u32::from(self.queued_sp_dma.is_some())),
             SP_DMA_BUSY_REG => Ok(u32::from(self.active_sp_dma.is_some())),
             SP_SEMAPHORE_REG => {
@@ -467,7 +483,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             DPC_START_REG => Ok(self.dpc.start),
             DPC_END_REG => Ok(self.dpc.end),
             DPC_CURRENT_REG => Ok(self.dpc.current),
-            DPC_STATUS_REG => Ok(self.dpc.status),
+            DPC_STATUS_REG => {
+                let value = self.dpc.status;
+                crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
+                Ok(value)
+            },
             DPC_CLOCK_REG => Ok(self.dpc.clock.get()),
             DPC_BUFBUSY_REG => Ok(self.dpc.busy.get()),
             DPC_PIPEBUSY_REG => Ok(self.dpc.pipe_busy.get()),
@@ -482,7 +502,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             AI_DRAM_ADDR_REG => Ok(self.ai_dram_addr.offset()),
             AI_LEN_REG => Ok(self.ai_length()),
             AI_CONTROL_REG => Ok(self.ai_control),
-            AI_STATUS_REG => Ok(self.ai_status()),
+            AI_STATUS_REG => {
+                let value = self.ai_status();
+                crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
+                Ok(value)
+            },
             AI_DACRATE_REG => Ok(self.ai_dacrate),
             AI_BITRATE_REG => Ok(self.ai_bitrate),
             PI_DRAM_ADDR_REG => Ok(self.pi_dram_addr.offset()),
@@ -497,7 +521,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             PI_DOM2_PGS_REG => Ok(self.pi_domain2.page_size as u32),
             PI_DOM2_RLS_REG => Ok(self.pi_domain2.release as u32),
             SI_DRAM_ADDR_REG => Ok(self.si_dram_addr.offset()),
-            SI_STATUS_REG => Ok(self.si_status()),
+            SI_STATUS_REG => {
+                let value = self.si_status();
+                crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
+                Ok(value)
+            },
             _ => Err(DeviceFault::UnmodeledMmioRead { addr }),
         }
     }
@@ -885,6 +913,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             SP_SEMAPHORE_REG => Err(DeviceFault::InvalidSpSemaphoreWrite { value }),
             SP_PC_REG => {
                 self.set_sp_pc(value);
+                self.observe_sp(crate::rcp_trace::SpEdge::PcWrite, None);
                 Ok(())
             }
             MI_INTR_MASK_REG if value & !0x0FFF == 0 => {
@@ -914,6 +943,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         self.mi_mask |= source.bit();
                     }
                 }
+                crate::rcp_trace::record(crate::rcp_trace::Event::Mask {
+                    pending: self.mi_pending,
+                    mask: self.mi_mask,
+                });
                 Ok(())
             }
             VI_CURRENT_REG => {
@@ -931,6 +964,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     VI_INTR_REG | VI_V_SYNC_REG => value & 0x3ff,
                     _ => value,
                 };
+                if addr == VI_ORIGIN_REG && crate::rcp_trace::active() {
+                    crate::rcp_trace::record(crate::rcp_trace::Event::ViOrigin {
+                        origin: self.vi_origin(),
+                        retrace: false,
+                    });
+                }
                 if matches!(addr, VI_V_SYNC_REG | VI_H_SYNC_REG) {
                     if self.tv_type.is_some() {
                         self.refresh_vi_interval_from_standard()?;
@@ -1519,6 +1558,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         continue;
                     }
                     self.pending_vi = None;
+                    crate::rcp_trace::record(crate::rcp_trace::Event::ViOrigin {
+                        origin: self.vi_origin(),
+                        retrace: true,
+                    });
                     self.record(DeviceTraceKind::ViInterrupt);
                     self.raise_interrupt(InterruptSource::Vi);
                     let notification = DeviceNotification::ViRetrace { at: self.now };
@@ -1539,6 +1582,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                     self.pending_sp = None;
                     self.sp_status |= SP_STATUS_HALT | SP_STATUS_BROKE;
+                    if crate::rcp_trace::active() {
+                        crate::rcp_trace::record(crate::rcp_trace::Event::Sp {
+                            edge: crate::rcp_trace::SpEdge::Complete,
+                            token: Some(token),
+                            pc: self.sp_pc,
+                            status: self.sp_status(),
+                            command: None,
+                        });
+                    }
                     let completion = RcpTaskCompletion::Sp;
                     self.record(DeviceTraceKind::RcpTaskComplete(completion));
                     self.raise_interrupt(InterruptSource::Sp);
@@ -1547,6 +1599,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     self.record(DeviceTraceKind::NotificationReady(notification));
                 }
                 DeviceEvent::DpcRetire { token } => {
+                    crate::rcp_trace::record(crate::rcp_trace::Event::Retire {
+                        token,
+                        deadline: key.0.get(),
+                    });
                     let retirement = self
                         .pending_dpc_retirements
                         .pop_front()
@@ -1611,6 +1667,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub(crate) fn record(&mut self, kind: DeviceTraceKind) {
+        if crate::rcp_trace::active() {
+            crate::rcp_trace::record(crate::rcp_trace::Event::Device {
+                kind,
+                pending: self.mi_pending,
+                mask: self.mi_mask,
+            });
+        }
         self.trace_summary.record(kind);
         crate::timing_census::note_device_event(self.now, &kind);
         crate::device_history::note(self.now, &kind);

@@ -984,6 +984,32 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
 
     #[test]
+    fn rcp_history_correlates_busy_rejection_with_the_original_completion() {
+        use crate::rcp_trace::{self, Event, SpEdge};
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        rcp_trace::start(64, 0..0, 0);
+        fabric.start_rcp_task_with_latency(RcpTaskCompletionPlan::SpOnly, Cycles::new(5)).unwrap();
+        assert_eq!(fabric.start_rcp_task(RcpTaskCompletionPlan::SpOnly), Err(DeviceFault::SpBusy));
+        fabric.advance_to(at(5), &mut rdram).unwrap();
+        let history = rcp_trace::finish().unwrap();
+        let edges: Vec<_> = history.records.iter().filter_map(|record| match record.event {
+            Event::Sp { edge, token, .. } => Some((edge, token.unwrap(), record.master)),
+            _ => None,
+        }).collect();
+        let token = edges[0].1;
+        assert_eq!(edges, [
+            (SpEdge::Kick, token, 0),
+            (SpEdge::Schedule, token, 0),
+            (SpEdge::BusyLatency, token, 0),
+            (SpEdge::Complete, token, 5),
+        ]);
+        assert!(history.records.iter().any(|record| matches!(record.event,
+            Event::Deadline { token: id, at: 5 } if id == token
+        )));
+    }
+
+    #[test]
     fn chunked_rcp_task_is_busy_without_a_fabricated_completion_deadline() {
         let mut fabric = fabric();
         fabric.begin_rcp_task().unwrap();

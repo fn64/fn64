@@ -182,6 +182,9 @@ impl Default for TraceLog {
 
 impl TraceLog {
     pub fn record(&mut self, sim_time: u64, kind: TraceKind) {
+        if crate::rcp_trace::active() {
+            crate::rcp_trace::record(crate::rcp_trace::Event::Executor(kind));
+        }
         if !self.enabled {
             return;
         }

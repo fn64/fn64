@@ -516,6 +516,14 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
                 } else {
                     canonical_rsp_pc(pc.wrapping_add(8))
                 };
+                if fn64_runtime::rcp_trace::active() {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
                 let reason = run_delay(
                     machine,
                     delay(),
@@ -547,6 +555,14 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
                 } else {
                     canonical_rsp_pc(pc.wrapping_add(8))
                 };
+                if fn64_runtime::rcp_trace::active() {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
                 let reason = run_delay(
                     machine,
                     delay(),

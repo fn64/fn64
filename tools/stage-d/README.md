@@ -53,6 +53,18 @@ More flags on the bin:
 - `--stop-on-divergence-from RUN.json` ends the run at the first field whose
   frame differs from that earlier run. `run` uses it for the no-input
   control, which only needs the first divergence.
+- `--rcp-trace FIRST:END[:HEX_START:HEX_END]` selects a half-open range of
+  zero-based pump start fields. The optional half-open RDRAM offset range
+  enables overlapping write observations. For example, `--rcp-trace 20:22:0:100`
+  watches the first 256 bytes during pumps starting at field 20 or 21.
+  The private `rcp-trace.log` must be new. Each pump retains its last 65,536
+  records in order and reports the number discarded. The panic hook attempts
+  to flush the active pump on the emulation thread. A worker crash or a hard
+  kill can leave that pump missing. The default run opens no trace file.
+  Master time follows the fabric. RSP cycles are local observations during
+  synchronous execution and can precede publication. Dispatch PC identifies
+  the latest sampled CPU boundary, which can differ from the writing instruction.
+  Use the trace for diagnosis only. Its overhead counts against the CPU budget.
 - `--device-trace` keeps the full device trace and writes
   `device-cadence.json`: per 60-field bucket, SI DMA starts by direction, SI
   completions, MI SI/VI interrupts and OS notifications. With

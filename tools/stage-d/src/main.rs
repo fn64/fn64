@@ -17,6 +17,7 @@ mod boot;
 mod capture;
 mod accessory;
 mod driver;
+mod rcp_trace;
 mod save_manifest;
 mod saves;
 
@@ -87,6 +88,7 @@ struct Args {
     /// Frame hashes of an earlier run; stop after the first field that differs.
     stop_on_divergence_from: Option<Vec<String>>,
     device_trace: bool,
+    rcp_trace: Option<rcp_trace::Window>,
     diag_census: bool,
     audio_stages: bool,
     /// The shell's save directory layout; `None` keeps the cartridge save in memory.
@@ -97,7 +99,7 @@ struct Args {
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
-[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] [--audio-stages] \
+[--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
 [--save-dir <dir> [--controller-pak] | --save-chips <table.json>]";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
@@ -113,6 +115,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut ffmpeg = None;
     let mut stop_on_divergence_from = None;
     let mut device_trace = false;
+    let mut rcp_trace = None;
     let mut diag_census = false;
     let mut audio_stages = false;
     let mut save_dir = None;
@@ -130,6 +133,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--timeout-secs" => timeout_secs = value("--timeout-secs").parse().expect("--timeout-secs integer"),
             "--snap-every-s" => snap_every_s = value("--snap-every-s").parse().expect("--snap-every-s number"),
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value("--ffmpeg"))),
+            "--rcp-trace" => {
+                assert!(rcp_trace.is_none(), "duplicate --rcp-trace");
+                rcp_trace = Some(rcp_trace::Window::parse(&value("--rcp-trace")).expect("invalid --rcp-trace range"));
+            }
             "--device-trace" => device_trace = true,
             "--diag-census" => diag_census = true,
             "--audio-stages" => audio_stages = true,
@@ -195,6 +202,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         ffmpeg,
         stop_on_divergence_from,
         device_trace,
+        rcp_trace,
         diag_census,
         audio_stages,
         save_dir,
@@ -467,6 +475,11 @@ fn install_panic_hook() {
                 std::thread::park();
             }
         }
+        if args.rcp_trace.is_some() {
+            if let Err(error) = rcp_trace::flush() {
+                let _ = writeln!(std::io::stderr(), "[stage-d] saving panic RCP history failed: {error}");
+            }
+        }
         if let Some(census) = CENSUS.get() {
             let file = info.location().map_or_else(String::new, |l| fn64_diag::normalize_location(l.file()));
             fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
@@ -662,6 +675,9 @@ fn main() {
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
+    if args.rcp_trace.is_some() {
+        rcp_trace::open(&args.out_dir).expect("open private RCP trace");
+    }
     install_panic_hook();
     if args.diag_census {
         let census = fn64_diag::CensusFile::at_path(&args.out_dir.join("diag-census.json"));
@@ -752,6 +768,13 @@ fn main() {
             }
             reads.set(reads.get().saturating_add(1));
             let pad = pad_cell.get();
+            if fn64_runtime::rcp_trace::active() {
+                fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Pad {
+                    buttons: pad.buttons,
+                    stick_x: pad.stick_x,
+                    stick_y: pad.stick_y,
+                });
+            }
             fn64_runtime::ContInput { button: pad.buttons, stick_x: pad.stick_x, stick_y: pad.stick_y }
         })
     };
@@ -777,6 +800,9 @@ fn main() {
         if budget.used_secs() >= deadline {
             with_run(|run| run.timed_out = true);
             break;
+        }
+        if let Some(window) = &args.rcp_trace {
+            window.begin(field);
         }
         let (decided, started) = driver.pad_for(field);
         let muted = args.mute_from.is_some_and(|m| field >= m);
@@ -844,6 +870,9 @@ fn main() {
                     }
                 }
             }
+        }
+        if args.rcp_trace.is_some() {
+            rcp_trace::flush().expect("flush RCP history");
         }
         if over_budget {
             with_run(|run| run.timed_out = true);
@@ -1007,6 +1036,14 @@ mod tests {
             Ok(message) => *message,
             Err(e) => e.downcast_ref::<&str>().expect("string panic").to_string(),
         })
+    }
+
+    #[test]
+    fn rcp_history_is_opt_in_and_rejects_ambiguous_windows() {
+        assert!(parsed(&[]).unwrap().rcp_trace.is_none());
+        assert!(parsed(&["--rcp-trace", "5:9:0:100"]).unwrap().rcp_trace.is_some());
+        assert!(parsed(&["--rcp-trace", "0:0"]).is_err());
+        assert!(parsed(&["--rcp-trace", "1:2", "--rcp-trace", "2:3"]).is_err());
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod state_codec;
 pub mod thread;
 pub mod timer;
 pub mod timing_census;
+pub mod rcp_trace;
 pub mod trace;
 pub mod transfer_pak;
 pub mod tv;

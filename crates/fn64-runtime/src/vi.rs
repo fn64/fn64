@@ -216,6 +216,7 @@ impl ViState {
     /// Queue `frameBufPtr` for the next V-blank and return the previously
     /// queued pointer. The currently displayed framebuffer is unchanged.
     pub fn swap_buffer(&mut self, frame_buf: RdramAddr) -> Option<RdramAddr> {
+        crate::rcp_trace::record(crate::rcp_trace::Event::Swap { next: frame_buf.offset() });
         self.swap_count += 1;
         self.next_framebuffer.replace(frame_buf)
     }
@@ -280,6 +281,10 @@ impl ViState {
         if let Some(framebuffer) = self.next_framebuffer {
             self.current_framebuffer = Some(framebuffer);
         }
+        crate::rcp_trace::record(crate::rcp_trace::Event::Latch {
+            current: self.current_framebuffer,
+            changed,
+        });
         changed
             || self.special_features != old_special_features
             || self.blanked != old_blanked

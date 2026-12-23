@@ -1245,6 +1245,16 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
         .max(floor);
     let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
+    if fn64_runtime::rcp_trace::active() {
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Batch {
+            token: pending.first_dpc_token(),
+            estimate: estimate.get(),
+            floor,
+            cap,
+            latency,
+            completion: pending.retirement_completion(),
+        });
+    }
     let retirement = crate::pi::hand_off_live_dpc_batch(
         pending.first_dpc_token(),
         fn64_runtime::Cycles::new(latency),

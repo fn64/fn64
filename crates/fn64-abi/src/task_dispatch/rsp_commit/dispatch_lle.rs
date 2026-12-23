@@ -194,6 +194,15 @@ unsafe fn run_segment(
         Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
         _ => crate::sim_time(),
     };
+    if fn64_runtime::rcp_trace::active() {
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Segment {
+            resume: matches!(segment, Segment::Resume(_)),
+            audio: audio_task,
+            pc,
+            imem_generation,
+            origin: slice_origin,
+        });
+    }
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
     let mut initial_recognized_family = None;
@@ -425,6 +434,14 @@ unsafe fn run_segment(
     // snapshot never retains uncommitted DPC submissions or before-images.
     let mut saved = wait.map(|wait| (wait, machine.snapshot_state()));
     let final_architectural_state = machine.snapshot_architectural_state();
+    if fn64_runtime::rcp_trace::active() {
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::SegmentEnd {
+            pc,
+            suspended: wait.is_some(),
+            status: final_architectural_state.sp_status(),
+            cycles: total_rsp_cycles,
+        });
+    }
     let guest_task_outcome =
         if final_architectural_state.sp_status() & fn64_runtime::SP_STATUS_YIELDED == 0 {
             crate::GuestTaskOutcome::Completed

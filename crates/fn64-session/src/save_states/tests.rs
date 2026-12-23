@@ -133,6 +133,28 @@ fn assert_same_timeline(name: &str, expected: &[String], actual: &[String]) {
     }
 }
 
+#[test]
+fn rcp_history_does_not_change_the_guest_timeline_or_saved_machine() {
+    let run = |observe| {
+        on_session_thread(move || {
+            boot_to_save_point();
+            if observe {
+                fn64_runtime::rcp_trace::start(4096, 0..u32::MAX, fn64_abi::sim_time());
+            }
+            let result = run_and_digest(FIELDS_COMPARED);
+            if observe {
+                let trace = fn64_runtime::rcp_trace::finish().unwrap();
+                assert!(trace.records.iter().any(|r| matches!(
+                    r.event,
+                    fn64_runtime::rcp_trace::Event::Device { .. }
+                )));
+            }
+            result
+        })
+    };
+    assert_same_timeline("RCP observation", &run(false), &run(true));
+}
+
 /// The session that saved, the same session after loading, a new session that
 /// loaded the file, and one that never saved must all run the same 120 fields.
 #[test]

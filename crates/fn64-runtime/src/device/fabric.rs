@@ -209,6 +209,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let dp_busy = self.dp_busy();
         self.dpc.accrue(self.now, to, dp_busy);
         self.now = to;
+        crate::rcp_trace::clock(to.get());
         self.expire_cart_write(Cycles::ZERO);
     }
 
@@ -1275,6 +1276,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .map_or(next_cycle, |previous| previous.max(next_cycle));
         let retirement = &mut self.pending_dpc_retirements[index];
         if floor < retirement.deadline {
+            crate::rcp_trace::record(crate::rcp_trace::Event::Pull {
+                token: retirement.token,
+                old: retirement.deadline.get(),
+                new: floor.get(),
+            });
             let event = self
                 .events
                 .remove(&(retirement.deadline, retirement.token))
@@ -2211,6 +2217,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 
     /// Apply the SP status command register's documented clear/set pairs.
     pub fn write_sp_status(&mut self, command: u32) {
+        self.observe_sp(crate::rcp_trace::SpEdge::BeforeWrite, Some(command));
         match decode_exclusive_clear_set(command, SP_CLR_HALT, SP_SET_HALT) {
             Some(ExclusiveClearSetCommand::Clear) => {
                 self.sp_status &= !SP_STATUS_HALT;
@@ -2263,6 +2270,19 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 10 + signal * 2,
                 1 << (7 + signal),
             );
+        }
+        self.observe_sp(crate::rcp_trace::SpEdge::AfterWrite, Some(command));
+    }
+
+    pub(crate) fn observe_sp(&self, edge: crate::rcp_trace::SpEdge, command: Option<u32>) {
+        if crate::rcp_trace::active() {
+            crate::rcp_trace::record(crate::rcp_trace::Event::Sp {
+                edge,
+                token: self.pending_sp,
+                pc: self.sp_pc,
+                status: self.sp_status(),
+                command,
+            });
         }
     }
 }

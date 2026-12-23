@@ -1067,6 +1067,20 @@ pub(super) fn observe_function_entry(function: TranslatedFunctionIdentity) {
 }
 
 pub(super) fn observe_renderer_write(event: GuestWriteEvent) {
+    if fn64_runtime::rcp_trace::active() {
+        let source = match event.channel() {
+            WriterChannel::CpuInstructionStore => "cpu",
+            WriterChannel::PiDma => "pi",
+            WriterChannel::SiDma => "si",
+            WriterChannel::SpDma => "sp",
+            WriterChannel::RspExecutionOrHleWriteback => "rsp",
+            WriterChannel::RdpRenderer => "rdp",
+            WriterChannel::HostAbi => "host",
+            WriterChannel::BootstrapOrImport => "import",
+        };
+        let (offset, len) = event.range();
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Write { source, offset, len });
+    }
     #[cfg(feature = "dynamic-mapped-runtime")]
     super::dynamic_bindings::note_physical_write_if_armed(event);
     if let GuestWriteEvent::NonRdpWrite16 {

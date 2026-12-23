@@ -2527,16 +2527,19 @@ impl Executor {
             }
         };
         census_delivery(queue_addr, source, &outcome);
-        crate::timing_census::note_delivery(
-            self.sim_time,
-            match source {
-                DeliverySource::OsEvent(code) => crate::timing_census::DeliveryClass::OsEvent(code),
-                DeliverySource::ViManager => crate::timing_census::DeliveryClass::ViManager,
-                DeliverySource::Timer(_) => crate::timing_census::DeliveryClass::Timer,
-                DeliverySource::DirectPost => crate::timing_census::DeliveryClass::Direct,
-            },
-            outcome == DeliveryOutcome::Full,
-        );
+        let class = match source {
+            DeliverySource::OsEvent(code) => crate::timing_census::DeliveryClass::OsEvent(code),
+            DeliverySource::ViManager => crate::timing_census::DeliveryClass::ViManager,
+            DeliverySource::Timer(_) => crate::timing_census::DeliveryClass::Timer,
+            DeliverySource::DirectPost => crate::timing_census::DeliveryClass::Direct,
+        };
+        let full = outcome == DeliveryOutcome::Full;
+        crate::timing_census::note_delivery(self.sim_time, class, full);
+        crate::rcp_trace::record(crate::rcp_trace::Event::Delivery {
+            queue: queue_addr.offset(),
+            class,
+            full,
+        });
         self.mirror_queue_to_rdram(queue_addr);
         if crate::debug_send_diagnostics().enabled() {
             eprintln!(
