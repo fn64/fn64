@@ -182,7 +182,9 @@ The guest raster never reads the result.
   its bytes no longer match guest RDRAM, or when a step can't be represented:
   YUV texels, draws in fill mode, partial fills with two different halfwords,
   combined fills that read texels or depth, draws into 8-bit targets, depth
-  with no known clear, or more than 16,384 triangles.
+  with no known clear, or more than 16,384 triangles in one color or depth
+  history. At most 8 color and 16 depth histories are kept, least recent out
+  first.
   `FN64_GEOMETRY_TRACE` records each refusal and lost history. These are lane
   limits, not reference refusals.
 

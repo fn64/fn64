@@ -268,7 +268,7 @@ impl GpuComposer {
         image
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(super) fn prepare(
         &mut self,
         native_rgba8: &[u8],

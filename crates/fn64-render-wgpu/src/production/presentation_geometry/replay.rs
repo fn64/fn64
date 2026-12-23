@@ -30,6 +30,8 @@ pub(super) const MAX_DRAWS: usize = 16_384;
 const RESTART_DRAWS: usize = 2_048;
 /// Color targets whose histories are kept, the least recently drawn dropped.
 const MAX_TARGETS: usize = 8;
+/// Any fill may be a Z clear, so color clears occupy this map too.
+const MAX_DEPTH_IMAGES: usize = 2 * MAX_TARGETS;
 
 /// Half-open guest pixel rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -572,6 +574,8 @@ struct DepthLineage {
     ops: Vec<Op>,
     count: usize,
     version: u64,
+    /// When a fill or a draw last bound it.
+    used: u64,
 }
 
 /// One color target's published host-resolution history.
@@ -852,9 +856,14 @@ impl Histories {
             Some(lineage)
                 if lineage.width == key.extent().width() && !rect.contains(lineage.known) =>
             {
+                if lineage.count + op.draws() > MAX_DRAWS {
+                    self.depth.remove(&address);
+                    return;
+                }
+                lineage.count += op.draws();
                 lineage.ops.push(op);
-                lineage.count += 2;
                 lineage.version = version;
+                lineage.used = version;
             }
             _ => {
                 self.depth.insert(
@@ -862,12 +871,22 @@ impl Histories {
                     DepthLineage {
                         known: rect,
                         width: key.extent().width(),
+                        count: op.draws(),
                         ops: vec![op],
-                        count: 2,
                         version,
+                        used: version,
                     },
                 );
             }
+        }
+        while self.depth.len() > MAX_DEPTH_IMAGES {
+            let oldest = self
+                .depth
+                .iter()
+                .min_by_key(|(_, lineage)| lineage.used)
+                .map(|(address, _)| *address)
+                .expect("more Z images than the limit");
+            self.depth.remove(&oldest);
         }
     }
 
@@ -913,7 +932,7 @@ impl Histories {
         }
         let lineage = match step.depth {
             None => None,
-            Some(used) => match self.depth.get(&used.address) {
+            Some(used) => match self.depth.get_mut(&used.address) {
                 Some(lineage)
                     if lineage.width == step.key.extent().width()
                         && lineage.known.contains(step.covers) =>
@@ -921,6 +940,7 @@ impl Histories {
                     if lineage.count + op.draws() > MAX_DRAWS {
                         return Err(Loss::TooManyDraws);
                     }
+                    lineage.used = self.versions + 1;
                     Some((used, lineage.version, lineage.ops.clone()))
                 }
                 _ => return Err(Loss::UnknownDepth),
@@ -1052,5 +1072,74 @@ fn clear_seed(key: ColorTargetKey, color: FillColor) -> Option<Vec<u8>> {
                 .repeat(key.extent().pixels() as usize),
         ),
         ColorTargetFormat::Index8 => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXTENT: (u32, u32) = (16, 8);
+
+    fn image(address: u32) -> ColorTargetKey {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        ColorTargetKey::try_new(
+            layout.address(address).unwrap(),
+            crate::ColorTargetExtent::try_new(EXTENT.0, EXTENT.1).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap()
+    }
+
+    fn clear(histories: &mut Histories, address: u32, rect: Rect) {
+        histories.fill_depth(image(address), rect, FillColor::from_wire(0xfffc_fffc));
+    }
+
+    #[test]
+    fn repeated_partial_depth_clears_stay_within_the_draw_limit() {
+        let mut histories = Histories::default();
+        let whole = Rect::of(image(0x1000));
+        let half = Rect { x1: 8, ..whole };
+        clear(&mut histories, 0x1000, whole);
+        let mut longest = 0;
+        let mut dropped = false;
+        for _ in 0..MAX_DRAWS {
+            clear(&mut histories, 0x1000, half);
+            match histories.depth.get(&0x1000) {
+                Some(lineage) => {
+                    let draws: usize = lineage.ops.iter().map(Op::draws).sum();
+                    assert_eq!(draws, lineage.count);
+                    assert!(draws <= MAX_DRAWS);
+                    longest = longest.max(draws);
+                    // What survives a drop knows only the pixels cleared since.
+                    assert_eq!(lineage.known.contains(whole), !dropped);
+                }
+                None => dropped = true,
+            }
+        }
+        assert_eq!(longest, MAX_DRAWS);
+        assert!(dropped);
+        clear(&mut histories, 0x1000, whole);
+        assert_eq!(histories.depth[&0x1000].count, 2);
+    }
+
+    #[test]
+    fn distinct_z_images_evict_the_least_recently_used() {
+        let mut histories = Histories::default();
+        let whole = Rect::of(image(0x1000));
+        let half = Rect { x1: 8, ..whole };
+        for index in 0..8 * MAX_DEPTH_IMAGES as u32 {
+            clear(&mut histories, 0x2000 + index * 0x100, whole);
+            // Kept in use, so never the oldest.
+            clear(
+                &mut histories,
+                0x1000,
+                if index == 0 { whole } else { half },
+            );
+            assert!(histories.depth.len() <= MAX_DEPTH_IMAGES);
+            assert!(histories.depth[&0x1000].known.contains(whole));
+        }
+        assert_eq!(histories.depth.len(), MAX_DEPTH_IMAGES);
+        assert!(!histories.depth.contains_key(&0x2000));
     }
 }
