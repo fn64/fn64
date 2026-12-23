@@ -257,6 +257,26 @@ impl TurnLayout {
             .min(self.turns.len())
     }
 
+    /// Words that some turn runs in the shards that [`TurnBlock::emit`] cuts for
+    /// `target_words`. The others are staged, but only the dynamic lane runs them.
+    pub fn native_words(&self, target_words: usize) -> usize {
+        let native_in = |shard: Range<usize>| {
+            let mut end = shard.start;
+            let turns = self.turns_within(&shard);
+            shard
+                .clone()
+                .zip(turns)
+                .filter(|&(word, turn)| {
+                    if turn.words != 0 {
+                        end = end.max(word + usize::from(turn.words));
+                    }
+                    word < end
+                })
+                .count()
+        };
+        self.shards(target_words).into_iter().map(native_in).sum()
+    }
+
     /// Cut into shards of at least `target_words`, where no turn crosses. The
     /// exception is a turn entered at a delay slot nothing here branches to:
     /// that entry goes to the dynamic lane instead.
@@ -319,6 +339,7 @@ mod tests {
     fn a_turn_that_would_leave_the_block_stays_dynamic() {
         assert_eq!(layout(&[ADDIU, JR_RA, 0]).turns(), [3, 2, 0]);
         assert_eq!(layout(&[ADDIU, JR_RA, 0]).covered_words(), 3);
+        assert_eq!(layout(&[ADDIU, JR_RA, 0]).native_words(128), 3);
         // Straight code runs into whatever lies behind the block.
         assert_eq!(layout(&[JR_RA, 0, ADDIU, ADDIU]).turns(), [2, 0, 0, 0]);
         assert_eq!(layout(&[JR_RA, 0, ADDIU, ADDIU]).covered_words(), 2);
@@ -330,7 +351,23 @@ mod tests {
         assert_eq!(layout(&[ADDIU, ADDIU, JR_RA]).covered_words(), 0);
         // A transfer in a delay slot, entered from it or from the one before.
         assert_eq!(layout(&[ADDIU, JR_RA, JR_RA, 0]).turns(), [0, 0, 2, 0]);
+        // Two words stay in front of the turn, staged but never native.
+        assert_eq!(layout(&[ADDIU, JR_RA, JR_RA, 0]).covered_words(), 4);
+        assert_eq!(layout(&[ADDIU, JR_RA, JR_RA, 0]).native_words(128), 2);
         assert!(layout(&[]).turns().is_empty());
+    }
+
+    /// The turn at the second return would cross into the next shard, so that
+    /// entry is dynamic and no turn runs its word.
+    #[test]
+    fn a_word_whose_only_turn_is_cut_off_is_not_native() {
+        let mut words = [JR_RA, 0].repeat(63);
+        words.extend([JR_RA, JR_RA, 0, JR_RA, 0]);
+        let layout = layout(&words);
+        assert_eq!(layout.shards(128), [0..128, 128..131]);
+        assert_eq!(layout.turns()[126..], [0, 2, 3, 2, 0]);
+        assert_eq!(layout.native_words(128), 129);
+        assert_eq!(layout.native_words(131), 130);
     }
 
     #[test]

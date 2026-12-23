@@ -251,8 +251,11 @@ and every other word ends a block.
 Two images that live memory could match at once are never both compiled. An
 overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
 is one whose ROM bytes are not the code that runs, because it is compressed or
-relocated as it loads. The `overlays` object in the build receipt counts what
-was compiled and lists each exclusion. The probe prints
+relocated as it loads. The `overlays` object in the build receipt lists each
+exclusion and counts words. `staged_words` and `staged_gap_words` are all words of
+the images and the gaps, including those only the dynamic lane runs.
+`native_words` and `native_gap_words` are the ones that a native turn runs. None of
+them says how much a game runs. For that, the probe prints
 `[aot-overlays] gap_instructions=N overlay_instructions=N images=[…]` after the
 run, with one count for each image in plan order. `generated_instructions` holds
 both and the proven resident code. If the install can't use the images, it says so

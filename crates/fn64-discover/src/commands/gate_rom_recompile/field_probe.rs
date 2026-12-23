@@ -261,6 +261,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .map_err(|e| format!("setting private probe permissions: {e}"))?;
     }
     fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
+    let (images, gaps) = (plan.image_words(), plan.gap_words());
     Ok(json!({
         "schema": BUILD_SCHEMA,
         "status": "built",
@@ -280,8 +281,10 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "emission_secs": emission_secs,
         "overlays": {
             "compiled": plan.images.len(),
-            "compiled_words": plan.image_words(),
-            "resident_gap_words": plan.gap_words(),
+            "staged_words": images.staged,
+            "native_words": images.native,
+            "staged_gap_words": gaps.staged,
+            "native_gap_words": gaps.native,
             "lost_words": plan.lost,
             "excluded": plan.excluded,
         },

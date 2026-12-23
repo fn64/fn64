@@ -861,8 +861,9 @@ impl StaticCpuClosure {
         if self.scoreboard.unsupported != 0 {
             return Err(StaticUnsupported(self.scoreboard.unsupported));
         }
-        if counts.unsupported_destinations != 0 {
-            return Err(RuntimeUnsupported(counts.unsupported_destinations));
+        let unsupported = counts.unsupported_destinations + counts.declined_turns;
+        if unsupported != 0 {
+            return Err(RuntimeUnsupported(unsupported));
         }
         if counts.generation_misses != 0 {
             return Err(GenerationMiss(counts.generation_misses));
@@ -1542,6 +1543,12 @@ mod tests {
         );
         counts.verified_aot_entries = 1;
         assert_eq!(open.check_counts(mode, &counts), Ok(()));
+        counts.declined_turns = 1;
+        assert_eq!(
+            open.check_counts(mode, &counts),
+            Err(CpuGateError::RuntimeUnsupported(1))
+        );
+        counts.declined_turns = 0;
         counts.generation_misses = 1;
         assert_eq!(
             open.check_counts(mode, &counts),

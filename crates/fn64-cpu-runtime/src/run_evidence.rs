@@ -14,6 +14,8 @@ pub struct CpuRunCounts {
     pub verified_aot_entries: u64,
     pub verified_indirect_transfers: u64,
     pub unsupported_destinations: u64,
+    /// Entries that a runner of native turns left to the dynamic lane.
+    pub declined_turns: u64,
     pub generation_misses: u64,
     pub generation_misses_after_dma: u64,
     pub code_replacements: u64,
@@ -255,6 +257,13 @@ pub(crate) fn generated(
         .take()
         .filter(|pending| pending.matches(entry));
     let result = run(ctx);
+    let declined = result.instructions == 0
+        && matches!(result.exit, BlockExit::Fault(CpuFault { at, kind: CpuFaultKind::MissingAotEntry }) if at == entry);
+    if declined {
+        ctx.provenance.indirect = pending;
+        observe(|state| state.counts.declined_turns += 1);
+        return result;
+    }
     if let BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) = result.exit {
         unsupported(ctx, fault);
     }
@@ -336,6 +345,48 @@ mod tests {
                 });
                 assert_eq!(receipt.counts().unsupported_destinations, 1);
             }
+        }
+    }
+
+    /// A runner of native turns leaves an entry to the dynamic lane by refusing it
+    /// before it retires anything. That is not a destination nobody supports, and
+    /// the transfer that led there is still unresolved.
+    #[test]
+    fn a_declined_turn_is_no_unsupported_destination_and_keeps_provenance() {
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let refusal = |at| {
+            BlockExit::Fault(CpuFault {
+                at,
+                kind: CpuFaultKind::MissingAotEntry,
+            })
+        };
+        let mut ctx = RecompContext::new();
+        let (_, receipt) = measure_cpu_run(|| {
+            ctx.record_indirect_transfer(10, 0x8000_0000, 8, entry.pc.get(), None);
+            generated(&mut ctx, entry, true, |_| BlockRun::new(refusal(entry), 0));
+            generated(&mut ctx, entry, true, |_| {
+                BlockRun::new(BlockExit::Yield(entry), 1)
+            });
+        });
+        assert_eq!(
+            receipt.counts(),
+            &CpuRunCounts {
+                verified_aot_entries: 1,
+                verified_indirect_transfers: 1,
+                declined_turns: 1,
+                ..Default::default()
+            }
+        );
+        // The same fault about another entry, or after work, is not a refusal.
+        let elsewhere = ExecutionKey::new(entry.bank, GuestPc::new(0x8000_2000));
+        for (at, retired) in [(elsewhere, 0), (entry, 2)] {
+            let (_, receipt) = measure_cpu_run(|| {
+                generated(&mut ctx, entry, true, |_| {
+                    BlockRun::new(refusal(at), retired)
+                });
+            });
+            let counts = receipt.counts();
+            assert_eq!((counts.unsupported_destinations, counts.declined_turns), (1, 0));
         }
     }
 

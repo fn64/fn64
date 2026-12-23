@@ -109,14 +109,8 @@ impl OverlayPlan {
             ExecutionImage::Live,
         )?;
         for gap in &self.gaps {
-            let block = TurnBlock {
-                start_va: gap.block.start_va,
-                words: &gap.block.words,
-                next_word: Some(gap.next_word),
-                code_follows: gap.code_follows,
-            };
             let first_shard = shards.len();
-            shards.extend(emit_turns(&self.resident, 0, first_shard, &block)?);
+            shards.extend(emit_turns(&self.resident, 0, first_shard, &gap.turns())?);
         }
         for (index, image) in self.images.iter().enumerate() {
             shards.extend(emit_turns(&image.bank, 1 + index, 0, &image.block())?);
@@ -124,12 +118,29 @@ impl OverlayPlan {
         Ok(shards)
     }
 
-    pub(super) fn gap_words(&self) -> usize {
-        self.gaps.iter().map(|gap| gap.block.words.len()).sum()
+    pub(super) fn gap_words(&self) -> StagedWords {
+        self.gaps.iter().map(|gap| gap.turns()).collect()
     }
 
-    pub(super) fn image_words(&self) -> usize {
-        self.images.iter().map(|image| words(&image.bank)).sum()
+    pub(super) fn image_words(&self) -> StagedWords {
+        self.images.iter().map(OverlayImage::block).collect()
+    }
+}
+
+/// How much of the code that a build stages it also runs natively. A word whose
+/// blocks were all declined is staged only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StagedWords {
+    pub(super) staged: usize,
+    pub(super) native: usize,
+}
+
+impl<'a> FromIterator<TurnBlock<'a>> for StagedWords {
+    fn from_iter<T: IntoIterator<Item = TurnBlock<'a>>>(blocks: T) -> Self {
+        blocks.into_iter().fold(Self::default(), |sum, block| Self {
+            staged: sum.staged + block.words.len(),
+            native: sum.native + block.layout().native_words(SHARD_TARGET_WORDS),
+        })
     }
 }
 
@@ -147,6 +158,17 @@ pub(super) struct OverlayImage {
     pub(super) bank: MaterializedPackedBank,
     /// Resident code starts behind it.
     code_follows: bool,
+}
+
+impl ResidentGap {
+    fn turns(&self) -> TurnBlock<'_> {
+        TurnBlock {
+            start_va: self.block.start_va,
+            words: &self.block.words,
+            next_word: Some(self.next_word),
+            code_follows: self.code_follows,
+        }
+    }
 }
 
 impl OverlayImage {
@@ -236,12 +258,14 @@ pub(super) fn plan(input: &OverlayPlanInput<'_>) -> Result<OverlayPlan, String> 
             image.bank.bank.clone(),
         )
     });
+    let mut staged_words = 0;
     for image in candidates {
         if (plan.images.iter()).any(|kept| ambiguous(&kept.bank, &image.bank)) {
             plan.excluded.push(OverlayExclusion::AmbiguousImage);
-        } else if plan.image_words() + words(&image.bank) > MAX_OVERLAY_WORDS {
+        } else if staged_words + words(&image.bank) > MAX_OVERLAY_WORDS {
             plan.excluded.push(OverlayExclusion::WordBudget);
         } else {
+            staged_words += words(&image.bank);
             plan.images.push(image);
         }
     }
