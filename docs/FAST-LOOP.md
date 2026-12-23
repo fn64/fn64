@@ -1412,9 +1412,14 @@ matches the nightly. Every invocation keeps a fresh private directory under
 bindings, new captures, phase timings, diffs and the first confirmed
 failing input. No replay runs as part of a normal Cargo test.
 
-A normal run finishes the short screen before starting full guards. The
-`priority` list puts previous crashes and the slow guard first, then
-other historical losses, then variety and rotating guards. A failing or incomplete pair stops new
+A normal run starts with full guards, then completes the short census.
+Within each phase, longer jobs go first, estimated from the previous
+authenticated candidate and saved December 23 nightly captures. Ties
+keep priority, history, then the other guards. Estimates affect order
+only. The full driven trace supplies the short window when its field
+1,500 boundary was recorded under the short cap. Shorter traces, missing
+boundaries and ambiguous crashes get independent short runs. Sampled
+controls use only fresh captures. A failing or incomplete pair stops new
 work. Already running captures drain. The report records partial coverage
 and no stopped run earns a receipt.
 
@@ -1442,6 +1447,23 @@ passing tip. Carry forward only the pending suffix to the next window.
 The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
+
+### Replay budget
+
+Prefer one daily window. `python3 scripts/runtime_budget.py 2026-12-22
+--ref ef32ff56a` projects the last complete UTC day before that tip.
+There were 31 in-scope commits, split 11 and 20 at noon. With six workers
+and no identical skips, one daily train costs 2.32 replay hours warm or
+4.10 cold. Two trains cost 4.62 warm or 8.22 cold.
+
+This projection uses December 23 wall seconds, scales short captures by
+the smaller of one and 1,500 divided by observed fields, extrapolates
+timeouts to the full target, and substitutes means for missing timings
+(334 driven records for 341 inputs). It retains the phase barrier, both
+rotations, fallback shorts for early stops, four new full guards and
+the slowest possible resamples. Warm assumes a valid preceding window.
+Builds, queue waits, losses, bisects and retries are outside the estimate.
+Real elapsed time and same-commit stability remain adoption checks.
 
 ### Identical probes
 

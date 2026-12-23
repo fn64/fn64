@@ -41,6 +41,14 @@ The probe records the following signals.
   gate table. Region-free and unclassified headers retain NTSC, with a
   warning for unclassified codes. No verdict reads the AI rate yet.
 
+For the pre-landing screen, `trace.at_1500` records cumulative graphics
+tasks and the last hold’s read count at the pump crossing field 1,500,
+provided elapsed emulation time is below 900 seconds. The probe spreads a
+multi-field pump over the same fields as a truncated run. These two counts
+can grow after the cutoff, unlike the recorded per-field observations.
+The screen truncates arrays and restores these counts before comparing
+the short window. Stage D verdicts ignore the marker.
+
 ## Saves (`--save-dir`)
 
 By default the cartridge save lives in memory and is gone when the probe

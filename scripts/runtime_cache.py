@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -76,7 +77,9 @@ def copy_binary(cache: dict, out: Path) -> Path | None:
 
 
 def describe(rom: str, normalized: str, records: dict) -> dict:
-    return {"rom": rom, "normalized": normalized, "roles": sorted(records.keys() - {"tiers"}),
+    roles = sorted(records.keys() - {"tiers"})
+    return {"rom": rom, "normalized": normalized, "roles": roles,
+            "wall": sum(records[r].get("wall_secs", 0) for r in roles),
             "tiers": records.get("tiers"), "digest": fingerprint(records)}
 
 
@@ -106,3 +109,29 @@ def sample(hits: list[str], fields: int | None) -> set[str]:
 def guest_result(records: dict) -> str:
     return fingerprint({role: {k: v for k, v in row.items() if k not in ("wall_secs", "emulation_secs")}
                         for role, row in records.items()})
+
+
+def estimates(keys: list[str], prior: dict | None) -> dict[str, tuple[float, float]]:
+    """Scheduling hints only. Seed cold starts from the saved budget captures."""
+    costs = {}
+    saved = receipt.HOME.parent / "nightly/2026-12-23/stage-d/runs"
+    panels = prior["panels"] if prior else {}
+    for key in keys:
+        short = panels.get(f"run-{receipt.SHORT:04}", {}).get(key, {}).get("wall")
+        full = panels.get("run-0000", {}).get(key, {}).get("wall")
+        if not short or not full:
+            total = 0.0
+            for role in ("driven", "control", "probe"):
+                try:
+                    row = json.loads((saved / key[:12] / role / "run.json").read_bytes())
+                    fields, wall = row["vi_fields"], row["wall_secs"]
+                    if fields <= 0 or wall <= 0 or not math.isfinite(wall):
+                        continue
+                    total += wall * (row["target_fields"] / fields if row["timed_out"] else 1)
+                    if role == "driven" and not short:
+                        short = wall * min(1, receipt.SHORT / fields)
+                except (OSError, KeyError, ValueError, TypeError, OverflowError):
+                    continue
+            full = full or total
+        costs[key] = (short or 0, full or 0)
+    return costs

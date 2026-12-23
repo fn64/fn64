@@ -230,6 +230,12 @@ struct HoldRecord {
     reads: u32,
 }
 
+#[derive(Serialize)]
+struct ShortBoundary {
+    gfx_tasks: u64,
+    hold_reads: Option<u32>,
+}
+
 /// Per-field evidence, appended at each field boundary. A panic hook must not
 /// call back into the ABI, so everything it writes lives here.
 #[derive(Default, Serialize)]
@@ -253,6 +259,8 @@ struct Trace {
     /// sampled once per second: the guest's side of the polling cadence.
     si_dma: Vec<u64>,
     gfx_tasks: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_1500: Option<ShortBoundary>,
     snaps: Vec<u64>,
 }
 
@@ -911,6 +919,14 @@ fn main() {
                 if pad != PadState::NEUTRAL {
                     t.holds[i].reads = t.holds[i].reads.saturating_add(field_reads);
                 }
+            }
+            // A standalone short run truncates this same pump at field 1,500.
+            // Past its CPU cap the screen must capture the short run separately.
+            if field < 1500 && field + delta >= 1500 && run.emulation_secs < 900.0 {
+                t.at_1500 = Some(ShortBoundary {
+                    gfx_tasks,
+                    hold_reads: current_hold.map(|i| t.holds[i].reads),
+                });
             }
             let hash = latest.hash.map_or_else(String::new, |h| format!("{h:016x}"));
             for k in 0..delta {

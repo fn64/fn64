@@ -77,10 +77,42 @@ class Stopped(Exception):
     """A completed pair has already disqualified this screen."""
 
 
+def short_prefix(run: dict) -> dict | None:
+    """Recover the driven window only when the probe observed its exact boundary."""
+    trace = run.get("trace", {})
+    marker = trace.get("at_1500")
+    if (SHORT != 1500 or paired.CAP_SECS != 900 or not isinstance(marker, dict)
+            or not paired.is_count(marker.get("gfx_tasks")) or run.get("timed_out")
+            or run.get("vi_fields", 0) <= SHORT or run.get("mute_from") is not None):
+        return None
+    fields = dict(trace)
+    for name in ("frame", "flags", "polls"):
+        fields[name] = trace[name][:SHORT]
+    for name in ("ai_buffers", "audio_nonzero", "si_dma"):
+        if name in trace:
+            fields[name] = trace[name][:SHORT // stage_d.FPS]
+    holds = [dict(h) for h in trace["holds"] if h["from"] < SHORT]
+    if holds:
+        if not paired.is_count(marker.get("hold_reads")):
+            return None
+        holds[-1]["reads"] = marker["hold_reads"]
+    rates = [r for r in trace.get("ai_rate_changes", []) if r[0] < SHORT]
+    fields.update(holds=holds, gfx_tasks=marker["gfx_tasks"])
+    if "ai_rate_changes" in fields:
+        fields["ai_rate_changes"] = rates
+    row = {k: v for k, v in run.items() if k not in ("wall_secs", "emulation_secs")}
+    if "ai_rate_hz" in row:
+        row["ai_rate_hz"] = (rates[-1][1] or None) if rates else None
+    row.update(target_fields=SHORT, vi_fields=SHORT, trace=fields, cap_secs=paired.CAP_SECS, crash=None)
+    return row if paired.well_formed(row, target=SHORT, may_stop_early=False) else None
+
+
 class ScreenCaptures(paired.Captures):
-    def __init__(self, plan, allow, crit, dest, *, keys, fields, prior, benchmark):
+    def __init__(self, plan, allow, crit, dest, *, keys, fields, prior, benchmark, prefixes):
         super().__init__(plan, allow, crit, dest)
         self.fields = fields
+        self.prefixes = prefixes
+        self.derived = 0
         self.keys = dict(zip(allow.roms, keys, strict=True))
         self.prior = prior
         self.benchmark = benchmark
@@ -127,6 +159,8 @@ class ScreenCaptures(paired.Captures):
             if self.stop.is_set():
                 raise Stopped()
             if fresh:
+                if not self.fields and self.prefixes is not None:
+                    self.prefixes[arm, key] = result["driven"]
                 for role, run in result.items():
                     if role != "tiers":
                         times = self.wall[arm]
@@ -169,6 +203,13 @@ class ScreenCaptures(paired.Captures):
         root = self.root(arm, rom)
         (root / "driven").mkdir(parents=True)
         stage_d.write_json(root / "driven/binding.json", self.binding(arm, rom, "driven", seconds, None))
+        if self.prefixes is not None:
+            derived = short_prefix(self.prefixes.get((arm, self.keys[rom]), {}))
+            if derived is not None:
+                stage_d.write_json(root / "driven/run.json", derived)
+                with self.lock:
+                    self.derived += 1
+                return
         stage_d.capture_role(args, gate, Path(self.allow.roms[rom][0]), root, "driven", seconds, None)
 
 
@@ -266,7 +307,7 @@ def capture_settings(fields: int | None):
 
 
 def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | None, *,
-          prior=None, benchmark=False, manifest=None) -> dict:
+          prior=None, benchmark=False, manifest=None, prefixes=None) -> dict:
     start = time.monotonic()
     name = f"run-{fields or 0:04}"
     dest = out / name
@@ -281,7 +322,7 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
                             {policy_id: str(POLICY)}, {})
     paired.check_membership(plan, allow)
     captures = ScreenCaptures(plan, allow, paired.frozen_criteria(plan), dest, keys=keys, fields=fields,
-                              prior=prior, benchmark=benchmark)
+                              prior=prior, benchmark=benchmark, prefixes=prefixes)
     try:
         with capture_settings(fields):
             args = argparse.Namespace(max_parallel=paired.MAX_PARALLEL, load_ceiling=LOAD_CEILING)
@@ -296,7 +337,7 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
     if manifest is not None:
         manifest["panels"][name] = captures.candidate
     stage_d.write_json(dest / "diff.json", rows)
-    return {"count": len(rows), "seconds": round(time.monotonic() - start, 2), "arm_wall_s": captures.wall,
+    return {"count": len(rows), "prefixes": captures.derived, "seconds": round(time.monotonic() - start, 2), "arm_wall_s": captures.wall,
             "stopped": captures.stop.is_set(), "reused": sum(r["base"] == "cache" for r in rows.values()),
             "resampled": sum(r["base"] == "sample" for r in rows.values()),
             **{k: sum(bool(r[k]) for r in rows.values()) for k in ("losses", "incomplete", "divergences")}}
@@ -361,7 +402,6 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
     order = dict.fromkeys(spec.get("priority", []) + spec["history"])
     priority = {k: i for i, k in enumerate(order)}
     fixed.sort(key=lambda k: priority.get(k[:12], len(priority)))
-    selected = {by_key[k]: roms[by_key[k]] for k in fixed}
     context = replay_context()
     prior = None if benchmark else cache.previous(base, context)
     control = cache.copy_binary(prior, out) if prior else None
@@ -389,11 +429,18 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
                 and nightly.file_sha256(POLICY) == identity["policy"]
                 and {k: nightly.file_sha256(v) for k, v in binaries.items()} == identity["binaries"])
     phases = {}
-    windows = [nightly.CENSUS_FIELDS, SHORT, None] if benchmark else [SHORT, None]
+    windows = [nightly.CENSUS_FIELDS, SHORT, None] if benchmark else [None, SHORT]
+    prefixes = None if benchmark else {}
+    if not skip and not benchmark:
+        costs = cache.estimates(keys, prior)
+        fixed.sort(key=lambda k: -costs[k][1])
+        keys = sorted(keys, key=lambda k: -costs[k][0])
     for n in ([] if skip else windows):
         label = str(n) if n else "full"
-        phase = panel(out, keys if n else fixed, roms if n else selected, binaries, n,
-                      prior=prior, benchmark=benchmark, manifest=manifest)
+        cohort = keys if n else fixed
+        selected = {by_key[k]: roms[by_key[k]] for k in cohort}
+        phase = panel(out, cohort, selected, binaries, n, prior=prior, benchmark=benchmark,
+                      manifest=manifest, prefixes=prefixes)
         phases[label] = phase
         print(label, phase, flush=True)
         if phase["stopped"]:

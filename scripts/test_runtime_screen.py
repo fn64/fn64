@@ -27,6 +27,26 @@ class Screen(unittest.TestCase):
         for failure in ({"timed_out": True}, {"crash": {"location": "exit:9"}}):
             self.assertTrue(screen.compare({"driven": failure}, {})["incomplete"])
 
+    def test_short_boundary(self):
+        trace = {"frame": ["x"] * 1800, "flags": [2] * 1800, "polls": [1] * 1800,
+                 "ai_buffers": [0] * 30, "audio_nonzero": list(range(30)), "si_dma": list(range(30)),
+                 "ai_rate_changes": [[0, 30], [1500, 42]], "gfx_tasks": 10,
+                 "holds": [{"from": 1490, "to": 1520, "reads": 9, "buttons": 1, "stick": [0, 1]}]}
+        run = {"schema": stage_d.RUN_SCHEMA, "vi_fields": 1800, "timed_out": False,
+               "trace": trace, "crash": {"location": "late"}, "ai_rate_hz": 42}
+        self.assertIsNone(screen.short_prefix(run))
+        trace["at_1500"] = {"gfx_tasks": 0, "hold_reads": 4}
+        prefix = screen.short_prefix(run)
+        self.assertIsNone(prefix["crash"])
+        self.assertEqual(prefix["trace"]["holds"][0]["reads"], 4)
+        self.assertEqual(prefix["trace"]["audio_nonzero"], list(range(25)))
+        self.assertEqual(prefix["ai_rate_hz"], 30)
+        self.assertEqual(prefix["trace"]["gfx_tasks"], 0)
+        base = {"driven": {**prefix, "trace": {**prefix["trace"], "gfx_tasks": 1}}}
+        self.assertEqual(screen.compare(base, {"driven": prefix})["losses"], ["graphics"])
+        self.assertIsNone(screen.short_prefix({**run, "vi_fields": 1500}))
+        self.assertIsNone(screen.short_prefix({**run, "timed_out": True}))
+
     def test_guard_rotation(self):
         spec = json.loads(screen.GUARDS.read_text())
         fixed = set(spec["history"]) | {k for group in spec["variety"].values() for k in group.values()}

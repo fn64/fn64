@@ -222,6 +222,54 @@ class Landing(unittest.TestCase):
         (old / "candidate.json").write_text("{}")
         self.assertIsNone(screen.cache.previous(head, context))
 
+    def test_full_prefix(self):
+        self.replay_fixture()
+        original = stage_d.capture_role
+        shorts = set()
+
+        def capture(args, gate, path, dest, role, seconds, mute):
+            original(args, gate, path, dest, role, seconds, mute)
+            if seconds == 25:
+                shorts.add(receipt.file_hash(path))
+            target = dest / role / "run.json"
+            data = json.loads(target.read_bytes())
+            data["trace"]["at_1500"] = {"gfx_tasks": 1, "hold_reads": None}
+            stage_d.write_json(target, data)
+
+        with patch.object(stage_d, "capture_role", capture):
+            head = self.change("runtime")
+            out = self.perform(self.base, head)
+        receipt.verify(self.base, head)
+        inputs = json.loads((out / "inputs.json").read_bytes())
+        self.assertEqual(shorts, set(inputs["keys"]) - set(inputs["guards"]))
+        report = json.loads((out / "report.json").read_bytes())
+        self.assertEqual(report["phases"]["1500"]["prefixes"], 2 * len(inputs["guards"]))
+        with patch.object(stage_d, "capture_role", capture):
+            next_head = self.change("next")
+            self.perform(head, next_head)
+        receipt.verify(head, next_head)
+
+    def test_longest_first(self):
+        self.replay_fixture()
+        keys = receipt.inventory(receipt.INDEX.read_bytes())
+        head = self.change("runtime")
+        guards = receipt.guard_union(keys, self.base, head)
+        slow = guards[-1]
+        estimates = {k: (i, int(k == slow)) for i, k in enumerate(keys)}
+        original = stage_d.capture_role
+        order = {25: [], 180: []}
+
+        def record(args, gate, path, dest, role, seconds, mute):
+            if role == "driven":
+                order[seconds].append(receipt.file_hash(path))
+            original(args, gate, path, dest, role, seconds, mute)
+
+        with patch.object(screen.cache, "estimates", return_value=estimates), \
+                patch.object(screen.paired, "MAX_PARALLEL", 1), patch.object(stage_d, "capture_role", record):
+            self.perform(self.base, head)
+        self.assertEqual(order[180][:2], [slow] * 2)
+        self.assertEqual(order[25][::2], keys[::-1])
+
     def test_window_loss(self):
         self.replay_fixture()
         commits = [self.change(f"runtime/{i}") for i in range(9)]
@@ -320,7 +368,7 @@ class Landing(unittest.TestCase):
         self.perform(self.base, head)
         self.loss = True
         out = self.perform(self.base, head, rc=1)
-        self.assertFalse((out / "run-0000").exists())
+        self.assertFalse((out / "run-1500").exists())
         self.assertTrue((out / "first.input").exists())
         self.assertTrue(json.loads((out / "report.json").read_text())["stopped"])
         with self.assertRaises(ValueError):
