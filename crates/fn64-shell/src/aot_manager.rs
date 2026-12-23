@@ -58,6 +58,8 @@ const BUILD_LOCK: &str = "build.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
 /// The builder's `--overlays` and `--profile`. Changing one makes every
 /// earlier build another engine's.
+///
+/// `native` waits until #1041 may reach players.
 const OVERLAYS: &str = "dynamic";
 const PROFILE: &str = "play-native";
 /// The builder's folder of finished shards inside its `TMPDIR`. A shard is
@@ -132,14 +134,23 @@ struct FailureRecord {
     reason: String,
 }
 
-/// Finished native games for one engine revision.
+/// Finished native games for one engine revision and overlay policy.
 #[derive(Clone)]
 struct Cache {
     root: PathBuf,
     revision: String,
+    overlays: &'static str,
 }
 
 impl Cache {
+    fn new(root: PathBuf, revision: &str) -> Self {
+        Self {
+            root,
+            revision: revision.to_owned(),
+            overlays: OVERLAYS,
+        }
+    }
+
     fn dir(&self, sha: &str) -> PathBuf {
         self.root.join(sha)
     }
@@ -165,7 +176,7 @@ impl Cache {
         Identity {
             engine_revision: self.revision.clone(),
             profile: PROFILE.to_owned(),
-            overlays: OVERLAYS.to_owned(),
+            overlays: self.overlays.to_owned(),
         }
     }
 
@@ -552,10 +563,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The cached native game for `rom`, or `None` to run it dynamically.
 pub fn native_executable(paths: &ProfilePaths, rom: &Path) -> Option<Launch> {
-    let cache = Cache {
-        root: paths.aot_cache_dir(),
-        revision: engine_revision()?.to_owned(),
-    };
+    let cache = Cache::new(paths.aot_cache_dir(), engine_revision()?);
     cache.launch(
         rom,
         crate::native_program::installed().as_deref(),
@@ -638,7 +646,15 @@ impl Engine {
         })
     }
 
-    fn command(&self, rom: &Path, out: &Path, scratch: &Path, jobs: usize, pace: Pace) -> Command {
+    fn command(
+        &self,
+        build: &Identity,
+        rom: &Path,
+        out: &Path,
+        scratch: &Path,
+        jobs: usize,
+        pace: Pace,
+    ) -> Command {
         // Both apply to everything the builder starts.
         let (launcher, yielding): (_, &[&str]) = match pace {
             Pace::Full => ("/usr/bin/nice", &["-n", "10"]),
@@ -650,7 +666,7 @@ impl Engine {
         command.args(yielding).arg(self.dir.join(BUILDER));
         command
             .args(["build-aot-probe", "--host", "shell", "--progress"])
-            .args(["--overlays", OVERLAYS, "--profile", PROFILE])
+            .args(["--overlays", &build.overlays, "--profile", &build.profile])
             .arg("--rom")
             .arg(rom)
             .arg("--probe-artifacts")
@@ -1136,7 +1152,9 @@ impl Shared {
         std::fs::write(&staged_rom, &image.bytes).map_err(io("cannot stage the ROM"))?;
         let log = dir.join("build.log");
         let stderr = new_file(&log).map_err(io("cannot create the build log"))?;
-        let command = engine.command(&staged_rom, &out, &scratch, self.jobs_per_worker, pace);
+        let identity = self.cache.identity();
+        let jobs = self.jobs_per_worker;
+        let command = engine.command(&identity, &staged_rom, &out, &scratch, jobs, pace);
 
         let mut builder = {
             // Spawned under the lock, so a kill or shutdown sees every
@@ -1283,7 +1301,7 @@ impl BuildLine {
                     identity: Identity {
                         engine_revision: text("fn64_sha"),
                         profile: text("profile"),
-                        overlays: text("overlays"),
+                        overlays: text("overlay_policy"),
                     },
                     dirty: text("dirty"),
                     build_secs: value["build_secs"].as_f64()?,
@@ -1358,10 +1376,7 @@ impl AotManager {
         } else {
             Engine::open(&paths.aot_engine_dir(), revision)
         };
-        let cache = Cache {
-            root: paths.aot_cache_dir(),
-            revision: revision.to_owned(),
-        };
+        let cache = Cache::new(paths.aot_cache_dir(), revision);
         let profile = ProfileState::new(paths, config_file);
         Self::with_engine(cache, engine, profile, beside_game, play, notify)
     }
@@ -1643,7 +1658,8 @@ mod tests {
 
     impl Bench {
         /// An engine whose builder is `script`; `$ROM` is its input, `$SHA` that
-        /// file's digest and `$OUT` the requested output.
+        /// file's digest, `$OUT` the requested output, and `$AS_PROFILE` and
+        /// `$AS_OVERLAYS` how to build it.
         fn new(script: &str) -> Self {
             let bench = Self {
                 dir: tempfile::tempdir().unwrap(),
@@ -1653,7 +1669,9 @@ mod tests {
             std::fs::create_dir_all(bench.engine_dir()).unwrap();
             let text = format!(
                 "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n\
-                 [ \"$1\" = --out ] && OUT=$2; [ \"$1\" = --rom ] && ROM=$2; shift; done\n\
+                 [ \"$1\" = --out ] && OUT=$2; [ \"$1\" = --rom ] && ROM=$2\n\
+                 [ \"$1\" = --profile ] && AS_PROFILE=$2\n\
+                 [ \"$1\" = --overlays ] && AS_OVERLAYS=$2; shift; done\n\
                  SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\nB={}\n{script}\n",
                 bench.dir.path().display()
             );
@@ -1667,10 +1685,7 @@ mod tests {
         }
 
         fn cache(&self, revision: &str) -> Cache {
-            Cache {
-                root: self.dir.path().join("cache"),
-                revision: revision.to_owned(),
-            }
+            Cache::new(self.dir.path().join("cache"), revision)
         }
 
         /// Builds only what is requested.
@@ -1737,13 +1752,14 @@ mod tests {
     }
 
     fn manager_in(bench: &Path, revision: &str, beside: BesideGame, play: Play) -> AotManager {
-        manager_with(bench, revision, beside, play, || {})
+        let cache = Cache::new(bench.join("cache"), revision);
+        manager_with(bench, cache, beside, play, || {})
     }
 
     /// The disk is full while `$B/full` exists.
     fn manager_with(
         bench: &Path,
-        revision: &str,
+        cache: Cache,
         beside: BesideGame,
         play: Play,
         notify: impl Fn() + Send + Sync + 'static,
@@ -1756,10 +1772,6 @@ mod tests {
                 let bench = game.ancestors().nth(2).expect("cache/<sha> in the bench");
                 Ok(u64::from(!bench.join("full").exists()))
             },
-        };
-        let cache = Cache {
-            root: bench.join("cache"),
-            revision: revision.to_owned(),
         };
         AotManager::with_engine(cache, Ok(engine), profile_in(bench), beside, play, notify)
     }
@@ -1806,7 +1818,7 @@ mod tests {
     const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
     /// Reports what this engine should, except what the script has set.
-    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-play-native}\",\"overlays\":\"${OVERLAYS-dynamic}\"}""#;
+    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"overlays\":{\"compiled\":3}}""#;
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {
@@ -1909,9 +1921,52 @@ mod tests {
         let cache = bench.cache(REVISION);
         let text = std::fs::read(cache.receipt(&sha)).unwrap();
         let mut receipt: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(receipt["profile"], "play-native");
+        assert_eq!(receipt["overlays"], "dynamic", "until #1041 goes on");
         receipt.as_object_mut().unwrap().remove("overlays");
         std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
         assert_eq!(cache.standing(&sha), Standing::Stale);
+    }
+
+    #[test]
+    fn a_build_with_another_overlay_policy_is_never_picked() {
+        for policies in [["dynamic", "native"], ["native", "dynamic"]] {
+            let bench = Bench::new(&format!("echo $AS_OVERLAYS > $OUT\n{BUILT}"));
+            let rom = bench.rom("a.z64", 1);
+            let sha = rom_sha256(&rom).unwrap();
+            let app = bench.dir.path().join("fn64");
+            let [made, wanted] = policies.map(|overlays| Cache {
+                overlays,
+                ..bench.cache(REVISION)
+            });
+            let build = |cache: &Cache| {
+                let (cache, play) = (cache.clone(), Play::Nothing);
+                let manager = manager_with(bench.dir.path(), cache, BesideGame::Hold, play, || {});
+                manager.shelve(shelf(&[(&rom, Source::Played)]));
+                until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+            };
+            // What a launch would start.
+            let picked = |cache: &Cache| {
+                let launch = cache.relaunch_target(&sha, None, Some(&app))?;
+                launch.give_up();
+                Some(std::fs::read_to_string(&launch.game).unwrap())
+            };
+            let text = |cache: &Cache| Some(format!("{}\n", cache.overlays));
+
+            build(&made);
+            assert_eq!(picked(&made), text(&made));
+            assert_eq!(wanted.standing(&sha), Standing::Stale, "{policies:?}");
+            assert_eq!((picked(&wanted), wanted.lookup(&sha)), (None, None));
+            // Built again unasked, and then the first one is gone for good.
+            build(&wanted);
+            assert_eq!(picked(&wanted), text(&wanted));
+            assert_eq!(made.standing(&sha), Standing::Stale, "{policies:?}");
+            assert_eq!((picked(&made), made.lookup(&sha)), (None, None));
+            // Nor does a failure of one rule out the other.
+            made.record_failure(&sha, "compiler error").unwrap();
+            assert!(matches!(made.standing(&sha), Standing::Failed(_)));
+            assert_eq!(wanted.standing(&sha), Standing::Current);
+        }
     }
 
     #[test]
@@ -2424,7 +2479,7 @@ mod tests {
         let halves = [Arc::clone(&stopped), Arc::clone(&go_on)];
         let manager = manager_with(
             bench.dir.path(),
-            REVISION,
+            bench.cache(REVISION),
             BesideGame::Hold,
             Play::Nothing,
             move || {
@@ -2846,12 +2901,8 @@ mod tests {
             assert!(!path.exists(), "{}", path.display());
         }
         // Without a cache there is nothing to do.
-        Cache {
-            root: bench.dir.path().join("absent"),
-            revision: String::new(),
-        }
-        .sweep()
-        .unwrap();
+        let absent = bench.dir.path().join("absent");
+        Cache::new(absent, "").sweep().unwrap();
     }
 
     #[test]
@@ -2957,10 +3008,7 @@ mod tests {
             return;
         };
         let sha = "a".repeat(64);
-        let cache = Cache {
-            root: dir.join("cache"),
-            revision: REVISION.to_owned(),
-        };
+        let cache = Cache::new(dir.join("cache"), REVISION);
         let booting = dir.join(std::process::id().to_string());
         let end = std::env::var("END").unwrap();
         if std::env::var_os(HOST_REPLACES_ITSELF).is_some() {

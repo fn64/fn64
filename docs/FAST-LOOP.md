@@ -316,6 +316,9 @@ private diagnostics. Count the `refusal.reason` field only when `status` is
 compiler, which says nothing about the ROM) all exit 1. A successful build
 exits 0 with `status` set to `built` and `rom_sha256` set to the digest of the
 normalized ROM it compiled. A missing or malformed record is a tooling failure.
+`fn64_sha`, `dirty`, `profile` and `overlay_policy` (the value of `--overlays`)
+say how it was built. The shell stores a game only if all four are what it asked
+for. The `overlays` object only counts.
 
 | Refusal reason | Meaning |
 | --- | --- |

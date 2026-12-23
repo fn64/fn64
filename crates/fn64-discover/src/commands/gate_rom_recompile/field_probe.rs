@@ -63,6 +63,22 @@ impl From<Refusal> for BuildError {
     }
 }
 
+/// Add what the build is a build by, under names nothing else in `record` may
+/// use. fn64-shell stores a game only if all of them are what it asked for.
+fn with_identity(mut record: Value, args: &Args, revision: &str, dirty: &str) -> Value {
+    for (name, value) in [
+        ("fn64_sha", revision),
+        ("dirty", dirty),
+        ("profile", &args.profile.name()),
+        ("overlay_policy", args.overlays.name()),
+    ] {
+        let fields = record.as_object_mut().expect("a build record");
+        let taken = fields.insert(name.to_owned(), value.into());
+        assert!(taken.is_none(), "a build record names {name} twice");
+    }
+    record
+}
+
 fn failure_record(profile: BuildProfile, error: BuildError) -> (Value, String) {
     // Keep paths, compiler diagnostics and ROM-derived messages out of census rows.
     let (status, refusal, message) = match error {
@@ -265,15 +281,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     }
     fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
     let (images, gaps) = (plan.image_words(), plan.gap_words());
-    Ok(json!({
+    let record = json!({
         "schema": BUILD_SCHEMA,
         "status": "built",
         "refusal": null,
         "rom_sha256": rom_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-        "profile": args.profile.name(),
-        "overlays": args.overlays.name(),
-        "fn64_sha": revision,
-        "dirty": dirty,
         "shard_flags": flags.shard,
         "driver_flags": flags.driver,
         "shards": shards.len(),
@@ -296,7 +308,8 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "shard_secs": shard_secs,
         "driver_secs": driver_secs,
         "build_secs": started.elapsed().as_secs_f64(),
-    }))
+    });
+    Ok(with_identity(record, args, revision, dirty))
 }
 
 fn resident_bank<'a>(
@@ -538,6 +551,33 @@ fn render_overlay_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_built_record_names_the_overlay_policy_beside_the_overlay_counts() {
+        use clap::Parser;
+        for policy in ["refuse", "dynamic", "native"] {
+            let args = Args::parse_from([
+                "build-aot-probe",
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--profile=play-native",
+                "--overlays",
+                policy,
+            ]);
+            let record = json!({"overlays": {"compiled": 3}});
+            assert_eq!(
+                with_identity(record, &args, "0123abcd", "false"),
+                json!({
+                    "overlays": {"compiled": 3},
+                    "overlay_policy": policy,
+                    "profile": "play-native",
+                    "fn64_sha": "0123abcd",
+                    "dirty": "false",
+                })
+            );
+        }
+    }
 
     #[test]
     fn probe_cli_defaults_to_gate_and_accepts_one_typed_preset() {
