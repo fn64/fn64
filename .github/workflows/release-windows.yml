@@ -2,6 +2,11 @@ name: Windows x64 desktop preview
 
 on:
   workflow_dispatch:
+    inputs:
+      upload:
+        type: boolean
+        default: false
+        description: Upload the zip for download by any signed-in GitHub user
 
 permissions:
   contents: read
@@ -82,7 +87,20 @@ jobs:
           python scripts/package-windows.py --ci-preview
           --binary target/x86_64-pc-windows-msvc/release/fn64.exe
           --output dist/fn64-windows-x64.zip
+      - name: Summarize the audited zip
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+
+          archive = Path("dist/fn64-windows-x64.zip")
+          with archive.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"**{archive.name}** ({archive.stat().st_size} bytes)\n\nSHA-256 `{digest}`", file=summary)
       - uses: actions/upload-artifact@v7
+        if: inputs.upload
         with:
           path: dist/fn64-windows-x64.zip
           archive: false

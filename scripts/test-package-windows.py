@@ -38,6 +38,22 @@ def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> byte
     return bytes(image)
 
 
+class WindowsWorkflowTests(unittest.TestCase):
+    def test_artifact_upload_requires_explicit_opt_in(self):
+        workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
+        # Pin the dispatch and step shapes without requiring a YAML package on the runner.
+        self.assertIn(
+            "  workflow_dispatch:\n    inputs:\n      upload:\n"
+            "        type: boolean\n        default: false\n",
+            workflow,
+        )
+        self.assertEqual(workflow.casefold().count("actions/upload-artifact"), 1)
+        self.assertRegex(
+            workflow,
+            r"(?m)^      - uses: actions/upload-artifact@\S+\n        if: inputs\.upload$",
+        )
+
+
 class WindowsPackageTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

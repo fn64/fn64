@@ -79,6 +79,12 @@ Windows build is [the manual desktop workflow](../.github/workflows/release-wind
 It never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
 for the audit boundary and physical PC checks. It does not change the portable matrix.
 
+Every dispatch runs the tests, links the release executable, audits the zip
+and writes its SHA-256 and size in bytes to the job summary. The boolean
+`upload` input defaults to `false` and controls only the artifact upload.
+In this public repository, **any signed-in GitHub user can
+[download an uploaded zip](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)**.
+
 [The Windows test runner](../scripts/windows-test-filter.py) counts passing
 libtest lines per filter. A missing, ignored or renamed test cannot count as
 a pass. Minimum totals are 3 CPU invalidation, 4 native allocation and write
