@@ -1634,6 +1634,49 @@ mod lockstep {
         (ingress, gate)
     }
 
+    /// Audio tasks run in slices that can span a controller poll, so peers
+    /// must be able to compare one that has not reached BREAK.
+    #[test]
+    fn simulation_state_digest_covers_a_paced_audio_task() {
+        const SP_STATUS: u64 = 0xFFFF_FFFF_A404_0010;
+        let digest = || {
+            reset();
+            crate::load_rom(vec![0; 64]);
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let (_ingress, _gate) = install_digest_gate(0);
+            with_host(|host| {
+                let memory = host.device_fabric.rsp_memory_mut();
+                let at = |bank, offset| fn64_runtime::RspMemAddr::from_parts(bank, offset);
+                for (index, word) in [0x1000_ffffu32, 0x2442_0001].into_iter().enumerate() {
+                    memory
+                        .write_bytes(
+                            at(fn64_runtime::RspMemoryBank::Imem, index as u16 * 4),
+                            &word.to_be_bytes(),
+                        )
+                        .unwrap();
+                }
+                memory
+                    .write_bytes(
+                        at(
+                            fn64_runtime::RspMemoryBank::Dmem,
+                            fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                        ),
+                        &fn64_runtime::M_AUDTASK.to_be_bytes(),
+                    )
+                    .unwrap();
+            });
+            crate::pi::set_live_sp_pc(0);
+            assert!(crate::pi::write_live_device_mmio(SP_STATUS, 1));
+            assert!(crate::task_dispatch::lle_poll_pending());
+            let digest = simulation_state_digest().expect("a paced task is comparable");
+            crate::task_dispatch::abandon_lle_poll();
+            reset();
+            digest
+        };
+        assert_eq!(digest(), digest());
+    }
+
     #[test]
     fn simulation_state_digest_perturbation_matrix() {
         use fn64_runtime::{ControllerPak, Cycles, InMemorySaveStorage, InterruptSource, SaveType};

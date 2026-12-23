@@ -72,6 +72,29 @@ next lane doesn't argue it again and a capture can settle it later.
   settle timing, vary CPU clear delays around a hardware RSP signal write,
   including a delay slot, and record status samples and MI-SP assertion.
 
+## RSP progress against PI transfers
+
+- **Decision** — A raw kick whose DMEM task header names `M_AUDTASK` runs in
+  slices of 4,096 instructions (`PACED_SLICE_STEPS` in `dispatch_lle.rs`).
+  Each slice runs when the master clock reaches its first cycle, after every
+  device event of that cycle, so its RDRAM accesses happen at most one slice
+  early. Signal pairs keep their issue cycles, and the completion time is
+  unchanged. Every other RSP program still runs whole at the kick. The slice
+  length is a host policy.
+- **Evidence** — `df1b87cac94b` kicks its synthesis task while up to ten
+  384-byte sample transfers are still on, or queued for, the PI bus. Over 30
+  emulated seconds, 278 of 1,561 audio tasks read 714 spans that a transfer
+  replaced after the kick. At the modeled RSP cycle of each read, every
+  transfer had landed, by at least 0.24 ms. Running the task whole at the kick
+  mixed the old contents: a crackle that a reference emulator (Mupen64Plus
+  2.6.0, RSP-HLE, black-box recording) does not produce. With slices, 9
+  seconds of music went from 82 waveform transients to 0, as in the recording.
+- **Alternatives and capture** — Interleaving every SP DMA is exact but costs
+  a context switch per transfer. Committing PI bytes at the length write, as
+  the libultra shims do, cannot help transfers the guest has not started yet.
+  To settle it, record on hardware the SP DMA and PI completion times of one
+  such task.
+
 ## Instruction fetch from unbacked physical ranges
 
 **Decision.** For static KSEG0/KSEG1 jumps, calls and taken branches,

@@ -5,11 +5,21 @@ thread_local! {
     static POLLING: RefCell<Option<Box<PollingTask>>> = const { RefCell::new(None) };
 }
 
-pub(super) struct PollingTask {
+/// Why a running RSP phase returned to the CPU before BREAK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RspWait {
+    /// The microcode loops on an input only the CPU can change.
+    Poll(RspPoll),
+    /// The task ran one slice ahead of the master clock and resumes when the
+    /// clock reaches `next_poll`, which is therefore a device deadline.
+    Paced,
+}
+
+pub(crate) struct PollingTask {
     pub owner: RspInterpreterOwner,
     /// What DMEM named when the run started, for the audio stage census.
     pub audio_task: bool,
-    pub input: RspPoll,
+    pub wait: RspWait,
     pub state: fn64_audio::rsp::runtime::RspMachineState,
     pub recognize_graphics_microcode: bool,
     pub initial_recognized_family: Option<Option<fn64_render::UcodeId>>,
@@ -36,6 +46,44 @@ pub(super) fn suspend(task: Box<PollingTask>) {
 
 pub(crate) fn lle_poll_pending() -> bool {
     POLLING.with(|pending| pending.borrow().is_some())
+}
+
+/// The master-clock instant a paced RSP phase resumes at.
+pub(crate) fn paced_rsp_deadline() -> Option<u64> {
+    POLLING.with(|pending| {
+        pending
+            .borrow()
+            .as_ref()
+            .filter(|task| task.wait == RspWait::Paced)
+            .map(|task| task.next_poll)
+    })
+}
+
+/// Resume a paced RSP phase whose instant has arrived. Runs after every device
+/// event of the same cycle, so a transfer landing now is visible to it. A
+/// clock that moved past several slices at once runs them all.
+pub(crate) fn advance_paced_rsp() {
+    while paced_rsp_deadline().is_some_and(|at| at <= crate::sim_time()) {
+        advance_lle_poll();
+    }
+}
+
+/// Observe a paced phase's retained state: `(resume instant, steps, machine)`.
+/// Its RDRAM, DMEM, IMEM and device registers are already committed.
+pub(crate) fn with_paced_rsp<T>(
+    observe: impl FnOnce(u64, u64, &fn64_audio::rsp::runtime::RspArchitecturalState) -> T,
+) -> Option<T> {
+    POLLING.with(|pending| {
+        let pending = pending.borrow();
+        let task = pending
+            .as_ref()
+            .filter(|task| task.wait == RspWait::Paced)?;
+        Some(observe(
+            task.next_poll,
+            task.steps,
+            task.state.architectural_state(),
+        ))
+    })
 }
 
 pub(crate) fn abandon_lle_poll() {
@@ -90,7 +138,7 @@ pub(crate) fn advance_lle_poll() {
         // A signal edge wakes a status poll immediately. Even without a
         // change, retry at the next slice so a stuck guest still reaches
         // the cumulative instruction limit.
-        if !(task.input == RspPoll::Signal && changed) && crate::sim_time() < task.next_poll {
+        if !(task.wait == RspWait::Poll(RspPoll::Signal) && changed) && crate::sim_time() < task.next_poll {
             return None;
         }
         pending.take()
@@ -122,6 +170,8 @@ pub(crate) fn advance_lle_poll() {
     } else {
         rcp_completion_plan(result.dp_full_sync, "resumed RSP")
     };
+    crate::pi::publish_live_sp_signals(result.rsp_cycles, &result.signal_writes)
+        .unwrap_or_else(|error| panic!("resumed RSP signals: {error}"));
     crate::pi::finish_live_rcp_task(plan, result.rsp_cycles)
         .unwrap_or_else(|error| panic!("resumed RSP completion: {error}"));
     if let Some(batch) = result.pending_raw_dpc_task_batch.take() {

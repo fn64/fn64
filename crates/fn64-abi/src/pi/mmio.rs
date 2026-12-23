@@ -1157,6 +1157,16 @@ pub(crate) fn begin_live_rcp_task() -> Result<(), DeviceFault> {
     with_host(|host| host.device_fabric.begin_rcp_task())
 }
 
+/// Publish what one slice of a begun RCP task writes to the signal bits, at
+/// the cycles it issues them.
+pub(crate) fn publish_live_sp_signals(
+    rsp_cycles: u64,
+    writes: &[fn64_runtime::device::SpSignalWrite],
+) -> Result<(), DeviceFault> {
+    let within = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(rsp_cycles));
+    with_host(|host| host.device_fabric.publish_sp_signals(within, writes))
+}
+
 /// Finish a begun RCP task `rsp_cycles` RCP cycles from now.
 pub(crate) fn finish_live_rcp_task(
     plan: fn64_runtime::RcpTaskCompletionPlan,

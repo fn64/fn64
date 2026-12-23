@@ -53,10 +53,10 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 }
 
 mod polling;
-use polling::PollingTask;
+use polling::{PollingTask, RspWait};
 pub(crate) use polling::{
-    abandon_lle_poll, advance_lle_poll, cancel_lle_poll_on_cpu_halt, lle_poll_pending,
-    take_poll_observation,
+    abandon_lle_poll, advance_lle_poll, advance_paced_rsp, cancel_lle_poll_on_cpu_halt,
+    lle_poll_pending, paced_rsp_deadline, take_poll_observation, with_paced_rsp,
 };
 
 enum Segment {
@@ -130,6 +130,14 @@ unsafe fn run_segment(
 ) -> Option<LleTaskResult> {
     const CHUNK_STEPS: u64 = 1 << 20;
     const MAX_TASK_STEPS: u64 = 1 << 26;
+    /// How far a paced audio task may read RDRAM ahead of the master clock.
+    /// A title can kick its synthesis task while the last sample transfers of
+    /// that frame are still on, or queued for, the PI bus: the RSP reaches
+    /// each voice after its transfer lands. Running the whole task at the
+    /// kick mixes the ring's previous contents instead. One slice is roughly
+    /// 0.1 ms; see "RSP progress against PI transfers" in
+    /// docs/HARDWARE-AMBIGUITY.md for the measured margin.
+    const PACED_SLICE_STEPS: u64 = 1 << 12;
 
     // The HLE renderer records its own preflight boundary. Graphics LLE then
     // bypasses that boundary and forwards raw DPC work directly, so record the
@@ -178,7 +186,12 @@ unsafe fn run_segment(
         Segment::Resume(pending) => pending.audio_task,
         _ => fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK,
     };
+    let paced = pollable && task_addr.is_none() && audio_task;
     let first_slice = matches!(segment, Segment::Start);
+    let slice_origin = match &segment {
+        Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
+        _ => crate::sim_time(),
+    };
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
     let mut initial_recognized_family = None;
@@ -214,7 +227,12 @@ unsafe fn run_segment(
         // For all other poll types, synchronize fabric-owned DPC transaction
         // status bits so an async render retirement that happened during
         // suspension cannot be resurrected on resume.
-        if pending.input == fn64_audio::rsp::interpreter::RspPoll::FrozenDpc {
+        // A paced task suspended between two arbitrary instructions, and the
+        // CPU and RDP kept running: every device register is the fabric's.
+        if matches!(
+            pending.wait,
+            RspWait::Paced | RspWait::Poll(fn64_audio::rsp::interpreter::RspPoll::FrozenDpc)
+        ) {
             let fabric = with_host(|host| host.device_fabric.rsp_execution_state());
             machine.overlay_device_execution_state(fabric);
         } else {
@@ -227,7 +245,7 @@ unsafe fn run_segment(
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
-    if first_slice && task_addr.is_none() {
+    if paced || (first_slice && task_addr.is_none()) {
         machine.capture_signal_writes();
     }
     let mut total_steps = prior_steps;
@@ -269,8 +287,19 @@ unsafe fn run_segment(
         // unset run still takes no clock read.
         let rsp_started =
             (gfx_started.is_some() || non_gfx_started.is_some()).then(std::time::Instant::now);
-        let (result, poll) = if pollable {
-            cached_program.run_pollable_slice(pc, &mut machine, chunk.min(1 << 16))
+        let (result, poll) = if paced {
+            let result = fn64_audio::rsp::run_cached_imem(
+                &cached_program,
+                pc,
+                &mut machine,
+                PACED_SLICE_STEPS.saturating_sub(total_steps - prior_steps).max(1),
+            );
+            let spent = total_steps - prior_steps + result.steps >= PACED_SLICE_STEPS;
+            (result, spent.then_some(RspWait::Paced))
+        } else if pollable {
+            let (result, poll) =
+                cached_program.run_pollable_slice(pc, &mut machine, chunk.min(1 << 16));
+            (result, poll.map(RspWait::Poll))
         } else {
             (
                 fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, chunk),
@@ -378,8 +407,10 @@ unsafe fn run_segment(
 
     dmem = machine.dmem_logical();
     // Retained polls commit at suspension and overlay live CPU state at
-    // resume. Only an uninterrupted raw kick has one issue-time origin.
-    let signal_writes = if wait.is_none() {
+    // resume. An uninterrupted raw kick and a paced slice have one issue-time
+    // origin each.
+    let signals_queued = paced || (first_slice && task_addr.is_none() && wait.is_none());
+    let signal_writes = if signals_queued {
         machine.take_signal_writes()
     } else {
         Vec::new()
@@ -390,7 +421,7 @@ unsafe fn run_segment(
     let dp_submissions = deferred_dpc_history.take_submissions();
     // Snapshot AFTER draining deferred_dpc_history so a suspended polling
     // snapshot never retains uncommitted DPC submissions or before-images.
-    let mut saved = wait.map(|input| (input, machine.snapshot_state()));
+    let mut saved = wait.map(|wait| (wait, machine.snapshot_state()));
     let final_architectural_state = machine.snapshot_architectural_state();
     let guest_task_outcome =
         if final_architectural_state.sp_status() & fn64_runtime::SP_STATUS_YIELDED == 0 {
@@ -437,7 +468,7 @@ unsafe fn run_segment(
             | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
     }
     commit_rsp_memory_state(&dmem, &imem, overlays, registers);
-    if saved.is_some() || !(first_slice && task_addr.is_none()) {
+    if !signals_queued {
         apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     }
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());
@@ -449,7 +480,7 @@ unsafe fn run_segment(
         "RSP transactional IMEM replacement count diverged from the committed fabric generation"
     );
 
-    if let Some((input, mut state)) = saved {
+    if let Some((wait, mut state)) = saved {
         if raw_dp_submission_count != 0 {
             // Resolve backend-owned graphics microcode recognition BEFORE
             // settling DPC work can hand the backend off to the worker thread,
@@ -500,10 +531,12 @@ unsafe fn run_segment(
         if first_slice {
             crate::pi::begin_live_rcp_task().expect("polling RSP must own an idle SP token");
         }
+        crate::pi::publish_live_sp_signals(total_rsp_cycles, &signal_writes)
+            .unwrap_or_else(|error| panic!("suspended RSP signals: {error}"));
         polling::suspend(Box::new(PollingTask {
             owner,
             audio_task,
-            input,
+            wait,
             state,
             recognize_graphics_microcode,
             initial_recognized_family,
@@ -514,7 +547,7 @@ unsafe fn run_segment(
             initial_imem,
             initial_generation,
             replacements,
-            next_poll: crate::sim_time()
+            next_poll: slice_origin
                 .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(total_rsp_cycles)),
         }));
         return None;

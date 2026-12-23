@@ -561,7 +561,8 @@ mod tests {
                 0xFFFF_FFFF_A404_0010,
                 fn64_runtime::SP_SET_YIELD
             ));
-            crate::task_dispatch::advance_lle_poll();
+            let resume_at = crate::next_device_deadline().map_or(0, |at| at.max(crate::sim_time()));
+            crate::advance_virtual_time(resume_at.max(crate::sim_time() + 1));
             assert!(!crate::task_dispatch::lle_poll_pending());
             submit(PCM);
             assert_eq!(
@@ -573,6 +574,92 @@ mod tests {
                     ..Default::default()
                 }),
                 "started as {started_as:#x}"
+            );
+        }
+    }
+
+    /// Set SIG2, then copy `SOURCE` to `PCM`, after about `2 * loops`
+    /// instructions.
+    fn copy_after_delay(loops: u32) -> Vec<u32> {
+        [
+            &[
+                0x3c05_0000 | loops >> 16,
+                0x34a5_0000 | loops & 0xffff,
+                0x14a0_ffff, // bne $5, $0, itself
+                0x24a5_ffff, // addiu $5, $5, -1
+                addiu(6, 1 << 14), // SP_SET_SIG2
+                mtc0(6, 4),
+                addiu(2, SOURCE),
+                mtc0(2, 1),
+                mtc0(0, 0),
+                addiu(3, LEN - 1),
+                mtc0(3, 2), // SP_RD_LEN
+            ][..],
+            &dma_to_pcm(LEN as u32 - 1),
+            &[BREAK],
+        ]
+        .concat()
+    }
+
+    const SOURCE: usize = 0x2000;
+
+    /// Interleaving: the CPU kicks an audio task while the sample transfer
+    /// that task reads is not on the PI bus yet. The transfer lands before the
+    /// RSP reaches its read, so the task must see the new samples.
+    #[test]
+    fn an_audio_task_reads_samples_that_land_after_its_kick() {
+        const FRESH: u8 = 0x5a;
+        let rdram = boot();
+        crate::load_rom_with_fixed_pi_latency(vec![FRESH; 0x100], 7_000);
+        crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+        // SAFETY: `process_lifetime_rdram` leaks the allocation.
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        rdram[SOURCE..SOURCE + LEN].fill(0x11);
+        kick(&copy_after_delay(20_000), 0, fn64_runtime::M_AUDTASK);
+        let kicked_at = crate::sim_time();
+        crate::advance_virtual_time(kicked_at + 500);
+        assert!(write_raw_mmio_word(0xA460_0000, SOURCE as u32));
+        assert!(write_raw_mmio_word(0xA460_0004, 0x1000_0000));
+        assert!(write_raw_mmio_word(0xA460_000C, LEN as u32 - 1));
+        // One host advance over the whole task: resumes are deadlines of
+        // their own, ordered with the transfer inside it.
+        crate::advance_virtual_time(kicked_at + 200_000);
+        assert!(!crate::task_dispatch::lle_poll_pending());
+        assert!(matches!(
+            crate::pi::live_sp_halt_wait(),
+            fn64_runtime::SpHaltWait::Halted
+        ));
+        assert_eq!(rdram[PCM..PCM + LEN], [FRESH; LEN]);
+    }
+
+    /// Slicing hides nothing: the signal and the completion arrive when an
+    /// uninterrupted run publishes them, however the clock is advanced.
+    #[test]
+    fn pacing_an_audio_task_does_not_move_its_signal_or_completion() {
+        let run = |task_type: u32, step: u64| {
+            let _rdram = boot();
+            kick(&copy_after_delay(20_000), 0, task_type);
+            let kicked_at = crate::sim_time();
+            let mut signalled = None;
+            while !matches!(
+                crate::pi::live_sp_halt_wait(),
+                fn64_runtime::SpHaltWait::Halted
+            ) {
+                let target = crate::next_device_deadline().expect("the task completes");
+                crate::advance_virtual_time(target.min(crate::sim_time() + step));
+                if crate::pi::live_sp_status() & (1 << 9) != 0 {
+                    signalled.get_or_insert(crate::sim_time() - kicked_at);
+                }
+            }
+            (signalled.expect("SIG2"), crate::sim_time() - kicked_at)
+        };
+        let atomic = run(0x3456, 1);
+        assert!(atomic.0 < atomic.1);
+        for step in [1, 100_000] {
+            let paced = run(fn64_runtime::M_AUDTASK, step);
+            assert!(
+                paced.0.abs_diff(atomic.0) <= 16 && paced.1.abs_diff(atomic.1) <= 16,
+                "{paced:?}, uninterrupted {atomic:?}"
             );
         }
     }

@@ -50,14 +50,22 @@ pub struct VirtualTimeAdvance {
     controller_input_wait: Option<fn64_runtime::ControllerInputWait>,
 }
 
+/// The earliest instant device state changes by itself.
+fn device_deadline() -> Option<u64> {
+    let fabric = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
+    // A paced phase resumed late runs at the next committed boundary.
+    let rsp = crate::task_dispatch::paced_rsp_deadline().map(|at| at.max(sim_time()));
+    fabric.into_iter().chain(rsp).min()
+}
+
 /// Install one requested clock target by visiting every combined hardware or
 /// OS-timer deadline in chronological order. Each boundary reaches a
 /// same-cycle fixpoint in the fixed device-before-timer order while guest
 /// coroutines remain suspended.
 /// The earliest pending event the central time commit walks: device fabric,
-/// HostKernel completion, or OS timer.
+/// paced RSP resume, HostKernel completion, or OS timer.
 fn next_central_deadline() -> Option<u64> {
-    let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
+    let device = device_deadline();
     let (timer, host_kernel) = with_executor(|exec| {
         (
             exec.next_timer_deadline(),
@@ -74,7 +82,7 @@ fn next_central_deadline() -> Option<u64> {
 /// [`fn64_runtime::Executor::idle_spin_horizon`].
 pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
     let executor = with_executor(|exec| exec.idle_spin_horizon(thread))?.get();
-    let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
+    let device = device_deadline();
     Some(device.map_or(executor, |device| device.min(executor)))
 }
 
@@ -162,6 +170,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             hold_or_trap_on_missing_poll(wait, boundary, target);
             return vi_retrace_ticks;
         }
+        crate::task_dispatch::advance_paced_rsp();
         crate::pi::commit_due_host_kernel_work();
         with_executor(fn64_runtime::Executor::commit_due_time_events);
 
@@ -339,7 +348,7 @@ pub fn next_device_deadline() -> Option<u64> {
     if crate::task_dispatch::hle_render_needs_progress() {
         return Some(sim_time());
     }
-    let device = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
+    let device = device_deadline();
     let timer = with_executor(|exec| exec.next_timer_deadline());
     let host_kernel = with_executor(|exec| {
         exec.host_kernel_work_deadline()
@@ -2202,7 +2211,15 @@ mod simulation_digest {
                 host.rsp_interpreter_state,
                 RspInterpreterStateEvidenceSnapshot::InFlight { .. }
             ) {
-                return Err(RspInFlight);
+                // A paced phase stops at an exact instruction with its memory
+                // and registers committed, so peers can compare it. The field
+                // exists only then; every other digest keeps its encoding.
+                crate::task_dispatch::with_paced_rsp(|resume_at, steps, machine| {
+                    state.field(&resume_at);
+                    state.field(&steps);
+                    state.field(machine);
+                })
+                .ok_or(RspInFlight)?;
             }
             state.field(&fabric.evidence_snapshot());
             state.field(&fabric.stalled_dpc());

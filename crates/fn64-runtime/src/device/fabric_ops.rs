@@ -260,18 +260,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if dp != 0 && self.pending_dp.is_some() {
             return Err(DeviceFault::DpBusy);
         }
-        let mut previous = Cycles::ZERO;
-        for (index, write) in writes.iter().enumerate() {
-            if write.offset == Cycles::ZERO
-                || write.offset < previous
-                || write.offset > latency
-                || write.command == 0
-                || write.command & !SP_DEFERRED_STATUS_COMMANDS != 0
-            {
-                return Err(DeviceFault::InvalidSpSignalWrite { index });
-            }
-            previous = write.offset;
-        }
+        Self::validate_sp_signals(latency, writes)?;
         // Preflight both completion deadlines and all sequence allocations
         // before exposing any part of the task to the device queue.
         self.now
@@ -297,6 +286,52 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 command: write.command,
             };
             self.events.insert((at, first + index as u64), event);
+        }
+        Ok(())
+    }
+
+    fn validate_sp_signals(within: Cycles, writes: &[SpSignalWrite]) -> Result<(), DeviceFault> {
+        let mut previous = Cycles::ZERO;
+        for (index, write) in writes.iter().enumerate() {
+            if write.offset == Cycles::ZERO
+                || write.offset < previous
+                || write.offset > within
+                || write.command == 0
+                || write.command & !SP_DEFERRED_STATUS_COMMANDS != 0
+            {
+                return Err(DeviceFault::InvalidSpSignalWrite { index });
+            }
+            previous = write.offset;
+        }
+        Ok(())
+    }
+
+    /// Publish the signal pairs one slice of a begun RSP task issues over the
+    /// next `within` cycles. The task's completion keeps its older sequence, so
+    /// a pair issued with BREAK runs one cycle early to stay ahead of it.
+    pub fn publish_sp_signals(
+        &mut self,
+        within: Cycles,
+        writes: &[SpSignalWrite],
+    ) -> Result<(), DeviceFault> {
+        let token = self.pending_sp.ok_or(DeviceFault::SpNotRunning)?;
+        Self::validate_sp_signals(within, writes)?;
+        self.now
+            .checked_add(within)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let first = self.next_event_sequence;
+        self.next_event_sequence = first
+            .checked_add(writes.len() as u64)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let last = Cycles::new(within.get().saturating_sub(1).max(1));
+        for (sequence, write) in (first..).zip(writes) {
+            let at = self
+                .now
+                .checked_add(write.offset.min(last))
+                .expect("preflighted SP signal deadline");
+            let command = write.command;
+            self.events
+                .insert((at, sequence), DeviceEvent::SpSignal { token, command });
         }
         Ok(())
     }

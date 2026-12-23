@@ -1255,4 +1255,6 @@ ffmpeg -f s16le -ar 48000 -ac 2 -i /tmp/fn64-output.pcm /tmp/fn64-output.wav
 The heartbeat also reports `late_callbacks` and `max_callback_gap_us`. A clean
 pre/post PCM pair with late callbacks points at host output delivery; crackle
 already present in the pre-resample file points upstream at AI decoding/RSP
-synthesis.
+synthesis. Compare it with a black-box recording of the same scene: a clean
+reference and a crackle confined to newly triggered voices means the RSP read
+sample memory before a PI transfer filled it.
