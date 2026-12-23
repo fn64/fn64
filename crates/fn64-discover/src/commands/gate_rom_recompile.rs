@@ -36,6 +36,7 @@ pub(super) mod build_profile;
 mod cargo_artifacts;
 pub(crate) mod diagnose_boot_pi_dma;
 mod driver_cache;
+mod overlay_banks;
 pub(super) mod field_probe;
 mod unsupported_summary;
 
@@ -132,6 +133,9 @@ const MAX_SHARD_WORDS: usize = 2_048;
 /// so the two gates' identity hashes can never collide.
 const ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1: &[u8] =
     b"fn64:rom-recompile-resident-tail-generation:v1:";
+
+/// Text sections declared by the overlays' own load descriptors, by bank.
+type TextExtents = BTreeMap<String, std::ops::Range<u32>>;
 
 struct PhysicalBank {
     bank: String,
@@ -240,6 +244,8 @@ fn run_impl() -> Result<(), String> {
         materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
+        physical: _,
+        overlay_text: _,
     } = prepare_rom_recompile(
         &rom,
         facts,
@@ -517,6 +523,8 @@ fn collect_whole_rom_block_pack(
 
 struct PreparedRomRecompile {
     resident: String,
+    physical: Vec<PhysicalBank>,
+    overlay_text: TextExtents,
     composed_bank_count: usize,
     composed: ValidatedComposedSnapshotsV2,
     board: ClosureScoreboard,
@@ -657,18 +665,19 @@ fn prepare_rom_recompile(
     // resident banks beside the topology, which first proves no generation can
     // write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    let composed = if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks
+    let (composed, overlay_text) = if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks
     {
         let captured_banks = boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
         compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs, captured_banks)?
     } else {
-        compose_materialized_banks_validated_v2_with_limits(
+        let composed = compose_materialized_banks_validated_v2_with_limits(
             rom,
             &facts,
             &inputs,
             MultiBankCompositionLimits::default(),
         )
-        .map_err(|error| format!("composing snapshot banks: {error}"))?
+        .map_err(|error| format!("composing snapshot banks: {error}"))?;
+        (composed, TextExtents::new())
     };
     let board = scoreboard(composed.snapshots());
     let audit = unsupported_destination_audit_v1(composed.snapshots());
@@ -696,9 +705,12 @@ fn prepare_rom_recompile(
     let materialized = materialize_block_pack_with_facts(&whole_pack, rom, Some(&facts))
         .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
 
+    let composed_bank_count = inputs.len();
     Ok(PreparedRomRecompile {
         resident,
-        composed_bank_count: inputs.len(),
+        physical,
+        overlay_text,
+        composed_bank_count,
         composed,
         board,
         blocking_unsupported,
@@ -753,7 +765,7 @@ fn compose_catalog_bound_overlay_snapshots(
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
     captured_banks: &[BootCaptureBankV1],
-) -> Result<ValidatedComposedSnapshotsV2, String> {
+) -> Result<(ValidatedComposedSnapshotsV2, TextExtents), String> {
     let search = SearchConfig::aki_family();
     let overlay_input = RecoveredOverlayInput {
         min_mapped_regions: search.min_records,
@@ -867,6 +879,7 @@ fn compose_catalog_bound_overlay_snapshots(
     // order `recipes` started in. `matched_recipes` carries that reordering
     // alongside `dense_inputs` so the two stay in lockstep by construction.
     let mut matched_recipes = Vec::with_capacity(overlay_banks.len());
+    let mut text = TextExtents::new();
     for bank in &overlay_banks {
         let recipe = recipes
             .iter()
@@ -878,6 +891,9 @@ fn compose_catalog_bound_overlay_snapshots(
                 )
             })?;
         dense_inputs.push(DenseAotGenerationInput::from((bank.bank.as_str(), recipe)));
+        if source == GateOverlayRecipeSource::AdmittedSectionRecipes {
+            text.insert(bank.bank.clone(), recipe.text_start..recipe.text_end);
+        }
         matched_recipes.push(recipe.clone());
     }
 
@@ -914,7 +930,7 @@ fn compose_catalog_bound_overlay_snapshots(
         CatalogTransferFixedPointLimitsV1::default(),
     )
     .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?;
-    Ok(catalog_fixed_point.into_validated())
+    Ok((catalog_fixed_point.into_validated(), text))
 }
 
 fn resident_capture_conflict(

@@ -1586,6 +1586,8 @@ mod evidence_live_a;
 mod exception_forensics;
 mod machine_snapshot;
 mod exceptions_fabric;
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod generated_overlays;
 mod guest_exception;
 mod idle_spin;
 mod interrupt_sampling;

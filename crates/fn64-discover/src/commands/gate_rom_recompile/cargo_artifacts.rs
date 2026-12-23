@@ -101,6 +101,7 @@ struct Artifacts {
     libraries: BTreeSet<PathBuf>,
     directories: BTreeSet<PathBuf>,
     probe: BTreeSet<PathBuf>,
+    abi: BTreeSet<PathBuf>,
     native: BTreeSet<String>,
     dynamic: bool,
 }
@@ -153,6 +154,13 @@ fn host_link_args_for(records: &str, host: HostLibrary<'_>) -> Result<ProbeLink,
     let mut external = OsString::from(format!("{name}="));
     external.push(probe);
     driver.extend(["--extern".into(), external]);
+    // The one ABI the host library already links. Overlay drivers stage into it.
+    let mut abi = artifacts.abi.into_iter();
+    if let (Some(path), None) = (abi.next(), abi.next()) {
+        let mut external = OsString::from("fn64_abi=");
+        external.push(path);
+        driver.extend(["--extern".into(), external]);
+    }
     for path in artifacts.native {
         driver.extend(["-L".into(), path.into()]);
     }
@@ -168,6 +176,7 @@ enum Build<'a> {
 fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
     let discover = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-cpu-runtime/Cargo.toml");
+    let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-abi/Cargo.toml");
     let mut artifacts = Artifacts::default();
     let mut matched_binary = false;
     let mut finished = false;
@@ -211,6 +220,11 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
                         }
                         artifacts.dynamic |= features.iter().any(|f| f == "dynamic-mapped-runtime");
                         artifacts.libraries.insert(path);
+                    } else if is_rlib
+                        && target.name == "fn64_abi"
+                        && same_path(&manifest_path, &abi)
+                    {
+                        artifacts.abi.insert(path);
                     } else if is_rlib
                         && matches!(build, Build::Host(host)
                             if target.name == host.name && same_path(&manifest_path, host.manifest))

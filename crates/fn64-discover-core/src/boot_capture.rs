@@ -2907,6 +2907,13 @@ fn extract_captured_banks(
     Ok(banks)
 }
 
+/// Whether IPL3 leaves RSP output anywhere in this physical span, after the
+/// cartridge copy and before the entry point runs.
+pub fn ipl3_rsp_writeback_overlaps(rom: &[u8], physical: std::ops::Range<u32>) -> bool {
+    fn64_abi::Ipl3RspWriteback::from_rom(rom)
+        .is_some_and(|writeback| writeback.overlapping_row(physical).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1832,6 +1832,7 @@ pub struct CatalogResolverInstallV1 {
     host_functions: HostFunctionCatalogV1,
     dispatch_artifact_identity: ProgramArtifactIdentity,
     evidence: CatalogResolverInstallEvidenceV1,
+    overlays: Option<generated_overlays::AdoptedOverlays>,
 }
 
 impl CatalogResolverInstallV1 {
@@ -1849,6 +1850,7 @@ impl CatalogResolverInstallV1 {
             host_functions,
             dispatch_artifact_identity,
             evidence,
+            overlays: None,
         }
     }
 
@@ -1874,6 +1876,28 @@ impl CatalogResolverInstallV1 {
             host_functions: catalog,
             dispatch_artifact_identity,
             evidence: install_evidence,
+            overlays: None,
+        }
+    }
+
+    /// The same host and dispatch authority over a program that also holds
+    /// `overlays`.
+    fn with_overlays(
+        self,
+        program: CatalogBlockProgramV1,
+        overlays: generated_overlays::AdoptedOverlays,
+    ) -> Self {
+        let evidence = Self::capture_evidence(
+            &program,
+            &self.host_functions,
+            self.evidence.abi_host_catalog,
+            self.dispatch_artifact_identity,
+        );
+        Self {
+            program,
+            evidence,
+            overlays: Some(overlays),
+            ..self
         }
     }
 
@@ -2114,6 +2138,7 @@ mod dynamic_bindings;
 pub(crate) mod exception_forensics;
 mod machine_snapshot;
 mod execution;
+mod generated_overlays;
 mod host_memory;
 mod live_program;
 mod receipts;
@@ -2157,6 +2182,7 @@ pub(crate) use live_program::clean_handoff;
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub use dynamic_bindings::*;
 pub use execution::*;
+pub use generated_overlays::*;
 pub use host_memory::{declare_guest_physical_write, read_guest_physical, write_guest_physical};
 pub use receipts::*;
 pub use runners::*;

@@ -19,10 +19,13 @@ pub struct CatalogGenerationInstallV1 {
 }
 
 impl CatalogGenerationInstallV1 {
+    /// An install with no generations of its own adopts the ones staged for
+    /// its exact entry bank by [`stage_generated_overlays_v1`].
     pub fn new(
         resolver: CatalogResolverInstallV1,
         generations: BackedPrecompiledGenerationCatalogV1,
     ) -> Result<Self, GenerationCatalogError> {
+        let (resolver, generations) = generated_overlays::adopt_staged(resolver, generations)?;
         resolver.validate_precompiled_generations(&generations)?;
         Ok(Self {
             resolver,
@@ -1056,7 +1059,7 @@ impl<'a> BootstrapImportTransactionV1<'a> {
     }
 }
 
-fn direct_rdram_physical_address(address: u32) -> Option<u32> {
+pub(super) fn direct_rdram_physical_address(address: u32) -> Option<u32> {
     let physical = address & 0x1fff_ffff;
     ((0x8000_0000..0xc000_0000).contains(&address) && physical < fn64_cpu_runtime::RDRAM_LEN as u32)
         .then_some(physical)
@@ -1070,12 +1073,21 @@ pub(super) fn executable_physical_ranges_for_parts(
     resolver: &CatalogResolverInstallV1,
     generations: Option<&BackedPrecompiledGenerationCatalogV1>,
 ) -> Vec<(u32, u32)> {
+    // Adopted overlays verify every live word, so they need no byte journal.
+    // `enable_dynamic_mapped_execution` reports the writes that retire them.
+    let generations = generations.filter(|_| resolver.overlays.is_none());
     let mut ranges = resolver
         .program_evidence()
         .banks
         .iter()
-        .flat_map(|bank| &bank.spans)
-        .filter_map(|span| {
+        .flat_map(|bank| bank.spans.iter().map(move |span| (bank.id, span)))
+        .filter(|(bank, span)| {
+            resolver
+                .overlays
+                .as_ref()
+                .is_none_or(|overlays| overlays.journals(*bank, span.vram_start))
+        })
+        .filter_map(|(_, span)| {
             let start = direct_rdram_physical_address(span.vram_start.get())?;
             let byte_len = u32::try_from(span.words.len().checked_mul(4)?).ok()?;
             Some((start, start.checked_add(byte_len)?))

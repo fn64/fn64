@@ -25,6 +25,10 @@ pub(super) enum OverlayPolicy {
     /// dynamic-mapped runtime. Live-word checks keep the bank from running
     /// over replaced code.
     Dynamic,
+    /// Compile the resident bank and every overlay image discovery can bound.
+    /// The runtime runs an image natively while the SHA-256 of live memory
+    /// matches it, and the dynamic-mapped runtime covers the rest.
+    Native,
 }
 
 #[derive(Parser, Debug)]

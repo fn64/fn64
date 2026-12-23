@@ -912,7 +912,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                         ctx,
                         mem,
                         live.static_catalog_revision(),
-                        |va| !matches!(live.probe_transfer(source_bank, va.to_guest_pc()), Ok(None)),
+                        |va| live.ends_dynamic_block(source_bank, va.to_guest_pc()),
                         |bank| live.reserves_bank(bank),
                     )
                 });

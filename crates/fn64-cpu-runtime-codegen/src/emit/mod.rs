@@ -508,7 +508,7 @@ pub fn emit_bank_runner(bank: &BankInput<'_>, calls: LinkCallLowering<'_>) -> St
         .expect("bank virtual interval exceeds u32");
     emit_dense_bank_runner_inner(
         bank.name, bank.bank, bank.vram, image_end, bank.vram, image_end, bank.vram, bank.words,
-        None, false, calls, true, false,
+        None, false, calls, true, false, None,
     )
     .unwrap_or_else(|error| match error {
         DenseEmitError::MissingArchitecturalDelayWord { pc } => panic!(
@@ -540,6 +540,7 @@ pub fn emit_dense_bank_shard_runner_function(
         calls,
         false,
         shard.verify_live_words,
+        None,
     )
 }
 
@@ -567,6 +568,37 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
         calls,
         false,
         shard.verify_live_words,
+        None,
+    )
+}
+
+/// Variant of [`emit_dense_bank_shard_runner_function`] whose turns end where a
+/// `limit`-instruction basic block of the dynamic lane would: before the
+/// instruction, or the branch and delay-slot pair, that would exceed `limit`.
+/// Stalls are booked per turn, so code that may run in either lane needs both
+/// to cut a long straight-line run at the same instruction. The caller places
+/// the dynamic lane's other block ends on shard boundaries.
+pub fn emit_dense_bank_shard_runner_function_with_turn_limit(
+    shard: &DenseBankShardInput<'_>,
+    preceding_word_has_delay_slot: bool,
+    calls: LinkCallLowering<'_>,
+    limit: u32,
+) -> Result<String, DenseEmitError> {
+    emit_dense_bank_runner_inner(
+        shard.name,
+        shard.bank,
+        shard.image_vram_start,
+        shard.image_vram_end,
+        shard.artifact_vram_start,
+        shard.artifact_vram_end,
+        shard.shard_vram_start,
+        shard.words,
+        shard.delay_lookahead,
+        preceding_word_has_delay_slot,
+        calls,
+        false,
+        shard.verify_live_words,
+        Some(limit),
     )
 }
 
@@ -585,6 +617,7 @@ fn emit_dense_bank_runner_inner(
     calls: LinkCallLowering<'_>,
     emit_registration: bool,
     verify_live_words: bool,
+    turn_limit: Option<u32>,
 ) -> Result<String, DenseEmitError> {
     if words.is_empty() {
         return Err(DenseEmitError::EmptyShard);
@@ -700,12 +733,29 @@ fn emit_dense_bank_runner_inner(
     }
     let _ = writeln!(out, "        match pc {{");
 
+    // The most instructions a turn can have retired when it reaches an arm.
+    let mut reach = 0u32;
     for (index, instr) in instrs.iter().copied().enumerate() {
         let vram = base + index as u32 * 4;
         let instr_word = words[index];
         let dense_prev = index.checked_sub(1).map(|previous| words[previous]);
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+        if let Some(limit) = turn_limit {
+            let cost = if instr.has_delay_slot() {
+                fn64_cpu_runtime::InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS
+            } else {
+                1
+            };
+            if reach + cost > limit {
+                let _ = writeln!(
+                    out,
+                    "            if executed > {} {{ finish!(BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})))); }}",
+                    limit - cost,
+                );
+            }
+            reach = if instr.has_delay_slot() { 0 } else { reach + 1 };
+        }
         if !instr.has_delay_slot() {
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(instr_word), dense_prev, instr_word);
         }
@@ -1447,7 +1497,7 @@ fn transfer_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) 
 
 /// The (in-function) target vram of a branch/jump instruction, if it has a
 /// statically known one. `jr`/`jalr` (register-indirect) return `None`.
-fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
+pub fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
     use Instruction::*;
     let rel = |off: i16| vram.wrapping_add(4).wrapping_add((off as i32 as u32) << 2);
     match *instr {
@@ -2263,4 +2313,43 @@ mod link_call_lowering_tests {
             assert!(!src.contains(&direct(IN_BANK)), "{src}");
         }
     }
+
+    #[test]
+    fn a_turn_limit_ends_only_the_runs_that_can_reach_it() {
+        // 64 straight words, a branch pair, then two more straight words.
+        let addiu = 0x2402_0001;
+        let mut words = vec![addiu; 64];
+        words.extend([0x1000_0001, 0, addiu, addiu]);
+        let emit = |words: &[u32]| {
+            emit_dense_bank_shard_runner_function_with_turn_limit(
+                &DenseBankShardInput {
+                    name: "limited",
+                    bank: BankId::new(1),
+                    image_vram_start: 0x8000_0000,
+                    image_vram_end: 0x8000_1000,
+                    artifact_vram_start: 0x8000_0000,
+                    artifact_vram_end: 0x8000_1000,
+                    shard_vram_start: 0x8000_0000,
+                    words,
+                    delay_lookahead: None,
+                    verify_live_words: true,
+                },
+                false,
+                LinkCallLowering::RuntimeResolved,
+                64,
+            )
+            .unwrap()
+        };
+        // The pair needs two instructions of room, so 63 retired is too many.
+        let source = emit(&words);
+        assert_eq!(source.matches("if executed > ").count(), 1);
+        assert!(source.contains(
+            "if executed > 62 { finish!(BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new(0x80000100))"
+        ));
+        // A straight word needs one.
+        let source = emit(&[addiu; 66]);
+        assert_eq!(source.matches("if executed > 63 ").count(), 2);
+        assert!(!emit(&words[1..]).contains("if executed > 63 "));
+    }
+
 }
