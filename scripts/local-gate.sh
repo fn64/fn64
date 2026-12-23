@@ -262,7 +262,34 @@ if [[ $fast -eq 0 ]]; then
   win_cmd="$(scope_cmd clippy cargo check --workspace --target "$win_target" -q)"
   if [[ -n "$win_cmd" ]]; then
     printf '\n== %s\n' "$win_cmd"
-    step "$win_cmd" bash -c "$win_cmd" </dev/null
+    (
+      if [[ "$(uname -s)" == Darwin ]]; then
+        # The relay's native TLS dependency needs MSVC headers even for cargo check.
+        clang_cl="$(command -v clang-cl || true)"
+        if [[ -z "$clang_cl" ]] && command -v brew >/dev/null; then
+          clang_cl="$(brew --prefix llvm 2>/dev/null || true)/bin/clang-cl"
+        fi
+        archiver="$(dirname "$clang_cl")/llvm-lib"
+        if [[ ! -x "$clang_cl" || ! -x "$archiver" ]]; then
+          echo "local-gate: install LLVM (brew install llvm) with clang-cl and llvm-lib" >&2
+          exit 1
+        fi
+        xwin="${FN64_XWIN_ROOT:-$HOME/Library/Caches/cargo-xwin/xwin}"
+        includes=""
+        for header in crt/include/vcruntime.h sdk/include/{ucrt/stdlib.h,um/Windows.h,shared/winerror.h,winrt/roapi.h}; do
+          if [[ ! -f "$xwin/$header" ]]; then
+            echo "local-gate: missing $header in $xwin. Install cargo-xwin and provision the MSVC SDK (docs/CI.md)." >&2
+            exit 1
+          fi
+          includes+=" -imsvc$xwin/${header%/*}"
+        done
+        export CC_x86_64_pc_windows_msvc="$clang_cl" CXX_x86_64_pc_windows_msvc="$clang_cl"
+        export AR_x86_64_pc_windows_msvc="$archiver"
+        export CFLAGS_x86_64_pc_windows_msvc="--target=$win_target$includes"
+        export CXXFLAGS_x86_64_pc_windows_msvc="$CFLAGS_x86_64_pc_windows_msvc"
+      fi
+      step "$win_cmd" bash -c "$win_cmd" </dev/null
+    )
     count=$((count + 1))
   fi
 fi

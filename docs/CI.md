@@ -87,6 +87,16 @@ the runs mutes the per-push noise and does not make a Windows bug go away.
 To re-enable, move `windows-latest` from `paused_oses` back to `oses`, restore it in
 `portable-nightly.yml`'s matrix, and point the jobs at the fn64-studio-win runner.
 
+On macOS the relay's native TLS dependency also compiles C during this check.
+Install LLVM with `brew install llvm` or put `clang-cl` and its sibling
+`llvm-lib` on PATH. Install `cargo-xwin` with `cargo install cargo-xwin --locked`
+and provision its default CRT and Windows SDK once with
+`scripts/cargo-slot.sh xwin check -p fn64-relay-local --target x86_64-pc-windows-msvc`.
+The Windows step uses `~/Library/Caches/cargo-xwin/xwin` by default.
+Set `FN64_XWIN_ROOT` to a different directory containing `crt/include` and
+`sdk/include` if needed. The gate uses the installed headers without pinning
+an SDK version. Only the Windows check receives these compiler settings.
+
 ## Lanes are data
 
 `.github/ci/feature-lanes.json` lists every lane, the cargo command lines in it, and the operating
