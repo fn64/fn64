@@ -1,0 +1,320 @@
+//! Native code whose every turn is exactly one dynamic basic block.
+//!
+//! Both lanes book pipeline stalls when a turn ends, so an interlock between
+//! two instructions is charged only if one turn retires both. Code that may
+//! run in either lane therefore has to end its turns where the dynamic lane
+//! ends its blocks. Where it cannot, because the block would run past the
+//! compiled words, the entry stays with the dynamic lane.
+
+use crate::emit::{
+    DenseBankShardInput, DenseEmitError, LinkCallLowering, branch_target,
+    emit_dense_bank_shard_runner_function_with_turns,
+};
+use fn64_cpu_runtime::{BankId, Instruction, MAX_DYNAMIC_BLOCK_INSTRUCTIONS, decode};
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+const PAGE_BYTES: u32 = 4096;
+/// A branch and its delay slot, which retire together.
+const PAIR: usize = 2;
+
+/// Contiguous code to compile with dynamic turn ends.
+#[derive(Clone, Copy, Debug)]
+pub struct TurnBlock<'a> {
+    pub start_va: u32,
+    pub words: &'a [u32],
+    /// The word behind the block, for a control transfer in the last word.
+    /// Give it only when the runtime can leave the bank after it changes.
+    pub next_word: Option<u32>,
+    /// Whether the dynamic lane ends a block before the word behind this one
+    /// because proven code starts there.
+    pub code_follows: bool,
+}
+
+/// How many words the turn entered at each word of a [`TurnBlock`] retires.
+/// Zero leaves that entry to the dynamic lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnLayout {
+    turns: Vec<u8>,
+    /// Words another word of the block branches to.
+    targets: BTreeSet<usize>,
+    delay_slots: Vec<bool>,
+}
+
+/// One generated runner function and the words of its block that it owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnShard {
+    pub words: Range<usize>,
+    pub source: String,
+}
+
+/// What every shard of one bank shares.
+#[derive(Clone, Debug)]
+pub struct TurnBank<'a> {
+    pub bank: BankId,
+    /// Admitted extent of the bank.
+    pub extent: Range<u32>,
+    pub calls: LinkCallLowering<'a>,
+}
+
+impl TurnBlock<'_> {
+    pub fn layout(&self) -> TurnLayout {
+        let instrs: Vec<_> = self.words.iter().copied().map(decode).collect();
+        let index_of = |va: u32| {
+            let offset = va.checked_sub(self.start_va)?;
+            Some(offset as usize / 4).filter(|&index| index < instrs.len())
+        };
+        TurnLayout {
+            turns: (0..instrs.len())
+                .map(|entry| self.dynamic_block_len(&instrs, entry).unwrap_or(0) as u8)
+                .collect(),
+            targets: instrs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, instr)| {
+                    index_of(branch_target(instr, self.start_va + index as u32 * 4)?)
+                })
+                .collect(),
+            delay_slots: (0..instrs.len())
+                .map(|index| index > 0 && instrs[index - 1].has_delay_slot())
+                .collect(),
+        }
+    }
+
+    /// The length of the block the dynamic lane forms at `entry`
+    /// (`resolve_or_admit_basic_block_slow`). `None` if that depends on words
+    /// this block does not hold, or if the block ends in a transfer whose delay
+    /// slot holds another: only the dynamic lane reports that as a fault.
+    fn dynamic_block_len(&self, instrs: &[Instruction], entry: usize) -> Option<usize> {
+        let next = self.next_word.map(decode);
+        let mut len = 0;
+        loop {
+            let at = entry + len;
+            if len > 0 {
+                let va = self.start_va + at as u32 * 4;
+                if len == MAX_DYNAMIC_BLOCK_INSTRUCTIONS
+                    || va.is_multiple_of(PAGE_BYTES)
+                    || (at == instrs.len() && self.code_follows)
+                {
+                    return Some(len);
+                }
+            }
+            let instr = instrs.get(at)?;
+            if instr.has_delay_slot() {
+                if len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                    return Some(len);
+                }
+                let delay = instrs.get(at + 1).or(next.as_ref())?;
+                return (!delay.is_prohibited_in_delay_slot()).then_some(len + PAIR);
+            }
+            len += 1;
+            if instr.terminates_dynamic_basic_block() {
+                return Some(len);
+            }
+        }
+    }
+
+    /// Compile the block in shards of about `target_words`.
+    pub fn emit(
+        &self,
+        bank: &TurnBank<'_>,
+        target_words: usize,
+        mut name: impl FnMut(usize) -> String,
+    ) -> Result<Vec<TurnShard>, DenseEmitError> {
+        let layout = self.layout();
+        let mut shards = Vec::new();
+        for words in layout.shards(target_words) {
+            let source = emit_dense_bank_shard_runner_function_with_turns(
+                &DenseBankShardInput {
+                    name: &name(shards.len()),
+                    bank: bank.bank,
+                    image_vram_start: bank.extent.start,
+                    image_vram_end: bank.extent.end,
+                    artifact_vram_start: bank.extent.start,
+                    artifact_vram_end: bank.extent.end,
+                    shard_vram_start: self.start_va + words.start as u32 * 4,
+                    words: &self.words[words.clone()],
+                    delay_lookahead: self.next_word.filter(|_| words.end == self.words.len()),
+                    verify_live_words: true,
+                },
+                &layout.turns_within(&words),
+                bank.calls,
+            )?;
+            shards.push(TurnShard { words, source });
+        }
+        Ok(shards)
+    }
+}
+
+impl TurnLayout {
+    pub fn turns(&self) -> &[u8] {
+        &self.turns
+    }
+
+    fn end(&self, entry: usize) -> usize {
+        entry + usize::from(self.turns[entry])
+    }
+
+    /// Words up to the end of the last turn. No turn runs any word after it.
+    pub fn covered_words(&self) -> usize {
+        (0..self.turns.len())
+            .filter(|&entry| self.turns[entry] != 0)
+            .map(|entry| self.end(entry))
+            .max()
+            .unwrap_or(0)
+            .min(self.turns.len())
+    }
+
+    /// Cut into shards of at least `target_words`, where no turn crosses. The
+    /// exception is a turn entered at a delay slot nothing here branches to:
+    /// that entry goes to the dynamic lane instead.
+    fn shards(&self, target_words: usize) -> Vec<Range<usize>> {
+        let len = self.turns.len();
+        let mut shards = Vec::new();
+        let mut start = 0;
+        for end in 1..=len {
+            if end == len || (end - start >= target_words && self.cuts_cleanly(end)) {
+                shards.push(start..end);
+                start = end;
+            }
+        }
+        shards
+    }
+
+    fn cuts_cleanly(&self, cut: usize) -> bool {
+        (cut.saturating_sub(MAX_DYNAMIC_BLOCK_INSTRUCTIONS)..cut)
+            .filter(|&entry| self.end(entry) > cut)
+            .all(|entry| self.delay_slots[entry] && !self.targets.contains(&entry))
+    }
+
+    /// The turns of one shard, without those that leave it.
+    fn turns_within(&self, shard: &Range<usize>) -> Vec<u8> {
+        shard
+            .clone()
+            .map(|entry| match self.turns[entry] {
+                _ if self.end(entry) > shard.end && shard.end < self.turns.len() => 0,
+                turn => turn,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: u32 = 0x8010_0100;
+    const ADDIU: u32 = 0x2402_0001;
+    const JR_RA: u32 = 0x03e0_0008;
+    const MTC0_COMPARE: u32 = 0x4080_5800;
+    /// `beq zero, zero` to the word three before it.
+    const BACK_THREE: u32 = 0x1000_fffc;
+
+    fn layout(words: &[u32]) -> TurnLayout {
+        TurnBlock {
+            start_va: START,
+            words,
+            next_word: None,
+            code_follows: false,
+        }
+        .layout()
+    }
+
+    #[test]
+    fn a_turn_that_would_leave_the_block_stays_dynamic() {
+        assert_eq!(layout(&[ADDIU, JR_RA, 0]).turns(), [3, 2, 0]);
+        assert_eq!(layout(&[ADDIU, JR_RA, 0]).covered_words(), 3);
+        // Straight code runs into whatever lies behind the block.
+        assert_eq!(layout(&[JR_RA, 0, ADDIU, ADDIU]).turns(), [2, 0, 0, 0]);
+        assert_eq!(layout(&[JR_RA, 0, ADDIU, ADDIU]).covered_words(), 2);
+        // A branch whose delay slot lies outside, and the run before it.
+        assert_eq!(
+            layout(&[ADDIU, MTC0_COMPARE, ADDIU, JR_RA]).turns(),
+            [2, 1, 0, 0]
+        );
+        assert_eq!(layout(&[ADDIU, ADDIU, JR_RA]).covered_words(), 0);
+        // A transfer in a delay slot, entered from it or from the one before.
+        assert_eq!(layout(&[ADDIU, JR_RA, JR_RA, 0]).turns(), [0, 0, 2, 0]);
+        assert!(layout(&[]).turns().is_empty());
+    }
+
+    #[test]
+    fn what_follows_the_block_can_end_a_turn_or_complete_a_pair() {
+        let words = &[ADDIU, ADDIU, JR_RA];
+        let block = TurnBlock {
+            start_va: START,
+            words,
+            next_word: Some(0),
+            code_follows: false,
+        };
+        assert_eq!(block.layout().turns(), [4, 3, 2]);
+        assert_eq!(block.layout().covered_words(), 3);
+        let words = &[ADDIU, ADDIU];
+        let block = TurnBlock {
+            words,
+            next_word: None,
+            code_follows: true,
+            ..block
+        };
+        assert_eq!(block.layout().turns(), [2, 1]);
+        // The next word alone does not say where the dynamic block ends.
+        let block = TurnBlock {
+            next_word: Some(ADDIU),
+            code_follows: false,
+            ..block
+        };
+        assert_eq!(block.layout().turns(), [0, 0]);
+    }
+
+    #[test]
+    fn turns_end_at_pages_and_at_the_dynamic_block_limit() {
+        let mut words = vec![ADDIU; 70];
+        words.extend([JR_RA, 0]);
+        let block = TurnBlock {
+            start_va: 0x8010_0000,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+        let turns = block.layout().turns;
+        // From word 7 the pair at 70 would be instructions 64 and 65.
+        assert_eq!((turns[0], turns[6], turns[7], turns[8]), (64, 64, 63, 64));
+        assert_eq!((turns[9], turns[70], turns[71]), (63, 2, 0));
+        // The page ends 40 words in.
+        let block = TurnBlock {
+            start_va: 0x8010_1000 - 160,
+            ..block
+        };
+        let turns = block.layout().turns;
+        assert_eq!((turns[0], turns[39], turns[40]), (40, 1, 32));
+    }
+
+    #[test]
+    fn shards_cut_only_where_no_turn_crosses() {
+        let mut words = vec![ADDIU; 300];
+        words[149] = JR_RA;
+        words[298] = JR_RA;
+        let start = |shards: Vec<Range<usize>>| shards.iter().map(|s| s.start).collect::<Vec<_>>();
+        let block = TurnBlock {
+            start_va: 0x8010_0000,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+        assert_eq!(start(block.layout().shards(128)), [0, 151]);
+        let layout = block.layout();
+        let turns = layout.turns_within(&(0..151));
+        assert_eq!((layout.turns[150], turns[150], turns[149]), (64, 0, 2));
+
+        // A branch into the delay slot makes it an ordinary entry.
+        words[153] = BACK_THREE;
+        let block = TurnBlock {
+            start_va: 0x8010_0000,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+        assert_eq!(start(block.layout().shards(128)), [0, 155]);
+        assert_eq!(block.layout().turns_within(&(0..155))[150], 5);
+    }
+}

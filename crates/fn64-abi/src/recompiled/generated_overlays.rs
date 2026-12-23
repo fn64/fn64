@@ -9,8 +9,10 @@
 //! a live image matching no generation runs in the dynamic-mapped runtime.
 //!
 //! Which lane runs an overlay must not change guest time. Every staged runner
-//! verifies each live word before executing it, so a store into an active
-//! image needs no block boundary, and overlays never shorten a dynamic block.
+//! verifies the live words of a whole turn before it retires any, and again
+//! behind a store, so a store into an active image needs no block boundary, and
+//! overlays never shorten a dynamic block. No image holds an address of the
+//! resident bank's proven code.
 
 use super::*;
 use fn64_cpu_runtime::{
@@ -32,9 +34,6 @@ pub struct GeneratedOverlaysV1 {
     pub resident: GeneratedBankV1,
     /// Contiguous direct-mapped images. They may share a load address.
     pub images: Vec<GeneratedBankV1>,
-    /// Resident code that `images` took out of the resident bank because an
-    /// overlay loads over it. The dynamic lane still ends a block before it.
-    pub resident_entries: Vec<Range<u32>>,
     /// Sorted code in the resident bank that discovery did not prove. The
     /// dynamic lane runs through it as if it were not native, and it is not
     /// journaled: some of it may be data the guest writes.
@@ -45,8 +44,6 @@ pub struct GeneratedOverlaysV1 {
 pub(super) struct AdoptedOverlays {
     /// Sorted.
     banks: Vec<BankId>,
-    #[cfg(feature = "dynamic-mapped-runtime")]
-    resident_entries: Vec<Range<u32>>,
     resident_gaps: Vec<Range<u32>>,
     /// Sorted and disjoint.
     backing: Vec<PhysicalInvalidationRangeV1>,
@@ -75,15 +72,14 @@ fn candidates(
         .filter(move |generation| generation.image_start() <= pc && pc < generation.image_end())
 }
 
-/// Index of a word of `generation`'s image that live memory contradicts,
-/// searching from `from` and wrapping. Only a one-shard direct-mapped image,
-/// which is every image staged here, can be compared.
-fn differing_word(
+/// The words of `generation`'s image and the storage they are compared with.
+/// `None` unless it is a one-shard direct-mapped image, as every image staged
+/// here is.
+fn image_and_live<'a>(
     generation: &PrecompiledGeneration,
-    evidence: &BlockProgramEvidenceSnapshot,
-    mem: &Rdram<'_>,
-    from: usize,
-) -> Option<usize> {
+    evidence: &'a BlockProgramEvidenceSnapshot,
+    storage: &'a [u8],
+) -> Option<(&'a [u32], &'a [u8])> {
     let [shard] = generation.shards() else {
         return None;
     };
@@ -94,11 +90,20 @@ fn differing_word(
     let len = (generation.image_end().get() - generation.image_start().get()) as usize;
     let words = evidence.banks[index].spans.first()?.words.get(..len / 4)?;
     let start = direct_rdram_physical_address(generation.image_start().get())? as usize;
-    let live = mem.as_slice().get(start..start + len)?;
+    Some((words, storage.get(start..start + len)?))
+}
+
+/// Index of a word of `generation`'s image that live memory contradicts,
+/// searching from `from` and wrapping.
+fn differing_word(
+    generation: &PrecompiledGeneration,
+    evidence: &BlockProgramEvidenceSnapshot,
+    mem: &Rdram<'_>,
+    from: usize,
+) -> Option<usize> {
+    let (words, live) = image_and_live(generation, evidence, mem.as_slice())?;
     let differs = |&index: &usize| {
-        let live = live[index * 4..index * 4 + 4].try_into().unwrap();
-        // RDRAM storage keeps each guest word in little-endian byte lanes.
-        u32::from_le_bytes(live) != words[index]
+        !fn64_cpu_runtime::storage_holds_words(&live[index * 4..][..4], &words[index..=index])
     };
     (from..words.len()).chain(0..from).find(differs)
 }
@@ -142,10 +147,7 @@ impl AdoptedOverlays {
             | Err(CpuFault {
                 kind: CpuFaultKind::NoActiveGeneration,
                 ..
-            }) => self
-                .resident_entries
-                .iter()
-                .any(|entries| entries.contains(&pc.get())),
+            }) => false,
             Err(_) => true,
         }
     }
@@ -252,8 +254,6 @@ pub(super) fn adopt_staged(
     let overlays = AdoptedOverlays {
         backing: generations.physical_invalidation_ranges(),
         banks: generations.reserved_banks().to_vec(),
-        #[cfg(feature = "dynamic-mapped-runtime")]
-        resident_entries: staged.resident_entries,
         resident_gaps: staged.resident_gaps,
         known_misses: RefCell::new(None),
     };

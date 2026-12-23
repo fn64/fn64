@@ -21,13 +21,15 @@ use crate::decoder::Instruction;
 use crate::dynamic_store::{
     AdmissionDisposition, BlockKey64, BlockTerminatorKind, BlockValidation, DecodedDynamicInstr,
     DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore, StaticAdmission,
-    StaticCatalogRevision, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+    StaticCatalogRevision, UnitIndex,
 };
 use crate::execution::{
     BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
     GeneratedBankRunner, GuestPc, InstructionBudget, InstructionWordIdentity,
     ProgramArtifactIdentity,
 };
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::MAX_DYNAMIC_BLOCK_INSTRUCTIONS;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::idle_spin::{AdmittedCounterLoop, CounterIncrement};
 #[cfg(feature = "dev-interpreter")]

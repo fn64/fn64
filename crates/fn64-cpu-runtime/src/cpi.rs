@@ -168,6 +168,13 @@ pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
     });
 }
 
+/// Run a `CACHE` instruction at the untranslated effective address `va` against
+/// the model. Only a direct-mapped address has a known physical tag.
+pub fn cache_instruction(op: u8, va: u32) {
+    let direct = (0x8000_0000..0xC000_0000).contains(&va);
+    icache_op(op, va, direct.then_some(va & 0x1FFF_FFFF));
+}
+
 /// Start a new run with a cold instruction cache.
 pub fn reset_icache() {
     ICACHE.with(|tags| tags.iter().for_each(|slot| slot.set(0)));
@@ -221,7 +228,8 @@ fn is_store(word: u32) -> bool {
     matches!(opcode(word), 0x28..=0x2E | 0x38 | 0x39 | 0x3C | 0x3D | 0x3F)
 }
 
-fn is_memory_op(word: u32) -> bool {
+/// Whether `word` loads or stores data.
+pub fn is_memory_op(word: u32) -> bool {
     is_gpr_load(word) || is_fpr_load(word) || is_store(word)
 }
 

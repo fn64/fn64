@@ -169,40 +169,61 @@ of each binary. Repeat and interleave timings before drawing conclusions.
 
 ### Native overlays
 
-`build-aot-probe --overlays native` compiles three kinds of code that
+`build-aot-probe --overlays native` compiles two kinds of code that
 `--overlays dynamic` leaves to the dynamic runtime. Discovery supplies every
 address, and `overlay_banks.rs` plans the images:
 
 - **Overlay images.** Each overlay's declared text, or the hull of its proven
   blocks, is cut into runs of code pages, at most 64 KiB each. A page with an
   undecodable word or few control transfers counts as data and is left out.
-  An image covers the delay slot of every branch it holds. If a run ends in a
-  branch whose delay slot lies outside it, that branch and the straight-line code
-  before it stay dynamic.
 - **Resident gaps.** Pages between two proven resident blocks that pass the same
   test. They usually hold functions reached only through pointers.
-- **Boot pieces.** What IPL3 copies into the overlay slots, about a page per
-  image. Only the proven resident blocks inside run natively.
 
 The generated driver stages the images with
 `fn64_abi::recompiled::stage_generated_overlays_v1` before it boots. The next
 catalog install with the same resident artifact identity adopts them, and each
 image becomes one generation of `BackedPrecompiledGenerationCatalogV1`. The
-runtime runs an image only while the SHA-256 of live memory matches it. A
-declared write to an active image retires it. Every generated instruction also
-checks its own live word, so an undeclared write cannot run stale code. An image
-that does not match runs in the dynamic runtime.
+runtime selects an image by the SHA-256 of live memory. A declared write to an
+active image retires it. An image that does not match runs in the dynamic
+runtime.
 
-The lane must not change guest time. Both lanes book pipeline stalls when a
-turn ends, so a native turn ends where a dynamic basic block would: at 64
-instructions, at a 4 KiB page, after a system instruction, and before a proven
-resident block. A field trace from `native` must match one from `dynamic`
-exactly. Compare the two before you trust a change to the shard cuts.
+**One native turn is one dynamic basic block.** Both lanes book pipeline stalls
+when a turn ends, so a load and its use must share a turn in both or in neither.
+`fn64_cpu_runtime_codegen::TurnBlock` applies the dynamic lane's rules: a block
+ends after 64 instructions, at a 4 KiB page, after a transfer pair or a system
+instruction, and before proven resident code. A runner compares all the words of
+a turn with live memory before it retires the first, and the rest of them again
+behind a store. If a word differs, the dynamic lane takes the whole turn. An
+entry whose block would run past the compiled words has no native turn at all.
+`crates/fn64-cpu-runtime/tests/native_turns.rs` compares generated programs in
+both lanes turn by turn. A field trace from `native` must also match one from
+`dynamic` exactly.
+
+**Resident code stays resident.** No image holds an address of proven resident
+code, even when an overlay loads over it. That address takes the path it takes
+in a dynamic build: the resident runner checks its live words, and the dynamic
+lane runs whatever replaced them. An image is cut into pieces around such code.
+A piece shorter than 64 words, the longest dynamic block, is dropped: each piece
+adds a digest and an entry to a search that runs on transfers between images.
+The build receipt counts the words lost in `overlays.lost_words`:
+
+| Field | Overlay words |
+|---|---|
+| `under_resident_code` | at an address of proven resident code |
+| `in_short_pieces` | in a dropped piece |
+| `in_open_tails` | behind the last turn that ends inside its image |
+
+A possible later step, not built, is to let an active image override resident
+code and fall back to the resident bank when no image matches. It would recover
+`under_resident_code`. It needs a resolver that consults generations before the
+resident bank, and images that reproduce the dynamic build's turns at those
+addresses: a run of words equal to the resident ones is one native turn there,
+and every other word ends a block.
 
 Two images that live memory could match at once are never both compiled. An
-overlay that is TLB-mapped, holds the entry point or lies under the IPL3 RSP
-writeback is left out. So is one whose ROM bytes are not the code that runs,
-because it is compressed or relocated as it loads. The `overlays` object in the build receipt counts what
+overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
+is one whose ROM bytes are not the code that runs, because it is compressed or
+relocated as it loads. The `overlays` object in the build receipt counts what
 was compiled and lists each exclusion. The probe prints
 `[aot-overlays] overlay_instructions=N` after the run. Resident gaps count
 toward `generated_instructions` instead.

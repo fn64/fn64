@@ -159,6 +159,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
         "src/static_micro_op_exec.rs",
         include_bytes!("static_micro_op_exec.rs"),
     ),
+    ("src/turn.rs", include_bytes!("turn.rs")),
 ];
 
 /// Implementation-issued identity for the exact-unit mapped execution
@@ -356,6 +357,7 @@ pub mod runtime;
 mod semantic;
 pub mod static_micro_op;
 pub mod static_micro_op_exec;
+mod turn;
 
 pub use boot::{
     BootCicIdentity, BootContext, BootContextError, BootContextStateField,
@@ -368,6 +370,7 @@ pub use execution::{
     catalog_resolver_policy_evidence_v1, dispatch_until_boundary, enter_pending_interrupt,
     finalize_executable_write_exit, generated_runner_runtime_source_receipt_v1,
     generated_runner_runtime_source_receipt_v2, post_straight_instruction_exit,
+    MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
     verify_precompiled_image, verify_precompiled_instruction_word, AotMiss, BankError, BankId,
     BankWordKind, BlockExit, BlockProgram, BlockProgramEvidenceSnapshot, BlockRun, BlockRunner,
     CallResolution, CargoGeneratedProgramSourceAttestationV2, CargoGeneratedRunnerSourceBindingV1, LateCall, LateHostBindings, NoLateHostBindings,
@@ -403,7 +406,7 @@ pub use fetch::{run_mapped_bank, run_mapped_bank_with_memory_port};
 pub use dynamic_store::{
     AdmissionDisposition, BlockKey64, BlockTerminatorKind, DecodedDynamicInstr,
     DynamicBasicBlockRef, DynamicUnitStore, GuestVAddr, PhysicalWordAddr, SlabDynamicUnitStore,
-    StaticCatalogRevision, UnitIndex, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+    StaticCatalogRevision, UnitIndex,
 };
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
@@ -445,7 +448,7 @@ pub use runtime::{
     set_host_pause, set_host_section_resident, set_mmio_hooks, set_read_observer,
     charge_cpu_stall_cycles, charge_mmio_stall_cycles, mmio_stall_cycles, take_mmio_stall_cycles,
     mmio_elapsed_cycles, with_mmio_turn, without_mmio_stall_charges,
-    set_unsupported_observer, set_write_observer, take_executable_write_boundary, trap_unsupported,
+    set_unsupported_observer, set_write_observer, storage_holds_words, take_executable_write_boundary, trap_unsupported,
     DataAccessError, DataAccessKind, FpuException, FunctionEntryObservationSchema,
     FunctionEntryObserver, GuestReadEvent, GuestWriteBoundary, GuestWriteBoundaryObserver,
     GuestWriteEvent, HostFunctionCatalogErrorV1, HostFunctionCatalogV1, HostLookup, HostPause,
@@ -462,6 +465,7 @@ pub use semantic::{
     AlignedDirectWordAddress, CartridgeReadOutcome, CartridgeStoreOutcome, CartridgeWordPort,
     MemoryPort, MmioOutcome, MmioPort, NoMmio,
 };
+pub use turn::VerifiedTurn;
 pub use static_micro_op::{
     static_micro_op_format_source_receipt_v1, static_micro_op_format_source_receipt_v2,
     StaticMicroOpFormatSourceReceiptV1, StaticMicroOpFormatSourceReceiptV2,

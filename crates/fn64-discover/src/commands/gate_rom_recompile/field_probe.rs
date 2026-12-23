@@ -282,9 +282,8 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             "compiled": plan.images.len(),
             "compiled_words": plan.image_words(),
             "resident_gap_words": plan.gap_words(),
-            "boot_pieces": plan.boot_pieces.len(),
+            "lost_words": plan.lost,
             "excluded": plan.excluded,
-            "displaced_resident_words": plan.resident_entries.iter().map(|entries| entries.len() / 4).sum::<usize>(),
         },
         "driver_cache": cache,
         "shard_secs": shard_secs,
@@ -349,18 +348,13 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
             source.push_str("static OVERLAY_CHARGED: AtomicU64 = AtomicU64::new(0);\n");
         }
         for index in overlays.clone() {
-            // Boot pieces are resident code, not overlay code.
-            let overlay = if index > plan.boot_pieces.len() {
-                "\n    OVERLAY_CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);"
-            } else {
-                ""
-            };
             writeln!(
                 source,
                 r#"
 fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
     let run = run_rom_bank_{index}(entry, budget, ctx, mem);
-    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);{overlay}
+    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    OVERLAY_CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
     run
 }}"#
             )
@@ -475,17 +469,12 @@ fn render_overlay_stage(
         .iter()
         .map(|gap| overlay_banks::block_extent(&gap.block))
         .collect();
-    for (field, ranges) in [
-        ("resident_entries", &plan.resident_entries),
-        ("resident_gaps", &gaps),
-    ] {
-        write!(source, "        {field}: vec![").expect("writing overlay stage");
-        for range in ranges {
-            write!(source, "{:#010X}..{:#010X}, ", range.start, range.end)
-                .expect("writing overlay stage");
-        }
-        source.push_str("],\n");
+    source.push_str("        resident_gaps: vec![");
+    for range in gaps {
+        write!(source, "{:#010X}..{:#010X}, ", range.start, range.end)
+            .expect("writing overlay stage");
     }
+    source.push_str("],\n");
     source.push_str("    });\n}\n");
 }
 

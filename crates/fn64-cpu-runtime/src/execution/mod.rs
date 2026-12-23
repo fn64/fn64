@@ -247,6 +247,10 @@ pub fn verify_precompiled_image(
     }
 }
 
+/// Maximum instructions packed into one dynamically-stepped basic block, and so
+/// into one turn of a native runner that has to match it.
+pub const MAX_DYNAMIC_BLOCK_INSTRUCTIONS: usize = 64;
+
 /// Verify the exact instruction word about to execute from an immutable AOT
 /// artifact. Neighboring mutable data is deliberately outside this identity:
 /// a replacement is detected at the first changed instruction fetch, before

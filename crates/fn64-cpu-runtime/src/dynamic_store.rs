@@ -13,9 +13,7 @@ use crate::decoder::Instruction;
 use crate::execution::{BankId, ExecutionKey, GuestPc};
 use crate::fetch::DynamicMappedUnitIdentityV1;
 use crate::runtime::CodePageStamp;
-
-/// Maximum instructions packed into one dynamically-stepped basic block.
-pub const MAX_DYNAMIC_BLOCK_INSTRUCTIONS: usize = 64;
+use crate::MAX_DYNAMIC_BLOCK_INSTRUCTIONS;
 
 /// Direct-mapped L1 slot count for physical-address dynamic block lookup.
 pub(crate) const DYNAMIC_BLOCK_L1_SLOTS: usize = 16_384;

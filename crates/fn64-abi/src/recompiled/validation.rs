@@ -480,20 +480,8 @@ pub(super) fn validate_bootstrap_binding(
     }
     validate_initial_entry_image(install, &validated.storage)?;
     let view = fn64_runtime::RdramView::from_storage(&validated.storage);
-    let initial_generations = install
-        .generations
-        .validate_initial_physical_images(|physical| {
-            view.read_u8(fn64_runtime::RdramAddr::from_offset(physical))
-        })
-        .map_err(|error| match error {
-            fn64_cpu_runtime::InitialGenerationImageErrorV1::UnrecognizedNonzeroByte {
-                physical_address,
-                actual,
-            } => BootstrapImportErrorV1::UnrecognizedInitialGenerationImage {
-                physical_address,
-                actual,
-            },
-        })?;
+    let initial_generations =
+        validate_initial_generations(install, &view, &evidence.publications)?;
     if evidence.initial_generations != initial_generations {
         return Err(BootstrapImportErrorV1::ReceiptBindingMismatch {
             field: "initial_generations",

@@ -836,6 +836,44 @@ pub fn guest_write_epoch() -> u64 {
     EXECUTION.with(|execution| execution.guest_writes.epoch.get())
 }
 
+/// One instant in this thread's guest writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GuestWriteMark {
+    epoch: u64,
+    external_writers: u64,
+}
+
+impl GuestWriteMark {
+    #[inline]
+    pub(crate) fn now() -> Self {
+        EXECUTION.with(|execution| Self {
+            epoch: execution.guest_writes.epoch.get(),
+            external_writers: execution.guest_writes.external_writers.get(),
+        })
+    }
+
+    /// Whether no write has been declared since the mark.
+    #[inline]
+    pub(crate) fn is_current(&self) -> bool {
+        guest_write_epoch() == self.epoch
+    }
+
+    /// Move the mark to now, returning whether the bytes of `physical` may have
+    /// been written since: a declared write to one of its pages, or any point
+    /// where an undeclared writer could have run.
+    pub(crate) fn renew(&mut self, physical: std::ops::Range<u32>) -> bool {
+        let now = Self::now();
+        let since = std::mem::replace(self, now);
+        let pages = physical.start as usize >> 12..(physical.end as usize).div_ceil(1 << 12);
+        now.external_writers != since.external_writers
+            || EXECUTION.with(|execution| {
+                execution.guest_writes.page_epochs[pages]
+                    .iter()
+                    .any(|page| page.get() > since.epoch)
+            })
+    }
+}
+
 /// Place this thread's epoch where a long run would have left it.
 #[cfg(test)]
 pub(crate) fn seed_guest_write_epoch(epoch: u64) {
@@ -1264,6 +1302,27 @@ pub fn call_host_or_recompiled(
     mem: &mut Rdram<'_>,
 ) {
     resolve_host_function(vram).unwrap_or(recompiled)(ctx, mem);
+}
+
+/// Whether RDRAM storage, which keeps each guest word in native byte lanes,
+/// holds exactly `words`.
+#[inline]
+pub fn storage_holds_words(storage: &[u8], words: &[u32]) -> bool {
+    /// Compared without a branch, so that the compiler can use vectors.
+    const RUN: usize = 16;
+    storage.len() == 4 * words.len()
+        && storage
+            .chunks(4 * RUN)
+            .zip(words.chunks(RUN))
+            .all(|(storage, words)| {
+                storage
+                    .chunks_exact(4)
+                    .zip(words)
+                    .fold(0, |differs, (live, &word)| {
+                        differs | (u32::from_ne_bytes(live.try_into().unwrap()) ^ word)
+                    })
+                    == 0
+            })
 }
 
 impl<'a> Rdram<'a> {
@@ -1743,6 +1802,15 @@ impl<'a> Rdram<'a> {
                 self.mem.len()
             )
         })
+    }
+
+    /// Whether RDRAM at `physical` holds exactly `words`.
+    #[inline]
+    pub(crate) fn holds_words(&self, physical: u32, words: &[u32]) -> bool {
+        let start = physical as usize;
+        self.mem
+            .get(start..start + 4 * words.len())
+            .is_some_and(|live| storage_holds_words(live, words))
     }
 
     /// Read one 4-byte-aligned physical 32-bit word only when all four bytes

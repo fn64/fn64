@@ -11,13 +11,13 @@ pub mod emit;
 pub mod module;
 pub mod static_micro_op;
 pub mod swallowed_entries;
+pub mod turns;
 
 pub use body_reuse::{inventory_dense_body_reuse, DenseBodyReuseInventory};
 pub use emit::{
     branch_target, classify_bank_words, emit_bank_runner, emit_dense_bank_shard_runner_function,
     emit_dense_bank_shard_runner_function_with_delay_predecessor,
-    emit_dense_bank_shard_runner_function_with_turn_limit, emit_function,
-    emit_function_resolved, emit_sparse_bank_runner, emit_sparse_bank_runner_function,
+    emit_function, emit_function_resolved, emit_sparse_bank_runner, emit_sparse_bank_runner_function,
     BankBlockInput, BankInput, BankWordCatalog, BankWordRun, CallResolver, CallTarget,
     DenseBankShardInput, DenseEmitError, FuncInput, LinkCallLowering, NullResolver,
     SparseBankInput,
@@ -38,6 +38,7 @@ pub use swallowed_entries::{
     apply_repairs, cross_check_region, CodeRegion, CrossCheck, DumpFunction, SplitRefusal,
     SwallowedEntry,
 };
+pub use turns::{TurnBank, TurnBlock, TurnLayout, TurnShard};
 
 /// Whether one raw instruction owns an architectural delay slot.
 ///
@@ -81,6 +82,7 @@ pub fn generated_runner_emitter_source_receipt_v2() -> GeneratedRunnerEmitterSou
         // change generated runner bytes and therefore is not emitter source.
         (b"src/emit/mod.rs", include_bytes!("emit/mod.rs")),
         (b"src/emit/ops.rs", include_bytes!("emit/ops.rs")),
+        (b"src/turns.rs", include_bytes!("turns.rs")),
     ];
     let mut hasher = Sha256::new();
     hasher.update(b"fn64:generated-runner-emitter-source:v2:");

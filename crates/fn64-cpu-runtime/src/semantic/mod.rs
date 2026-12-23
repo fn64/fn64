@@ -2248,9 +2248,7 @@ fn exec_straight(
 
         // --- Cache / sync: no-ops on a coherent host rdram (as the AOT lane) ---
         Cache { op, base, off } => {
-            let va = eff(ctx, base, off) as u32;
-            let unmapped = (0x8000_0000..0xC000_0000).contains(&va);
-            crate::cpi::icache_op(op, va, unmapped.then_some(va & 0x1FFF_FFFF));
+            crate::cpi::cache_instruction(op, eff(ctx, base, off) as u32);
         }
         Sync => {}
 

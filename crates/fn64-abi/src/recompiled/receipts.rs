@@ -995,21 +995,8 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         }
         validate_initial_entry_image(self.install, &self.storage)?;
         let view = fn64_runtime::RdramView::from_storage(&self.storage);
-        let initial_generations = self
-            .install
-            .generations
-            .validate_initial_physical_images(|physical| {
-                view.read_u8(fn64_runtime::RdramAddr::from_offset(physical))
-            })
-            .map_err(|error| match error {
-                fn64_cpu_runtime::InitialGenerationImageErrorV1::UnrecognizedNonzeroByte {
-                    physical_address,
-                    actual,
-                } => BootstrapImportErrorV1::UnrecognizedInitialGenerationImage {
-                    physical_address,
-                    actual,
-                },
-            })?;
+        let initial_generations =
+            validate_initial_generations(self.install, &view, &self.publications)?;
         for &(physical_start, physical_end) in &watched_ranges {
             for physical_address in physical_start..physical_end {
                 let byte = view.read_u8(fn64_runtime::RdramAddr::from_offset(physical_address));
@@ -1057,6 +1044,38 @@ impl<'a> BootstrapImportTransactionV1<'a> {
             receipt: BootstrapOrImportValidationReceiptV1 { evidence },
         })
     }
+}
+
+/// The generations whose images the boot memory already holds.
+///
+/// An adopted overlay may load over what the cartridge copy left there, so a
+/// byte a publication wrote needs no matching image.
+pub(super) fn validate_initial_generations(
+    install: &CatalogGenerationInstallV1,
+    view: &fn64_runtime::RdramView<'_>,
+    publications: &[BootstrapPublicationEvidenceV1],
+) -> Result<Vec<GenerationId>, BootstrapImportErrorV1> {
+    let adopted = install.resolver.overlays.is_some();
+    install
+        .generations
+        .validate_initial_physical_images_over(
+            |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)),
+            |physical| {
+                adopted
+                    && publications.iter().any(|publication| {
+                        (publication.physical_start..publication.physical_end).contains(&physical)
+                    })
+            },
+        )
+        .map_err(|error| match error {
+            fn64_cpu_runtime::InitialGenerationImageErrorV1::UnrecognizedNonzeroByte {
+                physical_address,
+                actual,
+            } => BootstrapImportErrorV1::UnrecognizedInitialGenerationImage {
+                physical_address,
+                actual,
+            },
+        })
 }
 
 pub(super) fn direct_rdram_physical_address(address: u32) -> Option<u32> {

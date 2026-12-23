@@ -729,10 +729,11 @@ impl PrecompiledGenerationCatalog {
     /// `ImageChanged` exit is the fetch boundary that calls
     /// [`Self::activate_for_fetch`].
     pub fn resolve_active(&self, pc: GuestPc) -> Result<ExecutionKey, GenerationLookupError> {
-        if let Some(segment) = self
-            .active
-            .iter()
-            .find(|segment| segment.start <= pc && pc < segment.end)
+        // Active segments are sorted and disjoint.
+        let after = self.active.partition_point(|segment| segment.start <= pc);
+        if let Some(segment) = self.active[..after]
+            .last()
+            .filter(|segment| pc < segment.end)
         {
             return Ok(self.generations[segment.generation].key(pc));
         }
@@ -1244,7 +1245,18 @@ impl BackedPrecompiledGenerationCatalogV1 {
     /// which intentionally share one physical backing.
     pub fn validate_initial_physical_images(
         &self,
+        read_physical_byte: impl FnMut(u32) -> u8,
+    ) -> Result<Vec<GenerationId>, InitialGenerationImageErrorV1> {
+        self.validate_initial_physical_images_over(read_physical_byte, |_| false)
+    }
+
+    /// [`Self::validate_initial_physical_images`] where the images may lie over
+    /// other bytes. `accounted_for` names a nonzero byte whose origin the caller
+    /// has proven, so that no image has to match it.
+    pub fn validate_initial_physical_images_over(
+        &self,
         mut read_physical_byte: impl FnMut(u32) -> u8,
+        accounted_for: impl Fn(u32) -> bool,
     ) -> Result<Vec<GenerationId>, InitialGenerationImageErrorV1> {
         let matching = self
             .catalog
@@ -1350,7 +1362,7 @@ impl BackedPrecompiledGenerationCatalogV1 {
                         matched_start <= physical_address && physical_address < matched_end
                     },
                 );
-                if !covered_by_match {
+                if !covered_by_match && !accounted_for(physical_address) {
                     return Err(InitialGenerationImageErrorV1::UnrecognizedNonzeroByte {
                         physical_address,
                         actual,

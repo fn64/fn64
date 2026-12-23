@@ -572,18 +572,20 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
     )
 }
 
-/// Variant of [`emit_dense_bank_shard_runner_function`] whose turns end where a
-/// `limit`-instruction basic block of the dynamic lane would: before the
-/// instruction, or the branch and delay-slot pair, that would exceed `limit`.
-/// Stalls are booked per turn, so code that may run in either lane needs both
-/// to cut a long straight-line run at the same instruction. The caller places
-/// the dynamic lane's other block ends on shard boundaries.
-pub fn emit_dense_bank_shard_runner_function_with_turn_limit(
+/// Variant of [`emit_dense_bank_shard_runner_function`] for a shard whose turn
+/// lengths are fixed: the turn entered at word `k` retires `turns[k]` words, a
+/// delay slot in `delay_lookahead` included, unless the host interrupts it.
+///
+/// The runner checks all of a turn's words before it retires the first, and
+/// again behind a store, as the dynamic lane does for a basic block. It
+/// refuses an entry whose length is zero.
+pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     shard: &DenseBankShardInput<'_>,
-    preceding_word_has_delay_slot: bool,
+    turns: &[u8],
     calls: LinkCallLowering<'_>,
-    limit: u32,
 ) -> Result<String, DenseEmitError> {
+    assert_eq!(turns.len(), shard.words.len(), "one turn length per word");
+    assert!(shard.verify_live_words, "fixed turns verify live words");
     emit_dense_bank_runner_inner(
         shard.name,
         shard.bank,
@@ -594,12 +596,39 @@ pub fn emit_dense_bank_shard_runner_function_with_turn_limit(
         shard.shard_vram_start,
         shard.words,
         shard.delay_lookahead,
-        preceding_word_has_delay_slot,
+        false,
         calls,
         false,
-        shard.verify_live_words,
-        Some(limit),
+        true,
+        Some(turns),
     )
+}
+
+/// How the arm of one straight instruction can go on in a fixed-turn runner.
+#[derive(Clone, Copy, Default)]
+struct TurnArm {
+    /// A turn enters or falls through to it. A delay slot runs in its
+    /// branch's arm.
+    reached: bool,
+    ends: bool,
+    continues: bool,
+}
+
+fn turn_arms(instrs: &[Instruction], turns: &[u8]) -> Vec<TurnArm> {
+    let mut arms = vec![TurnArm::default(); instrs.len()];
+    for (entry, turn) in turns.iter().copied().enumerate() {
+        for step in 0..usize::from(turn) {
+            let arm = &mut arms[entry + step];
+            arm.reached = true;
+            if instrs[entry + step].has_delay_slot() {
+                break;
+            }
+            let last = step + 1 == usize::from(turn);
+            arm.ends |= last;
+            arm.continues |= !last;
+        }
+    }
+    arms
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,7 +646,7 @@ fn emit_dense_bank_runner_inner(
     calls: LinkCallLowering<'_>,
     emit_registration: bool,
     verify_live_words: bool,
-    turn_limit: Option<u32>,
+    turns: Option<&[u8]>,
 ) -> Result<String, DenseEmitError> {
     if words.is_empty() {
         return Err(DenseEmitError::EmptyShard);
@@ -652,6 +681,7 @@ fn emit_dense_bank_runner_inner(
         ranges: &ranges,
         runtime_predicate: None,
         calls,
+        dynamic_turns: turns.is_some(),
     };
 
     let mut out = String::new();
@@ -680,7 +710,8 @@ fn emit_dense_bank_runner_inner(
         bank.get()
     );
     let _ = writeln!(out, "    }}");
-    if verify_live_words {
+    let verify_each_word = verify_live_words && turns.is_none();
+    if verify_each_word {
         let _ = writeln!(out, "    macro_rules! verify_live_word {{");
         let _ = writeln!(
             out,
@@ -709,14 +740,49 @@ fn emit_dense_bank_runner_inner(
     let _ = writeln!(out, "    }}");
     if verify_live_words {
         let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
-        for word in words {
+        for word in words.iter().chain(delay_lookahead.iter().filter(|_| turns.is_some())) {
             let _ = write!(out, "{word:#010X},");
         }
         let _ = writeln!(out, "];");
     }
+    if let Some(turns) = turns {
+        let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{turns:?};");
+        let _ = writeln!(
+            out,
+            "    let first_word = (entry.pc.get().wrapping_sub({base:#010X}) / 4) as usize;"
+        );
+        let _ = writeln!(
+            out,
+            "    let turn_words = usize::from(TURN_WORDS.get(first_word).copied().unwrap_or(0));"
+        );
+        let _ = writeln!(out, "    if turn_words == 0 {{");
+        let _ = writeln!(
+            out,
+            "        finish!(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::MissingAotEntry }}));"
+        );
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(
+            out,
+            "    let turn = &EXPECTED_WORDS[first_word..first_word + turn_words];"
+        );
+        let _ = writeln!(
+            out,
+            "    let turn_end = entry.pc.get() + 4 * turn_words as u32;"
+        );
+        let _ = writeln!(
+            out,
+            "    let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, turn, mem) {{"
+        );
+        let _ = writeln!(out, "        Ok(code) => code,");
+        let _ = writeln!(
+            out,
+            "        Err(miss) => finish!(BlockExit::ImageChanged {{ at: entry, miss }}),"
+        );
+        let _ = writeln!(out, "    }};");
+    }
     let _ = writeln!(out, "    let mut pc = entry.pc.get();");
     let _ = writeln!(out, "    'run: loop {{");
-    if verify_live_words {
+    if verify_each_word {
         let _ = writeln!(
             out,
             "        if pc >= {base:#010X} && pc < {bank_end:#010X} {{"
@@ -733,29 +799,17 @@ fn emit_dense_bank_runner_inner(
     }
     let _ = writeln!(out, "        match pc {{");
 
-    // The most instructions a turn can have retired when it reaches an arm.
-    let mut reach = 0u32;
+    let arms = turns.map(|turns| turn_arms(&instrs, turns));
     for (index, instr) in instrs.iter().copied().enumerate() {
         let vram = base + index as u32 * 4;
         let instr_word = words[index];
         let dense_prev = index.checked_sub(1).map(|previous| words[previous]);
+        let arm = arms.as_ref().map(|arms| arms[index]);
+        if arm.is_some_and(|arm| !arm.reached) {
+            continue;
+        }
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
-        if let Some(limit) = turn_limit {
-            let cost = if instr.has_delay_slot() {
-                fn64_cpu_runtime::InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS
-            } else {
-                1
-            };
-            if reach + cost > limit {
-                let _ = writeln!(
-                    out,
-                    "            if executed > {} {{ finish!(BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})))); }}",
-                    limit - cost,
-                );
-            }
-            reach = if instr.has_delay_slot() { 0 } else { reach + 1 };
-        }
         if !instr.has_delay_slot() {
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(instr_word), dense_prev, instr_word);
         }
@@ -782,7 +836,7 @@ fn emit_dense_bank_runner_inner(
                 return Err(DenseEmitError::MissingArchitecturalDelayWord { pc: vram });
             };
             let delay = decode(delay_word);
-            if verify_live_words && instr.is_branch_likely() {
+            if verify_each_word && instr.is_branch_likely() {
                 let condition = branch_condition(&instr).expect("likely branch has condition");
                 let _ = writeln!(out, "            if {condition} {{");
                 let _ = writeln!(
@@ -791,7 +845,7 @@ fn emit_dense_bank_runner_inner(
                     vram + 4,
                 );
                 let _ = writeln!(out, "            }}");
-            } else if verify_live_words {
+            } else if verify_each_word {
                 let _ = writeln!(
                     out,
                     "            verify_live_word!(expected_bank, mem, {:#010X}, {delay_word:#010X}, {vram:#010X});",
@@ -813,7 +867,8 @@ fn emit_dense_bank_runner_inner(
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
-            if !emit_bank_eret(&mut out, instr, bank)
+            if !(domain.dynamic_turns && emit_dynamic_timing(&mut out, instr, "executed"))
+                && !emit_bank_eret(&mut out, instr, bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_exception(&mut out, instr, vram, vram, false, bank, false)
@@ -831,20 +886,37 @@ fn emit_dense_bank_runner_inner(
                     },
                 );
             }
-            let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
+            emit_random_advance(&mut out, instr, domain.dynamic_turns);
             let _ = writeln!(out, "            executed += 1;");
             let next = vram + 4;
-            let may_continue_locally = next < bank_end;
+            let may_continue_locally = match arm {
+                None => (next < bank_end).to_string(),
+                Some(TurnArm { ends: true, continues: true, .. }) => format!("{next:#010X} != turn_end"),
+                Some(TurnArm { continues, .. }) => continues.to_string(),
+            };
             let _ = writeln!(
                 out,
                 "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
             );
-            if may_continue_locally {
+            if let Some(TurnArm { ends, continues: true, .. }) = arm {
+                if ends {
+                    let _ = writeln!(out, "            if {next:#010X} == turn_end {{");
+                    emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 16);
+                    let _ = writeln!(out, "            }}");
+                }
+                if fn64_cpu_runtime::cpi::is_memory_op(instr_word) {
+                    let _ = writeln!(
+                        out,
+                        "            if !code.rest_unchanged(GuestPc::new({next:#010X}), turn, executed, mem) {{"
+                    );
+                    emit_resolve_transfer(&mut out, bank, next, 16);
+                    let _ = writeln!(out, "            }}");
+                }
+            }
+            if arm.map_or(next < bank_end, |arm| arm.continues) {
                 let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
-            } else if domain.contains(next) {
-                emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 12);
             } else {
-                emit_resolve_transfer(&mut out, bank, next, 12);
+                emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 12);
             }
         }
         let _ = writeln!(out, "        }}");
@@ -972,6 +1044,7 @@ fn emit_sparse_bank_runner_inner(
         ranges: &ranges,
         runtime_predicate: Some("admitted"),
         calls,
+        dynamic_turns: false,
     };
     let (bank_start, bank_end) = domain.bounds();
     let mut out = String::new();
@@ -1169,6 +1242,8 @@ struct ExecutionDomain<'a> {
     ranges: &'a [(u32, u32)],
     runtime_predicate: Option<&'a str>,
     calls: LinkCallLowering<'a>,
+    /// Every turn stands in for one dynamic basic block.
+    dynamic_turns: bool,
 }
 
 impl ExecutionDomain<'_> {
@@ -1270,6 +1345,38 @@ fn emit_resolve_transfer(out: &mut String, bank: BankId, target: u32, indent: us
     );
 }
 
+/// Advance Random behind one instruction. The dynamic lane does not for a
+/// conditional trap that is not taken.
+fn emit_random_advance(out: &mut String, instr: Instruction, dynamic_turns: bool) {
+    use Instruction::*;
+    let conditional_trap = matches!(
+        instr,
+        Tge { .. } | Tgeu { .. } | Tlt { .. } | Tltu { .. } | Teq { .. } | Tne { .. }
+            | Tgei { .. } | Tgeiu { .. } | Tlti { .. } | Tltiu { .. } | Teqi { .. } | Tnei { .. }
+    );
+    if !(dynamic_turns && conditional_trap) {
+        let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
+    }
+}
+
+/// Emit an instruction whose timing the dynamic lane models and the other AOT
+/// runners do not. They read Count in a delay slot after the whole pair, and
+/// skip `CACHE`. `retired` counts the turn's instructions so far, where a delay
+/// slot shares the start of its pair.
+fn emit_dynamic_timing(out: &mut String, instr: Instruction, retired: &str) -> bool {
+    let line = match instr {
+        Instruction::Mfc0 { rt, cop0d: 9 } => {
+            format!("ctx.set_r32({rt}, ctx.read_cop0_count_interior({retired}) as i32);")
+        }
+        Instruction::Cache { op, base, off } => format!(
+            "fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
+        ),
+        _ => return false,
+    };
+    let _ = writeln!(out, "            {line}");
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_bank_control_transfer(
     out: &mut String,
@@ -1292,7 +1399,8 @@ fn emit_bank_control_transfer(
             } else {
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
                 emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
-                if !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
+                if !(domain.dynamic_turns && emit_dynamic_timing(out, delay, "executed - 2"))
+                    && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true)
@@ -1309,7 +1417,7 @@ fn emit_bank_control_transfer(
                         },
                     );
                 }
-                let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
+                emit_random_advance(out, delay, domain.dynamic_turns);
             }
         }
     };
@@ -2313,43 +2421,4 @@ mod link_call_lowering_tests {
             assert!(!src.contains(&direct(IN_BANK)), "{src}");
         }
     }
-
-    #[test]
-    fn a_turn_limit_ends_only_the_runs_that_can_reach_it() {
-        // 64 straight words, a branch pair, then two more straight words.
-        let addiu = 0x2402_0001;
-        let mut words = vec![addiu; 64];
-        words.extend([0x1000_0001, 0, addiu, addiu]);
-        let emit = |words: &[u32]| {
-            emit_dense_bank_shard_runner_function_with_turn_limit(
-                &DenseBankShardInput {
-                    name: "limited",
-                    bank: BankId::new(1),
-                    image_vram_start: 0x8000_0000,
-                    image_vram_end: 0x8000_1000,
-                    artifact_vram_start: 0x8000_0000,
-                    artifact_vram_end: 0x8000_1000,
-                    shard_vram_start: 0x8000_0000,
-                    words,
-                    delay_lookahead: None,
-                    verify_live_words: true,
-                },
-                false,
-                LinkCallLowering::RuntimeResolved,
-                64,
-            )
-            .unwrap()
-        };
-        // The pair needs two instructions of room, so 63 retired is too many.
-        let source = emit(&words);
-        assert_eq!(source.matches("if executed > ").count(), 1);
-        assert!(source.contains(
-            "if executed > 62 { finish!(BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new(0x80000100))"
-        ));
-        // A straight word needs one.
-        let source = emit(&[addiu; 66]);
-        assert_eq!(source.matches("if executed > 63 ").count(), 2);
-        assert!(!emit(&words[1..]).contains("if executed > 63 "));
-    }
-
 }
