@@ -16,20 +16,26 @@ from typing import Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACE_KEYS = ("pump", "field", "vi", "sim", "pi", "si", "ai", "sp", "gfx", "aud", "presents", "present_hash", "rdram")
+# --cpu-trace. See tools/k10-probe/src/cpu_trace.rs.
+CPU_KEYS = tuple(f"cpu_{name}" for name in ("flow", "gpr", "fpu", "exc", "sys", "random", "irq", "icache"))
 MODES = ("dynamic", "aot")
 
 
-def trace_rows(path: Path) -> Iterator[dict[str, str]]:
+def cpu_keys(args: argparse.Namespace) -> tuple[str, ...]:
+    return CPU_KEYS if getattr(args, "cpu_trace", False) else ()
+
+
+def trace_rows(path: Path, keys: tuple[str, ...] = TRACE_KEYS) -> Iterator[dict[str, str]]:
     # K10 writes each row immediately. Retain the prefix if the process dies mid-row.
     with path.open("rb") as stream:
         for index, line in enumerate(stream, 1):
             parts = line.decode("ascii").split()
             row = dict(part.split("=", 1) for part in parts)
-            if (not line.endswith(b"\n") or len(parts) != len(TRACE_KEYS)
-                    or set(row) != set(TRACE_KEYS) or row["pump"] != str(index)):
+            if (not line.endswith(b"\n") or len(parts) != len(keys)
+                    or set(row) != set(keys) or row["pump"] != str(index)):
                 raise ValueError(f"invalid trace row {index}")
             for key, value in row.items():
-                pattern = r"[0-9a-f]{16}" if key in ("present_hash", "rdram") else r"[0-9]{1,20}"
+                pattern = r"[0-9a-f]{16}" if key in ("present_hash", "rdram", *CPU_KEYS) else r"[0-9]{1,20}"
                 if not re.fullmatch(pattern, value):
                     raise ValueError(f"invalid {key} at pump {index}")
             yield row
@@ -56,6 +62,8 @@ def run_probe(args: argparse.Namespace, mode: str, *, traced: bool) -> tuple[dic
     ]
     if traced:
         command.extend(["--field-trace", str(trace)])
+        if cpu_keys(args):
+            command.append("--cpu-trace")
     env = dict(os.environ, FN64_MPROTECT_BARRIER="1", FN64_ABSENT_N64DD="1")
     for variable in ("FN64_DISPATCH_CENSUS", "FN64_EXECUTOR_YIELD_CENSUS"):
         if traced:
@@ -90,7 +98,7 @@ def run_probe(args: argparse.Namespace, mode: str, *, traced: bool) -> tuple[dic
     rows = []
     if traced:
         try:
-            rows.extend(trace_rows(trace))
+            rows.extend(trace_rows(trace, TRACE_KEYS + cpu_keys(args)))
         except (OSError, ValueError):
             data["trace_error"] = f"missing or malformed trace at pump {len(rows) + 1}"
     # Ledger aliases. A uniform final frame can follow a non-uniform delivery.
@@ -175,6 +183,11 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
             for mode, record in (("dynamic", dynamic), ("aot", aot))
         },
     }
+    if cpu_keys(args):
+        # One known difference must not hide the others, so report every column.
+        summary["first_cpu_differences"] = {
+            key: difference["pump"] for key in CPU_KEYS if (difference := first_difference(left, right, (key,)))
+        }
     if not comparable or not all(completed.values()):
         return 2, summary
     if args.measure:
@@ -187,7 +200,7 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
         summary["untraced_fields_per_second"] = rates
         if None in rates.values():
             return 2, summary
-    return int(summary["first_trace_difference"] is not None), summary
+    return int(summary["first_trace_difference"] is not None or bool(summary.get("first_cpu_differences"))), summary
 
 
 def main() -> int:
@@ -203,6 +216,7 @@ def main() -> int:
     parser.add_argument("--fields", type=int, default=600)
     parser.add_argument("--timeout-secs", type=int, default=300)
     parser.add_argument("--measure", action="store_true", help="repeat complete pairs without trace hashing")
+    parser.add_argument("--cpu-trace", action="store_true", help="also compare the CPU state of every field")
     args = parser.parse_args()
     if min(args.fields, args.timeout_secs) < 1 or args.out.resolve().is_relative_to(ROOT):
         parser.error("use positive limits and a new private output directory outside the workspace")

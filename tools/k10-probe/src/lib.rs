@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 #[path = "../../corpus-reel/src/boot.rs"]
 mod boot;
+mod cpu_trace;
 mod panic_counters;
 pub use boot::GeneratedProgram;
 
@@ -232,15 +233,25 @@ fn write_field_trace_row(
     field: u64,
     presents: u64,
     present_hash: u64,
+    cpu_trace: bool,
 ) {
     let (gfx, aud) = fn64_abi::task_counts();
     let dts = fn64_abi::device_trace_summary();
     let rdram = fn64_abi::copy_registered_physical_rdram_logical()
         .map(|bytes| fnv1a_64(&bytes))
         .expect("--field-trace needs registered physical RDRAM");
+    let cpu = if cpu_trace {
+        cpu_trace::columns(
+            &fn64_abi::recompiled::copy_canonical_thread_publications_v1(),
+            &fn64_cpu_runtime::cpi::icache_tags(),
+            cpu_trace::Pending::read(),
+        )
+    } else {
+        String::new()
+    };
     writeln!(
         trace,
-        "pump={pump} field={field} vi={} sim={} pi={} si={} ai={} sp={} gfx={gfx} aud={aud} presents={presents} present_hash={present_hash:016x} rdram={rdram:016x}",
+        "pump={pump} field={field} vi={} sim={} pi={} si={} ai={} sp={} gfx={gfx} aud={aud} presents={presents} present_hash={present_hash:016x} rdram={rdram:016x}{cpu}",
         dts.vi_interrupts,
         fn64_abi::sim_time(),
         dts.pi_dma_started,
@@ -343,6 +354,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     let mut diag_ipl3_stage2 = false;
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
+    let mut cpu_trace = false;
     let mut field_replay_path = None;
     let mut record_path: Option<PathBuf> = None;
     let mut diag_census_path: Option<PathBuf> = None;
@@ -371,6 +383,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "--field-trace" => {
                 field_trace_path = Some(PathBuf::from(args.next().expect("--field-trace path")))
             }
+            "--cpu-trace" => cpu_trace = true,
             "--field-replay" => {
                 field_replay_path = Some(PathBuf::from(args.next().expect("--field-replay path")))
             }
@@ -394,7 +407,12 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH] [--field-replay PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH]");
+
+    assert!(
+        !cpu_trace || field_trace_path.is_some(),
+        "--cpu-trace adds columns to --field-trace"
+    );
 
     // Claim the output paths before booting: a skipped, panicked or killed run
     // must never leave an earlier run's record or trace for a sweep to read,
@@ -623,7 +641,14 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             first_nonuniform_field,
         });
         if let Some(trace) = field_trace.as_mut() {
-            write_field_trace_row(trace, pumps, vi_fields_pumped, presented_frames, last_hash);
+            write_field_trace_row(
+                trace,
+                pumps,
+                vi_fields_pumped,
+                presented_frames,
+                last_hash,
+                cpu_trace,
+            );
         }
         if vi_fields_pumped >= last_heartbeat_field.saturating_add(60) {
             let state = if last_blank { "uniform" } else { "non-uniform" };

@@ -74,6 +74,7 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
                           execution counts; dyn_units and dyn_activations print none
     --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)
     --field-trace PATH    one row per pump (below)
+    --cpu-trace           with --field-trace: eight more columns of CPU state (below)
     --record PATH         JSON run record, schema fn64.k10-probe.run.v1
 
 Environment: `FN64_NO_AUDIO` (no host audio device), plus the runtime's own
@@ -98,6 +99,26 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   `field` advances by `max(1, vi delta)` per pump, so `vi` is the continuity
   check. `rdram` is FNV-1a over all of RDRAM. Two runs of one commit match row
   for row; a diff between commits is a behavior change.
+- `--cpu-trace` appends eight digests to every row. They cover the registers a save
+  state stores, as each parked guest thread holds them where the row is written, and
+  change nothing else in the row or the run:
+
+  | Column | Holds |
+  |---|---|
+  | `cpu_flow` | thread, resume PC, instructions run so far |
+  | `cpu_gpr` | GPRs, HI, LO, LL reservation |
+  | `cpu_fpu` | physical FPRs, FCSR, FPU condition |
+  | `cpu_exc` | Status, Cause, EPC, ErrorEPC, BadVAddr, Context, XContext |
+  | `cpu_sys` | the other COP0 registers, the TLB, the OS interrupt mask |
+  | `cpu_random` | the phase CP0 Random is read from |
+  | `cpu_irq` | live Count and its phase, Compare, a pending timer interrupt, MI pending and mask |
+  | `cpu_icache` | the instruction-cache tags |
+
+  Bank numbers, the kind of exit a slice stopped with, a prepared continuation, the
+  last slice's length and a parked fault's kind are left out, because they name the
+  build and not the machine. `src/cpu_trace.rs` gives the reason for each.
+  `scripts/compare-aot-fields.py --cpu-trace` compares both sides with these columns and
+  lists the first differing pump of each.
 - `--record` JSON: `outcome` is `completed`, `timed_out` (the deadline cut a
   pump short or fewer fields ran than requested; a cut pump is never counted
   or traced), `exception_storm` (only with `FN64_EXC_STORM_CUTOFF`,
