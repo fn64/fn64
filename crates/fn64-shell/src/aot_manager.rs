@@ -2590,7 +2590,8 @@ mod tests {
         }
     }
 
-    /// The same, when the lock becomes free before anyone has looked.
+    /// The same, when the lock becomes free before the watching thread has
+    /// looked: here there is none, so only the build itself can.
     #[test]
     fn a_build_looks_again_once_it_may_publish() {
         let bench = Bench::new(&format!("echo native > $OUT\n{BUILT}"));
@@ -2600,18 +2601,14 @@ mod tests {
         let launching = cache.lock_file(&sha, PUBLISH_LOCK).unwrap();
         launching.lock().unwrap();
         let manager = bench.automatic(REVISION);
+        manager.shared.state().watching = true;
         manager.shelve(shelf(&[(&rom, Source::Played)]));
         until("staged", || {
             let mut files = std::fs::read_dir(cache.dir(&sha)).unwrap().flatten();
             files.any(|file| file.path().join("game.json").exists())
         });
-        {
-            // Nobody can look before both have happened.
-            let _state = manager.shared.state();
-            bench.profile().set_automatic(false).unwrap();
-            drop(launching);
-            std::thread::sleep(PLAY_POLL);
-        }
+        bench.profile().set_automatic(false).unwrap();
+        drop(launching);
         until("ended", || !manager.shared.state().working());
         assert_eq!(cache.lookup(&sha), None);
     }
