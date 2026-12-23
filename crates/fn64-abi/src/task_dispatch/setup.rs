@@ -545,6 +545,7 @@ pub(crate) fn present_render_backend(
     };
     let Some((source_availability, post_vi_availability)) = presented else {
         crate::task_dispatch::note_vi_join_skip();
+        note_vi_attempt(started);
         return;
     };
     assert!(
@@ -649,6 +650,10 @@ pub(crate) fn present_render_backend(
             std::time::Instant::now(),
         );
     }
+    note_vi_attempt(started);
+}
+
+fn note_vi_attempt(started: Option<std::time::Instant>) {
     if let Some(started) = started {
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         note_nested_stage(elapsed_ns);

@@ -29,7 +29,8 @@ as unknown. Neither establishes a pass.
 | `engine` | `dynamic` or `native` resident program. Native covers compiled resident code and native overlay images, with dynamic fallback. |
 | `settings` | Effective renderer, requested audio output, render scale, MSAA, presentation frame rate, VI deblur and CRT mode at export |
 | `pumps`, `late_by_cause` | Session pump count and counts of budget breaches by primary cause |
-| `between_pumps` | Count of starts late by more than one field budget, independent of work overruns |
+| `between_pumps` | Count of gaps after both the previous finish and the scheduled start that exceed a field budget |
+| `between_pumps_ns` | Sum of all such gap durations, including gaps at or below budget |
 | `gap_pumps`, `gap_slots` | Pumps observing new host silence and total interleaved output sample slots lost |
 | `progress` | Run, slowest and fastest sliding second rates with their end timestamps, maximum raw completion gap, load count and discontinuity flag |
 | `inserted_ns`, `removed_ns`, `dropped_slots` | Session totals of actual splice durations and dropped output slots. Audio counters are null without stream observations. |
@@ -97,13 +98,18 @@ thread's scheduled time during pump work, when the OS supplies it.
   lookup. `native_image_ns` measures native image selection, including hashing
   and mismatch recording, revalidation after copies and searching again
   when a mismatched word changes. Rechecking an unchanged word skips timing.
+  `rsp_image_ns` identifies image work already inside RSP segments. Only the
+  remaining image time is subtracted when testing whether guest work dominates.
   `pipelines` counts wgpu pipeline creations on all threads since the last
   sample. Only synchronous creation on the pump thread contributes
   `pipeline_ns`. These durations overlap stages.
 - `next_start_debt_ns` is the following start's lateness against the scheduled
-  deadline before reanchoring. Debt greater than this row's `budget_ns`
-  sets `next_start_cause` to `between_pumps` and retains context around both
-  sides of the delay. This locates a delay without inferring its cause.
+  deadline before reanchoring. It splits into `carried_lag_ns` from prior
+  work and `next_start_gap_ns` from time spent after both the previous
+  finish and the deadline. An immediate start after a slow pump has zero
+  gap even when it is far behind schedule. Only a gap greater than this
+  row's `budget_ns` sets `next_start_cause` to `between_pumps` and retains
+  context around both sides of the delay.
   The last row of each segment has no successor. `wait` describes
   the last positive timed receive before a pump. It records `intended_wait_ns`
   and `wake_reason`. Only a timeout yields `timeout_return_late_ns`, measured
@@ -140,7 +146,7 @@ the wall interval. The first qualifying cause wins in this order.
 4. `first_visit` uses measured block admission, native image checks and
    synchronous pipeline time.
 5. `sound` uses all audio segments.
-6. `guest` excludes block admission and image checks. `other` excludes pipeline work.
+6. `guest` excludes block admission and image checks outside RSP segments. `other` excludes pipeline work.
 7. `unknown` covers mixed measurements.
 
 ## Validation

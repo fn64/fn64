@@ -69,6 +69,7 @@ impl Progress {
         }
     }
 
+    #[cfg(any(not(fn64_game_linked), test))]
     pub fn loaded(&mut self) {
         self.points.clear();
         self.first = None;

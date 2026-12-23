@@ -271,7 +271,7 @@ pub fn age(saved_at: SystemTime, now: SystemTime) -> String {
 }
 
 #[cfg(fn64_runtime_rom)]
-pub use session::{locked_out, SaveStates};
+pub use session::{locked_out, Restore, SaveStates};
 
 #[cfg(fn64_runtime_rom)]
 mod session {
@@ -290,6 +290,12 @@ mod session {
 
     /// Suffix of the save files a load is about to replace.
     const BACKUP_SUFFIX: &str = ".pre-load.bak";
+
+    pub enum Restore {
+        Slot(StateSlot),
+        Undo,
+        Redo,
+    }
 
     /// The emulation thread's half: it must own the running session.
     pub struct SaveStates {
@@ -423,9 +429,27 @@ mod session {
             }
         }
 
+        /// Every successful restore starts a separate guest clock timeline.
+        pub fn restore(
+            &mut self,
+            request: Restore,
+            thumbnail: Option<Thumbnail>,
+            perf: &mut crate::perf::Recorder,
+        ) -> bool {
+            let restored = match request {
+                Restore::Slot(slot) => self.load(slot, thumbnail),
+                Restore::Undo => self.undo_load(thumbnail),
+                Restore::Redo => self.redo_load(thumbnail),
+            };
+            if restored {
+                perf.loaded();
+            }
+            restored
+        }
+
         /// Replace the session with `slot` after safety-capturing the current
         /// state onto the undo stack. `true` if it was replaced.
-        pub fn load(&mut self, slot: StateSlot, safety_thumbnail: Option<Thumbnail>) -> bool {
+        fn load(&mut self, slot: StateSlot, safety_thumbnail: Option<Thumbnail>) -> bool {
             self.finish();
             self.board
                 .set_pending_slot(Some((slot, PendingSlotOp::Loading)));
@@ -467,7 +491,7 @@ mod session {
 
         /// Step back to the newest safety snapshot this session can take, saving
         /// the replaced state for Redo. `true` if restored.
-        pub fn undo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
+        fn undo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
             self.finish();
             self.board.set_undo_busy(true);
             let undone = self.try_undo(safety_thumbnail);
@@ -478,7 +502,7 @@ mod session {
         /// Step forward to the newest snapshot in the redo stack this session can
         /// take, saving the replaced state back onto the undo stack. `true` if
         /// restored.
-        pub fn redo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
+        fn redo_load(&mut self, safety_thumbnail: Option<Thumbnail>) -> bool {
             self.finish();
             self.board.set_undo_busy(true);
             let redone = self.try_redo(safety_thumbnail);
@@ -1404,6 +1428,29 @@ mod session {
             for _ in 0..steps {
                 assert!(fn64_abi::run_one_step());
             }
+        }
+
+        #[test]
+        fn perf_only_successful_restores_start_a_new_segment() {
+            on_shell_session_thread(|| {
+                let rig = Rig::new(0x73);
+                let mut states = rig.open();
+                let mut perf = crate::perf::Recorder::new(crate::perf::Engine::Dynamic, None);
+                assert!(!states.restore(Restore::Undo, None, &mut perf));
+                assert_eq!(perf.load_count(), 0);
+                states.save(StateSlot::One, None);
+                states.finish();
+                play(6);
+                let later = fn64_abi::emulated_now();
+                assert!(states.restore(Restore::Slot(StateSlot::One), None, &mut perf));
+                assert!(fn64_abi::emulated_now() < later);
+                assert_eq!(perf.load_count(), 1);
+                assert!(states.restore(Restore::Undo, None, &mut perf));
+                assert_eq!(fn64_abi::emulated_now(), later);
+                assert_eq!(perf.load_count(), 2);
+                assert!(states.restore(Restore::Redo, None, &mut perf));
+                assert_eq!(perf.load_count(), 3);
+            });
         }
 
         fn save_in(payload: &[u8]) -> InGameSave {

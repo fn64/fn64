@@ -453,24 +453,60 @@ fn finish_splits_nested_work_and_requires_evidence() {
 }
 
 #[test]
+fn slow_pump_debt_is_separate_from_small_gaps() {
+    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut row = pump(1);
+    row.wall_ns = 60_000_000;
+    row.end_ns = row.wall_ns;
+    rec.record(row);
+    let at = |ms| rec.epoch + Duration::from_millis(ms);
+    let (deadline, end) = (at(16), at(60));
+    rec.next_start(end, deadline);
+    assert_eq!(rec.recent[0].carried_lag_ns, Some(44_000_000));
+    assert_eq!(rec.recent[0].next_start_gap_ns, Some(0));
+    assert_eq!(rec.between_pumps_ns, 0);
+    for i in 1..=4 {
+        let mut row = pump(i + 1);
+        row.end_ns = 60_000_000 + i * 3_000_000;
+        rec.record(row);
+        rec.next_start(
+            rec.epoch + Duration::from_nanos(row.end_ns + 2_000_000),
+            deadline,
+        );
+    }
+    assert_eq!(rec.between_pumps_ns, 8_000_000);
+    assert_eq!(rec.between_pumps, 0);
+}
+
+#[test]
 fn a_late_start_alone_keeps_both_sides_after_wrap() {
     let mut rec = Recorder::new(Engine::Dynamic, None);
     for i in 1..=600 {
         rec.record(pump(i));
     }
     let scheduled = rec.epoch + Duration::from_millis(601 * 16);
-    let started = scheduled + Duration::from_millis(500);
-    rec.next_start(started, scheduled);
-    rec.next_start(started, scheduled);
+    let mut start = scheduled + Duration::from_millis(500);
+    let mut deadline = scheduled;
     for i in 601..1600 {
+        start = start.max(deadline);
+        rec.next_start(start, deadline);
+        // Carry at most MAX_CATCH_UP into the next iteration.
+        deadline = deadline.max(start - crate::timing::MAX_CATCH_UP) + Duration::from_millis(16);
         let mut row = pump(i);
-        row.end_ns += SECOND / 2;
+        start += Duration::from_millis(1);
+        row.end_ns = ns(start.duration_since(rec.epoch));
         rec.record(row);
     }
+    assert_eq!(rec.between_pumps_ns, SECOND / 2);
     assert_eq!(rec.between_pumps, 1);
     assert_eq!(rec.late.iter().sum::<u64>(), 0);
     assert_eq!(rec.incidents.front().unwrap().pump, 475);
-    assert_eq!(rec.incidents.back().unwrap().pump, 726);
+    let last = rec.incidents.back().unwrap();
+    assert!(last.end_ns <= 601 * 16_000_000 + SECOND / 2 + CONTEXT);
+    assert!(last.end_ns + 16_000_000 > 601 * 16_000_000 + SECOND / 2 + CONTEXT);
+    assert_eq!(rec.incidents[125].next_start_gap_ns, Some(SECOND / 2));
+    assert_eq!(rec.incidents[126].next_start_gap_ns, Some(0));
+    assert_eq!(rec.incidents[126].carried_lag_ns, Some(35_000_000));
     assert_eq!(
         rec.incidents[125].next_start_cause,
         Some(StartCause::BetweenPumps)
@@ -520,6 +556,8 @@ fn deadlines_absorb_jitter_but_preserve_a_real_deficit() {
     for i in 350..4000 {
         field(&mut rec, i, 32, (i - 150) * 16);
     }
+    assert_eq!(rec.between_pumps, 0);
+    assert_eq!(rec.between_pumps_ns, 0);
     assert!(rec.incidents.front().unwrap().pump > last);
     assert_eq!(rec.slowest_second_rows.front().unwrap().pump, first);
     assert_eq!(rec.slowest_second_rows.back().unwrap().pump, last);
@@ -571,4 +609,22 @@ fn native_image_selection_inside_the_executor_is_first_visit_work() {
     end.totals.native_image_ns += STALL;
     rec.finish(start, end, Duration::from_millis(16), None);
     assert_eq!(rec.recent[0].late_cause, Some(Cause::FirstVisit));
+}
+
+#[test]
+fn image_checks_inside_rsp_have_already_left_guest_time() {
+    let mut rec = Recorder::new(Engine::Native, None);
+    let mut start = Snapshot::at(rec.epoch);
+    start.cpu = Some(Duration::ZERO);
+    let mut end = start;
+    end.at += Duration::from_millis(30);
+    end.cpu = Some(Duration::from_millis(30));
+    end.totals.executor_ns += STALL;
+    end.totals.nested_ns += 11_000_000;
+    end.totals.rsp.non_audio.terminal.wall_ns += 11_000_000;
+    end.totals.native_image_ns += 10_000_000;
+    end.totals.rsp_image_ns += 10_000_000;
+    rec.finish(start, end, Duration::from_millis(16), None);
+    assert_eq!(rec.recent[0].guest_ns, 19_000_000);
+    assert_eq!(rec.recent[0].late_cause, Some(Cause::Guest));
 }

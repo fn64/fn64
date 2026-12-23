@@ -1677,7 +1677,10 @@ thread_local! {
     static RECORD_PUMPS: Cell<bool> = const { Cell::new(false) };
     static RSP_SEGMENTS: Cell<RspSegments> = Cell::new(RspSegments::default());
     static NESTED_STAGE_NS: Cell<u64> = const { Cell::new(0) };
-    static NATIVE_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static NATIVE_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
+    static RSP_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(crate) static IMAGE_CHECKS: Cell<u64> = const { Cell::new(0) };
 }
 
 // The desktop runs one emulation session per process. Charge completed batches
@@ -1696,6 +1699,8 @@ pub(crate) fn measure_native_image<T>(check: impl FnOnce() -> T) -> T {
     let result = check();
     if let Some(start) = started {
         NATIVE_IMAGE_NS.set(NATIVE_IMAGE_NS.get() + start.elapsed().as_nanos() as u64);
+        #[cfg(test)]
+        IMAGE_CHECKS.set(IMAGE_CHECKS.get() + 1);
     }
     result
 }
@@ -1745,8 +1750,10 @@ pub(crate) fn note_rsp_segment(
     wall_ns: u64,
     interpreter_ns: u64,
     steps: u64,
+    image_ns: u64,
 ) {
     note_nested_stage(wall_ns);
+    RSP_IMAGE_NS.set(RSP_IMAGE_NS.get() + image_ns);
     let mut totals = RSP_SEGMENTS.get();
     let owner = match kind {
         SegmentKind::PacedAudio => &mut totals.paced_audio,
@@ -1776,6 +1783,7 @@ pub struct PumpTotals {
     pub new_blocks: u64,
     pub translation_ns: u64,
     pub native_image_ns: u64,
+    pub rsp_image_ns: u64,
 }
 
 /// Non-destructive subset of phase_timing. No worker lock or max reset.
@@ -1793,6 +1801,7 @@ pub fn pump_totals() -> PumpTotals {
         deadline_ns: RENDER_JOIN_WAIT_RDP_DEADLINE_NS.get(),
         worker_ns: WORKER_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed),
         native_image_ns: NATIVE_IMAGE_NS.get(),
+        rsp_image_ns: RSP_IMAGE_NS.get(),
         new_blocks,
         translation_ns,
     }
@@ -2562,6 +2571,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
     RSP_SEGMENTS.set(RspSegments::default());
     NESTED_STAGE_NS.set(0);
     NATIVE_IMAGE_NS.set(0);
+    RSP_IMAGE_NS.set(0);
     EXECUTOR_NS.with(|cell| cell.set(0));
     EXECUTOR_CALLS.with(|cell| cell.set(0));
     EXEC_MIRROR_NS.with(|cell| cell.set(0));

@@ -180,6 +180,8 @@ struct Row {
     deadline_join_ns: u64,
     rsp: crate::pump_census::Segments,
     next_start_debt_ns: Option<u64>,
+    next_start_gap_ns: Option<u64>,
+    carried_lag_ns: Option<u64>,
     wait: Option<crate::emulation_session::TimedWait>,
     picture_age_ns: Option<u64>,
     other_ns: u64,
@@ -187,6 +189,7 @@ struct Row {
     new_blocks: u64,
     translation_ns: u64,
     native_image_ns: u64,
+    rsp_image_ns: u64,
     pipelines: u64,
     pipeline_ns: u64,
     queued_frames: Option<u32>,
@@ -235,7 +238,10 @@ impl Row {
                 Cause::FirstVisit
             } else if dominates(self.sound_ns) {
                 Cause::Sound
-            } else if dominates(self.guest_ns.saturating_sub(code)) {
+            } else if dominates(
+                self.guest_ns
+                    .saturating_sub(code.saturating_sub(self.rsp_image_ns)),
+            ) {
                 Cause::Guest
             } else if dominates(self.other_ns.saturating_sub(self.pipeline_ns)) {
                 Cause::Other
@@ -289,6 +295,7 @@ pub struct Recorder {
     incidents: VecDeque<Row>,
     slowest_second_rows: VecDeque<Row>,
     between_pumps: u64,
+    between_pumps_ns: u64,
     retain_until: Option<u64>,
     overwritten: u64,
     pumps: u64,
@@ -329,6 +336,7 @@ impl Recorder {
             incidents: VecDeque::with_capacity(RETAINED),
             slowest_second_rows: VecDeque::with_capacity(HISTORY),
             between_pumps: 0,
+            between_pumps_ns: 0,
             retain_until: None,
             overwritten: 0,
             pumps: 0,
@@ -374,6 +382,12 @@ impl Recorder {
         Some(Snapshot::at(started))
     }
 
+    #[cfg(all(test, fn64_runtime_rom))]
+    pub fn load_count(&self) -> u64 {
+        self.progress.loads
+    }
+
+    #[cfg(any(not(fn64_game_linked), test))]
     pub fn loaded(&mut self) {
         self.progress.loaded();
         self.wait = None;
@@ -388,7 +402,13 @@ impl Recorder {
         }
         let previous_end = previous.end_ns;
         let debt = ns(started.saturating_duration_since(deadline));
-        let late = debt > previous.budget_ns;
+        // Work past the deadline is debt, but only time after both the
+        // deadline and the previous finish can be lost between pumps.
+        let gap = ns(started.saturating_duration_since(
+            deadline.max(self.epoch + Duration::from_nanos(previous_end)),
+        ));
+        self.between_pumps_ns += gap;
+        let late = gap > previous.budget_ns;
         for row in [
             self.recent.back_mut(),
             self.incidents.back_mut(),
@@ -400,6 +420,8 @@ impl Recorder {
         {
             if row.pump == self.pumps && row.next_start_debt_ns.is_none() {
                 row.next_start_debt_ns = Some(debt);
+                row.next_start_gap_ns = Some(gap);
+                row.carried_lag_ns = Some(debt - gap);
                 row.next_start_cause = late.then_some(StartCause::BetweenPumps);
             }
         }
@@ -502,6 +524,9 @@ impl Recorder {
                 .saturating_sub(guest_ns + drawing_wait_ns + sample.audio_lle_ns),
             worker_busy_ns: totals.worker_ns.saturating_sub(self.last_worker),
             new_blocks: totals.new_blocks.saturating_sub(start.totals.new_blocks),
+            rsp_image_ns: totals
+                .rsp_image_ns
+                .saturating_sub(start.totals.rsp_image_ns),
             native_image_ns: totals
                 .native_image_ns
                 .saturating_sub(start.totals.native_image_ns),
@@ -687,6 +712,7 @@ impl Recorder {
             "late_by_cause": counts,
             "progress": self.progress,
             "between_pumps": self.between_pumps,
+            "between_pumps_ns": self.between_pumps_ns,
             "gap_pumps": self.audio_observed.then_some(self.gap_pumps),
             "gap_slots": self.audio_observed.then_some(self.gap_slots),
             "dropped_slots": self.audio_observed.then_some(self.dropped_slots),

@@ -156,7 +156,9 @@ unsafe fn run_segment(
     let non_gfx_started =
         (!recognize_graphics_microcode && time_pump_stages()).then(std::time::Instant::now);
     let join_time = || RENDER_JOIN_WAIT_NS.get() + RENDER_JOIN_WAIT_RDP_DEADLINE_NS.get();
-    let joins_before = gfx_started.or(non_gfx_started).map(|_| join_time());
+    let before_segment = gfx_started
+        .or(non_gfx_started)
+        .map(|_| (join_time(), NATIVE_IMAGE_NS.get()));
     let mut rsp_execution_ns = 0u64;
     let mut raw_rdp_ns = 0u64;
 
@@ -192,7 +194,9 @@ unsafe fn run_segment(
     };
     let paced = pollable && task_addr.is_none() && audio_task;
     let finish_segment = |suspended, steps: u64, interpreter_ns, rdp_ns| {
-        let (Some(start), Some(before)) = (gfx_started.or(non_gfx_started), joins_before) else {
+        let (Some(start), Some((before, image_before))) =
+            (gfx_started.or(non_gfx_started), before_segment)
+        else {
             return;
         };
         // A dependency can join the previous DPC batch inside either exit.
@@ -206,7 +210,8 @@ unsafe fn run_segment(
         } else {
             SegmentKind::NonAudio
         };
-        note_rsp_segment(kind, suspended, elapsed, interpreter_ns, steps);
+        let image_ns = NATIVE_IMAGE_NS.get().saturating_sub(image_before);
+        note_rsp_segment(kind, suspended, elapsed, interpreter_ns, steps, image_ns);
         // Preserve the census's graphics/non-graphics split and count a
         // completed task only once, even when its time spans several pumps.
         if recognize_graphics_microcode {

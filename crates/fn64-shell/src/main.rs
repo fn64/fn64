@@ -4074,7 +4074,11 @@ mod game {
         ) {
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                if states.load(slot, thumbnail) {
+                if states.restore(
+                    crate::save_states::Restore::Slot(slot),
+                    thumbnail,
+                    &mut self.perf,
+                ) {
                     self.follow_loaded_timeline();
                 }
                 self.invalidate_present_cache();
@@ -4088,7 +4092,7 @@ mod game {
         fn undo_load(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                if states.undo_load(thumbnail) {
+                if states.restore(crate::save_states::Restore::Undo, thumbnail, &mut self.perf) {
                     self.follow_loaded_timeline();
                 }
                 self.invalidate_present_cache();
@@ -4103,7 +4107,7 @@ mod game {
         fn redo_load(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                if states.redo_load(thumbnail) {
+                if states.restore(crate::save_states::Restore::Redo, thumbnail, &mut self.perf) {
                     self.follow_loaded_timeline();
                 }
                 self.invalidate_present_cache();
@@ -4125,7 +4129,6 @@ mod game {
         /// here that paces or compares against them starts over.
         #[cfg(not(fn64_game_linked))]
         fn follow_loaded_timeline(&mut self) {
-            self.perf.loaded();
             self.emulated_wall_clock = None;
             self.boot_held_advance = None;
             self.last_swap_count = fn64_abi::vi_swap_count();

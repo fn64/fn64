@@ -398,15 +398,15 @@ fn perf_native_overlay_selection_and_revalidation_are_measured() {
     let mut booted = boot(Build::Native);
     booted.load_image();
     crate::record_pump_stages(true);
-    let before = crate::pump_totals().native_image_ns;
+    let before = crate::task_dispatch::IMAGE_CHECKS.get();
     let _ = booted.call(IMAGE_PC);
     assert_eq!(NATIVE_TURNS.get()[0], 1);
-    let selected = crate::pump_totals().native_image_ns;
+    let selected = crate::task_dispatch::IMAGE_CHECKS.get();
     assert!(selected > before);
     let intact = live_storage().to_vec();
     let (_, copy) = undeclared_copies()[0];
     copy(live_storage(), &intact);
-    assert!(crate::pump_totals().native_image_ns > selected);
+    assert!(crate::task_dispatch::IMAGE_CHECKS.get() > selected);
     crate::record_pump_stages(false);
 }
 

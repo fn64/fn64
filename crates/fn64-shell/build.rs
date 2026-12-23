@@ -81,7 +81,21 @@ pub fn build(cold: Option<ColdLookup>) {
         .flatten()
         {
             if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
-                println!("cargo:rerun-if-changed={path}");
+                let path = Path::new(&path);
+                if path.is_file() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                } else {
+                    // A packed branch has no loose ref yet. Watch both the
+                    // packed value and the directory where a commit creates it.
+                    if let Some(dir) = path.ancestors().find(|entry| entry.is_dir()) {
+                        println!("cargo:rerun-if-changed={}", dir.display());
+                    }
+                    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
+                        if Path::new(&packed).is_file() {
+                            println!("cargo:rerun-if-changed={packed}");
+                        }
+                    }
+                }
             }
         }
     }

@@ -711,8 +711,12 @@ fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_
     assert!(vi_edge < parked.deadline && parked.deadline < armed_at + 2 * VI_INTERVAL);
 
     let forbidden = forbid_blocking_join("VI edge before the deadline");
+    crate::record_pump_stages(true);
+    let before = crate::phase_timing().vi_present_calls;
     let advance = crate::advance_virtual_time(vi_edge);
     forbidden.disarm();
+    crate::record_pump_stages(false);
+    assert_eq!(crate::phase_timing().vi_present_calls, before + 1);
     assert_eq!(advance.vi_retrace_ticks(), 1, "the VI edge really fired");
     assert!(
         crate::task_dispatch::async_lle_render_pending(),
@@ -1308,6 +1312,30 @@ fn perf_join_inside_an_rsp_segment_is_charged_once() {
     join_prior_owner(true);
 }
 
+fn check_join_charge(rdram: &mut [u8], suspended: bool) {
+    crate::record_pump_stages(true);
+    crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(true);
+    crate::task_dispatch::set_before_blocking_render_join_hook(|| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    });
+    let before = crate::pump_totals();
+    let start = std::time::Instant::now();
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    let wall = start.elapsed().as_nanos() as u64;
+    let after = crate::pump_totals();
+    crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(false);
+    crate::record_pump_stages(false);
+    let joined = after.join_ns - before.join_ns;
+    let exit = |s: crate::SegmentExits| if suspended { s.suspended } else { s.terminal };
+    let first = exit(before.rsp.non_audio);
+    let last = exit(after.rsp.non_audio);
+    assert_eq!(last.segments, first.segments + 1);
+    let segment = last.wall_ns - first.wall_ns;
+    assert!(joined >= 30_000_000);
+    assert_eq!(after.nested_ns - before.nested_ns, segment + joined);
+    assert!(segment + joined <= wall);
+}
+
 fn join_prior_owner(measure: bool) {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
@@ -1350,26 +1378,9 @@ fn join_prior_owner(measure: bool) {
     });
     crate::pi::set_live_sp_pc(0);
     if measure {
-        crate::record_pump_stages(true);
-        crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(true);
-        crate::task_dispatch::set_before_blocking_render_join_hook(|| {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        });
-    }
-    let before = crate::pump_totals();
-    let start = std::time::Instant::now();
-    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
-    if measure {
-        let wall = start.elapsed().as_nanos() as u64;
-        let after = crate::pump_totals();
-        crate::task_dispatch::INSIDE_RUN_ONE_STEP.set(false);
-        crate::record_pump_stages(false);
-        let joined = after.join_ns - before.join_ns;
-        let segment = after.rsp.non_audio.terminal.wall_ns - before.rsp.non_audio.terminal.wall_ns;
-        assert!(joined >= 30_000_000);
-        assert!(segment > 0);
-        assert_eq!(after.nested_ns - before.nested_ns, segment + joined);
-        assert!(segment + joined <= wall);
+        check_join_charge(&mut rdram, false);
+    } else {
+        unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
     }
     gate.entered
         .recv_timeout(std::time::Duration::from_secs(30))
@@ -1596,6 +1607,15 @@ fn suspended_poll_with_prior_dp_end_submission_settles_once_and_cancels_cleanly_
 
 #[test]
 fn poll_resume_after_pre_suspend_gated_join_does_not_resurrect_dpc_tx_bits() {
+    join_then_suspend(false);
+}
+
+#[test]
+fn perf_join_before_rsp_suspension_is_charged_once() {
+    join_then_suspend(true);
+}
+
+fn join_then_suspend(measure: bool) {
     const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
         | fn64_runtime::DPC_STATUS_DMA_BUSY
         | fn64_runtime::DPC_STATUS_CMD_BUSY;
@@ -1631,7 +1651,11 @@ fn poll_resume_after_pre_suspend_gated_join_does_not_resurrect_dpc_tx_bits() {
         );
     });
     crate::pi::set_live_sp_pc(0);
-    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    if measure {
+        check_join_charge(&mut rdram, true);
+    } else {
+        unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    }
     assert!(!async_lle_render_pending());
     assert!(lle_poll_pending());
 
