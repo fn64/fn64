@@ -4,8 +4,9 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, NativeStatus, PortOccupant, SaveStates, StateSlot, ViewFilter,
+    InternalResolution, NativeStatus, PortOccupant, ViewFilter,
 };
+use super::save_cards::{draw_saves_tab, SaveCardsState};
 use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
 use super::widgets::{
     card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
@@ -19,6 +20,7 @@ const CHAT_MIN_HEIGHT: f32 = 96.0;
 pub(super) struct DrawerState {
     pub tab: DrawerTab,
     pub chat_input: String,
+    pub save_cards: SaveCardsState,
 }
 
 /// Draw into `rect` and report whether the push-to-talk button is held.
@@ -45,6 +47,7 @@ pub(super) fn draw_drawer(
         ui.spacing_mut().item_spacing.x = 10.0;
         for (value, label) in [
             (DrawerTab::Couch, "Couch"),
+            (DrawerTab::Saves, "Saves"),
             (DrawerTab::VisualsAndMods, "Visuals & Mods"),
             (DrawerTab::Export, "Export"),
         ] {
@@ -59,6 +62,17 @@ pub(super) fn draw_drawer(
 
     match state.tab {
         DrawerTab::Couch => draw_couch_tab(ui, snapshot, state, commands),
+        DrawerTab::Saves => {
+            scroll(ui, "fn64-drawer-saves", |ui| {
+                draw_saves_tab(
+                    ui,
+                    snapshot.save_states.as_ref(),
+                    &mut state.save_cards,
+                    commands,
+                );
+            });
+            false
+        }
         DrawerTab::VisualsAndMods => {
             scroll(ui, "fn64-drawer-visuals", |ui| {
                 draw_visuals_tab(ui, snapshot, hovering_file, commands);
@@ -142,9 +156,6 @@ fn draw_couch_tab(
                 );
                 ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
             });
-            if let Some(states) = &snapshot.save_states {
-                draw_save_states(ui, states, commands);
-            }
             ui.add_space(8.0);
             ui.label(
                 RichText::new("ROOM CHAT")
@@ -197,26 +208,6 @@ fn draw_couch_tab(
     }
     telemetry_pill(ui, snapshot);
     ptt_held
-}
-
-fn draw_save_states(ui: &mut Ui, states: &SaveStates<'_>, commands: &mut Vec<CouchCommand>) {
-    section(ui, "SAVE STATES");
-    let slots = StateSlot::ALL.map(|slot| (slot, slot.label()));
-    if let Some(slot) = segmented(ui, states.active, &slots) {
-        commands.push(CouchCommand::SelectStateSlot(slot));
-    }
-    let saved = states.saved[states.active.index()];
-    ui.horizontal_wrapped(|ui| {
-        if primary_button(ui, "Save").on_hover_text("F5").clicked() {
-            commands.push(CouchCommand::SaveState(states.active));
-        }
-        let load = ui.add_enabled(saved.is_some(), egui::Button::new("Load"));
-        if load.on_hover_text("F9").clicked() {
-            commands.push(CouchCommand::LoadState(states.active));
-        }
-        let caption = saved.unwrap_or("Empty");
-        ui.label(RichText::new(caption).small().color(TEXT_MUTED));
-    });
 }
 
 fn telemetry_pill(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {

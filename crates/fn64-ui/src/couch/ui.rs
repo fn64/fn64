@@ -110,6 +110,11 @@ impl CouchUi {
         self.drawer_open
     }
 
+    /// Number of save-card / live-preview thumbnail textures uploaded so far.
+    pub fn thumbnail_uploads(&self) -> u64 {
+        self.drawer.save_cards.texture_uploads()
+    }
+
     /// Focus the shelf on the game with this id; `false` if it is not listed.
     pub fn select_game(&mut self, id: &str) -> bool {
         let Some(index) = self.game_ids.iter().position(|known| known == id) else {
@@ -220,25 +225,31 @@ impl CouchUi {
         let focused = self.context().memory(|memory| memory.focused()).is_some();
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
-                let step = if event == GamepadNavEvent::NextTab {
-                    1
-                } else {
-                    2
-                };
                 self.release_focus();
                 match self.view {
                     View::Home => {
                         const TABS: [HomeTab; 3] =
                             [HomeTab::Library, HomeTab::Multiplayer, HomeTab::AddRom];
+                        let step = if event == GamepadNavEvent::NextTab {
+                            1
+                        } else {
+                            TABS.len() - 1
+                        };
                         let at = TABS.iter().position(|&t| t == self.home.tab).unwrap_or(0);
                         self.home.tab = TABS[(at + step) % TABS.len()];
                     }
                     View::Game => {
-                        const TABS: [DrawerTab; 3] = [
+                        const TABS: [DrawerTab; 4] = [
                             DrawerTab::Couch,
+                            DrawerTab::Saves,
                             DrawerTab::VisualsAndMods,
                             DrawerTab::Export,
                         ];
+                        let step = if event == GamepadNavEvent::NextTab {
+                            1
+                        } else {
+                            TABS.len() - 1
+                        };
                         let at = TABS.iter().position(|&t| t == self.drawer.tab).unwrap_or(0);
                         self.drawer.tab = TABS[(at + step) % TABS.len()];
                     }

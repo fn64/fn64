@@ -106,6 +106,7 @@ pub enum HomeTab {
 pub enum DrawerTab {
     #[default]
     Couch,
+    Saves,
     VisualsAndMods,
     Export,
 }
@@ -211,13 +212,9 @@ impl StateSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SaveStates<'a> {
-    /// The slot the quick keys and the drawer's buttons act on.
-    pub active: StateSlot,
-    /// When each slot was saved, ready to show; `None` for an empty slot.
-    pub saved: [Option<&'a str>; 4],
-}
+pub use super::save_model::{
+    SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage, UndoBanner,
+};
 
 /// A short message over the game. The host decides how long it stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +297,7 @@ pub enum CouchCommand {
     SelectStateSlot(StateSlot),
     SaveState(StateSlot),
     LoadState(StateSlot),
+    UndoLoad,
     ExportStandaloneApp,
     /// Recompute the game viewport.
     SetDrawerOpen(bool),

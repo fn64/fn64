@@ -4,12 +4,20 @@
 //! header that refuses another game, another format or a damaged file before
 //! any of it is decoded, and waits for an instant the session can be saved at.
 
+mod meta;
+mod undo;
+
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
+pub use meta::{
+    decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta, SlotThumbnail,
+    MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+pub use undo::{UndoEntry, UndoLoadError, UndoRing, UNDO_RING_CAPACITY};
 
 const MAGIC: [u8; 8] = *b"fn64stat";
 /// Far above any real payload; bounds what a crafted file can make us inflate.
@@ -77,8 +85,16 @@ pub fn encode_file(rom_sha256: [u8; 32], payload: &[u8]) -> Vec<u8> {
 }
 
 /// The captured session inside `file`, if it is an intact state of this ROM.
+/// Accepts both legacy `fn64stat` files and metadata-bearing `fn64sta2` files.
 pub fn decode_file(rom_sha256: [u8; 32], file: &[u8]) -> Result<Vec<u8>, StateFileError> {
-    let rest = file.strip_prefix(&MAGIC).ok_or(StateFileError::NotAState)?;
+    let (_, payload) = decode_file_with_meta(rom_sha256, file)?;
+    Ok(payload)
+}
+
+pub(super) fn decode_v1_payload(
+    rom_sha256: [u8; 32],
+    rest: &[u8],
+) -> Result<Vec<u8>, StateFileError> {
     let (version, rest) = rest.split_first_chunk().ok_or(StateFileError::Damaged)?;
     let found = u32::from_le_bytes(*version);
     if found != FORMAT_VERSION {
@@ -94,9 +110,12 @@ pub fn decode_file(rom_sha256: [u8; 32], file: &[u8]) -> Result<Vec<u8>, StateFi
     }
     let mut payload = Vec::new();
     flate2::read::ZlibDecoder::new(compressed)
-        .take(MAX_PAYLOAD_BYTES)
+        .take(MAX_PAYLOAD_BYTES + 1)
         .read_to_end(&mut payload)
         .map_err(|_| StateFileError::Damaged)?;
+    if payload.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err(StateFileError::Damaged);
+    }
     Ok(payload)
 }
 
@@ -133,9 +152,39 @@ impl StateSlots {
         self.directory.join(format!("slot-{}.fn64state", slot.number()))
     }
 
+    pub fn undo_dir(&self) -> PathBuf {
+        self.directory.join("undo")
+    }
+
+    pub fn rom_sha256(&self) -> [u8; 32] {
+        self.rom_sha256
+    }
+
     /// When each slot was last saved; `None` for an empty one.
     pub fn saved_at(&self) -> [Option<SystemTime>; 4] {
         StateSlot::ALL.map(|slot| std::fs::metadata(self.path(slot)).ok()?.modified().ok())
+    }
+
+    /// Read card metadata for every slot without decompressing any session
+    /// payload. A file that exists on disk but fails header validation still
+    /// yields `Some` with its filesystem timestamp so the card stays visible
+    /// and a load attempt reports the real typed error.
+    pub fn slot_metas(&self) -> [Option<SlotMeta>; 4] {
+        StateSlot::ALL.map(|slot| match self.read_meta(slot) {
+            Ok(meta) => Some(meta),
+            Err(StateFileError::Empty) => None,
+            Err(_) => {
+                let saved_at_unix_ms = std::fs::metadata(self.path(slot))
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(meta::system_time_to_unix_ms);
+                Some(SlotMeta { saved_at_unix_ms, play_time_secs: None, thumbnail: None })
+            }
+        })
+    }
+
+    pub fn read_meta(&self, slot: StateSlot) -> Result<SlotMeta, StateFileError> {
+        read_file_meta(self.rom_sha256, &self.path(slot))
     }
 
     pub fn write(&self, slot: StateSlot, payload: &[u8]) -> Result<(), StateFileError> {
@@ -143,7 +192,22 @@ impl StateSlots {
         Ok(write_atomically(&self.path(slot), &file)?)
     }
 
+    pub fn write_with_meta(
+        &self,
+        slot: StateSlot,
+        meta: &SlotMeta,
+        payload: &[u8],
+    ) -> Result<(), StateFileError> {
+        let file = encode_file_with_meta(self.rom_sha256, meta, payload);
+        Ok(write_atomically(&self.path(slot), &file)?)
+    }
+
     pub fn read(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
+        let (_, payload) = self.read_with_meta(slot)?;
+        Ok(payload)
+    }
+
+    pub fn read_with_meta(&self, slot: StateSlot) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
         let file = std::fs::File::open(self.path(slot)).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => StateFileError::Empty,
             _ => error.into(),
@@ -153,7 +217,7 @@ impl StateSlots {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(StateFileError::Damaged);
         }
-        decode_file(self.rom_sha256, &bytes)
+        decode_file_with_meta(self.rom_sha256, &bytes)
     }
 }
 

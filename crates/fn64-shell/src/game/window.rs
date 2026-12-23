@@ -516,6 +516,9 @@ impl WindowApp {
             return;
         };
         let overlay_open_before = self.overlay.open;
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.sample_live_preview(seq);
+        }
         self.run_dock(event_loop);
         if event_loop.exiting() {
             return;
@@ -712,6 +715,26 @@ impl WindowApp {
         }
     }
 
+    fn capture_save_thumbnail(&self) -> Option<crate::save_preview::Thumbnail> {
+        self.staged_seq?;
+        self.presenter.as_ref()?.capture_thumbnail()
+    }
+
+    fn dispatch_save_state(&mut self, slot: StateSlot) {
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::SaveState { slot, thumbnail });
+    }
+
+    fn dispatch_load_state(&mut self, slot: StateSlot) {
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::LoadState { slot, thumbnail });
+    }
+
+    fn dispatch_undo_load(&mut self) {
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::UndoLoad { thumbnail });
+    }
+
     fn apply_couch_command(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
         match command {
             CouchCommand::RomDropped(path) => {
@@ -782,8 +805,9 @@ impl WindowApp {
                 self.couch_note("This build is linked to one engine.");
             }
             CouchCommand::SelectStateSlot(slot) => self.state_slot = slot,
-            CouchCommand::SaveState(slot) => self.send(EmuCommand::SaveState(slot)),
-            CouchCommand::LoadState(slot) => self.send(EmuCommand::LoadState(slot)),
+            CouchCommand::SaveState(slot) => self.dispatch_save_state(slot),
+            CouchCommand::LoadState(slot) => self.dispatch_load_state(slot),
+            CouchCommand::UndoLoad => self.dispatch_undo_load(),
             CouchCommand::ExportStandaloneApp => {
                 self.couch_note("Standalone export is not available yet.");
             }
@@ -1174,10 +1198,10 @@ impl WindowApp {
         {
             if pressed {
                 let slot = self.state_slot;
-                self.send(match code {
-                    KeyCode::F5 => EmuCommand::SaveState(slot),
-                    _ => EmuCommand::LoadState(slot),
-                });
+                match code {
+                    KeyCode::F5 => self.dispatch_save_state(slot),
+                    _ => self.dispatch_load_state(slot),
+                }
             }
             return;
         }

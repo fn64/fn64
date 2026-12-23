@@ -1,0 +1,599 @@
+use egui::Pos2;
+use fn64_ui::couch::{
+    CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStates,
+    SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner,
+    THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
+};
+use fn64_ui::GamepadNavEvent;
+
+/// Tall enough that the live preview, undo banner, and all four 160x120 slot
+/// cards sit inside the drawer's scroll viewport without clipping.
+const WINDOW: (u32, u32) = (1600, 1200);
+const THUMB_BYTES: usize = (THUMBNAIL_WIDTH as usize) * (THUMBNAIL_HEIGHT as usize) * 4;
+
+fn thumb(id: u64, rgba: &[u8; THUMB_BYTES]) -> ThumbnailImage<'_> {
+    ThumbnailImage {
+        id,
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        rgba,
+    }
+}
+
+fn game_with_saves(save_states: Option<SaveStates<'_>>) -> GameSnapshot<'_> {
+    GameSnapshot {
+        fps: Some(60.0),
+        save_states,
+        ..GameSnapshot::default()
+    }
+}
+
+fn run_single_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
+    let mut frame = ui.run_game(WINDOW, 1.0, snapshot);
+    frame.full_output.textures_delta.clear();
+    frame
+}
+
+/// Two frames: egui settles widget sizing on the first pass.
+fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
+    let first = run_single_frame(ui, snapshot);
+    let mut frame = run_single_frame(ui, snapshot);
+    frame.commands.splice(0..0, first.commands);
+    frame
+}
+
+fn visit_text_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::epaint::TextShape)) {
+    match shape {
+        egui::Shape::Text(text) => f(text),
+        egui::Shape::Vec(shapes) => {
+            for inner in shapes {
+                visit_text_shapes(inner, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn labels_matching(frame: &CouchFrame, expected: &str) -> Vec<Pos2> {
+    let mut matches = Vec::new();
+    for clipped in &frame.full_output.shapes {
+        visit_text_shapes(&clipped.shape, &mut |shape| {
+            if shape.galley.text() == expected {
+                let center = shape.visual_bounding_rect().center();
+                if clipped.clip_rect.contains(center) {
+                    matches.push(center);
+                }
+            }
+        });
+    }
+    matches
+}
+
+fn label(frame: &CouchFrame, text: &str) -> Option<Pos2> {
+    labels_matching(frame, text).into_iter().next()
+}
+
+fn any_label_starts_with(frame: &CouchFrame, prefix: &str) -> bool {
+    let mut found = false;
+    for clipped in &frame.full_output.shapes {
+        visit_text_shapes(&clipped.shape, &mut |shape| {
+            if shape.galley.text().starts_with(prefix) {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn slot_action_pos(frame: &CouchFrame, slot: StateSlot, action: &str) -> Pos2 {
+    let header = format!("Slot {}", slot.label());
+    let top_y = label(frame, &header)
+        .unwrap_or_else(|| panic!("missing header {header:?}"))
+        .y;
+    let bottom_y = StateSlot::ALL
+        .get(slot.index() + 1)
+        .and_then(|next| label(frame, &format!("Slot {}", next.label())))
+        .map_or(f32::INFINITY, |pos| pos.y);
+    labels_matching(frame, action)
+        .into_iter()
+        .find(|pos| pos.y > top_y && pos.y < bottom_y)
+        .unwrap_or_else(|| panic!("missing action {action:?} for {slot:?}"))
+}
+
+fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn click_pos(ui: &mut CouchUi, pos: Pos2) {
+    ui.push_event(egui::Event::PointerMoved(pos));
+    ui.push_event(pointer_button(pos, true));
+    ui.push_event(pointer_button(pos, false));
+}
+
+fn click(ui: &mut CouchUi, frame: &CouchFrame, text: &str) {
+    let pos = label(frame, text).unwrap_or_else(|| panic!("no label {text:?}"));
+    click_pos(ui, pos);
+}
+
+fn click_slot_action(ui: &mut CouchUi, frame: &CouchFrame, slot: StateSlot, action: &str) {
+    let pos = slot_action_pos(frame, slot, action);
+    click_pos(ui, pos);
+}
+
+#[test]
+fn empty_card_renders_placeholder_saves_and_disables_load() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [SlotCardState::Empty; 4],
+        ..SaveStates::default()
+    }));
+
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "Empty").is_some());
+
+    for slot in [StateSlot::One, StateSlot::Two] {
+        click_slot_action(&mut ui, &frame, slot, "Save");
+        assert_eq!(
+            game_frame(&mut ui, &snapshot).commands,
+            [CouchCommand::SaveState(slot)]
+        );
+
+        click_slot_action(&mut ui, &frame, slot, "Load");
+        assert!(
+            game_frame(&mut ui, &snapshot).commands.is_empty(),
+            "Load on an empty slot ({slot:?}) must stay disabled"
+        );
+    }
+}
+
+#[test]
+fn filled_card_with_thumbnail_renders_metadata_hover_tooltip_and_save_load() {
+    let mut ui = CouchUi::new();
+    ui.context()
+        .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    ui.select_drawer_tab(DrawerTab::Saves);
+
+    let pixels = [0x42_u8; THUMB_BYTES];
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::Two,
+        cards: [
+            SlotCardState::Empty,
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(7, &pixels)),
+                relative_time: "4 min ago",
+                absolute_time: "2026-12-23 14:42:19 UTC",
+                play_time: Some("14m 05s"),
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "4 min ago").is_some());
+    assert!(label(&frame, "Play 14m 05s").is_some());
+    assert!(
+        label(&frame, "No preview").is_none(),
+        "a valid 160x120 thumbnail must paint the image rather than the placeholder"
+    );
+    assert!(
+        label(&frame, "2026-12-23 14:42:19 UTC").is_none(),
+        "absolute timestamp only appears when hovering relative_time"
+    );
+
+    let rel_pos = label(&frame, "4 min ago").expect("relative_time label");
+    ui.push_event(egui::Event::PointerMoved(rel_pos));
+    let hovered = game_frame(&mut ui, &snapshot);
+    assert!(
+        label(&hovered, "2026-12-23 14:42:19 UTC").is_some(),
+        "hovering relative_time must show absolute_time tooltip"
+    );
+
+    click_slot_action(&mut ui, &frame, StateSlot::Two, "Save");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SaveState(StateSlot::Two)]
+    );
+
+    click_slot_action(&mut ui, &frame, StateSlot::Two, "Load");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::LoadState(StateSlot::Two)]
+    );
+}
+
+#[test]
+fn legacy_filled_card_without_thumbnail_or_play_time_renders_no_preview_and_actions() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "Yesterday",
+                absolute_time: "2026-12-22 20:15:00 UTC",
+                play_time: None,
+            },
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "No preview").is_some());
+    assert!(label(&frame, "Yesterday").is_some());
+    assert!(!any_label_starts_with(&frame, "Play "));
+
+    click_slot_action(&mut ui, &frame, StateSlot::Three, "Save");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SaveState(StateSlot::Three)]
+    );
+
+    click_slot_action(&mut ui, &frame, StateSlot::Three, "Load");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::LoadState(StateSlot::Three)]
+    );
+}
+
+#[test]
+fn loading_card_renders_status_and_disables_save_and_load() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::Four,
+        cards: [
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Loading {
+                thumbnail: None,
+                status: "Loading…",
+            },
+        ],
+        ..SaveStates::default()
+    }));
+
+    let frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "Loading…").is_some());
+
+    click_slot_action(&mut ui, &frame, StateSlot::Four, "Save");
+    assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
+
+    click_slot_action(&mut ui, &frame, StateSlot::Four, "Load");
+    assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
+}
+
+#[test]
+fn unavailable_card_lane_and_none_render_exact_reasons_without_commands() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+
+    let card_reason = "Snapshot schema version unsupported.";
+    let per_card = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [
+            SlotCardState::Unavailable {
+                reason: card_reason,
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &per_card);
+    assert!(label(&frame, "Unavailable").is_some());
+    assert!(label(&frame, card_reason).is_some());
+    click_slot_action(&mut ui, &frame, StateSlot::One, "Save");
+    assert!(game_frame(&mut ui, &per_card).commands.is_empty());
+    click_slot_action(&mut ui, &frame, StateSlot::One, "Load");
+    assert!(game_frame(&mut ui, &per_card).commands.is_empty());
+
+    let lane_reason = "Lockstep session forbids local state snapshots.";
+    let per_lane = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Unavailable {
+            reason: lane_reason,
+        },
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &per_lane);
+    assert!(label(&frame, "Save states unavailable").is_some());
+    assert!(label(&frame, lane_reason).is_some());
+    assert!(label(&frame, "SAVE SLOTS").is_none());
+    assert!(label(&frame, "Save").is_none());
+    assert!(label(&frame, "Load").is_none());
+    assert!(frame.commands.is_empty());
+
+    let default_reason = "Save states are not available in this session.";
+    let none_snapshot = game_with_saves(None);
+    let frame = game_frame(&mut ui, &none_snapshot);
+    assert!(label(&frame, "Save states unavailable").is_some());
+    assert!(label(&frame, default_reason).is_some());
+    assert!(label(&frame, "SAVE SLOTS").is_none());
+    assert!(label(&frame, "Save").is_none());
+    assert!(label(&frame, "Load").is_none());
+    assert!(frame.commands.is_empty());
+}
+
+#[test]
+fn closed_drawer_does_zero_uploads_and_open_saves_tab_caches_thumbnails_by_id() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.set_drawer_open(false);
+
+    let live_rgba = [0x11_u8; THUMB_BYTES];
+    let slot_rgba = [
+        [0x22_u8; THUMB_BYTES],
+        [0x33_u8; THUMB_BYTES],
+        [0x44_u8; THUMB_BYTES],
+        [0x55_u8; THUMB_BYTES],
+    ];
+    let build_cards = || {
+        [
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(1, &slot_rgba[0])),
+                relative_time: "1 min ago",
+                absolute_time: "2026-12-23 14:41:00 UTC",
+                play_time: Some("05m 00s"),
+            },
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(2, &slot_rgba[1])),
+                relative_time: "2 min ago",
+                absolute_time: "2026-12-23 14:40:00 UTC",
+                play_time: Some("04m 00s"),
+            },
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(3, &slot_rgba[2])),
+                relative_time: "3 min ago",
+                absolute_time: "2026-12-23 14:39:00 UTC",
+                play_time: Some("03m 00s"),
+            },
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(4, &slot_rgba[3])),
+                relative_time: "4 min ago",
+                absolute_time: "2026-12-23 14:38:00 UTC",
+                play_time: Some("02m 00s"),
+            },
+        ]
+    };
+
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        live_preview: Some(thumb(100, &live_rgba)),
+        live_play_time: Some("09m 30s"),
+        cards: build_cards(),
+        ..SaveStates::default()
+    }));
+
+    for step in 0..5 {
+        let frame = run_single_frame(&mut ui, &snapshot);
+        if step == 0 {
+            assert_eq!(frame.commands, [CouchCommand::SetDrawerOpen(false)]);
+        } else {
+            assert!(frame.commands.is_empty());
+        }
+        assert!(
+            frame.full_output.shapes.is_empty(),
+            "closed drawer must not paint drawer widgets"
+        );
+        assert_eq!(ui.thumbnail_uploads(), 0);
+    }
+
+    ui.set_drawer_open(true);
+    let opened = run_single_frame(&mut ui, &snapshot);
+    assert_eq!(opened.commands, [CouchCommand::SetDrawerOpen(true)]);
+    assert_eq!(ui.thumbnail_uploads(), 5);
+    assert!(label(&opened, "NOW").is_some());
+    assert!(label(&opened, "09m 30s").is_some());
+
+    for _ in 0..5 {
+        let frame = run_single_frame(&mut ui, &snapshot);
+        assert!(frame.commands.is_empty());
+        assert_eq!(ui.thumbnail_uploads(), 5);
+    }
+
+    let updated_live = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        live_preview: Some(thumb(101, &live_rgba)),
+        live_play_time: Some("09m 31s"),
+        cards: build_cards(),
+        ..SaveStates::default()
+    }));
+
+    run_single_frame(&mut ui, &updated_live);
+    assert_eq!(ui.thumbnail_uploads(), 6);
+
+    run_single_frame(&mut ui, &updated_live);
+    assert_eq!(ui.thumbnail_uploads(), 6);
+}
+
+#[test]
+fn live_now_placeholder_other_tabs_and_malformed_thumbnails_do_not_upload() {
+    let mut ui = CouchUi::new();
+    let pixels = [0x77_u8; THUMB_BYTES];
+    let bad_short = [0x77_u8; 16];
+
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::Two,
+        live_preview: None,
+        cards: [
+            SlotCardState::Filled {
+                thumbnail: Some(ThumbnailImage {
+                    id: 900,
+                    width: THUMBNAIL_WIDTH,
+                    height: THUMBNAIL_HEIGHT,
+                    rgba: &bad_short,
+                }),
+                relative_time: "just now",
+                absolute_time: "2026-12-23 14:50:00 UTC",
+                play_time: None,
+            },
+            SlotCardState::Filled {
+                thumbnail: Some(ThumbnailImage {
+                    id: 901,
+                    width: 0,
+                    height: THUMBNAIL_HEIGHT,
+                    rgba: &[],
+                }),
+                relative_time: "5 min ago",
+                absolute_time: "2026-12-23 14:45:00 UTC",
+                play_time: None,
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+
+    // While open on Couch tab, Saves thumbnails are untouched.
+    let couch_with_live = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        live_preview: Some(thumb(500, &pixels)),
+        ..SaveStates::default()
+    }));
+    game_frame(&mut ui, &couch_with_live);
+    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+    assert_eq!(ui.thumbnail_uploads(), 0);
+
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let frame = game_frame(&mut ui, &snapshot);
+    assert_eq!(
+        ui.thumbnail_uploads(),
+        0,
+        "missing live_preview and malformed thumbnails must perform zero uploads"
+    );
+    assert!(label(&frame, "Waiting for frame…").is_some());
+    assert!(label(&frame, "Active: Slot 2").is_some());
+    assert_eq!(labels_matching(&frame, "No preview").len(), 2);
+}
+
+#[test]
+fn undo_load_banner_emits_undo_disables_while_busy_and_hides_when_none() {
+    let mut ui = CouchUi::new();
+    ui.context()
+        .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    ui.select_drawer_tab(DrawerTab::Saves);
+
+    let ready = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        undo_banner: Some(UndoBanner {
+            label: "Loaded slot 2",
+            busy: false,
+        }),
+        undo_depth: 1,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &ready);
+    assert!(label(&frame, "Loaded slot 2 ·").is_some());
+    assert!(label(&frame, "Undo").is_some());
+    assert!(label(&frame, "Undoing…").is_none());
+
+    let undo_pos = label(&frame, "Undo").expect("Undo button");
+    ui.push_event(egui::Event::PointerMoved(undo_pos));
+    let hovered = game_frame(&mut ui, &ready);
+    assert!(
+        label(&hovered, "Restore previous state (1 snapshot in undo ring)").is_some()
+    );
+
+    click(&mut ui, &frame, "Undo");
+    assert_eq!(
+        game_frame(&mut ui, &ready).commands,
+        [CouchCommand::UndoLoad]
+    );
+
+    let busy = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        undo_banner: Some(UndoBanner {
+            label: "Loaded slot 2",
+            busy: true,
+        }),
+        undo_depth: 2,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &busy);
+    assert!(label(&frame, "Loaded slot 2 ·").is_some());
+    assert!(label(&frame, "Undoing…").is_some());
+    assert!(label(&frame, "Undo").is_none());
+    click(&mut ui, &frame, "Undoing…");
+    assert!(game_frame(&mut ui, &busy).commands.is_empty());
+
+    let cleared = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        undo_banner: None,
+        undo_depth: 0,
+        ..SaveStates::default()
+    }));
+    let frame = game_frame(&mut ui, &cleared);
+    assert!(label(&frame, "Loaded slot 2 ·").is_none());
+    assert!(label(&frame, "Undo").is_none());
+    assert!(label(&frame, "Undoing…").is_none());
+}
+
+#[test]
+fn clicking_slot_header_selects_inactive_slot_and_gamepad_cycles_all_drawer_tabs() {
+    let mut ui = CouchUi::new();
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        ..SaveStates::default()
+    }));
+
+    // Enter game view on the default Couch tab first.
+    game_frame(&mut ui, &snapshot);
+    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+
+    for expected in [
+        DrawerTab::Saves,
+        DrawerTab::VisualsAndMods,
+        DrawerTab::Export,
+        DrawerTab::Couch,
+    ] {
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.drawer_tab(), expected);
+    }
+
+    for expected in [
+        DrawerTab::Export,
+        DrawerTab::VisualsAndMods,
+        DrawerTab::Saves,
+        DrawerTab::Couch,
+    ] {
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
+        assert_eq!(ui.drawer_tab(), expected);
+    }
+
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let frame = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &frame, "Slot 1");
+    assert!(
+        game_frame(&mut ui, &snapshot).commands.is_empty(),
+        "clicking the already-active slot header does not re-emit SelectStateSlot"
+    );
+
+    click(&mut ui, &frame, "Slot 3");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SelectStateSlot(StateSlot::Three)]
+    );
+}

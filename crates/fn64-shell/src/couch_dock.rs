@@ -2,16 +2,19 @@
 //! renders. [`Presenter`](crate::present::Presenter) owns one so every path
 //! that presents the game boxes the frame and paints the drawer alike.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant, SystemTime};
 
 use fn64_ui::couch::{
-    compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, EngineMode, GameAspect,
-    GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, SaveStates,
-    StateSlot, Toast, ViewFilter, ViewportRect, VisualsState,
+    compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
+    GameAspect, GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, SaveStates,
+    SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter, ViewportRect,
+    VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
-use crate::save_states::{age, Notice, SaveStateBoard};
+use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
+use crate::save_states::{age, BoardAvailability, Notice, SaveStateBoard};
 use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
 
 const CHAT_HISTORY: usize = 100;
@@ -50,6 +53,7 @@ pub struct CouchDock {
     frames_since: Instant,
     fps: Option<f32>,
     toast: Option<(Notice, Instant)>,
+    preview: PreviewSampler,
 }
 
 impl CouchDock {
@@ -65,6 +69,7 @@ impl CouchDock {
             frames_since: Instant::now(),
             fps: None,
             toast: None,
+            preview: PreviewSampler::default(),
         };
         dock.note("Chat is local to this screen: online rooms are not available yet.");
         dock
@@ -82,6 +87,38 @@ impl CouchDock {
 
     pub fn visible(&self) -> bool {
         !self.suspended && self.ui.drawer_open()
+    }
+
+    /// True only while the drawer is open and showing the Saves tab.
+    pub fn wants_live_preview(&self) -> bool {
+        self.visible() && self.ui.drawer_tab() == DrawerTab::Saves
+    }
+
+    /// Sample the live "now" preview if the drawer is open on the Saves tab and
+    /// the 2 Hz rate limit allows it. Closed drawer => zero thumbnail work.
+    pub fn sample_preview<'a>(
+        &mut self,
+        now: Instant,
+        frame_seq: u64,
+        capture: impl FnOnce() -> Option<(u32, u32, Cow<'a, [u8]>)>,
+    ) -> bool {
+        self.preview
+            .maybe_sample(self.wants_live_preview(), now, frame_seq, capture)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_sample_count(&self) -> u64 {
+        self.preview.sample_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_drawer_tab(&mut self, tab: DrawerTab) {
+        self.ui.select_drawer_tab(tab);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_drawer_open(&mut self, open: bool) {
+        self.ui.set_drawer_open(open);
     }
 
     /// The box the game is fitted into beside the drawer; `None` leaves the
@@ -163,11 +200,61 @@ impl CouchDock {
             since.elapsed() < time
         });
         let now = SystemTime::now();
-        let ages = host.save_states.saved_at().map(|at| at.map(|at| age(at, now)));
+        let board = host.save_states.snapshot();
+        let card_text: [Option<(String, String, Option<String>)>; 4] =
+            board.slots.each_ref().map(|slot| {
+                slot.as_ref().map(|info| {
+                    (
+                        age(info.saved_at, now),
+                        format_absolute_utc(info.saved_at),
+                        info.play_time_secs.map(format_play_time),
+                    )
+                })
+            });
+        let live_play_time = board.live_play_time_secs.map(format_play_time);
+        let cards = StateSlot::ALL.map(|slot| {
+            let idx = slot.index();
+            let thumb = board.slots[idx]
+                .as_ref()
+                .and_then(|s| s.thumbnail.as_ref())
+                .map(Thumbnail::as_ui);
+            if let Some((pending_slot, op)) = board.pending_slot {
+                if pending_slot == slot {
+                    return SlotCardState::Loading {
+                        thumbnail: thumb,
+                        status: op.status_label(),
+                    };
+                }
+            }
+            match (&board.slots[idx], &card_text[idx]) {
+                (Some(_), Some((rel, abs, play_time))) => SlotCardState::Filled {
+                    thumbnail: thumb,
+                    relative_time: rel.as_str(),
+                    absolute_time: abs.as_str(),
+                    play_time: play_time.as_deref(),
+                },
+                _ => SlotCardState::Empty,
+            }
+        });
+        let availability = match &board.availability {
+            BoardAvailability::Available => SaveStatesAvailability::Available,
+            BoardAvailability::Unavailable(reason) => SaveStatesAvailability::Unavailable {
+                reason: reason.as_str(),
+            },
+        };
+        let undo_banner = board.undo_banner.as_ref().map(|b| UndoBanner {
+            label: b.label.as_str(),
+            busy: b.busy,
+        });
         let snapshot = GameSnapshot {
-            save_states: host.save_states.available().then(|| SaveStates {
+            save_states: Some(SaveStates {
+                availability,
                 active: host.state_slot,
-                saved: ages.each_ref().map(Option::as_deref),
+                live_preview: self.preview.current().map(Thumbnail::as_ui),
+                live_play_time: live_play_time.as_deref(),
+                cards,
+                undo_banner,
+                undo_depth: board.undo_depth,
             }),
             toast: self.toast.as_ref().map(|(notice, _)| Toast {
                 text: &notice.text,
@@ -291,6 +378,230 @@ mod tests {
         ] {
             apply_filter(&mut video, filter);
             assert_eq!(visuals(&video).filter, filter);
+        }
+    }
+
+    #[test]
+    fn closed_drawer_does_zero_preview_work_and_open_saves_tab_caps_at_2_hz() {
+        let mut dock = CouchDock::new();
+        let frame = vec![0x90; 4 * 4 * 4];
+        let start = Instant::now();
+        let mut capture_calls = 0u64;
+
+        // Drawer open on default Couch tab -> Saves tab is not visible -> 0 work.
+        assert!(!dock.wants_live_preview());
+        for seq in 1..=30u64 {
+            assert!(!dock.sample_preview(start + Duration::from_millis(seq * 16), seq, || {
+                capture_calls += 1;
+                Some((4, 4, Cow::Borrowed(&frame)))
+            }));
+        }
+        assert_eq!(capture_calls, 0);
+        assert_eq!(dock.preview_sample_count(), 0);
+
+        // Select Saves tab, then close drawer -> strictly 0 work.
+        dock.select_drawer_tab(DrawerTab::Saves);
+        dock.set_drawer_open(false);
+        assert!(!dock.wants_live_preview());
+        for seq in 31..=120u64 {
+            assert!(!dock.sample_preview(start + Duration::from_millis(seq * 16), seq, || {
+                capture_calls += 1;
+                Some((4, 4, Cow::Borrowed(&frame)))
+            }));
+        }
+        assert_eq!(capture_calls, 0);
+        assert_eq!(dock.preview_sample_count(), 0);
+
+        // Reopen drawer on Saves tab -> samples at most 2 Hz.
+        dock.set_drawer_open(true);
+        assert!(dock.wants_live_preview());
+        for i in 0..90u64 {
+            let t = start + Duration::from_secs(10) + Duration::from_millis(i * 16);
+            dock.sample_preview(t, 200 + i, || {
+                capture_calls += 1;
+                Some((4, 4, Cow::Borrowed(&frame)))
+            });
+        }
+        // 90 * 16ms = 1424ms -> t=0, 500ms, 1000ms => 3 samples.
+        assert_eq!(capture_calls, 3);
+        assert_eq!(dock.preview_sample_count(), 3);
+
+        // Suspending the drawer (settings overlay open) stops preview work too.
+        dock.set_suspended(true);
+        assert!(!dock.wants_live_preview());
+        assert!(!dock.sample_preview(start + Duration::from_secs(20), 999, || {
+            capture_calls += 1;
+            Some((4, 4, Cow::Borrowed(&frame)))
+        }));
+        assert_eq!(capture_calls, 3);
+    }
+
+    fn synthetic_scene_thumb(hue: u8) -> Thumbnail {
+        let mut rgba = vec![0u8; crate::save_preview::THUMBNAIL_RGBA_LEN];
+        for y in 0..crate::save_preview::THUMBNAIL_HEIGHT {
+            for x in 0..crate::save_preview::THUMBNAIL_WIDTH {
+                let idx = ((y * crate::save_preview::THUMBNAIL_WIDTH + x) * 4) as usize;
+                let sky = y < 68;
+                let (r, g, b) = if sky {
+                    (
+                        hue.wrapping_add((x / 3) as u8),
+                        (40 + y * 2).min(220) as u8,
+                        (120 + y).min(240) as u8,
+                    )
+                } else {
+                    let stripe = ((x / 12 + y / 12) % 2) as u8 * 24;
+                    (
+                        34u8.saturating_add(stripe),
+                        (100u8.saturating_add(hue / 3)).saturating_add(stripe),
+                        48u8.saturating_add(stripe),
+                    )
+                };
+                rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Thumbnail::from_rgba(rgba).expect("valid 160x120 thumbnail")
+    }
+
+    /// Headless wgpu render of the Couch Drawer's Saves tab. Set
+    /// `SAVE_CARDS_PNG_OUT=/path/to/out.png` to write the rendered image for
+    /// visual inspection.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_saves_drawer_to_png() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+            .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let (width, height) = (1600u32, 900u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("save-cards-drawer-test"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let board = SaveStateBoard::default();
+        let now = SystemTime::now();
+        {
+            use crate::save_states::{BoardSlot, BoardUndoBanner, PendingSlotOp};
+            let thumb1 = synthetic_scene_thumb(40);
+            let thumb3 = synthetic_scene_thumb(140);
+            board.set_test_snapshot(crate::save_states::BoardSnapshot {
+                availability: BoardAvailability::Available,
+                slots: [
+                    Some(BoardSlot {
+                        saved_at: now - Duration::from_secs(180),
+                        play_time_secs: Some(750),
+                        thumbnail: Some(thumb1),
+                    }),
+                    Some(BoardSlot {
+                        saved_at: now - Duration::from_secs(90_000),
+                        play_time_secs: None,
+                        thumbnail: None,
+                    }),
+                    Some(BoardSlot {
+                        saved_at: now - Duration::from_secs(3600),
+                        play_time_secs: Some(3660),
+                        thumbnail: Some(thumb3),
+                    }),
+                    None,
+                ],
+                pending_slot: Some((StateSlot::Three, PendingSlotOp::Loading)),
+                undo_banner: Some(BoardUndoBanner {
+                    label: "Loaded slot 1".to_owned(),
+                    busy: false,
+                }),
+                undo_depth: 3,
+                live_play_time_secs: Some(845),
+            });
+        }
+
+        let mut dock = CouchDock::new();
+        dock.select_drawer_tab(DrawerTab::Saves);
+        let live_thumb = synthetic_scene_thumb(95);
+        dock.sample_preview(Instant::now(), 1, || {
+            Some((
+                live_thumb.width(),
+                live_thumb.height(),
+                Cow::Borrowed(live_thumb.rgba()),
+            ))
+        });
+
+        let video = VideoConfig::default();
+        let host = DockHost {
+            video: &video,
+            port_mask: 0x01,
+            save_chip: Some("EEPROM 4K"),
+            engine: EngineMode::InstantPlay,
+            native: NativeStatus::InstantReady,
+            save_states: &board,
+            state_slot: StateSlot::One,
+        };
+
+        // Run two frames so egui finishes layout measurement and texture uploads.
+        for _ in 0..2 {
+            let _ = dock.run(&device, &queue, format, (width, height), 1.0, &host);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.04,
+                                g: 0.05,
+                                b: 0.08,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+            }
+            dock.encode(&device, &queue, &mut encoder, &view);
+            queue.submit(std::iter::once(encoder.finish()));
+            dock.finish();
+        }
+
+        let rgba = crate::present::read_texture_rgba8(&device, &queue, &target, width, height)
+            .expect("readback rendered drawer");
+        // Verify the drawer region (right quarter, x >= 1200) received non-clear pixels.
+        let non_bg = (0..height as usize)
+            .flat_map(|y| (1200..width as usize).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * width as usize + x) * 4;
+                rgba[i] > 35 || rgba[i + 1] > 35 || rgba[i + 2] > 45
+            })
+            .count();
+        assert!(non_bg > 10_000, "drawer rendered too few visible pixels: {non_bg}");
+
+        if let Ok(path) = std::env::var("SAVE_CARDS_PNG_OUT") {
+            fn64_render_reference::png_dump::write_png(
+                std::path::Path::new(&path),
+                width,
+                height,
+                &rgba,
+            )
+            .expect("write drawer PNG");
         }
     }
 }

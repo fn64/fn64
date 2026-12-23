@@ -467,6 +467,50 @@ impl Presenter {
         self.dock.as_ref()?.game_area(surface, shape)
     }
 
+    /// Sample the current staged frame for the Couch Drawer's live "now"
+    /// preview (no-op when the drawer is closed or not on the Saves tab).
+    pub(crate) fn sample_live_preview(&mut self, frame_seq: u64) -> bool {
+        let Some(dock) = self.dock.as_mut() else {
+            return false;
+        };
+        if !dock.wants_live_preview() {
+            return false;
+        }
+        let (width, height) = self.texture_size;
+        let staged = &self.staged;
+        let frame = &self.frame;
+        let device = &self.device;
+        let queue = &self.queue;
+        let texture = &self.texture;
+        dock.sample_preview(std::time::Instant::now(), frame_seq, || {
+            let bytes = match staged {
+                Staged::Host => std::borrow::Cow::Borrowed(frame.as_slice()),
+                Staged::PendingCopy(image) => {
+                    let composed = image
+                        .as_any()
+                        .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
+                        .expect("stage_geometry admits only composed textures")
+                        .texture();
+                    read_texture_rgba8(device, queue, composed, width, height)
+                        .ok()
+                        .map(std::borrow::Cow::Owned)?
+                }
+                Staged::Device => read_texture_rgba8(device, queue, texture, width, height)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)?,
+            };
+            Some((width, height, bytes))
+        })
+    }
+
+    /// Capture a single 160x120 thumbnail from the currently staged frame (for
+    /// an explicit Save, Load, or Undo action).
+    pub(crate) fn capture_thumbnail(&self) -> Option<crate::save_preview::Thumbnail> {
+        let (width, height) = self.texture_size;
+        let rgba = self.staged_rgba8().ok()?;
+        crate::save_preview::Thumbnail::downscale_from(&rgba, width, height)
+    }
+
     /// Run one Couch Drawer frame. The next presentation paints it.
     pub(crate) fn run_dock(
         &mut self,
@@ -774,7 +818,7 @@ impl Presenter {
     }
 }
 
-fn read_texture_rgba8(
+pub(crate) fn read_texture_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,

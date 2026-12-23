@@ -1474,8 +1474,9 @@ the missing requirements.
 
 `fn64_abi::save_state` saves and restores a whole session, and
 `fn64_session::save_states` stores it in four slots per ROM, at
-`<data-dir>/fn64/states/<rom-digest>/slot-<1..4>.fn64state`. The desktop app
-binds **F5** (save), **F9** (load) and the Couch Drawer's Save States section.
+`<data-dir>/fn64/states/<rom-digest>/slot-<1..4>.fn64state`, plus an 8-entry
+Undo Load ring under `<data-dir>/fn64/states/<rom-digest>/undo/`. The desktop
+app binds **F5** (save), **F9** (load) and the Couch Drawer's **Saves** tab.
 
 It works because a GuestKernel session is one coroutine that parks in a catalog
 runner between dispatch slices. The runner lends its CPU context and pending
@@ -1485,8 +1486,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
 
 - **Refused, with a message:** host-kernel sessions, linked-C and whole-function
   builds, netplay, an attached Transfer Pak or Voice unit, and a crashed guest.
-  Those keep guest progress in native stacks or in a peer. The next section
-  still applies to them.
+  Those keep guest progress in native stacks or in a peer. Lanes without
+  save-state support display the reason in the drawer's Saves tab. The next
+  section still applies to them.
 - **Waits:** a save or load first steps the session, for at most two fields,
   until no RDP batch, interrupt delivery or private DMA is in flight. A
   suspended RSP phase is saved as it is.
@@ -1496,15 +1498,28 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   RDRAM, guest time and presented pixels at each of 120 fields, then the encoded
   state. It does so for the loaded session, a new session that loads the state,
   and a session that never saved. Host audio samples are not compared.
-- **Files:** magic, format version, ROM digest, SHA-256 of the zlib payload, then
-  the payload, replaced by rename. Another ROM, another format or any damage is
-  a typed error raised before the session changes. States do not cross format
-  versions; raise `fn64_abi::save_state::FORMAT_VERSION` with any encoding
-  change.
-- **Player saves:** a load restores the cartridge save and the port 1 Controller
-  Pak. Whichever file differs is first copied to `<file>.pre-load.bak`. The
-  copy is made after the session settles, including any EEPROM block still being
-  programmed, because settling runs the guest and the guest can save.
+- **Files:** `fn64sta2` stores magic, format version, ROM digest, SHA-256 and
+  length of the card metadata (timestamp, guest play time, and zlib-compressed
+  160×120 RGBA thumbnail), then SHA-256 and zlib payload of the session state,
+  replaced atomically by rename so metadata scans never inflate RDRAM. Legacy
+  `fn64stat` files without metadata remain readable and loadable. Another ROM,
+  another format or any damage is a typed error raised before the session
+  changes. States do not cross format versions; raise
+  `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
+- **Player saves and Undo Load:** before any load applies, `UndoRing` captures
+  the settled session (inside `restore_session`'s `before_apply` hook, after
+  pending EEPROM writes commit) and stages it atomically into the 8-entry ring
+  (oldest evicted), then runs the existing `.pre-load.bak` backup of the
+  cartridge save and port 1 Controller Pak. If safety capture or storage fails,
+  the load aborts with a visible error and leaves the session and save files
+  untouched. Undo restores the newest ring entry through the same hook (so Undo
+  is itself undoable and restores exact save bytes); the drawer shows
+  `"Loaded slot N · Undo"` until the next save.
+- **Drawer cards and live preview:** the Saves tab displays a live `"NOW"`
+  preview above the four slot cards (empty, filled, loading, unavailable with
+  reason). The preview downscales staged frames on the main thread with a box
+  filter at most 2 Hz and only while the drawer is open on the Saves tab; with
+  the drawer closed, zero thumbnail work runs.
 
 #### Instruction-exact savestate transplant is NOT REPRESENTABLE on the function lanes (negative result, 2026-07-14)
 

@@ -127,8 +127,17 @@ pub(super) enum EmuCommand {
     Ui(UiState),
     Video(Box<VideoConfig>),
     InvalidatePresentCache,
-    SaveState(fn64_ui::couch::StateSlot),
-    LoadState(fn64_ui::couch::StateSlot),
+    SaveState {
+        slot: fn64_ui::couch::StateSlot,
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
+    LoadState {
+        slot: fn64_ui::couch::StateSlot,
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
+    UndoLoad {
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {

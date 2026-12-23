@@ -1,0 +1,82 @@
+//! Snapshot types for the Couch Drawer's Save States cards and Undo Load bar.
+
+use super::model::StateSlot;
+
+/// Card thumbnail dimensions in pixels (4:3).
+pub const THUMBNAIL_WIDTH: u32 = 160;
+pub const THUMBNAIL_HEIGHT: u32 = 120;
+
+/// Borrowed RGBA8888 thumbnail pixels plus a host-assigned content id so the
+/// UI uploads a GPU texture only when the pixels change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbnailImage<'a> {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
+/// Visual and interactive state of one save-state slot card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SlotCardState<'a> {
+    #[default]
+    Empty,
+    Filled {
+        thumbnail: Option<ThumbnailImage<'a>>,
+        /// Relative time, e.g. `"4 min ago"`.
+        relative_time: &'a str,
+        /// Absolute timestamp shown on hover, e.g. `"2026-12-23 14:42:19 UTC"`.
+        absolute_time: &'a str,
+        /// Guest play time where known, e.g. `"14m 05s"`.
+        play_time: Option<&'a str>,
+    },
+    Loading {
+        thumbnail: Option<ThumbnailImage<'a>>,
+        /// Short progress line, e.g. `"Loading…"` or `"Saving…"`.
+        status: &'a str,
+    },
+    Unavailable {
+        reason: &'a str,
+    },
+}
+
+/// Persistent banner shown after a load until the next save: `"Loaded slot N · Undo"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoBanner<'a> {
+    /// E.g. `"Loaded slot 2"` or `"Undid load"`.
+    pub label: &'a str,
+    pub busy: bool,
+}
+
+/// Whether save states are supported on the active emulation lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveStatesAvailability<'a> {
+    Available,
+    Unavailable { reason: &'a str },
+}
+
+impl Default for SaveStatesAvailability<'_> {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: "Save states are not available in this session.",
+        }
+    }
+}
+
+/// Host snapshot for the Couch Drawer's Saves tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveStates<'a> {
+    pub availability: SaveStatesAvailability<'a>,
+    /// The slot F5 and F9 act on.
+    pub active: StateSlot,
+    /// Live `"now"` preview above the cards, refreshed at most 2 Hz while open.
+    pub live_preview: Option<ThumbnailImage<'a>>,
+    /// Current session play time, shown beside the `"now"` preview if known.
+    pub live_play_time: Option<&'a str>,
+    /// Visual state for slots 1 through 4.
+    pub cards: [SlotCardState<'a>; 4],
+    /// Persistent `"Loaded slot N · Undo"` row until the next save.
+    pub undo_banner: Option<UndoBanner<'a>>,
+    /// Entries currently held in the undo ring (`0..=8`).
+    pub undo_depth: usize,
+}

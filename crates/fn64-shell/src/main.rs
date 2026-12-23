@@ -197,6 +197,8 @@ mod rom_shelf;
 #[allow(dead_code)]
 mod save_file;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod save_preview;
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod save_states;
 #[allow(dead_code)]
 mod screenshot;
@@ -1978,6 +1980,10 @@ mod game {
                 .unwrap_or_else(|error| {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &save_states {
+                states.check_runtime_availability();
+            }
 
             let present_cache_mode = framebuffer::PresentCacheMode::from_env_value(
                 knobs.diagnostics.present_cache.as_deref(),
@@ -2117,9 +2123,15 @@ mod game {
                 save_state_board: save_states
                     .as_ref()
                     .map(crate::save_states::SaveStates::board)
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| {
+                        crate::save_states::SaveStateBoard::unavailable(
+                            "Save states are disabled during netplay.",
+                        )
+                    }),
                 #[cfg(fn64_game_linked)]
-                save_state_board: Default::default(),
+                save_state_board: crate::save_states::SaveStateBoard::unavailable(
+                    "Save states are only available in Instant Play (linked native builds keep guest stacks in native code).",
+                ),
                 #[cfg(not(fn64_game_linked))]
                 save_states,
                 identity,
@@ -3846,32 +3858,65 @@ mod game {
                 self.publish_frame(endpoint);
             }
             #[cfg(not(fn64_game_linked))]
-            if self.save_states.as_mut().is_some_and(|states| states.poll()) {
-                self.invalidate_present_cache();
+            if let Some(states) = &mut self.save_states {
+                states.refresh_play_time();
+                if states.poll() {
+                    self.invalidate_present_cache();
+                }
             }
             self.settle_frame_trip()
         }
 
-        fn save_state(&mut self, slot: fn64_ui::couch::StateSlot) {
+        fn save_state(
+            &mut self,
+            slot: fn64_ui::couch::StateSlot,
+            thumbnail: Option<crate::save_preview::Thumbnail>,
+        ) {
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                states.save(slot);
+                states.save(slot, thumbnail);
                 self.invalidate_present_cache();
                 return;
             }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
             self.refuse_save_state("save", slot);
         }
 
-        fn load_state(&mut self, slot: fn64_ui::couch::StateSlot) {
+        fn load_state(
+            &mut self,
+            slot: fn64_ui::couch::StateSlot,
+            thumbnail: Option<crate::save_preview::Thumbnail>,
+        ) {
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut self.save_states {
-                if states.load(slot) {
+                if states.load(slot, thumbnail) {
                     self.follow_loaded_timeline();
                 }
                 self.invalidate_present_cache();
                 return;
             }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
             self.refuse_save_state("load", slot);
+        }
+
+        fn undo_load(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                if states.undo_load(thumbnail) {
+                    self.follow_loaded_timeline();
+                }
+                self.invalidate_present_cache();
+                return;
+            }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
+            self.save_state_board.post(
+                "Couldn't undo load: this session has no save states".to_owned(),
+                true,
+            );
+            self.invalidate_present_cache();
         }
 
         fn refuse_save_state(&mut self, verb: &str, slot: fn64_ui::couch::StateSlot) {
@@ -4183,8 +4228,9 @@ mod game {
                     }
                 }
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
-                EmuCommand::SaveState(slot) => self.save_state(slot),
-                EmuCommand::LoadState(slot) => self.load_state(slot),
+                EmuCommand::SaveState { slot, thumbnail } => self.save_state(slot, thumbnail),
+                EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
+                EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
                     if let Some(fr) = self.flight_recorder.as_mut() {
@@ -4371,8 +4417,9 @@ mod game {
                     }
                     EmuCommand::Start { .. }
                     | EmuCommand::Video(_)
-                    | EmuCommand::SaveState(_)
-                    | EmuCommand::LoadState(_)
+                    | EmuCommand::SaveState { .. }
+                    | EmuCommand::LoadState { .. }
+                    | EmuCommand::UndoLoad { .. }
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );

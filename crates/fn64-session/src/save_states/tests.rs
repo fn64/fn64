@@ -326,3 +326,293 @@ fn slots_are_separate_files_under_the_rom_digest() {
     let files = std::fs::read_dir(slots.path(StateSlot::Two).parent().unwrap()).unwrap().count();
     assert_eq!(files, 1);
 }
+
+fn sample_thumbnail(seed: u8) -> SlotThumbnail {
+    let mut rgba = vec![0u8; THUMBNAIL_RGBA_LEN];
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        px[0] = seed.wrapping_add((i % 251) as u8);
+        px[1] = seed.wrapping_mul(3).wrapping_add(((i / 160) % 251) as u8);
+        px[2] = seed ^ 0x5a;
+        px[3] = 0xff;
+    }
+    SlotThumbnail::new(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, rgba).expect("valid 160x120 thumbnail")
+}
+
+fn write_eeprom_block(bytes: [u8; 8]) {
+    let mut buffer = [0u32; 2];
+    for (word, chunk) in buffer.iter_mut().zip(bytes.chunks_exact(4)) {
+        *word = u32::from_be_bytes(chunk.try_into().unwrap());
+    }
+    let mut ctx = fn64_abi::RecompContext::zeroed();
+    ctx.r6 = 0xffff_ffff_8000_0000;
+    // SAFETY: reads one 8-byte EEPROM block from `buffer`.
+    unsafe { fn64_abi::osEepromWrite_recomp(buffer.as_mut_ptr().cast(), &mut ctx) };
+    assert_eq!(ctx.r2, 0, "EEPROM accepted block write");
+}
+
+fn attach_pak_filled(byte: u8) {
+    let mut image = vec![byte; fn64_runtime::pfs::PFS_BANK_CAPACITY];
+    image[0] = byte ^ 0xaa;
+    let pak = fn64_runtime::ControllerPak::from_raw_image(image.into_boxed_slice())
+        .expect("valid Controller Pak image");
+    fn64_abi::attach_controller_pak(0, pak);
+}
+
+fn current_pak_bytes() -> Vec<u8> {
+    let state = capture_session().expect("capture");
+    LoadableState::decode(&state)
+        .expect("decode")
+        .controller_pak_image(0)
+        .expect("port 1 pak")
+        .to_vec()
+}
+
+#[test]
+fn metadata_envelope_round_trips_and_old_v1_slot_files_still_load() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let slots = StateSlots::new(root.path(), ROM);
+    let thumb = sample_thumbnail(0x33);
+    let meta = SlotMeta {
+        saved_at_unix_ms: Some(1_766_500_000_123),
+        play_time_secs: Some(845),
+        thumbnail: Some(thumb.clone()),
+    };
+
+    // Write a legacy v1 file to Slot 1 and a v2 metadata file to Slot 2.
+    slots.write(StateSlot::One, b"legacy-v1-state").expect("write v1");
+    slots.write_with_meta(StateSlot::Two, &meta, b"v2-state-payload").expect("write v2");
+
+    let metas = slots.slot_metas();
+    let v1_meta = metas[0].as_ref().expect("v1 slot present");
+    assert!(v1_meta.saved_at().is_some());
+    assert_eq!(v1_meta.play_time_secs, None);
+    assert_eq!(v1_meta.thumbnail, None);
+    assert_eq!(slots.read(StateSlot::One).expect("read v1"), b"legacy-v1-state");
+
+    let v2_meta = metas[1].as_ref().expect("v2 slot present");
+    assert_eq!(v2_meta, &meta);
+    assert_eq!(slots.read(StateSlot::Two).expect("read v2"), b"v2-state-payload");
+    assert!(metas[2].is_none());
+    assert!(metas[3].is_none());
+
+    // Verify truncation and bit-flips in v2 metadata or payload are rejected.
+    let encoded = encode_file_with_meta(ROM, &meta, &[0x42; 256]);
+    for len in [0, 4, 12, 44, 79, 80, 90, encoded.len() - 1] {
+        assert!(decode_file_with_meta(ROM, &encoded[..len]).is_err(), "truncated at {len}");
+    }
+    for pos in [0, 8, 12, 44, 76, 80, encoded.len() - 1] {
+        let mut flipped = encoded.clone();
+        flipped[pos] ^= 0x01;
+        assert!(decode_file_with_meta(ROM, &flipped).is_err(), "flipped byte {pos}");
+    }
+    assert!(matches!(decode_file_with_meta([9; 32], &encoded), Err(StateFileError::OtherRom)));
+}
+
+#[test]
+fn old_v1_slot_file_loads_into_a_live_session() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let slots = StateSlots::new(root.path(), ROM);
+    on_session_thread(move || {
+        let _root = root;
+        boot_to_save_point();
+        let captured = capture_session().expect("capture");
+        // Write using the legacy v1 encoder (no metadata).
+        slots.write(StateSlot::One, &captured).expect("write v1");
+        assert!(slots.read_meta(StateSlot::One).expect("meta").thumbnail.is_none());
+        (0..4).for_each(|_| run_field());
+        assert_ne!(capture_session().expect("after"), captured);
+
+        let bytes = slots.read(StateSlot::One).expect("read v1");
+        let state = LoadableState::decode(&bytes).expect("decode");
+        restore(state).expect("restore v1");
+        assert_eq!(capture_session().expect("restored"), captured);
+    });
+}
+
+#[test]
+fn load_then_undo_and_undo_of_undo_restore_exact_state_and_save_bytes() {
+    const SAVE_A: [u8; 8] = *b"slotA111";
+    const SAVE_B: [u8; 8] = *b"liveB222";
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let save_path = root.path().join("game.sav");
+        let backup_path = root.path().join("game.sav.pre-load.bak");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(
+            fn64_runtime::FileSaveStorage::open_for_device(
+                &save_path,
+                fn64_runtime::SaveType::Eeprom4k,
+            )
+            .expect("save file"),
+        ));
+        attach_pak_filled(0x11);
+        write_eeprom_block(SAVE_A);
+        run_field();
+        let state_a = capture_session().expect("capture A");
+        let pak_a = current_pak_bytes();
+        let read_sav = || std::fs::read(&save_path).expect("read game.sav")[..8].to_vec();
+        assert_eq!(read_sav(), SAVE_A);
+
+        // Advance and mutate both EEPROM (still latched!) and Controller Pak.
+        (0..3).for_each(|_| run_field());
+        attach_pak_filled(0x22);
+        write_eeprom_block(SAVE_B);
+        assert_eq!(read_sav(), SAVE_A, "SAVE_B is still latched until settle");
+
+        let back_up_save = |target: &LoadableState| -> Result<(), std::io::Error> {
+            fn64_abi::flush_save()?;
+            let current = std::fs::read(&save_path)?;
+            if target.cartridge_save().is_some_and(|next| next != current) {
+                write_atomically(&backup_path, &current)?;
+            }
+            Ok(())
+        };
+
+        // Load state A through UndoRing: settle commits SAVE_B, safety captures
+        // post-settle state B, before_apply backs up SAVE_B, then A applies.
+        let load_a = LoadableState::decode(&state_a).expect("decode A");
+        ring.load_with_undo(load_a, SlotMeta::default(), back_up_save)
+            .expect("load A");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(capture_session().expect("after load A"), state_a);
+        assert_eq!(read_sav(), SAVE_A);
+        assert_eq!(current_pak_bytes(), pak_a);
+        assert_eq!(
+            std::fs::read(&backup_path).expect("pre-load backup")[..8],
+            SAVE_B,
+            "before_apply backed up the settled pre-load save bytes"
+        );
+
+        // Record the exact pre-load state B that was captured into the ring.
+        let (_, captured_b) = ring.read_newest().expect("newest undo");
+
+        // Undo Load: restores exact state B + SAVE_B + pak 0x22, and pushes state A.
+        ring.undo_load(SlotMeta::default(), back_up_save).expect("undo load");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(capture_session().expect("after undo"), captured_b);
+        assert_eq!(read_sav(), SAVE_B);
+        assert_eq!(current_pak_bytes()[0], 0x22 ^ 0xaa);
+        assert_eq!(
+            std::fs::read(&backup_path).expect("pre-undo backup")[..8],
+            SAVE_A
+        );
+
+        // Undo of Undo: restores exact state A + SAVE_A + pak 0x11!
+        ring.undo_load(SlotMeta::default(), back_up_save).expect("undo of undo");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(capture_session().expect("after undo of undo"), state_a);
+        assert_eq!(read_sav(), SAVE_A);
+        assert_eq!(current_pak_bytes(), pak_a);
+    });
+}
+
+#[test]
+fn undo_ring_evicts_oldest_at_capacity() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    let mut ring = UndoRing::new(dir.clone(), ROM);
+
+    for seq in 1..=(UNDO_RING_CAPACITY as u64 + 3) {
+        let payload = format!("state-{seq}").into_bytes();
+        let meta = SlotMeta {
+            saved_at_unix_ms: Some(1_700_000_000_000 + seq * 1_000),
+            play_time_secs: Some(seq * 10),
+            thumbnail: None,
+        };
+        ring.push(meta, &payload).expect("push");
+    }
+
+    assert_eq!(ring.len(), UNDO_RING_CAPACITY);
+    assert_eq!(ring.oldest().expect("oldest").seq, 4);
+    assert_eq!(ring.newest().expect("newest").seq, 11);
+    for evicted in 1..=3u64 {
+        assert!(!ring.path_for(evicted).exists(), "evicted undo-{evicted} must be deleted");
+    }
+    for kept in 4..=11u64 {
+        assert_eq!(
+            ring.read_seq(kept).expect("kept entry"),
+            format!("state-{kept}").into_bytes()
+        );
+    }
+
+    // Re-opening from disk recovers the exact 8 entries in order.
+    let reopened = UndoRing::open(dir, ROM);
+    let seqs: Vec<u64> = reopened.entries().map(|e| e.seq).collect();
+    assert_eq!(seqs, (4..=11).collect::<Vec<_>>());
+}
+
+#[test]
+fn fault_injected_safety_capture_failure_leaves_state_and_save_files_untouched() {
+    const SAVE_A: [u8; 8] = *b"slotA111";
+    const SAVE_B: [u8; 8] = *b"liveB222";
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let save_path = root.path().join("game.sav");
+        let backup_path = root.path().join("game.sav.pre-load.bak");
+        let undo_dir = root.path().join("undo");
+        let mut ring = UndoRing::new(undo_dir.clone(), ROM);
+
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(
+            fn64_runtime::FileSaveStorage::open_for_device(
+                &save_path,
+                fn64_runtime::SaveType::Eeprom4k,
+            )
+            .expect("save file"),
+        ));
+        write_eeprom_block(SAVE_A);
+        run_field();
+        let state_a = capture_session().expect("capture A");
+
+        (0..2).for_each(|_| run_field());
+        write_eeprom_block(SAVE_B);
+        run_field();
+        let state_b_before = capture_session().expect("capture B");
+        let read_sav = || std::fs::read(&save_path).expect("read game.sav")[..8].to_vec();
+        assert_eq!(read_sav(), SAVE_B);
+
+        // 1. Fault-inject safety capture failure.
+        let mut backup_called = false;
+        let err = ring
+            .restore_with_safety(
+                LoadableState::decode(&state_a).expect("decode A"),
+                SlotMeta::default(),
+                || Err(SaveStateError::Busy("injected safety capture fault")),
+                |_| -> Result<(), std::io::Error> {
+                    backup_called = true;
+                    write_atomically(&backup_path, b"should-not-exist")
+                },
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, UndoLoadError::SafetyCapture(SaveStateError::Busy(_))), "{err}");
+        assert!(!backup_called, "backup must not run if safety capture failed");
+        assert!(!backup_path.exists(), "no backup file written on capture failure");
+        assert_eq!(read_sav(), SAVE_B, "save file untouched");
+        assert_eq!(capture_session().expect("state after fault"), state_b_before);
+        assert!(ring.is_empty());
+
+        // 2. Fault-inject safety store failure (point undo dir at a regular file).
+        let blocked_dir = root.path().join("not-a-dir");
+        std::fs::write(&blocked_dir, b"file").expect("blocker file");
+        let mut blocked_ring = UndoRing::new(blocked_dir, ROM);
+        let err = blocked_ring
+            .load_with_undo(
+                LoadableState::decode(&state_a).expect("decode A"),
+                SlotMeta::default(),
+                |_| -> Result<(), std::io::Error> {
+                    backup_called = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, UndoLoadError::SafetyStore(StateFileError::Io(_))), "{err}");
+        assert!(!backup_called);
+        assert!(!backup_path.exists());
+        assert_eq!(read_sav(), SAVE_B);
+        assert_eq!(capture_session().expect("state after store fault"), state_b_before);
+        assert!(blocked_ring.is_empty());
+    });
+}
