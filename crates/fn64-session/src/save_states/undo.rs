@@ -150,9 +150,9 @@ impl UndoRing {
     /// Open an existing undo directory (if present), keeping the newest
     /// [`UNDO_RING_CAPACITY`] intact compatible undo entries and the newest
     /// [`REDO_RING_CAPACITY`] intact compatible redo entries (oldest excess
-    /// evicted). Damaged or incompatible files are left untouched on disk,
-    /// excluded from the 8-slot caps so they never evict intact entries, and
-    /// skipped by `next_seq`.
+    /// evicted). Newer-version, older-version, damaged, or otherwise
+    /// unreadable files are left untouched on disk, excluded from the 8-slot
+    /// caps so they never evict intact entries, and skipped by `next_seq`.
     pub fn open(directory: PathBuf, rom_sha256: [u8; 32]) -> Self {
         let mut found_undo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
         let mut found_redo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();

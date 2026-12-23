@@ -1520,9 +1520,10 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   branch by clearing redo entries while preserving older undo history. Across a
   restart, both compatible `undo-*.fn64state` (up to 8) and `redo-*.fn64state`
   (up to 8) entries persist and the drawer offers Undo and/or Redo at startup
-  when any exist; `UndoRing::open` verifies each file's checksum without
-  inflating RDRAM so damaged files stay untouched on disk and never occupy a
-  slot or evict an intact entry. If the newest undo or redo entry becomes
+  when any exist; `UndoRing::open` verifies each file's format version and
+  checksum without inflating RDRAM so newer-version, older-version, or
+  unreadable/damaged files stay untouched on disk and never occupy a slot or
+  evict an intact entry. If the newest undo or redo entry becomes
   damaged during a session, it is skipped with a player-visible notice and left
   untouched on disk so older intact entries remain reachable. Duplicate Load,
   Undo, and Redo requests are ignored while one transition is pending; a slot

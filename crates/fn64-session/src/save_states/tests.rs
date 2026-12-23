@@ -918,3 +918,97 @@ fn damaged_undo_file_does_not_evict_oldest_good_entry_on_reopen() {
     assert_eq!(reopened.read_seq(1).expect("read undo-1"), b"good-1");
     assert!(bad_path.exists(), "damaged file must be left untouched on disk");
 }
+
+#[test]
+fn different_version_and_unreadable_undo_redo_files_survive_reopen_byte_identical() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    let mut ring = UndoRing::new(dir.clone(), ROM);
+
+    // Fill both undo and redo stacks to capacity (8 intact current-version files each).
+    for seq in 1..=(UNDO_RING_CAPACITY as u64) {
+        ring.push(SlotMeta::default(), format!("good-undo-{seq}").as_bytes()).expect("push undo");
+    }
+    for seq in 1..=(REDO_RING_CAPACITY as u64) {
+        let bytes = encode_file_with_meta(
+            ROM,
+            &SlotMeta::default(),
+            format!("good-redo-{seq}").as_bytes(),
+        );
+        write_atomically(&ring.redo_path_for(seq), &bytes).expect("write redo");
+    }
+
+    let make_other_version = |version: u32, payload: &[u8]| {
+        let mut bytes = encode_file_with_meta(ROM, &SlotMeta::default(), payload);
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        bytes
+    };
+
+    let older_version = fn64_abi::save_state::FORMAT_VERSION.wrapping_sub(1);
+    let newer_version = fn64_abi::save_state::FORMAT_VERSION.wrapping_add(1);
+    let preserved: Vec<(PathBuf, Vec<u8>)> = vec![
+        (ring.path_for(0), make_other_version(older_version, b"older-undo")),
+        (ring.redo_path_for(0), make_other_version(older_version, b"older-redo")),
+        (ring.path_for(9), make_other_version(newer_version, b"newer-undo")),
+        (ring.redo_path_for(9), make_other_version(newer_version, b"newer-redo")),
+        (ring.path_for(10), b"fn64sta3future-container-undo".to_vec()),
+        (ring.redo_path_for(10), b"fn64sta3future-container-redo".to_vec()),
+        (ring.path_for(11), b"unreadable-undo-bytes".to_vec()),
+        (ring.redo_path_for(11), b"unreadable-redo-bytes".to_vec()),
+    ];
+    for (path, bytes) in &preserved {
+        write_atomically(path, bytes).expect("write preserved file");
+    }
+
+    // Reopen: all 8 intact current-version entries in both undo and redo survive
+    // without eviction, and every different-version / unreadable file stays
+    // byte-identical on disk.
+    let mut reopened = UndoRing::open(dir.clone(), ROM);
+    let undo_seqs: Vec<u64> = reopened.entries().map(|e| e.seq).collect();
+    let redo_seqs: Vec<u64> = reopened.redo_entries().map(|e| e.seq).collect();
+    assert_eq!(undo_seqs, (1..=8).collect::<Vec<_>>());
+    assert_eq!(redo_seqs, (1..=8).collect::<Vec<_>>());
+    for seq in 1..=8u64 {
+        assert_eq!(
+            reopened.read_seq(seq).expect("read intact undo"),
+            format!("good-undo-{seq}").into_bytes()
+        );
+        assert_eq!(
+            reopened.read_redo_seq(seq).expect("read intact redo"),
+            format!("good-redo-{seq}").into_bytes()
+        );
+    }
+    for (path, expected) in &preserved {
+        assert_eq!(
+            std::fs::read(path).expect("preserved file must stay on disk"),
+            *expected,
+            "{} must stay byte-identical after reopen",
+            path.display()
+        );
+    }
+
+    // A subsequent load advances next_seq past the skipped files and clears
+    // only readable redo entries, leaving every preserved file byte-identical.
+    let pushed = reopened.push(SlotMeta::default(), b"after-reopen").expect("push after reopen");
+    assert_eq!(pushed.seq, 12);
+    assert_eq!(reopened.len(), UNDO_RING_CAPACITY);
+    assert_eq!(reopened.redo_len(), 0);
+    for (path, expected) in &preserved {
+        assert_eq!(
+            std::fs::read(path).expect("preserved file after push"),
+            *expected,
+            "{} must stay byte-identical after subsequent load",
+            path.display()
+        );
+    }
+
+    let reopened_again = UndoRing::open(dir, ROM);
+    assert_eq!(reopened_again.len(), UNDO_RING_CAPACITY);
+    assert_eq!(reopened_again.redo_len(), 0);
+    for (path, expected) in &preserved {
+        assert_eq!(
+            std::fs::read(path).expect("preserved file after second reopen"),
+            *expected
+        );
+    }
+}
