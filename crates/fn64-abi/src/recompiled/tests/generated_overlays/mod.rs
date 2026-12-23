@@ -26,6 +26,8 @@ const IMAGE_PC: GuestPc = GuestPc::new(0x8000_9000);
 const STORE_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9020);
 const LOAD_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9028);
 const TWO_STORE_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9034);
+/// This jumps into the gap.
+const GAP_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9040);
 /// The image's last word, which no function runs.
 const TAIL: usize = IMAGE_WORDS.len() - 1;
 /// A device register.
@@ -33,6 +35,8 @@ const REGISTER: u32 = 0xa440_0010;
 const GAP_PC: GuestPc = GuestPc::new(0x8000_91f0);
 const PROVEN_PC: GuestPc = GuestPc::new(0x8000_9200);
 const DATA_PC: u32 = 0x8000_a000;
+const THREAD: ThreadId = 0xe0;
+const THREAD_HANDLE: u32 = 0x8000_4000;
 const RETURN_ROM: u32 = 0x20;
 const IMAGE_ROM: u32 = 0x100;
 const RESIDENT_ROM: u32 = 0x180;
@@ -215,6 +219,14 @@ fn cartridge() -> Vec<u8> {
 }
 
 fn boot(build: Build) -> Booted {
+    if build == Build::Native {
+        stage();
+    }
+    boot_with(true).unwrap()
+}
+
+/// Boot with whatever is staged.
+fn boot_with(dynamic: bool) -> Result<Booted, BootstrapImportErrorV1> {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     NATIVE_TURNS.set([0; 3]);
@@ -223,9 +235,6 @@ fn boot(build: Build) -> Booted {
     crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
     crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
 
-    if build == Build::Native {
-        stage();
-    }
     let install =
         CatalogGenerationInstallV1::new(resident_resolver(RESIDENT_ARTIFACT), no_generations())
             .unwrap();
@@ -243,21 +252,25 @@ fn boot(build: Build) -> Booted {
             .unwrap();
     }
     let validated = bootstrap.commit().unwrap();
-    boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1(
+    let boot_thread0 = if dynamic {
+        boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1
+    } else {
+        boot_thread0_validated_catalog_generation_program_v1
+    };
+    boot_thread0(
         validated,
         install,
         test_boot_context(INSTALL_PC),
-        0xe0,
+        THREAD,
         10,
-    )
-    .unwrap();
+    )?;
     let mut booted = Booted {
         live: with_host(|host| host.canonical_recompiled_program.clone()).unwrap(),
         time: 0,
         leftover_request: false,
     };
     booted.store(DATA_PC, 21);
-    booted
+    Ok(booted)
 }
 
 fn live_storage() -> &'static mut [u8] {
@@ -808,5 +821,239 @@ fn an_install_that_skips_the_stage_has_a_reason() {
     assert_eq!(
         reason(matching(), &install.generations),
         Some(SkippedStage::InstallHasGenerations)
+    );
+}
+
+/// A word that stands for a thread-priority routine of a libultra copy, whose
+/// running-thread global is `DATA_PC`.
+const ROUTINE_WORD: u32 = 0x4800_0000;
+
+struct RoutineRecognizer;
+
+impl DynamicHostBindingRecognizerV1 for RoutineRecognizer {
+    fn recognizer_id(&self) -> &'static str {
+        "test.overlay-routine-recognizer.v1"
+    }
+
+    fn recognize(
+        &self,
+        input: &DynamicHostBindingScanInputV1<'_>,
+    ) -> Result<DynamicHostBindingScanOutcomeV1, String> {
+        let at = input.words.iter().position(|&word| word == ROUTINE_WORD);
+        let proposal = |index: usize| DynamicHostBindingProposalV1 {
+            target_pc: input.va_start + 4 * index as u32,
+            shim: AbiHostShimV1::OsGetThreadPri,
+            backing_physical_start: input.physical_start + 4 * index as u32,
+            backing_physical_end: input.physical_start + 4 * index as u32 + 4,
+            auxiliary_backing_ranges: Vec::new(),
+            depends_on_targets: Vec::new(),
+        };
+        Ok(DynamicHostBindingScanOutcomeV1 {
+            proposals: at.map(proposal).into_iter().collect(),
+            ambiguities: Vec::new(),
+            running_thread_global: at.map(|_| DATA_PC),
+        })
+    }
+}
+
+/// The handle that the running thread's global must hold before code of a newly
+/// written generation runs, and every scan that looked for it.
+fn with_a_running_thread(
+    build: Build,
+    scenario: impl Fn(&mut Booted) -> Call,
+) -> (Call, Vec<GuestPc>) {
+    let mut booted = boot(build);
+    install_dynamic_host_binding_recognizer_v1(Box::new(RoutineRecognizer));
+    with_host(|host| host.thread_handle_vrams.insert(THREAD, THREAD_HANDLE));
+    let previous = crate::ACTIVE_THREAD_ID.with(|active| active.replace(Some(THREAD)));
+    let call = scenario(&mut booted);
+    crate::ACTIVE_THREAD_ID.with(|active| active.set(previous));
+    let scans = copy_dynamic_host_binding_evidence_v1().unwrap().scan_events;
+    (call, scans.iter().map(|scan| scan.trigger_pc).collect())
+}
+
+/// The dynamic lane revalidates host bindings before every block. Native code that
+/// replaces such blocks must not run before the same scan, however it is entered:
+/// the scan can move the running-thread global.
+#[test]
+fn native_code_starts_after_the_scan_that_its_dynamic_block_starts_after() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    // Beside the image and the gap, in lines of the same page.
+    const BESIDE_IMAGE: u32 = 0x8000_9080;
+    const BESIDE_GAP: u32 = 0x8000_91c0;
+    let into_a_loaded_image = |booted: &mut Booted| {
+        booted.load_image();
+        booted.store(BESIDE_IMAGE, ROUTINE_WORD);
+        booted.call(IMAGE_PC)
+    };
+    let into_a_gap = |booted: &mut Booted| {
+        booted.store(BESIDE_GAP, ROUTINE_WORD);
+        booted.call(GAP_PC)
+    };
+    // The image has run, so the dispatcher links its turn to the gap's.
+    let from_an_image_into_a_gap = |booted: &mut Booted| {
+        booted.load_image();
+        booted.call(GAP_CHAIN_PC);
+        booted.store(BESIDE_GAP, ROUTINE_WORD);
+        booted.call(GAP_CHAIN_PC)
+    };
+    let scenarios: [(&str, &dyn Fn(&mut Booted) -> Call, u32, usize); 3] = [
+        (
+            "image",
+            &into_a_loaded_image,
+            2 * (THREAD_HANDLE & 0x7fff_ffff),
+            1,
+        ),
+        ("gap", &into_a_gap, 2 * (THREAD_HANDLE & 0x7fff_ffff) + 1, 1),
+        (
+            "image to gap",
+            &from_an_image_into_a_gap,
+            2 * (THREAD_HANDLE & 0x7fff_ffff) + 1,
+            2,
+        ),
+    ];
+    for (name, scenario, t1, scans) in scenarios {
+        let dynamic = with_a_running_thread(Build::Dynamic, scenario);
+        assert_eq!(
+            (dynamic.0.t1, dynamic.1.len()),
+            (t1, scans),
+            "{name}: {dynamic:?}"
+        );
+        assert_eq!(NATIVE_TURNS.get()[..2], [0, 0]);
+        let native = with_a_running_thread(Build::Native, scenario);
+        assert_eq!(native, dynamic, "{name}: native and dynamic builds differ");
+        let [image, gap, _] = NATIVE_TURNS.get();
+        assert!(image + gap > 0, "{name}: nothing ran natively");
+    }
+}
+
+/// `GAP_PC` in a clean line, where an earlier scan found one of two candidates
+/// for the same host function.
+struct AmbiguousGapRecognizer;
+
+impl DynamicHostBindingRecognizerV1 for AmbiguousGapRecognizer {
+    fn recognizer_id(&self) -> &'static str {
+        "test.overlay-ambiguous-gap-recognizer.v1"
+    }
+
+    fn recognize(
+        &self,
+        _: &DynamicHostBindingScanInputV1<'_>,
+    ) -> Result<DynamicHostBindingScanOutcomeV1, String> {
+        Ok(DynamicHostBindingScanOutcomeV1 {
+            proposals: Vec::new(),
+            ambiguities: vec![DynamicHostBindingAmbiguityV1 {
+                shim: AbiHostShimV1::OsSpTaskLoad,
+                candidates: vec![GAP_PC.get(), GAP_PC.get() + 4],
+            }],
+            running_thread_global: None,
+        })
+    }
+}
+
+/// The dynamic lane refuses to run an ambiguous candidate as guest code even
+/// when no scan is due there. Entered directly or from a linked turn, so does
+/// native code.
+#[test]
+fn native_code_traps_on_an_ambiguous_candidate_in_a_clean_line() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    for (name, pc) in [("gap", GAP_PC), ("image to gap", GAP_CHAIN_PC)] {
+        let traps = |build| {
+            let mut booted = boot(build);
+            install_dynamic_host_binding_recognizer_v1(Box::new(AmbiguousGapRecognizer));
+            booted.load_image();
+            // The scan that records the candidates; the gap's line stays clean.
+            booted.call(IMAGE_PC);
+            let ran = NATIVE_TURNS.get();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| booted.call(pc)))
+                .expect_err("the candidate ran as guest code");
+            assert_eq!(
+                NATIVE_TURNS.get()[1],
+                ran[1],
+                "{name}: the gap ran natively"
+            );
+            let scans = copy_dynamic_host_binding_evidence_v1().unwrap().total_scans;
+            (panic.downcast_ref::<String>().cloned().unwrap(), scans)
+        };
+        let dynamic = traps(Build::Dynamic);
+        assert!(
+            dynamic.0.contains("reached ambiguous candidate 0x800091F0"),
+            "{dynamic:?}"
+        );
+        assert_eq!(dynamic.1, 1);
+        assert_eq!(traps(Build::Native), dynamic, "{name}");
+    }
+}
+
+/// Whatever an overlay image or a gap declines runs in the dynamic lane, so an
+/// install that adopted either does not boot without it. The refusal comes
+/// before the boot changes the host.
+#[test]
+fn adopted_overlays_refuse_to_boot_without_the_dynamic_runtime() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let untouched = || {
+        with_host(|host| {
+            host.canonical_recompiled_program.is_none() && host.runtime_rdram.is_null()
+        })
+    };
+    stage();
+    assert_eq!(
+        boot_with(false).err(),
+        Some(BootstrapImportErrorV1::OverlaysNeedDynamicRuntime)
+    );
+    assert!(untouched());
+
+    // An entry point that has no error to return.
+    stage();
+    let install =
+        CatalogGenerationInstallV1::new(resident_resolver(RESIDENT_ARTIFACT), no_generations())
+            .unwrap();
+    let mut rdram = vec![0; bootstrap_test_rdram_len()];
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the refusal comes before anything keeps the pointer.
+        unsafe {
+            boot_thread0_catalog_generation_program_v1(
+                rdram.as_mut_ptr(),
+                rdram.len(),
+                install,
+                test_boot_context(INSTALL_PC),
+                THREAD,
+                10,
+            )
+        }
+    }))
+    .expect_err("the boot is refused");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.contains("OverlaysNeedDynamicRuntime"), "{message}");
+    assert!(untouched());
+
+    assert!(boot_with(false).is_ok(), "nothing is staged");
+}
+
+/// A build whose plan found no overlay code stages an empty list. It is a
+/// static build like any other.
+#[test]
+fn an_empty_stage_boots_without_the_dynamic_runtime() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let empty = || {
+        stage_generated_overlays_v1(GeneratedOverlaysV1 {
+            resident: GeneratedBankV1 {
+                code: resident_code(false),
+                runner: run_resident,
+                artifact: RESIDENT_ARTIFACT,
+            },
+            images: Vec::new(),
+            resident_gaps: Vec::new(),
+        });
+    };
+    empty();
+    assert!(boot_with(false).unwrap().live.install.overlays.is_none());
+    // A gap alone does need the runtime.
+    let mut gap = overlays();
+    gap.images.clear();
+    stage_generated_overlays_v1(gap);
+    assert_eq!(
+        boot_with(false).err(),
+        Some(BootstrapImportErrorV1::OverlaysNeedDynamicRuntime)
     );
 }

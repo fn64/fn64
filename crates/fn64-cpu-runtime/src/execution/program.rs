@@ -1645,20 +1645,23 @@ impl BlockProgram {
                 .checked_add(1)
                 .ok_or(DispatchError::BlockCountOverflow)?;
 
-            if V::RETIRES_NATIVE_IMAGES
-                && matches!(
-                    run.exit,
-                    BlockExit::Transfer(_)
-                        | BlockExit::ResolveTransfer { .. }
-                        | BlockExit::ResolveCall { .. }
-                )
-                && crate::runtime::take_native_image_lookup()
-            {
-                return Ok(DispatchRun {
-                    exit: run.exit,
-                    instructions,
-                    blocks,
-                });
+            if V::RETIRES_NATIVE_IMAGES {
+                let to_caller = match run.exit {
+                    BlockExit::Transfer(ExecutionKey { pc: target_pc, .. })
+                    | BlockExit::ResolveTransfer { target_pc, .. } => {
+                        crate::runtime::take_native_image_lookup()
+                            || resolver.needs_caller(target_pc, ctx, mem)
+                    }
+                    BlockExit::ResolveCall { .. } => crate::runtime::take_native_image_lookup(),
+                    _ => false,
+                };
+                if to_caller {
+                    return Ok(DispatchRun {
+                        exit: run.exit,
+                        instructions,
+                        blocks,
+                    });
+                }
             }
 
             let resolution = match run.exit {

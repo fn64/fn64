@@ -625,6 +625,21 @@ fn dynamic_fallback_eligible(fault: CpuFault) -> bool {
     )
 }
 
+/// Enter native code. Where it stands in for dynamic blocks, revalidate the host
+/// bindings first, as the dynamic lane does before every block.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn static_target(
+    live: &CanonicalLiveBlockProgramV1,
+    entry: ExecutionKey,
+    ctx: &RsContext,
+    mem: &Rdram<'_>,
+) -> UnifiedCatalogTargetV1 {
+    if live.stands_in_for_a_dynamic_block(entry.pc) {
+        live.refresh_dynamic_host_bindings_at(entry.pc, ctx, mem);
+    }
+    UnifiedCatalogTargetV1::Static(entry)
+}
+
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub(super) fn resolve_unified_catalog_target(
     live: &CanonicalLiveBlockProgramV1,
@@ -634,12 +649,12 @@ pub(super) fn resolve_unified_catalog_target(
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
     match live.probe_transfer(source_bank, target_pc) {
-        Ok(Some(entry)) => Ok(UnifiedCatalogTargetV1::Static(entry)),
+        Ok(Some(entry)) => Ok(static_target(live, entry, ctx, mem)),
         Err(CpuFault {
             kind: CpuFaultKind::NoActiveGeneration,
             ..
         }) => match live.activate_for_fetch(target_pc, mem) {
-            Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
+            Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
             Err(
                 GenerationLookupError::AotMiss(_)
                 | GenerationLookupError::NoGenerationMatched { .. }
@@ -688,7 +703,7 @@ fn resolve_unified_image_changed_target(
     // generation activation first; if no distinct generation matches the live
     // bytes, admit dynamically instead of re-selecting the same static entry.
     match live.activate_for_fetch(rejected.pc, mem) {
-        Ok(entry) if entry != rejected => Ok(UnifiedCatalogTargetV1::Static(entry)),
+        Ok(entry) if entry != rejected => Ok(static_target(live, entry, ctx, mem)),
         Ok(entry) => Err(RunnersDispatchError::UnifiedCatalogNoProgress { key: entry, exit }),
         Err(
             GenerationLookupError::AotMiss(_)
@@ -722,14 +737,14 @@ pub(super) fn resolve_unified_catalog_entry(
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
     match live.resolve_entry(target_pc) {
-        Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
+        Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
         Err(
             fault @ CpuFault {
                 kind: CpuFaultKind::NoActiveGeneration,
                 ..
             },
         ) => match live.activate_for_fetch(target_pc, mem) {
-            Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
+            Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
             Err(
                 GenerationLookupError::AotMiss(_)
                 | GenerationLookupError::NoGenerationMatched { .. }

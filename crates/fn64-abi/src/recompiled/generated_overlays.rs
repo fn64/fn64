@@ -160,7 +160,7 @@ impl AdoptedOverlays {
         self.banks.binary_search(&bank).is_err() && !self.in_resident_gap(start.get())
     }
 
-    fn in_resident_gap(&self, pc: u32) -> bool {
+    pub(super) fn in_resident_gap(&self, pc: u32) -> bool {
         let after = self.resident_gaps.partition_point(|gap| gap.start <= pc);
         after > 0 && pc < self.resident_gaps[after - 1].end
     }
@@ -239,6 +239,8 @@ impl AdoptedOverlays {
 /// Why an install left the staged overlays to the dynamic lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SkippedStage {
+    /// Whatever the images decline needs the dynamic lane.
+    NoDynamicRuntime,
     OtherEntryBank,
     OtherResidentArtifact,
     InstallHasGenerations,
@@ -253,7 +255,9 @@ impl SkippedStage {
         let entry = resolver.entry().bank;
         let banks = &resolver.program_evidence().banks;
         let installed = banks.iter().find(|bank| bank.id == entry);
-        if staged.resident.code.id() != entry {
+        if cfg!(not(feature = "dynamic-mapped-runtime")) {
+            Some(Self::NoDynamicRuntime)
+        } else if staged.resident.code.id() != entry {
             Some(Self::OtherEntryBank)
         } else if installed.map(|bank| bank.runner_artifact_identity)
             != Some(staged.resident.artifact)
@@ -288,6 +292,10 @@ pub(super) fn adopt_staged(
     let Some(staged) = STAGED.with(|staged| staged.borrow_mut().take()) else {
         return Ok((resolver, generations));
     };
+    if staged.images.is_empty() && staged.resident_gaps.is_empty() {
+        // Nothing to run natively, and nothing that the dynamic lane must run.
+        return Ok((resolver, generations));
+    }
     if let Some(reason) = SkippedStage::of(&staged, &resolver, &generations) {
         eprintln!(
             "[fn64-abi] {} compiled overlay images and {} resident gaps are not used: {reason:?}",

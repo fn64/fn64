@@ -1126,11 +1126,9 @@ impl CanonicalLiveBlockProgramV1 {
         }
     }
 
-    /// Whether resolving `target_pc` again would leave host bindings alone:
-    /// [`Self::refresh_dynamic_host_bindings_at`] would neither scan nor
-    /// evict, and no running-thread handle is waiting to be published.
-    /// Reached only after a resolution of `target_pc`, which already trapped
-    /// if the target was ambiguous.
+    /// Whether resolving `target_pc` would leave host bindings alone:
+    /// [`Self::refresh_dynamic_host_bindings_at`] would neither scan, evict nor
+    /// trap, and no running-thread handle is waiting to be published.
     pub(super) fn dynamic_host_bindings_settled_at(
         &self,
         target_pc: GuestPc,
@@ -1152,7 +1150,10 @@ impl CanonicalLiveBlockProgramV1 {
                 .dynamic_host_bindings
                 .borrow()
                 .as_ref()
-                .is_none_or(|state| !state.target_or_dependency_mutated(physical, mem))
+                .is_none_or(|state| {
+                    !state.ambiguous_candidates.contains_key(&physical)
+                        && !state.target_or_dependency_mutated(physical, mem)
+                })
     }
 
     /// Validate the dynamic host binding that owns `target_pc`'s physical

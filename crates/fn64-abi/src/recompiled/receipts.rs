@@ -613,6 +613,9 @@ pub enum BootstrapImportErrorV1 {
         field: &'static str,
     },
     InstalledRomMismatch,
+    /// The install adopted compiled overlays, which leave some code to the
+    /// dynamic runtime. Boot it with a `_with_dynamic_mapped_v1` entry.
+    OverlaysNeedDynamicRuntime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -1636,6 +1636,11 @@ pub unsafe fn boot_thread0_catalog_generation_program_v1(
 ) {
     let entry = install.resolver.entry();
     validate_boot_context(entry.pc, &boot_context);
+    assert!(
+        install.resolver.overlays.is_none(),
+        "{}",
+        BootstrapImportErrorV1::OverlaysNeedDynamicRuntime
+    );
     let live = set_catalog_generation_program(install, rdram_len);
     unsafe {
         boot_thread0_catalog_live_v1(
@@ -1701,6 +1706,9 @@ pub fn boot_thread0_validated_catalog_generation_program_v1(
         installed.byte_len == receipt.rom_byte_len && installed.sha256 == receipt.rom_sha256
     }) {
         return Err(BootstrapImportErrorV1::InstalledRomMismatch);
+    }
+    if install.resolver.overlays.is_some() {
+        return Err(BootstrapImportErrorV1::OverlaysNeedDynamicRuntime);
     }
     let entry = install.resolver.entry();
     validate_boot_context(entry.pc, &boot_context);

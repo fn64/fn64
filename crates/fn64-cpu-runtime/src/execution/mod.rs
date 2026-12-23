@@ -1275,6 +1275,13 @@ pub trait TransferResolver {
     /// that asked for a lookup ([`crate::request_native_image_lookup`]).
     const RETIRES_NATIVE_IMAGES: bool = false;
 
+    /// Whether the caller has work to do before a turn starts at `target_pc`
+    /// ([`LateHostBindings::entry_unsettled`]). Asked only of a resolver that
+    /// [retires native images](Self::RETIRES_NATIVE_IMAGES).
+    fn needs_caller(&self, _target_pc: GuestPc, _ctx: &RecompContext, _mem: &Rdram<'_>) -> bool {
+        false
+    }
+
     fn resolve(
         &mut self,
         source_bank: BankId,
@@ -1316,6 +1323,18 @@ pub trait LateHostBindings {
     /// this runs once per call whose target the installed catalog does not
     /// list.
     fn late_call(&self, target_pc: GuestPc, ctx: &RecompContext, mem: &Rdram<'_>) -> LateCall;
+
+    /// Whether the implementor must revalidate its bindings before native code
+    /// that stands in for dynamic blocks starts at `target_pc`, as it would before
+    /// the dynamic block there. Calls ask [`Self::late_call`] instead.
+    fn entry_unsettled(
+        &self,
+        _target_pc: GuestPc,
+        _ctx: &RecompContext,
+        _mem: &Rdram<'_>,
+    ) -> bool {
+        false
+    }
 }
 
 /// Answer of [`LateHostBindings::late_call`].

@@ -227,6 +227,20 @@ stay those of the dynamic build. The write observer and the block dispatcher wit
 this lookup are separate instances of the same code, chosen when the catalog is
 installed. A build without overlays runs the ones without it.
 
+**Native code starts after the scan its dynamic block would start after.** The
+dynamic lane revalidates host bindings before every block, and a scan can move the
+running-thread global that the block then reads. An image or a gap can be entered
+without a call: by a jump, a thread start, an exception return or a linked turn.
+So the host scans before it enters one, and the dispatcher returns at the end of a
+turn whose next entry in an image or a gap still needs a scan
+(`LateHostBindings::entry_unsettled`). Entries of proven code need none, as in a
+dynamic build.
+
+**Overlays need the dynamic runtime.** Native code leaves some entries to it.
+Booting an install with overlays without that runtime is refused, and a build that
+doesn't link it skips the staged images. A stage with no images and no gaps is
+consumed and changes nothing.
+
 **Resident code stays resident.** No image holds an address of proven resident
 code, even when an overlay loads over it. That address takes the path it takes
 in a dynamic build: the resident runner checks its live words, and the dynamic

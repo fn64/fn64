@@ -18,6 +18,7 @@ const ADDIU_T1: u32 = 0x2529_0001; // addiu t1, t1, 1
 const ADDIU_V0: u32 = 0x2402_0000; // addiu v0, zero, 0
 const J_INSTALL: u32 = 0x0800_0000 | 0x7000 >> 2; // j 0x80007000
 const J_SECOND: u32 = 0x0800_0000 | 0x9014 >> 2; // j 0x80009014
+const J_GAP: u32 = 0x0800_0000 | 0x91f0 >> 2; // j 0x800091f0
 const SW_ZERO_PAGE_BEFORE: u32 = 0xAFA0_F000; // sw zero, -4096(sp)
 const SW_ZERO_A0: u32 = 0xAC80_0000; // sw zero, 0(a0)
 const TAIL: u32 = 0x2403_0063; // addiu v1, zero, 99
@@ -28,16 +29,16 @@ const RESIDENT_BANK: u64 = 0xb007;
 const OVERLAY_BANK: u64 = 0xe2;
 const OTHER_OVERLAY_BANK: u64 = 0xe4;
 
-/// Five functions, and a last word that none of them runs. The last three jump
-/// into the second. They store to a page before `sp` in the delay slot, load
-/// from `sp`, and store to both a page before `sp` and `a0`.
-const IMAGE_WORDS: [u32; 17] = image(TAIL);
+/// Six functions, and a last word that none of them runs. Three jump into the
+/// second. They store to a page before `sp` in the delay slot, load from `sp`,
+/// and store to both a page before `sp` and `a0`. The sixth jumps into the gap.
+const IMAGE_WORDS: [u32; 19] = image(TAIL);
 /// The same functions in front of another last word.
-const OTHER_IMAGE_WORDS: [u32; 17] = image(OTHER_TAIL);
+const OTHER_IMAGE_WORDS: [u32; 19] = image(OTHER_TAIL);
 const IMAGE: (u32, &[u32]) = (0x8000_9000, &IMAGE_WORDS);
 const OTHER_IMAGE: (u32, &[u32]) = (0x8000_9000, &OTHER_IMAGE_WORDS);
 
-const fn image(tail: u32) -> [u32; 17] {
+const fn image(tail: u32) -> [u32; 19] {
     [
         LW_T0,
         ADDU_T1,
@@ -55,6 +56,8 @@ const fn image(tail: u32) -> [u32; 17] {
         SW_ZERO_PAGE_BEFORE,
         J_SECOND,
         SW_ZERO_A0,
+        J_GAP,
+        NOP,
         tail,
     ]
 }

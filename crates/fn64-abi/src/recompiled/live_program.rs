@@ -1526,6 +1526,11 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
             LateCall::Unbound
         }
     }
+
+    fn entry_unsettled(&self, target_pc: GuestPc, ctx: &RsContext, mem: &Rdram<'_>) -> bool {
+        !self.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
+            && self.stands_in_for_a_dynamic_block(target_pc)
+    }
 }
 
 #[cfg(not(feature = "dynamic-mapped-runtime"))]
@@ -2694,6 +2699,18 @@ impl CanonicalLiveBlockProgramV1 {
             self.resolve_transfer(source_bank, target_pc)
                 .map(CatalogCallResolutionV1::Guest)
         }
+    }
+
+    /// Whether the dynamic lane would run `pc` in a build without native overlays:
+    /// the code at it is an overlay image's or a resident gap's.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn stands_in_for_a_dynamic_block(&self, pc: GuestPc) -> bool {
+        let Some(overlays) = &self.install.overlays else {
+            return false;
+        };
+        overlays.in_resident_gap(pc.get())
+            || (self.generations.as_ref())
+                .is_some_and(|generations| generations.borrow().covers(pc))
     }
 
     /// Which of the two instances of the block dispatcher runs this install.
