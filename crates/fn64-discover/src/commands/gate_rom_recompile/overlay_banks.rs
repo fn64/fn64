@@ -14,7 +14,7 @@ use fn64_discover::block_pack::{MaterializedPackedBank, MaterializedPackedBlock}
 use fn64_discover::dense_aot_pack::dense_aot_artifact_bank_id;
 use fn64_discover::NormalizedRom;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Bounds generated code on a ROM whose overlays exceed any seen so far.
@@ -67,8 +67,6 @@ pub(super) struct OverlayPlan {
     pub(super) boot_pieces: Vec<BootPiece>,
     /// Overlay code, one contiguous block each. An overlay yields several.
     pub(super) images: Vec<MaterializedPackedBank>,
-    /// By bank ID, the word that follows an image in its overlay.
-    next_words: BTreeMap<u64, u32>,
     /// Extents of the resident blocks taken out of `resident`. Every word was
     /// a static entry, where the dynamic lane ends a block.
     pub(super) resident_entries: Vec<Range<u32>>,
@@ -82,7 +80,6 @@ impl OverlayPlan {
             gaps: Vec::new(),
             boot_pieces: Vec::new(),
             images: Vec::new(),
-            next_words: BTreeMap::new(),
             resident_entries: Vec::new(),
             excluded: Vec::new(),
         }
@@ -131,7 +128,7 @@ impl OverlayPlan {
                     bank_index: 1 + self.boot_pieces.len() + index,
                     first_shard: 0,
                     block: &image.blocks[0],
-                    next_word: self.next_words.get(&image.bank_id).copied(),
+                    next_word: None,
                 }
                 .emit(&self.resident_entries)?,
             );
@@ -187,11 +184,7 @@ pub(super) fn plan(input: &OverlayPlanInput<'_>) -> Result<OverlayPlan, String> 
                 if images.is_empty() {
                     plan.excluded.push(OverlayExclusion::NotCode);
                 }
-                for (image, next_word) in images {
-                    plan.next_words
-                        .extend(next_word.map(|word| (image.bank_id, word)));
-                    candidates.push(image);
-                }
+                candidates.extend(images);
             }
         }
     }
@@ -437,12 +430,6 @@ fn boot_slots(boot: &PhysicalBank, images: &[MaterializedPackedBank]) -> Vec<Ran
     merged
 }
 
-fn ends_in_transfer(words: &[u32]) -> bool {
-    words
-        .last()
-        .is_some_and(|&word| fn64_cpu_runtime::decode(word).has_delay_slot())
-}
-
 /// One contiguous block to emit with every turn ending where the dynamic lane
 /// ends a basic block. Stalls are booked per turn, so guest time is the same
 /// whether the block runs natively or not.
@@ -451,7 +438,10 @@ struct DenseBlock<'a> {
     bank_index: usize,
     first_shard: usize,
     block: &'a MaterializedPackedBlock,
-    /// The word after the block, when the same bank holds it.
+    /// The delay slot of a control transfer in the last word of the block. Only
+    /// the resident bank may own one whose delay slot it does not cover: if that
+    /// word changes, an overlay's digest still matches, and the runtime would
+    /// select the same rejecting image again.
     next_word: Option<u32>,
 }
 
@@ -503,37 +493,82 @@ impl DenseBlock<'_> {
 /// cuts are required. Optional cuts keep functions small, and go only where no
 /// straight-line run can cross: after a delay slot nothing jumps into.
 fn shard_ends(start_va: u32, words: &[u32], static_entries: &[Range<u32>]) -> Vec<usize> {
-    let instrs: Vec<Instruction> = words
-        .iter()
-        .copied()
-        .map(fn64_cpu_runtime::decode)
-        .collect();
-    let va = |index: usize| start_va + index as u32 * 4;
-    let targets: BTreeSet<u32> = instrs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instr)| branch_target(instr, va(index)))
-        .collect();
+    let blocks = BlockEnds::new(start_va, words);
     let mut ends = Vec::new();
     let mut start = 0;
     for end in 1..=words.len() {
-        let last = end - 1;
-        let is_static = |pc: u32| static_entries.iter().any(|entries| entries.contains(&pc));
+        let pc = start_va + end as u32 * 4;
         let required = end == words.len()
-            || va(end).is_multiple_of(PAGE_BYTES)
-            || is_static(va(end))
-            || (!instrs[last].has_delay_slot() && instrs[last].terminates_dynamic_basic_block());
-        let optional = end - start >= SHARD_TARGET_WORDS
-            && last > 0
-            && instrs[last - 1].has_delay_slot()
-            && !instrs[last].has_delay_slot()
-            && !targets.contains(&va(last));
+            || static_entries.iter().any(|entries| entries.contains(&pc))
+            || blocks.required(end);
+        let optional = end - start >= SHARD_TARGET_WORDS && blocks.after_delay_slot(end);
         if required || optional {
             ends.push(end);
             start = end;
         }
     }
     ends
+}
+
+/// Where the dynamic lane's straight-line runs end within a block of words.
+struct BlockEnds {
+    start_va: u32,
+    instrs: Vec<Instruction>,
+    targets: BTreeSet<u32>,
+}
+
+impl BlockEnds {
+    fn new(start_va: u32, words: &[u32]) -> Self {
+        let instrs: Vec<_> = words
+            .iter()
+            .copied()
+            .map(fn64_cpu_runtime::decode)
+            .collect();
+        let targets = instrs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, instr)| branch_target(instr, start_va + index as u32 * 4))
+            .collect();
+        Self {
+            start_va,
+            instrs,
+            targets,
+        }
+    }
+
+    fn va(&self, index: usize) -> u32 {
+        self.start_va + index as u32 * 4
+    }
+
+    /// The dynamic lane ends every block that reaches word `end`.
+    fn required(&self, end: usize) -> bool {
+        let last = &self.instrs[end - 1];
+        self.va(end).is_multiple_of(PAGE_BYTES)
+            || (!last.has_delay_slot() && last.terminates_dynamic_basic_block())
+    }
+
+    /// Word `end` follows a delay slot nothing here jumps into.
+    fn after_delay_slot(&self, end: usize) -> bool {
+        end >= 2
+            && self.instrs[end - 2].has_delay_slot()
+            && !self.instrs[end - 1].has_delay_slot()
+            && !self.targets.contains(&self.va(end - 1))
+    }
+
+    /// The most words that hold the delay slot of every control transfer among
+    /// them. The whole straight-line run before a severed one is given up: a
+    /// cut inside it would end a turn where the dynamic lane does not.
+    fn owned_words(&self) -> usize {
+        let len = self.instrs.len();
+        let severed = |end: usize| self.instrs[end - 1].has_delay_slot();
+        if len == 0 || !severed(len) {
+            return len;
+        }
+        (1..len)
+            .rev()
+            .find(|&end| !severed(end) && (self.required(end) || self.after_delay_slot(end)))
+            .unwrap_or(0)
+    }
 }
 
 fn drop_images(
@@ -603,7 +638,7 @@ fn rom_words(
         .collect())
 }
 
-/// The runs of code pages in one overlay image, each with the word after it.
+/// The runs of code pages in one overlay image.
 ///
 /// A load image usually carries data the guest writes, and one changed byte
 /// fails the digest of everything it covers. Pages that look like data are left
@@ -612,38 +647,27 @@ fn code_images(
     rom: &NormalizedRom,
     mapping: &PhysicalBank,
     extent: Range<u32>,
-) -> Result<Vec<(MaterializedPackedBank, Option<u32>)>, String> {
+) -> Result<Vec<MaterializedPackedBank>, String> {
     let words = rom_words(rom, mapping, &extent)?;
     let runs = page_runs(extent.start, words.len(), |page| {
         looks_like_code(&words[page])
     });
     let mut images = Vec::new();
-    for mut run in runs {
-        // The emitter needs the delay slot of every control transfer it owns.
-        while run.end == words.len() && ends_in_transfer(&words[run.clone()]) {
-            run.end -= 1;
-        }
-        if run.is_empty() {
+    for run in runs {
+        let start_va = extent.start + run.start as u32 * 4;
+        let owned = BlockEnds::new(start_va, &words[run.clone()]).owned_words();
+        if owned == 0 {
             continue;
         }
-        let start_va = extent.start + run.start as u32 * 4;
         let block = MaterializedPackedBlock {
             start_va,
-            words: words[run.clone()].to_vec(),
+            words: words[run.start..run.start + owned].to_vec(),
         };
-        images.push((
-            MaterializedPackedBank {
-                bank: mapping.bank.clone(),
-                bank_id: dense_aot_artifact_bank_id(
-                    &rom.sha256,
-                    &mapping.bank,
-                    start_va,
-                    &block.words,
-                ),
-                blocks: vec![block],
-            },
-            words.get(run.end).copied(),
-        ));
+        images.push(MaterializedPackedBank {
+            bank: mapping.bank.clone(),
+            bank_id: dense_aot_artifact_bank_id(&rom.sha256, &mapping.bank, start_va, &block.words),
+            blocks: vec![block],
+        });
     }
     Ok(images)
 }
@@ -853,10 +877,67 @@ mod tests {
             ..physical("a", OVERLAY_A_ROM, 0x8010_0d00)
         };
         let images = code_images(&rom, &mapping, 0x8010_0d00..0x8010_2d00).unwrap();
-        assert_eq!(extent(&images[0].0), 0x8010_0d00..0x8010_2000);
-        // Its delay slot is the first word of the page left out.
-        assert_eq!(images[0].1, Some(words[first + 1024]));
         assert_eq!(images.len(), 1, "a data page is not compiled");
+        // The branch's delay slot is the first word of the page left out, so
+        // the image ends after the last whole branch pair instead.
+        let pair = (10..first + 1022).step_by(40).last().unwrap();
+        let end = 0x8010_0d00 + (pair as u32 + 2) * 4;
+        assert_eq!(extent(&images[0]), 0x8010_0d00..end);
+    }
+
+    #[test]
+    fn no_image_owns_a_transfer_whose_delay_slot_it_does_not_cover() {
+        // One page more than an image may hold, all code, with a branch in the
+        // last word of every page.
+        let page = PAGE_BYTES as usize / 4;
+        let mut words = vec![ADDIU; (MAX_IMAGE_PAGES + 1) * page + 1];
+        for at in (10..words.len() - 1).step_by(40) {
+            words[at] = JR_RA;
+        }
+        for at in (page - 1..words.len()).step_by(page) {
+            words[at] = JR_RA;
+        }
+        let mut bytes = vec![0; 0x2000 + words.len() * 4];
+        bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        for (index, word) in words.iter().enumerate() {
+            let at = OVERLAY_A_ROM as usize + index * 4;
+            bytes[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let rom = fn64_discover::normalize(&bytes).unwrap();
+        let end = 0x8010_0000 + words.len() as u32 * 4;
+        let mapping = PhysicalBank {
+            rom_end: OVERLAY_A_ROM + words.len() as u32 * 4,
+            va_end: end,
+            ..physical("a", OVERLAY_A_ROM, 0x8010_0000)
+        };
+        let images = code_images(&rom, &mapping, 0x8010_0000..end).unwrap();
+        assert_eq!(images.len(), 2);
+        assert!(extent(&images[0]).end < extent(&images[1]).start);
+        for image in &images {
+            // The emitter has no lookahead, so it refuses a severed transfer.
+            let block = |block| DenseBlock {
+                bank: image,
+                bank_index: 1,
+                first_shard: 0,
+                block,
+                next_word: None,
+            };
+            assert!(block(&image.blocks[0]).emit(&[]).is_ok());
+            let mut severed = image.blocks[0].clone();
+            severed.words.push(JR_RA);
+            assert!(block(&severed).emit(&[]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_severed_transfer_gives_up_its_whole_straight_line_run() {
+        let owned = |words: &[u32]| BlockEnds::new(0x8010_0100, words).owned_words();
+        assert_eq!(owned(&[ADDIU, JR_RA, 0, ADDIU]), 4);
+        assert_eq!(owned(&[ADDIU, JR_RA, 0, ADDIU, ADDIU, JR_RA]), 3);
+        assert_eq!(owned(&[ADDIU, MTC0_COMPARE, ADDIU, JR_RA]), 2);
+        assert_eq!(owned(&[ADDIU, ADDIU, JR_RA]), 0);
+        // `beq zero, zero` into the delay slot: a run can cross the cut there.
+        assert_eq!(owned(&[JR_RA, 0, 0x1000_0001, 0, 0x1000_fffe, JR_RA]), 2);
     }
 
     #[test]
