@@ -1,0 +1,134 @@
+# Desktop performance recorder
+
+The interactive shell measures completed real-time VI pumps. Ordinary play
+keeps a fixed history in memory. To save it, pass `--perf-report <FILE>`
+when launching a game. Choose a new file in an existing directory. A clean
+exit writes one local JSON document. An existing file is never replaced.
+There is no upload. Boot steps, interrupted netplay attempts and headless
+diagnostic loops are outside this measurement.
+
+The emulation thread owns [Recorder::save](../crates/fn64-shell/src/perf.rs).
+A future UI command or lab runner should use this writer. It selects individual
+settings and validates the revision and model. It never serializes a launch
+command, game title, file path, profile, username, input, pixel or ROM bytes.
+
+## Reading fn64.performance.v1
+
+All durations are integer nanoseconds unless otherwise indicated. Times are
+relative to recorder creation. Read null or the explicit string `unknown`
+as unknown. Neither establishes a pass.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `fn64.performance.v1` |
+| `game` | First 12 lowercase hex digits of the normalized ROM SHA-256 |
+| `engine_revision`, `mac_model` | Native cache revision or source HEAD when available, and macOS hardware model |
+| `engine` | `dynamic` or `native` resident program. Native sessions can also run dynamic overlays. |
+| `settings` | Effective renderer, requested audio output, render scale, MSAA, presentation frame rate, VI deblur and CRT mode at export |
+| `pumps`, `late_by_cause` | Session pump count and counts of budget breaches by primary cause |
+| `gap_pumps`, `gap_slots` | Pumps observing new host silence and total interleaved output sample slots lost |
+| `progress` | Run, slowest and fastest sliding second rates with their end timestamps, maximum completion gap and discontinuity flag |
+| `inserted_ns`, `removed_ns`, `dropped_slots` | Session totals of actual splice durations and dropped output slots. Audio counters are null without stream observations. |
+| `mailbox_replacements`, `window_replacements` | Payloads replaced before the window took them, and after take but before staging. These can include intentional holds. |
+| `submissions`, `max_picture_age_ns` | Successful host submissions and maximum observed age at submission |
+| `worst_second` | Trailing window ending at a pump with the greatest sum of positive wall minus budget, breaking ties by gap slots then pump count. Includes start and end, pumps, late count, excess and gap slots. |
+| `slowest_pump` | Maximum wall-time row, retained independently of wrap |
+| `recent`, `incidents` | Up to 512 latest pumps and 2,048 rows around incidents. Each late pump, audio gap, drop or replacement saves two seconds before and after, bounded by available history. Overlapping incidents coalesce. Join arrays by one-based `pump`. |
+| `overwritten_incident_rows` | Rows evicted from incident storage. Session counts survive eviction. |
+
+For speed use `progress.slowest_second`. Progress uses emulated master cycles
+sampled at field completion (`guest_cycle`) divided by the runtime CPU clock
+frequency. The wall clock is independent of pacing reanchors. From the first
+through last completed pump, interpolate between adjacent points and check
+windows ending at each completion and one second after each completion.
+The ratio is guest seconds per real second. A window shorter than one
+second has no extrema. Non-increasing timestamps, a guest clock rollback or
+exhausting the 512-point interpolation buffer invalidate the rates. This
+measurement excludes unfinished stalls after the last observed completion.
+The raw endpoint gap remains visible. `outside_native_share` is unknown pending
+pre-batching instruction accounting. Engine selection alone cannot prove
+native coverage.
+
+The separate `worst_second` is a work-overrun metric. It does not infer display speed
+or include time asleep between fields. Inspect the cadence fields for a
+late start after a cheap pump.
+
+## Row measurements and causes
+
+Each row has `pump`, `end_ns`, `engine`, `wall_ns`, `cpu_ns` and `budget_ns`.
+The budget is the following field's duration, matching the shell heartbeat.
+`target_field_hz` is its reciprocal, sampled anew each pump. The device
+fabric derives this interval from the TV clock and live VI H_SYNC and
+V_SYNC registers using `TvType::programmed_field_cycles`. For example, NTSC
+with register values 3093 and 525 gives about 59.826 Hz after rounding to
+master cycles and then nanoseconds. PAL and mode changes follow the same
+path. Progress compares elapsed guest time directly to real time across
+these changes.
+The wall interval ends before redraw preparation. CPU time is the calling
+thread's scheduled time during pump work, when the OS supplies it.
+
+- `guest_ns` is executor wall time including runtime work, less nested
+  rendering, sound, other RSP work and joins. `sound_ns` uses actual audio
+  task headers retained across resumes. `drawing_wait_ns` sums
+  `executor_join_ns` (dependency joins) and `deadline_join_ns` (DPC retirement).
+  `other_ns` is the remaining wall time. Worker busy time (`worker_busy_ns`)
+  covers completed batches since the preceding sample and may overlap any
+  stage. It never adds to wall time.
+- `rsp` separates paced audio, other audio and non-audio, each with suspended
+  and terminal exits. Each bucket counts segments, wall and interpreter
+  nanoseconds and new steps. A resume excludes steps already counted.
+  The legacy census uses its broader non-graphics LLE definition.
+- `new_blocks` and `translation_ns` measure new dynamic basic-block admissions.
+  `pipelines` counts wgpu pipeline creations on all threads since the last
+  sample. Only synchronous creation on the pump thread contributes
+  `pipeline_ns`. These durations overlap stages.
+- `next_start_debt_ns` is the following start's lateness against the scheduled
+  deadline before reanchoring. The last row has no successor. `wait` describes
+  the last positive timed receive before a pump. It records `intended_wait_ns`
+  and `wake_reason`. Only a timeout yields `timeout_return_late_ns`, measured
+  immediately after receive, before processing commands.
+- `present_interval_ns` is the interval between the latest two successful
+  window submissions when a new report arrived. `picture_age_ns` measures
+  from source pump completion to submission, including preparation and
+  mailbox delay. Repeated submissions retain the source time. These are host
+  submissions. Actual `display_time` is unknown. Per-row replacement counts
+  cover the interval since the previous sample.
+- `queued_frames` counts host audio frames. `gap_slots` counts new underrun
+  slots since the last sample and `contention_slots` counts the contention
+  subset. `gap_cause` distinguishes `underrun`, `contention` and `mixed`. An inconsistent snapshot yields `unknown`.
+  This is independent of lateness. A gap does not establish which preceding
+  field starved playback. `correction_ppm` gives the last requested output
+  frames per million nominal frames, with unity at 1,000,000. Inserted and
+  removed time counts the splicer's actual edits separately, rounded down
+  to nanoseconds per DMA. The device's `playback_speed` remains unknown
+  until output landmarks establish source progression.
+- `thermal` is the window thread's roughly once-per-second macOS sample
+  (nominal, fair, serious, critical or unknown). `build_running` covers
+  discovery or compilation for the session observed at either pump boundary.
+  Neither proves causation.
+
+`late_cause` is null at or below budget. A cause must occupy more than half
+the wall interval. The first qualifying cause wins in this order.
+
+1. `off_cpu` uses wall minus CPU minus known drawing waits. Voluntary blocking
+   and descheduling cannot be distinguished by this clock.
+2. `drawing_wait` uses both join classes.
+3. `sound` uses all audio segments.
+4. `first_visit` uses measured translation and synchronous pipeline time.
+5. `guest` excludes translation. `other` excludes pipeline work.
+6. `unknown` covers mixed or inconsistent measurements.
+
+## Validation
+
+Use the synthetic `perf` tests in fn64-shell and fn64-abi. On a quiet Mac run
+`scripts/cargo-slot.sh test --release -p fn64-shell perf_cost_three_arms -- --ignored --nocapture`.
+The synthetic loop compares equal guest work with recording off, clocks
+only and full recording. It also amplifies the clock pair in isolation.
+
+For desktop acceptance alternate `--perf-probe off`, `--perf-probe clock-only`
+and the default on identical inputs in one build with native builds idle.
+Compare the incremental CPU cost per pump. The pair must cost at most 0.05%
+and total cost less than 1%. If clocks exceed their limit, remove the
+per-pump clock reads before shipping. Disabling file export leaves their
+cost unchanged. Check the distribution of causes separately on the target
+workloads. A synthetic timing run alone cannot qualify desktop performance.

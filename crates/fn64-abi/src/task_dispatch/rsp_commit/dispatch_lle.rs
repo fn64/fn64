@@ -145,16 +145,16 @@ unsafe fn run_segment(
     // bypasses that boundary and forwards raw DPC work directly, so record the
     // whole recognized LLE phase here and retain a separate breakdown from
     // the aggregate graphics-phase total.
-    let gfx_started = (recognize_graphics_microcode && PHASE_TIMING.with(Cell::get))
-        .then(std::time::Instant::now);
+    let gfx_started =
+        (recognize_graphics_microcode && time_pump_stages()).then(std::time::Instant::now);
     // NON-graphics LLE -- in the WM2000 block lane that is the audio ucode,
     // which runs under `AudioTaskExecutionPolicy::LleAccuracy` and therefore
     // never reaches `dispatch_audio_task` (the only site that feeds
     // `AUDIO_DISPATCH_NS`). Untimed, its cost silently joined "executor self"
     // and read as runtime overhead. Time it here so the phase split accounts
     // for every task the RSP interpreter runs, not just the graphics ones.
-    let non_gfx_started = (!recognize_graphics_microcode && PHASE_TIMING.with(Cell::get))
-        .then(std::time::Instant::now);
+    let non_gfx_started =
+        (!recognize_graphics_microcode && time_pump_stages()).then(std::time::Instant::now);
     let mut rsp_execution_ns = 0u64;
     let mut raw_rdp_ns = 0u64;
 
@@ -189,6 +189,38 @@ unsafe fn run_segment(
         _ => fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK,
     };
     let paced = pollable && task_addr.is_none() && audio_task;
+    let finish_segment = |suspended, steps: u64, interpreter_ns, rdp_ns| {
+        let Some(start) = gfx_started.or(non_gfx_started) else {
+            return;
+        };
+        let elapsed = start.elapsed().as_nanos() as u64;
+        let kind = if paced {
+            SegmentKind::PacedAudio
+        } else if audio_task {
+            SegmentKind::OtherAudio
+        } else {
+            SegmentKind::NonAudio
+        };
+        note_rsp_segment(kind, suspended, elapsed, interpreter_ns, steps);
+        // Preserve the census's graphics/non-graphics split and count a
+        // completed task only once, even when its time spans several pumps.
+        if recognize_graphics_microcode {
+            GFX_NS.set(GFX_NS.get() + elapsed);
+            GFX_LLE_NS.set(GFX_LLE_NS.get() + elapsed);
+            GFX_LLE_RSP_NS.set(GFX_LLE_RSP_NS.get() + interpreter_ns);
+            GFX_LLE_RDP_NS.set(GFX_LLE_RDP_NS.get() + rdp_ns);
+            if !suspended {
+                GFX_CALLS.set(GFX_CALLS.get() + 1);
+                GFX_LLE_CALLS.set(GFX_LLE_CALLS.get() + 1);
+            }
+        } else {
+            AUDIO_LLE_NS.set(AUDIO_LLE_NS.get() + elapsed);
+            AUDIO_LLE_RSP_NS.set(AUDIO_LLE_RSP_NS.get() + interpreter_ns);
+            if !suspended {
+                AUDIO_LLE_CALLS.set(AUDIO_LLE_CALLS.get() + 1);
+            }
+        }
+    };
     let first_slice = matches!(segment, Segment::Start);
     let slice_origin = match &segment {
         Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
@@ -282,22 +314,7 @@ unsafe fn run_segment(
         } else {
             CHUNK_STEPS
         };
-        // Arm on EITHER branch. This used to read `gfx_started.map(..)`, which
-        // is `None` on the audio branch, so `rsp_execution_ns` stayed 0 there
-        // and the `AUDIO_LLE_RSP_NS` accumulation at the bottom of this
-        // function (:384) -- already written, already plumbed through to
-        // `audio_lle_rsp_ms` -- reported 0.000 on every run since it was added.
-        //
-        // That dead timer is why "the audio RSP path runs at 8.3 ns/instr"
-        // circulated: with no audio measurement to divide by, the figure was
-        // built from the GRAPHICS numerator over the COMBINED gfx+audio step
-        // count. Same numerator, two denominators -- perf-method rule 2's
-        // error in a new costume. This makes the comparison possible.
-        //
-        // `PHASE_TIMING` gates both `gfx_started` and `non_gfx_started`, so an
-        // unset run still takes no clock read.
-        let rsp_started =
-            (gfx_started.is_some() || non_gfx_started.is_some()).then(std::time::Instant::now);
+        let rsp_started = time_pump_stages().then(std::time::Instant::now);
         let (result, poll) = if paced {
             let result = fn64_audio::rsp::run_cached_imem(
                 &cached_program,
@@ -320,13 +337,6 @@ unsafe fn run_segment(
         if let Some(started) = rsp_started {
             rsp_execution_ns = rsp_execution_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
-        // Counts BOTH branches. `rsp_started` above is `gfx_started.map(..)`,
-        // so the RSP wall-time sub-timer never arms on the audio branch and
-        // `audio_lle_rsp_ms` reads 0.000 on every run despite audio LLE being
-        // almost entirely interpretation. These counters do not share that
-        // gate, and they answer the question wall time cannot: whether the
-        // interpreter is expensive per instruction or merely asked to run an
-        // enormous number of them (perf-method rule 3 -- count, do not infer).
         crate::dpc_copy_census::note_rsp_chunk(
             recognize_graphics_microcode,
             result.steps,
@@ -570,6 +580,12 @@ unsafe fn run_segment(
             next_poll: slice_origin
                 .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(total_rsp_cycles)),
         }));
+        finish_segment(
+            true,
+            total_steps - prior_steps,
+            rsp_execution_ns,
+            raw_rdp_ns,
+        );
         return None;
     }
 
@@ -695,23 +711,12 @@ unsafe fn run_segment(
         ));
     }
 
-    if let Some(started) = gfx_started {
-        let elapsed_ns = started.elapsed().as_nanos() as u64;
-        GFX_NS.with(|total| {
-            total.set(total.get().saturating_add(elapsed_ns));
-        });
-        GFX_CALLS.with(|calls| calls.set(calls.get() + 1));
-        GFX_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
-        GFX_LLE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        GFX_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
-        GFX_LLE_RDP_NS.with(|total| total.set(total.get().saturating_add(raw_rdp_ns)));
-    }
-    if let Some(started) = non_gfx_started {
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        AUDIO_LLE_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
-        AUDIO_LLE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
-        AUDIO_LLE_RSP_NS.with(|total| total.set(total.get().saturating_add(rsp_execution_ns)));
-    }
+    finish_segment(
+        false,
+        total_steps - prior_steps,
+        rsp_execution_ns,
+        raw_rdp_ns,
+    );
 
     Some(LleTaskResult {
         steps: total_steps.max(1),
@@ -1196,6 +1201,53 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         task,
         machine_state,
     }
+}
+
+#[test]
+fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
+    use fn64_runtime::{RspMemAddr, RspMemoryBank};
+
+    crate::load_rom(vec![0; 64]);
+    let mut rdram = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    // 2,100 decrement/branch pairs. A branch includes its delay slot.
+    let program = [0x2402_0834u32, 0x2442_ffff, 0x1440_fffe, 0, 0x0000_000d];
+    let imem: Vec<_> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+    // SAFETY: teardown precedes drop of this allocation.
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(RspMemAddr::from_parts(RspMemoryBank::Imem, 0), &imem)
+            .unwrap();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(
+                    RspMemoryBank::Dmem,
+                    fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
+                ),
+                &M_AUDTASK.to_be_bytes(),
+            )
+            .unwrap();
+    });
+    crate::pi::set_live_sp_pc(0);
+    record_pump_stages(true);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+    let first = pump_totals().rsp.paced_audio;
+    assert_eq!(first.suspended.segments, 1);
+    assert_eq!(first.suspended.steps, 4096);
+    assert_eq!(first.terminal.segments, 0);
+    let _ = crate::advance_virtual_time(paced_rsp_deadline().unwrap());
+    let after = pump_totals().rsp;
+    let last = after.paced_audio.terminal;
+    assert_eq!(last.segments, 1);
+    assert_eq!(last.steps, 4202 - 4096);
+    assert_eq!(after.paced_audio.suspended.steps, first.suspended.steps);
+    assert_eq!(after.non_audio.terminal.segments, 0);
+    for part in [first.suspended, last] {
+        assert!(part.interpreter_ns > 0 && part.interpreter_ns <= part.wall_ns);
+    }
+    record_pump_stages(false);
+    let _ = crate::teardown_and_reset_session();
 }
 
 #[test]

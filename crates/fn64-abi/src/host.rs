@@ -1,7 +1,7 @@
 use super::*;
 use crate::task_dispatch::{
     executor_split_enabled, note_executor_split, EXECUTOR_CALLS, EXECUTOR_NS, EXEC_DEVTIME_NS,
-    EXEC_MIRROR_CALLS, EXEC_MIRROR_NS, EXEC_RESUME_NS, PHASE_TIMING,
+    EXEC_MIRROR_CALLS, EXEC_MIRROR_NS, EXEC_RESUME_NS,
 };
 
 // ---------------------------------------------------------------------
@@ -728,7 +728,7 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
     }
     crate::task_dispatch::INSIDE_RUN_ONE_STEP.with(|f| f.set(true));
     let _step_depth = StepDepth;
-    let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);
+    let started = crate::task_dispatch::time_pump_stages().then(std::time::Instant::now);
     if let Some(held_target) = crate::si::held_controller_time_target() {
         // A previous step's committed time target stopped at a controller poll
         // whose input had not arrived. No guest may run until that target is

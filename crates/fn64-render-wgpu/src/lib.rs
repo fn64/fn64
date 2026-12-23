@@ -154,6 +154,8 @@ mod device;
 mod diag_env;
 pub mod interpolation;
 mod knobs;
+mod pipeline_timing;
+pub use pipeline_timing::pipeline_totals;
 pub mod post_process;
 mod production;
 mod raw_dpc;

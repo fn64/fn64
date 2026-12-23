@@ -12,6 +12,7 @@ use super::{
     TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT,
     DEPTH_FORMAT,
 };
+use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     host_replay_fragment_wgsl, presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL,
     TRIANGLE_PIPELINE_VERTEX_WGSL,
@@ -1094,7 +1095,7 @@ impl TrianglePipelineRenderer {
         let seed = self
             .gpu
             .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            .recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("fn64-presentation-multisample-seed"),
                 layout: None,
                 vertex: wgpu::VertexState {

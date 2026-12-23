@@ -208,6 +208,7 @@ enum ThreadedRenderWorkerCommand {
         backend: SendRenderBackend,
         bounds: Vec<fn64_render::BoundSubmittedRawDpc>,
         observe_worker: bool,
+        record_busy: bool,
         phase_totals: Option<std::sync::Arc<std::sync::Mutex<WorkerPhaseTotals>>>,
     },
     Shutdown,
@@ -252,6 +253,7 @@ impl ThreadedRenderBackend {
                             bounds,
                             observe_worker,
                             phase_totals,
+                            record_busy,
                         } => {
                             let probe = if phase_totals.is_some() && slow_rows < slow_batch_probe::LIMIT {
                                 slow_probe.get_or_init(slow_batch_probe::Probe::configured).as_ref()
@@ -260,7 +262,8 @@ impl ThreadedRenderBackend {
                             };
                             let members = bounds.len();
                             let measure = observe_worker || phase_totals.is_some();
-                            let worker_started_at = measure.then(std::time::Instant::now);
+                            let worker_started_at =
+                                (measure || record_busy).then(std::time::Instant::now);
                             let worker_cpu_started_at = measure
                                 .then(crate::render_observation::thread_cpu_time)
                                 .flatten();
@@ -272,18 +275,26 @@ impl ThreadedRenderBackend {
                             let mechanism = result.as_ref().ok().and_then(|_| {
                                 backend.take_raw_dpc_task_batch_execution_mechanism()
                             });
-                            let raw_bounds = raw_start.map(|start| (start, slow_batch_probe::raw_ns()));
-                            let worker_span = worker_started_at.map(|started_at| {
-                                let cpu_time = worker_cpu_started_at.and_then(|started| {
-                                    crate::render_observation::thread_cpu_time()
-                                        .and_then(|finished| finished.checked_sub(started))
+                            let raw_bounds =
+                                raw_start.map(|start| (start, slow_batch_probe::raw_ns()));
+                            if record_busy {
+                                WORKER_BUSY_NS.fetch_add(
+                                    worker_started_at.unwrap().elapsed().as_nanos() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            let worker_span =
+                                worker_started_at.filter(|_| measure).map(|started_at| {
+                                    let cpu_time = worker_cpu_started_at.and_then(|started| {
+                                        crate::render_observation::thread_cpu_time()
+                                            .and_then(|finished| finished.checked_sub(started))
+                                    });
+                                    crate::render_observation::RenderWorkerSpan {
+                                        started_at,
+                                        finished_at: std::time::Instant::now(),
+                                        cpu_time,
+                                    }
                                 });
-                                crate::render_observation::RenderWorkerSpan {
-                                    started_at,
-                                    finished_at: std::time::Instant::now(),
-                                    cpu_time,
-                                }
-                            });
                             if let (Some(totals), Some(span)) = (phase_totals, worker_span) {
                                 // The pump can sample concurrently with worker completion. Publish one
                                 // complete span so a batch's count and clocks always land together.
@@ -372,6 +383,7 @@ impl ThreadedRenderBackend {
                 backend,
                 bounds,
                 observe_worker,
+                record_busy: RECORD_PUMPS.get(),
                 phase_totals,
             })
             .is_err()
@@ -1317,9 +1329,8 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
         "a VI edge before the retirement deadline presents the previous field instead of joining"
     );
     pending.note_join(cause);
-    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline
-        || PHASE_TIMING.with(Cell::get))
-    .then(std::time::Instant::now);
+    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline || time_pump_stages())
+        .then(std::time::Instant::now);
     let result = poll_pending_raw_dpc_task_batch(pending, true);
     if let Some(started) = started {
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1327,7 +1338,8 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
             RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
             RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
         }
-        if PHASE_TIMING.with(Cell::get) {
+        if time_pump_stages() {
+            note_nested_stage(elapsed);
             note_render_join_wait(cause, elapsed);
         }
     }
@@ -1661,6 +1673,118 @@ pub fn audio_rates() -> Option<(u32, u32)> {
     })
 }
 
+thread_local! {
+    static RECORD_PUMPS: Cell<bool> = const { Cell::new(false) };
+    static RSP_SEGMENTS: Cell<RspSegments> = Cell::new(RspSegments::default());
+    static NESTED_STAGE_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+// The desktop runs one emulation session per process. Charge completed batches
+// to the interval of publication, independently of the census worker mutex.
+static WORKER_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn record_pump_stages(enabled: bool) {
+    RECORD_PUMPS.set(enabled);
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    fn64_cpu_runtime::fetch::measure_block_admissions(enabled);
+}
+
+pub(crate) fn time_pump_stages() -> bool {
+    RECORD_PUMPS.get() || PHASE_TIMING.with(Cell::get)
+}
+
+// Paced RSP continuations and device deadlines can also run between steps.
+// Only subtract spans that actually ran inside the executor.
+pub(crate) fn note_nested_stage(ns: u64) {
+    if INSIDE_RUN_ONE_STEP.get() {
+        NESTED_STAGE_NS.set(NESTED_STAGE_NS.get().saturating_add(ns));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SegmentTotals {
+    pub segments: u64,
+    pub wall_ns: u64,
+    pub interpreter_ns: u64,
+    pub steps: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SegmentExits {
+    pub suspended: SegmentTotals,
+    pub terminal: SegmentTotals,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RspSegments {
+    pub paced_audio: SegmentExits,
+    pub other_audio: SegmentExits,
+    pub non_audio: SegmentExits,
+}
+
+pub(crate) enum SegmentKind {
+    PacedAudio,
+    OtherAudio,
+    NonAudio,
+}
+
+pub(crate) fn note_rsp_segment(
+    kind: SegmentKind,
+    suspended: bool,
+    wall_ns: u64,
+    interpreter_ns: u64,
+    steps: u64,
+) {
+    note_nested_stage(wall_ns);
+    let mut totals = RSP_SEGMENTS.get();
+    let owner = match kind {
+        SegmentKind::PacedAudio => &mut totals.paced_audio,
+        SegmentKind::OtherAudio => &mut totals.other_audio,
+        SegmentKind::NonAudio => &mut totals.non_audio,
+    };
+    let exit = if suspended {
+        &mut owner.suspended
+    } else {
+        &mut owner.terminal
+    };
+    exit.segments += 1;
+    exit.wall_ns += wall_ns;
+    exit.interpreter_ns += interpreter_ns;
+    exit.steps += steps;
+    RSP_SEGMENTS.set(totals);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PumpTotals {
+    pub executor_ns: u64,
+    pub nested_ns: u64,
+    pub rsp: RspSegments,
+    pub join_ns: u64,
+    pub deadline_ns: u64,
+    pub worker_ns: u64,
+    pub new_blocks: u64,
+    pub translation_ns: u64,
+}
+
+/// Non-destructive subset of phase_timing. No worker lock or max reset.
+pub fn pump_totals() -> PumpTotals {
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    let (new_blocks, translation_ns) =
+        fn64_cpu_runtime::fetch::block_admissions().unwrap_or_default();
+    #[cfg(not(feature = "dynamic-mapped-runtime"))]
+    let (new_blocks, translation_ns) = (0, 0);
+    PumpTotals {
+        executor_ns: EXECUTOR_NS.get(),
+        nested_ns: NESTED_STAGE_NS.get(),
+        rsp: RSP_SEGMENTS.get(),
+        join_ns: RENDER_JOIN_WAIT_NS.get(),
+        deadline_ns: RENDER_JOIN_WAIT_RDP_DEADLINE_NS.get(),
+        worker_ns: WORKER_BUSY_NS.load(std::sync::atomic::Ordering::Relaxed),
+        new_blocks,
+        translation_ns,
+    }
+}
+
 /// Coarse host wall-time totals collected when `FN64_PHASE_TIMING` is set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhaseTiming {
@@ -1882,9 +2006,7 @@ pub(crate) fn note_executor_split(
     }
 }
 
-/// Accumulate a non-VI guest-side render-worker join. The caller reads
-/// `PHASE_TIMING` before taking the clock, so this helper is only reached on
-/// armed runs.
+/// Accumulate a non-VI guest-side render-worker join.
 fn note_render_join_wait(cause: crate::RenderBatchJoinCause, elapsed: u64) {
     if cause == crate::RenderBatchJoinCause::RdpDeadline {
         RENDER_JOIN_WAIT_RDP_DEADLINE_NS.with(|total| total.set(total.get().saturating_add(elapsed)));
@@ -2424,6 +2546,8 @@ pub(crate) fn reset_task_dispatch_for_session() {
     AUDIO_GUEST_RATE.with(|cell| cell.set(0));
     AUDIO_UCODE_FN.with(|cell| cell.set(None));
 
+    RSP_SEGMENTS.set(RspSegments::default());
+    NESTED_STAGE_NS.set(0);
     EXECUTOR_NS.with(|cell| cell.set(0));
     EXECUTOR_CALLS.with(|cell| cell.set(0));
     EXEC_MIRROR_NS.with(|cell| cell.set(0));

@@ -21,6 +21,7 @@
 //! [`RdpRasterBackend::readback_surface`] is called with a valid
 //! [`ReadbackFence`], and are cached per `(SurfaceId, SurfaceGeneration)`.
 
+use crate::pipeline_timing::PipelineDevice;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -219,7 +220,7 @@ impl GpuRdpRasterBackend {
             immediate_size: 0,
         });
 
-        let fill_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let fill_pipeline = device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fn64-rdp-fill-rect-u32"),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -228,7 +229,7 @@ impl GpuRdpRasterBackend {
             cache: None,
         });
 
-        let texrect_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let texrect_pipeline = device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fn64-rdp-texrect-u32"),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -237,7 +238,7 @@ impl GpuRdpRasterBackend {
             cache: None,
         });
 
-        let tri_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let tri_pipeline = device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fn64-rdp-raw-triangle-u32"),
             layout: Some(&pipeline_layout),
             module: &shader,

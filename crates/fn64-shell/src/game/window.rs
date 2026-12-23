@@ -87,6 +87,8 @@ pub(super) struct WindowApp {
     next_rom: Option<std::path::PathBuf>,
     #[cfg(not(fn64_game_linked))]
     native: Option<NativeBuild>,
+    #[cfg(target_os = "macos")]
+    thermal_sample: Option<Instant>,
     /// Handed to the drawer when the window opens.
     room: Option<fn64_net::room::RoomLinkClient>,
 }
@@ -95,6 +97,7 @@ pub(super) struct WindowApp {
 #[cfg(not(fn64_game_linked))]
 struct NativeBuild {
     builds: crate::aot_manager::AotManager,
+    changed: Arc<std::sync::atomic::AtomicBool>,
     rom: std::path::PathBuf,
     /// This process already runs it.
     running: bool,
@@ -169,6 +172,8 @@ impl WindowApp {
             next_rom: None,
             #[cfg(not(fn64_game_linked))]
             native: None,
+            #[cfg(target_os = "macos")]
+            thermal_sample: None,
             room,
         }
     }
@@ -181,11 +186,16 @@ impl WindowApp {
         rom: &std::path::Path,
         running: bool,
     ) {
-        let builds = crate::aot_manager::AotManager::new(paths, || {});
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let notify = changed.clone();
+        let builds = crate::aot_manager::AotManager::new(paths, move || {
+            notify.store(true, std::sync::atomic::Ordering::Release);
+        });
         if !running {
             builds.scan([rom.to_path_buf()]);
         }
         self.native = Some(NativeBuild {
+            changed,
             builds,
             rom: rom.to_path_buf(),
             running,
@@ -429,14 +439,15 @@ impl WindowApp {
     }
 
     fn take_frame(&mut self) {
-        if let Some(frame) = self.session.as_ref().and_then(EmuSession::take_frame) {
-            self.pending = Some(match self.pending.take() {
-                Some(older) if matches!(frame.stage, Stage::Keep) => FramePayload {
-                    stage: older.stage,
-                    ..frame
-                },
-                _ => frame,
-            });
+        if let Some(mut frame) = self.session.as_ref().and_then(EmuSession::take_frame) {
+            if let Some(older) = self.pending.take() {
+                crate::perf::note_window_replacement();
+                if matches!(frame.stage, Stage::Keep) {
+                    frame.record.picture_at = older.record.picture_at;
+                    frame.stage = older.stage;
+                }
+            }
+            self.pending = Some(frame);
         }
     }
 
@@ -1334,6 +1345,27 @@ impl WindowApp {
     fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if event_loop.exiting() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if self
+            .thermal_sample
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            crate::perf::refresh_thermal();
+            self.thermal_sample = Some(Instant::now());
+        }
+        #[cfg(not(fn64_game_linked))]
+        if let Some(native) = &self.native {
+            use crate::aot_manager::Phase;
+            if native
+                .changed
+                .swap(false, std::sync::atomic::Ordering::Acquire)
+            {
+                crate::perf::set_build_running(matches!(
+                    native.builds.phase(&native.rom),
+                    Some(Phase::Discovering | Phase::Compiling)
+                ));
+            }
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);

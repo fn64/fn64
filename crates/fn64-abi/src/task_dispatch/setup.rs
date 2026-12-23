@@ -461,7 +461,7 @@ pub(crate) unsafe fn dispatch_gfx_task_chunk(
     step: fn64_render::RenderTaskStep,
     output_addr: u32,
 ) -> RenderChunkDispatchResult {
-    let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);
+    let started = time_pump_stages().then(std::time::Instant::now);
     let status = with_render_backend("dispatch_gfx_task_chunk", |backend| {
         let task = render_task(header);
         let rdram_slice = unsafe { renderer_rdram_slice(rdram) };
@@ -490,13 +490,9 @@ pub(crate) unsafe fn dispatch_gfx_task_chunk(
         })
     });
     if let Some(started) = started {
-        GFX_NS.with(|total| {
-            total.set(
-                total
-                    .get()
-                    .saturating_add(started.elapsed().as_nanos() as u64),
-            );
-        });
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        note_nested_stage(elapsed_ns);
+        GFX_NS.set(GFX_NS.get().saturating_add(elapsed_ns));
         GFX_CALLS.with(|calls| calls.set(calls.get() + 1));
     }
     if matches!(
@@ -524,7 +520,7 @@ pub(crate) fn present_render_backend(
         retrace_at.get(),
         "live VI presentation noise seed must match its exact retrace edge"
     );
-    let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);
+    let started = time_pump_stages().then(std::time::Instant::now);
     let observation_started = crate::render_observation::vi_scanout_started();
     let (rdram, allocation_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
     // SAFETY: every retrace presentation runs after device commit and before
@@ -655,6 +651,7 @@ pub(crate) fn present_render_backend(
     }
     if let Some(started) = started {
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        note_nested_stage(elapsed_ns);
         VI_PRESENT_NS.with(|total| total.set(total.get().saturating_add(elapsed_ns)));
         VI_PRESENT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     }

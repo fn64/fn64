@@ -49,6 +49,13 @@ use crate::video_config::{
 };
 use clap::Parser;
 
+/// Lab-only measurement controls. Ordinary launches always record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PerfProbe {
+    Off,
+    ClockOnly,
+}
+
 /// The one thing in this crate allowed to read the process environment.
 ///
 /// Everything else takes a resolved [`Knobs`]. `scripts/lint-hot-path-env.py`
@@ -305,6 +312,14 @@ pub struct Cli {
     /// mid-gameplay via the Video settings tab or F6.
     #[arg(long, value_enum, value_name = "TARGET")]
     pub frame_rate: Option<FrameRateTarget>,
+
+    /// Isolate the cost of the pump clocks in a same-build experiment.
+    #[arg(long, value_enum, hide = true, conflicts_with = "perf_report")]
+    pub perf_probe: Option<PerfProbe>,
+
+    /// Save a local performance report to a new JSON file on game exit.
+    #[arg(long, value_name = "FILE")]
+    pub perf_report: Option<PathBuf>,
 
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
@@ -968,6 +983,8 @@ impl BootKnobs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticKnobs {
+    pub perf_probe: Option<PerfProbe>,
+    pub perf_report: Option<PathBuf>,
     /// Raw presented-frame cache mode string; `framebuffer` owns the parse.
     pub present_cache: Option<String>,
     pub frame_dump: Option<PathBuf>,
@@ -1092,6 +1109,8 @@ impl Default for Knobs {
                 resident_sections_explicit: false,
             },
             diagnostics: DiagnosticKnobs {
+                perf_report: None,
+                perf_probe: None,
                 present_cache: None,
                 frame_dump: None,
                 demo_frames: None,
@@ -1620,6 +1639,8 @@ impl Knobs {
                 resident_sections_explicit,
             },
             diagnostics: DiagnosticKnobs {
+                perf_report: cli.perf_report,
+                perf_probe: cli.perf_probe,
                 present_cache,
                 frame_dump,
                 demo_frames,

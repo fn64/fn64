@@ -135,6 +135,7 @@ pub struct PumpSample {
     /// a DMEM wait in a pump it did not finish inside.
     pub prior_interval: WorkerTotals,
     pub audio_lle_ns: u64,
+    pub audio_lle_rsp_ns: u64,
     pub audio_lle_calls: u64,
     pub vi_present_ns: u64,
     pub vi_present_calls: u64,
@@ -502,6 +503,73 @@ fn render_worker_window_report(report: Option<WorkerWindowReport>) -> String {
     out
 }
 
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+pub struct Segment {
+    pub segments: u64,
+    pub wall_ns: u64,
+    pub interpreter_ns: u64,
+    pub steps: u64,
+}
+
+impl Segment {
+    fn delta(a: fn64_abi::SegmentTotals, b: fn64_abi::SegmentTotals) -> Self {
+        Self {
+            segments: a.segments.saturating_sub(b.segments),
+            wall_ns: a.wall_ns.saturating_sub(b.wall_ns),
+            interpreter_ns: a.interpreter_ns.saturating_sub(b.interpreter_ns),
+            steps: a.steps.saturating_sub(b.steps),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+pub struct Segments {
+    pub paced_audio_suspended: Segment,
+    pub paced_audio_terminal: Segment,
+    pub other_audio_suspended: Segment,
+    pub other_audio_terminal: Segment,
+    pub non_audio_suspended: Segment,
+    pub non_audio_terminal: Segment,
+}
+
+impl PumpSample {
+    pub fn for_recorder(
+        before: fn64_abi::PumpTotals,
+        after: fn64_abi::PumpTotals,
+        wall_ns: u64,
+    ) -> (Self, Segments) {
+        let (a, b) = (after.rsp, before.rsp);
+        let rsp = Segments {
+            paced_audio_suspended: Segment::delta(a.paced_audio.suspended, b.paced_audio.suspended),
+            paced_audio_terminal: Segment::delta(a.paced_audio.terminal, b.paced_audio.terminal),
+            other_audio_suspended: Segment::delta(a.other_audio.suspended, b.other_audio.suspended),
+            other_audio_terminal: Segment::delta(a.other_audio.terminal, b.other_audio.terminal),
+            non_audio_suspended: Segment::delta(a.non_audio.suspended, b.non_audio.suspended),
+            non_audio_terminal: Segment::delta(a.non_audio.terminal, b.non_audio.terminal),
+        };
+        let audio = [
+            rsp.paced_audio_suspended,
+            rsp.paced_audio_terminal,
+            rsp.other_audio_suspended,
+            rsp.other_audio_terminal,
+        ];
+        (
+            Self {
+                wall_ns,
+                executor_ns: after.executor_ns.saturating_sub(before.executor_ns),
+                audio_lle_ns: audio.iter().map(|s| s.wall_ns).sum(),
+                audio_lle_rsp_ns: audio.iter().map(|s| s.interpreter_ns).sum(),
+                render_join_wait_ns: after.join_ns.saturating_sub(before.join_ns),
+                render_join_wait_rdp_deadline_ns: after
+                    .deadline_ns
+                    .saturating_sub(before.deadline_ns),
+                ..Self::default()
+            },
+            rsp,
+        )
+    }
+}
+
 /// The raw running totals, read once at each pump boundary.
 #[derive(Clone, Copy, Debug, Default)]
 struct Totals {
@@ -546,6 +614,7 @@ struct PhaseSnapshot {
     render_batch_worker_cpu_missing: u64,
     render_batches: u64,
     audio_lle_ns: u64,
+    audio_lle_rsp_ns: u64,
     audio_lle_calls: u64,
     vi_present_ns: u64,
     vi_present_calls: u64,
@@ -607,6 +676,7 @@ impl Totals {
                 render_batch_worker_cpu_missing: p.render_batch_worker_cpu_missing,
                 render_batches: p.render_batches,
                 audio_lle_ns: p.audio_lle_ns,
+                audio_lle_rsp_ns: p.audio_lle_rsp_ns,
                 audio_lle_calls: p.audio_lle_calls,
                 vi_present_ns: p.vi_present_ns,
                 vi_present_calls: p.vi_present_calls,
@@ -737,6 +807,7 @@ impl Totals {
             // Set by the collector, which owns the inter-pump read.
             prior_interval: WorkerTotals::default(),
             audio_lle_ns: a.audio_lle_ns.saturating_sub(b.audio_lle_ns),
+            audio_lle_rsp_ns: a.audio_lle_rsp_ns.saturating_sub(b.audio_lle_rsp_ns),
             audio_lle_calls: a.audio_lle_calls.saturating_sub(b.audio_lle_calls),
             vi_present_ns: a.vi_present_ns.saturating_sub(b.vi_present_ns),
             vi_present_calls: a.vi_present_calls.saturating_sub(b.vi_present_calls),

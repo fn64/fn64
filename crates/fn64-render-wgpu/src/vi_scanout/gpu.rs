@@ -7,6 +7,7 @@
 //! Intermediate planes, staging buffers, and bind groups are pooled across
 //! frames and only reallocated when source or output dimensions grow.
 
+use crate::pipeline_timing::PipelineDevice;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -259,7 +260,7 @@ impl GpuViScanoutPass {
                 bind_group_layouts: &[Some(&uniform_bgl), Some(group1)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 module: &shader,

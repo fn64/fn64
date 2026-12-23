@@ -141,6 +141,11 @@ impl AudioConfig {
 /// callback could not inspect the producer ring because its lock was busy.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioStreamHealth {
+    /// Requested output frames per million nominal frames on the last DMA.
+    pub last_correction_ppm: Option<u32>,
+    /// Actual time added and removed by producer-side splices.
+    pub inserted_ns: u64,
+    pub removed_ns: u64,
     pub callbacks: u64,
     pub requested_sample_slots: HostSampleSlotCount,
     pub underrun_sample_slots: HostSampleSlotCount,
@@ -3877,6 +3882,9 @@ impl AudioBackend for CpalBackend {
     fn stream_health(&self) -> Option<AudioStreamHealth> {
         self.stream.as_ref()?;
         Some(AudioStreamHealth {
+            last_correction_ppm: self.depth_control.last_correction_ppm,
+            inserted_ns: self.depth_control.inserted_ns,
+            removed_ns: self.depth_control.removed_ns,
             callbacks: self.callback_count.load(Ordering::Relaxed),
             requested_sample_slots: HostSampleSlotCount::new(
                 self.requested_sample_slots.load(Ordering::Relaxed),

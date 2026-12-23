@@ -4,6 +4,8 @@ Post-fix performance baseline receipt for Keel task
 [`keel/tasks/K10-measure-performance.md`](../keel/tasks/K10-measure-performance.md)
 after the `#97`/`#86`/`#98`/`#99` performance wave.
 
+For current app measurements see the [desktop performance recorder](PERF-RECORDER.md).
+
 ## Baseline Identity
 
 | Field | Value |

@@ -85,6 +85,9 @@ pub(crate) struct RingDepthControl {
     rate: RateController,
     correction: RateCorrection,
     splicer: Option<TimeSplicer>,
+    pub(crate) last_correction_ppm: Option<u32>,
+    pub(crate) inserted_ns: u64,
+    pub(crate) removed_ns: u64,
 }
 
 impl RingDepthControl {
@@ -109,6 +112,7 @@ impl RingDepthControl {
         let splicer = self
             .splicer
             .get_or_insert_with(|| TimeSplicer::new(channels, host_rate));
+        self.last_correction_ppm = Some(self.correction.parts());
         let mut added = 0;
         let mut removed = 0;
         if let Some(depth) = depth {
@@ -129,6 +133,12 @@ impl RingDepthControl {
         }
         // `stretch` already recorded the periods it put ahead of the DMA.
         splicer.remember(&dma[added..]);
+        if added != 0 || removed != 0 {
+            let duration =
+                |n: usize| (n / slots) as u64 * 1_000_000_000 / u64::from(host_rate.get());
+            self.inserted_ns += duration(added);
+            self.removed_ns += duration(removed);
+        }
         added as isize - removed as isize
     }
 }
@@ -263,6 +273,30 @@ mod tests {
             .map(|x| f64::from((x[1] - x[0]).abs()))
             .fold(0.0, f64::max);
         assert!(worst < steepest * 1.1, "{what}: step {worst}, tone {steepest}");
+    }
+
+    #[test]
+    fn perf_splice_counts_the_actual_output_change() {
+        let mut control = RingDepthControl::default();
+        let mut dma = vec![1200; 2048];
+        let rate = HostSampleRateHz::new(48_000);
+        for depth in [None, Some(0), Some(0), Some(12_000)] {
+            let (added, removed) = (control.inserted_ns, control.removed_ns);
+            let before = dma.len();
+            let correction = control.correction().parts();
+            control.steer(&mut dma, depth, ChannelCount::STEREO, rate);
+            assert_eq!(control.last_correction_ppm, Some(correction));
+            let expected = |n: usize| (n / 2) as u64 * 1_000_000_000 / 48_000;
+            assert_eq!(
+                control.inserted_ns - added,
+                expected(dma.len().saturating_sub(before))
+            );
+            assert_eq!(
+                control.removed_ns - removed,
+                expected(before.saturating_sub(dma.len()))
+            );
+        }
+        assert!(control.inserted_ns > 0);
     }
 
     #[test]

@@ -37,6 +37,7 @@
 //!   DWM treats scRGB `1.0` as 80 nits regardless of the desktop SDR brightness
 //!   slider; per-display Windows scRGB white-level scaling is not yet queried.
 
+use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     POST_CRT_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL, POST_VI_DEBLUR_WGSL,
 };
@@ -1191,7 +1192,7 @@ impl PostProcessChain {
             });
         let pipeline = self
             .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            .recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(kind.pipeline_label()),
                 layout: Some(&self.field_pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -1642,7 +1643,7 @@ impl PostProcessChain {
         shader: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {

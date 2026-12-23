@@ -8,6 +8,7 @@
 use super::fixture_upload::FixtureLayout;
 use super::submit::FixtureRunTargets;
 use super::{RasterVertex, TriangleFixture, TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT};
+use crate::pipeline_timing::PipelineDevice;
 use crate::state::DepthMode;
 
 pub(crate) const HOST_WORDS: usize = 16 + 8 * 20;
@@ -90,7 +91,7 @@ impl HostPipelines {
     ) -> Self {
         Self(std::array::from_fn(|index| {
             let compare = HostDepthCompare::ALL[index / 2];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("fn64-host-replay"),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {

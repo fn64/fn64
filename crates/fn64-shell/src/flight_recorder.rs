@@ -830,11 +830,75 @@ mod tests {
         }
     }
 
+    #[derive(Default, Debug, PartialEq, Eq)]
+    struct SyntheticTrace {
+        rdram: Vec<u64>,
+        presents: Vec<u64>,
+    }
+
+    struct ReferencePixelBackend {
+        inner: ReferenceBackend,
+        frames: Rc<RefCell<Vec<u64>>>,
+    }
+
+    impl RenderBackend for ReferencePixelBackend {
+        fn create(&mut self, cfg: &RenderConfig) -> Result<(), fn64_render::RenderError> {
+            self.inner.create(cfg)
+        }
+
+        fn observe_non_rdp_write16(
+            &mut self,
+            write: fn64_render::NonRdpWrite16,
+        ) -> fn64_render::NonRdpWrite16Disposition {
+            self.inner.observe_non_rdp_write16(write)
+        }
+
+        fn process_task(
+            &mut self,
+            rdram: &mut [u8],
+            rsp_memory: &mut fn64_runtime::RspMemory,
+            task: &fn64_render::OsTask,
+            output_addr: u32,
+        ) -> Result<fn64_render::FrameStatus, fn64_render::RenderError> {
+            self.inner
+                .process_task(rdram, rsp_memory, task, output_addr)
+        }
+
+        fn present(
+            &mut self,
+            request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), fn64_render::RenderError> {
+            self.inner.present(request)?;
+            let pixels = &self.inner.presented_framebuffer().unwrap().pixels;
+            self.frames
+                .borrow_mut()
+                .push(fn64_boot_harness::field_replay::fnv1a_64(pixels));
+            Ok(())
+        }
+
+        fn resize(&mut self, width: u32, height: u32) {
+            self.inner.resize(width, height);
+        }
+
+        fn supported_ucodes(&self) -> &[fn64_render::UcodeId] {
+            self.inner.supported_ucodes()
+        }
+    }
+
+    impl fn64_render::RawDpcBackend for ReferencePixelBackend {}
+
+    impl fn64_render::SettingsSink for ReferencePixelBackend {}
+
     fn execute_synthetic_flight(
         replay_bundle: Option<&FlightRecorderBundle>,
         boot_save: Option<&[u8]>,
         sim_change_at: Option<u64>,
-    ) -> (Vec<DigestCheckpoint>, Option<FlightRecorderBundle>) {
+        measure: bool,
+    ) -> (
+        Vec<DigestCheckpoint>,
+        Option<FlightRecorderBundle>,
+        SyntheticTrace,
+    ) {
         let replay_cloned = replay_bundle.cloned();
         let save_cloned = boot_save.map(|s| s.to_vec());
         std::thread::spawn(move || {
@@ -850,7 +914,11 @@ mod tests {
             }
 
             configure_tv_type(TvType::Ntsc);
-            let mut backend = ReferenceBackend::new();
+            let frames = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = ReferencePixelBackend {
+                inner: ReferenceBackend::new(),
+                frames: frames.clone(),
+            };
             backend.create(&RenderConfig::ntsc(32, 16)).unwrap();
             set_render_backend(Box::new(backend), rdram.len());
             set_controller_port_state(0, PortState::StandardControllerNoPak);
@@ -916,6 +984,11 @@ mod tests {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), flight_synth_guest, 1, 10);
             }
 
+            let mut perf =
+                measure.then(|| crate::perf::Recorder::new(crate::perf::Engine::Native, None));
+            let mut field_start = perf.as_ref().map(|_| crate::perf::Start::now());
+            let mut wall = std::time::Instant::now();
+            let mut trace = Vec::new();
             let mut checkpoints = Vec::new();
             let mut captured = 0u64;
             for _ in 0..50_000 {
@@ -928,11 +1001,21 @@ mod tests {
                         advance_virtual_time(sim_time()).controller_input_wait(),
                         None
                     );
+                    if let Some(perf) = &mut perf {
+                        perf.finish(
+                            field_start.take(),
+                            wall.elapsed(),
+                            std::time::Duration::from_millis(17),
+                        );
+                    }
+                    trace.push(fn64_boot_harness::field_replay::fnv1a_64(&rdram));
                     let digest = simulation_state_digest().expect("state digest");
                     checkpoints.push(DigestCheckpoint {
                         poll_ordinal: done - 1,
                         digest_sha256_hex: encode_hex(digest.as_bytes()),
                     });
+                    wall = std::time::Instant::now();
+                    field_start = perf.as_ref().map(|_| crate::perf::Start::now());
                     captured = done;
                     if captured == SYNTH_POLLS {
                         if let Some(vi_deadline) = fn64_abi::next_vi_deadline() {
@@ -972,10 +1055,29 @@ mod tests {
                     checkpoints.clone(),
                 )
             });
-            (checkpoints, out_bundle)
+            let presents = frames.take();
+            (
+                checkpoints,
+                out_bundle,
+                SyntheticTrace {
+                    rdram: trace,
+                    presents,
+                },
+            )
         })
         .join()
         .expect("synthetic flight thread panicked")
+    }
+
+    #[test]
+    fn perf_preserves_synthetic_field_trace() {
+        let (off, _, trace) = execute_synthetic_flight(None, None, None, false);
+        let (on, _, measured) = execute_synthetic_flight(None, None, None, true);
+        assert_eq!(on, off);
+        assert_eq!(measured, trace);
+        assert_eq!(trace.rdram.len(), SYNTH_POLLS as usize);
+        assert!(!trace.presents.is_empty());
+        assert!(trace.rdram.windows(2).any(|w| w[0] != w[1]));
     }
 
     #[test]
@@ -984,8 +1086,8 @@ mod tests {
         let bundle_path = tmp.path().join("flight-replay.json");
         let boot_save = [0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
 
-        let (recorded_checkpoints, bundle) =
-            execute_synthetic_flight(None, Some(&boot_save), Some(3));
+        let (recorded_checkpoints, bundle, _) =
+            execute_synthetic_flight(None, Some(&boot_save), Some(3), false);
         let bundle = bundle.expect("recorded bundle");
         bundle.write_json(&bundle_path).unwrap();
 
@@ -1025,8 +1127,8 @@ mod tests {
             .iter()
             .find(|c| c.setting_key == "camera" && c.value_repr == "widescreen")
             .map(|c| c.poll_ordinal);
-        let (replayed_checkpoints, _) =
-            execute_synthetic_flight(Some(&bundle), boot_save.as_deref(), sim_change_at);
+        let (replayed_checkpoints, _, _) =
+            execute_synthetic_flight(Some(&bundle), boot_save.as_deref(), sim_change_at, false);
         assert_eq!(
             replayed_checkpoints, bundle.state_digests,
             "fresh-process replay diverged from recorded SimulationStateDigest checkpoints"

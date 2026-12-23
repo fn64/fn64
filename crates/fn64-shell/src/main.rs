@@ -165,6 +165,9 @@ mod netplay;
 mod native_program;
 #[allow(dead_code)]
 mod overlay;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod perf;
 /// The window presentation surface: one wgpu surface, one texture upload per
 /// presented field, one fullscreen blit.
 #[allow(dead_code)]
@@ -1042,6 +1045,9 @@ mod game {
         video_sync_landmark: Option<VideoSyncLandmark>,
         reported_av_sync_pair: bool,
         av_sync_frame_dump_dir: Option<std::path::PathBuf>,
+        perf: crate::perf::Recorder,
+        perf_report: Option<std::path::PathBuf>,
+        audio_enabled: bool,
         /// Per-pump phase attribution. Inert unless `FN64_PUMP_CENSUS=1`:
         /// unarmed it is one `bool` load per pump and nothing else.
         pump_census: crate::pump_census::PumpCensus,
@@ -1082,6 +1088,7 @@ mod game {
     /// presentation of it must attribute, sealed at preparation because only
     /// this thread holds the bytes and the ABI state they came from.
     pub(super) struct PreparedRecord {
+        picture_at: Option<std::time::Instant>,
         seq: u64,
         presentation_identity: Option<(
             fn64_abi::PresentedViFieldStage,
@@ -1128,6 +1135,7 @@ mod game {
         /// field identity, dependency, or heartbeat.
         fn repeat(&self) -> Self {
             Self {
+                picture_at: self.picture_at,
                 seq: self.seq,
                 presentation_identity: None,
                 swap_count: self.swap_count,
@@ -2299,6 +2307,20 @@ mod game {
                 video_sync_landmark: None,
                 reported_av_sync_pair: false,
                 av_sync_frame_dump_dir: knobs.diagnostics.sinks.av_sync_frame_dump.clone(),
+                perf: crate::perf::Recorder::new(
+                    {
+                        #[cfg(fn64_game_linked)]
+                        let runs_native_code = true;
+                        if runs_native_code {
+                            crate::perf::Engine::Native
+                        } else {
+                            crate::perf::Engine::Dynamic
+                        }
+                    },
+                    knobs.diagnostics.perf_probe,
+                ),
+                perf_report: knobs.diagnostics.perf_report.clone(),
+                audio_enabled: knobs.audio.enabled,
                 pump_census: crate::pump_census::PumpCensus::new(),
                 exit_path: "platform-loop-exiting",
                 device_timing_trace,
@@ -3316,6 +3338,11 @@ mod game {
                     .map(|sample| sample.line())
             });
             let record = PreparedRecord {
+                picture_at: if matches!(stage, Stage::Keep) {
+                    self.last_presented.as_ref().and_then(|r| r.picture_at)
+                } else {
+                    self.perf.completed_at()
+                },
                 seq,
                 presentation_identity,
                 swap_count,
@@ -3387,15 +3414,17 @@ mod game {
             let Some(payload) = self.prepare_frame() else {
                 return;
             };
-            endpoint.publish_frame_merging(payload, |older, mut newer| {
+            let replaced = endpoint.publish_frame_merging(payload, |older, mut newer| {
                 // A Keep frame means "what the presenter already holds"; when
                 // the window never took the frame it depended on, carry that
                 // frame's stage forward instead.
                 if matches!(newer.stage, Stage::Keep) {
+                    newer.record.picture_at = older.record.picture_at;
                     newer.stage = older.stage;
                 }
                 newer
             });
+            self.perf.mailbox_replacements += u64::from(replaced);
         }
 
         /// The window's account of one attempt: the host-side half of what
@@ -3448,6 +3477,7 @@ mod game {
                 }
             };
             let presented_at = report.ended;
+            self.perf.submitted(presented_at, record.picture_at);
             let game_surface = !report.overlay_open_before && !report.overlay_active_after;
             if record.staged_render_scale > 1 && game_surface {
                 let index = geometry_scale_slot(record.staged_render_scale);
@@ -3911,6 +3941,7 @@ mod game {
             if self.in_flight_field.is_none() {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
             }
+            let perf_start = self.perf.begin(now_t, scheduled_deadline);
             #[cfg(fn64_game_linked)]
             let field = self.pump_field();
             #[cfg(not(fn64_game_linked))]
@@ -3946,6 +3977,7 @@ mod game {
                 fn64_abi::vi_field_interval()
                     .expect("typed television standard must keep VI armed"),
             );
+            self.perf.finish(perf_start, pump_wall, following_field);
             // Outside `pump_wall`, so the diagnostic byte traversal is not
             // charged to emulated work; includes the bounded window's final pump.
             let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
@@ -4466,6 +4498,10 @@ mod game {
                 .callback_boundary(CallbackPhase::AwaitWake, "emu_wait");
         }
 
+        fn timed_wait(&mut self, sample: crate::emulation_session::TimedWait) {
+            self.perf.timed_wait(sample);
+        }
+
         fn after_wait(&mut self) {
             self.pump_census
                 .callback_boundary(CallbackPhase::Dispatch, "emu_wake");
@@ -4938,6 +4974,18 @@ mod game {
         }
         // Stop the measurement at the last guest field. Formatting a long census can
         // outlast the device's remaining audio and introduce a teardown-only underrun.
+        if let Some(output) = &shell.perf_report {
+            shell
+                .perf
+                .save(
+                    output,
+                    &shell.identity,
+                    shell.active_renderer,
+                    shell.audio_enabled,
+                    &shell.video,
+                )
+                .unwrap_or_else(|err| panic!("fn64-shell performance report: {err}"));
+        }
         shell.pump_census.report_once(shell.active_renderer);
         if let Some(mut netplay) = shell.netplay.take() {
             netplay.shutdown(DisconnectReason::Finished);

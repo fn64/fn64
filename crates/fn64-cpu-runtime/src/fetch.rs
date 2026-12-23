@@ -8,6 +8,7 @@
 //! from changing architectural control flow and prevents a virtual lookup from
 //! executing stale bytes after a remap.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use std::collections::HashMap;
@@ -43,6 +44,19 @@ use crate::interp::UnsupportedOp;
 use crate::runtime::{DataAccessError, Rdram, RecompContext, TlbFaultKind};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::semantic::{MemoryPort, NoMmio};
+
+thread_local! {
+    static ADMISSIONS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// Per-thread count and wall nanoseconds for newly admitted dynamic blocks.
+pub fn block_admissions() -> Option<(u64, u64)> {
+    ADMISSIONS.get()
+}
+
+pub fn measure_block_admissions(enabled: bool) {
+    ADMISSIONS.set(enabled.then_some((0, 0)));
+}
 
 /// One immutable contiguous physical code span.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1000,6 +1014,7 @@ impl DynamicMappedUnitCatalogV1 {
         let (unit_index, disposition) = match l1_hit {
             Some(hit) => hit,
             None => {
+                let started = block_admissions().map(|_| std::time::Instant::now());
                 let primary_instr = decode(primary.word);
                 match self.resolve_or_admit_basic_block_slow(
                     entry_va,
@@ -1011,7 +1026,17 @@ impl DynamicMappedUnitCatalogV1 {
                     &mut stop_before_pc,
                     &mut reserved_by_static_program,
                 ) {
-                    Ok(admitted) => admitted,
+                    Ok(admitted) => {
+                        if let (Some(start), AdmissionDisposition::NewlyAdmitted) =
+                            (started, admitted.1)
+                        {
+                            let elapsed = start.elapsed().as_nanos() as u64;
+                            ADMISSIONS.set(
+                                block_admissions().map(|(count, ns)| (count + 1, ns + elapsed)),
+                            );
+                        }
+                        admitted
+                    }
                     Err(DynamicMappedErrorV1::Fetch { .. })
                         if primary_instr.has_delay_slot()
                             && !budget
@@ -3154,6 +3179,26 @@ mod dynamic_mapped_tests {
         put_word(bytes, physical + 4, ADDIU_V0_1);
         put_word(bytes, physical + 8, 0x03e0_0008);
         put_word(bytes, physical + 12, 0);
+    }
+
+    #[test]
+    fn perf_only_new_admissions_charge_translation() {
+        let mut bytes = vec![0; 0x4000];
+        put_straight_block(&mut bytes, 0x2000, 0);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        measure_block_admissions(true);
+        let mut execute = |mem: &mut Rdram<'_>| {
+            run_at_revision(&mut catalog, 0x8000_2000, 0, None, &mut ctx, mem);
+            block_admissions().unwrap()
+        };
+        let first = execute(&mut mem);
+        assert_eq!(first.0, 1);
+        assert_eq!(execute(&mut mem), first);
+        mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_99);
+        assert_eq!(execute(&mut mem).0, 2);
+        measure_block_admissions(false);
     }
 
     #[test]

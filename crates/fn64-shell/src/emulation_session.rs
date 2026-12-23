@@ -230,6 +230,45 @@ pub enum CommandPoll<C> {
     Disconnected,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReason {
+    Timeout,
+    Command,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct TimedWait {
+    pub intended_wait_ns: u64,
+    pub wake_reason: WakeReason,
+    pub timeout_return_late_ns: Option<u64>,
+}
+
+impl TimedWait {
+    fn sample(
+        start: Instant,
+        deadline: Instant,
+        end: Instant,
+        result: &CommandPoll<impl Sized>,
+    ) -> Option<Self> {
+        if start >= deadline {
+            return None;
+        }
+        let wake_reason = match result {
+            CommandPoll::Idle => WakeReason::Timeout,
+            CommandPoll::Command(_) => WakeReason::Command,
+            CommandPoll::Disconnected => WakeReason::Disconnected,
+        };
+        Some(Self {
+            intended_wait_ns: (deadline - start).as_nanos() as u64,
+            wake_reason,
+            timeout_return_late_ns: (wake_reason == WakeReason::Timeout)
+                .then(|| end.saturating_duration_since(deadline).as_nanos() as u64),
+        })
+    }
+}
+
 /// The emulation thread's half of the session.
 pub struct EmulationEndpoint<R, F, C> {
     commands: Receiver<C>,
@@ -300,10 +339,11 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
     }
 
     pub fn command_until(&self, deadline: Instant) -> CommandPoll<C> {
-        match self
-            .commands
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+        self.command_for(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn command_for(&self, wait: std::time::Duration) -> CommandPoll<C> {
+        match self.commands.recv_timeout(wait) {
             Ok(command) => CommandPoll::Command(command),
             Err(RecvTimeoutError::Timeout) => CommandPoll::Idle,
             Err(RecvTimeoutError::Disconnected) => CommandPoll::Disconnected,
@@ -549,6 +589,7 @@ pub trait PacedEmulator<R, F, C> {
     fn disconnected(&mut self) {}
     fn before_wait(&mut self) {}
     fn after_wait(&mut self) {}
+    fn timed_wait(&mut self, _sample: TimedWait) {}
 }
 
 /// Drive `emulator` until it or its consumer ends the session. Commands are
@@ -578,7 +619,11 @@ pub fn run_paced<R, F, C>(
             Schedule::At(deadline) if Instant::now() >= deadline => None,
             Schedule::At(deadline) => {
                 emulator.before_wait();
-                let polled = endpoint.command_until(deadline);
+                let start = Instant::now();
+                let polled = endpoint.command_for(deadline.saturating_duration_since(start));
+                if let Some(sample) = TimedWait::sample(start, deadline, Instant::now(), &polled) {
+                    emulator.timed_wait(sample);
+                }
                 emulator.after_wait();
                 Some(polled)
             }
@@ -634,6 +679,21 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Barrier, Condvar};
     use std::time::Duration;
+
+    #[test]
+    fn perf_timeout_excludes_commands_and_zero_waits() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(4);
+        let end = deadline + Duration::from_millis(2);
+        let timeout = CommandPoll::<()>::Idle;
+        assert!(TimedWait::sample(deadline, deadline, end, &timeout).is_none());
+        let sample = TimedWait::sample(start, deadline, end, &timeout).unwrap();
+        assert_eq!(sample.intended_wait_ns, 4_000_000);
+        assert_eq!(sample.timeout_return_late_ns, Some(2_000_000));
+        let command = TimedWait::sample(start, deadline, end, &CommandPoll::Command(())).unwrap();
+        assert_eq!(command.wake_reason, WakeReason::Command);
+        assert_eq!(command.timeout_return_late_ns, None);
+    }
 
     #[derive(Default)]
     struct Wakes {

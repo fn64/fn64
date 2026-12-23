@@ -5,6 +5,7 @@
 
 use super::detail::ComposeTables;
 use super::PresentationComposeMode;
+use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
     PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT, PRESENTATION_DIRECT_COMPOSE_WGSL,
@@ -188,7 +189,7 @@ impl GpuComposer {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: None,
                 module: &module,

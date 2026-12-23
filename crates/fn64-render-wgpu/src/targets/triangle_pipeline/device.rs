@@ -1,3 +1,4 @@
+use crate::pipeline_timing::PipelineDevice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -227,7 +228,7 @@ impl TrianglePipelineRenderer {
                 source: wgpu::ShaderSource::Wgsl(PRESENTATION_STATUS_REDUCE_WGSL.into()),
             });
         let presentation_status_reduce_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-presentation-status-reduce"),
                 layout: None,
                 module: &presentation_status_reduce_shader,
@@ -241,7 +242,7 @@ impl TrianglePipelineRenderer {
                 source: wgpu::ShaderSource::Wgsl(PRESENTATION_STATUS_REDUCE_1X_WGSL.into()),
             });
         let presentation_status_reduce_1x_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-presentation-status-reduce-1x"),
                 layout: None,
                 module: &presentation_status_reduce_1x_shader,
@@ -266,7 +267,7 @@ impl TrianglePipelineRenderer {
             });
         #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_raster_round_trip_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-compute-raster-rgba16-round-trip"),
                 layout: None,
                 module: &compute_raster_round_trip_shader,
@@ -284,7 +285,7 @@ impl TrianglePipelineRenderer {
             });
         #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_triangle_coverage_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-compute-triangle-coverage"),
                 layout: None,
                 module: &compute_triangle_coverage_shader,
@@ -300,7 +301,7 @@ impl TrianglePipelineRenderer {
                 ),
             });
         let compute_triangle_color_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-compute-triangle-hot-color"),
                 layout: None,
                 module: &compute_triangle_color_shader,
@@ -656,7 +657,7 @@ pub(super) fn create_triangle_pipelines(
     status_format: wgpu::TextureFormat,
 ) -> [wgpu::RenderPipeline; 4] {
     DEPTH_STENCIL_VARIANTS.map(|(depth_compare, depth_write_enabled)| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fn64-triangle-pipeline"),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
