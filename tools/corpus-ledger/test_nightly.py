@@ -36,7 +36,8 @@ QUIET_LOAD = (1.0, 1.0, 1.0)
 STAGE_D_CHILD = f"""
 import os, runpy, sys
 sys.argv.pop(0)
-sys.path.insert(0, os.path.dirname(sys.argv[0]))
+if not sys.flags.safe_path:
+    sys.path[0] = os.path.dirname(sys.argv[0])
 os.getloadavg = lambda: {QUIET_LOAD}
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -222,6 +223,8 @@ class NightlyCase(unittest.TestCase):
         def run_test_command(night, job, cmd, cwd, env=None):
             if job["kind"] == "stage-d":
                 self.assertEqual(cmd[:2], [sys.executable, str(cwd / "tools/stage-d/stage_d.py")])
+                self.assertIn("--load-ceiling", cmd)
+                self.assertEqual(cmd[cmd.index("--load-ceiling") + 1], str(night.q["load_ceiling"]))
                 cmd = [cmd[0], "-c", STAGE_D_CHILD, *cmd[1:]]
             return run_command(night, job, cmd, cwd, env)
 
@@ -251,6 +254,16 @@ class NightlyCase(unittest.TestCase):
 
 
 class StageDGateTests(unittest.TestCase):
+    def test_wrapped_driver_has_the_same_import_path_as_a_direct_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            script = root / "tools/stage-d/probe.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("import sys\nprint(sys.path)\n")
+            direct = subprocess.check_output([sys.executable, script], cwd=root)
+            wrapped = subprocess.check_output([sys.executable, "-c", STAGE_D_CHILD, script], cwd=root)
+            self.assertEqual(wrapped, direct)
+
     def test_waits_at_or_above_the_nightly_ceiling_and_resumes_below_it(self):
         with mock.patch.object(sys, "path", [str(REPO / "tools/stage-d"), *sys.path]):
             import stage_d
