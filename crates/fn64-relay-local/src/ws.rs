@@ -24,6 +24,8 @@ pub enum WsError {
     Handshake(String),
     #[error("WebSocket frame payload {len} exceeds cap {max}")]
     PayloadTooLarge { len: usize, max: usize },
+    #[error("fragmented or extended WebSocket frame")]
+    Fragmented,
     #[error("unsupported WebSocket opcode 0x{0:02x}")]
     UnsupportedOpcode(u8),
     #[error("WebSocket connection closed (code {0})")]
@@ -39,31 +41,35 @@ pub fn websocket_accept_key(client_key: &str) -> String {
     base64_encode(&digest)
 }
 
-/// Client-side RFC 6455 HTTP Upgrade handshake on an already-connected `TcpStream`.
+/// Client-side RFC 6455 HTTP Upgrade handshake. `secret` travels in a header
+/// so it stays out of URL logs.
 pub fn client_handshake(
-    stream: &mut TcpStream,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
     host_header: &str,
     path_and_query: &str,
-    nonce: u64,
+    secret: Option<&str>,
+    nonce: [u8; 16],
 ) -> Result<(), WsError> {
-    let mut key_bytes = [0u8; 16];
-    key_bytes[..8].copy_from_slice(&nonce.to_le_bytes());
-    key_bytes[8..].copy_from_slice(&nonce.rotate_left(17).to_be_bytes());
-    let key_b64 = base64_encode(&key_bytes);
+    let key_b64 = base64_encode(&nonce);
     let expected_accept = websocket_accept_key(&key_b64);
 
+    let authorization = secret.map_or_else(String::new, |secret| {
+        format!("Authorization: Bearer {secret}\r\n")
+    });
     let req = format!(
         "GET {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key_b64}\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
+         Sec-WebSocket-Version: 13\r\n\
+         {authorization}\r\n"
     );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
+    writer.write_all(req.as_bytes())?;
+    writer.flush()?;
 
-    let headers_raw = read_http_headers(stream)?;
+    let headers_raw = read_http_headers(reader)?;
     let headers_str = String::from_utf8_lossy(&headers_raw);
     let mut lines = headers_str.split("\r\n");
     let status_line = lines
@@ -105,7 +111,10 @@ pub fn client_handshake(
 pub struct ServerUpgradeRequest {
     pub path_and_query: String,
     pub client_key: String,
+    /// Last `X-Forwarded-For` entry: the one the nearest proxy appended.
     pub forwarded_for: Option<String>,
+    /// `Authorization: Bearer` value.
+    pub secret: Option<String>,
 }
 
 /// Read and parse an incoming HTTP Upgrade request from a client TCP stream.
@@ -129,6 +138,7 @@ pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeReques
     let mut upgrade_ws = false;
     let mut client_key = None;
     let mut forwarded_for = None;
+    let mut secret = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let key = name.trim();
@@ -138,7 +148,9 @@ pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeReques
             } else if key.eq_ignore_ascii_case("sec-websocket-key") {
                 client_key = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("x-forwarded-for") {
-                forwarded_for = Some(val.split(',').next().unwrap_or(val).trim().to_owned());
+                forwarded_for = Some(val.rsplit(',').next().unwrap_or(val).trim().to_owned());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                secret = val.strip_prefix("Bearer ").map(|value| value.trim().to_owned());
             }
         }
     }
@@ -151,6 +163,7 @@ pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeReques
         path_and_query,
         client_key,
         forwarded_for,
+        secret,
     })
 }
 
@@ -217,65 +230,92 @@ pub fn write_ws_frame(
     writer.flush()
 }
 
-/// Read one complete WebSocket frame, enforcing `max_payload_bytes`.
-pub fn read_ws_frame(
-    reader: &mut impl Read,
+/// Reassembles frames from a stream whose reads may time out partway through
+/// one: the bytes already read stay buffered for the next call.
+pub struct WsFrameReader<R> {
+    inner: R,
+    buffer: Vec<u8>,
     max_payload_bytes: usize,
-) -> Result<(u8, Vec<u8>), WsError> {
-    let mut head = [0u8; 2];
-    reader.read_exact(&mut head)?;
-    let opcode = head[0] & 0x0F;
-    let masked = (head[1] & 0x80) != 0;
-    let len_code = head[1] & 0x7F;
-
-    let payload_len: usize = match len_code {
-        0..=125 => usize::from(len_code),
-        126 => {
-            let mut ext = [0u8; 2];
-            reader.read_exact(&mut ext)?;
-            usize::from(u16::from_be_bytes(ext))
-        }
-        127 => {
-            let mut ext = [0u8; 8];
-            reader.read_exact(&mut ext)?;
-            let raw = u64::from_be_bytes(ext);
-            usize::try_from(raw).map_err(|_| WsError::PayloadTooLarge {
-                len: usize::MAX,
-                max: max_payload_bytes,
-            })?
-        }
-        _ => unreachable!(),
-    };
-
-    if payload_len > max_payload_bytes {
-        return Err(WsError::PayloadTooLarge {
-            len: payload_len,
-            max: max_payload_bytes,
-        });
-    }
-
-    let mask = if masked {
-        let mut m = [0u8; 4];
-        reader.read_exact(&mut m)?;
-        Some(m)
-    } else {
-        None
-    };
-
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
-    }
-    if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
-        }
-    }
-
-    Ok((opcode, payload))
 }
 
-fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, WsError> {
+impl<R: Read> WsFrameReader<R> {
+    pub fn new(inner: R, max_payload_bytes: usize) -> Self {
+        Self {
+            inner,
+            buffer: Vec::new(),
+            max_payload_bytes,
+        }
+    }
+
+    pub fn next_frame(&mut self) -> Result<(u8, Vec<u8>), WsError> {
+        loop {
+            if let Some(frame) = self.take_buffered()? {
+                return Ok(frame);
+            }
+            let mut chunk = [0; 8192];
+            let size = self.inner.read(&mut chunk)?;
+            if size == 0 {
+                return Err(WsError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.buffer.extend_from_slice(&chunk[..size]);
+        }
+    }
+
+    fn take_buffered(&mut self) -> Result<Option<(u8, Vec<u8>)>, WsError> {
+        let mut rest = self.buffer.as_slice();
+        let Some([head, length]) = take(&mut rest) else {
+            return Ok(None);
+        };
+        if head & 0xF0 != 0x80 {
+            return Err(WsError::Fragmented);
+        }
+        let length: u64 = match length & 0x7F {
+            126 => match take(&mut rest) {
+                Some(bytes) => u16::from_be_bytes(bytes).into(),
+                None => return Ok(None),
+            },
+            127 => match take(&mut rest) {
+                Some(bytes) => u64::from_be_bytes(bytes),
+                None => return Ok(None),
+            },
+            short => short.into(),
+        };
+        let len = usize::try_from(length).unwrap_or(usize::MAX);
+        if len > self.max_payload_bytes {
+            return Err(WsError::PayloadTooLarge {
+                len,
+                max: self.max_payload_bytes,
+            });
+        }
+        let mask: [u8; 4] = if self.buffer[1] & 0x80 == 0 {
+            [0; 4]
+        } else {
+            match take(&mut rest) {
+                Some(mask) => mask,
+                None => return Ok(None),
+            }
+        };
+        let Some(body) = rest.get(..len) else {
+            return Ok(None);
+        };
+        let payload = body
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index & 3])
+            .collect();
+        let used = self.buffer.len() - rest.len() + len;
+        self.buffer.drain(..used);
+        Ok(Some((head & 0x0F, payload)))
+    }
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(*head)
+}
+
+fn read_http_headers(stream: &mut impl Read) -> Result<Vec<u8>, WsError> {
     let mut buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     while buf.len() < 8192 {
@@ -387,5 +427,61 @@ mod tests {
             websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    /// Hands out one byte per read, with a timeout between every two.
+    struct Trickle(Vec<u8>, bool);
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            out[0] = self.0.remove(0);
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn frames_survive_read_timeouts_at_every_byte() {
+        let sent: Vec<Vec<u8>> = [0, 5, 125, 126, 300, 66_000]
+            .map(|len| (0..len).map(|n| n as u8).collect())
+            .into();
+        let mut bytes = Vec::new();
+        for (index, payload) in sent.iter().enumerate() {
+            let mask = (index % 2 == 0).then_some([9, 8, 7, 6]);
+            write_ws_frame(&mut bytes, OPCODE_BINARY, payload, mask).unwrap();
+        }
+        let mut reader = WsFrameReader::new(Trickle(bytes, false), 70_000);
+        let mut received = Vec::new();
+        while received.len() < sent.len() {
+            match reader.next_frame() {
+                Ok((opcode, payload)) => {
+                    assert_eq!(opcode, OPCODE_BINARY);
+                    received.push(payload);
+                }
+                Err(WsError::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(received, sent);
+    }
+
+    #[test]
+    fn oversized_and_fragmented_frames_are_refused_from_the_header() {
+        let mut huge = Vec::new();
+        write_ws_frame(&mut huge, OPCODE_BINARY, &[0; 2000], None).unwrap();
+        huge.truncate(4);
+        let mut reader = WsFrameReader::new(&huge[..], 1024);
+        assert!(matches!(
+            reader.next_frame(),
+            Err(WsError::PayloadTooLarge { len: 2000, max: 1024 })
+        ));
+        let mut reader = WsFrameReader::new(&[0x02, 0x00][..], 1024);
+        assert!(matches!(reader.next_frame(), Err(WsError::Fragmented)));
     }
 }

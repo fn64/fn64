@@ -1,0 +1,329 @@
+//! Who the relay lets into a room, over real sockets.
+
+use fn64_relay_local::stream::tls_config;
+use fn64_relay_local::{
+    DEFAULT_MAX_FAILED_JOINS, LocalRelayServer, ManualClock, RelayConfig, RelayEvent, RoomEntry,
+    TransportError, WsRelayTransport,
+};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig, ServerConnection};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn relay_with(config: RelayConfig, clock: &ManualClock) -> LocalRelayServer {
+    let address = "127.0.0.1:0".parse().unwrap();
+    LocalRelayServer::bind_with_clock(address, config, Arc::new(clock.clone())).unwrap()
+}
+
+fn relay() -> LocalRelayServer {
+    relay_with(RelayConfig::default(), &ManualClock::new())
+}
+
+fn create(relay: &LocalRelayServer, private: bool) -> WsRelayTransport {
+    WsRelayTransport::connect(&relay.ws_base_url(), RoomEntry::Create { private }).unwrap()
+}
+
+fn join(relay: &LocalRelayServer, code: &str) -> Result<WsRelayTransport, TransportError> {
+    let join_key = None;
+    WsRelayTransport::connect(&relay.ws_base_url(), RoomEntry::Join { code, join_key })
+}
+
+fn status(result: Result<WsRelayTransport, TransportError>) -> u16 {
+    let error = result.err().expect("the relay let the connection in");
+    error.refused_status().unwrap_or_else(|| panic!("{error}"))
+}
+
+fn next_event(peer: &mut WsRelayTransport) -> RelayEvent {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(event) = peer.try_event().unwrap() {
+            return event;
+        }
+        assert!(Instant::now() < deadline, "no event arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn code_of(host: &WsRelayTransport) -> String {
+    host.credentials().unwrap().code.clone()
+}
+
+#[test]
+fn a_second_host_needs_the_host_secret() {
+    let relay = relay();
+    let host = create(&relay, false);
+    let code = code_of(&host);
+    let secret = host.credentials().unwrap().host_secret.clone();
+    let claim = |host_secret: &str| {
+        let entry = RoomEntry::Host {
+            code: &code,
+            host_secret,
+        };
+        WsRelayTransport::connect(&relay.ws_base_url(), entry)
+    };
+    assert_eq!(status(claim("")), 403);
+    assert_eq!(status(claim("0123456789abcdef0123456789abcdef")), 403);
+    // The secret is right, but the seat is taken.
+    assert_eq!(status(claim(&secret)), 409);
+
+    // The seat reopens for the secret's holder while a guest keeps the room.
+    let mut guest = join(&relay, &code).unwrap();
+    drop(host);
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerLeft(0));
+    assert_eq!(status(claim("")), 403);
+    assert_eq!(claim(&secret).unwrap().local_peer_id(), 0);
+}
+
+#[test]
+fn twenty_failed_joins_lock_an_address_out_until_the_window_passes() {
+    assert_eq!(DEFAULT_MAX_FAILED_JOINS, 20);
+    let clock = ManualClock::new();
+    let relay = relay_with(
+        RelayConfig {
+            idle_room_ttl: Duration::from_secs(3600),
+            ..RelayConfig::default()
+        },
+        &clock,
+    );
+    let host = create(&relay, false);
+    let code = code_of(&host);
+    let wrong = if code == "ZZZZZZ" { "ZZZZZ2" } else { "ZZZZZZ" };
+    for _ in 0..20 {
+        assert_eq!(status(join(&relay, wrong)), 404);
+    }
+    assert_eq!(status(join(&relay, wrong)), 429);
+    // Guessing right after the limit must look the same as guessing wrong.
+    assert_eq!(status(join(&relay, &code)), 429);
+    clock.advance(Duration::from_secs(601));
+    join(&relay, &code).unwrap();
+}
+
+#[test]
+fn a_client_cannot_choose_its_address_unless_the_relay_trusts_its_proxy() {
+    let attempt = |relay: &LocalRelayServer, forwarded: &str| {
+        let mut socket = TcpStream::connect(relay.local_addr()).unwrap();
+        write!(
+            socket,
+            "GET /room/ZZZZZZ?role=join HTTP/1.1\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: {forwarded}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        reply.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
+    };
+    let limits = |trust_forwarded_for| RelayConfig {
+        max_failed_joins: 1,
+        trust_forwarded_for,
+        ..RelayConfig::default()
+    };
+    let direct = relay_with(limits(false), &ManualClock::new());
+    assert_eq!(attempt(&direct, "192.0.2.1"), 404);
+    assert_eq!(attempt(&direct, "192.0.2.2"), 429);
+
+    let proxied = relay_with(limits(true), &ManualClock::new());
+    assert_eq!(attempt(&proxied, "192.0.2.1"), 404);
+    assert_eq!(attempt(&proxied, "192.0.2.2"), 404);
+    // Only the entry the proxy itself appended counts.
+    assert_eq!(attempt(&proxied, "198.51.100.7, 192.0.2.1"), 429);
+}
+
+#[test]
+fn frames_carry_the_senders_id_and_reach_only_their_target() {
+    let relay = relay();
+    let mut host = create(&relay, false);
+    let code = code_of(&host);
+    let mut guests = [join(&relay, &code).unwrap(), join(&relay, &code).unwrap()];
+    assert_eq!(guests.each_ref().map(|guest| guest.local_peer_id()), [1, 2]);
+    guests[1].send_to(Some(0), b"private").unwrap();
+    guests[1].send_to(None, b"public").unwrap();
+    let data = |payload: &[u8]| RelayEvent::Data {
+        from: 2,
+        payload: payload.to_vec(),
+    };
+    for expected in [
+        RelayEvent::PeerJoined(1),
+        RelayEvent::PeerJoined(2),
+        data(b"private"),
+        data(b"public"),
+    ] {
+        assert_eq!(next_event(&mut host), expected);
+    }
+    for expected in [
+        RelayEvent::PeerJoined(0),
+        RelayEvent::PeerJoined(2),
+        data(b"public"),
+    ] {
+        assert_eq!(next_event(&mut guests[0]), expected);
+    }
+}
+
+/// Terminates TLS in front of a plain relay, as a production proxy would.
+fn tls_front(upstream: SocketAddr) -> (SocketAddr, RootCertStore) {
+    let certified = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let config = Arc::clone(&config);
+            std::thread::spawn(move || {
+                let _ = serve_tls(client.unwrap(), upstream, config);
+            });
+        }
+    });
+    (address, roots)
+}
+
+fn forward_plaintext(
+    session: &mut ServerConnection,
+    server: &mut TcpStream,
+) -> std::io::Result<()> {
+    let state = session
+        .process_new_packets()
+        .map_err(std::io::Error::other)?;
+    let mut plain = vec![0; state.plaintext_bytes_to_read()];
+    session.reader().read_exact(&mut plain)?;
+    server.write_all(&plain)
+}
+
+fn serve_tls(
+    mut client: TcpStream,
+    upstream: SocketAddr,
+    config: Arc<ServerConfig>,
+) -> std::io::Result<()> {
+    let mut session = ServerConnection::new(config).unwrap();
+    while session.is_handshaking() {
+        session.complete_io(&mut client)?;
+    }
+    let mut server = TcpStream::connect(upstream)?;
+    // The client's first request can arrive with the end of the handshake.
+    forward_plaintext(&mut session, &mut server)?;
+    let session = Arc::new(Mutex::new(session));
+    let (down, mut from_server, mut to_client) = (
+        Arc::clone(&session),
+        server.try_clone()?,
+        client.try_clone()?,
+    );
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let mut buffer = [0; 4096];
+        loop {
+            let size = from_server.read(&mut buffer)?;
+            let mut session = down.lock().unwrap();
+            if size == 0 {
+                session.send_close_notify();
+            }
+            session.writer().write_all(&buffer[..size])?;
+            while session.wants_write() {
+                session.write_tls(&mut to_client)?;
+            }
+            if size == 0 {
+                return to_client.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    });
+    let mut buffer = [0; 4096];
+    loop {
+        let size = client.read(&mut buffer)?;
+        if size == 0 {
+            return server.shutdown(std::net::Shutdown::Both);
+        }
+        let mut session = session.lock().unwrap();
+        let mut received = &buffer[..size];
+        while !received.is_empty() {
+            session.read_tls(&mut received)?;
+            forward_plaintext(&mut session, &mut server)?;
+        }
+    }
+}
+
+#[test]
+fn wss_carries_large_frames_both_ways_and_verifies_the_certificate() {
+    let relay = relay();
+    let (address, roots) = tls_front(relay.local_addr());
+    let url = format!("wss://localhost:{}", address.port());
+    let tls = tls_config(roots).unwrap();
+    let connect = |entry| WsRelayTransport::connect_with_tls(&url, entry, Arc::clone(&tls));
+    let mut host = connect(RoomEntry::Create { private: true }).unwrap();
+    let room = host.credentials().unwrap().clone();
+    let mut guest = connect(RoomEntry::Join {
+        code: &room.code,
+        join_key: room.join_key.as_deref(),
+    })
+    .unwrap();
+
+    let save: Vec<u8> = (0..128 * 1024).map(|n| (n * 31 >> 3) as u8).collect();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
+    for (from, to) in [(0, 1), (1, 0)] {
+        let [sender, receiver] = if from == 0 {
+            [&mut host, &mut guest]
+        } else {
+            [&mut guest, &mut host]
+        };
+        sender.send_to(Some(to), &save).unwrap();
+        let payload = save.clone();
+        assert_eq!(next_event(receiver), RelayEvent::Data { from, payload });
+    }
+
+    let stranger = tls_config(tls_front(relay.local_addr()).1).unwrap();
+    let entry = RoomEntry::Create { private: false };
+    let refused = WsRelayTransport::connect_with_tls(&url, entry, stranger);
+    assert!(matches!(refused, Err(TransportError::Io(_))));
+}
+
+/// The Worker in `infra/fn64-relay` must follow the rules tested above:
+/// `FN64_RELAY_TEST_URL=ws://127.0.0.1:8787 cargo test -p fn64-relay-local
+/// --test relay_access -- --ignored`. It uses up this address's failed joins.
+#[test]
+#[ignore = "needs a running relay in FN64_RELAY_TEST_URL"]
+fn a_running_worker_follows_the_same_access_rules() {
+    let url = std::env::var("FN64_RELAY_TEST_URL").expect("FN64_RELAY_TEST_URL names the relay");
+    let connect = |entry| WsRelayTransport::connect(&url, entry);
+    let mut host = connect(RoomEntry::Create { private: true }).unwrap();
+    let room = host.credentials().unwrap().clone();
+    let key = room.join_key.as_deref();
+    let (code, secret) = (room.code.as_str(), room.host_secret.as_str());
+    let claim = |host_secret| RoomEntry::Host { code, host_secret };
+    let enter = |join_key| RoomEntry::Join { code, join_key };
+
+    assert_eq!(status(connect(claim(""))), 403);
+    assert_eq!(status(connect(claim(secret))), 409);
+    assert_eq!(status(connect(enter(None))), 403);
+    let mut guest = connect(enter(key)).unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    let payload = vec![7; 128 * 1024];
+    guest.send_to(Some(0), &payload).unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::Data { from: 1, payload });
+    drop(host);
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerLeft(0));
+    assert_eq!(connect(claim(secret)).unwrap().local_peer_id(), 0);
+
+    let wrong = if code == "ZZZZZZ" { "ZZZZZ2" } else { "ZZZZZZ" };
+    let guess = || {
+        let (code, join_key) = (wrong, None);
+        status(connect(RoomEntry::Join { code, join_key }))
+    };
+    // Two of the twenty went to the missing secrets above.
+    for _ in 0..18 {
+        assert_eq!(guess(), 404);
+    }
+    assert_eq!(guess(), 429);
+    assert_eq!(status(connect(enter(key))), 429);
+}

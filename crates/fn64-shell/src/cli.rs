@@ -39,6 +39,7 @@
 //! environment.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
@@ -446,6 +447,11 @@ pub struct Cli {
     /// or `wss://relay.example.com`). Overrides `[netplay] relay-url` in `fn64.toml`.
     #[arg(long, value_name = "URL")]
     pub relay_url: Option<String>,
+
+    /// Loopback address of the app that supervises this netplay runner. The
+    /// app passes it when it starts a room's match.
+    #[arg(long, value_name = "SOCKET_ADDR", requires = "session")]
+    pub room_link: Option<SocketAddr>,
 }
 
 /// The on-disk `fn64.toml`. Every field is optional: an absent field falls
@@ -770,6 +776,8 @@ pub struct Knobs {
     pub controller_replay: Option<PathBuf>,
     pub field_replay: Option<FieldReplayPaths>,
     pub netplay: Option<NetplayConfig>,
+    /// The app whose room this runner plays in.
+    pub room_link: Option<SocketAddr>,
     pub export_app_identity: Option<PathBuf>,
     /// Isolated profile root (`--profile-dir <DIR>`).
     pub profile_dir: Option<PathBuf>,
@@ -809,6 +817,7 @@ impl PartialEq for Knobs {
             && self.controller_replay == other.controller_replay
             && self.field_replay == other.field_replay
             && self.netplay == other.netplay
+            && self.room_link == other.room_link
             && self.export_app_identity == other.export_app_identity
             && self.profile_dir == other.profile_dir
             && self.games == other.games
@@ -1101,6 +1110,7 @@ impl Default for Knobs {
             controller_replay: None,
             field_replay: None,
             netplay: None,
+            room_link: None,
             export_app_identity: None,
             profile_dir: None,
             games: BTreeMap::new(),
@@ -1649,6 +1659,7 @@ impl Knobs {
                 .zip(cli.field_record)
                 .map(|(input, output)| FieldReplayPaths { input, output }),
             netplay,
+            room_link: cli.room_link,
             export_app_identity: cli.export_app_identity,
             profile_dir: cli.profile_dir,
             games,

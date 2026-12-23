@@ -125,6 +125,11 @@ impl CouchUi {
         true
     }
 
+    /// Prefill the name shown to other room members.
+    pub fn set_player_name(&mut self, name: &str) {
+        self.home.player_name = name.to_owned();
+    }
+
     /// Open or collapse the drawer, queuing [`CouchCommand::SetDrawerOpen`].
     pub fn set_drawer_open(&mut self, open: bool) {
         if self.drawer_open == open {

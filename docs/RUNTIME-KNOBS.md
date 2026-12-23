@@ -26,6 +26,7 @@ These options resolve from the CLI, then `fn64.toml`, then defaults. They have n
 | `--netplay-retry-ms` | `[netplay]` | `retry-ms` |
 | `--netplay-handshake-timeout-ms` | `[netplay]` | `handshake-timeout-ms` |
 | `--netplay-soak-fields` | `[netplay]` | `soak-fields` |
+| `--room-link` | none | set by the app for a room's match |
 
 A `[netplay]` table containing only `relay-url` configures the lobby without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).
 

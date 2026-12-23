@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 
 const CTRL_MAGIC = 0xf6;
@@ -5,6 +6,7 @@ const DATA_MAGIC = 0xf7;
 const CTRL_ASSIGN_ID = 0x01;
 const CTRL_PEER_JOINED = 0x02;
 const CTRL_PEER_LEFT = 0x03;
+const CTRL_ROOM_CREATED = 0x04;
 const BROADCAST_PEER = 0xff;
 
 interface PeerState {
@@ -15,18 +17,43 @@ interface PeerState {
   windowCount: number;
 }
 
-export class RelayRoom implements DurableObject {
-  private readonly state: DurableObjectState;
-  private readonly env: Env;
+function randomSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Compares without revealing how many leading characters matched. */
+function secretsMatch(expected: string, offered: string): boolean {
+  if (expected.length !== offered.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ offered.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/** A refusal that counts toward the caller's failed-join limit. */
+function failedJoin(message: string, status: number): Response {
+  return new Response(message, { status, headers: { "x-fn64-failed-join": "1" } });
+}
+
+function roomCreatedFrame(code: string, hostSecret: string, joinKey: string): Uint8Array {
+  const text = new TextEncoder();
+  const parts = [text.encode(code)];
+  for (const secret of [hostSecret, joinKey]) {
+    parts.push(new Uint8Array([secret.length]), text.encode(secret));
+  }
+  return new Uint8Array([CTRL_MAGIC, CTRL_ROOM_CREATED, ...parts.flatMap((part) => [...part])]);
+}
+
+export class RelayRoom extends DurableObject<Env> {
   private peers = new Map<number, PeerState>();
   private ipCounts = new Map<string, number>();
-  private roomToken: string | null = null;
+  /** Null until a host creates the room, and again once everyone has left. */
+  private hostSecret: string | null = null;
+  /** Empty when the room code alone admits a guest. */
+  private joinKey = "";
   private lastActivityMs = Date.now();
-
-  constructor(state: DurableObjectState, env: Env) {
-    this.state = state;
-    this.env = env;
-  }
 
   private maxPeers(): number {
     return Math.max(2, Math.min(4, Number(this.env.MAX_PEERS_PER_ROOM ?? "4")));
@@ -53,8 +80,8 @@ export class RelayRoom implements DurableObject {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
 
-    const role = request.headers.get("x-fn64-role") ?? "join";
-    const token = request.headers.get("x-fn64-token") ?? "";
+    const action = request.headers.get("x-fn64-action");
+    const secret = request.headers.get("x-fn64-secret") ?? "";
     const ipBucket = request.headers.get("x-fn64-ip-bucket") ?? "unknown";
 
     const currentIpCount = this.ipCounts.get(ipBucket) ?? 0;
@@ -62,23 +89,33 @@ export class RelayRoom implements DurableObject {
       return new Response("Per-IP connection cap exceeded", { status: 429 });
     }
 
-    if (this.peers.size >= this.maxPeers()) {
-      return new Response("Room is full", { status: 409 });
-    }
-
     let peerId: number;
-    if (role === "host") {
+    let created: Uint8Array | null = null;
+    if (action === "create") {
+      if (this.hostSecret !== null) {
+        return new Response("Room code in use", { status: 409 });
+      }
+      peerId = 0;
+      this.hostSecret = randomSecret();
+      this.joinKey = request.headers.get("x-fn64-private") === "1" ? randomSecret() : "";
+      const code = request.headers.get("x-fn64-room-code") ?? "";
+      created = roomCreatedFrame(code, this.hostSecret, this.joinKey);
+    } else if (this.hostSecret === null) {
+      return failedJoin("Room not found", 404);
+    } else if (action === "host") {
+      if (!secretsMatch(this.hostSecret, secret)) {
+        return failedJoin("Host secret required", 403);
+      }
       if (this.peers.has(0)) {
         return new Response("Room already has a host", { status: 409 });
       }
       peerId = 0;
-      this.roomToken = token;
     } else {
+      if (this.joinKey !== "" && !secretsMatch(this.joinKey, secret)) {
+        return failedJoin("Join key required", 403);
+      }
       if (!this.peers.has(0)) {
         return new Response("Room has no active host", { status: 404 });
-      }
-      if ((this.roomToken ?? "") !== token) {
-        return new Response("Room token mismatch", { status: 403 });
       }
       peerId = this.allocateGuestId();
       if (peerId < 0) {
@@ -106,6 +143,7 @@ export class RelayRoom implements DurableObject {
     this.touchActivity();
 
     server.send(new Uint8Array([CTRL_MAGIC, CTRL_ASSIGN_ID, peerId]));
+    if (created) server.send(created);
     for (const existingId of existingIds) {
       server.send(new Uint8Array([CTRL_MAGIC, CTRL_PEER_JOINED, existingId]));
       const existing = this.peers.get(existingId);
@@ -197,13 +235,14 @@ export class RelayRoom implements DurableObject {
       remaining.ws.send(new Uint8Array([CTRL_MAGIC, CTRL_PEER_LEFT, peer.peerId]));
     }
     if (this.peers.size === 0) {
-      this.roomToken = null;
+      this.hostSecret = null;
+      this.joinKey = "";
     }
   }
 
   private touchActivity(): void {
     this.lastActivityMs = Date.now();
-    void this.state.storage.setAlarm(this.lastActivityMs + this.idleTtlMs());
+    void this.ctx.storage.setAlarm(this.lastActivityMs + this.idleTtlMs());
   }
 
   async alarm(): Promise<void> {
@@ -214,6 +253,5 @@ export class RelayRoom implements DurableObject {
       peer.ws.close(1001, "room idle timeout");
       this.removePeer(peer);
     }
-    this.roomToken = null;
   }
 }

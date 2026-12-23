@@ -7,6 +7,7 @@ use super::logo::paint_controller_port;
 use super::model::{
     CouchCommand, CouchGame, CouchHomeSnapshot, HomeTab, NativeStatus, PortOccupant,
 };
+use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
     card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
@@ -27,7 +28,15 @@ pub(super) struct HomeState {
     /// Set when the selection moved without the pointer.
     pub reveal_selected: bool,
     pub join_code: String,
+    pub player_name: String,
+    /// Host rooms that a code alone does not open.
+    pub private: bool,
+    pub chat_input: String,
 }
+
+/// A room link holds the relay URL and a join key besides the code.
+const JOIN_CHAR_LIMIT: usize = 512;
+const NAME_CHAR_LIMIT: usize = 24;
 
 pub(super) fn draw_home(
     ui: &mut Ui,
@@ -161,6 +170,8 @@ fn draw_library(
                 draw_hero(
                     ui,
                     game,
+                    snapshot.room.is_some_and(|room| room.is_host),
+                    state.private,
                     Vec2::new(width - drop_width - gap, hero_height),
                     commands,
                 );
@@ -270,7 +281,14 @@ fn draw_drop_prompt(
     });
 }
 
-fn draw_hero(ui: &mut Ui, game: &CouchGame<'_>, size: Vec2, commands: &mut Vec<CouchCommand>) {
+fn draw_hero(
+    ui: &mut Ui,
+    game: &CouchGame<'_>,
+    hosting: bool,
+    private: bool,
+    size: Vec2,
+    commands: &mut Vec<CouchCommand>,
+) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(
         rect,
@@ -309,9 +327,15 @@ fn draw_hero(ui: &mut Ui, game: &CouchGame<'_>, size: Vec2, commands: &mut Vec<C
                 id: game.id.to_owned(),
             });
         }
-        if ui.button("Host 4P Online").clicked() {
+        let host = if hosting {
+            "Use in Room"
+        } else {
+            "Host 4P Online"
+        };
+        if ui.button(host).clicked() {
             commands.push(CouchCommand::HostOnline {
                 id: game.id.to_owned(),
+                private,
             });
         }
     });
@@ -324,35 +348,54 @@ fn draw_multiplayer(
     commands: &mut Vec<CouchCommand>,
 ) {
     ui.add_space(8.0);
+    if let Some(room) = &snapshot.room {
+        draw_lobby(ui, room, snapshot.chat, &mut state.chat_input, commands);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Your name").color(TEXT_MUTED));
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut state.player_name)
+                .hint_text("Player")
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(180.0)
+                .char_limit(NAME_CHAR_LIMIT),
+        );
+        if field.changed() {
+            commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
+        }
+    });
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Host").strong());
-        if let Some(room) = snapshot.room {
-            ui.label(RichText::new(room.code).monospace().size(24.0).color(AMBER));
-            if ui.button("Copy Room Link").clicked() {
-                commands.push(CouchCommand::CopyRoomLink);
-            }
-        } else if let Some(game) = snapshot.games.get(state.selected) {
-            ui.label(RichText::new(game.title).color(TEXT_MUTED));
-            if primary_button(ui, "Host 4P Online").clicked() {
-                commands.push(CouchCommand::HostOnline {
-                    id: game.id.to_owned(),
-                });
-            }
-        } else {
+        let Some(game) = snapshot.games.get(state.selected) else {
             ui.label(RichText::new("Add a ROM to host a room.").color(TEXT_MUTED));
+            return;
+        };
+        ui.label(RichText::new(game.title).color(TEXT_MUTED));
+        ui.checkbox(&mut state.private, "Only people with the room link can join");
+        if primary_button(ui, "Host 4P Online").clicked() {
+            commands.push(CouchCommand::HostOnline {
+                id: game.id.to_owned(),
+                private: state.private,
+            });
         }
     });
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Join").strong());
+        ui.label(
+            RichText::new("Everyone needs their own copy of the game.")
+                .small()
+                .color(TEXT_MUTED),
+        );
         ui.horizontal(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut state.join_code)
-                    .hint_text("Room code")
+                    .hint_text("Room code or link")
                     .margin(egui::Margin::symmetric(10, 7))
-                    .desired_width(180.0)
-                    .char_limit(64),
+                    .desired_width(260.0)
+                    .char_limit(JOIN_CHAR_LIMIT),
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let code = state.join_code.trim();

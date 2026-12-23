@@ -1,0 +1,618 @@
+use super::super::StateReport;
+use super::super::message::{GameTitle, MatchFrame, SaveKind, pad_bytes};
+use super::*;
+use crate::IdentityField;
+use crate::admission::tests::{identity, offer};
+use crate::fingerprint::SemanticIdentity;
+use fn64_runtime::multiplayer::wire::{PortOwnership, SimulationPolicyDigest};
+use fn64_runtime::{
+    ContInput, ControllerPollOrdinal, InputBundle, InputDelay, NetplaySessionId,
+    SimulationStateDigest,
+};
+use std::num::NonZeroU16;
+
+const MATCH: MatchId = Hex([9; 16]);
+
+fn game() -> GameRef {
+    GameRef {
+        rom_sha256: Hex(identity().rom_sha256),
+        title: GameTitle::new("Test cartridge").unwrap(),
+        game_code: Hex(*b"\0\0\0\0"),
+    }
+}
+
+/// Services joined by a relay that keeps each sender's order, like the real
+/// one, and delivers everything through the message codec.
+struct Room {
+    now: Instant,
+    services: BTreeMap<u8, RoomService>,
+    queue: VecDeque<(u8, u8, Vec<u8>)>,
+    outputs: BTreeMap<u8, Vec<Output>>,
+    /// Data and save messages each member was sent.
+    bulk_received: BTreeMap<u8, usize>,
+}
+
+impl Room {
+    fn new(members: u8) -> Self {
+        let mut room = Self {
+            now: Instant::now(),
+            services: BTreeMap::new(),
+            queue: VecDeque::new(),
+            outputs: BTreeMap::new(),
+            bulk_received: BTreeMap::new(),
+        };
+        for id in 0..members {
+            room.join(id);
+        }
+        room
+    }
+
+    fn join(&mut self, id: u8) {
+        let mut service =
+            RoomService::new(MemberId(id), None, "ABC234".into(), String::new(), self.now);
+        for (&other, existing) in &mut self.services {
+            existing.peer_joined(MemberId(id), self.now);
+            service.peer_joined(MemberId(other), self.now);
+        }
+        self.services.insert(id, service);
+        self.settle();
+    }
+
+    fn leave(&mut self, id: u8) {
+        self.collect();
+        self.services.remove(&id);
+        self.queue.retain(|(_, to, _)| *to != id);
+        self.settle();
+        for service in self.services.values_mut() {
+            service.peer_left(MemberId(id), self.now);
+        }
+        self.settle();
+    }
+
+    fn at(&mut self, id: u8) -> &mut RoomService {
+        self.services.get_mut(&id).unwrap()
+    }
+
+    /// Move what services want sent into the relay's queue.
+    fn collect(&mut self) {
+        let ids: Vec<u8> = self.services.keys().copied().collect();
+        for &from in &ids {
+            for output in self.at(from).take_outputs() {
+                let Output::Send { to, message } = output else {
+                    self.outputs.entry(from).or_default().push(output);
+                    continue;
+                };
+                let bytes = message.encode();
+                let targets = ids
+                    .iter()
+                    .filter(|&&id| id != from && to.is_none_or(|to| to.0 == id));
+                self.queue
+                    .extend(targets.map(|&target| (from, target, bytes.clone())));
+            }
+        }
+    }
+
+    fn deliver(&mut self, (from, to, bytes): (u8, u8, Vec<u8>)) {
+        let message = RoomMessage::decode(&bytes).unwrap();
+        if !matches!(message, RoomMessage::Control(_)) {
+            *self.bulk_received.entry(to).or_default() += 1;
+        }
+        let now = self.now;
+        self.at(to).receive(MemberId(from), message, now);
+    }
+
+    fn settle(&mut self) {
+        self.collect();
+        while let Some(message) = self.queue.pop_front() {
+            self.deliver(message);
+            self.collect();
+        }
+    }
+
+    fn command(&mut self, id: u8, command: RoomCommand) {
+        let now = self.now;
+        self.at(id).command(command, now);
+        self.settle();
+    }
+
+    fn taken(&mut self, id: u8) -> Vec<Output> {
+        self.outputs.remove(&id).unwrap_or_default()
+    }
+
+    fn pick_game(&mut self, statuses: &[RomStatus]) {
+        self.command(0, RoomCommand::SelectGame(game()));
+        for (id, &status) in (0..).zip(statuses) {
+            self.at(id).set_rom_status(game().rom_sha256, status);
+        }
+        self.settle();
+    }
+
+    fn propose(&mut self, saves: Vec<BootSave>) {
+        self.command(0, RoomCommand::StartMatch);
+        assert_eq!(self.taken(0), [Output::ReadSaves]);
+        let now = self.now;
+        self.at(0).propose_match(MATCH, saves, now);
+        self.settle();
+    }
+
+    fn ready(&mut self, id: u8, identity: SemanticIdentity) {
+        let now = self.now;
+        let config = runner_offer(id, identity);
+        self.at(id).runner_ready(config, now);
+        self.settle();
+    }
+
+    fn play(&mut self, members: u8) {
+        self.pick_game(&vec![RomStatus::HasGame; members.into()]);
+        self.propose(vec![]);
+        for id in 0..members {
+            self.ready(id, identity());
+        }
+        for id in 0..members {
+            assert!(self.taken(id).contains(&Output::StartRunner), "member {id}");
+        }
+    }
+}
+
+/// What the runner in seat `id + 1` of four would offer.
+fn runner_offer(id: u8, identity: SemanticIdentity) -> HandshakeConfig {
+    let ports = fn64_runtime::ControllerPortSet::from_bits(0b1111).unwrap();
+    let own = fn64_runtime::ControllerPortSet::from_bits(1 << id).unwrap();
+    let rest = fn64_runtime::ControllerPortSet::from_bits(0b1111 ^ (1 << id)).unwrap();
+    HandshakeConfig {
+        session: NetplaySessionId::from_bytes(MATCH.0),
+        ports,
+        ownership: PortOwnership {
+            host: own,
+            guest: rest,
+        },
+        input_delay: InputDelay::new(2),
+        capacity: NonZeroU16::new(12).unwrap(),
+        ..offer(identity)
+    }
+}
+
+fn sample(id: u8, poll: u64, button: u16) -> InputBundle {
+    let pad = ContInput {
+        button,
+        ..ContInput::default()
+    };
+    let port = Seat::ALL[usize::from(id)].port();
+    let session = NetplaySessionId::from_bytes(MATCH.0);
+    InputBundle::try_new(session, ControllerPollOrdinal::new(poll), [(port, pad)]).unwrap()
+}
+
+#[test]
+fn newcomers_take_free_seats_and_the_host_can_rearrange_them() {
+    let mut room = Room::new(4);
+    let seats = |room: &mut Room, id: u8| -> Vec<Option<u8>> {
+        let view = room.at(id).view();
+        view.members
+            .iter()
+            .map(|member| member.seat.map(u8::from))
+            .collect()
+    };
+    assert_eq!(seats(&mut room, 3), [Some(1), Some(2), Some(3), Some(4)]);
+    // Taken; ignored.
+    room.command(1, RoomCommand::RequestSeat(Seat::from_number(1)));
+    assert_eq!(seats(&mut room, 0), [Some(1), Some(2), Some(3), Some(4)]);
+    room.command(1, RoomCommand::RequestSeat(None));
+    room.command(3, RoomCommand::RequestSeat(Seat::from_number(2)));
+    assert_eq!(seats(&mut room, 2), [Some(1), None, Some(3), Some(2)]);
+    let swap = |member, seat| RoomCommand::AssignSeat {
+        member: MemberId(member),
+        seat: Seat::from_number(seat),
+    };
+    room.command(0, swap(0, 3));
+    assert_eq!(seats(&mut room, 1), [Some(3), None, Some(1), Some(2)]);
+    // A guest has no such authority.
+    room.command(2, swap(2, 3));
+    assert_eq!(seats(&mut room, 1), [Some(3), None, Some(1), Some(2)]);
+}
+
+#[test]
+fn a_guest_cannot_speak_for_the_host() {
+    let mut room = Room::new(3);
+    let before = room.at(2).roster().clone();
+    let forged = [
+        ControlMessage::Roster {
+            roster: Roster::default(),
+        },
+        ControlMessage::MatchPropose {
+            plan: MatchPlan {
+                id: MATCH,
+                rom_sha256: game().rom_sha256,
+                players: vec![MatchPlayer {
+                    id: MemberId(2),
+                    seat: Seat::from_number(1),
+                }],
+                delay: 2,
+                saves: vec![],
+            },
+        },
+        ControlMessage::WrongVersion { protocol: 9 },
+    ];
+    let now = room.now;
+    for message in forged {
+        for to in [0, 2] {
+            room.at(to)
+                .receive(MemberId(1), RoomMessage::Control(message.clone()), now);
+        }
+    }
+    room.settle();
+    assert_eq!(*room.at(2).roster(), before);
+    assert_eq!(room.at(2).view().phase, MatchPhase::Lobby);
+    assert!(room.at(2).view().is_open());
+}
+
+#[test]
+fn chat_reaches_everyone_in_order_under_the_senders_own_name() {
+    let mut room = Room::new(3);
+    room.command(1, RoomCommand::SetName(MemberName::new("Robin").unwrap()));
+    for text in ["one", "two"] {
+        room.command(1, RoomCommand::Chat(ChatText::new(text).unwrap()));
+    }
+    for id in 0..3 {
+        let chat = room.at(id).view().chat;
+        let said: Vec<_> = chat
+            .iter()
+            .filter(|line| line.author.as_deref() == Some("Robin"))
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(said, ["one", "two"], "member {id}");
+    }
+}
+
+#[test]
+fn a_seated_member_without_the_game_is_named_and_a_watching_one_is_left_out() {
+    let mut room = Room::new(3);
+    assert_eq!(room.at(0).start_block(), Some(StartBlock::NoGame));
+    room.pick_game(&[RomStatus::HasGame, RomStatus::HasGame]);
+    let member = MemberId(2);
+    let block = |room: &mut Room| room.at(0).start_block();
+    assert_eq!(block(&mut room), Some(StartBlock::CheckingGame { member }));
+    for (status, expected) in [
+        (
+            RomStatus::DifferentVersion,
+            StartBlock::DifferentVersion { member },
+        ),
+        (RomStatus::MissingGame, StartBlock::MissingGame { member }),
+    ] {
+        room.at(2).set_rom_status(game().rom_sha256, status);
+        room.settle();
+        assert_eq!(block(&mut room), Some(expected));
+        room.command(0, RoomCommand::StartMatch);
+        assert_eq!(room.taken(0), []);
+    }
+    let view = room.at(0).view();
+    assert_eq!(
+        view.explain(&StartBlock::MissingGame { member }),
+        "Player 3 does not have this game."
+    );
+
+    room.command(2, RoomCommand::RequestSeat(None));
+    assert_eq!(block(&mut room), None);
+    let save = BootSave::new(SaveKind::Cartridge, vec![7; 512]).unwrap();
+    room.propose(vec![save]);
+    for id in 0..2 {
+        room.ready(id, identity());
+        assert!(matches!(room.taken(id)[0], Output::LaunchRunner { .. }));
+    }
+    for id in 0..2 {
+        room.at(id)
+            .lockstep()
+            .unwrap()
+            .local_input(sample(id, 0, 1));
+        room.at(id).flush_match_frame();
+    }
+    room.settle();
+    // One save and one frame; the member without the game got neither.
+    assert_eq!(room.bulk_received, BTreeMap::from([(0, 1), (1, 2)]));
+    assert_eq!(room.taken(2), []);
+    assert_eq!(room.at(2).view().phase, MatchPhase::OthersPlaying);
+}
+
+#[test]
+fn a_mismatched_policy_blocks_the_start_and_names_the_member_and_field() {
+    let mut room = Room::new(4);
+    room.pick_game(&[RomStatus::HasGame; 4]);
+    room.propose(vec![]);
+    let altered = SemanticIdentity {
+        simulation_settings: SimulationPolicyDigest::from_bytes([0xEE; 32]),
+        ..identity()
+    };
+    for (id, identity) in [
+        (1, identity()),
+        (2, altered),
+        (3, identity()),
+        (0, identity()),
+    ] {
+        room.ready(id, identity);
+    }
+    for id in 0..4 {
+        let outputs = room.taken(id);
+        assert!(!outputs.contains(&Output::StartRunner));
+        assert_eq!(outputs.last(), Some(&Output::StopRunner));
+        let view = room.at(id).view();
+        assert_eq!(view.phase, MatchPhase::Lobby);
+        let Some(MatchOutcome::Refused(block)) = &view.outcome else {
+            panic!("member {id}: {:?}", view.outcome);
+        };
+        assert!(matches!(
+            block,
+            StartBlock::Mismatch {
+                member: MemberId(2),
+                field: IdentityField::SimulationSettings,
+                ..
+            }
+        ));
+        assert_eq!(
+            view.explain(block),
+            "Player 3's simulation settings digest does not match the host's."
+        );
+    }
+}
+
+#[test]
+fn saves_must_all_arrive_and_match_their_digest_before_a_runner_boots() {
+    let mut room = Room::new(2);
+    room.pick_game(&[RomStatus::HasGame; 2]);
+    let cartridge = BootSave::new(SaveKind::Cartridge, vec![7; 512]).unwrap();
+    let pak = BootSave::new(SaveKind::ControllerPak, vec![8; 0x8000]).unwrap();
+    room.command(0, RoomCommand::StartMatch);
+    let now = room.now;
+    room.at(0)
+        .propose_match(MATCH, vec![cartridge.clone(), pak.clone()], now);
+    room.collect();
+    let is_save =
+        |bytes: &[u8]| matches!(RoomMessage::decode(bytes), Ok(RoomMessage::BootSave { .. }));
+    let mut withheld = Vec::new();
+    while let Some(message) = room.queue.pop_front() {
+        if is_save(&message.2) {
+            withheld.push(message);
+        } else {
+            room.deliver(message);
+        }
+        room.collect();
+    }
+    let corrupt = BootSave::new(SaveKind::Cartridge, vec![6; 512]).unwrap();
+    let message = RoomMessage::BootSave {
+        id: MATCH,
+        save: corrupt,
+    };
+    room.at(1).receive(MemberId(0), message, now);
+    room.deliver(withheld.remove(0));
+    room.settle();
+    assert_eq!(room.taken(1), []);
+    room.deliver(withheld.remove(0));
+    room.settle();
+    let launched = room.taken(1);
+    let [Output::LaunchRunner { saves, .. }] = &launched[..] else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(*saves, [cartridge, pak]);
+}
+
+#[test]
+fn a_crashed_runner_loses_its_seat_and_nothing_else() {
+    for crashed in 0..4 {
+        let mut room = Room::new(4);
+        room.play(4);
+        for poll in 0..3 {
+            for id in 0..4 {
+                room.at(id)
+                    .lockstep()
+                    .unwrap()
+                    .local_input(sample(id, poll, 0x10 + u16::from(id)));
+                room.at(id).flush_match_frame();
+            }
+        }
+        room.settle();
+        let now = room.now;
+        room.at(crashed).runner_exited(RunnerExit::Crashed, now);
+        room.settle();
+        for id in 0..4 {
+            let view = room.at(id).view();
+            assert_eq!(view.members.len(), 4);
+            let Some(MatchOutcome::RunnerGone { mine, reason, .. }) = view.outcome else {
+                panic!("member {id}: {:?}", view.outcome);
+            };
+            assert_eq!((mine, reason), (id == crashed, GoneReason::Crashed));
+            if id == crashed {
+                assert_eq!(view.phase, MatchPhase::OthersPlaying);
+                continue;
+            }
+            assert_eq!(view.phase, MatchPhase::Playing);
+            let lockstep = room.at(id).lockstep().unwrap();
+            for poll in 0..3 {
+                assert!(lockstep.remote_input().is_some(), "member {id} poll {poll}");
+                lockstep.remote_input_sent();
+            }
+            assert_eq!(lockstep.remote_input(), None);
+        }
+        // The next poll needs only the survivors.
+        for id in (0..4).filter(|&id| id != crashed) {
+            room.at(id)
+                .lockstep()
+                .unwrap()
+                .local_input(sample(id, 3, 5));
+            room.at(id).flush_match_frame();
+        }
+        room.settle();
+        for id in (0..4).filter(|&id| id != crashed) {
+            let bundle = room.at(id).lockstep().unwrap().remote_input().unwrap();
+            let port = Seat::ALL[usize::from(crashed)].port();
+            assert_eq!(bundle.input(port), Some(ContInput::default()));
+        }
+        room.command(
+            crashed,
+            RoomCommand::Chat(ChatText::new("still here").unwrap()),
+        );
+        assert_eq!(
+            room.at((crashed + 1) % 4).view().chat.last().unwrap().text,
+            "still here"
+        );
+    }
+}
+
+/// The dropped member's last frame reached one survivor only, and a second
+/// member leaves while the first drop is still being settled.
+#[test]
+fn survivors_agree_on_dropped_input_that_only_one_of_them_received() {
+    let mut room = Room::new(4);
+    room.play(4);
+    let frame = |id: u8, poll, button| RoomMessage::Frame {
+        id: MATCH,
+        frame: MatchFrame {
+            inputs: vec![(
+                poll,
+                sample(id, poll, button).inputs().map(|(_, p)| p).collect(),
+            )],
+            digests: vec![],
+        },
+    };
+    let now = room.now;
+    for poll in 0..2 {
+        room.at(1).receive(MemberId(3), frame(3, poll, 0x99), now);
+    }
+    room.at(0).receive(MemberId(3), frame(3, 0, 0x99), now);
+    room.at(3).runner_exited(RunnerExit::Crashed, now);
+    room.collect();
+    // The host freezes member 3; its request is still queued when 2 leaves.
+    while let Some(message) = room.queue.pop_front() {
+        let done = message.1 == 0;
+        room.deliver(message);
+        if done {
+            break;
+        }
+    }
+    room.leave(2);
+    for poll in 0..3 {
+        for id in [0, 1] {
+            room.at(id)
+                .lockstep()
+                .unwrap()
+                .local_input(sample(id, poll, 1));
+            room.at(id).flush_match_frame();
+        }
+    }
+    room.settle();
+    let seen = [0, 1].map(|id| -> Vec<u16> {
+        (0..3)
+            .map(|_| {
+                let lockstep = room.at(id).lockstep().unwrap();
+                let bundle = lockstep.remote_input().expect("both drops settled");
+                lockstep.remote_input_sent();
+                bundle.input(Seat::ALL[3].port()).unwrap().button
+            })
+            .collect()
+    });
+    assert_eq!(seen, [[0x99, 0x99, 0], [0x99, 0x99, 0]]);
+}
+
+#[test]
+fn a_member_that_goes_silent_mid_match_is_dropped_by_the_host() {
+    let mut room = Room::new(3);
+    room.play(3);
+    for _ in 0..9 {
+        room.now += Duration::from_secs(1);
+        let now = room.now;
+        for id in [0, 1] {
+            room.at(id).tick(now);
+        }
+        room.collect();
+        // Member 2's machine is asleep.
+        while let Some(message) = room.queue.pop_front() {
+            if message.1 != 2 {
+                room.deliver(message);
+            }
+            room.collect();
+        }
+    }
+    let view = room.at(1).view();
+    assert_eq!(view.phase, MatchPhase::Playing);
+    let playing: Vec<_> = view.members.iter().map(|member| member.playing).collect();
+    assert_eq!(playing, [true, true, false]);
+}
+
+#[test]
+fn a_desync_ends_the_match_for_everyone_and_keeps_the_room() {
+    let mut room = Room::new(3);
+    room.play(3);
+    for (id, fill) in [(0, 1), (1, 1), (2, 2)] {
+        let digest = SimulationStateDigest::from_bytes([fill; 32]);
+        room.at(id).lockstep().unwrap().local_digest(0, digest);
+        room.at(id).flush_match_frame();
+    }
+    room.settle();
+    let report = room.at(1).lockstep().unwrap().state_report();
+    let Some((0, StateReport::Diverged { odd, .. })) = report else {
+        panic!("{report:?}");
+    };
+    room.at(1).diverged(0, odd);
+    room.settle();
+    for id in 0..3 {
+        assert_eq!(room.taken(id).last(), Some(&Output::StopRunner));
+        let view = room.at(id).view();
+        assert_eq!((view.phase, view.members.len()), (MatchPhase::Lobby, 3));
+        assert_eq!(
+            view.outcome,
+            Some(MatchOutcome::Desync {
+                poll: 0,
+                odd: Some("Player 3".into()),
+            })
+        );
+    }
+    assert_eq!(room.at(0).start_block(), None);
+}
+
+#[test]
+fn the_room_closes_when_its_host_leaves_and_turns_away_other_versions() {
+    let mut room = Room::new(2);
+    let now = room.now;
+    let hello = ControlMessage::Hello {
+        protocol: ROOM_PROTOCOL_VERSION + 1,
+        name: MemberName::new("Old").unwrap(),
+    };
+    room.at(0).peer_joined(MemberId(2), now);
+    room.at(0)
+        .receive(MemberId(2), RoomMessage::Control(hello), now);
+    assert_eq!(room.at(0).roster().members.len(), 2);
+    let outputs = room.at(0).take_outputs();
+    assert!(matches!(
+        &outputs[..],
+        [Output::Send {
+            to: Some(MemberId(2)),
+            message: RoomMessage::Control(ControlMessage::WrongVersion { .. }),
+        }]
+    ));
+
+    room.leave(0);
+    let view = room.at(1).view();
+    assert_eq!(
+        view.status,
+        RoomStatus::Closed("The host left the room.".into())
+    );
+}
+
+#[test]
+fn the_delay_covers_the_slowest_pair_of_members() {
+    assert_eq!(delay_for(0), 2);
+    assert_eq!(delay_for(40), 3);
+    assert_eq!(delay_for(180), 7);
+    assert_eq!(delay_for(5_000), MatchPlan::MAX_DELAY);
+    let mut room = Room::new(3);
+    room.pick_game(&[RomStatus::HasGame; 3]);
+    // The host is close to both guests; they are far from each other.
+    let now = room.now;
+    let report = ControlMessage::LinkReport { worst_ping_ms: 180 };
+    room.at(0)
+        .receive(MemberId(2), RoomMessage::Control(report), now);
+    room.propose(vec![]);
+    let launched = room.taken(1);
+    let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(plan.delay, 7);
+    assert_eq!(pad_bytes(ContInput::default()), [0; 4]);
+}

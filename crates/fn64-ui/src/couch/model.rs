@@ -73,12 +73,69 @@ pub struct CouchPort<'a> {
     pub name: &'a str,
     pub ready: bool,
     pub speaking: bool,
-    pub ping_ms: Option<u16>,
+    pub ping_ms: Option<u32>,
+}
+
+/// Whether a room member can play the room's game.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemberGame {
+    #[default]
+    Checking,
+    Ready,
+    DifferentVersion,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomMember<'a> {
+    /// Echoed back in [`CouchCommand::AssignSeat`].
+    pub id: u8,
+    pub name: &'a str,
+    /// Controller port `1..=4`; `None` is watching.
+    pub seat: Option<u8>,
+    pub game: MemberGame,
+    pub ping_ms: Option<u32>,
+    pub me: bool,
+    pub host: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RoomPhase {
+    #[default]
+    Lobby,
+    Preparing,
+    Playing,
+    /// A match runs without this member.
+    OthersPlaying,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkQuality {
+    /// Input delay of the running match.
+    pub delay_ms: u32,
+    /// Slowest round trip to another player.
+    pub ping_ms: u32,
+}
+
+/// What last ended or changed a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomNotice<'a> {
+    Desync { detail: &'a str },
+    RunnerGone { title: &'a str, detail: &'a str },
+    Refused { detail: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoomInfo<'a> {
     pub code: &'a str,
+    pub is_host: bool,
+    pub game: Option<&'a str>,
+    pub members: &'a [RoomMember<'a>],
+    pub phase: RoomPhase,
+    /// Why the host cannot start a match yet.
+    pub start_block: Option<&'a str>,
+    pub link: Option<LinkQuality>,
+    pub notice: Option<RoomNotice<'a>>,
 }
 
 /// Immutable host state rendered by [`super::CouchUi::run_home`].
@@ -90,6 +147,8 @@ pub struct CouchHomeSnapshot<'a> {
     /// Connected controller name, if any.
     pub controller: Option<&'a str>,
     pub room: Option<RoomInfo<'a>>,
+    /// Room chat, shown while in a room.
+    pub chat: &'a [ChatLine<'a>],
     pub status: Option<&'a str>,
     pub error: Option<&'a str>,
 }
@@ -186,6 +245,7 @@ impl Default for ExportStatus<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatLine<'a> {
+    /// Empty for a notice from the app.
     pub author: &'a str,
     pub text: &'a str,
 }
@@ -266,11 +326,29 @@ pub enum CouchCommand {
     },
     /// Compile every listed game that has no native code yet.
     CompileAllNative,
+    /// Host a room for this game, or switch the hosted room to it.
     HostOnline {
         id: String,
+        /// Admit only players with the room link.
+        private: bool,
     },
+    /// Join by room code or room link.
     JoinRoom {
         code: String,
+    },
+    LeaveRoom,
+    SetPlayerName(String),
+    StartMatch,
+    /// End the match (host), or leave it (guest).
+    EndMatch,
+    /// Take a free port `1..=4`, or watch.
+    RequestSeat {
+        seat: Option<u8>,
+    },
+    /// Host: move a member to a port, or make it watch.
+    AssignSeat {
+        member: u8,
+        seat: Option<u8>,
     },
     /// Invite someone to the empty port (`1..=4`).
     InvitePort {

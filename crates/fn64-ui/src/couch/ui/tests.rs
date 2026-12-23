@@ -1,6 +1,7 @@
 use super::*;
 use crate::couch::{
-    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, NativeStatus, PortOccupant, RoomInfo,
+    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LinkQuality, MemberGame,
+    NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
     SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
 };
 
@@ -45,7 +46,10 @@ fn home() -> CouchHomeSnapshot<'static> {
 fn game() -> GameSnapshot<'static> {
     GameSnapshot {
         ports: home().ports,
-        room: Some(RoomInfo { code: "ROOM-1" }),
+        room: Some(RoomInfo {
+            code: "ROOM-1",
+            ..RoomInfo::default()
+        }),
         chat: &[ChatLine {
             author: "Guest",
             text: "hello there",
@@ -125,7 +129,10 @@ fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
         ("Play Now", CouchCommand::Play { id: "a".into() }),
         (
             "Host 4P Online",
-            CouchCommand::HostOnline { id: "a".into() },
+            CouchCommand::HostOnline {
+                id: "a".into(),
+                private: false,
+            },
         ),
         ("Open ROM...", CouchCommand::OpenRomDialog),
         ("Invite", CouchCommand::InvitePort { port: 2 }),
@@ -530,4 +537,241 @@ fn a_toast_centers_over_the_visible_game() {
     assert!((x(&game_frame(&mut ui, &snapshot)) - 600.0).abs() < 2.0);
     ui.set_drawer_open(false);
     assert!((x(&game_frame(&mut ui, &snapshot)) - 800.0).abs() < 2.0);
+}
+
+const MEMBERS: [RoomMember<'static>; 3] = [
+    RoomMember {
+        id: 0,
+        name: "Avery",
+        seat: Some(1),
+        game: MemberGame::Ready,
+        ping_ms: None,
+        me: true,
+        host: true,
+    },
+    RoomMember {
+        id: 1,
+        name: "Blake",
+        seat: Some(3),
+        game: MemberGame::Missing,
+        ping_ms: Some(34),
+        me: false,
+        host: false,
+    },
+    RoomMember {
+        id: 2,
+        name: "Casey",
+        seat: None,
+        game: MemberGame::DifferentVersion,
+        ping_ms: Some(51),
+        me: false,
+        host: false,
+    },
+];
+
+fn hosted() -> RoomInfo<'static> {
+    RoomInfo {
+        code: "ABC234",
+        is_host: true,
+        game: Some("Alpha Racer"),
+        members: &MEMBERS,
+        start_block: Some("Blake does not have this game."),
+        ..RoomInfo::default()
+    }
+}
+
+fn lobby(room: RoomInfo<'static>) -> CouchHomeSnapshot<'static> {
+    CouchHomeSnapshot {
+        room: Some(room),
+        chat: &[
+            ChatLine {
+                author: "Blake",
+                text: "one sec",
+            },
+            ChatLine {
+                author: "",
+                text: "Casey joined.",
+            },
+        ],
+        ..home()
+    }
+}
+
+fn multiplayer_tab() -> CouchUi {
+    let mut ui = CouchUi::new();
+    ui.select_home_tab(HomeTab::Multiplayer);
+    ui
+}
+
+#[test]
+fn the_host_sees_every_seat_and_can_arrange_them() {
+    let mut ui = multiplayer_tab();
+    let snapshot = lobby(hosted());
+    let frame = home_frame(&mut ui, &snapshot);
+    for text in [
+        "ABC234",
+        "Alpha Racer",
+        "Avery",
+        "You · Host",
+        "Has game",
+        "Missing game",
+        "Different version",
+        "Watching",
+        "34 ms",
+        "Open seat",
+        "Blake does not have this game.",
+        "one sec",
+        "Casey joined.",
+    ] {
+        assert!(label(&frame, text).is_some(), "missing {text:?}");
+    }
+    for (text, expected) in [
+        (
+            "Sit in P2",
+            Some(CouchCommand::RequestSeat { seat: Some(2) }),
+        ),
+        ("Watch", Some(CouchCommand::RequestSeat { seat: None })),
+        (
+            "→ P1",
+            Some(CouchCommand::AssignSeat {
+                member: 1,
+                seat: Some(1),
+            }),
+        ),
+        ("Copy Room Link", Some(CouchCommand::CopyRoomLink)),
+        ("Leave Room", Some(CouchCommand::LeaveRoom)),
+        // Blocked while a seated member lacks the game.
+        ("Start Match", None),
+    ] {
+        click(&mut ui, &frame, text);
+        let commands = home_frame(&mut ui, &snapshot).commands;
+        assert_eq!(commands, Vec::from_iter(expected), "{text}");
+    }
+    let ready = lobby(RoomInfo {
+        start_block: None,
+        ..hosted()
+    });
+    let frame = home_frame(&mut ui, &ready);
+    click(&mut ui, &frame, "Start Match");
+    assert_eq!(
+        home_frame(&mut ui, &ready).commands,
+        [CouchCommand::StartMatch]
+    );
+}
+
+#[test]
+fn a_guest_waits_for_the_host_and_seats_are_fixed_during_a_match() {
+    let mut ui = multiplayer_tab();
+    let guest = RoomInfo {
+        is_host: false,
+        start_block: None,
+        ..hosted()
+    };
+    let frame = home_frame(&mut ui, &lobby(guest));
+    assert!(label(&frame, "Waiting for the host to start.").is_some());
+    for text in ["Start Match", "→ P1"] {
+        assert!(label(&frame, text).is_none(), "{text:?} is the host's");
+    }
+    let playing = RoomInfo {
+        phase: RoomPhase::Playing,
+        ..guest
+    };
+    let frame = home_frame(&mut ui, &lobby(playing));
+    for text in ["Sit in P2", "Watch"] {
+        assert!(label(&frame, text).is_none(), "{text:?} during a match");
+    }
+    click(&mut ui, &frame, "Leave Match");
+    assert_eq!(
+        home_frame(&mut ui, &lobby(playing)).commands,
+        [CouchCommand::EndMatch]
+    );
+}
+
+#[test]
+fn the_lobby_chat_sends_and_keeps_focus() {
+    let mut ui = multiplayer_tab();
+    let snapshot = lobby(hosted());
+    let frame = home_frame(&mut ui, &snapshot);
+    click(&mut ui, &frame, "Message room...");
+    home_frame(&mut ui, &snapshot);
+    for text in ["gg", "again?"] {
+        assert!(ui.wants_keyboard_input());
+        ui.push_event(egui::Event::Text(text.into()));
+        home_frame(&mut ui, &snapshot);
+        ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(
+            home_frame(&mut ui, &snapshot).commands,
+            [CouchCommand::SendChat(text.into())]
+        );
+        home_frame(&mut ui, &snapshot);
+    }
+}
+
+#[test]
+fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
+    let notices = [
+        (
+            RoomNotice::Desync {
+                detail: "Casey's game differed at input 812.",
+            },
+            "Games went out of sync",
+        ),
+        (
+            RoomNotice::RunnerGone {
+                title: "Blake's game closed",
+                detail: "P3 is idle.",
+            },
+            "Blake's game closed",
+        ),
+        (
+            RoomNotice::Refused {
+                detail: "Blake's game did not start.",
+            },
+            "The match did not start",
+        ),
+    ];
+    for (notice, title) in notices {
+        let room = RoomInfo {
+            phase: RoomPhase::Playing,
+            link: Some(LinkQuality {
+                delay_ms: 50,
+                ping_ms: 34,
+            }),
+            notice: Some(notice),
+            ..hosted()
+        };
+        let mut ui = multiplayer_tab();
+        let in_lobby = home_frame(&mut ui, &lobby(room));
+        let in_game = game_frame(
+            &mut ui,
+            &GameSnapshot {
+                room: Some(room),
+                ..game()
+            },
+        );
+        for frame in [&in_lobby, &in_game] {
+            assert!(label(frame, title).is_some(), "{title}");
+            assert!(label(frame, "Delay 50 ms · Ping 34 ms").is_some());
+            assert!(label(frame, "End Match").is_some());
+        }
+    }
+}
+
+#[test]
+fn joining_takes_a_code_or_a_whole_room_link() {
+    let mut ui = multiplayer_tab();
+    let frame = home_frame(&mut ui, &home());
+    click(&mut ui, &frame, "Room code or link");
+    home_frame(&mut ui, &home());
+    let link = format!(
+        "fn64://room/ABC234?key={}&relay=wss://relay.example.com",
+        "a".repeat(32)
+    );
+    ui.push_event(egui::Event::Paste(link.clone()));
+    home_frame(&mut ui, &home());
+    ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::JoinRoom { code: link }]
+    );
 }

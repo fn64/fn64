@@ -1,0 +1,364 @@
+//! The app's games as a room sees them: finding the room's game in the local
+//! library, and running it as a supervised child process.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use fn64_net::room::{
+    BootSave, GameHost, GameRef, GameTitle, Hex, MemberId, RomStatus, RunnerSpec, SaveKind,
+};
+
+use crate::profile_paths::ProfilePaths;
+use crate::save_file::{legacy_save_path_for_rom, save_path_for_sha};
+
+/// Where the games this app has identified live, by normalized SHA-256.
+#[derive(Clone, Default)]
+pub struct KnownGames(Arc<Mutex<BTreeMap<[u8; 32], PathBuf>>>);
+
+impl KnownGames {
+    fn insert(&self, sha256: [u8; 32], rom: PathBuf) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sha256, rom);
+    }
+
+    fn get(&self, sha256: &[u8; 32]) -> io::Result<PathBuf> {
+        let games = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        games.get(sha256).cloned().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "this game is not in your library")
+        })
+    }
+}
+
+fn digest(rom: &Path) -> Result<[u8; 32], String> {
+    let sha256 = crate::aot_manager::rom_sha256(rom)?;
+    Ok(fn64_net::parse_hex(&sha256).expect("a SHA-256 is 64 hex digits"))
+}
+
+/// Header bytes 0x3B..0x3F of a ROM in any of its three byte orders.
+fn game_code(rom: &Path) -> Option<[u8; 4]> {
+    let mut header = [0; 0x40];
+    std::fs::File::open(rom)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    match header[..4] {
+        [0x80, 0x37, 0x12, 0x40] => {}
+        [0x37, 0x80, 0x40, 0x12] => header.chunks_mut(2).for_each(<[u8]>::reverse),
+        [0x40, 0x12, 0x37, 0x80] => header.chunks_mut(4).for_each(<[u8]>::reverse),
+        _ => return None,
+    }
+    header[0x3B..0x3F].try_into().ok()
+}
+
+/// Identify a ROM to host. Slow: hashes the whole file.
+pub fn identify(rom: &Path, title: &str, known: &KnownGames) -> Result<GameRef, String> {
+    let sha256 = digest(rom)?;
+    let game_code = game_code(rom).ok_or("its header is unreadable")?;
+    known.insert(sha256, rom.to_owned());
+    Ok(GameRef {
+        rom_sha256: Hex(sha256),
+        title: GameTitle::new(title)
+            .unwrap_or_else(|| GameTitle::new("Untitled game").expect("printable")),
+        game_code: Hex(game_code),
+    })
+}
+
+/// Look for the room's game among `roms`. Slow: hashes every candidate, which
+/// the header narrows to versions of the same game.
+pub fn find(game: &GameRef, roms: &[PathBuf], known: &KnownGames) -> RomStatus {
+    let mut status = RomStatus::MissingGame;
+    for rom in roms {
+        let Some(code) = game_code(rom) else {
+            continue;
+        };
+        let same_family = game.same_family(code);
+        if !same_family && code != game.game_code.0 {
+            continue;
+        }
+        if digest(rom).is_ok_and(|sha256| sha256 == game.rom_sha256.0) {
+            known.insert(game.rom_sha256.0, rom.clone());
+            return RomStatus::HasGame;
+        }
+        if same_family {
+            status = RomStatus::DifferentVersion;
+        }
+    }
+    status
+}
+
+/// Launches runners from this app's own executable.
+pub struct ShellGames {
+    paths: ProfilePaths,
+    known: KnownGames,
+    /// The running guest match's throwaway profile.
+    match_dir: Option<PathBuf>,
+}
+
+impl ShellGames {
+    pub fn new(paths: ProfilePaths, known: KnownGames) -> Self {
+        Self {
+            paths,
+            known,
+            match_dir: None,
+        }
+    }
+
+    /// A guest plays from the host's save in a profile of its own, so its own
+    /// saves are neither read nor written. Its settings come along.
+    fn prepare_match_dir(&mut self, spec: &RunnerSpec) -> io::Result<PathBuf> {
+        let dir = self
+            .paths
+            .saves_dir()
+            .with_file_name("netplay-match")
+            .join(fn64_net::hex(&spec.plan.id.0));
+        self.match_dir = Some(dir.clone());
+        let profile = ProfilePaths::resolve(Some(&dir));
+        let config = profile.config_dir().expect("isolated profiles have one");
+        std::fs::create_dir_all(config)?;
+        std::fs::create_dir_all(profile.saves_dir())?;
+        if let Some(own) = self.paths.config_dir() {
+            for file in ["fn64.toml", "video.toml", "input.toml"] {
+                match std::fs::copy(own.join(file), config.join(file)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        for save in &spec.saves {
+            let path = save_file(&profile, &spec.plan.rom_sha256.0, save.kind);
+            std::fs::write(path, save.bytes())?;
+        }
+        Ok(dir)
+    }
+}
+
+fn save_file(paths: &ProfilePaths, rom_sha256: &[u8; 32], kind: SaveKind) -> PathBuf {
+    let cartridge = save_path_for_sha(paths.saves_dir(), &fn64_net::hex(rom_sha256));
+    match kind {
+        SaveKind::Cartridge => cartridge,
+        SaveKind::ControllerPak => cartridge.with_extension("p1.mpk"),
+    }
+}
+
+/// This process's arguments, turned into a runner's.
+fn runner_args(
+    own: &[OsString],
+    rom: &Path,
+    match_dir: Option<&Path>,
+    spec: &RunnerSpec,
+) -> Vec<OsString> {
+    let mut args = crate::relaunch::build_relaunch_argv(own, Some(rom));
+    args.drain(..args.len().min(1));
+    if let Some(dir) = match_dir {
+        args = crate::relaunch::without_option(&args, "--profile-dir");
+        args.extend(["--profile-dir".into(), dir.into()]);
+    }
+    // Members may differ in which native builds they have, and peers must run
+    // the same engine.
+    args.push("--no-native".into());
+    args.extend(spec.netplay_args().into_iter().map(OsString::from));
+    args
+}
+
+impl GameHost for ShellGames {
+    fn boot_saves(&mut self, rom_sha256: [u8; 32]) -> io::Result<Vec<BootSave>> {
+        let rom = self.known.get(&rom_sha256)?;
+        // The runner would migrate a legacy save on boot; send that one.
+        let legacy = legacy_save_path_for_rom(self.paths.saves_dir(), &rom);
+        let mut saves = Vec::new();
+        for (kind, fallback) in [
+            (SaveKind::Cartridge, Some(legacy)),
+            (SaveKind::ControllerPak, None),
+        ] {
+            let path = save_file(&self.paths, &rom_sha256, kind);
+            let path = match fallback {
+                Some(legacy) if !path.exists() => legacy,
+                _ => path,
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let len = bytes.len();
+            saves.push(BootSave::new(kind, bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a {len}-byte save cannot be shared"),
+                )
+            })?);
+        }
+        Ok(saves)
+    }
+
+    fn launch(&mut self, spec: &RunnerSpec) -> io::Result<Child> {
+        let rom = self.known.get(&spec.plan.rom_sha256.0)?;
+        // The host plays from its own profile, so its progress is kept.
+        let match_dir = if spec.me == MemberId::HOST {
+            None
+        } else {
+            Some(self.prepare_match_dir(spec)?)
+        };
+        let own: Vec<OsString> = std::env::args_os().collect();
+        std::process::Command::new(std::env::current_exe()?)
+            .args(runner_args(&own, &rom, match_dir.as_deref(), spec))
+            .spawn()
+    }
+
+    fn runner_exited(&mut self) {
+        if let Some(dir) = self.match_dir.take() {
+            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                eprintln!("[fn64-shell] cannot remove {}: {error}", dir.display());
+            }
+        }
+    }
+}
+
+impl Drop for ShellGames {
+    fn drop(&mut self) {
+        self.runner_exited();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_net::room::{MatchPlan, MatchPlayer, Seat};
+
+    fn write_rom(dir: &Path, name: &str, code: &[u8; 4], fill: u8) -> PathBuf {
+        let mut image = vec![fill; 0x1000];
+        image[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        image[0x3B..0x3F].copy_from_slice(code);
+        if name.ends_with(".v64") {
+            image.chunks_mut(2).for_each(<[u8]>::reverse);
+        } else if name.ends_with(".n64") {
+            image.chunks_mut(4).for_each(<[u8]>::reverse);
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, image).unwrap();
+        path
+    }
+
+    fn spec(me: u8, saves: Vec<BootSave>, rom_sha256: [u8; 32]) -> RunnerSpec {
+        RunnerSpec {
+            plan: MatchPlan {
+                id: Hex([0xAB; 16]),
+                rom_sha256: Hex(rom_sha256),
+                players: (0..2)
+                    .map(|id| MatchPlayer {
+                        id: MemberId(id),
+                        seat: Seat::from_number(id + 1),
+                    })
+                    .collect(),
+                delay: 3,
+                saves: saves.iter().map(BootSave::reference).collect(),
+            },
+            me: MemberId(me),
+            saves,
+            peer: "127.0.0.1:7100".parse().unwrap(),
+            room_link: "127.0.0.1:7200".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_library_answers_has_differs_or_missing_in_any_byte_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = KnownGames::default();
+        let hosted = write_rom(dir.path(), "hosted.z64", b"T00A", 1);
+        let game = identify(&hosted, "Hosted", &KnownGames::default()).unwrap();
+        let swapped = write_rom(dir.path(), "swapped.v64", b"T00A", 1);
+        let words = write_rom(dir.path(), "words.n64", b"T00A", 1);
+        let region = write_rom(dir.path(), "region.z64", b"T00B", 2);
+        let other = write_rom(dir.path(), "other.z64", b"T01A", 1);
+        for same in [&swapped, &words] {
+            let roms = [region.clone(), same.clone()];
+            assert_eq!(find(&game, &roms, &known), RomStatus::HasGame);
+            assert_eq!(known.get(&game.rom_sha256.0).unwrap(), *same);
+        }
+        assert_eq!(
+            find(&game, &[other.clone(), region], &known),
+            RomStatus::DifferentVersion
+        );
+        assert_eq!(find(&game, &[other], &known), RomStatus::MissingGame);
+    }
+
+    #[test]
+    fn a_guest_boots_the_hosts_save_without_touching_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(home.path()));
+        std::fs::create_dir_all(paths.saves_dir()).unwrap();
+        std::fs::create_dir_all(paths.config_dir().unwrap()).unwrap();
+        std::fs::write(paths.config_dir().unwrap().join("input.toml"), "x = 1").unwrap();
+        let sha256 = [7; 32];
+        let own = save_file(&paths, &sha256, SaveKind::Cartridge);
+        std::fs::write(&own, [1; 512]).unwrap();
+
+        let save = BootSave::new(SaveKind::Cartridge, vec![2; 512]).unwrap();
+        let mut games = ShellGames::new(paths, KnownGames::default());
+        let dir = games
+            .prepare_match_dir(&spec(1, vec![save], sha256))
+            .unwrap();
+        let profile = ProfilePaths::resolve(Some(&dir));
+        let booted = save_file(&profile, &sha256, SaveKind::Cartridge);
+        assert_eq!(std::fs::read(booted).unwrap(), [2; 512]);
+        assert!(profile.input_toml_path().unwrap().exists());
+        assert_eq!(std::fs::read(&own).unwrap(), [1; 512]);
+        games.runner_exited();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(&own).unwrap(), [1; 512]);
+    }
+
+    #[test]
+    fn the_host_shares_its_saves_and_refuses_an_unknown_size() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(home.path()));
+        std::fs::create_dir_all(paths.saves_dir()).unwrap();
+        let known = KnownGames::default();
+        known.insert([7; 32], home.path().join("game.z64"));
+        let mut games = ShellGames::new(paths.clone(), known);
+        assert!(games.boot_saves([8; 32]).is_err());
+        assert_eq!(games.boot_saves([7; 32]).unwrap(), []);
+        // A legacy save is what the runner would migrate and boot.
+        std::fs::write(paths.saves_dir().join("game.sav"), [3; 2048]).unwrap();
+        let pak = save_file(&paths, &[7; 32], SaveKind::ControllerPak);
+        std::fs::write(pak, vec![4; 0x8000]).unwrap();
+        let kinds: Vec<_> = games
+            .boot_saves([7; 32])
+            .unwrap()
+            .iter()
+            .map(|save| (save.kind, save.bytes()[0]))
+            .collect();
+        assert_eq!(
+            kinds,
+            [(SaveKind::Cartridge, 3), (SaveKind::ControllerPak, 4)]
+        );
+        let cartridge = save_file(&paths, &[7; 32], SaveKind::Cartridge);
+        std::fs::write(cartridge, [5; 100]).unwrap();
+        assert!(games.boot_saves([7; 32]).is_err());
+    }
+
+    /// The command line a runner gets must resolve to its half of the match.
+    #[test]
+    fn runner_arguments_resolve_to_this_members_ports() {
+        use clap::Parser as _;
+        let own = ["fn64", "--profile-dir", "/own", "--relay-url", "ws://a:1"].map(OsString::from);
+        for (me, dir) in [(0, None), (1, Some(Path::new("/match")))] {
+            let args = runner_args(&own, Path::new("/g.z64"), dir, &spec(me, vec![], [0; 32]));
+            let cli = crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(args));
+            let expected = if me == 0 { "/own" } else { "/match" };
+            assert_eq!(cli.profile_dir.as_deref(), Some(Path::new(expected)));
+            assert_eq!(cli.rom.as_deref(), Some(Path::new("/g.z64")));
+            assert!(cli.no_native);
+            assert_eq!(cli.room_link, Some("127.0.0.1:7200".parse().unwrap()));
+            let netplay = cli.netplay.resolve(None).unwrap().unwrap();
+            assert_eq!(netplay.local_ports().bits(), 1 << me);
+            assert_eq!(netplay.ports().bits(), 0b11);
+        }
+    }
+}

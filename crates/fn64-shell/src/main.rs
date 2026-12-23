@@ -105,6 +105,10 @@ fn linked_capture_dir(knobs: &cli::Knobs) -> Option<&std::path::Path> {
 
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod controller_replay;
+/// Room links are copied and pasted from the home window and the drawer.
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+#[allow(dead_code)]
+mod clipboard;
 /// The in-game Couch Drawer docked beside the game frame.
 #[allow(dead_code)]
 mod couch_dock;
@@ -184,11 +188,16 @@ mod relaunch;
 #[allow(dead_code)]
 mod rich_presence;
 /// The no-ROM window of an unlinked build: vets a dropped ROM, then relaunches
-/// into it.
+/// into it. While in an online room it stays, and runs matches as children.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_drop;
 #[allow(dead_code)]
 mod rom_linker;
+/// Finding a room's game in the library, and launching it as a child process.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod room_games;
+/// Room state and commands in the Couch UI's terms.
+mod room_ui;
 /// Recent and discovered ROMs for the home view.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_shelf;
@@ -405,7 +414,7 @@ fn run_unlinked() {
             fn64_abi::install_crash_panic_hook();
             game::run(&knobs);
         } else {
-            rom_drop::run(knobs.profile_paths());
+            rom_drop::run(knobs.profile_paths(), knobs.netplay_relay_url);
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -909,6 +918,8 @@ mod game {
         in_flight_field: Option<InFlightFieldPump>,
         boot_held_advance: Option<u64>,
         netplay_was_stalled: bool,
+        /// Silences the held note of a game that waits for another player.
+        stall_fade: crate::netplay::StallFade,
         rdram: GuestRdram,
         /// The controller level the window last published.
         pad_latch: PadLatch,
@@ -2167,6 +2178,7 @@ mod game {
                 ),
                 #[cfg(not(fn64_game_linked))]
                 save_states,
+                stall_fade: Default::default(),
                 identity,
                 title_settings: Some(title_settings),
                 flight_recorder,
@@ -3807,6 +3819,10 @@ mod game {
                     Self::sample_netplay_pad(config, &self.pad_latch, port)
                 });
                 let soak = netplay.soak_status(now_t);
+                let gain = self.stall_fade.update(netplay.is_stalled(), now_t);
+                if let Some(controls) = &self.audio_controls {
+                    controls.set_stall_gain(gain);
+                }
                 match status {
                     Ok(NetplayStatus::Ready) if soak == SoakStatus::Running => {}
                     Ok(_) if soak == SoakStatus::Finished => {
@@ -4819,7 +4835,17 @@ mod game {
                 eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
             }
         }
-        let mut app = WindowApp::new(session, ready, effective_knobs.settings);
+        let room = effective_knobs
+            .room_link
+            .zip(effective_knobs.netplay)
+            .and_then(|(address, netplay)| {
+                fn64_net::room::RoomLinkClient::connect(address, netplay.session(), || {})
+                    .inspect_err(|error| {
+                        eprintln!("[fn64-shell] cannot reach the room's app: {error}");
+                    })
+                    .ok()
+            });
+        let mut app = WindowApp::new(session, ready, effective_knobs.settings, room);
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = &effective_knobs.rom {
             let running = crate::native_program::running();

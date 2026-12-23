@@ -1,0 +1,1027 @@
+//! Room rules, without I/O: one instance per member's app.
+//!
+//! The host is authoritative. Guests ask; the host answers with a full
+//! [`Roster`] or a match message, and applies its own messages to itself
+//! through the same path guests use.
+
+use super::lockstep::Lockstep;
+use super::message::{
+    BootSave, ChatText, ControlMessage, GameRef, GoneReason, HeldInput, Hex, MatchId, MatchPlan,
+    MatchPlayer, Member, MemberId, MemberName, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage,
+    Roster, Seat, StartBlock, decode_offer,
+};
+use super::view::{
+    ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView,
+};
+use crate::PeerId;
+use crate::admission::{compare, validate_offer};
+use fn64_runtime::multiplayer::wire::{HandshakeConfig, NetplayPeer, WireDatagram};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+
+const CHAT_HISTORY: usize = 100;
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Recent round trips that size the input delay.
+const PING_SAMPLES: usize = 8;
+/// Members ping every second, so one silent this long during a match is gone.
+const SILENCE_LIMIT: Duration = Duration::from_secs(8);
+const BOOT_LIMIT: Duration = Duration::from_secs(120);
+const FIELD_MS: f64 = 1000.0 / 60.0;
+
+/// What a player can ask of the room, from the app or its runner's drawer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoomCommand {
+    SetName(MemberName),
+    Chat(ChatText),
+    /// Take a free seat, or watch.
+    RequestSeat(Option<Seat>),
+    /// Host: put a member in a seat, swapping with whoever holds it.
+    AssignSeat {
+        member: MemberId,
+        seat: Option<Seat>,
+    },
+    SelectGame(GameRef),
+    StartMatch,
+    EndMatch,
+    LeaveRoom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// To one member, or everyone else in the room when `to` is `None`.
+    Send {
+        to: Option<MemberId>,
+        message: RoomMessage,
+    },
+    /// Host: read the save files and call [`RoomService::propose_match`].
+    ReadSaves,
+    LaunchRunner {
+        plan: MatchPlan,
+        saves: Vec<BootSave>,
+    },
+    /// Everyone matches: let the runner finish its handshake and play.
+    StartRunner,
+    StopRunner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunnerExit {
+    Closed,
+    Crashed,
+}
+
+struct ActiveMatch {
+    plan: MatchPlan,
+    /// Present while this member's own runner takes part.
+    lockstep: Option<Lockstep>,
+    saves: Vec<BootSave>,
+    launched: bool,
+    started: bool,
+    since: Instant,
+    playing: BTreeSet<MemberId>,
+    /// Host: handshake offers received so far.
+    offers: BTreeMap<MemberId, HandshakeConfig>,
+    /// Host: members being dropped, and what each survivor holds from them.
+    drops: BTreeMap<MemberId, BTreeMap<MemberId, (Vec<HeldInput>, u64)>>,
+}
+
+#[derive(Default)]
+struct Link {
+    recent_ms: VecDeque<u32>,
+    last_heard: Option<Instant>,
+}
+
+impl Link {
+    /// Middle sample, so one stall does not flicker the display.
+    fn typical(&self) -> Option<u32> {
+        let mut sorted: Vec<u32> = self.recent_ms.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted.get(sorted.len() / 2).copied()
+    }
+
+    fn worst(&self) -> Option<u32> {
+        self.recent_ms.iter().copied().max()
+    }
+}
+
+pub struct RoomService {
+    me: MemberId,
+    name: MemberName,
+    code: String,
+    invite: String,
+    status: RoomStatus,
+    roster: Roster,
+    peers: BTreeMap<MemberId, Link>,
+    /// Host: the slowest round trip each member reported.
+    reported_ms: BTreeMap<MemberId, u32>,
+    chat: VecDeque<ChatEntry>,
+    active: Option<ActiveMatch>,
+    outcome: Option<MatchOutcome>,
+    started_at: Instant,
+    next_ping: Instant,
+    out: Vec<Output>,
+}
+
+impl RoomService {
+    pub fn new(
+        me: MemberId,
+        name: Option<MemberName>,
+        code: String,
+        invite: String,
+        now: Instant,
+    ) -> Self {
+        let name = name.unwrap_or_else(|| {
+            MemberName::new(&format!("Player {}", me.0 + 1)).expect("a printable name")
+        });
+        let mut service = Self {
+            me,
+            name: name.clone(),
+            code,
+            invite,
+            status: RoomStatus::Open,
+            roster: Roster::default(),
+            peers: BTreeMap::new(),
+            reported_ms: BTreeMap::new(),
+            chat: VecDeque::new(),
+            active: None,
+            outcome: None,
+            started_at: now,
+            next_ping: now,
+            out: Vec::new(),
+        };
+        if service.is_host() {
+            service.add_member(me, name);
+        } else {
+            service.say_hello();
+        }
+        service
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.me == MemberId::HOST
+    }
+
+    pub fn me(&self) -> MemberId {
+        self.me
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.status, RoomStatus::Closed(_))
+    }
+
+    pub fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
+    pub fn take_outputs(&mut self) -> Vec<Output> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The match this member's runner takes part in.
+    pub fn lockstep(&mut self) -> Option<&mut Lockstep> {
+        self.active.as_mut()?.lockstep.as_mut()
+    }
+
+    /// Queue everything the runner produced since the last call.
+    pub fn flush_match_frame(&mut self) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some(frame) = active.lockstep.as_mut().and_then(Lockstep::take_outbound) else {
+            return;
+        };
+        let id = active.plan.id;
+        let others = active.playing.iter().copied().filter(|&id| id != self.me);
+        let message = RoomMessage::Frame { id, frame };
+        // One broadcast costs the relay's message budget once; members who are
+        // not playing never get match data.
+        if self.peers.keys().copied().eq(others.clone()) {
+            self.out.push(Output::Send { to: None, message });
+        } else {
+            self.out.extend(others.map(|to| Output::Send {
+                to: Some(to),
+                message: message.clone(),
+            }));
+        }
+    }
+
+    /// Round trips to every playing member fit in this many flushes a second.
+    pub fn match_frame_copies(&self) -> usize {
+        let Some(active) = &self.active else {
+            return 1;
+        };
+        let others = active.playing.len().saturating_sub(1);
+        if others == self.peers.len() {
+            1
+        } else {
+            others.max(1)
+        }
+    }
+
+    fn send(&mut self, to: Option<MemberId>, message: ControlMessage) {
+        self.out.push(Output::Send {
+            to,
+            message: RoomMessage::Control(message),
+        });
+    }
+
+    fn say_hello(&mut self) {
+        let hello = ControlMessage::Hello {
+            protocol: ROOM_PROTOCOL_VERSION,
+            name: self.name.clone(),
+        };
+        self.send_to_host(hello);
+    }
+
+    fn send_to_host(&mut self, message: ControlMessage) {
+        if self.is_host() {
+            self.on_request(self.me, message);
+        } else {
+            self.send(Some(MemberId::HOST), message);
+        }
+    }
+
+    /// Host: tell everyone, this app included.
+    fn announce(&mut self, message: ControlMessage, now: Instant) {
+        debug_assert!(self.is_host());
+        self.send(None, message.clone());
+        self.on_announcement(message, now);
+    }
+
+    fn publish_roster(&mut self) {
+        self.roster.playing = self.active.is_some();
+        let roster = self.roster.clone();
+        self.send(None, ControlMessage::Roster { roster });
+    }
+
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.push_chat(None, text.into());
+    }
+
+    fn push_chat(&mut self, author: Option<String>, text: String) {
+        if self.chat.len() == CHAT_HISTORY {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(ChatEntry { author, text });
+    }
+
+    fn name_of(&self, id: MemberId) -> String {
+        self.roster.member(id).map_or_else(
+            || format!("Player {}", id.0 + 1),
+            |member| member.name.as_str().to_owned(),
+        )
+    }
+
+    // --- Membership -------------------------------------------------------
+
+    pub fn peer_joined(&mut self, id: MemberId, now: Instant) {
+        let link = Link {
+            last_heard: Some(now),
+            ..Link::default()
+        };
+        self.peers.insert(id, link);
+    }
+
+    pub fn peer_left(&mut self, id: MemberId, now: Instant) {
+        self.peers.remove(&id);
+        self.reported_ms.remove(&id);
+        if id == MemberId::HOST {
+            self.close("The host left the room.");
+            return;
+        }
+        if self.roster.member(id).is_some() {
+            let name = self.name_of(id);
+            self.note(format!("{name} left."));
+        }
+        if self.is_host() {
+            self.member_gone(id, GoneReason::LeftRoom, now);
+            self.roster.members.retain(|member| member.id != id);
+            self.publish_roster();
+        }
+    }
+
+    pub fn close(&mut self, reason: &str) {
+        if !self.is_closed() {
+            self.status = RoomStatus::Closed(reason.to_owned());
+            self.finish_match(None);
+        }
+    }
+
+    /// Host: seat a newcomer at the lowest free port.
+    fn add_member(&mut self, id: MemberId, name: MemberName) {
+        let seat = Seat::ALL
+            .into_iter()
+            .find(|&seat| self.roster.seated(seat).is_none());
+        self.roster.members.push(Member {
+            id,
+            name,
+            seat,
+            rom: RomStatus::Checking,
+        });
+        self.roster.members.sort_by_key(|member| member.id);
+    }
+
+    /// Seats are fixed once a match is proposed: each runner's handshake names
+    /// the ports it samples.
+    fn seats_locked(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn assign_seat(&mut self, id: MemberId, seat: Option<Seat>) {
+        if self.seats_locked() {
+            return;
+        }
+        let Some(from) = self.roster.member(id).map(|member| member.seat) else {
+            return;
+        };
+        if let Some(holder) = seat.and_then(|seat| self.roster.seated(seat)).map(|m| m.id) {
+            self.roster.member_mut(holder).expect("just found").seat = from;
+        }
+        self.roster.member_mut(id).expect("just found").seat = seat;
+        self.publish_roster();
+    }
+
+    // --- Commands ---------------------------------------------------------
+
+    pub fn command(&mut self, command: RoomCommand, now: Instant) {
+        if self.is_closed() {
+            return;
+        }
+        match command {
+            RoomCommand::SetName(name) => {
+                self.name = name;
+                self.say_hello();
+            }
+            RoomCommand::Chat(text) => {
+                self.push_chat(
+                    Some(self.name.as_str().to_owned()),
+                    text.as_str().to_owned(),
+                );
+                self.send(None, ControlMessage::Chat { text });
+            }
+            RoomCommand::RequestSeat(seat) => {
+                self.send_to_host(ControlMessage::RequestSeat { seat });
+            }
+            RoomCommand::AssignSeat { member, seat } if self.is_host() => {
+                self.assign_seat(member, seat);
+            }
+            RoomCommand::SelectGame(game) if self.is_host() && self.active.is_none() => {
+                self.outcome = None;
+                self.roster.game = Some(game);
+                for member in &mut self.roster.members {
+                    member.rom = RomStatus::Checking;
+                }
+                self.publish_roster();
+            }
+            RoomCommand::StartMatch => match self.start_block() {
+                None => self.out.push(Output::ReadSaves),
+                Some(block) => self.outcome = Some(MatchOutcome::Refused(block)),
+            },
+            RoomCommand::EndMatch => {
+                if let Some(id) = self.active.as_ref().map(|active| active.plan.id) {
+                    if self.is_host() {
+                        self.announce(ControlMessage::MatchEnd { id }, now);
+                    } else {
+                        // A guest only takes itself out of the match.
+                        self.out.push(Output::StopRunner);
+                        self.runner_exited(RunnerExit::Closed, now);
+                    }
+                }
+            }
+            RoomCommand::LeaveRoom => self.close("You left the room."),
+            RoomCommand::AssignSeat { .. } | RoomCommand::SelectGame(_) => {}
+        }
+    }
+
+    /// This app finished looking for the room's game.
+    pub fn set_rom_status(&mut self, rom_sha256: Hex<32>, status: RomStatus) {
+        self.send_to_host(ControlMessage::RomStatus { rom_sha256, status });
+    }
+
+    /// What stops the host from starting a match now.
+    pub fn start_block(&self) -> Option<StartBlock> {
+        if !self.is_host() {
+            return Some(StartBlock::NotHost);
+        }
+        if self.active.is_some() {
+            return Some(StartBlock::MatchRunning);
+        }
+        if self.roster.game.is_none() {
+            return Some(StartBlock::NoGame);
+        }
+        // Members watching without the game just stay in the room and chat.
+        let needed = |member: &&Member| member.seat.is_some() || member.id == self.me;
+        for member in self.roster.members.iter().filter(needed) {
+            let member_id = member.id;
+            match member.rom {
+                RomStatus::HasGame => {}
+                RomStatus::Checking => return Some(StartBlock::CheckingGame { member: member_id }),
+                RomStatus::MissingGame => {
+                    return Some(StartBlock::MissingGame { member: member_id });
+                }
+                RomStatus::DifferentVersion => {
+                    return Some(StartBlock::DifferentVersion { member: member_id });
+                }
+            }
+        }
+        let players = self.planned_players();
+        let seated = players.iter().any(|player| player.seat.is_some());
+        (players.len() < 2 || !seated).then_some(StartBlock::NeedPlayers)
+    }
+
+    fn planned_players(&self) -> Vec<MatchPlayer> {
+        self.roster
+            .members
+            .iter()
+            .filter(|member| member.rom == RomStatus::HasGame)
+            .map(|member| MatchPlayer {
+                id: member.id,
+                seat: member.seat,
+            })
+            .collect()
+    }
+
+    /// Host: answer [`Output::ReadSaves`].
+    pub fn propose_match(&mut self, id: MatchId, saves: Vec<BootSave>, now: Instant) {
+        if let Some(block) = self.start_block() {
+            self.outcome = Some(MatchOutcome::Refused(block));
+            return;
+        }
+        let game = self.roster.game.as_ref().expect("checked by start_block");
+        let own = self.peers.values().filter_map(Link::worst);
+        let worst = self.reported_ms.values().copied().chain(own).max();
+        let plan = MatchPlan {
+            id,
+            rom_sha256: game.rom_sha256,
+            players: self.planned_players(),
+            delay: delay_for(worst.unwrap_or(0)),
+            saves: saves.iter().map(BootSave::reference).collect(),
+        };
+        let players = plan.players.clone();
+        self.announce(ControlMessage::MatchPropose { plan }, now);
+        for save in saves {
+            for player in players.iter().filter(|player| player.id != self.me) {
+                self.out.push(Output::Send {
+                    to: Some(player.id),
+                    message: RoomMessage::BootSave {
+                        id,
+                        save: save.clone(),
+                    },
+                });
+            }
+            self.receive_save(id, save);
+        }
+        self.publish_roster();
+    }
+
+    // --- Local runner -----------------------------------------------------
+
+    /// The runner booted and offered `config`.
+    pub fn runner_ready(&mut self, config: HandshakeConfig, now: Instant) {
+        let Some(id) = self.active.as_ref().map(|active| active.plan.id) else {
+            return;
+        };
+        let peer = NetplayPeer::Host;
+        let offer = crate::hex(&WireDatagram::HandshakeOffer { peer, config }.encode());
+        self.send_to_host(ControlMessage::MatchReady { id, offer });
+        if self.is_host() {
+            self.check_offers(now);
+        }
+    }
+
+    /// The runner process ended while its match was still on.
+    pub fn runner_exited(&mut self, exit: RunnerExit, now: Instant) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.lockstep.take().is_none() {
+            return;
+        }
+        let reason = match exit {
+            _ if !active.started => GoneReason::DidNotStart,
+            RunnerExit::Closed => GoneReason::Closed,
+            RunnerExit::Crashed => GoneReason::Crashed,
+        };
+        let gone = ControlMessage::RunnerGone {
+            id: active.plan.id,
+            reason,
+        };
+        self.send(None, gone);
+        self.on_runner_gone(self.me, reason, now);
+    }
+
+    /// This member's state differs from another's at `poll`.
+    pub fn diverged(&mut self, poll: u64, odd: Option<MemberId>) {
+        let Some(id) = self.active.as_ref().map(|active| active.plan.id) else {
+            return;
+        };
+        self.send(None, ControlMessage::Desync { id, poll, odd });
+        self.on_desync(poll, odd);
+    }
+
+    fn on_desync(&mut self, poll: u64, odd: Option<MemberId>) {
+        let odd = odd.map(|id| self.name_of(id));
+        self.finish_match(Some(MatchOutcome::Desync { poll, odd }));
+        if self.is_host() {
+            self.publish_roster();
+        }
+    }
+
+    // --- Match progress ---------------------------------------------------
+
+    fn finish_match(&mut self, outcome: Option<MatchOutcome>) {
+        if self.active.take().is_some() {
+            self.out.push(Output::StopRunner);
+        }
+        if outcome.is_some() {
+            self.outcome = outcome;
+        }
+    }
+
+    fn on_runner_gone(&mut self, member: MemberId, reason: GoneReason, now: Instant) {
+        let seat = self
+            .active
+            .as_ref()
+            .and_then(|active| active.plan.player(member))
+            .and_then(|player| player.seat);
+        self.outcome = Some(MatchOutcome::RunnerGone {
+            name: self.name_of(member),
+            mine: member == self.me,
+            seat,
+            reason,
+        });
+        if self.is_host() {
+            self.member_gone(member, reason, now);
+        }
+    }
+
+    /// Host: `member` stopped playing. Drop its seat, or call off a match that
+    /// had not started.
+    fn member_gone(&mut self, member: MemberId, reason: GoneReason, now: Instant) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if !active.playing.contains(&member) {
+            return;
+        }
+        let id = active.plan.id;
+        if !active.started {
+            let block = StartBlock::DidNotStart { member };
+            self.announce(ControlMessage::MatchRefused { id, block }, now);
+            self.publish_roster();
+            return;
+        }
+        if reason == GoneReason::LeftRoom {
+            let seat = active.plan.player(member).and_then(|player| player.seat);
+            self.outcome = Some(MatchOutcome::RunnerGone {
+                name: self.name_of(member),
+                mine: false,
+                seat,
+                reason,
+            });
+        }
+        // Exact interleaving closed here: the member's last input reached some
+        // survivors and not others. Everyone first stops accepting its input,
+        // then reports what it holds; only then does the host pick the poll
+        // from which its ports are idle, and hands out the missing input.
+        let active = self.active.as_mut().expect("still active");
+        active.drops.insert(member, BTreeMap::new());
+        self.announce(ControlMessage::SeatFreeze { id, member }, now);
+        self.settle_drops(now);
+    }
+
+    fn settle_drops(&mut self, now: Instant) {
+        loop {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let id = active.plan.id;
+            if active.playing.is_empty() {
+                self.announce(ControlMessage::MatchEnd { id }, now);
+                self.publish_roster();
+                return;
+            }
+            let playing = &active.playing;
+            let settled = active
+                .drops
+                .iter()
+                .find(|(_, reports)| playing.iter().all(|id| reports.contains_key(id)))
+                .map(|(&member, _)| member);
+            let Some(member) = settled else {
+                return;
+            };
+            let reports = active.drops.remove(&member).expect("just found");
+            let (held, effective) = reports
+                .into_iter()
+                .filter(|(id, _)| active.playing.contains(id))
+                .map(|(_, report)| report)
+                .max_by_key(|(_, next)| *next)
+                .expect("someone is playing");
+            let drop = ControlMessage::SeatDrop {
+                id,
+                member,
+                effective,
+                held,
+            };
+            self.announce(drop, now);
+        }
+    }
+
+    fn receive_save(&mut self, id: MatchId, save: BootSave) {
+        let Some(active) = self.active.as_mut().filter(|active| active.plan.id == id) else {
+            return;
+        };
+        let expected = active.plan.saves.contains(&save.reference());
+        if active.launched || !expected || active.saves.contains(&save) {
+            return;
+        }
+        active.saves.push(save);
+        self.launch_when_ready();
+    }
+
+    fn launch_when_ready(&mut self) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let complete = active.saves.len() == active.plan.saves.len();
+        if complete && active.lockstep.is_some() && !std::mem::replace(&mut active.launched, true) {
+            self.out.push(Output::LaunchRunner {
+                plan: active.plan.clone(),
+                saves: std::mem::take(&mut active.saves),
+            });
+        }
+    }
+
+    /// Host: compare every offer with this app's own, then start.
+    fn check_offers(&mut self, now: Instant) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let Some(mine) = active.offers.get(&self.me) else {
+            return;
+        };
+        let id = active.plan.id;
+        let host = PeerId(usize::from(self.me.0));
+        for (&member, offer) in &active.offers {
+            let peer = PeerId(usize::from(member.0));
+            let checked =
+                validate_offer(peer, offer).and_then(|()| compare(host, mine, peer, offer));
+            if let Err(mismatch) = checked {
+                let block = StartBlock::Mismatch {
+                    member,
+                    field: mismatch.field,
+                    expected: mismatch.expected,
+                    found: mismatch.found,
+                };
+                self.announce(ControlMessage::MatchRefused { id, block }, now);
+                self.publish_roster();
+                return;
+            }
+        }
+        if !active.started
+            && active
+                .playing
+                .iter()
+                .all(|id| active.offers.contains_key(id))
+        {
+            self.announce(ControlMessage::MatchStart { id }, now);
+        }
+    }
+
+    // --- Messages ---------------------------------------------------------
+
+    pub fn receive(&mut self, from: MemberId, message: RoomMessage, now: Instant) {
+        if self.is_closed() {
+            return;
+        }
+        if let Some(link) = self.peers.get_mut(&from) {
+            link.last_heard = Some(now);
+        }
+        match message {
+            RoomMessage::Frame { id, frame } => {
+                if let Some(active) = self.active.as_mut().filter(|active| active.plan.id == id) {
+                    if let Some(lockstep) = &mut active.lockstep {
+                        lockstep.receive(from, frame);
+                    }
+                }
+            }
+            RoomMessage::BootSave { id, save } if from == MemberId::HOST => {
+                self.receive_save(id, save);
+            }
+            RoomMessage::BootSave { .. } => {}
+            RoomMessage::Control(message) => self.receive_control(from, message, now),
+        }
+    }
+
+    fn receive_control(&mut self, from: MemberId, message: ControlMessage, now: Instant) {
+        let current = |id: &MatchId| {
+            self.active
+                .as_ref()
+                .is_some_and(|active| active.plan.id == *id && active.playing.contains(&from))
+        };
+        match message {
+            ControlMessage::Chat { text } => {
+                let author = self.name_of(from);
+                self.push_chat(Some(author), text.into());
+            }
+            ControlMessage::Ping { sent_ms } => {
+                self.send(Some(from), ControlMessage::Pong { sent_ms });
+            }
+            ControlMessage::Pong { sent_ms } => {
+                let rtt = self.clock_ms(now).saturating_sub(sent_ms);
+                if let Some(link) = self.peers.get_mut(&from) {
+                    if link.recent_ms.len() == PING_SAMPLES {
+                        link.recent_ms.pop_front();
+                    }
+                    link.recent_ms.push_back(rtt.min(60_000) as u32);
+                }
+            }
+            ControlMessage::RunnerGone { id, reason } if current(&id) => {
+                self.on_runner_gone(from, reason, now);
+            }
+            ControlMessage::Desync { id, poll, odd } if current(&id) => {
+                self.on_desync(poll, odd);
+            }
+            ControlMessage::RunnerGone { .. } | ControlMessage::Desync { .. } => {}
+            message if from == MemberId::HOST => self.on_announcement(message, now),
+            message if self.is_host() => {
+                self.on_request(from, message);
+                self.check_offers(now);
+                self.settle_drops(now);
+            }
+            // Only the host decides anything.
+            _ => {}
+        }
+    }
+
+    /// Host: a member asked for something or reported on itself.
+    fn on_request(&mut self, from: MemberId, message: ControlMessage) {
+        match message {
+            ControlMessage::Hello { protocol, .. } if protocol != ROOM_PROTOCOL_VERSION => {
+                let protocol = ROOM_PROTOCOL_VERSION;
+                self.send(Some(from), ControlMessage::WrongVersion { protocol });
+            }
+            ControlMessage::Hello { name, .. } => {
+                if let Some(member) = self.roster.member_mut(from) {
+                    member.name = name;
+                } else {
+                    let text = format!("{} joined.", name.as_str());
+                    self.add_member(from, name);
+                    self.note(text);
+                }
+                self.publish_roster();
+            }
+            ControlMessage::RequestSeat { seat } => {
+                if seat.is_none_or(|seat| self.roster.seated(seat).is_none()) {
+                    self.assign_seat(from, seat);
+                }
+            }
+            ControlMessage::RomStatus { rom_sha256, status } => {
+                let current = self.roster.game.as_ref().map(|game| game.rom_sha256);
+                if current == Some(rom_sha256) {
+                    if let Some(member) = self.roster.member_mut(from) {
+                        member.rom = status;
+                        self.publish_roster();
+                    }
+                }
+            }
+            ControlMessage::LinkReport { worst_ping_ms } => {
+                self.reported_ms.insert(from, worst_ping_ms);
+            }
+            ControlMessage::MatchReady { id, offer } => {
+                if let Some(active) = self.active.as_mut().filter(|active| {
+                    active.plan.id == id && !active.started && active.playing.contains(&from)
+                }) {
+                    if let Some(offer) = decode_offer(&offer) {
+                        active.offers.insert(from, offer);
+                    }
+                }
+            }
+            ControlMessage::SeatFrozen {
+                id,
+                member,
+                held,
+                next,
+            } => {
+                if let Some(active) = self.active.as_mut().filter(|active| active.plan.id == id) {
+                    if let Some(reports) = active.drops.get_mut(&member) {
+                        reports.insert(from, (held, next));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The host decided something.
+    fn on_announcement(&mut self, message: ControlMessage, now: Instant) {
+        match message {
+            ControlMessage::Roster { roster } if !self.is_host() => {
+                let changed = |id| roster.member(id).is_some() != self.roster.member(id).is_some();
+                let joined: Vec<String> = roster
+                    .members
+                    .iter()
+                    .filter(|member| member.id != self.me && changed(member.id))
+                    .map(|member| format!("{} joined.", member.name.as_str()))
+                    .collect();
+                if !self.roster.members.is_empty() {
+                    joined.into_iter().for_each(|text| self.note(text));
+                }
+                if roster.game != self.roster.game {
+                    self.outcome = None;
+                }
+                self.roster = roster;
+            }
+            ControlMessage::WrongVersion { protocol } => {
+                self.close(&format!(
+                    "The host runs another version of fn64 (room protocol {protocol}, \
+                     yours is {ROOM_PROTOCOL_VERSION})."
+                ));
+            }
+            ControlMessage::MatchPropose { plan } => {
+                if self.active.is_some() {
+                    self.finish_match(None);
+                }
+                self.outcome = None;
+                let known = self.roster.game.as_ref().map(|game| game.rom_sha256);
+                let playing = plan.player(self.me).is_some() && known == Some(plan.rom_sha256);
+                self.active = Some(ActiveMatch {
+                    lockstep: playing.then(|| Lockstep::new(&plan, self.me)),
+                    saves: Vec::new(),
+                    launched: false,
+                    started: false,
+                    since: now,
+                    playing: plan.players.iter().map(|player| player.id).collect(),
+                    offers: BTreeMap::new(),
+                    drops: BTreeMap::new(),
+                    plan,
+                });
+                self.launch_when_ready();
+            }
+            ControlMessage::MatchRefused { id, block } if self.in_match(id) => {
+                self.finish_match(Some(MatchOutcome::Refused(block)));
+            }
+            ControlMessage::MatchStart { id } if self.in_match(id) => {
+                let active = self.active.as_mut().expect("in this match");
+                active.started = true;
+                if active.lockstep.is_some() {
+                    self.out.push(Output::StartRunner);
+                }
+            }
+            ControlMessage::SeatFreeze { id, member } if self.in_match(id) => {
+                let active = self.active.as_mut().expect("in this match");
+                active.playing.remove(&member);
+                if let Some(lockstep) = active.lockstep.as_mut().filter(|_| member != self.me) {
+                    let (held, next) = lockstep.freeze(member);
+                    self.send_to_host(ControlMessage::SeatFrozen {
+                        id,
+                        member,
+                        held,
+                        next,
+                    });
+                }
+            }
+            ControlMessage::SeatDrop {
+                id,
+                member,
+                effective,
+                held,
+            } if self.in_match(id) => {
+                let active = self.active.as_mut().expect("in this match");
+                if let Some(lockstep) = &mut active.lockstep {
+                    lockstep.drop_member(member, effective, held);
+                }
+            }
+            ControlMessage::MatchEnd { id } if self.in_match(id) => {
+                self.finish_match(None);
+                if self.is_host() {
+                    self.publish_roster();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn in_match(&self, id: MatchId) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.plan.id == id)
+    }
+
+    // --- Time -------------------------------------------------------------
+
+    fn clock_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started_at).as_millis() as u64
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if self.is_closed() || now < self.next_ping {
+            return;
+        }
+        self.next_ping = now + PING_INTERVAL;
+        if !self.peers.is_empty() {
+            let sent_ms = self.clock_ms(now);
+            self.send(None, ControlMessage::Ping { sent_ms });
+        }
+        if let Some(worst_ping_ms) = self.peers.values().filter_map(Link::worst).max() {
+            self.send_to_host(ControlMessage::LinkReport { worst_ping_ms });
+        }
+        if self.is_host() {
+            self.expire_members(now);
+        }
+    }
+
+    fn expire_members(&mut self, now: Instant) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let silent = |id: &MemberId| {
+            self.peers
+                .get(id)
+                .and_then(|link| link.last_heard)
+                .is_some_and(|heard| now.saturating_duration_since(heard) >= SILENCE_LIMIT)
+        };
+        let unready = |id: &MemberId| {
+            !active.started
+                && !active.offers.contains_key(id)
+                && now.saturating_duration_since(active.since) >= BOOT_LIMIT
+        };
+        let gone: Vec<MemberId> = active
+            .playing
+            .iter()
+            .copied()
+            .filter(|id| silent(id) || unready(id))
+            .collect();
+        for member in gone {
+            self.member_gone(member, GoneReason::LeftRoom, now);
+        }
+    }
+
+    // --- View -------------------------------------------------------------
+
+    pub fn view(&self) -> RoomView {
+        let playing = |id: MemberId| {
+            self.active
+                .as_ref()
+                .is_some_and(|active| active.playing.contains(&id))
+        };
+        let members = self
+            .roster
+            .members
+            .iter()
+            .map(|member| MemberView {
+                id: member.id,
+                name: member.name.as_str().to_owned(),
+                seat: member.seat,
+                rom: member.rom,
+                ping_ms: self.peers.get(&member.id).and_then(Link::typical),
+                playing: playing(member.id),
+            })
+            .collect();
+        let mine = self
+            .active
+            .as_ref()
+            .filter(|active| active.lockstep.is_some());
+        let phase = match mine {
+            Some(active) if active.started => MatchPhase::Playing,
+            Some(_) => MatchPhase::Preparing,
+            None if self.roster.playing || self.active.is_some() => MatchPhase::OthersPlaying,
+            None => MatchPhase::Lobby,
+        };
+        let ping_ms = self
+            .peers
+            .iter()
+            .filter(|(&id, _)| playing(id))
+            .filter_map(|(_, link)| link.typical())
+            .max();
+        RoomView {
+            status: self.status.clone(),
+            code: self.code.clone(),
+            invite: self.invite.clone(),
+            me: self.me,
+            members,
+            game: self.roster.game.clone(),
+            chat: self.chat.iter().cloned().collect(),
+            phase,
+            start_block: self.start_block(),
+            link: mine.map(|active| LinkStats {
+                delay_ms: (f64::from(active.plan.delay) * FIELD_MS).round() as u32,
+                ping_ms: ping_ms.unwrap_or(0),
+            }),
+            outcome: self.outcome.clone(),
+        }
+    }
+}
+
+/// Polls of delay that hide a one-way trip of half `ping_ms`, assuming a game
+/// that polls every field. A slower one only waits less often.
+fn delay_for(ping_ms: u32) -> u8 {
+    const MARGIN_MS: f64 = 8.0;
+    let polls = ((f64::from(ping_ms) / 2.0 + MARGIN_MS) / FIELD_MS).ceil() + 1.0;
+    polls.clamp(2.0, f64::from(MatchPlan::MAX_DELAY)) as u8
+}
+
+#[cfg(test)]
+mod tests;

@@ -8,7 +8,8 @@ fixture digests. The interactive shell wires the netplay CLI, handshake, and
 lockstep pump on top of those primitives, and a ROM-free test runs the shell's
 session module against real SI/PIF and RDRAM in two OS processes. The desktop
 app also plays a real ROM on its dynamic lane in two processes, through the
-[`fn64-net` bridge](#bridge). Linked-game playback (C and rs lanes) has not yet
+[`fn64-net` bridge](#bridge). Up to four players meet in an [online room](#online-rooms) over the relay,
+where each player's app supervises its own game process. Linked-game playback (C and rs lanes) has not yet
 been executed.
 
 ## Scope
@@ -455,9 +456,137 @@ fingerprint, so no runner can accept early. On a mismatch it rejects both
 runners and prints the field with both values. It then relays datagrams
 unchanged, drops input for ports its sender does not own, and compares both
 digest streams itself. If both runners go silent for `--idle-timeout-ms`, it
-sends each a disconnect and exits. It binds loopback only and routes exactly two peers. The
-admission gate takes any number of peers; merging the inputs of three or four is
-a later slice.
+sends each a disconnect and exits. It binds loopback only and routes exactly two peers. More
+players, or players on other machines, use a [room](#online-rooms).
+
+## Online rooms
+
+The desktop app hosts and joins rooms from its Multiplayer tab. `fn64-net::room` holds the
+mechanism:
+
+```text
+fn64 (match)  -- FN64NP01 over loopback UDP --+
+  Couch Drawer -- RoomLink over loopback TCP --+-- fn64 (home window) -- ws/wss relay -- other apps
+```
+
+The home window owns the relay connection, the member list and the chat, and stays alive during a
+match. Each match runs in a child `fn64` process. A crashed game therefore ends that player's part
+in the match and nothing else.
+
+`RoomService` contains every rule and does no I/O. `RoomClient` runs it on one thread against the
+relay and at most one runner process. The home window and the in-game drawer render the same
+`RoomView`; the drawer gets it, and returns the player's commands, over RoomLink: JSON lines on a
+loopback TCP connection that must open with the match ID.
+
+### Members, seats and authority
+
+The relay's peer 0 is the host. Members have a seat, P1 to P4, or are watching. Newcomers get the
+lowest free seat. Guests ask for changes; only the host's roster and match messages take effect,
+and the relay stamps every message with its real sender. If the host's app leaves, the room closes.
+Seats are fixed from the proposal of a match to its end.
+
+### What members send
+
+A message is `FN6R`, version byte `1`, a kind byte and a body:
+
+| Kind | Message | Body |
+| --- | --- | --- |
+| 1 | Control | JSON of at most 16 KiB. Unknown types and unknown fields are refused |
+| 2 | Match frame | Match ID, then the sender's pads by poll and its state digests by poll |
+| 3 | Boot save | Match ID, save kind, and exactly 512, 2,048, 32,768 or 131,072 bytes (cartridge) or 32,768 bytes (Controller Pak) |
+
+**No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
+header game code and title. Each app looks for that game in its own library and reports one of: has
+the game, has a different version (same media and cartridge ID, other contents), or is missing it.
+The host cannot start while a seated member lacks the exact game. A member who only watches may lack
+it; that member receives control messages and nothing else.
+
+Chat lines hold at most 280 characters. Control and text-direction characters are removed before
+sending, and a received line that contains them is refused.
+
+### Starting a match
+
+1. `MatchPropose`: the host fixes the match ID, seats and input delay, then sends its save, and its
+   Controller Pak if it has one, to each player. A runner starts only after every announced save has
+   arrived with the right digest.
+2. Each app starts its runner and holds the runner's handshake offer. `MatchReady` sends the offer to
+   the host.
+3. The host checks each offer against its own with the [semantic fingerprint](#semantic-build-fingerprint)
+   rules. The first difference ends the attempt with `MatchRefused`, which names the member and the
+   field. No runner reaches its first poll.
+4. `MatchStart`: each app lets its runner finish the handshake.
+
+A guest's runner plays in a throwaway profile that holds the host's saves and a copy of the guest's
+settings. The guest's own saves are neither read nor written. The host plays from its own profile and
+keeps its progress. All runners start with `--no-native`, because peers must run the same engine.
+
+The input delay covers half the slowest round trip between any two members, plus 8 ms and one poll,
+between 2 and 15 polls. The indicator shows it as `Delay X ms · Ping Y ms`, counting one poll per
+60 Hz field.
+
+### During a match
+
+An app is its runner's opposite peer in the two-party protocol and answers for every port the runner
+does not own. It forwards the runner's pads and digests to the other apps, and gives the runner the
+others' pads once all of them have arrived. It compares every member's digest at every poll. The
+runner sees either the agreed digest or a differing one, and in that case stops at that poll.
+`Desync` then ends the match for everyone. With three or more players it names the one whose game
+differs from all the others.
+
+A player who quits, crashes or goes silent for 8 seconds is dropped:
+
+1. `SeatFreeze`: the others stop accepting that player's input.
+2. `SeatFrozen`: each reports what it holds from the player.
+3. `SeatDrop`: the host picks the first poll that nobody holds input for and sends the input some
+   members missed. From that poll on the port reads as an idle controller.
+
+All survivors thus run the same input sequence, even if the player's last frame reached only one of
+them. This also applies when the host's own game crashes.
+
+If a game waits for more than 100 ms, its audio fades out over 45 ms and returns over 30 ms. This is
+presentation only; guest audio timing is unaffected.
+
+### Entering a room
+
+The relay issues a code of six characters and a host secret. A room can also require a join key, which
+only its link contains: `fn64://room/<CODE>?key=<KEY>&relay=<URL>`. The Join field accepts a code or a
+link. A second connection as host without the host secret gets `403`, and 20 failed joins from one
+IP address within ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests and
+limits. `wss://` connections use rustls and the system's root certificates.
+
+### Room evidence
+
+`cargo test -p fn64-net --test room_match` runs four apps against `fn64-relay-local` through the fault
+proxy. Each supervises a real child process that speaks `FN64NP01` around a SHA-256 chain, so no ROM is
+involved:
+
+- Four members commit 3,600 polls with equal digests while every member's chat arrives in order at
+  the other three. Between two members the proxy adds 80 ms one way, up to 20 ms of jitter, and 2%
+  loss. The relay runs on TCP, so a lost chunk appears as one round trip of extra delay for
+  everything behind it.
+- `kill -9` on a guest's runner, and in a second case on the host's, leaves four apps in the room with
+  working chat. The other three finish with equal digests, and the lost port goes idle at the same
+  poll for all of them.
+- A policy mismatch on one member stops all four runners before their first poll and names that member
+  and field on all four screens.
+
+`cargo run --release -p fn64-net --example room_soak` does the same with real `fn64` processes and a
+ROM you supply. On one Apple silicon Mac with 30 ms one way between members, four muted
+runners played 1,800 fields and committed 873 polls with equal digests in 45 s; two runners took
+40 s. The first launch of a new build took 72 s, and the cause was not isolated. Killing one of four runners
+12 s into a 900-field match left the other three with 423 equal polls. No run covered two machines or the
+public Internet.
+
+### Limits
+
+- A controller port cannot change hands during a match. The runner's handshake fixes which ports it
+  samples.
+- Nobody can join a running match; newcomers wait in the room.
+- A lost relay connection ends the room for that member. The host secret would let a host return, but
+  the app does not do so yet.
+- There is no voice chat. The drawer's Mute, Deafen and PTT controls have no effect.
+- `fn64-relay-local`'s two-party `LockstepNetplaySession`, with its mid-match port handoff and Direct
+  LAN transport, is tested but not used by the app.
 
 ### Two-process evidence
 
@@ -521,14 +650,11 @@ presses buttons blindly; which scenes it reached was not recorded.
 - **Guest-initiated time advances:** Guest-initiated advances (for example,
   EEPROM busy-wait shims) still trap if they reach a poll whose input has not
   arrived.
-- **Transport scope:** The shell's lockstep pump uses loopback UDP. The
-  Netplay tab displays lobby defaults and refuses unwired Host/Join/Swap/Export
-  actions until the relay/LAN transport is connected to the shell pump (and
-  displays a locked notice during an active CLI `--netplay-*` session).
-  `fn64-relay-local` implements and tests WebSocket relay and Direct LAN
-  transports separately; connecting those transports to the shell pump, peer
-  discovery, NAT traversal, and bounded duplicate-receipt history remain future
-  stages.
+- **Transport scope:** The shell's lockstep pump uses loopback UDP; a
+  [room](#online-rooms) carries it over the relay. The settings overlay's older
+  Netplay tab still shows lobby defaults and refuses its Host/Join/Swap/Export
+  actions. Direct LAN play, peer discovery, NAT traversal, and bounded
+  duplicate-receipt history remain future stages.
 - **Bounded history:** The ABI retains only the most recently committed poll,
   the coordinator compares within a bounded window, and the UDP adapter's
   duplicate receipt history still grows with session length.
@@ -576,7 +702,8 @@ this input queue.
 3. **Done:** Socket-free delayed-bundle exchange and per-poll digest comparison.
 4. **Done:** Versioned loopback UDP, strict handshake, configurable retry
    policy, and two real endpoints under relay-injected faults.
-5. **Partial (wiring, synthetic two-process soak and desktop dynamic-lane
+5. **Done:** Four-seat rooms over the WebSocket relay, with text chat and supervised runners.
+6. **Partial (wiring, synthetic two-process soak and desktop dynamic-lane
    playback done; linked-game playback and LAN sockets pending):** Interactive
    shell CLI/pump wiring, a ROM-free, separate-process loopback differential
    with real SI/PIF polls and digest comparison, and the bridged real-game soak. Real linked-game two-process session evidence (including

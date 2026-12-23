@@ -20,6 +20,7 @@ mod home;
 mod layout;
 mod logo;
 mod model;
+mod room;
 mod save_cards;
 mod save_model;
 mod theme;
@@ -31,9 +32,10 @@ pub use layout::{compute_drawer_rect, compute_game_viewport_rect, ViewportRect};
 pub use logo::paint_controller_port;
 pub use model::{
     ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
-    ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, NativeStatus,
-    PortOccupant, RoomInfo, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot,
-    TexturePack, ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualsState,
+    ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, LinkQuality,
+    MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase, SaveStates,
+    SaveStatesAvailability, SlotCardState, StateSlot, TexturePack, ThumbnailImage, Toast,
+    UndoBanner, ViewFilter, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};

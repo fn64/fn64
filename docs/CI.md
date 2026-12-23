@@ -313,15 +313,16 @@ and names the crate. Watch only paths that exist, or the nearest existing direct
 * `fn64-cpu-runtime --all-features` is rejected by design (`production-aot` and `dev-interpreter`
   are mutually exclusive), so no lane uses it.
 
-## `#[ignore]` audit (63 attributes in `crates/`)
+## `#[ignore]` audit (65 attributes in `crates/`)
 
 | Class | Count | Where | Disposition |
 |---|---:|---|---|
 | Private ROM or capture input | 21 | `fn64-discover` (12, including `gate_d1_oot_overlays`), `fn64-discover-core` (4), `fn64-cpu-runtime` `corpus_decode_sweep`, `lane_authority`, `fn64-audio` (2), `fn64-recomp` `load.rs` | keep ignored; they need files that cannot be in git |
-| Subprocess entry, run by a parent test | 14 | `fn64-abi` dispatch, thread, `pi/tests.rs` (10), `fn64-relay-local`, `fn64-shell` flight recorder (1) and `main.rs` (2, driven by `scripts/test-cold-shell-link.py`) | keep; the parent test is the gate |
+| Subprocess entry, run by a parent test | 15 | `fn64-abi` dispatch, thread, `pi/tests.rs` (10), `fn64-relay-local`, `fn64-net` `room_match.rs`, `fn64-shell` flight recorder (1) and `main.rs` (2, driven by `scripts/test-cold-shell-link.py`) | keep; the parent test is the gate |
 | Benchmark or timing kill gate | 18 | `fn64-render-wgpu` (13), `fn64-cpu-runtime` `fetch.rs` and two `fpu.rs` speed gates, `fn64-audio` interpreter, `fn64-shell` framebuffer | keep ignored: timing on a shared runner is noise, and they are not correctness checks |
 | Slow exact differential | 2 | `fn64-cpu-runtime` `fpu.rs`, three-million-pair float and double | nightly `ignored-slow`, release mode |
 | Needs a host graphics adapter | 5 | `fn64-shell` `zoom_fill.rs` (4 plus the manual `fxaa_export_samples`) | nightly `ignored-gpu` runs the four; if they pass under Lavapipe and WARP the `#[ignore]` is stale |
+| Needs a running server | 1 | `fn64-relay-local` `relay_access.rs`, which holds the Cloudflare Worker to the Rust relay's rules | keep; `infra/fn64-relay/README.md` has the commands |
 | Manual digest printers | 2 | `fn64-render-wgpu` `shader_manifest.rs` | keep; they are freeze helpers |
 | Placeholder that always panics | 1 | `fn64-render-rt64` `private_release_runner.rs`, "no reviewed exact fingerprint for this target" | stale on purpose: it records the missing golden; the owner decides whether it should be a compile-time gate instead |
 

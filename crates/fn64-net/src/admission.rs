@@ -3,9 +3,10 @@
 use crate::fingerprint::SemanticFingerprint;
 use crate::hex;
 use fn64_runtime::multiplayer::wire::{HandshakeConfig, HandshakeMismatch};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Zero-based seat in the session.
+/// Zero-based place of a peer in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PeerId(pub usize);
 
@@ -15,7 +16,8 @@ impl fmt::Display for PeerId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "kebab-case")]
 pub enum IdentityField {
     #[error("session")]
     Session,
@@ -148,7 +150,7 @@ impl AdmissionGate {
 
 /// Checks that need only one offer: the runtime's shape rules, and a v2
 /// fingerprint that commits to the fields beside it.
-fn validate_offer(peer: PeerId, offer: &HandshakeConfig) -> Result<(), IdentityMismatch> {
+pub(crate) fn validate_offer(peer: PeerId, offer: &HandshakeConfig) -> Result<(), IdentityMismatch> {
     if let Err(reason) = offer.validate_compatibility(offer) {
         let field = match reason {
             HandshakeMismatch::ProtocolVersion => IdentityField::WireProtocol,
@@ -179,7 +181,7 @@ fn fingerprint(offer: &HandshakeConfig) -> Option<SemanticFingerprint> {
 
 /// The fingerprint covers the ROM, TV type and settings, so those are compared
 /// first; otherwise every mismatch would be reported as a fingerprint one.
-fn compare(
+pub(crate) fn compare(
     left_peer: PeerId,
     left: &HandshakeConfig,
     right_peer: PeerId,

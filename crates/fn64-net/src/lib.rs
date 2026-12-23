@@ -2,12 +2,17 @@
 //!
 //! A game runner speaks `FN64NP01` to one opposite peer on loopback. The
 //! bridge stands in for that peer, so more peers can be added behind it
-//! without changing the runner or `fn64-runtime`. This slice routes two.
+//! without changing the runner. [`TwoPartyBridge`] joins two runners on one
+//! machine; [`room`] joins up to four machines through the relay, with one
+//! app process per member supervising its own runner.
 
 pub mod admission;
 pub mod bridge;
 pub mod fingerprint;
 pub mod loopback;
+pub mod room;
+
+pub use fn64_relay_local::AudioWaitFade;
 
 pub use admission::{Admission, AdmissionGate, IdentityField, IdentityMismatch, PeerId};
 pub use bridge::{BridgeStats, DigestTally, Outbound, TwoPartyBridge};

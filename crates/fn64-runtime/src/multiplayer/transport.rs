@@ -241,6 +241,12 @@ impl LoopbackUdpTransport {
         self.stats
     }
 
+    /// The peer's contribution to an uncommitted poll, as soon as it arrives.
+    /// A bridge forwards it while the poll still waits for the other half.
+    pub fn remote_contribution(&self, ordinal: ControllerPollOrdinal) -> Option<InputBundle> {
+        self.inputs.get(&ordinal).and_then(|poll| poll.remote)
+    }
+
     /// Queue the local peer's owned-port contribution for its target poll.
     /// Supply the startup prefix explicitly, then target `observed + input_delay`.
     /// A peer with empty ownership makes no calls to this method.

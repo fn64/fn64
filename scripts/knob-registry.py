@@ -236,6 +236,7 @@ def render_doc(occurrences: dict[str, Occurrence], knobs: dict[str, dict[str, st
         *(f"| `--{flag}` | `[debug]` | `{key}` |" for flag, key in debug_flags),
         "| `--relay-url` | `[netplay]` | `relay-url` |",
         *(f"| `--netplay-{key}` | `[netplay]` | `{key}` |" for key in netplay_keys),
+        "| `--room-link` | none | set by the app for a room's match |",
         "",
         "A `[netplay]` table containing only `relay-url` configures the lobby "
         "without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).",

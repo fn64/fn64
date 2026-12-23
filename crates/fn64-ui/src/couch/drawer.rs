@@ -4,8 +4,9 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, NativeStatus, PortOccupant, ViewFilter,
+    InternalResolution, NativeStatus, PortOccupant, RoomPhase, ViewFilter,
 };
+use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_saves_tab, SaveCardsState};
 use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
 use super::widgets::{
@@ -13,7 +14,6 @@ use super::widgets::{
     segmented, tab, COMPILE_NATIVE,
 };
 
-const CHAT_CHAR_LIMIT: usize = 280;
 const CHAT_MIN_HEIGHT: f32 = 96.0;
 
 #[derive(Debug, Default)]
@@ -138,11 +138,39 @@ fn draw_couch_tab(
                     });
                 });
             }
-            ui.add_space(6.0);
-            let link = ui.add_enabled(snapshot.room.is_some(), egui::Button::new("Copy Room Link"));
-            if link.clicked() {
-                commands.push(CouchCommand::CopyRoomLink);
+            if let Some(room) = &snapshot.room {
+                let watching: Vec<&str> = room
+                    .members
+                    .iter()
+                    .filter(|member| member.seat.is_none())
+                    .map(|member| member.name)
+                    .collect();
+                if !watching.is_empty() {
+                    let text = format!("Watching: {}", watching.join(", "));
+                    ui.label(RichText::new(text).small().color(TEXT_MUTED));
+                }
+                if let Some(link) = room.link {
+                    link_indicator(ui, link);
+                }
+                if let Some(notice) = room.notice {
+                    notice_card(ui, notice);
+                }
             }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let in_room = snapshot.room.is_some();
+                let link = ui.add_enabled(in_room, egui::Button::new("Copy Room Link"));
+                if link.clicked() {
+                    commands.push(CouchCommand::CopyRoomLink);
+                }
+                let playing = |room: &super::model::RoomInfo<'_>| room.phase == RoomPhase::Playing;
+                if let Some(room) = snapshot.room.as_ref().filter(|room| playing(room)) {
+                    let label = if room.is_host { "End Match" } else { "Leave Match" };
+                    if ui.button(label).clicked() {
+                        commands.push(CouchCommand::EndMatch);
+                    }
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(snapshot.muted, "Mute").clicked() {
                     commands.push(CouchCommand::SetMuted(!snapshot.muted));
@@ -172,40 +200,15 @@ fn draw_couch_tab(
                 ui.label(RichText::new(text).color(TEXT_MUTED));
             }
             // Chat scrolls on its own so new lines never push the players away.
-            egui::ScrollArea::vertical()
-                .id_salt("fn64-drawer-chat")
-                .auto_shrink([false, false])
-                .max_height(ui.available_height().max(CHAT_MIN_HEIGHT))
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in snapshot.chat {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(line.author).strong().color(EMERALD));
-                            ui.label(line.text);
-                        });
-                    }
-                });
+            let height = ui.available_height().max(CHAT_MIN_HEIGHT);
+            chat_lines(ui, "fn64-drawer-chat", snapshot.chat, height);
         });
 
     let mut lower_ui = child_at(ui, lower);
     let ui = &mut lower_ui;
     ui.add_space(6.0);
-    let field = ui.add_enabled(
-        snapshot.room.is_some(),
-        egui::TextEdit::singleline(&mut state.chat_input)
-            .hint_text("Message room...")
-            .margin(egui::Margin::symmetric(10, 7))
-            .desired_width(f32::INFINITY)
-            .char_limit(CHAT_CHAR_LIMIT),
-    );
-    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let text = state.chat_input.trim();
-        if !text.is_empty() && snapshot.room.is_some() {
-            commands.push(CouchCommand::SendChat(text.to_owned()));
-            state.chat_input.clear();
-        }
-        field.request_focus();
-    }
+    let in_room = snapshot.room.is_some();
+    chat_composer(ui, in_room, &mut state.chat_input, commands);
     telemetry_pill(ui, snapshot);
     ptt_held
 }

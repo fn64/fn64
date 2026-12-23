@@ -511,7 +511,7 @@ impl<T: NetplayTransport> LockstepNetplaySession<T> {
                 }
             }
 
-            while let Some(raw) = self.transport.try_recv_frame()? {
+            while let Some((_, raw)) = self.transport.try_recv_frame()? {
                 match NetplayEnvelope::decode(&raw)? {
                     NetplayEnvelope::Wire(WireDatagram::HandshakeOffer { peer, config }) => {
                         if peer != self.peer.other() {
@@ -679,7 +679,7 @@ impl<T: NetplayTransport> LockstepNetplaySession<T> {
         loop {
             let next_raw = match self.early_inbound.pop_front() {
                 Some(raw) => Some(raw),
-                None => self.transport.try_recv_frame()?,
+                None => self.transport.try_recv_frame()?.map(|(_, raw)| raw),
             };
             let Some(raw) = next_raw else {
                 break;

@@ -1,18 +1,20 @@
 //! Game-blind Rust WebSocket relay mirroring `infra/fn64-relay`.
 //!
-//! Enforces the same wire framing (`0xF6` control, `0xF7` data) and resource
-//! caps (room code format, max rooms, max peers per room, max payload size,
-//! per-IP cap with IPv6 `/64` bucket normalization, room token, idle TTL,
-//! per-peer message rate cap).
+//! Enforces the same wire framing (`0xF6` control, `0xF7` data) and access
+//! rules (server-issued room code and host secret, optional join key, failed
+//! join limit) and resource caps (max rooms, max peers per room, max payload
+//! size, per-IP cap with IPv6 `/64` bucket normalization, idle TTL, per-peer
+//! message rate cap).
 
 use crate::ws::{
-    read_server_upgrade, read_ws_frame, write_http_error, write_server_upgrade_accept,
-    write_ws_frame, WsError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    read_server_upgrade, write_http_error, write_server_upgrade_accept, write_ws_frame, WsError,
+    WsFrameReader, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,6 +24,9 @@ pub const DATA_MAGIC: u8 = 0xF7;
 pub const CTRL_ASSIGN_ID: u8 = 0x01;
 pub const CTRL_PEER_JOINED: u8 = 0x02;
 pub const CTRL_PEER_LEFT: u8 = 0x03;
+/// Sent once to a room's creator: 6-byte code, then the host secret and the
+/// join key, each with a one-byte length. An empty key means the code suffices.
+pub const CTRL_ROOM_CREATED: u8 = 0x04;
 pub const BROADCAST_PEER: u8 = 0xFF;
 
 pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 4;
@@ -30,6 +35,14 @@ pub const DEFAULT_MAX_ROOMS: usize = 256;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 6;
 pub const DEFAULT_MAX_MSGS_PER_SEC: u32 = 240;
 pub const DEFAULT_IDLE_ROOM_TTL: Duration = Duration::from_secs(600);
+pub const DEFAULT_MAX_FAILED_JOINS: u32 = 20;
+/// How long an IP's failed joins count against it, from the first one.
+pub const FAILED_JOIN_WINDOW: Duration = Duration::from_secs(600);
+
+const ROOM_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// Frames queued for one slow peer before it is dropped.
+const PEER_QUEUE: usize = 1024;
+const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -39,6 +52,10 @@ pub struct RelayConfig {
     pub max_conns_per_ip: usize,
     pub max_msgs_per_sec: u32,
     pub idle_room_ttl: Duration,
+    pub max_failed_joins: u32,
+    /// Take client addresses from `X-Forwarded-For`. Only safe behind a proxy
+    /// that sets it; otherwise clients choose their own address.
+    pub trust_forwarded_for: bool,
 }
 
 impl Default for RelayConfig {
@@ -50,6 +67,8 @@ impl Default for RelayConfig {
             max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             max_msgs_per_sec: DEFAULT_MAX_MSGS_PER_SEC,
             idle_room_ttl: DEFAULT_IDLE_ROOM_TTL,
+            max_failed_joins: DEFAULT_MAX_FAILED_JOINS,
+            trust_forwarded_for: false,
         }
     }
 }
@@ -112,6 +131,37 @@ pub fn is_valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("the operating system supplies randomness");
+    bytes
+}
+
+fn random_room_code() -> String {
+    // 256 is a multiple of 32, so the remainder is unbiased.
+    random_bytes::<6>()
+        .map(|byte| char::from(ROOM_CODE_ALPHABET[usize::from(byte) % 32]))
+        .iter()
+        .collect()
+}
+
+fn random_secret() -> String {
+    random_bytes::<16>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Compares without revealing how many leading bytes matched.
+fn secrets_match(expected: &str, offered: &str) -> bool {
+    expected.len() == offered.len()
+        && expected
+            .bytes()
+            .zip(offered.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// Normalize client IP so IPv6 hosts share their `/64` rate-limit bucket.
 pub fn normalize_ip_bucket(ip: IpAddr) -> String {
     match ip {
@@ -127,14 +177,45 @@ pub fn normalize_ip_bucket(ip: IpAddr) -> String {
 }
 
 struct PeerHandle {
-    writer: Arc<Mutex<TcpStream>>,
+    outbox: SyncSender<(u8, Vec<u8>)>,
+    socket: TcpStream,
     ip_bucket: String,
 }
 
+impl PeerHandle {
+    /// Never blocks: a peer that stops reading is cut off, not waited for.
+    fn send(&self, opcode: u8, payload: &[u8]) {
+        if self.outbox.try_send((opcode, payload.to_vec())).is_err() {
+            self.disconnect();
+        }
+    }
+
+    fn disconnect(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn write_outbox(mut socket: TcpStream, outbox: Receiver<(u8, Vec<u8>)>) {
+    let _ = socket.set_write_timeout(Some(PEER_WRITE_TIMEOUT));
+    for (opcode, payload) in outbox {
+        if write_ws_frame(&mut socket, opcode, &payload, None).is_err() || opcode == OPCODE_CLOSE {
+            break;
+        }
+    }
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+}
+
 struct RoomState {
-    token: String,
+    host_secret: String,
+    /// Empty when the room code alone admits a guest.
+    join_key: String,
     peers: HashMap<u8, PeerHandle>,
     last_activity: Instant,
+}
+
+struct FailedJoins {
+    count: u32,
+    since: Instant,
 }
 
 struct RelayState {
@@ -142,12 +223,15 @@ struct RelayState {
     clock: Arc<dyn RelayClock>,
     rooms: HashMap<String, RoomState>,
     ip_counts: HashMap<String, usize>,
+    failed_joins: HashMap<String, FailedJoins>,
 }
 
 impl RelayState {
     fn evict_idle_rooms(&mut self) {
         let now = self.clock.now();
         let ttl = self.config.idle_room_ttl;
+        self.failed_joins
+            .retain(|_, failed| now.saturating_duration_since(failed.since) < FAILED_JOIN_WINDOW);
         let expired: Vec<String> = self
             .rooms
             .iter()
@@ -157,13 +241,127 @@ impl RelayState {
         for code in expired {
             if let Some(room) = self.rooms.remove(&code) {
                 for (_, peer) in room.peers {
-                    if let Ok(mut stream) = peer.writer.lock() {
-                        let _ = write_ws_frame(&mut *stream, OPCODE_CLOSE, &1001u16.to_be_bytes(), None);
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                    }
+                    peer.send(OPCODE_CLOSE, &1001u16.to_be_bytes());
                     decrement_ip(&mut self.ip_counts, &peer.ip_bucket);
                 }
             }
+        }
+    }
+
+    fn count_failed_join(&mut self, ip_bucket: &str) {
+        let now = self.clock.now();
+        self.failed_joins
+            .entry(ip_bucket.to_owned())
+            .or_insert(FailedJoins {
+                count: 0,
+                since: now,
+            })
+            .count += 1;
+    }
+
+    /// Decide whether a connection may enter, and as which peer.
+    fn admit(&mut self, entry: &RoomEntryRequest, ip_bucket: &str) -> Result<(String, u8), Refusal> {
+        let connections = self.ip_counts.get(ip_bucket).copied().unwrap_or(0);
+        if connections >= self.config.max_conns_per_ip {
+            return Err(Refusal::new(429, "Per-IP cap exceeded"));
+        }
+        let (code, host, secret) = match entry {
+            RoomEntryRequest::Create { private } => return self.create_room(*private),
+            RoomEntryRequest::Enter { code, host, secret } => (code, *host, secret.as_deref()),
+        };
+        let failed = self.failed_joins.get(ip_bucket).map_or(0, |failed| failed.count);
+        if failed >= self.config.max_failed_joins {
+            return Err(Refusal::new(429, "Too many failed joins"));
+        }
+        let max_peers = self.config.max_peers_per_room.clamp(2, 4) as u8;
+        let secret = secret.unwrap_or("");
+        let refused = match self.rooms.get(code) {
+            None => Refusal::new(404, "Room not found"),
+            Some(room) if host && !secrets_match(&room.host_secret, secret) => {
+                Refusal::new(403, "Host secret required")
+            }
+            Some(room) if host && room.peers.contains_key(&0) => {
+                return Err(Refusal::new(409, "Room already has a host"));
+            }
+            Some(_) if host => return Ok((code.clone(), 0)),
+            Some(room) if !room.join_key.is_empty() && !secrets_match(&room.join_key, secret) => {
+                Refusal::new(403, "Join key required")
+            }
+            Some(room) if !room.peers.contains_key(&0) => {
+                return Err(Refusal::new(404, "Room has no active host"));
+            }
+            Some(room) => {
+                return (1..max_peers)
+                    .find(|id| !room.peers.contains_key(id))
+                    .map(|id| (code.clone(), id))
+                    .ok_or(Refusal::new(409, "Room is full"));
+            }
+        };
+        self.count_failed_join(ip_bucket);
+        Err(refused)
+    }
+
+    fn create_room(&mut self, private: bool) -> Result<(String, u8), Refusal> {
+        if self.rooms.len() >= self.config.max_rooms {
+            return Err(Refusal::new(503, "Room capacity reached"));
+        }
+        let code = std::iter::repeat_with(random_room_code)
+            .find(|code| !self.rooms.contains_key(code))
+            .expect("room codes outnumber rooms");
+        let room = RoomState {
+            host_secret: random_secret(),
+            join_key: if private { random_secret() } else { String::new() },
+            peers: HashMap::new(),
+            last_activity: self.clock.now(),
+        };
+        self.rooms.insert(code.clone(), room);
+        Ok((code, 0))
+    }
+
+    fn remove_peer(&mut self, code: &str, peer_id: u8) {
+        let Some(room) = self.rooms.get_mut(code) else {
+            return;
+        };
+        let Some(peer) = room.peers.remove(&peer_id) else {
+            return;
+        };
+        decrement_ip(&mut self.ip_counts, &peer.ip_bucket);
+        for remaining in room.peers.values() {
+            remaining.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_LEFT, peer_id]);
+        }
+        if room.peers.is_empty() {
+            self.rooms.remove(code);
+        }
+    }
+
+    fn close_all(&mut self) {
+        for (_, room) in self.rooms.drain() {
+            for peer in room.peers.into_values() {
+                peer.disconnect();
+            }
+        }
+        self.ip_counts.clear();
+    }
+}
+
+struct Refusal {
+    status: u16,
+    message: &'static str,
+}
+
+impl Refusal {
+    const fn new(status: u16, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    const fn reason(&self) -> &'static str {
+        match self.status {
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            _ => "Service Unavailable",
         }
     }
 }
@@ -211,6 +409,7 @@ impl LocalRelayServer {
             clock,
             rooms: HashMap::new(),
             ip_counts: HashMap::new(),
+            failed_joins: HashMap::new(),
         }));
 
         let stop_bg = Arc::clone(&stop);
@@ -276,37 +475,15 @@ impl LocalRelayServer {
         }
     }
 
-    pub fn shutdown(mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Close all live peer sockets so peer threads exit promptly.
-        if let Ok(mut guard) = self.state.lock() {
-            for (_, room) in guard.rooms.drain() {
-                for (_, peer) in room.peers {
-                    if let Ok(stream) = peer.writer.lock() {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                    }
-                }
-            }
-            guard.ip_counts.clear();
-        }
-        if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
-        }
-    }
+    pub fn shutdown(self) {}
 }
 
 impl Drop for LocalRelayServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Peer threads exit once their sockets close.
         if let Ok(mut guard) = self.state.lock() {
-            for (_, room) in guard.rooms.drain() {
-                for (_, peer) in room.peers {
-                    if let Ok(stream) = peer.writer.lock() {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                    }
-                }
-            }
-            guard.ip_counts.clear();
+            guard.close_all();
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -314,39 +491,54 @@ impl Drop for LocalRelayServer {
     }
 }
 
-fn parse_room_path(path_and_query: &str) -> Result<(String, String, String), (u16, &'static str)> {
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path_and_query, ""),
-    };
-    let Some(raw_code) = path.strip_prefix("/room/") else {
-        return Err((404, "Not Found"));
-    };
-    if raw_code.contains('/') {
-        return Err((404, "Not Found"));
-    }
-    let room_code = raw_code.to_ascii_uppercase();
-    if !is_valid_room_code(&room_code) {
-        return Err((400, "Invalid room code"));
-    }
-    let mut role = "join".to_owned();
-    let mut token = String::new();
-    for pair in query.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "role" => role = v.to_owned(),
-                "token" => token = v.to_owned(),
-                _ => {}
-            }
+enum RoomEntryRequest {
+    Create {
+        private: bool,
+    },
+    Enter {
+        code: String,
+        host: bool,
+        secret: Option<String>,
+    },
+}
+
+fn parse_entry(
+    path_and_query: &str,
+    secret: Option<String>,
+) -> Result<RoomEntryRequest, Refusal> {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let mut host = false;
+    let mut private = false;
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match (key, value) {
+            ("role", "host") => host = true,
+            ("role", "join") => host = false,
+            ("role", _) => return Err(Refusal::new(400, "Invalid role")),
+            ("private", value) => private = value == "1",
+            _ => {}
         }
     }
-    if role != "host" && role != "join" {
-        return Err((400, "Invalid role"));
+    if path == "/room" {
+        return if host {
+            Ok(RoomEntryRequest::Create { private })
+        } else {
+            Err(Refusal::new(400, "Only a host can create a room"))
+        };
     }
-    if !is_valid_token(&token) {
-        return Err((400, "Invalid token"));
+    let code = path
+        .strip_prefix("/room/")
+        .filter(|code| !code.contains('/'))
+        .ok_or(Refusal::new(404, "Not Found"))?
+        .to_ascii_uppercase();
+    if !is_valid_room_code(&code) {
+        return Err(Refusal::new(400, "Invalid room code"));
     }
-    Ok((room_code, role, token))
+    if !is_valid_token(secret.as_deref().unwrap_or("")) {
+        return Err(Refusal::new(400, "Invalid secret"));
+    }
+    Ok(RoomEntryRequest::Enter { code, host, secret })
 }
 
 fn handle_connection(
@@ -359,152 +551,88 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
 
-    let upgrade = match read_server_upgrade(&mut stream) {
-        Ok(u) => u,
-        Err(_) => {
-            write_http_error(&mut stream, 426, "Upgrade Required", "Expected WebSocket upgrade");
-            return;
-        }
-    };
-
-    let (room_code, role, token) = match parse_room_path(&upgrade.path_and_query) {
-        Ok(v) => v,
-        Err((code, msg)) => {
-            write_http_error(&mut stream, code, msg, msg);
-            return;
-        }
-    };
-
-    let client_ip = upgrade
-        .forwarded_for
-        .as_deref()
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .unwrap_or_else(|| peer_addr.ip());
-    let ip_bucket = normalize_ip_bucket(client_ip);
-
-    let Ok(writer_stream) = stream.try_clone() else {
+    let Ok(upgrade) = read_server_upgrade(&mut stream) else {
+        write_http_error(&mut stream, 426, "Upgrade Required", "Expected WebSocket upgrade");
         return;
     };
-    let writer = Arc::new(Mutex::new(writer_stream));
-
-    let (peer_id, existing_writers, max_payload, max_msgs_per_sec) = {
-        let mut guard = state.lock().unwrap();
-        let now = guard.clock.now();
-        guard.evict_idle_rooms();
-
-        let ip_count = guard.ip_counts.get(&ip_bucket).copied().unwrap_or(0);
-        if ip_count >= guard.config.max_conns_per_ip {
-            write_http_error(&mut stream, 429, "Too Many Requests", "Per-IP cap exceeded");
+    let entry = match parse_entry(&upgrade.path_and_query, upgrade.secret) {
+        Ok(entry) => entry,
+        Err(refusal) => {
+            write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
             return;
         }
-
-        let max_peers = guard.config.max_peers_per_room.clamp(2, 4);
-        let max_rooms = guard.config.max_rooms;
-        let max_payload = guard.config.max_payload_bytes;
-        let max_msgs = guard.config.max_msgs_per_sec;
-
-        if role == "host" {
-            if !guard.rooms.contains_key(&room_code) && guard.rooms.len() >= max_rooms {
-                write_http_error(&mut stream, 503, "Service Unavailable", "Room capacity reached");
-                return;
-            }
-            if guard
-                .rooms
-                .get(&room_code)
-                .is_some_and(|r| r.peers.contains_key(&0))
-            {
-                write_http_error(&mut stream, 409, "Conflict", "Room already has a host");
-                return;
-            }
-        } else {
-            let Some(room) = guard.rooms.get(&room_code) else {
-                write_http_error(&mut stream, 404, "Not Found", "Room not found");
-                return;
-            };
-            if !room.peers.contains_key(&0) {
-                write_http_error(&mut stream, 404, "Not Found", "Room has no active host");
-                return;
-            }
-            if room.token != token {
-                write_http_error(&mut stream, 403, "Forbidden", "Room token mismatch");
-                return;
-            }
-            if room.peers.len() >= max_peers {
-                write_http_error(&mut stream, 409, "Conflict", "Room is full");
-                return;
-            }
-        }
-
-        if write_server_upgrade_accept(&mut stream, &upgrade.client_key).is_err() {
-            return;
-        }
-
-        let room = guard
-            .rooms
-            .entry(room_code.clone())
-            .or_insert_with(|| RoomState {
-                token: token.clone(),
-                peers: HashMap::new(),
-                last_activity: now,
-            });
-        room.last_activity = now;
-
-        let assigned_id: u8 = if role == "host" {
-            0
-        } else {
-            (1..(max_peers as u8))
-                .find(|id| !room.peers.contains_key(id))
-                .expect("checked room capacity above")
-        };
-
-        let existing: Vec<(u8, Arc<Mutex<TcpStream>>)> = room
-            .peers
-            .iter()
-            .map(|(&id, p)| (id, Arc::clone(&p.writer)))
-            .collect();
-
-        room.peers.insert(
-            assigned_id,
-            PeerHandle {
-                writer: Arc::clone(&writer),
-                ip_bucket: ip_bucket.clone(),
-            },
-        );
-        *guard.ip_counts.entry(ip_bucket.clone()).or_insert(0) += 1;
-
-        (assigned_id, existing, max_payload, max_msgs)
+    };
+    let (Ok(socket), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
+        return;
     };
 
-    // Send CTRL_ASSIGN_ID + existing peers to new client, and CTRL_PEER_JOINED to existing peers.
-    if let Ok(mut w) = writer.lock() {
-        let _ = write_ws_frame(&mut *w, OPCODE_BINARY, &[CTRL_MAGIC, CTRL_ASSIGN_ID, peer_id], None);
-        for &(existing_id, _) in &existing_writers {
-            let _ = write_ws_frame(
-                &mut *w,
-                OPCODE_BINARY,
-                &[CTRL_MAGIC, CTRL_PEER_JOINED, existing_id],
-                None,
-            );
+    let (room_code, peer_id, outbox, max_payload, max_msgs_per_sec) = {
+        let mut guard = state.lock().unwrap();
+        guard.evict_idle_rooms();
+        let client_ip = upgrade
+            .forwarded_for
+            .filter(|_| guard.config.trust_forwarded_for)
+            .and_then(|address| address.parse::<IpAddr>().ok())
+            .unwrap_or_else(|| peer_addr.ip());
+        let ip_bucket = normalize_ip_bucket(client_ip);
+        let admitted = guard.admit(&entry, &ip_bucket);
+        let (room_code, peer_id) = match admitted {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                drop(guard);
+                write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+                return;
+            }
+        };
+        let now = guard.clock.now();
+        let (max_payload, max_msgs) =
+            (guard.config.max_payload_bytes, guard.config.max_msgs_per_sec);
+        *guard.ip_counts.entry(ip_bucket.clone()).or_insert(0) += 1;
+        let room = guard.rooms.get_mut(&room_code).expect("admitted to it");
+        room.last_activity = now;
+
+        // Every frame for a peer is queued under this lock, so all peers see
+        // joins, departures and data in one order, and a reused peer ID never
+        // joins before its previous holder has left.
+        let (outbox, queue) = sync_channel(PEER_QUEUE);
+        let peer = PeerHandle {
+            outbox: outbox.clone(),
+            socket,
+            ip_bucket,
+        };
+        peer.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_ASSIGN_ID, peer_id]);
+        if matches!(entry, RoomEntryRequest::Create { .. }) {
+            let mut created = vec![CTRL_MAGIC, CTRL_ROOM_CREATED];
+            created.extend(room_code.as_bytes());
+            for secret in [&room.host_secret, &room.join_key] {
+                created.push(secret.len() as u8);
+                created.extend(secret.as_bytes());
+            }
+            peer.send(OPCODE_BINARY, &created);
         }
-    }
-    for (_, existing_w) in existing_writers {
-        if let Ok(mut w) = existing_w.lock() {
-            let _ = write_ws_frame(
-                &mut *w,
-                OPCODE_BINARY,
-                &[CTRL_MAGIC, CTRL_PEER_JOINED, peer_id],
-                None,
-            );
+        for (&existing_id, existing) in &room.peers {
+            peer.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_JOINED, existing_id]);
+            existing.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_JOINED, peer_id]);
         }
-    }
+        room.peers.insert(peer_id, peer);
+        let client_key = upgrade.client_key;
+        thread::spawn(move || {
+            let mut writer = writer;
+            if write_server_upgrade_accept(&mut writer, &client_key).is_ok() {
+                write_outbox(writer, queue);
+            }
+        });
+        (room_code, peer_id, outbox, max_payload, max_msgs)
+    };
 
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let mut window_start = Instant::now();
     let mut window_msgs: u32 = 0;
+    let mut frames = WsFrameReader::new(stream, max_payload);
 
     while !stop.load(Ordering::Acquire) {
-        match read_ws_frame(&mut stream, max_payload) {
-            Ok((OPCODE_BINARY, payload)) => {
+        match frames.next_frame() {
+            Ok((OPCODE_BINARY, mut payload)) => {
                 let now = Instant::now();
                 if now.saturating_duration_since(window_start) >= Duration::from_secs(1) {
                     window_start = now;
@@ -512,96 +640,36 @@ fn handle_connection(
                 }
                 window_msgs += 1;
                 if window_msgs > max_msgs_per_sec {
-                    if let Ok(mut w) = writer.lock() {
-                        let _ = write_ws_frame(
-                            &mut *w,
-                            OPCODE_CLOSE,
-                            &1008u16.to_be_bytes(),
-                            None,
-                        );
-                    }
+                    let _ = outbox.try_send((OPCODE_CLOSE, 1008u16.to_be_bytes().to_vec()));
                     break;
                 }
                 if payload.len() < 2 || payload[0] != DATA_MAGIC {
                     break;
                 }
-                let dest = payload[1];
-                let mut forwarded = payload;
-                forwarded[1] = peer_id;
-
-                let targets: Vec<Arc<Mutex<TcpStream>>> = {
-                    let mut guard = state.lock().unwrap();
-                    let active_at = guard.clock.now();
-                    let Some(room) = guard.rooms.get_mut(&room_code) else {
-                        break;
-                    };
-                    room.last_activity = active_at;
-                    if dest == BROADCAST_PEER {
-                        room.peers
-                            .iter()
-                            .filter(|(&id, _)| id != peer_id)
-                            .map(|(_, p)| Arc::clone(&p.writer))
-                            .collect()
-                    } else {
-                        room.peers
-                            .get(&dest)
-                            .filter(|_| dest != peer_id)
-                            .map(|p| vec![Arc::clone(&p.writer)])
-                            .unwrap_or_default()
-                    }
+                let dest = std::mem::replace(&mut payload[1], peer_id);
+                let mut guard = state.lock().unwrap();
+                let active_at = guard.clock.now();
+                let Some(room) = guard.rooms.get_mut(&room_code) else {
+                    break;
                 };
-                for target in targets {
-                    if let Ok(mut w) = target.lock() {
-                        let _ = write_ws_frame(&mut *w, OPCODE_BINARY, &forwarded, None);
+                room.last_activity = active_at;
+                for (&id, peer) in &room.peers {
+                    if id != peer_id && (dest == BROADCAST_PEER || dest == id) {
+                        peer.send(OPCODE_BINARY, &payload);
                     }
                 }
             }
             Ok((OPCODE_PING, payload)) => {
-                if let Ok(mut w) = writer.lock() {
-                    let _ = write_ws_frame(&mut *w, OPCODE_PONG, &payload, None);
-                }
+                let _ = outbox.try_send((OPCODE_PONG, payload));
             }
             Ok((OPCODE_PONG, _)) => {}
-            Ok((OPCODE_CLOSE, _)) => break,
             Ok(_) => break,
             Err(WsError::Io(e))
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
-            {
-                continue;
-            }
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(_) => break,
         }
     }
-
-    // Remove peer and notify remaining peers in the room.
-    let remaining_writers: Vec<Arc<Mutex<TcpStream>>> = {
-        let mut guard = state.lock().unwrap();
-        decrement_ip(&mut guard.ip_counts, &ip_bucket);
-        let mut notify = Vec::new();
-        let mut empty = false;
-        if let Some(room) = guard.rooms.get_mut(&room_code) {
-            room.peers.remove(&peer_id);
-            for p in room.peers.values() {
-                notify.push(Arc::clone(&p.writer));
-            }
-            empty = room.peers.is_empty();
-        }
-        if empty {
-            guard.rooms.remove(&room_code);
-        }
-        notify
-    };
-
-    for target in remaining_writers {
-        if let Ok(mut w) = target.lock() {
-            let _ = write_ws_frame(
-                &mut *w,
-                OPCODE_BINARY,
-                &[CTRL_MAGIC, CTRL_PEER_LEFT, peer_id],
-                None,
-            );
-        }
-    }
+    state.lock().unwrap().remove_peer(&room_code, peer_id);
 }
 
 #[cfg(test)]

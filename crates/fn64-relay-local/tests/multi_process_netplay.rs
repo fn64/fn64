@@ -12,7 +12,7 @@
 //! 4. `DirectLanTransport` behind the same `NetplayTransport` trait + RTT ping
 //!    + spectator boot-from-start replay chunks.
 //! 5. Multi-room memory-bound soak enforcing `max_rooms`, `max_peers_per_room`,
-//!    `max_conns_per_ip`, room token verification, and idle TTL eviction.
+//!    `max_conns_per_ip`, join key verification, and idle TTL eviction.
 
 use fn64_abi::{
     advance_virtual_time, boot_thread0, configure_tv_type, next_device_deadline,
@@ -24,7 +24,7 @@ use fn64_abi::{
 };
 use fn64_relay_local::{
     DirectLanTransport, FaultProfile, FaultProxy, LocalRelayServer, LockstepNetplaySession,
-    ManualClock, NetplayPolicyInputs, NetplaySessionError, RelayConfig, RelayRole,
+    ManualClock, NetplayPolicyInputs, NetplaySessionError, RelayConfig, RoomEntry,
     TransportError, WsRelayTransport,
 };
 use fn64_render::{RenderBackend, RenderConfig};
@@ -73,6 +73,16 @@ thread_local! {
     static GUEST_FRAMES_DONE: Cell<u64> = const { Cell::new(0) };
 }
 
+fn create(url: &str, private: bool) -> (WsRelayTransport, String) {
+    let host = WsRelayTransport::connect(url, RoomEntry::Create { private }).unwrap();
+    let code = host.credentials().unwrap().code.clone();
+    (host, code)
+}
+
+fn join(url: &str, code: &str, join_key: Option<&str>) -> Result<WsRelayTransport, TransportError> {
+    WsRelayTransport::connect(url, RoomEntry::Join { code, join_key })
+}
+
 fn sample_policy(boot_save: Option<&[u8]>) -> NetplayPolicyInputs {
     NetplayPolicyInputs {
         rdp_retirement_policy: "raw-dpc-deterministic-v1".to_owned(),
@@ -117,8 +127,8 @@ fn hex_str(bytes: &[u8]) -> String {
 struct WorkerSpec {
     role: String,
     relay_url: String,
-    room_code: String,
-    token: String,
+    /// The host worker writes `code key` here once the relay issues them.
+    invite_path: PathBuf,
     profile_dir: PathBuf,
     result_path: PathBuf,
     host_boot_save_hex: Option<String>,
@@ -282,6 +292,7 @@ fn multi_process_ws_relay_fault_proxy_lockstep_handoff_save_sync_and_realtime_ga
         FaultProfile {
             base_delay_ms: 2,
             jitter_ms: 3,
+            loss_per_mille: 0,
             drop_connection_after_chunks: None,
             seed: 0x51A7_0001,
         },
@@ -309,8 +320,7 @@ fn multi_process_ws_relay_fault_proxy_lockstep_handoff_save_sync_and_realtime_ga
     let host_spec = WorkerSpec {
         role: "host".to_owned(),
         relay_url: proxy.ws_base_url(),
-        room_code: "A2B3C4".to_owned(),
-        token: "stage5-secret".to_owned(),
+        invite_path: tmp.path().join("invite"),
         profile_dir: host_profile.clone(),
         result_path: host_res_path.clone(),
         host_boot_save_hex: Some(hex_str(&host_save_bytes)),
@@ -318,8 +328,7 @@ fn multi_process_ws_relay_fault_proxy_lockstep_handoff_save_sync_and_realtime_ga
     let guest_spec = WorkerSpec {
         role: "guest".to_owned(),
         relay_url: proxy.ws_base_url(),
-        room_code: "A2B3C4".to_owned(),
-        token: "stage5-secret".to_owned(),
+        invite_path: tmp.path().join("invite"),
         profile_dir: guest_profile.clone(),
         result_path: guest_res_path.clone(),
         host_boot_save_hex: None,
@@ -338,9 +347,6 @@ fn multi_process_ws_relay_fault_proxy_lockstep_handoff_save_sync_and_realtime_ga
         .env("NETPLAY_WORKER_SPEC", &host_spec_path)
         .spawn()
         .expect("spawn host child");
-
-    // Brief stagger so host binds the room before guest joins.
-    std::thread::sleep(Duration::from_millis(60));
 
     let guest_child = Command::new(&exe)
         .args([
@@ -417,14 +423,34 @@ fn multi_process_netplay_worker() {
     let policy = sample_policy(Some(&expected_host_save));
     let config = handshake_config(&policy);
 
-    let (role, peer) = if spec.role == "host" {
-        (RelayRole::Host, NetplayPeer::Host)
+    let (transport, peer) = if spec.role == "host" {
+        let transport =
+            WsRelayTransport::connect(&spec.relay_url, RoomEntry::Create { private: true })
+                .expect("create relay room");
+        let room = transport.credentials().expect("the creator gets credentials");
+        let key = room.join_key.as_deref().expect("a private room has a join key");
+        let partial = spec.invite_path.with_extension("partial");
+        std::fs::write(&partial, format!("{} {key}", room.code)).unwrap();
+        std::fs::rename(&partial, &spec.invite_path).unwrap();
+        (transport, NetplayPeer::Host)
     } else {
-        (RelayRole::Join, NetplayPeer::Guest)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let invite = loop {
+            match std::fs::read_to_string(&spec.invite_path) {
+                Ok(invite) => break invite,
+                Err(_) => assert!(Instant::now() < deadline, "the host never made a room"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (code, key) = invite.split_once(' ').unwrap();
+        let entry = RoomEntry::Join {
+            code,
+            join_key: Some(key),
+        };
+        let transport =
+            WsRelayTransport::connect(&spec.relay_url, entry).expect("join relay room");
+        (transport, NetplayPeer::Guest)
     };
-
-    let transport = WsRelayTransport::connect(&spec.relay_url, &spec.room_code, role, &spec.token)
-        .expect("connect WS relay");
     let (mut session, source) =
         LockstepNetplaySession::new(transport, peer, config, host_save_bytes)
             .expect("create lockstep session");
@@ -599,8 +625,8 @@ fn handshake_rejects_mismatched_simulation_policy_before_frame_zero() {
     let host_cfg = handshake_config(&host_policy);
     let guest_cfg = handshake_config(&guest_policy);
 
-    let host_tx = WsRelayTransport::connect(&url, "C4D5E6", RelayRole::Host, "").unwrap();
-    let guest_tx = WsRelayTransport::connect(&url, "C4D5E6", RelayRole::Join, "").unwrap();
+    let (host_tx, code) = create(&url, false);
+    let guest_tx = join(&url, &code, None).unwrap();
 
     let (mut host, _) =
         LockstepNetplaySession::new(host_tx, NetplayPeer::Host, host_cfg, None).unwrap();
@@ -641,8 +667,8 @@ fn one_bit_state_fault_traps_loudly_and_exports_desync_replay_bundle() {
     let policy = sample_policy(None);
     let cfg = handshake_config(&policy);
 
-    let host_tx = WsRelayTransport::connect(&url, "D6E7F8", RelayRole::Host, "").unwrap();
-    let guest_tx = WsRelayTransport::connect(&url, "D6E7F8", RelayRole::Join, "").unwrap();
+    let (host_tx, code) = create(&url, false);
+    let guest_tx = join(&url, &code, None).unwrap();
 
     let (mut host, _) =
         LockstepNetplaySession::new(host_tx, NetplayPeer::Host, cfg, Some(vec![1, 2, 3, 4]))
@@ -781,6 +807,7 @@ fn multi_room_memory_bound_soak_enforces_caps_tokens_and_idle_ttl() {
         max_conns_per_ip: 12,
         max_msgs_per_sec: 240,
         idle_room_ttl: Duration::from_millis(80),
+        ..RelayConfig::default()
     };
     let clock = ManualClock::new();
     let relay =
@@ -789,18 +816,19 @@ fn multi_room_memory_bound_soak_enforces_caps_tokens_and_idle_ttl() {
     let url = relay.ws_base_url();
 
     // Open 3 rooms (reaches `max_rooms == 3`).
-    let r1 = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Host, "tok1").unwrap();
-    let r2 = WsRelayTransport::connect(&url, "R3A3B4", RelayRole::Host, "tok2").unwrap();
-    let r3 = WsRelayTransport::connect(&url, "R4A3B4", RelayRole::Host, "tok3").unwrap();
+    let (r1, code) = create(&url, true);
+    let key = r1.credentials().unwrap().join_key.clone().unwrap();
+    let (r2, _) = create(&url, true);
+    let (r3, _) = create(&url, false);
     assert_eq!(relay.metrics().active_rooms, 3);
 
-    // 4th room must be rejected loudly (HTTP 503).
-    let over_cap = WsRelayTransport::connect(&url, "R5A3B4", RelayRole::Host, "tok4");
-    assert!(matches!(over_cap, Err(TransportError::Ws(_))));
-
-    // Wrong token on join must be rejected loudly (HTTP 403).
-    let bad_tok = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "wrong");
-    assert!(matches!(bad_tok, Err(TransportError::Ws(_))));
+    // A 4th room must be rejected loudly, and so must a wrong join key.
+    let over_cap = WsRelayTransport::connect(&url, RoomEntry::Create { private: false });
+    assert_eq!(over_cap.err().unwrap().refused_status(), Some(503));
+    for key in [None, Some("wrong")] {
+        let refused = join(&url, &code, key).err().unwrap();
+        assert_eq!(refused.refused_status(), Some(403));
+    }
 
     // A loaded host can spend longer than the TTL on the connects above. Rooms age only by the
     // relay's clock, so that wall time must not evict room 1 before its valid join.
@@ -809,9 +837,9 @@ fn multi_room_memory_bound_soak_enforces_caps_tokens_and_idle_ttl() {
     assert_eq!(relay.metrics().active_rooms, 3);
 
     // Valid join fills room 1 to `max_peers_per_room == 2`; 3rd peer must be rejected.
-    let g1 = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "tok1").unwrap();
-    let over_peers = WsRelayTransport::connect(&url, "R2A3B4", RelayRole::Join, "tok1");
-    assert!(matches!(over_peers, Err(TransportError::Ws(_))));
+    let g1 = join(&url, &code, Some(&key)).unwrap();
+    let over_peers = join(&url, &code, Some(&key)).err().unwrap();
+    assert_eq!(over_peers.refused_status(), Some(409));
 
     // Move past `idle_room_ttl` and force sweep: all idle rooms evicted cleanly.
     clock.advance(Duration::from_millis(120));

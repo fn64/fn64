@@ -87,6 +87,8 @@ pub(super) struct WindowApp {
     next_rom: Option<std::path::PathBuf>,
     #[cfg(not(fn64_game_linked))]
     native: Option<NativeBuild>,
+    /// Handed to the drawer when the window opens.
+    room: Option<fn64_net::room::RoomLinkClient>,
 }
 
 /// The running ROM's native build, as the drawer reports and drives it.
@@ -99,7 +101,12 @@ struct NativeBuild {
 }
 
 impl WindowApp {
-    pub(super) fn new(session: EmuSession, ready: ReadyInfo, settings: bool) -> Self {
+    pub(super) fn new(
+        session: EmuSession,
+        ready: ReadyInfo,
+        settings: bool,
+        room: Option<fn64_net::room::RoomLinkClient>,
+    ) -> Self {
         let sent_video = video_key(&ready.video);
         let display_pacer =
             crate::timing::HostDisplayPacer::new(ready.video.effective_frame_rate().presentation());
@@ -162,6 +169,7 @@ impl WindowApp {
             next_rom: None,
             #[cfg(not(fn64_game_linked))]
             native: None,
+            room,
         }
     }
 
@@ -705,7 +713,10 @@ impl WindowApp {
             window.request_redraw();
         }
         for command in commands {
-            self.apply_couch_command(event_loop, command);
+            let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+            if !dock.is_some_and(|dock| dock.send_to_room(&command)) {
+                self.apply_couch_command(event_loop, command);
+            }
         }
     }
 
@@ -752,16 +763,17 @@ impl WindowApp {
     fn apply_couch_command(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
         match command {
             CouchCommand::RomDropped(path) => {
+                let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+                if dock.is_some_and(|dock| dock.in_room()) {
+                    self.couch_note("Leave the match to switch games.");
+                    self.request_redraw_if_visible();
+                    return;
+                }
                 #[cfg(not(fn64_game_linked))]
                 self.switch_rom(event_loop, path);
                 #[cfg(fn64_game_linked)]
                 let _ = (event_loop, path);
                 return;
-            }
-            CouchCommand::SendChat(text) => {
-                if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
-                    dock.chat(text);
-                }
             }
             CouchCommand::SetDrawerOpen(_) => self.invalidate_present_cache(),
             CouchCommand::SetResolution(resolution) => {
@@ -801,11 +813,16 @@ impl WindowApp {
             CouchCommand::SetVsync(_) => {
                 self.couch_note("V-Sync stays on in this build.");
             }
-            CouchCommand::CopyRoomLink
-            | CouchCommand::InvitePort { .. }
-            | CouchCommand::HostOnline { .. }
-            | CouchCommand::JoinRoom { .. } => {
-                self.couch_note("Online rooms are not available yet.");
+            CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => {
+                let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+                let text = match dock.and_then(|dock| dock.invite()) {
+                    Some(link) => match crate::clipboard::copy(&link) {
+                        Ok(()) => "Room link copied.".to_owned(),
+                        Err(error) => format!("Cannot copy the room link: {error}"),
+                    },
+                    None => "Start from the home screen to play online.".to_owned(),
+                };
+                self.couch_note(&text);
             }
             CouchCommand::AddTexturePackDialog
             | CouchCommand::TexturePackDropped(_)
@@ -835,7 +852,16 @@ impl WindowApp {
             | CouchCommand::PathDropped(_)
             | CouchCommand::CompileNative { .. }
             | CouchCommand::CompileAllNative
-            | CouchCommand::Play { .. } => return,
+            | CouchCommand::Play { .. }
+            | CouchCommand::HostOnline { .. }
+            | CouchCommand::JoinRoom { .. }
+            | CouchCommand::LeaveRoom
+            | CouchCommand::SetPlayerName(_)
+            | CouchCommand::StartMatch
+            | CouchCommand::EndMatch
+            | CouchCommand::RequestSeat { .. }
+            | CouchCommand::AssignSeat { .. }
+            | CouchCommand::SendChat(_) => return,
         }
         self.request_redraw_if_visible();
     }
@@ -989,7 +1015,7 @@ impl WindowApp {
                     }
                 }
                 if docked {
-                    px.set_dock(CouchDock::new());
+                    px.set_dock(CouchDock::new(self.room.take()));
                 }
                 self.presenter = Some(px);
                 self.frame_presenter = Some(frame_presenter);
@@ -1306,6 +1332,11 @@ impl WindowApp {
     fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if event_loop.exiting() {
             return;
+        }
+        // Chat and notices must show even while the game waits for a player.
+        let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+        if dock.is_some_and(CouchDock::take_room_change) {
+            self.request_redraw_if_visible();
         }
         self.gamepads.poll();
         let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));

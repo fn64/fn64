@@ -2004,6 +2004,7 @@ impl Default for MusicMixerState {
 #[derive(Debug)]
 struct AudioPresentationControlsInner {
     volume_bits: std::sync::atomic::AtomicU32,
+    stall_gain_bits: std::sync::atomic::AtomicU32,
     music_volume_bits: std::sync::atomic::AtomicU32,
     sfx_volume_bits: std::sync::atomic::AtomicU32,
     muted: AtomicBool,
@@ -2081,6 +2082,7 @@ impl AudioPresentationControls {
         Self {
             inner: Arc::new(AudioPresentationControlsInner {
                 volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                stall_gain_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 music_volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 sfx_volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 muted: AtomicBool::new(false),
@@ -2115,6 +2117,18 @@ impl AudioPresentationControls {
         self.inner
             .volume_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Extra gain (`0.0..=1.0`) while a netplay game waits for a remote player.
+    /// Separate from the volume, which the player's settings own.
+    pub fn stall_gain(&self) -> f32 {
+        f32::from_bits(self.inner.stall_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_stall_gain(&self, gain: f32) {
+        self.inner
+            .stall_gain_bits
+            .store(gain.to_bits(), Ordering::Relaxed);
     }
 
     /// Host-presentation volume (`0.0..=1.0`) for active custom audio pack
@@ -2339,7 +2353,7 @@ impl AudioPresentationControls {
         let target_master = if effectively_muted {
             0.0
         } else {
-            self.volume()
+            self.volume() * self.stall_gain()
         };
         let target_sfx = self.sfx_volume();
         let target_music_vol = self.music_volume();
@@ -5909,6 +5923,15 @@ mod tests {
             assert!((steady[1] + 0.2).abs() < 1e-6);
             assert_eq!(steady[2], 0.0);
             assert!((steady[3] - 0.5).abs() < 1e-6);
+
+            // A netplay stall silences the output and leaves the volume alone.
+            controls.set_stall_gain(0.0);
+            controls.process_buffer_in_place(&mut [0.5_f32; 4]);
+            let mut stalled = [0.5_f32, -0.5];
+            controls.process_buffer_in_place(&mut stalled);
+            assert_eq!(stalled, [0.0, 0.0]);
+            assert!((controls.volume() - 0.5).abs() < 1e-6);
+            controls.set_stall_gain(1.0);
 
             // Opt-in soft compression bends peaks above 0.85 while leaving <= 0.85 linear.
             controls.set_volume(1.0);

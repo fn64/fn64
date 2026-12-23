@@ -9,7 +9,7 @@ use fn64_abi::{
 };
 use fn64_boot_harness::CartridgeSaveChip;
 pub use fn64_net::{hex, parse_hex};
-use fn64_net::{SaveTypeMode, SemanticIdentity};
+use fn64_net::{AudioWaitFade, SaveTypeMode, SemanticIdentity};
 use fn64_runtime::multiplayer::transport::{
     LoopbackUdpTransport, UdpRetryPolicy, UdpTransportError, UdpTransportEvent, UdpTransportStats,
 };
@@ -245,6 +245,10 @@ impl NetplayConfig {
         self.role
     }
 
+    pub fn session(&self) -> &[u8; 16] {
+        self.session.as_bytes()
+    }
+
     pub fn local_ports(self) -> ControllerPortSet {
         self.ownership.ports(self.role)
     }
@@ -429,6 +433,31 @@ pub fn save_type_mode(chip: CartridgeSaveChip) -> SaveTypeMode {
         CartridgeSaveChip::Eeprom16k => SaveTypeMode::Eeprom16k,
         CartridgeSaveChip::SramBanked => SaveTypeMode::SramBanked,
         CartridgeSaveChip::FlashRam => SaveTypeMode::FlashRam,
+    }
+}
+
+/// Presentation gain while the game waits for another player's input. Short
+/// waits are ordinary jitter that the audio buffer already hides.
+#[derive(Default)]
+pub struct StallFade {
+    stalled_since: Option<Instant>,
+    fade: AudioWaitFade,
+}
+
+impl StallFade {
+    const PATIENCE: Duration = Duration::from_millis(100);
+
+    /// Returns the gain, `0.0..=1.0`, for this instant.
+    pub fn update(&mut self, stalled: bool, now: Instant) -> f32 {
+        let since = if stalled {
+            Some(*self.stalled_since.get_or_insert(now))
+        } else {
+            self.stalled_since = None;
+            None
+        };
+        let waiting =
+            since.is_some_and(|since| now.saturating_duration_since(since) >= Self::PATIENCE);
+        self.fade.update(waiting, now)
     }
 }
 
@@ -1215,6 +1244,29 @@ mod tests {
         assert_eq!(offer.runtime_build, *identity.fingerprint().as_bytes());
         assert_eq!((offer.rom_sha256, offer.tv_type), ([3; 32], TvType::Pal));
         assert_eq!(offer.simulation_policy, identity.simulation_settings);
+    }
+
+    #[test]
+    fn audio_fades_only_after_a_stall_of_100_ms_and_returns_smoothly() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut fade = StallFade::default();
+        for ms in (0..100).step_by(5) {
+            assert_eq!(fade.update(true, at(ms)), 1.0, "{ms} ms");
+        }
+        // Another short wait starts its own 100 ms.
+        assert_eq!(fade.update(false, at(100)), 1.0);
+        for ms in [105, 150, 200] {
+            assert_eq!(fade.update(true, at(ms)), 1.0, "{ms} ms");
+        }
+        assert_eq!(fade.update(true, at(205)), 1.0);
+        let fading = fade.update(true, at(225));
+        assert!((0.0..1.0).contains(&fading) && fading > 0.0, "{fading}");
+        assert_eq!(fade.update(true, at(300)), 0.0);
+        assert_eq!(fade.update(false, at(301)), 0.0);
+        let returning = fade.update(false, at(315));
+        assert!(returning > 0.0 && returning < 1.0, "{returning}");
+        assert_eq!(fade.update(false, at(400)), 1.0);
     }
 
     #[test]

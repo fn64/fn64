@@ -1,0 +1,39 @@
+//! Four-seat rooms: membership, chat and matches over the relay.
+//!
+//! ```text
+//! game runner ── FN64NP01/UDP ──┐
+//!   Couch Drawer ─ RoomLink/TCP ─ app: RoomClient ── relay ── other apps
+//! ```
+//!
+//! Each member's app owns the relay connection, so a runner can crash without
+//! taking the room or its chat along. [`RoomService`] holds every rule and
+//! does no I/O; [`RoomClient`] runs it against the relay, one runner process
+//! at a time, and publishes a [`RoomView`].
+//!
+//! No message can carry a ROM, a patch, generated code or an asset. The only
+//! bulk payload is a [`BootSave`], whose length must be a cartridge save or
+//! Controller Pak size.
+
+mod client;
+mod invite;
+mod link;
+mod lockstep;
+mod message;
+mod runner;
+mod service;
+mod view;
+
+pub use client::{GameHost, RoomClient, RoomConfig, RoomTarget};
+pub use invite::Invite;
+pub use link::RoomLinkClient;
+pub use lockstep::{Lockstep, StateReport};
+pub use message::{
+    BootSave, CHAT_CHAR_LIMIT, ChatText, ControlMessage, GameRef, GameTitle, GoneReason, Hex,
+    MAX_CONTROL_BYTES, MatchFrame, MatchId, MatchPlan, MatchPlayer, MemberId, MemberName,
+    MessageError, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage, SaveKind, Seat,
+};
+pub use runner::RunnerSpec;
+pub use service::{Output, RoomCommand, RoomService, RunnerExit};
+pub use view::{
+    ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView, StartBlock,
+};

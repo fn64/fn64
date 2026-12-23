@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Netplay session identity (semantic build fingerprint v2), all-peer admission, and the loopback bridge between two-party game runners."
+description = "Netplay session identity, all-peer admission, four-seat rooms over the relay, and the bridges between the room and two-party game runners."
 
 [[bin]]
 name = "fn64-net-bridge"
@@ -12,6 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+fn64-relay-local = { path = "../fn64-relay-local" }
 fn64-runtime = { path = "../fn64-runtime" }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

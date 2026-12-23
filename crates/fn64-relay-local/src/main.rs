@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use fn64_relay_local::{
-    LocalRelayServer, RelayConfig, DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_MSGS_PER_SEC,
+    LocalRelayServer, RelayConfig, DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_FAILED_JOINS, DEFAULT_MAX_MSGS_PER_SEC,
     DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PEERS_PER_ROOM, DEFAULT_MAX_ROOMS,
 };
 use std::net::SocketAddr;
@@ -29,6 +29,13 @@ struct Cli {
     max_msgs_per_sec: u32,
     #[arg(long, default_value_t = 600)]
     idle_ttl_secs: u64,
+    /// Failed joins from one IP within ten minutes before it is refused.
+    #[arg(long, default_value_t = DEFAULT_MAX_FAILED_JOINS)]
+    max_failed_joins: u32,
+    /// Read client addresses from X-Forwarded-For. Use only behind a proxy
+    /// that sets it.
+    #[arg(long)]
+    trust_forwarded_for: bool,
 }
 
 fn main() {
@@ -40,6 +47,8 @@ fn main() {
         max_conns_per_ip: cli.max_conns_per_ip,
         max_msgs_per_sec: cli.max_msgs_per_sec,
         idle_room_ttl: Duration::from_secs(cli.idle_ttl_secs),
+        max_failed_joins: cli.max_failed_joins,
+        trust_forwarded_for: cli.trust_forwarded_for,
     };
     let server = match LocalRelayServer::bind(cli.bind, cfg) {
         Ok(s) => s,

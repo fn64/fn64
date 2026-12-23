@@ -52,6 +52,21 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     out
 }
 
+/// `args` without `option` and its value, in either spelling.
+pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
+    let joined = format!("{option}=");
+    let mut kept = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == option {
+            args.next();
+        } else if !arg.to_str().is_some_and(|arg| arg.starts_with(&joined)) {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
+
 /// Replace the current process image with a fresh invocation of the current
 /// executable (optionally supplying `--rom <path>`). See [`exec`].
 pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
@@ -127,6 +142,15 @@ mod tests {
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn an_option_is_removed_in_both_spellings() {
+        let args = os(&["--a", "1", "--b=2", "--bc", "--b", "3", "c"]);
+        assert_eq!(
+            without_option(&args, "--b"),
+            os(&["--a", "1", "--bc", "c"])
+        );
     }
 
     #[test]

@@ -1,30 +1,43 @@
 //! Deterministic fault-injecting TCP/WebSocket proxy for netplay tests.
 //!
 //! Sits transparently between clients and `LocalRelayServer` (or Direct LAN peers)
-//! to inject realistic latency, jitter, packet reorder, and mid-session drops.
+//! to inject realistic latency, jitter, loss stalls, and mid-session drops.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FaultProfile {
+    /// One-way delay in each direction.
     pub base_delay_ms: u64,
+    /// Extra one-way delay, uniform in `0..=jitter_ms`.
     pub jitter_ms: u64,
+    /// Chunks per thousand that are "lost". TCP never drops bytes, so a loss
+    /// appears as the retransmission it causes: this chunk, and everything
+    /// queued behind it, arrives one round trip late.
+    pub loss_per_mille: u64,
     /// When `Some(n)`, sever the proxied connection after forwarding `n` chunks.
     pub drop_connection_after_chunks: Option<u64>,
-    /// Deterministic PRNG seed for jitter calculation.
+    /// Deterministic PRNG seed for jitter and loss.
     pub seed: u64,
 }
 
 pub struct FaultProxy {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    forwarded_chunks: Arc<AtomicU64>,
+    counters: Arc<Counters>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Counters {
+    forwarded_chunks: AtomicU64,
+    lost_chunks: AtomicU64,
 }
 
 impl FaultProxy {
@@ -33,10 +46,10 @@ impl FaultProxy {
         listener.set_nonblocking(true)?;
         let listen_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let forwarded_chunks = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(Counters::default());
 
         let stop_bg = Arc::clone(&stop);
-        let counter_bg = Arc::clone(&forwarded_chunks);
+        let counters_bg = Arc::clone(&counters);
         let thread = thread::Builder::new()
             .name("fn64-fault-proxy".to_owned())
             .spawn(move || {
@@ -45,31 +58,7 @@ impl FaultProxy {
                     match listener.accept() {
                         Ok((client, _)) => {
                             conn_id += 1;
-                            let Ok(server) = TcpStream::connect(upstream) else {
-                                continue;
-                            };
-                            let _ = client.set_nodelay(true);
-                            let _ = server.set_nodelay(true);
-                            let _ = client.set_nonblocking(false);
-                            let _ = server.set_nonblocking(false);
-
-                            let Ok(c_tx) = client.try_clone() else {
-                                continue;
-                            };
-                            let Ok(s_tx) = server.try_clone() else {
-                                continue;
-                            };
-                            let stop_a = Arc::clone(&stop_bg);
-                            let stop_b = Arc::clone(&stop_bg);
-                            let cnt_a = Arc::clone(&counter_bg);
-                            let cnt_b = Arc::clone(&counter_bg);
-
-                            let _ = thread::spawn(move || {
-                                pump_stream(client, s_tx, profile, conn_id * 2, stop_a, cnt_a);
-                            });
-                            let _ = thread::spawn(move || {
-                                pump_stream(server, c_tx, profile, conn_id * 2 + 1, stop_b, cnt_b);
-                            });
+                            let _ = proxy(client, upstream, profile, conn_id, &stop_bg, &counters_bg);
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -82,7 +71,7 @@ impl FaultProxy {
         Ok(Self {
             listen_addr,
             stop,
-            forwarded_chunks,
+            counters,
             thread: Some(thread),
         })
     }
@@ -96,7 +85,11 @@ impl FaultProxy {
     }
 
     pub fn forwarded_chunks(&self) -> u64 {
-        self.forwarded_chunks.load(Ordering::Relaxed)
+        self.counters.forwarded_chunks.load(Ordering::Relaxed)
+    }
+
+    pub fn lost_chunks(&self) -> u64 {
+        self.counters.lost_chunks.load(Ordering::Relaxed)
     }
 }
 
@@ -109,51 +102,88 @@ impl Drop for FaultProxy {
     }
 }
 
+fn proxy(
+    client: TcpStream,
+    upstream: SocketAddr,
+    profile: FaultProfile,
+    conn_id: u64,
+    stop: &Arc<AtomicBool>,
+    counters: &Arc<Counters>,
+) -> io::Result<()> {
+    let server = TcpStream::connect(upstream)?;
+    for socket in [&client, &server] {
+        socket.set_nodelay(true)?;
+        socket.set_nonblocking(false)?;
+    }
+    let directions = [
+        (client.try_clone()?, server.try_clone()?),
+        (server, client),
+    ];
+    for (salt, (src, dst)) in (conn_id * 2..).zip(directions) {
+        let (stop, counters) = (Arc::clone(stop), Arc::clone(counters));
+        thread::spawn(move || pump_stream(src, dst, profile, salt, &stop, &counters));
+    }
+    Ok(())
+}
+
+/// Forward each chunk once its own delay has passed. Reading never waits for
+/// an earlier chunk, so latency does not limit throughput.
 fn pump_stream(
     mut src: TcpStream,
-    mut dst: TcpStream,
+    dst: TcpStream,
     profile: FaultProfile,
     stream_salt: u64,
-    stop: Arc<AtomicBool>,
-    counter: Arc<AtomicU64>,
+    stop: &AtomicBool,
+    counters: &Counters,
 ) {
     let _ = src.set_read_timeout(Some(Duration::from_millis(100)));
+    let (queue, queued) = channel();
+    let writer = thread::spawn(move || write_delayed(dst, queued));
     let mut buf = [0u8; 4096];
     let mut prng = profile.seed ^ stream_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut random = move |bound: u64| {
+        prng = prng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (prng >> 32) % bound
+    };
+    let mut release = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
         match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Some(limit) = profile.drop_connection_after_chunks {
-                    if seq > limit {
-                        let _ = dst.shutdown(std::net::Shutdown::Both);
-                        let _ = src.shutdown(std::net::Shutdown::Both);
-                        break;
-                    }
-                }
-                if profile.base_delay_ms > 0 || profile.jitter_ms > 0 {
-                    prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let jitter = if profile.jitter_ms > 0 {
-                        (prng >> 32) % (profile.jitter_ms + 1)
-                    } else {
-                        0
-                    };
-                    let delay = profile.base_delay_ms + jitter;
-                    if delay > 0 {
-                        thread::sleep(Duration::from_millis(delay));
-                    }
-                }
-                if dst.write_all(&buf[..n]).is_err() {
+                let seq = counters.forwarded_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                if profile
+                    .drop_connection_after_chunks
+                    .is_some_and(|limit| seq > limit)
+                {
+                    let _ = src.shutdown(std::net::Shutdown::Both);
                     break;
                 }
-                let _ = dst.flush();
+                let mut delay = profile.base_delay_ms + random(profile.jitter_ms + 1);
+                if random(1000) < profile.loss_per_mille {
+                    counters.lost_chunks.fetch_add(1, Ordering::Relaxed);
+                    delay += 2 * profile.base_delay_ms;
+                }
+                release = release.max(Instant::now() + Duration::from_millis(delay));
+                if queue.send((release, buf[..n].to_vec())).is_err() {
+                    break;
+                }
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                continue;
-            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(_) => break,
+        }
+    }
+    drop(queue);
+    let _ = writer.join();
+}
+
+fn write_delayed(mut dst: TcpStream, queued: Receiver<(Instant, Vec<u8>)>) {
+    for (release, bytes) in queued {
+        thread::sleep(release.saturating_duration_since(Instant::now()));
+        if dst.write_all(&bytes).is_err() {
+            break;
         }
     }
     let _ = dst.shutdown(std::net::Shutdown::Write);

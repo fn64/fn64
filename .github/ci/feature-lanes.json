@@ -695,7 +695,9 @@
             "-p",
             "fn64-rom-intake",
             "-p",
-            "fn64-relay-local"
+            "fn64-relay-local",
+            "-p",
+            "fn64-net"
           ]
         }
       ],

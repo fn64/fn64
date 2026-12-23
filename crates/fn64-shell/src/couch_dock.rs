@@ -3,28 +3,28 @@
 //! that presents the game boxes the frame and paints the drawer alike.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
-    GameAspect, GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, SaveStates,
+    GameAspect, GameSnapshot, InternalResolution, NativeStatus, PortOccupant, SaveStates,
     SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter, ViewportRect,
     VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
+use crate::room_ui::{room_command, RoomScreen};
 use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
 use crate::save_states::{age, BoardAvailability, Notice, SaveStateBoard};
 use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
 
-const CHAT_HISTORY: usize = 100;
+const NOTE_HISTORY: usize = 20;
 const TOAST_TIME: Duration = Duration::from_secs(2);
 /// Failures say why, so they stay long enough to read.
 const FAILED_TOAST_TIME: Duration = Duration::from_secs(5);
 const FPS_WINDOW: Duration = Duration::from_secs(1);
-/// Stands in for an online room so the chat composer is usable; no drawer
-/// view prints the code.
-const LOCAL_ROOM: &str = "local";
 
 /// Host facts the drawer shows that the dock does not own.
 pub struct DockHost<'a> {
@@ -37,16 +37,16 @@ pub struct DockHost<'a> {
     pub state_slot: StateSlot,
 }
 
-struct Line {
-    author: &'static str,
-    text: String,
-}
 
 pub struct CouchDock {
     ui: CouchUi,
     prepared: Option<PreparedOverlayPaint>,
     suspended: bool,
-    chat: Vec<Line>,
+    /// The app that launched this game for a room's match.
+    room: Option<RoomLinkClient>,
+    shown: Option<Arc<RoomView>>,
+    /// This game's own messages, listed after the room's.
+    notes: Vec<String>,
     muted: bool,
     deafened: bool,
     frames: u32,
@@ -57,12 +57,14 @@ pub struct CouchDock {
 }
 
 impl CouchDock {
-    pub fn new() -> Self {
-        let mut dock = Self {
+    pub fn new(room: Option<RoomLinkClient>) -> Self {
+        Self {
             ui: CouchUi::new(),
             prepared: None,
             suspended: false,
-            chat: Vec::new(),
+            room,
+            shown: None,
+            notes: Vec::new(),
             muted: false,
             deafened: false,
             frames: 0,
@@ -70,9 +72,48 @@ impl CouchDock {
             fps: None,
             toast: None,
             preview: PreviewSampler::default(),
+        }
+    }
+
+    pub fn in_room(&self) -> bool {
+        self.room.is_some()
+    }
+
+    /// Whether the room looks different since the last call.
+    pub fn take_room_change(&mut self) -> bool {
+        let Some(room) = &self.room else {
+            return false;
         };
-        dock.note("Chat is local to this screen: online rooms are not available yet.");
-        dock
+        let latest = room.view();
+        let same = match (&latest, &self.shown) {
+            (Some(latest), Some(shown)) => Arc::ptr_eq(latest, shown),
+            (latest, shown) => latest.is_none() && shown.is_none(),
+        };
+        self.shown = latest;
+        let lost = !room.is_connected();
+        if lost {
+            self.room = None;
+            self.shown = None;
+            self.note("The fn64 window that runs this room has closed.");
+        }
+        lost || !same
+    }
+
+    /// The link others can join with.
+    pub fn invite(&self) -> Option<String> {
+        self.shown.as_ref().map(|view| view.invite.clone())
+    }
+
+    /// Pass a command on when it is the room's to handle.
+    pub fn send_to_room(&mut self, command: &CouchCommand) -> bool {
+        let (Some(room), Some(command)) = (&self.room, room_command(command)) else {
+            return false;
+        };
+        if let Err(error) = room.send(&command) {
+            let text = format!("The room did not get that: {error}");
+            self.note(&text);
+        }
+        true
     }
 
     /// Route a window event. `true` means the game and shell must not see it.
@@ -128,21 +169,13 @@ impl CouchDock {
             .then(|| compute_game_viewport_rect(surface, true, shape == FrameShape::Original))
     }
 
-    pub fn chat(&mut self, text: String) {
-        self.push("You", text);
-    }
-
     /// Report something the drawer cannot do, where the player will see it.
     pub fn note(&mut self, text: &str) {
         println!("[fn64-shell] couch: {text}");
-        self.push("fn64", text.to_owned());
-    }
-
-    fn push(&mut self, author: &'static str, text: String) {
-        if self.chat.len() == CHAT_HISTORY {
-            self.chat.remove(0);
+        if self.notes.len() == NOTE_HISTORY {
+            self.notes.remove(0);
         }
-        self.chat.push(Line { author, text });
+        self.notes.push(text.to_owned());
     }
 
     /// Count one freshly presented guest frame.
@@ -171,16 +204,16 @@ impl CouchDock {
             self.prepared = None;
             return (Vec::new(), false);
         }
-        let chat: Vec<ChatLine<'_>> = self
-            .chat
-            .iter()
-            .map(|line| ChatLine {
-                author: line.author,
-                text: &line.text,
-            })
-            .collect();
+        let screen = self
+            .shown
+            .as_ref()
+            .filter(|view| view.status == RoomStatus::Open)
+            .map(|view| RoomScreen::new(Arc::clone(view)));
+        let members = screen.as_ref().map(RoomScreen::members).unwrap_or_default();
+        let mut chat = screen.as_ref().map(RoomScreen::chat).unwrap_or_default();
+        chat.extend(self.notes.iter().map(|text| ChatLine { author: "", text }));
         let names = ["You", "Player 2", "Player 3", "Player 4"];
-        let ports = std::array::from_fn(|port| {
+        let local = std::array::from_fn(|port| {
             if host.port_mask & (1 << port) == 0 {
                 CouchPort::default()
             } else {
@@ -264,8 +297,8 @@ impl CouchDock {
                 text: &notice.text,
                 failed: notice.failed,
             }),
-            ports,
-            room: Some(RoomInfo { code: LOCAL_ROOM }),
+            ports: screen.as_ref().map_or(local, RoomScreen::ports),
+            room: screen.as_ref().map(|screen| screen.info(&members)),
             chat: &chat,
             muted: self.muted,
             deafened: self.deafened,
@@ -360,7 +393,7 @@ mod tests {
 
     #[test]
     fn open_drawer_boxes_the_game_left_of_it_and_suspension_releases_it() {
-        let mut dock = CouchDock::new();
+        let mut dock = CouchDock::new(None);
         let area = dock
             .game_area((1920, 1080), FrameShape::Original)
             .expect("the drawer starts open");
@@ -370,6 +403,44 @@ mod tests {
         );
         dock.set_suspended(true);
         assert_eq!(dock.game_area((1920, 1080), FrameShape::Original), None);
+    }
+
+    #[test]
+    fn the_drawer_follows_the_room_and_sends_it_the_players_commands() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let link = RoomLinkClient::connect(address, &[1; 16], || {}).unwrap();
+        let (mut app, _) = listener.accept().unwrap();
+        let mut dock = CouchDock::new(Some(link));
+        assert_eq!(dock.invite(), None);
+
+        let view = crate::room_ui::tests::sample_view();
+        let mut line = serde_json::to_vec(&view).unwrap();
+        line.push(b'\n');
+        app.write_all(&line).unwrap();
+        let until_changed = |dock: &mut CouchDock| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !dock.take_room_change() {
+                assert!(Instant::now() < deadline, "the room never changed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until_changed(&mut dock);
+        assert!(!dock.take_room_change());
+        assert_eq!(dock.invite(), Some(view.invite));
+
+        assert!(dock.send_to_room(&CouchCommand::SendChat("gg".into())));
+        assert!(!dock.send_to_room(&CouchCommand::SetVsync(true)));
+        let mut lines = BufReader::new(app.try_clone().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "01".repeat(16));
+        assert_eq!(lines.next().unwrap().unwrap(), r#"{"chat":"gg"}"#);
+
+        drop(lines);
+        app.shutdown(std::net::Shutdown::Both).unwrap();
+        until_changed(&mut dock);
+        assert!(!dock.in_room());
+        assert!(!dock.send_to_room(&CouchCommand::SendChat("gg".into())));
     }
 
     #[test]
@@ -387,7 +458,7 @@ mod tests {
 
     #[test]
     fn closed_drawer_does_zero_preview_work_and_open_saves_tab_caps_at_2_hz() {
-        let mut dock = CouchDock::new();
+        let mut dock = CouchDock::new(None);
         let frame = vec![0x90; 4 * 4 * 4];
         let start = Instant::now();
         let mut capture_calls = 0u64;
@@ -492,7 +563,7 @@ mod tests {
         let board = SaveStateBoard::default();
         board.set_test_snapshot(snapshot);
 
-        let mut dock = CouchDock::new();
+        let mut dock = CouchDock::new(None);
         dock.select_drawer_tab(DrawerTab::Saves);
         let live_thumb = synthetic_scene_thumb(95);
         dock.sample_preview(Instant::now(), 1, || {
