@@ -74,6 +74,7 @@ class Landing(unittest.TestCase):
         guard = Path(receipt.GUARD_FILE)
         guard.parent.mkdir(parents=True)
         guard.write_text(json.dumps(spec))
+        Path(".github/ci/runtime-screen.json").write_text('{"enforce":true}')
         self.git("add", "scripts", "tools", ".github")
         self.base = self.change("README.md")
         self.git("switch", "-qc", "lane")
@@ -115,6 +116,12 @@ class Landing(unittest.TestCase):
         self.assertEqual(self.train_resolve.call_args.args[0]["sha"], uncovered)
         self.assertEqual(self.train_resolve.call_args.args[1], "ejected")
 
+    def test_train_loads_main_verifier(self):
+        head = self.change("scripts/runtime_main.py", "def covered_prefix(train, base, tips, good, *rest): return good")
+        self.train([head])
+        self.train_push.assert_not_called()
+        self.assertEqual(self.train_resolve.call_args.args[1], "ejected")
+
     def test_train_rechecks_rewritten_tip_before_push(self):
         train = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"](self.root)
         tip = self.change("runtime")
@@ -136,7 +143,12 @@ class Landing(unittest.TestCase):
         cls = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"]
         train = cls(self.root)
         train.fetch_main = Mock(return_value=self.git("rev-parse", "main"))
-        train.gated = Mock(return_value=True)
+
+        def gated(tip, receipts=True):
+            train.checkout(tip)
+            return True
+
+        train.gated = Mock(side_effect=gated)
         train.push = Mock(return_value=True)
         train.record_landed = Mock()
         train.resolve = Mock()
@@ -294,14 +306,14 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         head = self.change("runtime")
         scratch = receipt.HOME / "screen-build"
         with patch.object(screen, "ROOT", self.root):
-            launch = subprocess.check_output
+            launch = subprocess.Popen
 
             def probe(cmd, **kwargs):
                 self.assertTrue(any(os.path.samefile(fd, receipt.HOME / "build-owner.lock")
                                     for fd in kwargs.get("pass_fds", ())))
                 return launch(cmd, **kwargs)
 
-            with patch.object(subprocess, "check_output", probe):
+            with patch.object(subprocess, "Popen", probe):
                 first = screen.build(head, receipt.HOME / "first")
             scratch.mkdir(mode=0o700)
             (scratch / "old").write_text("unverified")

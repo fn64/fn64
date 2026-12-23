@@ -1363,6 +1363,10 @@ sample memory before a PI transfer filled it.
 
 ## Execution regression screen
 
+The [landing switch](CI.md#runtime-replay-receipts) starts off. The
+manual screen below works in either position. Before the runner lands,
+use the [isolated benchmark origin](CI.md#first-adoption-only).
+
 Run `python3 scripts/runtime_scope.py --base origin/main --head HEAD` to
 count commits that can change execution. This check is independent of the
 Cargo scope in `scripts/pipeline-affected.py`. The three existing root
@@ -1391,14 +1395,15 @@ git show refs/remotes/origin/main:scripts/runtime_screen.py | python3 -I -S - --
 Only fetched main's runner executes, in a fresh private detached worktree
 with isolated Python and the standard library first. A signed change to
 the runner is screened by the old version and takes effect after landing.
-The issuer requires an unmodified main checkout. The receipt and cache
+The issuer requires an unmodified main checkout and checks that every
+Python module loaded from it is on the protected list. The receipt and cache
 bind the Git modes and object IDs of all protected paths on that main.
 The command serializes foreground screens, builds uncached binaries through
 probe-at-main and cargo-slot, and uses nightly's whole authorized census
 index. The 341 distinct raw keys and the SHA-256 of the exact index file
 are pinned. Changes to the index, runner, scorer, policy or criteria
 require a [signed CoS decision](CI.md#runner-approvals) before screening.
-Guard edits can be measured before review. Landing a guard edit still
+Guard edits can be measured before review. With enforcement on, landing a guard edit still
 requires the decision, even with a passing receipt. Short runs use the
 paired Stage D probe's driven role for 1,500 fields. Add `--benchmark`
 to measure 600 independently first. Both arms observe controller reads
@@ -1472,7 +1477,11 @@ The train can land a covered prefix after checking
 that prefix's own gate. A different combination of runtime changes needs
 a screen of that combination.
 
-Normal exit removes the temporary worktrees. After a hard kill, inspect
+To stop a screen, send SIGINT or SIGTERM to the launcher. Wait for it
+to stop the build or replays and remove both temporary worktrees. The
+active run records `stopped.json`. A stopped screen leaves no receipt
+and appends a stopped attempt to the failure history. Benchmarks never
+write receipt history. After a hard kill, inspect
 `git worktree list` for a private `runner-*` or run's `survivor` directory.
 Confirm the screen and its children have exited and check for local edits
 before removing only that worktree with `git worktree remove`. Keep the

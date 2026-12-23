@@ -258,7 +258,15 @@ Nested runs are a pass-through, so `land.sh` -> `local-gate.sh` is one run with 
 
 ## Runtime replay receipts
 
-Before spending a Cargo gate, `scripts/land.sh` checks the exact commit
+Enforcement starts **off**. Preflight and the train read `enforce` from
+fetched main's `.github/ci/runtime-screen.json`. The lane cannot change
+the rule for its own landing. While off, ordinary changes and replay
+tooling need no runtime receipt or approval. Changing the switch, the
+three verification modules (`runtime_main.py`, `runtime_receipt.py`,
+`runtime_scope.py`) or the marked landing calls still needs a signed
+decision. Manual screens remain available with their usual checks.
+
+With enforcement on, before spending a Cargo gate, `scripts/land.sh` checks the exact commit
 after any Allow-Revert amendment against the fetched main. The procedure
 and path rules are in [FAST-LOOP](FAST-LOOP.md#execution-regression-screen).
 A complete passing screen covers one linear reviewed window. UI and
@@ -288,7 +296,7 @@ are ejected too. Independent lanes still need their own gate and proof.
 
 ### Runner approvals
 
-The protected paths in `scripts/runtime_receipt.py` name the screen's
+With enforcement on, the protected paths in `scripts/runtime_receipt.py` name the screen's
 Python modules, probe build inputs, policy, criteria and guards. The
 synthetic suite compares the list with loaded modules and probe sources.
 A tooling-only change can land with a CoS signature. Any additional
@@ -301,6 +309,8 @@ signature to change or remove. Main's protected `scripts/runtime_main.py`
 owns the train's prefix verification and approval consumption.
 
 Standalone `scripts/test_runtime_*.py` files are outside runtime scope.
+The same applies to exactly three build tests in `scripts/` named
+`test-probe-at-main.py`, `test-pipeline-slot-jobs.py` and `test-pipeline-build-root.py`.
 A signed tooling fix can therefore land with its tests even if the screen
 it repairs cannot run. Main's existing runner judges mixed changes with
 main's policy, criteria and scorer. Both guard rotations still apply.
@@ -342,33 +352,66 @@ active path, retain the spent record and obtain a fresh decision.
 
 ### First adoption only
 
-Keep the screen disabled pending independent review and a replay budget
-within six hours per day. Have CoS provision the signer and trust file.
-Verify the private `runtime-screen` directory is owned by the operator
-and mode 700 before the first request. In a reserved Studio window run
-the [historical benchmark](FAST-LOOP.md#guard-selection-and-historical-benchmark)
-and confirm both specified crash witnesses, including 0053. Repeat
-`--benchmark --base HEAD --head HEAD` and require complete panels with
-zero losses and no inconclusive results. Save both private reports.
-
-Rehearse with an isolated origin and a real full gate before adoption.
-Use a clean reviewed branch rebased onto freshly fetched main. The old
-main lacks the verifier that the branch's own launcher requires. A plain
-copy of the old launcher re-executes the branch's launcher. For this
-transition only, after authorization to land, use the old main launcher
-directly from the rebased checkout. The following command can push main.
+Keep enforcement off for the first landing. The launcher always fetches
+its runner from origin/main. Before landing, use a private origin whose
+main is the reviewed, rebased tip. Reserve Studio replay windows for the
+two benchmarks. Start from the clean reviewed branch.
 
 ```sh
-set -e
-launcher=$(mktemp)
-trap 'rm -f "$launcher"' EXIT
-git show origin/main:scripts/land.sh > "$launcher"
-FN64_GATE_RUN=1 bash "$launcher" --full
+set -eu
+umask 077
+tip=$(git rev-parse HEAD)
+lab=$(mktemp -d)
+git clone -q --bare . "$lab/origin.git"
+git -C "$lab/origin.git" update-ref refs/heads/main "$tip"
+git -C "$lab/origin.git" symbolic-ref HEAD refs/heads/main
+git clone -q "$lab/origin.git" "$lab/check"
+(
+  cd "$lab/check"
+  test "$(git rev-parse origin/main)" = "$tip"
+  rc=0
+  python3 scripts/runtime_screen.py --benchmark --base c80e932f5 --head 5665be425 || rc=$?
+  test "$rc" -eq 1
+  python3 scripts/runtime_screen.py --benchmark --base HEAD --head HEAD
+)
 ```
 
-Check the exit status of the launcher and verify the resulting main tip.
+Save both private reports. For the [historical benchmark](FAST-LOOP.md#guard-selection-and-historical-benchmark)
+verify complete panels and both specified crash witnesses, including
+0053. Exit 1 alone proves neither. Require complete panels, zero losses
+and no inconclusive results on the same-commit run. Both arms of that
+run share one binary. Verify two independent builds separately.
+
+Rehearse the transition with a real full gate against a separate isolated
+origin starting at old main. After independent review and authorization,
+reserve the train for this lane alone. Old main has no verifier. Its train
+will check no runtime receipts or approvals for any lane in that batch.
+From the clean reviewed branch, run old main's launcher with its re-exec
+disabled for this transition only. The following commands can push main.
+
+```sh
+set -eu
+git fetch -q origin +refs/heads/main:refs/remotes/origin/main
+base=$(git rev-parse refs/remotes/origin/main)
+tip=$(git rev-parse HEAD)
+git merge-base --is-ancestor "$base" "$tip"
+test -z "$(git status --porcelain)"
+test -z "$(git ls-tree "$base" -- scripts/runtime_main.py)"
+launcher=$(mktemp)
+trap 'rm -f "$launcher"' EXIT
+git show "$base:scripts/land.sh" > "$launcher"
+FN64_GATE_RUN=1 bash "$launcher" --full
+git fetch -q origin +refs/heads/main:refs/remotes/origin/main
+test "$(git rev-parse refs/remotes/origin/main)" = "$tip"
+```
+
 Resume normal `scripts/land.sh` immediately after adoption. Never use
 the transition procedure to bypass a screen once main has the verifier.
+Before enabling enforcement, confirm the frozen queue is ready, the
+two real builds match and the replay budget fits six hours per day.
+Have CoS provision the signer and trust file. Verify the operator owns
+`runtime-screen` with mode 700. Land the switch edit with the exact
+signed approval above. The new rule applies to the next train.
 
 ## Patch receipts: a rebase keeps its full gate
 

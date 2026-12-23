@@ -30,7 +30,8 @@ def affects_execution(path: str) -> bool:
         return False
     # Tool documentation, static report and standalone test modules are never loaded.
     if path in {"tools/stage-d/README.md", "tools/corpus-ledger/README.md",
-                "tools/corpus-ledger/dashboard.html"}:
+                "tools/corpus-ledger/dashboard.html", "scripts/test-probe-at-main.py",
+                "scripts/test-pipeline-slot-jobs.py", "scripts/test-pipeline-build-root.py"}:
         return False
     if str(p.parent) in {"tools/stage-d", "tools/corpus-ledger"} and p.match("test_*.py"):
         return False

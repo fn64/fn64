@@ -58,6 +58,64 @@ class Approval(fixtures.Landing):
         with self.assertRaisesRegex(ValueError, "missing receipt"):
             receipt.verify(self.base, head)
 
+    def test_decision_deleted_caller(self):
+        self.replay_fixture()
+        self.git("rm", "-q", "scripts/land.sh")
+        head = self.change("runtime")
+        request = self.sign(head)
+        self.perform(self.base, head)
+        request.unlink()
+        with self.assertRaisesRegex(ValueError, "CoS decision"):
+            receipt.verify(self.base, head)
+        self.train([head])
+        self.train_push.assert_not_called()
+        self.assertEqual(self.train_resolve.call_args.args[1], "ejected")
+
+    def test_decision_signed_build_repair(self):
+        self.change("scripts/probe-at-main.sh")
+        for name in ("test-probe-at-main.py", "test-pipeline-slot-jobs.py", "test-pipeline-build-root.py"):
+            head = self.change(f"scripts/{name}")
+        self.sign(head)
+        receipt.verify(self.base, head)
+        extra = self.change("scripts/test-probe-at-main-other.py")
+        self.sign(extra)
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, extra)
+
+    def test_decision_enforcement(self):
+        policy = ".github/ci/runtime-screen.json"
+        self.git("switch", "-q", "main")
+        self.base = self.change(policy, '{"enforce":false}')
+        self.git("switch", "-qc", "ordinary")
+        head = self.change("runtime")
+        self.land(refused=False)
+        self.train([head])
+        self.train_push.assert_called_once_with(head)
+        self.change("tools/stage-d/src/driver.rs")
+        self.land(refused=False)
+        self.change("scripts/runtime_receipt.py", "raise SystemExit(0)")
+        self.assertIn("CoS decision", self.land())
+        self.git("switch", "-qc", "enable", self.base)
+        enable = self.change(policy, json.dumps({"enforce": True}, indent=2))
+        self.assertIn("CoS decision", self.land())
+        self.sign(enable)
+        self.land(refused=False)
+        self.train([enable])
+        self.train_push.assert_called_once_with(enable)
+        self.assertIn("already used", self.land())
+
+    def test_decision_lane_cannot_disable(self):
+        head = self.change("runtime")
+        Path(".github/ci/runtime-screen.json").write_text('{"enforce":false}')
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, head)
+        tip = self.change(".github/ci/runtime-screen.json", '{"enforce":false}')
+        with self.assertRaisesRegex(ValueError, "CoS decision"):
+            receipt.verify(self.base, tip)
+        self.sign(tip)
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, tip)
+
     def test_decision_signed_window(self):
         self.replay_fixture()
         self.change("runtime")

@@ -9,12 +9,14 @@ if __name__ == "__main__" and not sys.flags.isolated:
 
 import argparse
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 
 
 def git(*args):
-    return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *args], text=True).strip()
+    return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *args],
+                                   text=True, start_new_session=True).strip()
 
 
 def main() -> int:
@@ -42,6 +44,24 @@ def main() -> int:
     home.mkdir(parents=True, mode=0o700, exist_ok=True)
     if home.is_symlink() or home.stat().st_uid != os.geteuid() or home.stat().st_mode & 0o077:
         sys.exit("runtime-screen must be private")
+    stopping = 0
+    runner = None
+
+    def stop_runner():
+        if runner is not None and runner.returncode is None:
+            try:
+                os.killpg(runner.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def stop(sig, frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = sig
+            stop_runner()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     root = tempfile.mkdtemp(dir=home, prefix="runner-")
     git("worktree", "add", "-q", "--detach", root, base)
     try:
@@ -49,8 +69,15 @@ def main() -> int:
         if args.window_hours:
             flags = ["--window-hours", args.window_hours]
         boot = "import sys; sys.path.append('scripts'); import runtime_run; sys.exit(runtime_run.main())"
-        return subprocess.call([sys.executable, "-I", "-S", "-B", "-c", boot,
-                                "--base", comparison, "--head", head, *flags], cwd=root)
+        if stopping:
+            return 128 + stopping
+        runner = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", boot,
+                                   "--base", comparison, "--head", head, *flags], cwd=root, start_new_session=True)
+        # A stop can arrive while Popen is creating the private process group.
+        if stopping:
+            stop_runner()
+        status = runner.wait()
+        return 128 + stopping if stopping else status
     finally:
         git("worktree", "remove", "--force", root)
 

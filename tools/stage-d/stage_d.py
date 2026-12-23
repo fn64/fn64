@@ -44,6 +44,7 @@ STAGE_C_OUTCOMES = {"live_vi_gfx", "live_vi_gfx_audio"}
 # Every capture holds one Studio `run` slot (FIFO, shared cap, load-gated) for
 # its whole life; the local Gate below only bounds this driver's own fan-out.
 RUN_SLOT_WAIT_SECS = 7200
+STOP_GRACE_SECS = 10
 # build-slot.mjs exits 75 when it gave up waiting (load admission or a slot)
 # without starting the capture.
 RUN_SLOT_BUSY_EXIT = 75
@@ -417,14 +418,18 @@ class Gate:
         self.load_ceiling = load_ceiling
         self.lock = threading.Lock()
 
-    def acquire(self, wait_budget: Callable[[], int] | None = None) -> int:
+    def acquire(self, wait_budget: Callable[[], int] | None = None,
+                cancel: threading.Event | None = None) -> int:
         self.sem.acquire()
         try:
             with self.lock:
                 while hasattr(os, "getloadavg") and os.getloadavg()[0] >= self.load_ceiling:
                     if wait_budget:
                         wait_budget()
-                    time.sleep(15)
+                    if cancel is None:
+                        time.sleep(15)
+                    elif cancel.wait(15):
+                        raise InterruptedError("screen stopped")
                 return wait_budget() if wait_budget else RUN_SLOT_WAIT_SECS
         except BaseException:
             self.sem.release()
@@ -463,7 +468,8 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     # build-slot.mjs may wait --wait-sec for load admission and again for a
     # slot, so the wall backstop adds both before it can call a capture hung.
     wall_limit = capture_wall_secs(args.cap_secs) + (2 * RUN_SLOT_WAIT_SECS if slot else 0)
-    wait = gate.acquire(getattr(args, "wait_budget", None))
+    cancel = getattr(args, "cancel", None)
+    wait = gate.acquire(getattr(args, "wait_budget", None), cancel)
     try:
         if wait < RUN_SLOT_WAIT_SECS and "--wait-sec" in slot:
             slot = slot.copy()
@@ -472,7 +478,7 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
         with open(out_dir / "stderr.log", "wb") as err:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, start_new_session=os.name == "posix")
             try:
-                rc = proc.wait(timeout=wall_limit)
+                rc = wait_process(proc, cancel, wall_limit)
             except subprocess.TimeoutExpired:
                 stop_capture(proc)
                 rc = "wall_timeout"
@@ -500,22 +506,41 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     return run
 
 
-def stop_capture(proc: subprocess.Popen) -> None:
+def wait_process(proc: subprocess.Popen, cancel: threading.Event | None, timeout: float | None = None) -> int:
+    if cancel is None:
+        return proc.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    # A stop between admission and Popen must also reach the new session.
+    while not cancel.is_set():
+        try:
+            return proc.wait(timeout=.25 if deadline is None else min(.25, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+    stop_capture(proc, drain_group=True)
+    raise InterruptedError("screen stopped")
+
+
+def stop_capture(proc: subprocess.Popen, *, drain_group: bool = False) -> None:
     """SIGTERM the capture's process group (build-slot.mjs forwards it to the
     capture and releases its slot), then SIGKILL whatever is left."""
     if os.name != "posix":
         proc.kill()
         proc.wait()
         return
-    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+    deadline = time.monotonic() + STOP_GRACE_SECS
+    for sig, grace in ((signal.SIGTERM, STOP_GRACE_SECS), (signal.SIGKILL, None)):
         try:
             os.killpg(proc.pid, sig)
+            proc.wait(timeout=grace)
+            if not drain_group or sig == signal.SIGKILL:
+                break
+            # The wrapper can exit while a child still holds the slot or build lock.
+            while time.monotonic() < deadline:
+                os.killpg(proc.pid, 0)
+                time.sleep(.05)
         except ProcessLookupError:
             break
-        try:
-            proc.wait(timeout=grace)
-            if sig == signal.SIGTERM:
-                break
         except subprocess.TimeoutExpired:
             continue
     proc.wait()

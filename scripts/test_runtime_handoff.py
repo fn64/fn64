@@ -3,8 +3,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -34,8 +36,14 @@ class SyntheticSlot(budget.ReplaySlot):
 budget.ReplaySlot = SyntheticSlot
 budget.timings = lambda keys: (dict.fromkeys(keys, 1), dict.fromkeys(keys, 2), len(keys))
 stage_d.run_slot_prefix = lambda: ["fixture"]
+stage_d.STOP_GRACE_SECS = .25
+
+paired.MAX_PARALLEL = 1
+real_build = build
 
 def build(sha, out):
+    if (HOME / "stop-build").exists():
+        return real_build(sha, out)
     binary = out / "build/bin/stage-d" / sha / "fn64-stage-d"
     binary.parent.mkdir(parents=True)
     binary.write_text(git("ls-tree", "-r", "--name-only", sha).decode() + sha)
@@ -43,6 +51,10 @@ def build(sha, out):
 
 def capture(args, gate, path, dest, role, seconds, mute):
     files = args.binary.read_text().splitlines()
+    if (HOME / "stop-capture").exists():
+        os.getloadavg = lambda: (0, 0, 0)
+        args.run_slot = [sys.executable, str(HOME / "pause.py")]
+        return stage_d.capture(args, gate, path, dest / role, seconds, mute, False)
     if "kill" in files:
         os.kill(os.getpid(), 9)
     if "edit" in files:
@@ -181,6 +193,34 @@ class Handoff(fixtures.Approval):
         self.assertIn("runtime loss", self.launch(expect=2))
         self.assertFalse(receipt.path_for(self.base, bad).exists())
 
+    def test_cli_manual_when_off(self):
+        self.git("switch", "-q", "main")
+        self.base = self.change(".github/ci/runtime-screen.json", '{"enforce":false}')
+        self.git("switch", "-qc", "manual")
+        head = self.change("good")
+        self.launch()
+        self.assertEqual(receipt.authenticated(self.base, head)["result"], "pass")
+
+    def test_cli_unprotected_import(self):
+        self.git("switch", "-q", "main")
+        self.base = self.change("scripts/paired.py", Path(receipt.SCORER_FILES[0]).read_text())
+        self.refuse_shadow_module()
+
+    def test_cli_unprotected_symlink(self):
+        self.git("switch", "-q", "main")
+        Path("scripts/paired.py").symlink_to("../" + receipt.SCORER_FILES[0])
+        self.git("add", "scripts/paired.py")
+        self.base = self.change("module-link")
+        self.refuse_shadow_module()
+
+    def refuse_shadow_module(self):
+        self.git("switch", "-qc", "module")
+        head = self.change("good")
+        self.launch(expect=2)
+        error, = receipt.HOME.glob("*/error.log")
+        self.assertIn("unprotected module", error.read_text())
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
     def test_cli_imports(self):
         self.git("switch", "-q", "main")
         self.base = self.change(SHADOW, SENTINEL)
@@ -233,6 +273,56 @@ class Handoff(fixtures.Approval):
         error, = receipt.HOME.glob("*/error.log")
         self.assertIn("only unmodified main", error.read_text())
         self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_cli_signals(self):
+        self.git("switch", "-q", "main")
+        self.base = self.change("scripts/probe-at-main.sh", 'python3 "$HOME/.local/state/pm/fn64-corpus-audit/runtime-screen/pause.py" & wait')
+        self.git("switch", "-qc", "signals")
+        self.change("good")
+        self.change("bad")
+        head = self.change("later")
+        Path("README.md").write_text("lane edit")
+        home = receipt.HOME
+        (home / "pause.py").write_text(
+            "import os, time, pathlib, signal\n"
+            "if pathlib.Path(__file__).with_name('stop-build').exists(): signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(__file__).with_name(str(os.getpid())+'.ready').touch()\n"
+            "time.sleep(8)\n")
+        before = self.git("worktree", "list", "--porcelain")
+        for where in ("build", "capture", "survivor"):
+            marker = home / ("stop-" + where)
+            marker.touch()
+            if where == "survivor":
+                Path(".git/info/attributes").write_text("later filter=wait\n")
+                self.git("config", "filter.wait.smudge", f'python3 "{home}/pause.py"')
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(where=where, sig=sig):
+                    for path in home.glob("*.ready"):
+                        path.unlink()
+                    with subprocess.Popen([sys.executable, START, "--window-hours", "24"],
+                                          start_new_session=True, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL) as proc:
+                        deadline = time.monotonic() + 20
+                        while not list(home.glob("*.ready")) and time.monotonic() < deadline and proc.poll() is None:
+                            time.sleep(.02)
+                        ready = list(home.glob("*.ready"))
+                        survivor = list(home.glob("*/survivor/.git"))
+                        proc.send_signal(sig)
+                        self.assertEqual(proc.wait(timeout=6), 128 + sig)
+                        self.assertTrue(ready)
+                        self.assertEqual(bool(survivor), where == "survivor")
+                    for path in home.glob("*.ready"):
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(path.stem), 0)
+                    if where == "build":
+                        (home / "screen-build").rmdir()
+                    self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
+                    self.assertEqual(Path("README.md").read_text(), "lane edit")
+                    self.assertFalse(receipt.path_for(self.base, head).exists())
+                    last = json.loads(receipt.attempts(self.base, head).read_text().splitlines()[-1])
+                    self.assertEqual(last["status"], "stopped")
+                    self.assertTrue((home / last["run"] / "stopped.json").exists())
+            marker.unlink()
 
     def test_cli_kill(self):
         head = self.change("kill")

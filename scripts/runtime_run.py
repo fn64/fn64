@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,16 @@ GUARDS = ROOT / receipt.GUARD_FILE
 SHORT = receipt.SHORT
 LOAD_CEILING = 20.0
 TOO_LATE = "screen deferred: start after 14:00Z with enough time to finish before the 06:00Z nightly"
+
+
+CANCEL = threading.Event()
+# Only one foreground screen runs per process, including diagnosis and retries.
+active_attempt: tuple[Path, str] | None = None
+
+
+def check_stop() -> None:
+    if CANCEL.is_set():
+        raise InterruptedError("screen stopped")
 
 
 def refuse(reason: str):
@@ -76,10 +87,15 @@ def build(sha: str, out: Path) -> Path:
             scratch.rename(archive / scratch.name)
             print(f"quarantined interrupted build in {archive}", file=sys.stderr)
         scratch.mkdir(mode=0o700)
-        binary = subprocess.check_output(
-            ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"],
-            cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(scratch), "FN64_SCREEN_BUILD": "1"},
-            text=True, pass_fds=(owner.fileno(),))
+        cmd = ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"]
+        check_stop()
+        with tempfile.TemporaryFile(mode="w+") as output, subprocess.Popen(
+                cmd, cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(scratch), "FN64_SCREEN_BUILD": "1"},
+                stdout=output, pass_fds=(owner.fileno(),), start_new_session=True) as proc:
+            if stage_d.wait_process(proc, CANCEL):
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+            output.seek(0)
+            binary = output.read()
         dest.parent.mkdir(parents=True, exist_ok=True)
         Path(binary.strip()).resolve(strict=True).replace(dest)
         shutil.rmtree(scratch)
@@ -133,6 +149,7 @@ def short_prefix(run: dict) -> dict | None:
 
 
 def wait_budget(slot: budget.ReplaySlot) -> int:
+    check_stop()
     # The slot CLI can wait twice. Preserve the full capture wall allowance.
     seconds = int(slot.remaining()) - stage_d.capture_wall_secs(paired.CAP_SECS)
     if seconds <= 2:
@@ -171,11 +188,12 @@ class ScreenCaptures(paired.Captures):
         return row
 
     def replay(self, args, gate, arm, rom):
+        check_stop()
         if self.stop.is_set():
             raise Stopped()
         if self.slot:
             self.slot.require()
-            args = argparse.Namespace(**vars(args), wait_budget=lambda: wait_budget(self.slot))
+            args = argparse.Namespace(**vars(args), wait_budget=lambda: wait_budget(self.slot), cancel=CANCEL)
         key = self.keys[rom]
         reused = arm == "control" and rom in self.hits
         prior = None
@@ -399,6 +417,9 @@ def replay_context(base: str = "HEAD") -> dict:
 
 def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *, windowed=False,
            slot: budget.ReplaySlot | None = None) -> int:
+    global active_attempt
+    active_attempt = out, head
+    check_stop()
     if not benchmark:
         receipt.path_for(base, head).unlink(missing_ok=True)
         receipt.alias(base, head).unlink(missing_ok=True)
@@ -420,7 +441,7 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *
     except budget.DeadlineReached:
         return deferred(out)
     finally:
-        if status and not benchmark:
+        if status and not benchmark and not CANCEL.is_set():
             failure = {"base": base, "head": head, "run": out.name, "status": status}
             with receipt.attempts(base, head).open("a") as log:
                 print(json.dumps(failure), file=log)
@@ -534,7 +555,13 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         if replay_context(base) != context:
             refuse("replay context changed")
         stage_d.write_json(out / "candidate.json", manifest)
-        receipt.issue(identity, out, identity["index"], before_publish=slot.require if slot else None)
+
+        def before_publish():
+            if slot:
+                slot.require()
+            check_stop()
+
+        receipt.issue(identity, out, identity["index"], before_publish=before_publish)
         if skip:
             return 0
         pointer = out / "base.tmp"
@@ -651,13 +678,17 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
                           **json.loads((out / "ejection.json").read_bytes())})
         rest = git("rev-list", "--reverse", f"{culprit}..{tip}").decode().splitlines()
         branch, tree = f"screen/{out.name}-retry", str(out / "survivor")
-        git("-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "-b", branch, tree, f"{culprit}^")
+        check_stop()
+        # Keep registration and cleanup out of the interrupted cherry-pick group.
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "-b", branch,
+                        tree, f"{culprit}^"], check=True, start_new_session=True)
         try:
+            check_stop()
             if rest:
                 git("-C", tree, "-c", "core.hooksPath=/dev/null", "cherry-pick", *rest)
             tip = commit(f"refs/heads/{branch}")
         finally:
-            git("worktree", "remove", "--force", tree)
+            subprocess.run(["git", "worktree", "remove", "--force", tree], check=True, start_new_session=True)
         print(f"survivor branch {branch} at {tip}", flush=True)
         if not receipt.eligible(base, tip):
             print("no runtime changes remain")
@@ -671,6 +702,7 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
 
 
 def main() -> int:
+    global active_attempt
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="refs/remotes/origin/main")
     parser.add_argument("--head", default="HEAD")
@@ -696,16 +728,35 @@ def main() -> int:
     paired.check_private(HOME.lstat())
     with (HOME / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        active_attempt = None
+        CANCEL.clear()
         out = Path(tempfile.mkdtemp(dir=HOME, prefix=head[:12] + "-"))
+        previous = signal.signal(signal.SIGTERM, lambda *_: CANCEL.set())
         print(f"runtime screen: {out}", flush=True)
         try:
             if args.window_hours:
-                return window(out, base, head, args.window_hours)
-            return screen(out, base, head, GUARDS, args.benchmark, slot=budget.ReplaySlot())
+                status = window(out, base, head, args.window_hours)
+            else:
+                status = screen(out, base, head, GUARDS, args.benchmark, slot=budget.ReplaySlot())
         except Exception as exc:
-            (out / "error.log").write_text(traceback.format_exc() + getattr(exc, "detail", ""))
-            print(f"runtime screen incomplete ({type(exc).__name__}), see private error.log", file=sys.stderr)
-            return 2
+            if not CANCEL.is_set():
+                (out / "error.log").write_text(traceback.format_exc() + getattr(exc, "detail", ""))
+                print(f"runtime screen incomplete ({type(exc).__name__}), see private error.log", file=sys.stderr)
+            status = 2
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        if CANCEL.is_set():
+            folder, tip = active_attempt or (out, head)
+            stopped = {"base": base, "head": tip, "run": folder.name, "status": "stopped"}
+            stage_d.write_json(folder / "stopped.json", stopped)
+            if not args.benchmark and active_attempt:
+                receipt.path_for(base, tip).unlink(missing_ok=True)
+                receipt.alias(base, tip).unlink(missing_ok=True)
+                cache.pointer(tip).unlink(missing_ok=True)
+                with receipt.attempts(base, tip).open("a") as log:
+                    print(json.dumps(stopped), file=log)
+            return 143
+        return status
 
 
 if __name__ == "__main__":

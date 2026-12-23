@@ -25,6 +25,8 @@ SHORT_SAMPLE = 3
 FULL_SAMPLE = 1
 HOME = Path.home() / ".local/state/pm/fn64-corpus-audit/runtime-screen"
 INDEX = HOME.parent / "wave2/authorized-index-usa-full.json"
+ENFORCEMENT = ".github/ci/runtime-screen.json"
+LANDING_POLICY = {ENFORCEMENT, "scripts/runtime_main.py", "scripts/runtime_receipt.py", "scripts/runtime_scope.py"}
 GUARD_FILE = ".github/ci/runtime-guards.json"
 POLICY_FILE = "tools/stage-d/policy/explore.toml"
 CRITERIA_FILE = "tools/stage-d/criteria.toml"
@@ -42,10 +44,12 @@ BUILD_RUNNER = {
     "scripts/probe-at-main.sh", "scripts/with-file-lock.py", "scripts/cargo-slot.sh",
     "scripts/pipeline-slot.sh", "scripts/pipeline-slot-jobs.sh", "scripts/pipeline-build-root.sh",
     "tools/stage-d/Cargo.toml", "tools/stage-d/Cargo.lock", "tools/stage-d/build.rs",
+    "tools/stage-d/src/accessory.rs", "tools/stage-d/src/compare_inputs.rs", "tools/stage-d/src/rcp_trace.rs",
+    "tools/stage-d/src/driver/recovery.rs", "tools/stage-d/src/driver/recovery_tests.rs",
     "tools/stage-d/src/main.rs", "tools/stage-d/src/driver.rs",
     "tools/stage-d/src/save_manifest.rs", "tools/stage-d/src/saves.rs",
 }
-PROTECTED = PYTHON_RUNNER | BUILD_RUNNER | {GUARD_FILE, POLICY_FILE, CRITERIA_FILE}
+PROTECTED = LANDING_POLICY | PYTHON_RUNNER | BUILD_RUNNER | {GUARD_FILE, POLICY_FILE, CRITERIA_FILE}
 APPROVAL_TTL = 24 * 60 * 60
 NAMESPACE = "fn64-runtime-cos"
 
@@ -291,6 +295,11 @@ def check_issuer(base: str) -> None:
     if (git("-C", top, "rev-parse", "HEAD").decode().strip() != base
             or git("-C", top, "status", "--porcelain", "--untracked-files=all")):
         raise ValueError("only unmodified main can issue a receipt")
+    for module in list(sys.modules.values()):
+        if source := getattr(module, "__file__", None):
+            for path in (Path(source).absolute(), Path(source).resolve()):
+                if path.is_relative_to(top) and str(path.relative_to(top)) not in PYTHON_RUNNER:
+                    raise ValueError(f"unprotected module in runner: {path.relative_to(top)}")
 
 
 def issue(identity: dict, out: Path, approved_index: str | None = None, *,
@@ -328,15 +337,20 @@ def authenticated(base: str, head: str) -> dict:
 
 
 def verify(base: str, head: str, *, consume: bool = False) -> None:
-    if not eligible(base, head):
+    enforce = json.loads(git("show", f"{base}:{ENFORCEMENT}"))["enforce"]
+    if type(enforce) is not bool:
+        raise ValueError("invalid runtime enforcement policy on main")
+    if enforce and not eligible(base, head):
         return
     paths = changed_files(base, head)
+    if not enforce and not (paths & LANDING_POLICY or landing_edit(base, head, paths)):
+        return
     index = file_hash(INDEX) if INDEX.exists() else INDEX_SHA
     permit = None
     if paths & PROTECTED or index != INDEX_SHA or landing_edit(base, head, paths):
         permit = approval(base, head, index)
     # A signed tooling edit cannot excuse any other execution change.
-    if not paths & PROTECTED or any(affects_execution(p) for p in paths - PROTECTED):
+    if enforce and (not paths & PROTECTED or any(affects_execution(p) for p in paths - PROTECTED)):
         verify_replay(base, head, index, allow_restore=permit is None)
     if permit and consume:
         used, data = permit
