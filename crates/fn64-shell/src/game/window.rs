@@ -646,15 +646,18 @@ impl WindowApp {
                     InternalResolution::Double => RenderResolution::Double,
                     InternalResolution::Quadruple => RenderResolution::Quadruple,
                 };
-                match crate::widescreen::profile_id() {
+                match self.video.resolution_key().map(str::to_owned) {
                     Some(id) if self.video.geometry_control.is_some() => {
-                        self.video.set_game_resolution(id, resolution);
+                        self.video.set_game_resolution(&id, resolution);
                         self.video.save();
                         self.invalidate_present_cache();
+                        if resolution != RenderResolution::Native {
+                            self.couch_note(
+                                "Scenes the renderer cannot rebuild stay at original size.",
+                            );
+                        }
                     }
-                    _ => self.couch_note(
-                        "Internal resolution needs a title profile; this ROM renders at its original size.",
-                    ),
+                    _ => self.couch_note("Higher resolution needs the wgpu renderer."),
                 }
             }
             CouchCommand::SetAspect(aspect) => {
@@ -1050,7 +1053,7 @@ impl WindowApp {
             && self.video.geometry_control.is_some()
             && crate::overlay::scale_shortcut_unbound(&self.config)
         {
-            if let Some(id) = crate::widescreen::profile_id() {
+            if let Some(id) = self.video.resolution_key().map(str::to_owned) {
                 if pressed {
                     use crate::video_config::RenderResolution::{Double, Native, Quadruple};
                     let next = match self.video.game_resolution() {
@@ -1058,7 +1061,7 @@ impl WindowApp {
                         Double => Quadruple,
                         Quadruple => Native,
                     };
-                    self.video.set_game_resolution(id, next);
+                    self.video.set_game_resolution(&id, next);
                     self.video.save();
                     self.invalidate_present_cache();
                     self.request_redraw_if_visible();

@@ -899,7 +899,7 @@ impl OutputRing {
             }
         }
         self.samples.drain(..delivered);
-        fill_underrun_tail(output, delivered);
+        output[delivered..].fill(0.0);
         let landmark = self.consume_spans(delivered);
         (output.len() - delivered, landmark)
     }
@@ -917,33 +917,6 @@ impl OutputRing {
     #[cfg(test)]
     fn has_ai_double_buffer(&self) -> bool {
         self.dmas.len() >= 2
-    }
-}
-
-/// Fill the underrun tail `output[delivered..]` on an empty/short pull. A hard jump to `0.0` from a
-/// last-delivered sample far from zero is a step discontinuity — an audible click on every gap, which
-/// is a large part of the "static" character of the choppiness. Instead, fade LINEARLY from the last
-/// delivered sample down to zero across the gap: click-free, and it decays to silence (never a held DC
-/// offset, which would itself click when real audio resumes). A fully empty pull (nothing delivered)
-/// has no last sample to fade from, so it stays silent — correct, there is genuinely nothing to hold.
-fn fill_underrun_tail(output: &mut [f32], delivered: usize) {
-    if delivered >= output.len() {
-        return;
-    }
-    let last = if delivered == 0 {
-        0.0
-    } else {
-        output[delivered - 1]
-    };
-    if last == 0.0 {
-        output[delivered..].fill(0.0);
-        return;
-    }
-    let gap = output.len() - delivered;
-    // Linear fade last -> 0 across the gap; the final tail sample lands at (or near) 0.
-    for (i, slot) in output[delivered..].iter_mut().enumerate() {
-        let t = (i + 1) as f32 / gap as f32; // (0,1]
-        *slot = last * (1.0 - t);
     }
 }
 
@@ -986,6 +959,90 @@ struct RealtimeOutputProducer {
 #[derive(Debug)]
 struct RealtimeOutputConsumer {
     shared: Arc<RealtimeOutputShared>,
+    declick: Declick,
+}
+
+/// Length of the fade into and out of a dropout.
+const DECLICK_RAMP_MS: usize = 5;
+/// Runway the ring must rebuild after a dropout before playback resumes, so a
+/// slow producer yields a few clean gaps instead of a buzz of tiny ones.
+const DECLICK_REPRIME_MS: usize = 50;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DeclickLane {
+    /// Last sample taken from the ring, held while fading out.
+    held: f32,
+    /// Gain in `0..=ramp` steps.
+    level: usize,
+}
+
+/// Callback-owned underrun smoothing. Allocates only at construction.
+#[derive(Debug)]
+struct Declick {
+    lanes: Box<[DeclickLane]>,
+    ramp: usize,
+    reprime_slots: usize,
+    starved: bool,
+}
+
+impl Declick {
+    fn new(channels: usize, ramp_frames: usize, reprime_slots: usize) -> Self {
+        let ramp = ramp_frames.max(1);
+        Self {
+            lanes: vec![
+                DeclickLane {
+                    held: 0.0,
+                    level: ramp
+                };
+                channels
+            ]
+            .into_boxed_slice(),
+            ramp,
+            reprime_slots,
+            starved: false,
+        }
+    }
+
+    /// How many ring slots this pull may consume: whole frames only, and none
+    /// until a dropout has faded out and the runway is rebuilt.
+    fn budget(&mut self, available: usize, requested: usize, capacity: usize) -> usize {
+        if self.starved {
+            let runway = if self.reprime_slots == 0 {
+                0
+            } else {
+                self.reprime_slots.max(requested).min(capacity)
+            };
+            if available < runway || self.lanes.iter().any(|lane| lane.level != 0) {
+                return 0;
+            }
+            self.starved = false;
+        }
+        let channels = self.lanes.len();
+        available.min(requested) / channels * channels
+    }
+
+    /// Shape a sample taken from the ring, fading in after a dropout.
+    fn play(&mut self, slot: usize, sample: f32) -> f32 {
+        let ramp = self.ramp;
+        let lane = &mut self.lanes[slot % self.lanes.len()];
+        lane.held = sample;
+        lane.level = (lane.level + 1).min(ramp);
+        sample * (lane.level as f32 / ramp as f32)
+    }
+
+    /// Fill what the ring could not, fading each channel from its own last
+    /// sample to silence.
+    fn fill_gap(&mut self, output: &mut [f32], delivered: usize) {
+        if delivered < output.len() {
+            self.starved = true;
+        }
+        let channels = self.lanes.len();
+        for (slot, out) in output.iter_mut().enumerate().skip(delivered) {
+            let lane = &mut self.lanes[slot % channels];
+            lane.level = lane.level.saturating_sub(1);
+            *out = lane.held * (lane.level as f32 / self.ramp as f32);
+        }
+    }
 }
 
 fn realtime_output_transport(
@@ -1005,7 +1062,10 @@ fn realtime_output_transport(
             next_sequence: 0,
             dmas: VecDeque::with_capacity(sample_cap),
         },
-        RealtimeOutputConsumer { shared },
+        RealtimeOutputConsumer {
+            shared,
+            declick: Declick::new(1, 1, 0),
+        },
     )
 }
 
@@ -1094,6 +1154,18 @@ impl RealtimeOutputProducer {
 }
 
 impl RealtimeOutputConsumer {
+    /// Smooth underruns for an interleaved stream. A bare transport passes
+    /// samples through and zero-fills gaps.
+    fn with_declick(mut self, channels: ChannelCount, rate: HostSampleRateHz) -> Self {
+        let frames = |ms: usize| rate.get() as usize * ms / 1000;
+        self.declick = Declick::new(
+            channels.as_usize(),
+            frames(DECLICK_RAMP_MS),
+            frames(DECLICK_REPRIME_MS) * channels.as_usize(),
+        );
+        self
+    }
+
     /// Current runway in the ring, in sample slots — read by the warmup gate before draining.
     fn ring_sample_slots(&self) -> usize {
         self.shared.samples.len()
@@ -1101,14 +1173,20 @@ impl RealtimeOutputConsumer {
 
     fn drain_into_f32(&mut self, output: &mut [f32]) -> DrainOutcome {
         let ring_sample_slots_before = self.shared.samples.len();
-        let delivery_budget = output.len().min(ring_sample_slots_before);
+        let delivery_budget = self.declick.budget(
+            ring_sample_slots_before,
+            output.len(),
+            self.shared.samples.capacity(),
+        );
         let mut delivered = 0;
         let mut landmarks = OutputLandmarks::default();
         while delivered < delivery_budget {
             let Some(slot) = self.shared.samples.pop() else {
                 break;
             };
-            output[delivered] = f32::from(slot.sample) / 32768.0;
+            output[delivered] = self
+                .declick
+                .play(delivered, f32::from(slot.sample) / 32768.0);
             if let Some(id) = slot.presentation_dma_id {
                 landmarks.record(LandmarkKind::Presentation, id, delivered);
             }
@@ -1124,7 +1202,7 @@ impl RealtimeOutputConsumer {
                 .fetch_max(slot.sequence + 1, Ordering::AcqRel);
             delivered += 1;
         }
-        fill_underrun_tail(output, delivered);
+        self.declick.fill_gap(output, delivered);
         DrainOutcome::inspected(
             output.len(),
             output.len() - delivered,
@@ -2127,7 +2205,9 @@ impl AudioPresentationControls {
                 next_gen
             };
             *guard = Some((generation, track.track_id().as_str().to_owned()));
-            self.inner.rate_mismatch_flag.store(false, Ordering::Release);
+            self.inner
+                .rate_mismatch_flag
+                .store(false, Ordering::Release);
             generation
         };
         self.push_music_command(MusicPlaybackCommand::Play { track, generation });
@@ -2359,36 +2439,35 @@ impl AudioPresentationControls {
         let mut mixed_music_frames = 0u64;
         let mut finished_track = false;
 
-        let sample_track_frame = |track: &audio_pack::PreparedMusicTrack,
-                                  cursor: &mut usize|
-         -> (f32, f32, bool) {
-            let end_limit = if track.loop_track() {
-                track.loop_end_frame()
-            } else {
-                track.frame_count()
-            };
-            let cur = *cursor;
-            if cur < end_limit {
-                let pcm = track.stereo_samples();
-                let off = cur * 2;
-                let pair = (pcm[off], pcm[off + 1]);
-                let next_cur = cur + 1;
-                if next_cur >= end_limit {
-                    if track.loop_track() {
-                        *cursor = track.loop_start_frame();
-                        (pair.0, pair.1, false)
+        let sample_track_frame =
+            |track: &audio_pack::PreparedMusicTrack, cursor: &mut usize| -> (f32, f32, bool) {
+                let end_limit = if track.loop_track() {
+                    track.loop_end_frame()
+                } else {
+                    track.frame_count()
+                };
+                let cur = *cursor;
+                if cur < end_limit {
+                    let pcm = track.stereo_samples();
+                    let off = cur * 2;
+                    let pair = (pcm[off], pcm[off + 1]);
+                    let next_cur = cur + 1;
+                    if next_cur >= end_limit {
+                        if track.loop_track() {
+                            *cursor = track.loop_start_frame();
+                            (pair.0, pair.1, false)
+                        } else {
+                            *cursor = next_cur;
+                            (pair.0, pair.1, true)
+                        }
                     } else {
                         *cursor = next_cur;
-                        (pair.0, pair.1, true)
+                        (pair.0, pair.1, false)
                     }
                 } else {
-                    *cursor = next_cur;
-                    (pair.0, pair.1, false)
+                    (0.0, 0.0, true)
                 }
-            } else {
-                (0.0, 0.0, true)
-            }
-        };
+            };
 
         for frame_idx in 0..stereo_frames {
             let t = (frame_idx + 1) as f32 / steps;
@@ -2660,7 +2739,10 @@ impl CpalBackend {
         if was_played {
             self.host_stream_played_at = Some(std::time::Instant::now());
         }
-        if matches!(self.stream_start_gate.state, HostStreamStartState::Playing(_)) {
+        if matches!(
+            self.stream_start_gate.state,
+            HostStreamStartState::Playing(_)
+        ) {
             self.pcm_delivery_gate.activate();
         }
         Ok(())
@@ -3220,7 +3302,8 @@ impl CpalBackend {
             let ring_capacity = (rate_hz.get() as usize / 4).max(1) * cfg.channels.as_usize();
             let warmup_floor_slots =
                 HostPcmDeliveryGate::warmup_floor_slots(rate_hz, cfg.channels, ring_capacity);
-            let (ring, mut callback_ring) = realtime_output_transport(ring_capacity);
+            let (ring, callback_ring) = realtime_output_transport(ring_capacity);
+            let mut callback_ring = callback_ring.with_declick(cfg.channels, rate_hz);
             let pcm_delivery_gate = Arc::clone(&wiring.pcm_delivery_gate);
             let callback_count = Arc::clone(&self.callback_count);
             let requested_sample_slots = Arc::clone(&self.requested_sample_slots);
@@ -3416,7 +3499,6 @@ impl CpalBackend {
             error_flag: stream_error_flag,
         })
     }
-
 
     /// Deliver guest PCM after recovery was polled and any DMA admission was
     /// recorded against the stream that will carry it.
@@ -4014,7 +4096,10 @@ mod tests {
         let shared = AudioPresentationShared::new();
         shared.queue(start_first);
         shared.record_start(dma_start(start_first, 100));
-        assert!(shared.latest(epoch).is_none(), "a start alone is not an anchor");
+        assert!(
+            shared.latest(epoch).is_none(),
+            "a start alone is not an anchor"
+        );
         shared.record_playback(start_first, 501);
         assert_eq!(shared.latest(epoch).unwrap().dma_id, start_first);
 
@@ -4027,7 +4112,10 @@ mod tests {
         );
         shared.record_start(dma_start(playback_first, 200));
         let anchor = shared.latest(epoch).unwrap();
-        assert_eq!((anchor.dma_id, anchor.emulated_at.get()), (playback_first, 200));
+        assert_eq!(
+            (anchor.dma_id, anchor.emulated_at.get()),
+            (playback_first, 200)
+        );
     }
 
     #[test]
@@ -5110,28 +5198,68 @@ mod tests {
             ring.drain_into_f32(&mut output),
             (2, OutputLandmarks::default())
         );
-        // 4 real samples, then a 2-slot underrun tail. The tail is no longer a hard jump to 0.0
-        // (a click): it fades LINEARLY from the last delivered sample (0.5) to zero across the gap
-        // — 0.5*(1-1/2)=0.25, then 0.5*(1-2/2)=0.0. Click-free underrun fill (fill_underrun_tail).
-        assert_eq!(output, [-1.0, -0.5, 0.0, 0.5, 0.25, 0.0]);
+        assert_eq!(output, [-1.0, -0.5, 0.0, 0.5, 0.0, 0.0]);
         assert_eq!(ring.current_dma_bytes_remaining(), GuestDmaByteCount::ZERO);
     }
 
+    /// 1 kHz stereo: a 5-frame ramp and a 50-frame (100-slot) re-prime.
+    fn declicked_stereo() -> (RealtimeOutputProducer, RealtimeOutputConsumer) {
+        let (producer, consumer) = realtime_output_transport(400);
+        let consumer = consumer.with_declick(ChannelCount::STEREO, HostSampleRateHz::new(1_000));
+        (producer, consumer)
+    }
+
+    fn push_constant(producer: &mut RealtimeOutputProducer, frames: usize) {
+        let pcm: Vec<i16> = [16384, -8192].repeat(frames);
+        producer.push_dma(&pcm, dma_bytes(4), OutputLandmarks::default());
+    }
+
     #[test]
-    fn underrun_tail_fades_from_last_sample_not_hard_zero() {
-        // A short pull whose last delivered sample is far from zero must NOT step straight to 0.0
-        // (that step is the click). It fades linearly to zero across the gap.
-        // 2 delivered samples ending at 0.8, then a 3-slot underrun tail.
-        let mut out = [0.2, 0.8, 99.0, 99.0, 99.0];
-        fill_underrun_tail(&mut out, 2);
-        assert_eq!(out[0], 0.2);
-        assert_eq!(out[1], 0.8);
-        // fade 0.8 -> 0 across 3 slots: 0.8*(1-1/3), 0.8*(1-2/3), 0.8*(1-3/3)
-        assert!((out[2] - 0.8 * (2.0 / 3.0)).abs() < 1e-6);
-        assert!((out[3] - 0.8 * (1.0 / 3.0)).abs() < 1e-6);
-        assert_eq!(out[4], 0.0);
-        // Monotonic decay toward zero, and the tail never exceeds the last real sample (no click up).
-        assert!(out[2] < out[1] && out[3] < out[2] && out[4] < out[3]);
+    fn a_dropout_fades_each_channel_from_its_own_last_sample() {
+        let (mut producer, mut consumer) = declicked_stereo();
+        push_constant(&mut producer, 2);
+        let mut out = [9.0; 16];
+        let outcome = consumer.drain_into_f32(&mut out);
+        assert_eq!(outcome.delivered_sample_slots, 4);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let right: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
+        let shape = [1.0, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0, 0.0];
+        for ((l, r), gain) in left.iter().zip(&right).zip(shape) {
+            assert!((l - 0.5 * gain).abs() < 1e-6, "{left:?}");
+            assert!((r + 0.25 * gain).abs() < 1e-6, "{right:?}");
+        }
+    }
+
+    #[test]
+    fn playback_waits_for_the_runway_then_fades_back_in() {
+        let (mut producer, mut consumer) = declicked_stereo();
+        let mut out = [9.0; 16];
+        assert_eq!(consumer.drain_into_f32(&mut out).delivered_sample_slots, 0);
+
+        push_constant(&mut producer, 49);
+        let held = consumer.drain_into_f32(&mut out);
+        assert_eq!(held.delivered_sample_slots, 0);
+        assert_eq!(held.underrun_reason, Some(AudioUnderrunReason::RingShort));
+        assert_eq!(out, [0.0; 16]);
+
+        push_constant(&mut producer, 1);
+        assert_eq!(consumer.drain_into_f32(&mut out).delivered_sample_slots, 16);
+        for (frame, gain) in out
+            .chunks_exact(2)
+            .zip([0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0, 1.0])
+        {
+            assert!((frame[0] - 0.5 * gain).abs() < 1e-6, "{out:?}");
+            assert!((frame[1] + 0.25 * gain).abs() < 1e-6, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_half_published_frame_stays_in_the_ring() {
+        let (mut producer, mut consumer) = declicked_stereo();
+        producer.push_dma(&[100, 200, 300], dma_bytes(4), OutputLandmarks::default());
+        let mut out = [9.0; 8];
+        assert_eq!(consumer.drain_into_f32(&mut out).delivered_sample_slots, 2);
+        assert_eq!(consumer.ring_sample_slots(), 1);
     }
 
     #[test]
@@ -5182,29 +5310,6 @@ mod tests {
     fn warmup_floor_zero_primes_immediately() {
         let gate = HostPcmDeliveryGate::default();
         assert!(gate.ready_to_play(0, 0, 32, 512));
-    }
-
-    #[test]
-    fn fully_empty_pull_stays_silent() {
-        // Nothing delivered -> no last sample to hold -> silence (correct, nothing to fade from).
-        let mut out = [99.0; 4];
-        fill_underrun_tail(&mut out, 0);
-        assert_eq!(out, [0.0; 4]);
-    }
-
-    #[test]
-    fn last_sample_already_zero_fills_zero_without_a_pointless_fade() {
-        let mut out = [0.1, 0.0, 99.0, 99.0];
-        fill_underrun_tail(&mut out, 2);
-        assert_eq!(out, [0.1, 0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn complete_pull_leaves_output_untouched() {
-        // delivered == len: no tail, no fade, nothing written past the delivered region.
-        let mut out = [0.3, 0.4, 0.5];
-        fill_underrun_tail(&mut out, 3);
-        assert_eq!(out, [0.3, 0.4, 0.5]);
     }
 
     #[test]
@@ -5360,7 +5465,11 @@ mod tests {
             let config = AudioConfig::new(32_000, 2);
             let (mut recovery, flag) = installed(config);
             let t0 = Instant::now();
-            assert_eq!(recovery.begin_attempt(t0), None, "a healthy stream never recovers");
+            assert_eq!(
+                recovery.begin_attempt(t0),
+                None,
+                "a healthy stream never recovers"
+            );
             flag.store(true, Ordering::Release);
             assert_eq!(recovery.begin_attempt(t0), Some(config));
             let recreated = Arc::new(AtomicBool::new(false));
@@ -5470,10 +5579,17 @@ mod tests {
             backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
             fail_current_stream(&backend);
             backend.queue_dma(id(2), stereo(&PCM)).unwrap();
-            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "queue_dma recovered");
+            assert_eq!(
+                script.builds.load(Ordering::Relaxed),
+                2,
+                "queue_dma recovered"
+            );
             assert!(!backend.device_recovery.stream_error_armed());
             backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
-            assert!(backend.pcm_delivery_gate.is_active(), "a playing stream keeps delivering");
+            assert!(
+                backend.pcm_delivery_gate.is_active(),
+                "a playing stream keeps delivering"
+            );
         }
 
         #[test]
@@ -5484,7 +5600,11 @@ mod tests {
             backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
             fail_current_stream(&backend);
             backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
-            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "promotion recovered");
+            assert_eq!(
+                script.builds.load(Ordering::Relaxed),
+                2,
+                "promotion recovered"
+            );
 
             // Before the first start: the gate's queued payload survives too.
             let (mut backend, script) = scripted_backend();
@@ -5509,14 +5629,31 @@ mod tests {
             backend.poll_device_recovery_at(t0);
             assert_eq!(script.builds.load(Ordering::Relaxed), 2);
             assert_eq!(script.plays.load(Ordering::Relaxed), plays_before + 1);
-            assert!(backend.device_recovery.stream_error_armed(), "failure stays armed");
-            assert!(Arc::ptr_eq(&original_flag, &backend.device_recovery.stream_error_flag));
+            assert!(
+                backend.device_recovery.stream_error_armed(),
+                "failure stays armed"
+            );
+            assert!(Arc::ptr_eq(
+                &original_flag,
+                &backend.device_recovery.stream_error_flag
+            ));
             backend.poll_device_recovery_at(t0 + COOLDOWN / 2);
-            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "cooldown holds the retry");
+            assert_eq!(
+                script.builds.load(Ordering::Relaxed),
+                2,
+                "cooldown holds the retry"
+            );
             backend.poll_device_recovery_at(Instant::now() + COOLDOWN);
-            assert_eq!(script.builds.load(Ordering::Relaxed), 3, "retried after cooldown");
+            assert_eq!(
+                script.builds.load(Ordering::Relaxed),
+                3,
+                "retried after cooldown"
+            );
             assert!(!backend.device_recovery.stream_error_armed());
-            assert!(!Arc::ptr_eq(&original_flag, &backend.device_recovery.stream_error_flag));
+            assert!(!Arc::ptr_eq(
+                &original_flag,
+                &backend.device_recovery.stream_error_flag
+            ));
             backend.queue_dma(id(2), stereo(&PCM)).unwrap();
             backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
         }

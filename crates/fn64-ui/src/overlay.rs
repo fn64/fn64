@@ -709,14 +709,17 @@ fn draw_hud(
                 }
                 if let Some(id) = readout.profile.filter(|_| interactive) {
                     camera_selector(ui, video, id, commands);
-                    if readout.geometry_supported {
-                        let label = if readout.scale_shortcut {
-                            "3D resolution  F4"
-                        } else {
-                            "3D resolution"
-                        };
-                        resolution_selector(ui, video, id, label, commands);
-                    }
+                }
+                if let Some(id) = video
+                    .resolution_id
+                    .filter(|_| interactive && readout.geometry_supported)
+                {
+                    let label = if readout.scale_shortcut {
+                        "3D resolution  F4"
+                    } else {
+                        "3D resolution"
+                    };
+                    resolution_selector(ui, video, id, label, commands);
                 }
                 ui.label(
                     RichText::new(readout.live.as_deref().unwrap_or("measuring…"))
@@ -1096,9 +1099,9 @@ fn draw_video_tab(
                 .small(),
             );
         }
-        if video.geometry_supported {
-            resolution_selector(ui, video, id, "3D resolution", commands);
-        }
+    }
+    if let Some(id) = video.resolution_id.filter(|_| video.geometry_supported) {
+        resolution_selector(ui, video, id, "3D resolution", commands);
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2064,6 +2067,7 @@ mod tests {
             video: VideoSnapshot {
                 hud_visible: true,
                 widescreen_profile_id: Some("test-game"),
+                resolution_id: Some("test-game"),
                 widescreen_enabled: false,
                 geometry_supported: true,
                 ..Default::default()
@@ -2584,6 +2588,7 @@ mod tests {
         overlay.select_tab(Tab::Video);
         let mut video = VideoSnapshot {
             widescreen_profile_id: Some("wm2000"),
+            resolution_id: Some("test-geometry"),
             geometry_supported: true,
             game_resolution: RenderResolution::Double,
             ..VideoSnapshot::default()

@@ -406,6 +406,10 @@ pub struct VideoConfig {
     /// Session override for `frame_rate`; never saved.
     #[serde(skip)]
     pub frame_rate_override: Option<FrameRateTarget>,
+    /// Normalized SHA-256 of the booted ROM, which keys its saved 3D
+    /// resolution in `game_resolutions`.
+    #[serde(skip)]
+    pub rom_sha: Option<String>,
     #[serde(skip)]
     pub field_camera: CameraAspect,
     /// Render scale of the currently staged field (`1`, `2`, or `4`), synced
@@ -461,6 +465,7 @@ impl Default for VideoConfig {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            rom_sha: None,
             field_camera: CameraAspect::Original,
             staged_render_scale: 1,
             persist: true,
@@ -491,10 +496,19 @@ impl VideoConfig {
     pub fn game_resolution(&self) -> RenderResolution {
         self.resolution_override
             .or_else(|| {
-                crate::widescreen::profile_id()
+                self.resolution_key()
                     .and_then(|id| self.game_resolutions.get(id).copied())
             })
             .unwrap_or_default()
+    }
+
+    /// What this run's 3D resolution is saved under: the booted ROM, else the
+    /// linked title's profile.
+    pub fn resolution_key(&self) -> Option<&str> {
+        match &self.rom_sha {
+            Some(sha) => Some(sha),
+            None => crate::widescreen::profile_id(),
+        }
     }
 
     pub fn set_game_resolution(&mut self, id: &str, resolution: RenderResolution) {
@@ -614,12 +628,11 @@ impl VideoConfig {
 
     pub fn post_process_config(&self) -> fn64_render_wgpu::PostProcessConfig {
         // Run at most one VI de-blur mechanism and never sharpen 2x/4x
-        // MSAA-resolved edges: when `WgpuBackend` attaches `geometry_control`
-        // (titles with a widescreen/geometry profile), its CPU VI scanout
-        // bypasses VI resampling, dither restore, divot, and VI AA on native
-        // 1x fields. On native 1x fields without `geometry_control` (unprofiled
-        // titles, `ReferenceBackend`, or `--demo`), WGSL `post_vi_deblur.wgsl`
-        // sharpens blurred horizontal transitions instead.
+        // MSAA-resolved edges: under `WgpuBackend` (`geometry_control` set), its
+        // CPU VI scanout bypasses VI resampling, dither restore, divot, and VI
+        // AA on native 1x fields. Without it (`ReferenceBackend` or `--demo`),
+        // WGSL `post_vi_deblur.wgsl` sharpens blurred horizontal transitions
+        // instead.
         let wgsl_vi_deblur = self.effective_vi_deblur()
             && self.geometry_control.is_none()
             && self.staged_render_scale <= 1;
@@ -1130,6 +1143,7 @@ mod tests {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            rom_sha: None,
             persist: true,
             config_dir_override: None,
         };
@@ -1290,6 +1304,23 @@ mod tests {
         assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+    }
+
+    #[test]
+    fn an_unprofiled_rom_keeps_its_own_resolution_across_saves() {
+        let [first, second] = ["a", "b"].map(|digit| digit.repeat(64));
+        let mut video = VideoConfig {
+            rom_sha: Some(first.clone()),
+            geometry_control: Some(fn64_render_wgpu::PresentationGeometryControl::default()),
+            ..VideoConfig::default()
+        };
+        video.set_game_resolution(&first, RenderResolution::Quadruple);
+        let saved = toml::to_string_pretty(&video).unwrap();
+        let mut reloaded: VideoConfig = toml::from_str(&saved).unwrap();
+        reloaded.rom_sha = Some(first);
+        assert_eq!(reloaded.game_resolution(), RenderResolution::Quadruple);
+        reloaded.rom_sha = Some(second);
+        assert_eq!(reloaded.game_resolution(), RenderResolution::Native);
     }
 
     #[test]

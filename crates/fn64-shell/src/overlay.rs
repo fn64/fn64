@@ -510,7 +510,7 @@ fn key_label(key: KeyCode) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_snapshot<'a>(
     config: &InputConfig,
-    video: &VideoConfig,
+    video: &'a VideoConfig,
     hdr_active: bool,
     audio: fn64_ui::AudioSnapshot<'a>,
     netplay: fn64_ui::NetplaySnapshot<'a>,
@@ -550,6 +550,7 @@ fn build_snapshot<'a>(
             widescreen_profile_id: crate::widescreen::profile_id(),
             widescreen_enabled: crate::widescreen::enabled(),
             camera_aspect: aspect_to_ui(crate::widescreen::requested_aspect()),
+            resolution_id: video.resolution_key(),
             geometry_supported: video.geometry_control.is_some(),
             game_resolution: resolution_to_ui(video.game_resolution()),
             upscale_style: upscale_style_to_ui(video.effective_upscale_style()),

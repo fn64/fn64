@@ -3067,6 +3067,10 @@ metadata before a Release activates delivery; the realtime callback must
 Acquire that state before it can inspect the ring. Host device activation is
 therefore setup, while guest AI start remains the sole authority that admits
 tracked PCM to playback.
+When the ring runs short, the callback takes whole frames only, fades each
+channel from its last sample to silence over 5 ms, waits until 50 ms of PCM is
+queued again, and fades back in over 5 ms. Silence during that wait counts as
+underrun.
 The cpal adapter uses the device's default callback geometry. Schema v9 records
 the first callback size and every observed change together with each tracked
 DMA's resampled payload and resulting ring depth. These are host measurements,

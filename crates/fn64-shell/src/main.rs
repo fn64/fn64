@@ -1196,6 +1196,7 @@ mod game {
                 profile_paths.config_dir(),
                 session_video.overscan,
             );
+            video.rom_sha = Some(identity.id().to_owned());
             video.hud_override = session_video.hud;
             video.input_overlay_override = session_video.input_overlay;
             video.resolution_override = session_video
@@ -1611,10 +1612,10 @@ mod game {
                                             );
                                         }
                                     }
-                                    if crate::widescreen::profile_id().is_some() {
-                                        video.geometry_control = Some(control.clone());
-                                        video.apply_resolution();
-                                    }
+                                    // Every wgpu title can upscale its geometry;
+                                    // only the camera needs a title profile.
+                                    video.geometry_control = Some(control.clone());
+                                    video.apply_resolution();
                                     wgpu_control = Some(control);
                                     raw_dpc_session = Some(session);
                                     (
@@ -1676,7 +1677,7 @@ mod game {
                 .is_some_and(|scale| scale.factor() > 1)
                 && video.geometry_control.is_none()
             {
-                panic!("fn64-shell: the selected renderer and ROM have no higher-resolution geometry profile");
+                panic!("fn64-shell: --render-scale above 1 needs the wgpu renderer");
             }
             match render_backend {
                 RenderBackendRegistration::Local(backend) => {

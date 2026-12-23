@@ -568,6 +568,8 @@ pub struct VideoSnapshot<'a> {
     pub widescreen_profile_id: Option<&'a str>,
     pub widescreen_enabled: bool,
     pub camera_aspect: CameraAspect,
+    /// What a 3D resolution choice is saved under.
+    pub resolution_id: Option<&'a str>,
     pub geometry_supported: bool,
     pub game_resolution: RenderResolution,
     pub upscale_style: UpscaleStyle,
@@ -599,6 +601,7 @@ impl Default for VideoSnapshot<'_> {
             hud_visible: false,
             input_visualizer_visible: false,
             widescreen_profile_id: None,
+            resolution_id: None,
             widescreen_enabled: false,
             camera_aspect: CameraAspect::Original,
             geometry_supported: false,

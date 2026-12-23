@@ -169,8 +169,9 @@ edges and **Smooth** blends adjacent pixels when the image is enlarged. When
 the image is larger than the window, both filters average every source pixel
 that a window pixel covers. The selection is saved for the
 next launch. **3D resolution** controls how densely the GPU draws supported
-geometry. Choose **Native**, **2×**, or **4×** for NWXE. Menus and fields that
-cannot be reconstructed use the game's own VI image. A single launch accepts
+geometry. **Native**, **2×**, and **4×** are offered for every ROM under the
+wgpu renderer and saved per ROM. Menus and fields that cannot be reconstructed
+use the game's own VI image, so some ROMs show no change. A single launch accepts
 `--render-scale 1x|2x|4x`. The same values work for `render-scale` under
 `[video]` in `fn64.toml`. A saved `8x` setting loads as 4×.
 **Upscale style** chooses how that image is shown.
