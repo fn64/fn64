@@ -4,10 +4,13 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::cover::{cover_art, paint_cover};
 use super::logo::paint_controller_port;
-use super::model::{CouchCommand, CouchGame, CouchHomeSnapshot, HomeTab, PortOccupant};
+use super::model::{
+    CouchCommand, CouchGame, CouchHomeSnapshot, HomeTab, NativeStatus, PortOccupant,
+};
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
-    card_frame, child_at, drop_zone, hline, port_badge, port_status, primary_button, tab,
+    card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
+    tab, COMPILE_NATIVE,
 };
 
 const TOP_BAR: f32 = 60.0;
@@ -140,7 +143,7 @@ fn draw_library(
     // Short windows shrink the hero and covers so the shelf stays on screen.
     let body_height = ui.available_height();
     let hero_height = (body_height * 0.45).clamp(148.0, 210.0);
-    let card_height = (body_height - hero_height - 72.0).clamp(96.0, CARD.y);
+    let card_height = (body_height - hero_height - 92.0).clamp(96.0, CARD.y);
     let card = CARD * (card_height / CARD.y);
     let width = ui.available_width();
     match selected {
@@ -165,7 +168,25 @@ fn draw_library(
         }
     }
     ui.add_space(6.0);
-    ui.label(RichText::new("LIBRARY").color(TEXT_MUTED).small().strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("LIBRARY").color(TEXT_MUTED).small().strong());
+        let count = |test: fn(NativeStatus<'_>) -> bool| {
+            snapshot
+                .games
+                .iter()
+                .filter(|game| test(game.native))
+                .count()
+        };
+        let building = count(|status| status.in_progress());
+        if building > 0 {
+            let text = format!("{building} native builds to go");
+            ui.label(RichText::new(text).color(AMBER).small());
+        } else if count(|status| status == NativeStatus::InstantReady) > 1
+            && ui.small_button("Compile All Native").clicked()
+        {
+            commands.push(CouchCommand::CompileAllNative);
+        }
+    });
     if snapshot.games.is_empty() {
         ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));
         return;
@@ -211,6 +232,7 @@ fn draw_library(
                             });
                         }
                         ui.add(egui::Label::new(game.title).truncate());
+                        native_status(ui, game.native, false);
                     });
                     ui.add_space(8.0);
                 }
@@ -233,7 +255,7 @@ fn draw_drop_prompt(
         let title = if hovering_file {
             "Release to add"
         } else {
-            "Drop a ROM here"
+            "Drop ROMs or a folder here"
         };
         ui.label(RichText::new(title).size(18.0).strong());
         ui.label(
@@ -273,7 +295,14 @@ fn draw_hero(ui: &mut Ui, game: &CouchGame<'_>, size: Vec2, commands: &mut Vec<C
     if let Some(detail) = game.detail {
         content.add(egui::Label::new(RichText::new(detail).color(TEXT_MUTED)).truncate());
     }
-    content.add_space(8.0);
+    content.horizontal(|ui| {
+        if game.native.can_compile() && ui.small_button(COMPILE_NATIVE).clicked() {
+            commands.push(CouchCommand::CompileNative {
+                id: game.id.to_owned(),
+            });
+        }
+        native_status(ui, game.native, true);
+    });
     content.horizontal_wrapped(|ui| {
         if primary_button(ui, "Play Now").clicked() {
             commands.push(CouchCommand::Play {

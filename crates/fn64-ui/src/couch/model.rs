@@ -14,6 +14,47 @@ pub struct CouchGame<'a> {
     pub detail: Option<&'a str>,
     /// Content hash seeding the placeholder cover; the title seeds it if empty.
     pub content_hash: &'a str,
+    pub native: NativeStatus<'a>,
+}
+
+/// Where a game stands on its way to native code compiled on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeStatus<'a> {
+    /// Not known yet, or this build cannot compile games.
+    #[default]
+    Unavailable,
+    /// Playable now without native code.
+    InstantReady,
+    Queued,
+    Discovering,
+    Compiling,
+    Ready,
+    Failed {
+        reason: &'a str,
+    },
+}
+
+impl NativeStatus<'_> {
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Unavailable => None,
+            Self::InstantReady => Some("Instant Ready"),
+            Self::Queued => Some("Queued"),
+            Self::Discovering => Some("Discovering…"),
+            Self::Compiling => Some("Compiling Native…"),
+            Self::Ready => Some("Native Ready"),
+            Self::Failed { .. } => Some("Native Failed"),
+        }
+    }
+
+    /// Whether asking for a build now makes sense.
+    pub const fn can_compile(self) -> bool {
+        matches!(self, Self::InstantReady | Self::Failed { .. })
+    }
+
+    pub const fn in_progress(self) -> bool {
+        matches!(self, Self::Queued | Self::Discovering | Self::Compiling)
+    }
 }
 
 /// Who sits on a controller port.
@@ -165,6 +206,8 @@ pub struct GameSnapshot<'a> {
     pub frame_rate: Option<FrameRateTarget>,
     pub texture_packs: &'a [TexturePack<'a>],
     pub export: ExportStatus<'a>,
+    /// The running game's native build. `engine` says what is running now.
+    pub native: NativeStatus<'a>,
 }
 
 /// Typed user actions from either Couch view.
@@ -174,9 +217,18 @@ pub enum CouchCommand {
     OpenRomDialog,
     /// A `.z64`/`.n64`/`.v64` file was dropped. Content is not yet validated.
     RomDropped(PathBuf),
+    /// Anything else dropped on the home view, such as a folder of ROMs. The
+    /// host decides what it is.
+    PathDropped(PathBuf),
     Play {
         id: String,
     },
+    /// Compile this game to native code in the background.
+    CompileNative {
+        id: String,
+    },
+    /// Compile every listed game that has no native code yet.
+    CompileAllNative,
     HostOnline {
         id: String,
     },

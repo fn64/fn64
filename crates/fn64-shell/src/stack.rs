@@ -109,6 +109,10 @@ pub fn banner(knobs: &crate::cli::Knobs, active_renderer: Option<&str>) -> Strin
     let mut out = String::new();
     out.push_str("[fn64-stack] ---- this build is running on ----\n");
     out.push_str(&format!("[fn64-stack] recompiler : {RECOMPILER_LANE}\n"));
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    if let Some(rom) = crate::native_program::installed() {
+        out.push_str(&format!("[fn64-stack] native code: ROM {rom}\n"));
+    }
     match active_renderer {
         Some(renderer) => {
             out.push_str(&format!(

@@ -489,6 +489,7 @@ mod tests {
         // The proof measures whole-process thread counts, so it runs in a
         // dedicated child process (the Stage 8a pattern) where no parallel
         // test's threads can skew the census.
+        let _forks = crate::hold_test_forks();
         let output = Command::new(std::env::current_exe().expect("locate shell test binary"))
             .arg("--exact")
             .arg(

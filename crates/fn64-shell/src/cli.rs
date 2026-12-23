@@ -319,6 +319,11 @@ pub struct Cli {
     #[arg(long, value_name = "COUNT")]
     pub resident_sections: Option<usize>,
 
+    /// For this launch, boot the ROM on the dynamic engine even if a native
+    /// build of it is cached.
+    #[arg(long)]
+    pub no_native: bool,
+
     /// Open Video settings before gameplay. A content-free build opens the settings editor.
     #[arg(long, conflicts_with = "demo")]
     pub settings: bool,
@@ -748,6 +753,8 @@ pub struct Knobs {
     pub diagnostics: DiagnosticKnobs,
     pub debug: DebugKnobs,
     pub netplay_relay_url: String,
+    /// Ignore a cached native build of `rom`.
+    pub no_native: bool,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -787,6 +794,7 @@ impl PartialEq for Knobs {
             && self.diagnostics == other.diagnostics
             && self.debug == other.debug
             && self.netplay_relay_url == other.netplay_relay_url
+            && self.no_native == other.no_native
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1077,6 +1085,7 @@ impl Default for Knobs {
             },
             debug: DebugKnobs::default(),
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
+            no_native: false,
             settings: false,
             demo: false,
             print_config: false,
@@ -1620,6 +1629,7 @@ impl Knobs {
                 .relay_url
                 .or(relay_url)
                 .unwrap_or(default.netplay_relay_url),
+            no_native: cli.no_native,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,

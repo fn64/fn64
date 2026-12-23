@@ -13,6 +13,9 @@ pub(in crate::commands) enum BuildProfile {
     PlayO3Thin,
     PlayO2Cgu4Thin,
     PlayO3Cgu4Thin,
+    /// The local desktop build: tuned for this machine's CPU, so its output is
+    /// not portable. The runtime must be built with the same target CPU.
+    PlayNative,
 }
 
 pub(super) struct CompilerFlags {
@@ -41,6 +44,7 @@ impl BuildProfile {
             PlayO3Thin => ("opt-level=3", 1, true),
             PlayO2Cgu4Thin => ("opt-level=2", 4, true),
             PlayO3Cgu4Thin => ("opt-level=3", 4, true),
+            PlayNative => ("opt-level=3", 1, true),
         };
         // Preserve the original gate's argument order and its v1 cache keys.
         let mut driver = vec![
@@ -52,7 +56,11 @@ impl BuildProfile {
             "-C",
         ];
         let mut shard = driver.clone();
-        driver.push("codegen-units=4");
+        driver.push(if self == PlayNative {
+            "codegen-units=1"
+        } else {
+            "codegen-units=4"
+        });
         shard.push(if shard_cgus == 1 {
             "codegen-units=1"
         } else {
@@ -73,6 +81,11 @@ impl BuildProfile {
                 },
             ]);
             driver.extend(["-C", if thin { "lto=thin" } else { "lto=off" }]);
+        }
+        if self == PlayNative {
+            for flags in [&mut shard, &mut driver] {
+                flags.extend(["-C", "target-cpu=native"]);
+            }
         }
         CompilerFlags {
             shard,
@@ -122,7 +135,7 @@ mod tests {
         for &profile in BuildProfile::value_variants() {
             let name = profile.name();
             assert_eq!(BuildProfile::from_str(&name, false).unwrap(), profile);
-            if profile == BuildProfile::Gate {
+            if matches!(profile, BuildProfile::Gate | BuildProfile::PlayNative) {
                 continue;
             }
             let flags = profile.flags();
@@ -145,6 +158,13 @@ mod tests {
             assert!(combinations.insert((opt, flags.shard_cgus, thin)));
         }
         assert_eq!(combinations.len(), 8);
+        let native = BuildProfile::PlayNative.flags();
+        for flags in [&native.shard, &native.driver] {
+            for flag in ["opt-level=3", "codegen-units=1", "target-cpu=native"] {
+                assert!(flags.contains(&flag), "{flag}");
+            }
+        }
+        assert!(native.driver.contains(&"lto=thin"));
         assert!(BuildProfile::from_str("play-o0", false).is_err());
     }
 }

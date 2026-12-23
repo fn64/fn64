@@ -1,5 +1,5 @@
-//! The home view's ROM shelf: recently booted ROMs, then ROMs found in the
-//! profile's `roms` folder, `~/ROMs` and its immediate subfolders. Nothing
+//! The home view's ROM shelf: recently booted ROMs, then files and folders the
+//! player dropped on it, then ROMs found in the profile's `roms` folder, `~/ROMs` and its immediate subfolders. Nothing
 //! deeper is searched.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::profile_paths::ProfilePaths;
 
 const RECENT_LIMIT: usize = 12;
-const SHELF_LIMIT: usize = 48;
+const SHELF_LIMIT: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfRom {
@@ -20,13 +20,82 @@ fn recent_file(paths: &ProfilePaths) -> PathBuf {
     paths.roms_dir().with_file_name("recent-roms.json")
 }
 
-fn load_recent(file: &Path) -> Vec<PathBuf> {
+/// Files and folders dropped on the home view.
+fn added_file(paths: &ProfilePaths) -> PathBuf {
+    paths.roms_dir().with_file_name("added-roms.json")
+}
+
+/// Native builds that were interrupted when a game started.
+fn unfinished_builds_file(paths: &ProfilePaths) -> PathBuf {
+    paths
+        .roms_dir()
+        .with_file_name("unfinished-native-builds.json")
+}
+
+fn save_list(file: &Path, list: &[PathBuf]) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(file, serde_json::to_vec_pretty(list)?)
+}
+
+/// Keep dropped files and folders on the shelf.
+pub fn add(paths: &ProfilePaths, dropped: &[PathBuf]) -> std::io::Result<()> {
+    let file = added_file(paths);
+    let mut added = load_list(&file);
+    for path in dropped {
+        let path = std::path::absolute(path)?;
+        if !added.contains(&path) {
+            added.push(path);
+        }
+    }
+    save_list(&file, &added)
+}
+
+/// The ROMs at `path`: itself, or those in the folder and its immediate
+/// subfolders.
+pub fn roms_at(path: &Path) -> Vec<PathBuf> {
+    if path.is_dir() {
+        return with_subfolders(path)
+            .iter()
+            .flat_map(|folder| roms_in(folder))
+            .collect();
+    }
+    if is_rom(path) && path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn roms_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(listing) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = listing
+        .filter_map(Result::ok)
+        .map(|item| item.path())
+        .filter(|path| is_rom(path) && path.is_file())
+        .collect();
+    found.sort();
+    found
+}
+
+pub fn save_unfinished_builds(paths: &ProfilePaths, roms: &[PathBuf]) -> std::io::Result<()> {
+    save_list(&unfinished_builds_file(paths), roms)
+}
+
+pub fn load_unfinished_builds(paths: &ProfilePaths) -> Vec<PathBuf> {
+    load_list(&unfinished_builds_file(paths))
+}
+
+fn load_list(file: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
     serde_json::from_str(&text).unwrap_or_else(|error| {
         eprintln!(
-            "[fn64-shell] ignoring unreadable recent-ROM list {}: {error}",
+            "[fn64-shell] ignoring unreadable ROM list {}: {error}",
             file.display()
         );
         Vec::new()
@@ -37,14 +106,11 @@ fn load_recent(file: &Path) -> Vec<PathBuf> {
 pub fn remember(paths: &ProfilePaths, rom: &Path) -> std::io::Result<()> {
     let rom = std::path::absolute(rom)?;
     let file = recent_file(paths);
-    let mut recent = load_recent(&file);
+    let mut recent = load_list(&file);
     recent.retain(|known| *known != rom);
     recent.insert(0, rom);
     recent.truncate(RECENT_LIMIT);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(file, serde_json::to_vec_pretty(&recent)?)
+    save_list(&file, &recent)
 }
 
 fn is_rom(path: &Path) -> bool {
@@ -93,26 +159,23 @@ fn entry(path: PathBuf, detail: &'static str) -> ShelfRom {
     }
 }
 
-fn collect(recent: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<ShelfRom> {
+fn collect(recent: Vec<PathBuf>, added: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<ShelfRom> {
     let mut shelf: Vec<ShelfRom> = recent
         .into_iter()
         .filter(|path| path.is_file())
         .map(|path| entry(path, "Recently played"))
         .collect();
-    for folder in folders {
-        let Ok(listing) = std::fs::read_dir(folder) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = listing
-            .filter_map(Result::ok)
-            .map(|item| item.path())
-            .filter(|path| is_rom(path) && path.is_file())
-            .collect();
-        found.sort();
-        for path in found {
-            if shelf.iter().all(|known| known.path != path) {
-                shelf.push(entry(path, "Found on this Mac"));
-            }
+    let added = added
+        .iter()
+        .flat_map(|path| roms_at(path))
+        .map(|path| entry(path, "Added by you"));
+    let found = folders
+        .iter()
+        .flat_map(|folder| roms_in(folder))
+        .map(|path| entry(path, "Found on this Mac"));
+    for rom in added.chain(found) {
+        if shelf.iter().all(|known| known.path != rom.path) {
+            shelf.push(rom);
         }
     }
     shelf.truncate(SHELF_LIMIT);
@@ -120,7 +183,11 @@ fn collect(recent: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<ShelfRom> {
 }
 
 pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
-    collect(load_recent(&recent_file(paths)), &game_folders(paths))
+    collect(
+        load_list(&recent_file(paths)),
+        load_list(&added_file(paths)),
+        &game_folders(paths),
+    )
 }
 
 #[cfg(test)]
@@ -145,5 +212,35 @@ mod tests {
         let titles: Vec<_> = shelf.iter().map(|rom| rom.title.as_str()).collect();
         assert_eq!(titles, ["beta", "alpha"]);
         assert_eq!(shelf[0].detail, "Recently played");
+    }
+
+    #[test]
+    fn dropped_folders_stay_on_the_shelf_and_reach_one_level_down() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        let games = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(games.path().join("wrestling/deeper")).unwrap();
+        let [top, sub, deep, text] = [
+            "top.z64",
+            "wrestling/sub.v64",
+            "wrestling/deeper/deep.z64",
+            "a.txt",
+        ]
+        .map(|name| games.path().join(name));
+        for file in [&top, &sub, &deep, &text] {
+            std::fs::write(file, b"rom").unwrap();
+        }
+        assert_eq!(roms_at(games.path()), [top.clone(), sub.clone()]);
+        assert_eq!(roms_at(&top), std::slice::from_ref(&top));
+        assert!(roms_at(&text).is_empty());
+
+        add(&paths, &[games.path().to_path_buf()]).unwrap();
+        add(&paths, &[top.clone(), games.path().to_path_buf()]).unwrap();
+        let listed: Vec<_> = discover(&paths).into_iter().map(|rom| rom.path).collect();
+        assert_eq!(listed, [top.clone(), sub]);
+
+        assert!(load_unfinished_builds(&paths).is_empty());
+        save_unfinished_builds(&paths, std::slice::from_ref(&top)).unwrap();
+        assert_eq!(load_unfinished_builds(&paths), [top]);
     }
 }

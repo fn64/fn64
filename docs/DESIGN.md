@@ -1009,10 +1009,39 @@ process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
 takes the right quarter of the window and the frame is fitted into the rest;
 opening the settings overlay hides it. A saved HUD choice is not applied at
 launch on this lane, so nothing covers the game until F3. Chat is a local echo, and the drawer
-says so for online play, texture packs, export and V-Sync, none of which it
-drives. The save chip is a guess unless
+says so for online play, texture packs, standalone export and V-Sync, none of
+which it drives. The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write
 and a file of another device's size is refused.
+
+**Local native builds.** On this lane `crates/fn64-shell/src/aot_manager.rs`
+compiles a ROM on the user's machine and `--rom` prefers the result, whether it
+comes from the command line, the shelf, a drop or a restart (`--no-native`
+skips it once). The builder is the field builder, `fn64-discover
+build-aot-probe --host shell` ([FAST-LOOP](FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)):
+the driver it links calls `run_native` in the shell itself, built as a library
+by `crates/fn64-shell/play/Cargo.toml`, so a native game is the ordinary shell
+plus one ROM's generated bank. `--overlays dynamic` compiles the resident bank
+only and leaves every overlay to the dynamic-mapped runtime. That needs no
+generation activation: the shards check each live instruction word, so code
+replaced under the bank exits as `ImageChanged` instead of running stale.
+`scripts/install-desktop-app.sh` builds the app and its engine (generator,
+shell library, toolchain path) from one clean revision into
+`<data>/fn64/aot-engine/<revision>`. Builds run two to four at a time as
+subprocesses in their own process groups and publish
+`<data>/fn64/aot-cache/<rom sha256>/fn64-<rom sha256>` with a receipt naming the
+engine revision and the executable's digest. Another revision or a damaged file
+is a miss. Starting a game from the home view kills running builds, and the next
+home view resumes them. A native build is faster, not a 60 fps guarantee. On an
+M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced window at 59.6
+fields/s (33.9 on the dynamic engine before this change), but 9,000 fields that
+reach its attract-mode matches average 17.5 ms and 54.4 fields/s. RSP microcode
+interpretation, dynamic overlays and per-block dispatch split the rest.
+Comparing frames with the dynamic engine needs care when a game's idle thread
+spins on `rand()`: a few cycles of slice skew reseed later attract matches. The
+dynamic engine diverged from itself at the same field when `--diag-entry-count`
+moved the entry Count from 0 to 5000. Native games embed code derived from the
+user's ROM and are tuned to the local CPU: they are private and must not be distributed.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread

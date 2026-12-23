@@ -80,6 +80,17 @@ impl ProfilePaths {
         &self.roms_dir
     }
 
+    /// Natively compiled games. Private: they contain code derived from the
+    /// user's ROMs.
+    pub fn aot_cache_dir(&self) -> PathBuf {
+        self.roms_dir.with_file_name("aot-cache")
+    }
+
+    /// Prebuilt engines, one folder per revision, that compile those games.
+    pub fn aot_engine_dir(&self) -> PathBuf {
+        self.roms_dir.with_file_name("aot-engine")
+    }
+
     pub fn bug_reports_dir(&self) -> PathBuf {
         self.saves_dir
             .parent()

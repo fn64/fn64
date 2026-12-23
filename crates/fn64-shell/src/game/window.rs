@@ -17,7 +17,7 @@ use crate::overlay::{
 };
 use crate::present::Presenter;
 use crate::video_config::RenderResolution;
-use fn64_ui::couch::{CouchCommand, GameAspect, InternalResolution};
+use fn64_ui::couch::{CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -79,6 +79,17 @@ pub(super) struct WindowApp {
     restart_requested: bool,
     /// A vetted ROM dropped on the running game; the restart boots it.
     next_rom: Option<std::path::PathBuf>,
+    #[cfg(not(fn64_game_linked))]
+    native: Option<NativeBuild>,
+}
+
+/// The running ROM's native build, as the drawer reports and drives it.
+#[cfg(not(fn64_game_linked))]
+struct NativeBuild {
+    builds: crate::aot_manager::AotManager,
+    rom: std::path::PathBuf,
+    /// This process already runs it.
+    running: bool,
 }
 
 impl WindowApp {
@@ -141,6 +152,55 @@ impl WindowApp {
             shutdown_sent: false,
             restart_requested: false,
             next_rom: None,
+            #[cfg(not(fn64_game_linked))]
+            native: None,
+        }
+    }
+
+    /// Let the drawer report and start this ROM's native build.
+    #[cfg(not(fn64_game_linked))]
+    pub(super) fn offer_native_build(
+        &mut self,
+        paths: &crate::profile_paths::ProfilePaths,
+        rom: &std::path::Path,
+        running: bool,
+    ) {
+        let builds = crate::aot_manager::AotManager::new(paths, || {});
+        if !running {
+            builds.scan([rom.to_path_buf()]);
+        }
+        self.native = Some(NativeBuild {
+            builds,
+            rom: rom.to_path_buf(),
+            running,
+        });
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    fn choose_engine(&mut self, event_loop: &ActiveEventLoop, mode: EngineMode) {
+        use crate::aot_manager::Phase;
+        let Some(native) = &self.native else {
+            return;
+        };
+        match (mode, native.running) {
+            (EngineMode::InstantPlay, true) => {
+                self.couch_note("Start with --no-native to run this game without native code.");
+            }
+            (EngineMode::LocalNativeAot, false) => {
+                if let Some(reason) = native.builds.unavailable() {
+                    let text = format!("Cannot compile natively: {reason}.");
+                    self.couch_note(&text);
+                } else if native.builds.phase(&native.rom) != Some(Phase::Ready) {
+                    native.builds.enqueue([native.rom.clone()]);
+                    self.couch_note("Compiling in the background; keep playing.");
+                } else if self.census_armed {
+                    self.couch_note("This measured run ends at its pump budget.");
+                } else {
+                    self.restart_requested = true;
+                    self.shutdown(event_loop, "restart-native", Some(0));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -203,6 +263,9 @@ impl WindowApp {
     /// Rust after the event loop returned, where an emulation-thread panic
     /// may resume unwinding.
     pub(super) fn finish(&mut self) -> Option<ExitReport> {
+        // A build must not outlive this process image into a restart.
+        #[cfg(not(fn64_game_linked))]
+        drop(self.native.take());
         self.join_session();
         match self.joined.take()? {
             Ok(report) => Some(report),
@@ -602,10 +665,24 @@ impl WindowApp {
             return;
         };
         dock.set_suspended(self.overlay.open);
+        #[cfg(not(fn64_game_linked))]
+        let (engine, phase) = match &self.native {
+            Some(native) if native.running => (EngineMode::LocalNativeAot, None),
+            Some(native) => (EngineMode::InstantPlay, native.builds.phase(&native.rom)),
+            None => (EngineMode::InstantPlay, None),
+        };
+        #[cfg(not(fn64_game_linked))]
+        let native = phase
+            .as_ref()
+            .map_or(NativeStatus::Unavailable, |phase| phase.to_ui());
+        #[cfg(fn64_game_linked)]
+        let (engine, native) = (EngineMode::InstantPlay, NativeStatus::Unavailable);
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
             &DockHost {
+                engine,
+                native,
                 video: &self.video,
                 port_mask: self.gamepads.connected_port_mask(),
                 save_chip: Some(&self.save_chip),
@@ -688,8 +765,14 @@ impl WindowApp {
             | CouchCommand::SetTexturePack { .. } => {
                 self.couch_note("Texture packs are not available from the drawer yet.");
             }
-            CouchCommand::SetEngineMode(_) | CouchCommand::ExportStandaloneApp => {
-                self.couch_note("Native export is not available yet.");
+            #[cfg(not(fn64_game_linked))]
+            CouchCommand::SetEngineMode(mode) => self.choose_engine(event_loop, mode),
+            #[cfg(fn64_game_linked)]
+            CouchCommand::SetEngineMode(_) => {
+                self.couch_note("This build is linked to one engine.");
+            }
+            CouchCommand::ExportStandaloneApp => {
+                self.couch_note("Standalone export is not available yet.");
             }
             // Mute state lives in the dock (there is no voice chat to mute);
             // the rest are home-view commands.
@@ -697,6 +780,9 @@ impl WindowApp {
             | CouchCommand::SetDeafened(_)
             | CouchCommand::SetPushToTalk(_)
             | CouchCommand::OpenRomDialog
+            | CouchCommand::PathDropped(_)
+            | CouchCommand::CompileNative { .. }
+            | CouchCommand::CompileAllNative
             | CouchCommand::Play { .. } => return,
         }
         self.request_redraw_if_visible();

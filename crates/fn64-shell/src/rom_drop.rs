@@ -4,7 +4,10 @@
 //! dropped on it, picked in the file dialog, or played from the shelf.
 //! `fn64-abi` state and winit's event loop are both once-per-process, so
 //! booting is a [`crate::relaunch`] with `--rom <path>`, exactly like the ROM
-//! linker. The file is vetted here first, on a worker thread, so a file that
+//! linker. That relaunch enters the ROM's native build if one is cached.
+//! Several ROMs or a folder dropped at once are not a request to play: they
+//! join the shelf and the native build queue ([`crate::aot_manager`]).
+//! A file to boot is vetted here first, on a worker thread, so a file that
 //! cannot boot is reported in this window instead of killing the next process.
 
 use std::path::{Path, PathBuf};
@@ -21,6 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::aot_manager::{AotManager, Phase};
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
@@ -49,6 +53,8 @@ enum Wake {
     Vetted(Result<PathBuf, String>),
     /// The file dialog closed; `None` is a cancel.
     Picked(Result<Option<PathBuf>, String>),
+    /// A native build moved on.
+    NativePhase,
 }
 
 /// The platform's own file dialog, run off the event loop.
@@ -73,6 +79,8 @@ fn pick_rom() -> Result<Option<PathBuf>, String> {
 }
 
 struct RomDropApp {
+    paths: ProfilePaths,
+    native: AotManager,
     proxy: EventLoopProxy<Wake>,
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
@@ -124,6 +132,59 @@ impl RomDropApp {
         self.request_redraw();
     }
 
+    /// Act on everything dropped since the last frame.
+    fn take_drops(&mut self, drops: Vec<PathBuf>) {
+        let mut roms: Vec<PathBuf> = drops
+            .iter()
+            .flat_map(|path| crate::rom_shelf::roms_at(path))
+            .collect();
+        match (drops.as_slice(), roms.len()) {
+            ([], _) => return,
+            ([only], 1) if *only == roms[0] => {
+                self.vet(roms.remove(0));
+                return;
+            }
+            ([only], 0) if only.is_dir() => {
+                self.error = Some(format!("No ROMs in {}.", only.display()));
+            }
+            (_, 0) => {
+                self.error = Some("Not a ROM: use a .z64, .n64, or .v64 file.".to_owned());
+            }
+            (_, count) => {
+                self.error = crate::rom_shelf::add(&self.paths, &drops)
+                    .err()
+                    .map(|error| format!("cannot remember the added ROMs: {error}"));
+                self.refresh_shelf();
+                self.compile(roms);
+                if self.native.unavailable().is_none() {
+                    self.status = Some(format!(
+                        "Added {count} ROMs. Compiling in the background; starting a game pauses it."
+                    ));
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn refresh_shelf(&mut self) {
+        self.shelf = crate::rom_shelf::discover(&self.paths);
+        self.shelf_ids = shelf_ids(&self.shelf);
+        self.native
+            .scan(self.shelf.iter().map(|rom| rom.path.clone()));
+    }
+
+    fn compile(&mut self, roms: Vec<PathBuf>) {
+        if let Some(reason) = self.native.unavailable() {
+            self.status = Some(format!("Cannot compile natively: {reason}."));
+        }
+        self.native.enqueue(roms);
+    }
+
+    fn shelf_path(&self, id: &str) -> Option<PathBuf> {
+        let index = self.shelf_ids.iter().position(|known| known == id)?;
+        Some(self.shelf[index].path.clone())
+    }
+
     fn open_dialog(&mut self) {
         if self.picking {
             return;
@@ -142,14 +203,21 @@ impl RomDropApp {
 
     fn apply(&mut self, command: CouchCommand) {
         match command {
-            CouchCommand::RomDropped(path) => self.vet(path),
+            CouchCommand::CompileNative { id } => {
+                let rom = self.shelf_path(&id);
+                self.compile(rom.into_iter().collect());
+            }
+            CouchCommand::CompileAllNative => {
+                let roms = self
+                    .shelf
+                    .iter()
+                    .map(|rom| rom.path.clone())
+                    .filter(|rom| self.native.phase(rom) == Some(Phase::InstantReady))
+                    .collect();
+                self.compile(roms);
+            }
             CouchCommand::Play { id } => {
-                let path = id
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| self.shelf.get(index))
-                    .map(|rom| rom.path.clone());
-                if let Some(path) = path {
+                if let Some(path) = self.shelf_path(&id) {
                     self.vet(path);
                 }
             }
@@ -175,15 +243,22 @@ impl RomDropApp {
         let controller = self.gamepads.active_name();
         let mask = self.gamepads.connected_port_mask();
         let names = ["You", "Player 2", "Player 3", "Player 4"];
+        let phases: Vec<Option<Phase>> = self
+            .shelf
+            .iter()
+            .map(|rom| self.native.phase(&rom.path))
+            .collect();
         let games: Vec<CouchGame<'_>> = self
             .shelf
             .iter()
             .zip(&self.shelf_ids)
-            .map(|(rom, id)| CouchGame {
+            .zip(&phases)
+            .map(|((rom, id), phase)| CouchGame {
                 id,
                 title: &rom.title,
                 detail: Some(rom.detail),
                 content_hash: "",
+                native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
             })
             .collect();
         let snapshot = CouchHomeSnapshot {
@@ -230,9 +305,16 @@ impl RomDropApp {
             );
             return;
         }
+        let mut drops = Vec::new();
         for command in frame.commands {
-            self.apply(command);
+            match command {
+                CouchCommand::RomDropped(path) | CouchCommand::PathDropped(path) => {
+                    drops.push(path);
+                }
+                command => self.apply(command),
+            }
         }
+        self.take_drops(drops);
     }
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
@@ -275,6 +357,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.error = Some(error);
                 self.request_redraw();
             }
+            Wake::NativePhase => self.request_redraw(),
             Wake::Picked(picked) => {
                 self.picking = false;
                 match picked {
@@ -335,18 +418,34 @@ impl ApplicationHandler<Wake> for RomDropApp {
     }
 }
 
+/// Paths, so a game keeps its identity and selection when the shelf reorders.
+fn shelf_ids(shelf: &[ShelfRom]) -> Vec<String> {
+    shelf
+        .iter()
+        .map(|rom| rom.path.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 pub fn run(paths: ProfilePaths) -> ! {
-    let shelf = crate::rom_shelf::discover(&paths);
-    let shelf_ids = (0..shelf.len()).map(|index| index.to_string()).collect();
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    let native = AotManager::new(&paths, move || {
+        // A closed loop has nobody left to tell.
+        let _ = proxy
+            .lock()
+            .expect("event-loop proxy poisoned")
+            .send_event(Wake::NativePhase);
+    });
     let mut app = RomDropApp {
+        paths,
+        native,
         proxy: event_loop.create_proxy(),
         couch: CouchUi::new(),
-        shelf,
-        shelf_ids,
+        shelf: Vec::new(),
+        shelf_ids: Vec::new(),
         status: None,
         picking: false,
         gamepads: Gamepads::new(),
@@ -356,8 +455,17 @@ pub fn run(paths: ProfilePaths) -> ! {
         error: None,
         outcome: Outcome::Quit,
     };
+    app.refresh_shelf();
+    let mut unfinished = crate::rom_shelf::load_unfinished_builds(&app.paths);
+    unfinished.retain(|rom| rom.is_file());
+    app.native.enqueue(unfinished);
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Outcome::Failed(format!("event loop error: {error}"));
+    }
+    // The game about to start gets the CPU; the next home view resumes these.
+    let unfinished = app.native.shutdown();
+    if let Err(error) = crate::rom_shelf::save_unfinished_builds(&app.paths, &unfinished) {
+        eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
     }
     match app.outcome {
         Outcome::Quit => std::process::exit(0),

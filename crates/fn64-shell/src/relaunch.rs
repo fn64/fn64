@@ -24,6 +24,11 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     let mut i = 1;
     while i < current_args.len() {
         let arg = &current_args[i];
+        // `--no-native` is for one launch; a restart may be to go native.
+        if arg == "--no-native" {
+            i += 1;
+            continue;
+        }
         if rom_override.is_some() {
             if arg == "--rom" {
                 // Skip both `--rom` and its value if present.
@@ -48,18 +53,23 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
 }
 
 /// Replace the current process image with a fresh invocation of the current
-/// executable (optionally supplying `--rom <path>`).
+/// executable (optionally supplying `--rom <path>`). See [`exec`].
+pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => exec(&exe, rom_override),
+        Err(error) => error,
+    }
+}
+
+/// Replace the current process image with `exe`, keeping this process's
+/// arguments apart from `--rom`.
 ///
 /// Only returns on failure (on Unix `execv` replaces the process image in
 /// place; on Windows the spawned child takes over and this process exits 0).
-pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
+pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
 
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(err) => return err,
-    };
     let current_args: Vec<OsString> = std::env::args_os().collect();
     let mut argv = build_relaunch_argv(&current_args, rom_override);
     if argv.is_empty() {
@@ -104,7 +114,7 @@ pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
 
     #[cfg(not(unix))]
     {
-        match std::process::Command::new(&exe).args(&argv[1..]).spawn() {
+        match std::process::Command::new(exe).args(&argv[1..]).spawn() {
             Ok(_) => std::process::exit(0),
             Err(err) => err,
         }
@@ -148,7 +158,12 @@ mod tests {
             os(&["/app/fn64", "--settings", "--rom", "/cache/abc.z64"])
         );
 
-        // `None` preserves argv verbatim (used for RestartNow).
+        // `None` preserves the ROM and settings (used for RestartNow).
         assert_eq!(build_relaunch_argv(&base, None), base);
+        let once = os(&["/app/fn64", "--no-native", "--rom", "/a.z64"]);
+        assert_eq!(
+            build_relaunch_argv(&once, None),
+            os(&["/app/fn64", "--rom", "/a.z64"])
+        );
     }
 }

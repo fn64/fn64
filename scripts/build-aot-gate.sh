@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Emit Cargo messages for the gate, or its standalone K10 field runtime.
+# Emit Cargo messages for the gate, its standalone K10 field runtime, or the
+# desktop shell library that natively compiled games link.
 set -euo pipefail
 unset CDPATH
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -13,8 +14,11 @@ targets=(-p fn64-discover --bin fn64-discover)
 if [[ $# == 1 && ${1:-} == --k10 ]]; then
   manifest=tools/k10-probe/Cargo.toml
   targets=(--lib --bin fn64-k10-probe)
+elif [[ $# == 1 && ${1:-} == --shell ]]; then
+  manifest=crates/fn64-shell/play/Cargo.toml
+  targets=(--lib)
 elif [[ $# != 0 ]]; then
-  echo 'usage: scripts/build-aot-gate.sh [--k10]' >&2
+  echo 'usage: scripts/build-aot-gate.sh [--k10|--shell]' >&2
   exit 2
 fi
 if revision=$(git rev-parse --verify HEAD 2>/dev/null); then

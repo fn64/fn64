@@ -79,6 +79,9 @@
 // game linked) the binary's `main` never touches them, so `dead_code` would
 // fire on every item -- allow it here rather than littering per-item
 // attributes; the tests + game module are the real users.
+/// Local native compilation of ROMs, and the cache of its results.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod aot_manager;
 #[allow(dead_code)]
 mod app_identity;
 #[allow(dead_code)]
@@ -151,6 +154,9 @@ mod intake;
 mod library;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod netplay;
+/// Native code for one ROM, linked in by a generated driver.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod native_program;
 #[allow(dead_code)]
 mod overlay;
 /// The window presentation surface: one wgpu surface, one texture upload per
@@ -209,6 +215,19 @@ mod trip_report;
 mod video_config;
 #[allow(dead_code)]
 mod zoom_fill;
+
+/// Tests that start child processes hold this shared; a test that drops a file
+/// lock and takes it again holds it alone. A child forked in between would
+/// inherit the locked descriptor and keep it until its exec.
+#[cfg(test)]
+static TEST_FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+fn hold_test_forks() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FORKS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn launch_knobs() -> Option<cli::Knobs> {
     let knobs = cli::Knobs::from_process();
@@ -269,8 +288,50 @@ fn launch_knobs() -> Option<cli::Knobs> {
     Some(knobs)
 }
 
+/// The engine revision natively compiled games are bound to: the clean commit
+/// `scripts/build-aot-gate.sh` stamped, or empty for an ordinary build.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub const ENGINE_REVISION: &[u8] = match option_env!("FN64_AOT_CACHE_REVISION") {
+    Some(revision) => revision.as_bytes(),
+    None => b"",
+};
+
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+#[allow(unused_imports)] // For the generated driver; see `play/Cargo.toml`.
+pub use fn64_session::GeneratedProgram;
+
+/// Entry point of a natively compiled game: this shell, plus `program` for the
+/// ROM with SHA-256 `rom_digest`.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+#[allow(dead_code)]
+pub fn run_native(rom_digest: [u8; 32], program: fn() -> GeneratedProgram) {
+    native_program::install(rom_digest, program);
+    run_unlinked();
+}
+
+/// Become the native build of `--rom` if one is cached. Every way of starting
+/// a game goes through here: the command line, and the relaunches behind the
+/// shelf, a dropped ROM and a restart.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+fn enter_native_build(knobs: &cli::Knobs) {
+    let Some(rom) = knobs.rom.as_deref().filter(|_| !knobs.no_native) else {
+        return;
+    };
+    if let Some(game) = aot_manager::native_executable(&knobs.profile_paths(), rom) {
+        println!("[fn64-shell] starting native build {}", game.display());
+        let error = relaunch::exec(&game, None);
+        eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
+    }
+}
+
 #[cfg(not(fn64_game_linked))]
+#[allow(dead_code)] // Natively compiled games enter through `run_native`.
 fn main() {
+    run_unlinked();
+}
+
+#[cfg(not(fn64_game_linked))]
+fn run_unlinked() {
     // Unlinked build: no game symbols were linked (RECOMPILED_DIR was unset
     // at build time -- see build.rs). `--demo` drives the real window,
     // framebuffer conversion, and overlay from a synthetic RDRAM field so the
@@ -284,6 +345,8 @@ fn main() {
     let Some(knobs) = launch_knobs() else {
         return;
     };
+    #[cfg(fn64_runtime_rom)]
+    enter_native_build(&knobs);
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
     println!("{}", stack::banner(&knobs, None));
@@ -1867,8 +1930,24 @@ mod game {
                 );
             }
             #[cfg(not(fn64_game_linked))]
+            let generated = (!knobs.no_native)
+                .then(|| crate::native_program::take_for(identity.id()))
+                .flatten();
+            #[cfg(not(fn64_game_linked))]
+            println!(
+                "[fn64-shell] engine: {}",
+                if generated.is_some() {
+                    "native (this ROM's resident code is compiled; overlays run dynamically)"
+                } else {
+                    "dynamic"
+                }
+            );
+            #[cfg(not(fn64_game_linked))]
             installed_rom
-                .start(fn64_session::StartOptions::default())
+                .start(fn64_session::StartOptions {
+                    generated,
+                    ..Default::default()
+                })
                 .unwrap_or_else(|error| {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
@@ -4477,6 +4556,11 @@ mod game {
             }
         }
         let mut app = WindowApp::new(session, ready, effective_knobs.settings);
+        #[cfg(not(fn64_game_linked))]
+        if let Some(rom) = &effective_knobs.rom {
+            let running = crate::native_program::running();
+            app.offer_native_build(&effective_knobs.profile_paths(), rom, running);
+        }
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Err(e) = event_loop.run_app(&mut app) {
             eprintln!("[fn64-shell] event loop error: {e}");

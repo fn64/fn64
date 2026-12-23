@@ -190,6 +190,9 @@ impl CouchUi {
         if is_rom_path(&path) {
             self.notice = None;
             self.pending.push(CouchCommand::RomDropped(path));
+        } else if self.view == View::Home {
+            self.notice = None;
+            self.pending.push(CouchCommand::PathDropped(path));
         } else if texture_tab {
             self.pending.push(CouchCommand::TexturePackDropped(path));
         } else {

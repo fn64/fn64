@@ -991,6 +991,7 @@ mod tests {
 
         // Spawn a brand-new OS process to prove zero shared in-memory state
         // between recording and replay.
+        let _forks = crate::hold_test_forks();
         let exe = std::env::current_exe().expect("current test executable");
         let output = std::process::Command::new(exe)
             .arg("--exact")

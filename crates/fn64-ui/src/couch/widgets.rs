@@ -5,8 +5,8 @@ use egui::{
     Vec2,
 };
 
-use super::model::{CouchPort, PortOccupant};
-use super::theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
+use super::model::{CouchPort, NativeStatus, PortOccupant};
+use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 
 /// Text tab with an amber underline when selected.
 pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
@@ -51,6 +51,30 @@ pub(super) fn segmented<T: Copy + PartialEq>(
 pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(label).color(CANVAS).strong()).fill(AMBER))
 }
+
+/// One line saying where a game's native build stands; the failure reason is
+/// on hover, and spelled out when `verbose`.
+pub(super) fn native_status(ui: &mut Ui, status: NativeStatus<'_>, verbose: bool) {
+    let Some(label) = status.label() else {
+        return;
+    };
+    let color = match status {
+        NativeStatus::Ready => EMERALD,
+        NativeStatus::Failed { .. } => ALERT,
+        _ if status.in_progress() => AMBER,
+        _ => TEXT_MUTED,
+    };
+    let text = match status {
+        NativeStatus::Failed { reason } if verbose => format!("{label}: {reason}"),
+        _ => label.to_owned(),
+    };
+    let response = ui.add(egui::Label::new(RichText::new(text).small().color(color)).truncate());
+    if let NativeStatus::Failed { reason } = status {
+        response.on_hover_text(reason);
+    }
+}
+
+pub(super) const COMPILE_NATIVE: &str = "Compile Native";
 
 pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()

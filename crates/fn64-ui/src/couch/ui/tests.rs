@@ -1,6 +1,6 @@
 use super::*;
 use crate::couch::{
-    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, PortOccupant, RoomInfo,
+    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, NativeStatus, PortOccupant, RoomInfo,
 };
 
 const WINDOW: (u32, u32) = (1600, 900);
@@ -11,12 +11,14 @@ const GAMES: [CouchGame<'static>; 2] = [
         title: "Alpha Racer",
         detail: Some("NTSC"),
         content_hash: "01",
+        native: NativeStatus::InstantReady,
     },
     CouchGame {
         id: "b",
         title: "Beta Quest",
         detail: None,
         content_hash: "02",
+        native: NativeStatus::Unavailable,
     },
 ];
 
@@ -109,7 +111,7 @@ fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
         "Library",
         "Multiplayer",
         "Add ROM",
-        "Drop a ROM here",
+        "Drop ROMs or a folder here",
         "Beta Quest",
         "Player one",
         "Local · Ready",
@@ -187,11 +189,16 @@ fn dropped_roms_emit_commands_and_other_files_are_refused() {
         home_frame(&mut ui, &home()).commands,
         [CouchCommand::RomDropped(PathBuf::from("/x/Game.Z64"))]
     );
-    assert!(!ui.file_dropped(PathBuf::from("/x/notes.txt")));
-    let frame = home_frame(&mut ui, &home());
-    assert!(frame.commands.is_empty());
-    assert!(label(&frame, "Not a ROM: use a .z64, .n64, or .v64 file.").is_some());
+    // At home it may be a folder of ROMs, which only the host can tell.
+    assert!(ui.file_dropped(PathBuf::from("/x/ROMs")));
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::PathDropped(PathBuf::from("/x/ROMs"))]
+    );
 
+    game_frame(&mut ui, &game());
+    assert!(!ui.file_dropped(PathBuf::from("/x/notes.txt")));
+    assert!(game_frame(&mut ui, &game()).commands.is_empty());
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
     game_frame(&mut ui, &game());
     assert!(ui.file_dropped(PathBuf::from("/x/pack.zip")));
@@ -332,6 +339,91 @@ fn visuals_and_export_controls_emit_commands() {
         game_frame(&mut ui, &ready).commands,
         [CouchCommand::ExportStandaloneApp]
     );
+}
+
+fn with_native(native: [NativeStatus<'static>; 2]) -> [CouchGame<'static>; 2] {
+    std::array::from_fn(|index| CouchGame {
+        native: native[index],
+        ..GAMES[index]
+    })
+}
+
+#[test]
+fn the_shelf_shows_native_progress_and_offers_builds() {
+    let mut ui = CouchUi::new();
+    let games = with_native([NativeStatus::InstantReady; 2]);
+    let idle = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &idle);
+    assert!(label(&frame, "Instant Ready").is_some());
+    click(&mut ui, &frame, "Compile Native");
+    assert_eq!(
+        home_frame(&mut ui, &idle).commands,
+        [CouchCommand::CompileNative { id: "a".into() }]
+    );
+    let frame = home_frame(&mut ui, &idle);
+    click(&mut ui, &frame, "Compile All Native");
+    assert_eq!(
+        home_frame(&mut ui, &idle).commands,
+        [CouchCommand::CompileAllNative]
+    );
+
+    let games = with_native([NativeStatus::Compiling, NativeStatus::Queued]);
+    let busy = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &busy);
+    for text in [
+        "Compiling Native…",
+        "Queued",
+        "2 native builds to go",
+        "Play Now",
+    ] {
+        assert!(label(&frame, text).is_some(), "{text}");
+    }
+    assert!(label(&frame, "Compile Native").is_none());
+
+    let games = with_native([
+        NativeStatus::Failed {
+            reason: "discovery rejected",
+        },
+        NativeStatus::Ready,
+    ]);
+    let done = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &done);
+    assert!(label(&frame, "Native Failed: discovery rejected").is_some());
+    assert!(label(&frame, "Native Ready").is_some());
+    assert!(label(&frame, "Compile Native").is_some(), "retry");
+}
+
+#[test]
+fn the_export_tab_compiles_then_restarts_into_native() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Export);
+    for (native, button) in [
+        (NativeStatus::InstantReady, "Compile Native"),
+        (NativeStatus::Ready, "Restart in Native"),
+    ] {
+        let snapshot = GameSnapshot { native, ..game() };
+        let frame = game_frame(&mut ui, &snapshot);
+        click(&mut ui, &frame, button);
+        assert_eq!(
+            game_frame(&mut ui, &snapshot).commands,
+            [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
+        );
+    }
+    let native = GameSnapshot {
+        engine: EngineMode::LocalNativeAot,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &native);
+    assert!(label(&frame, "Compile Native").is_none());
 }
 
 #[test]

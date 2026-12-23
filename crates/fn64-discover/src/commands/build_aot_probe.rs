@@ -1,21 +1,50 @@
-//! Build a private field probe for one normalized ROM.
+//! Build a private field probe, or desktop shell, for one normalized ROM.
 
 use super::gate_rom_recompile::build_profile::BuildProfile;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+/// The library the generated program links and runs in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(super) enum Host {
+    /// Headless K10 field probe.
+    #[default]
+    Probe,
+    /// The desktop shell, from `scripts/build-aot-gate.sh --shell`.
+    Shell,
+}
+
+/// What to do with code discovery places outside the resident bank.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(super) enum OverlayPolicy {
+    /// Admit only ROMs whose whole program is the resident bank.
+    #[default]
+    Refuse,
+    /// Compile the resident bank and leave every overlay to the
+    /// dynamic-mapped runtime. Live-word checks keep the bank from running
+    /// over replaced code.
+    Dynamic,
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "fn64-discover build-aot-probe")]
 pub(super) struct Args {
     #[arg(long)]
     pub(super) rom: PathBuf,
-    /// Cargo JSON from the release build of tools/k10-probe (library and binary).
+    #[arg(long, value_enum, default_value = "probe")]
+    pub(super) host: Host,
+    /// Cargo JSON from the release build of the host library.
     #[arg(long)]
     pub(super) probe_artifacts: PathBuf,
     /// Direct rustc preset for the generated shards and driver.
     #[arg(long, value_enum, default_value = "gate")]
     pub(super) profile: BuildProfile,
+    #[arg(long, value_enum, default_value = "refuse")]
+    pub(super) overlays: OverlayPolicy,
+    /// Print one JSON stage line per build phase before the final record.
+    #[arg(long)]
+    pub(super) progress: bool,
     /// Reuse exact clean, non-PGO driver links in the private shard cache's parent.
     #[arg(long)]
     pub(super) driver_cache: bool,
@@ -29,5 +58,10 @@ pub(super) struct Args {
 
 pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     let args = Args::parse_from(std::iter::once(OsString::from("build-aot-probe")).chain(args));
+    if args.driver_cache && args.host == Host::Shell {
+        return Err(crate::CommandError::Message(
+            "--driver-cache stamps K10 builds only".to_owned(),
+        ));
+    }
     super::gate_rom_recompile::field_probe::build(args).map_err(crate::CommandError::Message)
 }

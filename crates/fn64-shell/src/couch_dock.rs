@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, EngineMode, GameAspect,
-    GameSnapshot, InternalResolution, PortOccupant, RoomInfo, ViewFilter, ViewportRect,
-    VisualsState,
+    GameSnapshot, InternalResolution, NativeStatus, PortOccupant, RoomInfo, ViewFilter,
+    ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -24,6 +24,8 @@ pub struct DockHost<'a> {
     pub video: &'a VideoConfig,
     pub port_mask: u8,
     pub save_chip: Option<&'a str>,
+    pub engine: EngineMode,
+    pub native: NativeStatus<'a>,
 }
 
 struct Line {
@@ -153,7 +155,8 @@ impl CouchDock {
             deafened: self.deafened,
             save_chip: host.save_chip,
             fps: self.fps,
-            engine: EngineMode::InstantPlay,
+            engine: host.engine,
+            native: host.native,
             visuals: visuals(host.video),
             frame_rate: Some(crate::overlay::frame_rate_to_ui(
                 host.video.effective_frame_rate(),

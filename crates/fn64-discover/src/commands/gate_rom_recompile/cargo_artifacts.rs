@@ -1,7 +1,9 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use crate::commands::build_aot_probe::Host;
 
 const BUILD_HINT: &str = "capture the gate's build with cargo build --locked -p fn64-discover --bin fn64-discover --release --message-format=json > artifacts.jsonl and set FN64_CARGO_ARTIFACTS to that file";
 
@@ -108,24 +110,47 @@ pub(super) struct ProbeLink {
     pub driver: Vec<OsString>,
 }
 
-pub(super) fn probe_link_args(records: &str) -> Result<ProbeLink, String> {
-    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/k10-probe/Cargo.toml");
-    probe_link_args_for(records, &probe)
+/// The library a generated driver links, by the build that must have made it.
+#[derive(Clone, Copy)]
+struct HostLibrary<'a> {
+    name: &'static str,
+    manifest: &'a Path,
 }
 
-fn probe_link_args_for(records: &str, manifest: &Path) -> Result<ProbeLink, String> {
-    let artifacts = collect(records, Build::Probe(manifest))?;
+pub(super) fn host_link_args(records: &str, host: Host) -> Result<ProbeLink, String> {
+    let (name, manifest) = match host {
+        Host::Probe => ("fn64_k10_probe", "../../tools/k10-probe/Cargo.toml"),
+        Host::Shell => ("fn64_shell_play", "../fn64-shell/play/Cargo.toml"),
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest);
+    host_link_args_for(
+        records,
+        HostLibrary {
+            name,
+            manifest: &manifest,
+        },
+    )
+}
+
+fn host_link_args_for(records: &str, host: HostLibrary<'_>) -> Result<ProbeLink, String> {
+    let HostLibrary { name, manifest } = host;
+    let artifacts = collect(records, Build::Host(host))?;
     let mut probes = artifacts.probe.into_iter();
     let probe = probes
         .next()
         .filter(|p| p.is_file() && probes.next().is_none())
-        .ok_or("expected a single fn64_k10_probe library from tools/k10-probe")?;
+        .ok_or_else(|| {
+            format!(
+                "expected a single {name} library from {}",
+                manifest.display()
+            )
+        })?;
     if !artifacts.dynamic {
         return Err("field probe requires a dynamic-mapped-runtime build".into());
     }
     let runtime = link_args(artifacts.libraries, artifacts.directories)?;
     let mut driver = runtime.clone();
-    let mut external = OsString::from("fn64_k10_probe=");
+    let mut external = OsString::from(format!("{name}="));
     external.push(probe);
     driver.extend(["--extern".into(), external]);
     for path in artifacts.native {
@@ -137,7 +162,7 @@ fn probe_link_args_for(records: &str, manifest: &Path) -> Result<ProbeLink, Stri
 #[derive(Clone, Copy)]
 enum Build<'a> {
     Discover(&'a Path),
-    Probe(&'a Path),
+    Host(HostLibrary<'a>),
 }
 
 fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
@@ -187,8 +212,8 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
                         artifacts.dynamic |= features.iter().any(|f| f == "dynamic-mapped-runtime");
                         artifacts.libraries.insert(path);
                     } else if is_rlib
-                        && target.name == "fn64_k10_probe"
-                        && matches!(build, Build::Probe(path) if same_path(&manifest_path, path))
+                        && matches!(build, Build::Host(host)
+                            if target.name == host.name && same_path(&manifest_path, host.manifest))
                     {
                         artifacts.probe.insert(path);
                     }
@@ -216,8 +241,28 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
     Ok(artifacts)
 }
 
+/// Compares spellings when the files are gone: a prebuilt engine outlives the
+/// checkout its records name.
 fn same_path(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        (Err(_), Err(_)) => lexical(a) == lexical(b),
+        _ => false,
+    }
+}
+
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -267,8 +312,13 @@ mod tests {
             json!({"reason":"build-script-executed","linked_paths":["native=/a path/out"]}),
             json!({"reason":"build-finished","success":true}),
         ].map(|msg| msg.to_string()).join("\n");
-        let parse = |messages: &str| probe_link_args_for(messages, &manifest);
-        assert!(probe_link_args(&records).is_err());
+        let host = HostLibrary {
+            name: "fn64_k10_probe",
+            manifest: &manifest,
+        };
+        let parse = |messages: &str| host_link_args_for(messages, host);
+        assert!(host_link_args(&records, Host::Probe).is_err());
+        assert!(host_link_args(&records, Host::Shell).is_err());
         let args = parse(&records).unwrap();
         assert!(args.driver.contains(&OsString::from("native=/a path/out")));
         assert_eq!(args.driver.len(), args.runtime.len() + 4);

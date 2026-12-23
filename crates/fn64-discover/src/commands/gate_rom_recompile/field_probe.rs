@@ -1,4 +1,5 @@
-//! Link the gate's live-word-checked bank dispatchers to the K10 field loop.
+//! Link the gate's live-word-checked bank dispatchers to a host library: the
+//! K10 field loop, or the desktop shell.
 
 use super::{
     cargo_artifacts, compile_shards, driver_cache, emit_bank_shards, link_driver,
@@ -15,9 +16,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::commands::build_aot_probe::Args;
+use crate::commands::build_aot_probe::{Args, Host, OverlayPolicy};
 
 const BUILD_SCHEMA: &str = "fn64.aot-probe.build.v1";
+const STAGE_SCHEMA: &str = "fn64.aot-probe.stage.v1";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
@@ -116,10 +118,9 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let parent = parent
         .canonicalize()
         .map_err(|e| format!("probe output directory: {e}"))?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .map_err(|e| format!("workspace root: {e}"))?;
+    // A build may outlive the checkout it came from; then nothing can be in it.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap_or(root);
     if parent.starts_with(&root) || args.out.exists() {
         return Err(BuildError::Failed(
             "choose a new field probe output outside the checkout".into(),
@@ -127,7 +128,13 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     }
     let records = fs::read_to_string(&args.probe_artifacts)
         .map_err(|e| format!("reading K10 build records: {e}"))?;
-    let link = cargo_artifacts::probe_link_args(&records)?;
+    let link = cargo_artifacts::host_link_args(&records, args.host)?;
+    let stage = |name: &str| {
+        if args.progress {
+            println!("{}", json!({"schema": STAGE_SCHEMA, "stage": name}));
+        }
+    };
+    stage("discovering");
     let size = fs::metadata(&args.rom)
         .map_err(|e| format!("reading ROM metadata: {e}"))?
         .len();
@@ -147,7 +154,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     })?;
     let prepared = prepare_rom_recompile(&discovery.rom, discovery.facts, discovery.selected, None)
         .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
-    if prepared.board.unsupported != 0 {
+    if args.overlays == OverlayPolicy::Refuse && prepared.board.unsupported != 0 {
         return Err(Refusal::UnsupportedDestinations {
             count: prepared.board.unsupported,
         }
@@ -157,6 +164,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         prepared.composed_bank_count,
         &prepared.resident,
         &prepared.materialized,
+        args.overlays,
     )?;
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
@@ -164,6 +172,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let units = plan_compile_units(&shards);
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
+    stage("compiling");
     let compile_start = Instant::now();
     let miss = || {
         json!({
@@ -200,7 +209,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         &shards,
         bank,
         Sha256::digest(&discovery.rom.bytes).into(),
-        args.profile,
+        args,
         revision,
         dirty,
     );
@@ -273,7 +282,14 @@ fn resident_bank<'a>(
     composed_count: usize,
     resident: &str,
     banks: &'a [MaterializedPackedBank],
+    overlays: OverlayPolicy,
 ) -> Result<&'a MaterializedPackedBank, Refusal> {
+    if overlays == OverlayPolicy::Dynamic {
+        return banks
+            .iter()
+            .find(|bank| bank.bank == resident)
+            .ok_or(Refusal::MissingResidentBank);
+    }
     // An unreached overlay is present in composition but absent from the emitted pack.
     match (composed_count, banks) {
         (1, [bank]) if bank.bank == resident => Ok(bank),
@@ -294,13 +310,14 @@ fn render_field_driver(
     shards: &[BankShard],
     bank: &MaterializedPackedBank,
     rom_digest: [u8; 32],
-    profile: BuildProfile,
+    args: &Args,
     revision: &str,
     dirty: &str,
 ) -> String {
-    let preset = profile.name();
+    let preset = args.profile.name();
     let mut source = render_bank_dispatchers(units, shards, std::slice::from_ref(bank));
-    source.push_str(r#"
+    if args.host == Host::Probe {
+        source.push_str(r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 static CHARGED: AtomicU64 = AtomicU64::new(0);
 
@@ -310,6 +327,7 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
     run
 }
 "#);
+    }
     let mut identity = Sha256::new();
     update_len_prefixed(&mut identity, preset.as_bytes());
     update_len_prefixed(&mut identity, source.as_bytes());
@@ -317,9 +335,10 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
         update_len_prefixed(&mut identity, shard.source.as_bytes());
     }
     let artifact: [u8; 32] = identity.finalize().into();
-    writeln!(
-        source,
-        r#"
+    match args.host {
+        Host::Probe => writeln!(
+            source,
+            r#"
 fn main() {{
     fn64_k10_probe::run_generated(fn64_k10_probe::GeneratedProbe {{
         program: fn64_k10_probe::GeneratedProgram {{
@@ -334,7 +353,26 @@ fn main() {{
         charged: &CHARGED,
     }});
 }}"#
-    )
+        ),
+        Host::Shell => writeln!(
+            source,
+            r#"
+const _: () = assert!(matches!(fn64_shell_play::ENGINE_REVISION, b"{revision}"), "generator and shell revisions differ");
+
+fn program() -> fn64_shell_play::GeneratedProgram {{
+    fn64_shell_play::GeneratedProgram {{
+        rom_digest: {rom_digest:?},
+        code: code_bank_0(),
+        runner: run_rom_bank_0,
+        artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new({artifact:?}),
+    }}
+}}
+
+fn main() {{
+    fn64_shell_play::run_native({rom_digest:?}, program);
+}}"#
+        ),
+    }
     .expect("writing field probe entry");
     source
 }
@@ -381,21 +419,38 @@ mod tests {
             blocks: Vec::new(),
         };
         let one = std::slice::from_ref(&boot);
-        assert!(resident_bank(1, "boot", one).is_ok());
+        assert!(resident_bank(1, "boot", one, OverlayPolicy::Refuse).is_ok());
+        let both = [overlay.clone(), boot.clone()];
         assert_eq!(
-            resident_bank(2, "boot", one).unwrap_err(),
-            Refusal::UnreachedOverlays { composed_banks: 2 }
+            resident_bank(2, "boot", &both, OverlayPolicy::Dynamic)
+                .unwrap()
+                .bank,
+            "boot"
         );
         assert_eq!(
-            resident_bank(1, "boot", &[]).unwrap_err(),
+            resident_bank(1, "boot", &both[..1], OverlayPolicy::Dynamic).unwrap_err(),
             Refusal::MissingResidentBank
         );
         assert_eq!(
-            resident_bank(1, "boot", std::slice::from_ref(&overlay)).unwrap_err(),
+            resident_bank(2, "boot", one, OverlayPolicy::Refuse).unwrap_err(),
+            Refusal::UnreachedOverlays { composed_banks: 2 }
+        );
+        assert_eq!(
+            resident_bank(1, "boot", &[], OverlayPolicy::Refuse).unwrap_err(),
+            Refusal::MissingResidentBank
+        );
+        assert_eq!(
+            resident_bank(
+                1,
+                "boot",
+                std::slice::from_ref(&overlay),
+                OverlayPolicy::Refuse
+            )
+            .unwrap_err(),
             Refusal::NonresidentBank
         );
         assert_eq!(
-            resident_bank(2, "boot", &[boot, overlay]).unwrap_err(),
+            resident_bank(2, "boot", &[boot, overlay], OverlayPolicy::Refuse).unwrap_err(),
             Refusal::MultipleBanks {
                 composed_banks: 2,
                 emitted_banks: 2

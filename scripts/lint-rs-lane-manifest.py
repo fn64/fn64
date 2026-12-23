@@ -54,6 +54,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_MANIFEST = ROOT / "crates/fn64-shell/Cargo.toml"
 RS_MANIFEST = ROOT / "crates/fn64-shell/rs/Cargo.toml"
+# The desktop shell as a library compiles the same sources a third time, so the
+# same rule holds for it (scripts/install-desktop-app.sh is where it would fail).
+PLAY_MANIFEST = ROOT / "crates/fn64-shell/play/Cargo.toml"
 ROOT_MANIFEST = ROOT / "Cargo.toml"
 
 
@@ -303,7 +306,11 @@ def main(argv: list[str]) -> int:
     if "--self-test" in argv:
         return self_test()
     try:
-        problems = check(WORKSPACE_MANIFEST, RS_MANIFEST, ROOT_MANIFEST)
+        problems = [
+            problem
+            for mirror in (RS_MANIFEST, PLAY_MANIFEST)
+            for problem in check(WORKSPACE_MANIFEST, mirror, ROOT_MANIFEST)
+        ]
     except FileNotFoundError as e:
         print(f"lint-rs-lane-manifest: FATAL: missing manifest {e}", file=sys.stderr)
         return 2
@@ -317,7 +324,7 @@ def main(argv: list[str]) -> int:
     if problems:
         print(f"\nlint-rs-lane-manifest: {len(problems)} error(s)", file=sys.stderr)
         return 1
-    print("lint-rs-lane-manifest: rs-lane manifest mirrors the shell manifest")
+    print("lint-rs-lane-manifest: rs-lane and play manifests mirror the shell manifest")
     return 0
 
 

@@ -379,6 +379,9 @@ mod tests {
 
     #[test]
     fn controller_pak_round_trips_across_profiles_and_releases_writer() {
+        let _alone = crate::TEST_FORKS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use fn64_runtime::pfs::{ControllerPakBankCount, PFS_BANK_CAPACITY, PFS_BLOCK_SIZE};
 
         let tmp = tempfile::tempdir().unwrap();

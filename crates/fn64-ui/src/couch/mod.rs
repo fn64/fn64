@@ -29,8 +29,8 @@ pub use layout::{compute_drawer_rect, compute_game_viewport_rect, ViewportRect};
 pub use logo::paint_controller_port;
 pub use model::{
     ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
-    ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, PortOccupant, RoomInfo,
-    TexturePack, ViewFilter, VisualsState,
+    ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, NativeStatus,
+    PortOccupant, RoomInfo, TexturePack, ViewFilter, VisualsState,
 };
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 pub use ui::{CouchFrame, CouchUi, ROM_EXTENSIONS};

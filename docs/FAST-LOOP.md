@@ -94,6 +94,14 @@ counts as a composed bank. The normalized ROM digest binds the executable
 to its input. The adapter installs no overlay generations and makes no
 generation activation decision.
 
+`--overlays dynamic` lifts the one-bank rule: it compiles the resident bank and
+leaves every overlay, and any unsupported destination, to the dynamic runtime.
+Such a build measures a mixed run, so never file it as a resident AOT row.
+`--host shell` links the desktop shell instead of K10, from the records of
+`scripts/build-aot-gate.sh --shell`, for the app's local native builds
+([DESIGN](DESIGN.md)). `--progress` prints a `fn64.aot-probe.stage.v1` line per
+phase before the final record.
+
 The K10 library supplies the boot transaction, host bindings, threaded
 wgpu renderer, raw DPC session, input schedule and field trace to both
 paths. The live driver registers
@@ -206,7 +214,8 @@ tooling failure.
 `crates/fn64-discover/src/commands/gate_rom_recompile/build_profile.rs`.
 The field baseline defaults to `gate`. Each play candidate selects the
 same optimization level for the generated shards and driver. The driver
-always uses four codegen units.
+always uses four codegen units, except for `play-native`, which uses one and adds
+`target-cpu=native`. Build its host library with the same target CPU.
 
 | Preset | Optimization | Shard codegen units | Cross-crate LTO |
 | --- | --- | --- | --- |
@@ -215,6 +224,7 @@ always uses four codegen units.
 | `play-o2-cgu4`, `play-o3-cgu4` | O2, O3 | 4 | off |
 | `play-o2-thin`, `play-o3-thin` | O2, O3 | 1 | ThinLTO |
 | `play-o2-cgu4-thin`, `play-o3-cgu4-thin` | O2, O3 | 4 | ThinLTO |
+| `play-native` | O3 | 1 | ThinLTO |
 
 Build the K10 runtime once with `scripts/build-aot-gate.sh --k10` and
 reuse its Cargo messages for every candidate. That build embeds LLVM

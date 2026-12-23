@@ -4,11 +4,12 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, PortOccupant, ViewFilter,
+    InternalResolution, NativeStatus, PortOccupant, ViewFilter,
 };
 use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
 use super::widgets::{
-    card_frame, child_at, drop_zone, hline, port_badge, port_status, primary_button, segmented, tab,
+    card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
+    segmented, tab, COMPILE_NATIVE,
 };
 
 const CHAT_CHAR_LIMIT: usize = 280;
@@ -308,6 +309,19 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
         ],
     ) {
         commands.push(CouchCommand::SetEngineMode(value));
+    }
+    if snapshot.engine == EngineMode::InstantPlay {
+        native_status(ui, snapshot.native, true);
+        let action = if snapshot.native == NativeStatus::Ready {
+            Some("Restart in Native")
+        } else {
+            snapshot.native.can_compile().then_some(COMPILE_NATIVE)
+        };
+        if let Some(label) = action {
+            if ui.button(label).clicked() {
+                commands.push(CouchCommand::SetEngineMode(EngineMode::LocalNativeAot));
+            }
+        }
     }
     ui.add_space(10.0);
     card_frame().show(ui, |ui| {

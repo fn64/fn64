@@ -2811,6 +2811,7 @@ mod tests {
 
     #[test]
     fn flight_recorder_video_exports_reproducible_mp4_and_webm_from_replay() {
+        let _forks = crate::hold_test_forks();
         if !host_ffmpeg_available() {
             eprintln!(
                 "SKIPPED flight_recorder_video_exports_reproducible_mp4_and_webm_from_replay: \
@@ -3063,6 +3064,7 @@ mod tests {
 
     #[test]
     fn flight_recorder_video_rejects_digest_change_budget_and_missing_ffmpeg_loudly() {
+        let _forks = crate::hold_test_forks();
         let tmp = tempfile::tempdir().unwrap();
         let silent_opts = SynthGuestOptions {
             silent: true,

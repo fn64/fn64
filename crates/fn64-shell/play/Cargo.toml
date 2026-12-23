@@ -1,0 +1,81 @@
+# The desktop shell as a library, for natively compiled games: a generated
+# driver supplies one ROM's code and calls `run_native`
+# (`fn64-discover build-aot-probe --host shell`). Same sources and same
+# dependencies as ../Cargo.toml; scripts/lint-rs-lane-manifest.py keeps them
+# equal. Built once per engine revision by scripts/install-desktop-app.sh.
+#
+# A standalone workspace, like ../rs: the library shares its root file with the
+# workspace's `fn64` binary, and its release profile must match the generated
+# shards that link it.
+[package]
+name = "fn64-shell-play"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "../build.rs"
+description = "The fn64 desktop shell as a library for natively compiled games"
+
+[workspace]
+resolver = "2"
+
+[lib]
+name = "fn64_shell_play"
+path = "../src/main.rs"
+# The workspace package runs these tests.
+test = false
+doctest = false
+
+[features]
+default = ["runtime-rom"]
+# Required: this library exists to boot a runtime ROM with native code.
+runtime-rom = []
+
+[build-dependencies]
+cc = "1"
+sha2 = "0.10"
+
+[dependencies]
+fn64-runtime = { path = "../../fn64-runtime" }
+fn64-timing-trace = { path = "../../fn64-timing-trace" }
+fn64-abi = { path = "../../fn64-abi" }
+fn64-boot-harness = { path = "../../fn64-boot-harness", default-features = false }
+fn64-rom-intake = { path = "../../fn64-rom-intake" }
+fn64-session = { path = "../../fn64-session" }
+fn64-app = { path = "../../fn64-app" }
+fn64-ui = { path = "../../fn64-ui" }
+fn64-render = { path = "../../fn64-render" }
+fn64-render-reference = { path = "../../fn64-render-reference" }
+fn64-render-rt64 = { path = "../../fn64-render-rt64" }
+fn64-render-wgpu = { path = "../../fn64-render-wgpu" }
+fn64-audio = { path = "../../fn64-audio" }
+sha2 = "0.10"
+thiserror = "2"
+
+winit = { version = "0.30", features = ["serde"] }
+wgpu = { version = "=30.0.0", default-features = false, features = ["dx12", "metal", "vulkan", "vulkan-portability", "wgsl"] }
+
+gilrs = { version = "0.11", features = ["serde-serialize"] }
+
+egui = "0.36"
+
+clap = { version = "4", features = ["derive"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5.2"
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSBitmapImageRep", "NSGraphics", "NSImage", "NSImageRep", "NSResponder"] }
+objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
+
+[profile.release]
+codegen-units = 1
+
+[patch.crates-io]
+wgpu-hal = { path = "../../../vendor/wgpu-hal-30.0.0" }
