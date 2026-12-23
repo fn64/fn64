@@ -4,11 +4,13 @@
 //! header that refuses another game, another format or a damaged file before
 //! any of it is decoded, and waits for an instant the session can be saved at.
 
+mod files;
 mod meta;
 mod undo;
 
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
+pub use files::write_atomically;
 pub use meta::{
     decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta, SlotThumbnail,
     MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,
@@ -18,7 +20,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 pub use undo::{
-    UndoEntry, UndoLoadError, UndoOutcome, UndoRing, REDO_RING_CAPACITY, UNDO_RING_CAPACITY,
+    InGameSaves, SaveFiles, UndoEntry, UndoLoadError, UndoOutcome, UndoRing, REDO_RING_CAPACITY,
+    UNDO_RING_CAPACITY,
 };
 
 const MAGIC: [u8; 8] = *b"fn64stat";
@@ -121,22 +124,6 @@ pub(super) fn decode_v1_payload(
     Ok(payload)
 }
 
-/// Replace `path` whole or not at all.
-pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(directory)?;
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let temporary = directory.join(name);
-    let written = std::fs::File::create(&temporary)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
-}
-
 /// Summary of one slot file on disk for card rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotSummary {
@@ -192,7 +179,10 @@ impl StateSlots {
         StateSlot::ALL.map(|slot| {
             let path = self.path(slot);
             match meta::verify_file_integrity_and_meta(self.rom_sha256, &path) {
-                Ok(meta) => Some(SlotSummary { meta, loadable: true }),
+                Ok((meta, _)) => Some(SlotSummary {
+                    meta,
+                    loadable: true,
+                }),
                 Err(StateFileError::Empty) => None,
                 Err(_) => {
                     let saved_at_unix_ms = std::fs::metadata(&path)

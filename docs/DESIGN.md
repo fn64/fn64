@@ -1537,39 +1537,57 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
 - **Player saves are never lost to Undo and Load.** A loaded state's in-game
-  save (cartridge save and Controller Paks) becomes the active one and stays
+  save (cartridge save and Controller Pak) becomes the active one and stays
   active after a restart. The in-game save it displaces stays in the history and
   can be reached with the Undo and Redo buttons, across any mix of Load, Undo,
   Redo, slot saves and restarts. Only the game itself, by saving in-game, can
   overwrite an in-game save.
+- **What is a history entry:** a regular file (not a link) under
+  `undo/{undo,redo}-<seq>.fn64state`, with a name the app writes, that decodes as
+  a session of this ROM. That one definition decides what counts toward the
+  newest 8, what proves a duplicate, what a `Load` moves, which buttons are
+  offered and which number comes next. Anything else (another format version,
+  damage, links, leading zeros, numbers above `u64::MAX / 2`) stays untouched
+  under its name. Opening the history proves the newest entry of each stack and
+  checks only the SHA-256 of the others, so launch does not inflate a long
+  history. Until an older entry is first read, the step count can include one
+  whose bytes are intact but do not decode.
 - **Undo / Redo Load:** before any load applies, `UndoRing` captures the settled
   session (inside `restore_session`'s `before_apply` hook, after pending EEPROM
-  writes commit), stages it atomically as `undo-<seq>.fn64state`, then runs the
-  existing `.pre-load.bak` backup of the cartridge save and port 1 Controller
-  Pak. If safety capture, staging, backup, or restore fails, any staged file is
-  removed and the session, save files, and history remain untouched. `Undo`
-  steps back one entry per press until the oldest, moving the replaced live
-  state onto the redo stack (`redo-<seq>.fn64state`) and deleting the restored
-  undo file only after the restore succeeds and the replaced state is stored;
-  `Redo` steps forward symmetrically. A `Load` after an `Undo` deletes no redo
-  entry: it renames them onto the undo stack just below the state it replaced,
-  the one played last on top. The next `Undo` therefore returns to before the
-  `Load`, and the one after it to the newest undone play.
-- **History size:** each stack always keeps its newest 8 entries. An older entry
-  is deleted only when another intact entry holds the same in-game save, so a
-  stack holds at most 8 entries plus one per distinct displaced in-game save.
-  That second part has no fixed limit: a player who loads often after saving
-  in-game grows the directory by one state file each time, and each start reads
-  every file to verify it. A limit would delete a player's save, so any limit
-  must ask the player first; none is implemented.
-- **History files the app cannot read:** `UndoRing::open` verifies each file's
-  format version and checksum. Newer-version, older-version, and damaged files
-  stay untouched on disk and never occupy a place or evict an intact entry. If
-  an entry becomes damaged during a session, Undo or Redo skips it with a
-  player-visible notice. No later step deletes, renames, or overwrites it. New
-  entries take only numbers that no undo or redo file uses. Names the app does
-  not write (leading zeros, or numbers above `u64::MAX / 2`) are ignored and
-  left on disk.
+  writes commit), publishes it as an entry, then runs the existing
+  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak. If
+  safety capture, publishing, backup, or restore fails, the new entry is removed
+  and the session, save files, and history remain untouched. `Undo` moves the
+  replaced live state onto the redo stack; `Redo` steps forward symmetrically. A
+  `Load` after an `Undo` deletes no redo entry: it renames them onto the undo
+  stack just below the state it replaced, the one played last on top. The next
+  `Undo` therefore returns to before the `Load`, and the one after it to the
+  newest undone play.
+- **When a restored entry is deleted:** only after the player's `.sav` and
+  Controller Pak files, read back, hold exactly what it restored. If a file
+  cannot be written, or the Controller Pak is turned off for the game, the state
+  is still restored, the player is told which save is not in the save files, and
+  the entry stays on disk and returns at the next start.
+- **Entries that cannot load now:** `Undo` and `Redo` pass over an entry that is
+  damaged or that this session cannot take (another save chip, another renderer)
+  to the next good one, with a player-visible notice. Passed-over entries leave
+  the step count for this run and stay on disk. If none is left, the button goes
+  away.
+- **History size:** each stack always keeps its newest 8 usable entries. An older
+  entry is deleted only when another entry holds the same in-game save, both
+  files are hashed again right before, and this run stored the other one; an
+  entry from an earlier run may come from a setup this session cannot restore.
+  There is no limit: the history grows by one state file for each distinct
+  displaced in-game save, plus duplicates from earlier runs until this run stores
+  the same save. Each step reads at most two such older entries.
+- **Files are never replaced:** entries are written to a staging file created
+  exclusively, synced, then published with a hard link (`link` on Unix,
+  `CreateHardLinkW` on Windows), which fails if the name is taken; a filesystem
+  without hard links gets a synced copy into a file created with `O_EXCL` /
+  `CREATE_NEW`. A rename links the new name, syncs the directory, then removes
+  the old name, so a stop in between leaves both names and never none. A `Load`
+  that finds a name taken leaves that undone state on the redo stack. Directories
+  are synced where the host can; Windows has no such call here.
 - **Drawer:** the drawer offers Undo and/or Redo whenever the matching stack has
   entries, including at startup and after a slot save. Duplicate Load, Undo, and
   Redo requests are ignored while one transition is pending.

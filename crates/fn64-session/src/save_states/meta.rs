@@ -273,6 +273,17 @@ pub fn decode_file_with_meta(
     Err(StateFileError::NotAState)
 }
 
+/// The state SHA-256 recorded in an intact file's header.
+pub(super) fn state_checksum(file: &[u8]) -> Option<[u8; 32]> {
+    let at = if file.starts_with(&MAGIC_V2) {
+        let meta_len = file.get(76..80)?.try_into().ok()?;
+        V2_PREFIX_LEN as usize + u32::from_le_bytes(meta_len) as usize
+    } else {
+        44
+    };
+    file.get(at..at + 32)?.try_into().ok()
+}
+
 /// Read only the header and metadata of `path` without inflating the saved
 /// session payload. Legacy `fn64stat` files return their filesystem modified
 /// time with no thumbnail or play time.
@@ -350,13 +361,12 @@ fn read_exact_or_damaged(file: &mut std::fs::File, buf: &mut [u8]) -> Result<(),
 }
 
 /// Verify header, metadata SHA-256, and compressed state SHA-256 of `path`
-/// without inflating the multi-MiB session payload. Used by `UndoRing::open`
-/// so payload-damaged files never occupy one of the 8 history slots or evict
-/// an intact older entry.
+/// without inflating the multi-MiB session payload. Also returns the verified
+/// state SHA-256, which identifies the session the file holds right now.
 pub(super) fn verify_file_integrity_and_meta(
     rom_sha256: [u8; 32],
     path: &Path,
-) -> Result<SlotMeta, StateFileError> {
+) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
     let mut file = std::fs::File::open(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => StateFileError::Empty,
         _ => error.into(),
@@ -401,7 +411,7 @@ pub(super) fn verify_file_integrity_and_meta(
         let mut state_checksum = [0u8; 32];
         read_exact_or_damaged(&mut file, &mut state_checksum)?;
         verify_stream_sha256(&mut file, &state_checksum)?;
-        return Ok(meta);
+        return Ok((meta, state_checksum));
     }
     if magic == MAGIC {
         if file_len < V1_HEADER_LEN {
@@ -416,12 +426,14 @@ pub(super) fn verify_file_integrity_and_meta(
         if header[4..36] != rom_sha256 {
             return Err(StateFileError::OtherRom);
         }
-        verify_stream_sha256(&mut file, &header[36..68])?;
-        return Ok(SlotMeta {
+        let state_checksum: [u8; 32] = header[36..68].try_into().unwrap();
+        verify_stream_sha256(&mut file, &state_checksum)?;
+        let meta = SlotMeta {
             saved_at_unix_ms: mtime_ms,
             play_time_secs: None,
             thumbnail: None,
-        });
+        };
+        return Ok((meta, state_checksum));
     }
     Err(StateFileError::NotAState)
 }
