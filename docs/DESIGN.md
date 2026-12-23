@@ -387,6 +387,17 @@ scan searches the canonical disjoint watch list between the lowest dirty
 start and highest dirty end, then clips against the individual spans.
 A request for a full scan still checks every watched range.
 
+Windows x64 uses [VirtualAlloc](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)
+with `MEM_WRITE_WATCH`. A single reader owns the reset for that mapping.
+[GetWriteWatch](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch)
+collects and resets in one call. Its buffer covers every host page, including
+unwatched pages. The guard sorts the result and clips to watched bytes before
+the usual baseline comparison. A failed reset, failed query, unexpected page
+size or malformed address list disables that binding. Heap storage and
+`FN64_MPROTECT_BARRIER=0` also use the full scan. Dirty bits never advance
+a `CodePageStamp` or enter a journal. The declared-write epochs and external
+writer invalidations below remain independent of this optimization.
+
 **Multi-title library orchestration (Stage 8b).** Following the
 [Stage 8 plan](plans/FN64-PLATFORM-UI-EXTENSIONS-PLAN.md), `fn64-app` pairs
 each title with its launch handle in `TitleRegistry`. `LaunchPlan` selects

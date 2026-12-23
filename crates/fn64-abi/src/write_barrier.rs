@@ -76,7 +76,8 @@
 //! # Hosts
 //!
 //! The `mmap` allocation, the `sigaction` handler and its struct layouts are
-//! Darwin's, so they exist only on macOS. Every other host resolves to
+//! Darwin's, so they exist only on macOS. Windows x64 tracks writes with
+//! VirtualAlloc and GetWriteWatch. Every other host resolves to
 //! [`BarrierMode::MemcmpScan`] with a heap [`ProcessRdram`].
 //!
 //! # Signal-handler discipline
@@ -94,8 +95,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod write_watch;
+
 /// Whether this host has an MMU barrier implementation.
-const MMU_BARRIER_SUPPORTED: bool = cfg!(target_os = "macos");
+const MMU_BARRIER_SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64")
+));
 
 // The `mprotect` and `mmap` surface, declared rather than pulled in as a
 // dependency.
@@ -163,8 +170,10 @@ pub struct PageAlignedRdram {
     /// Bytes the caller asked for.
     len: usize,
     /// Bytes actually mapped -- `len` rounded up to a page.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     mapped: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mapping: std::sync::Arc<write_watch::Mapping>,
 }
 
 // The allocation is owned exclusively by whoever holds this value; the pointer
@@ -185,7 +194,16 @@ impl PageAlignedRdram {
     /// unconditional, so that lane is exactly today's behaviour.
     pub fn new(len: usize) -> Option<Self> {
         assert!(len > 0, "process RDRAM allocation must be nonempty");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let mapping = write_watch::Mapping::new(len)?;
+            Some(Self {
+                base: mapping.base as *mut u8,
+                len,
+                mapping,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", all(windows, target_arch = "x86_64"))))]
         {
             None
         }
@@ -244,6 +262,8 @@ impl std::ops::DerefMut for PageAlignedRdram {
 
 impl Drop for PageAlignedRdram {
     fn drop(&mut self) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.mapping.unregister();
         // Restore write permission before unmapping. A page left `PROT_READ`
         // would be unmapped just the same, but leaving the barrier armed over
         // memory that is about to be recycled by the allocator is how a stray
@@ -339,8 +359,7 @@ impl std::ops::DerefMut for ProcessRdram {
     }
 }
 
-/// Nominal granule on a host without an MMU barrier: nothing is protected
-/// there, so no caller depends on the real page size.
+/// Windows x64 validates this granule on every query. Other non-Darwin hosts scan.
 #[cfg(not(target_os = "macos"))]
 pub fn page_size() -> usize {
     4096
@@ -494,9 +513,11 @@ pub enum BarrierMode {
     /// Hardware `mprotect(PROT_READ)` write-protection with fault-driven dirty
     /// page tracking (default in play mode).
     Mprotect,
+    /// Windows x64 dirty bits, consumed at the same guard boundaries.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    WriteWatch,
     /// Full-region `memcmp` baseline scan (explicit opt-out via
-    /// `FN64_MPROTECT_BARRIER=0|false|no|off|""`, and the only mode on hosts
-    /// other than macOS).
+    /// `FN64_MPROTECT_BARRIER=0|false|no|off|""`).
     MemcmpScan,
 }
 
@@ -581,22 +602,29 @@ impl WriteTracker for MprotectTracker {
 
     #[inline]
     fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
-        guard::with_dirty_spans(|spans| match spans {
-            Some(raw_spans) if raw_spans.len() <= MAX_DIRTY_PAGES => {
-                match DirtySpanSet::try_new(raw_spans) {
-                    Some(set) => f(DirtyCheckOutcome::DirtySpans(set)),
-                    None => f(DirtyCheckOutcome::FullScanRequired),
-                }
-            }
-            _ => f(DirtyCheckOutcome::FullScanRequired),
-        })
+        guarded_spans(f)
     }
+}
+
+#[inline]
+fn guarded_spans<R>(f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
+    guard::with_dirty_spans(|spans| match spans {
+        Some(raw_spans) if raw_spans.len() <= MAX_DIRTY_PAGES => {
+            match DirtySpanSet::try_new(raw_spans) {
+                Some(set) => f(DirtyCheckOutcome::DirtySpans(set)),
+                None => f(DirtyCheckOutcome::FullScanRequired),
+            }
+        }
+        _ => f(DirtyCheckOutcome::FullScanRequired),
+    })
 }
 
 /// Concrete dispatch enum over the active [`WriteTracker`] implementation.
 #[derive(Clone, Copy, Debug)]
 pub enum ActiveWriteTracker {
     Mprotect(MprotectTracker),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    WriteWatch,
     Memcmp(MemcmpTracker),
 }
 
@@ -605,6 +633,8 @@ impl WriteTracker for ActiveWriteTracker {
     fn mode(&self) -> BarrierMode {
         match self {
             Self::Mprotect(t) => t.mode(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Self::WriteWatch => BarrierMode::WriteWatch,
             Self::Memcmp(t) => t.mode(),
         }
     }
@@ -613,6 +643,8 @@ impl WriteTracker for ActiveWriteTracker {
     fn with_dirty_spans<R>(&self, f: impl FnOnce(DirtyCheckOutcome<'_>) -> R) -> R {
         match self {
             Self::Mprotect(t) => t.with_dirty_spans(f),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Self::WriteWatch => guarded_spans(f),
             Self::Memcmp(t) => t.with_dirty_spans(f),
         }
     }
@@ -624,14 +656,21 @@ impl WriteTracker for ActiveWriteTracker {
 /// whole-region `memcmp` scans are eliminated by default; `fn64-abi`'s own
 /// parallel unit-test binary defaults to [`BarrierMode::MemcmpScan`] unless
 /// `FN64_MPROTECT_BARRIER=1` is explicitly set so parallel test threads do not
-/// race on the single process-wide `SIGSEGV` handler. Hosts other than macOS
-/// always default to [`BarrierMode::MemcmpScan`].
+/// race on the single process-wide `SIGSEGV` handler. Windows x64 play uses
+/// write watch. Hosts without a barrier scan.
 pub const fn default_barrier_mode() -> BarrierMode {
     #[cfg(all(not(test), target_os = "macos"))]
     {
         BarrierMode::Mprotect
     }
-    #[cfg(any(test, not(target_os = "macos")))]
+    #[cfg(all(not(test), windows, target_arch = "x86_64"))]
+    {
+        BarrierMode::WriteWatch
+    }
+    #[cfg(any(
+        test,
+        not(any(target_os = "macos", all(windows, target_arch = "x86_64")))
+    ))]
     {
         BarrierMode::MemcmpScan
     }
@@ -646,6 +685,11 @@ pub fn active_barrier_mode() -> BarrierMode {
     *MODE.get_or_init(|| {
         let raw = crate::diag_env::diag_env("FN64_MPROTECT_BARRIER");
         let resolved = BarrierMode::resolve(raw.as_deref(), default_barrier_mode());
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let resolved = match resolved {
+            BarrierMode::Mprotect => BarrierMode::WriteWatch,
+            other => other,
+        };
         let mode = resolved.on_host(MMU_BARRIER_SUPPORTED);
         if mode != resolved {
             eprintln!("[mprotect-barrier] unsupported on this host; using the memcmp scan");
@@ -659,16 +703,18 @@ pub fn active_barrier_mode() -> BarrierMode {
 pub fn active_write_tracker() -> ActiveWriteTracker {
     match active_barrier_mode() {
         BarrierMode::Mprotect => ActiveWriteTracker::Mprotect(MprotectTracker),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        BarrierMode::WriteWatch => ActiveWriteTracker::WriteWatch,
         BarrierMode::MemcmpScan => ActiveWriteTracker::Memcmp(MemcmpTracker),
     }
 }
 
-/// Whether the hardware `mprotect` barrier is active for this process.
+/// Whether the native write barrier is requested for this process.
 ///
 /// Defaults to **on** in macOS play mode (`#[cfg(not(test))]`), and can be explicitly
 /// disabled for A/B comparison with `FN64_MPROTECT_BARRIER=0` (or `""`/`false`/`no`/`off`).
 pub fn requested() -> bool {
-    active_barrier_mode() == BarrierMode::Mprotect
+    active_barrier_mode() != BarrierMode::MemcmpScan
 }
 
 /// Count of `mprotect` calls and nanoseconds spent inside them, by call site.
@@ -1264,6 +1310,8 @@ fn normalize_watched_ranges(allocation_len: usize, watched: &[(u32, u32)]) -> Op
 /// protect anything. [`Self::arm`] protects, [`Self::take_dirty`] reads back
 /// and unprotects.
 pub struct Barrier {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    watch: Option<std::cell::RefCell<write_watch::Watch>>,
     /// Page-aligned host-address bounds `[start, end)` of each protected span,
     /// ascending and disjoint.
     spans: Vec<(usize, usize)>,
@@ -1399,6 +1447,8 @@ impl Barrier {
     /// both guaranteed by [`PageAlignedRdram`].
     pub fn new_ranges(base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> Self {
         let unusable = Self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            watch: None,
             spans: Vec::new(),
             watched: std::sync::Arc::from([]),
             base: 0,
@@ -1418,6 +1468,18 @@ impl Barrier {
         let Some(watched_ranges) = normalize_watched_ranges(allocation_len, watched) else {
             return unusable;
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if active_barrier_mode() == BarrierMode::WriteWatch {
+            let watch = write_watch::Watch::bind(base as usize, allocation_len);
+            return Self {
+                base: base as usize,
+                allocation_len,
+                watched: watched_ranges.into(),
+                usable: watch.is_some(),
+                watch: watch.map(std::cell::RefCell::new),
+                ..unusable
+            };
+        }
         let Some(offset_spans) = normalize_watched_spans(page, allocation_len, &watched_ranges)
         else {
             return unusable;
@@ -1444,6 +1506,8 @@ impl Barrier {
         // Publish span bounds before exposing `span_count` to the handler.
         STATE.span_count.store(offset_spans.len(), Ordering::Release);
         Self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            watch: None,
             spans,
             watched: watched_ranges.into(),
             base: base as usize,
@@ -1460,6 +1524,10 @@ impl Barrier {
     }
 
     pub fn usable(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.watch.as_ref().is_some_and(|w| w.borrow().failed()) {
+            return false;
+        }
         self.usable && !STATE.poisoned.load(Ordering::Relaxed)
     }
 
@@ -1479,6 +1547,11 @@ impl Barrier {
     /// why staying protected across a boundary is sound.
     pub fn arm(&self) {
         if !self.usable() {
+            return;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(watch) = &self.watch {
+            watch.borrow_mut().arm();
             return;
         }
         syscalls::arm_report();
@@ -1614,6 +1687,10 @@ impl Barrier {
     fn take_dirty_into(&self, out: &mut Vec<(u32, u32)>) -> DirtyOutcome {
         if !self.usable() {
             return DirtyOutcome::Unknown;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(watch) = &self.watch {
+            return watch.borrow_mut().capture(&self.watched, out);
         }
         if !STATE.armed.load(Ordering::SeqCst) {
             // Already disarmed. Distinct from `Unknown`: there is nothing NEW
@@ -1823,6 +1900,11 @@ impl Barrier {
     /// boundary finds `None` and does exactly that.
     pub fn force_disarm(&self) {
         if !self.usable() {
+            return;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(watch) = &self.watch {
+            watch.borrow_mut().disarm();
             return;
         }
         // Drop the hot set before the region becomes ordinary memory: a promoted
@@ -2058,6 +2140,9 @@ pub mod guard {
             // fault -- covering them only added spurious faults (the World Tour
             // storm this replaced), which cost a re-arm and never a missed
             // write either way.
+            // Release the previous allocation's exclusive watch before rebinding.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            drop(slot.take());
             *slot = Some(Barrier::new_ranges(base, allocation_len, &normalized));
         });
     }
@@ -2171,7 +2256,19 @@ pub mod guard {
         RECYCLED_SPANS.with(|buf| *buf.borrow_mut() = Vec::new());
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn state_snapshot_for_test() -> (bool, usize, usize, usize) {
+        // Windows has no signal counters. Keep the captured pages pending
+        // for the actual comparison, just like a host-write boundary.
+        disarm_and_capture();
+        let dirty = PENDING.with(|p| p.borrow().as_ref().map(Vec::len));
+        BARRIER.with(|slot| match slot.borrow().as_ref() {
+            Some(b) => (dirty.is_some(), b.base, b.watched.len(), dirty.unwrap_or(0)),
+            None => (false, 0, 0, 0),
+        })
+    }
+
+    #[cfg(all(test, not(all(windows, target_arch = "x86_64"))))]
     pub(crate) fn state_snapshot_for_test() -> (bool, usize, usize, usize) {
         use std::sync::atomic::Ordering;
         (

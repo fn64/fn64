@@ -348,7 +348,7 @@ gated. Linux and Windows columns say what the other platforms need.
 
 | Site | Verdict | Linux needs | Windows needs |
 |---|---|---|---|
-| `fn64-abi` `write_barrier.rs` `mmap`/`sigaction` barrier | gated: other hosts run the `memcmp` scan (issue 282) | a barrier: `MAP_ANONYMOUS`, Linux `sigaction` | a barrier: `VirtualAlloc`/`VirtualProtect` and a vectored exception handler |
+| `fn64-abi` `write_barrier.rs` `mmap`/`sigaction` barrier | gated | a barrier: `MAP_ANONYMOUS`, Linux `sigaction` | x64 uses `MEM_WRITE_WATCH` with full-scan fallback, native qualification pending |
 | `fn64-abi` `profile.rs` ctor section | bound to object format | `.init_array` (already) | `.CRT$XCU` |
 | `fn64-abi` `slow_batch_probe.rs` raw clock and thread id | gated diagnostic | `clock_gettime(CLOCK_MONOTONIC_RAW)`, `gettid` | `QueryPerformanceCounter`, `GetCurrentThreadId` |
 | `fn64-abi` `lifecycle.rs`, `fn64-shell` `emulation_session.rs`, `fn64-render-wgpu` `band_pool.rs`: QoS class | bound (scheduler) | `sched`/nice or nothing | `SetThreadPriority`/MMCSS; nothing today is a valid no-op |
@@ -388,7 +388,7 @@ Proposals only; none is in this PR.
    test targets; gate the Metal assertion.
 2. Small: Windows verbatim-prefix handling in `private_fs`; the stale `emit.rs` path; MSVC link of
    the C bridge in the shell.
-3. Medium: `fn64-abi` write barrier on Linux and Windows; DX12 shader compile
+3. Medium: `fn64-abi` write barrier on Linux, Windows x64 qualification; DX12 shader compile
    (`fn64-compute-triangle-hot-color`, issue 285); Server SKUs in the release harness.
 4. Large: Vulkan and DX12 presentation parity with Metal's worker-thread present; QoS and scheduler
    equivalents; RT64 oracle on Windows; per-target release goldens; Linux and Windows packaging.
