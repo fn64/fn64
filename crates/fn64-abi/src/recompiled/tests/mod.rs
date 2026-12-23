@@ -1584,6 +1584,8 @@ mod counter_loop;
 mod dynamic_execution;
 mod evidence_live_a;
 mod exceptions_fabric;
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod generated_overlays;
 mod guest_exception;
 mod idle_spin;
 mod interrupt_sampling;

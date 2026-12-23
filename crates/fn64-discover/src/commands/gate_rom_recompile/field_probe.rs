@@ -1,11 +1,11 @@
 //! Link the gate's live-word-checked bank dispatchers to a host library: the
 //! K10 field loop, or the desktop shell.
 
+use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
-    cargo_artifacts, compile_shards, driver_cache, emit_bank_shards, link_driver,
-    plan_compile_units, prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed,
-    BankShard, BuildProfile, CompileUnit, ExecutionImage, MaterializedPackedBank, TempDirGuard,
-    MAX_ROM_BYTES, MAX_SHARD_WORDS,
+    cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units,
+    prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
+    CompileUnit, MaterializedPackedBank, TempDirGuard, MAX_ROM_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -166,9 +166,20 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         &prepared.materialized,
         args.overlays,
     )?;
+    let plan = match args.overlays {
+        OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
+            rom: &discovery.rom,
+            physical: &prepared.physical,
+            resident: bank,
+            materialized: &prepared.materialized,
+            text: &prepared.overlay_text,
+        })?,
+        OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
+    };
+    let banks = plan.banks();
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
-    let shards = emit_bank_shards(bank, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
+    let shards = plan.emit()?;
     let units = plan_compile_units(&shards);
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
@@ -205,7 +216,9 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .len();
     }
     let rom_digest: [u8; 32] = Sha256::digest(&discovery.rom.bytes).into();
-    let mut source = render_field_driver(&units, &shards, bank, rom_digest, args, revision, dirty);
+    let mut source = render_field_driver(
+        &units, &shards, &banks, &plan, rom_digest, args, revision, dirty,
+    );
     let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
     let build =
         |source: &str| link_driver(&temp, source, &compiled.rlibs, &flags.driver, &link.driver);
@@ -265,6 +278,14 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "executable_bytes": binary_bytes,
         "preparation_secs": preparation_secs,
         "emission_secs": emission_secs,
+        "overlays": {
+            "compiled": plan.images.len(),
+            "compiled_words": plan.image_words(),
+            "resident_gap_words": plan.gap_words(),
+            "boot_pieces": plan.boot_pieces.len(),
+            "excluded": plan.excluded,
+            "displaced_resident_words": plan.resident_entries.iter().map(|entries| entries.len() / 4).sum::<usize>(),
+        },
         "driver_cache": cache,
         "shard_secs": shard_secs,
         "driver_secs": driver_secs,
@@ -278,7 +299,7 @@ fn resident_bank<'a>(
     banks: &'a [MaterializedPackedBank],
     overlays: OverlayPolicy,
 ) -> Result<&'a MaterializedPackedBank, Refusal> {
-    if overlays == OverlayPolicy::Dynamic {
+    if overlays != OverlayPolicy::Refuse {
         return banks
             .iter()
             .find(|bank| bank.bank == resident)
@@ -302,14 +323,17 @@ fn resident_bank<'a>(
 fn render_field_driver(
     units: &[CompileUnit],
     shards: &[BankShard],
-    bank: &MaterializedPackedBank,
+    banks: &[MaterializedPackedBank],
+    plan: &OverlayPlan,
     rom_digest: [u8; 32],
     args: &Args,
     revision: &str,
     dirty: &str,
 ) -> String {
     let preset = args.profile.name();
-    let mut source = render_bank_dispatchers(units, shards, std::slice::from_ref(bank));
+    let mut source = render_bank_dispatchers(units, shards, banks);
+    let overlays = 1..banks.len();
+    let native = args.overlays == OverlayPolicy::Native;
     if args.host == Host::Probe {
         source.push_str(r#"
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -321,6 +345,27 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
     run
 }
 "#);
+        if native {
+            source.push_str("static OVERLAY_CHARGED: AtomicU64 = AtomicU64::new(0);\n");
+        }
+        for index in overlays.clone() {
+            // Boot pieces are resident code, not overlay code.
+            let overlay = if index > plan.boot_pieces.len() {
+                "\n    OVERLAY_CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);"
+            } else {
+                ""
+            };
+            writeln!(
+                source,
+                r#"
+fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
+    let run = run_rom_bank_{index}(entry, budget, ctx, mem);
+    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);{overlay}
+    run
+}}"#
+            )
+            .expect("writing overlay runner");
+        }
     }
     let mut identity = Sha256::new();
     update_len_prefixed(&mut identity, preset.as_bytes());
@@ -329,11 +374,34 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
         update_len_prefixed(&mut identity, shard.source.as_bytes());
     }
     let artifact: [u8; 32] = identity.finalize().into();
+    let (resident_runner, overlay_runner, report) = match args.host {
+        Host::Probe => (
+            "measured",
+            "measured_",
+            "OVERLAY_CHARGED.load(Ordering::Relaxed)",
+        ),
+        Host::Shell => ("run_rom_bank_0", "run_rom_bank_", ""),
+    };
+    let (stage, report) = if !native {
+        (String::new(), String::new())
+    } else {
+        render_overlay_stage(
+            &mut source,
+            overlays,
+            plan,
+            resident_runner,
+            overlay_runner,
+            artifact,
+        );
+        let report = format!(r#"println!("[aot-overlays] overlay_instructions={{}}", {report});"#);
+        ("stage_overlays();".to_owned(), report)
+    };
     match args.host {
         Host::Probe => writeln!(
             source,
             r#"
 fn main() {{
+    {stage}
     fn64_k10_probe::run_generated(fn64_k10_probe::GeneratedProbe {{
         program: fn64_k10_probe::GeneratedProgram {{
             rom_digest: {rom_digest:?},
@@ -346,6 +414,7 @@ fn main() {{
         dirty: {dirty:?},
         charged: &CHARGED,
     }});
+    {report}
 }}"#
         ),
         Host::Shell => writeln!(
@@ -354,6 +423,7 @@ fn main() {{
 const _: () = assert!(matches!(fn64_shell_play::ENGINE_REVISION, b"{revision}"), "generator and shell revisions differ");
 
 fn program() -> fn64_shell_play::GeneratedProgram {{
+    {stage}
     fn64_shell_play::GeneratedProgram {{
         rom_digest: {rom_digest:?},
         code: code_bank_0(),
@@ -369,6 +439,54 @@ fn main() {{
     }
     .expect("writing field probe entry");
     source
+}
+
+/// Hand the overlay banks to the ABI on the thread that is about to boot.
+fn render_overlay_stage(
+    source: &mut String,
+    overlays: std::ops::Range<usize>,
+    plan: &OverlayPlan,
+    resident_runner: &str,
+    overlay_runner: &str,
+    artifact: [u8; 32],
+) {
+    let bank = |index: usize, runner: String| {
+        format!(
+            "fn64_abi::recompiled::GeneratedBankV1 {{ code: code_bank_{index}(), runner: {runner}, artifact: ARTIFACT }}"
+        )
+    };
+    writeln!(
+        source,
+        "\nfn stage_overlays() {{\n    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new({artifact:?});\n    fn64_abi::recompiled::stage_generated_overlays_v1(fn64_abi::recompiled::GeneratedOverlaysV1 {{\n        resident: {},\n        images: vec![",
+        bank(0, resident_runner.to_owned())
+    )
+    .expect("writing overlay stage");
+    for index in overlays {
+        writeln!(
+            source,
+            "            {},",
+            bank(index, format!("{overlay_runner}{index}"))
+        )
+        .expect("writing overlay stage");
+    }
+    source.push_str("        ],\n");
+    let gaps: Vec<_> = plan
+        .gaps
+        .iter()
+        .map(|gap| overlay_banks::block_extent(&gap.block))
+        .collect();
+    for (field, ranges) in [
+        ("resident_entries", &plan.resident_entries),
+        ("resident_gaps", &gaps),
+    ] {
+        write!(source, "        {field}: vec![").expect("writing overlay stage");
+        for range in ranges {
+            write!(source, "{:#010X}..{:#010X}, ", range.start, range.end)
+                .expect("writing overlay stage");
+        }
+        source.push_str("],\n");
+    }
+    source.push_str("    });\n}\n");
 }
 
 #[cfg(test)]

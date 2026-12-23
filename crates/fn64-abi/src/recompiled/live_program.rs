@@ -1650,6 +1650,17 @@ impl CanonicalLiveBlockProgramV1 {
             "dynamic mapped execution is already installed"
         );
         *dynamic = Some(fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked());
+        if let (Some(_), Some(generations)) = (&self.install.overlays, &self.generations) {
+            EXECUTABLE_WRITE_RANGES.with(|ranges| {
+                ranges.borrow_mut().extend(
+                    generations
+                        .borrow()
+                        .physical_invalidation_ranges()
+                        .into_iter()
+                        .map(|range| (range.physical_start(), range.physical_end())),
+                );
+            });
+        }
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -2657,6 +2668,18 @@ impl CanonicalLiveBlockProgramV1 {
             .probe_transfer(source_bank, target_pc, generations.as_deref())
     }
 
+    /// Whether a dynamic block running from `source_bank` ends before `pc`.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn ends_dynamic_block(&self, source_bank: BankId, pc: GuestPc) -> bool {
+        let resolved = self.probe_transfer(source_bank, pc);
+        match (&self.install.overlays, &self.generations) {
+            (Some(overlays), Some(generations)) => {
+                overlays.ends_dynamic_block(&generations.borrow(), resolved, pc)
+            }
+            _ => !matches!(resolved, Ok(None)),
+        }
+    }
+
     pub(super) fn resolve_transfer(
         &self,
         source_bank: BankId,
@@ -2731,12 +2754,26 @@ impl CanonicalLiveBlockProgramV1 {
         target_pc: GuestPc,
         mem: &Rdram<'_>,
     ) -> Result<ExecutionKey, GenerationLookupError> {
-        self.generations
+        let mut generations = self
+            .generations
             .as_ref()
             .ok_or(GenerationLookupError::UnmappedPc { pc: target_pc })?
-            .borrow_mut()
+            .borrow_mut();
+        let overlays = self.install.overlays.as_ref();
+        let evidence = self.install.program_evidence();
+        if let Some(miss) = overlays
+            .and_then(|overlays| overlays.known_miss(&generations, evidence, target_pc, mem))
+        {
+            return Err(miss);
+        }
+        generations
             .activate_for_fetch(target_pc, mem)
             .map(|resolution| resolution.entry)
+            .inspect_err(|&miss| {
+                if let Some(overlays) = overlays {
+                    overlays.remember_miss(&generations, evidence, target_pc, mem, miss);
+                }
+            })
     }
 
     /// Snapshot the watched region so a C shim's writes can be declared.
@@ -3325,6 +3362,11 @@ impl CanonicalLiveBlockProgramV1 {
                         "canonical generation write range overflows: {physical_start:#010x} + {byte_len:#x}"
                     ))
                 });
+                if (self.install.overlays.as_ref())
+                    .is_some_and(|overlays| !overlays.backs(physical_start, physical_end))
+                {
+                    continue;
+                }
                 invalidated.extend(
                     generations
                         .invalidate_physical_write(physical_start, physical_end)
@@ -3575,6 +3617,10 @@ impl CanonicalLiveBlockProgramV1 {
         physical_end: u32,
     ) -> Option<bool> {
         let generations = self.generations.as_ref()?;
+        if self.install.overlays.is_some() {
+            // Adopted runners check every live word, so none can run stale.
+            return Some(false);
+        }
         // `try_borrow`, never `borrow`. Every catalog mutation happens in the
         // runner between dispatches rather than under translated code, so this
         // is not expected to contend -- but "not expected" is not a safety

@@ -97,6 +97,7 @@ generation activation decision.
 `--overlays dynamic` lifts the one-bank rule: it compiles the resident bank and
 leaves every overlay, and any unsupported destination, to the dynamic runtime.
 Such a build measures a mixed run, so never file it as a resident AOT row.
+`--overlays native` also compiles the overlays ([below](#native-overlays)).
 `--host shell` links the desktop shell instead of K10, from the records of
 `scripts/build-aot-gate.sh --shell`, for the app's local native builds
 ([DESIGN](DESIGN.md)). `--progress` prints a `fn64.aot-probe.stage.v1` line per
@@ -158,6 +159,46 @@ The ledger field `fields_per_s` repeats the measured rate. `non_uniform`
 records whether any frame was non-uniform, even if the final frame was blank.
 The summary reports the two rates separately. The untraced pair measures throughput for one run
 of each binary. Repeat and interleave timings before drawing conclusions.
+
+### Native overlays
+
+`build-aot-probe --overlays native` compiles three kinds of code that
+`--overlays dynamic` leaves to the dynamic runtime. Discovery supplies every
+address, and `overlay_banks.rs` plans the images:
+
+- **Overlay images.** Each overlay's declared text, or the hull of its proven
+  blocks, is cut into runs of code pages, at most 64 KiB each. A page with an
+  undecodable word or few control transfers counts as data and is left out.
+- **Resident gaps.** Pages between two proven resident blocks that pass the same
+  test. They usually hold functions reached only through pointers.
+- **Boot pieces.** What IPL3 copies into the overlay slots, about a page per
+  image. Only the proven resident blocks inside run natively.
+
+The generated driver stages the images with
+`fn64_abi::recompiled::stage_generated_overlays_v1` before it boots. The next
+catalog install with the same resident artifact identity adopts them, and each
+image becomes one generation of `BackedPrecompiledGenerationCatalogV1`. The
+runtime runs an image only while the SHA-256 of live memory matches it. A
+declared write to an active image retires it. Every generated instruction also
+checks its own live word, so an undeclared write cannot run stale code. An image
+that does not match runs in the dynamic runtime.
+
+The lane must not change guest time. Both lanes book pipeline stalls when a
+turn ends, so a native turn ends where a dynamic basic block would: at 64
+instructions, at a 4 KiB page, after a system instruction, and before a proven
+resident block. A field trace from `native` must match one from `dynamic`
+exactly. Compare the two before you trust a change to the shard cuts.
+
+Two images that live memory could match at once are never both compiled. An
+overlay that is TLB-mapped, holds the entry point or lies under the IPL3 RSP
+writeback is left out. So is one whose ROM bytes are not the code that runs,
+because it is compressed or relocated as it loads. The `overlays` object in the build receipt counts what
+was compiled and lists each exclusion. The probe prints
+`[aot-overlays] overlay_instructions=N` after the run. Resident gaps count
+toward `generated_instructions` instead.
+
+A native build turns off execution-destination history, because the adopted
+program replaces the one `--sample-wait-pc` configured.
 
 ### Reuse an exact field link
 
