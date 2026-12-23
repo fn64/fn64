@@ -16,12 +16,14 @@
 //! - A damaged newest entry is skipped (left intact on disk, never silently
 //!   deleted) so older good entries remain reachable, and the caller is told
 //!   how many damaged entries were skipped.
-//! - On restart ([`UndoRing::open`]), compatible `undo-*.fn64state` files
-//!   survive while session-local `redo-*.fn64state` files are pruned.
+//! - On restart ([`UndoRing::open`]), both compatible `undo-*.fn64state` and
+//!   `redo-*.fn64state` files survive (up to 8 each, verified by SHA-256 without
+//!   inflating RDRAM so damaged files stay on disk without taking a slot or
+//!   evicting an intact entry).
 
 use super::meta::{
-    decode_file_with_meta, encode_file_with_meta, now_unix_ms, read_file_meta, SlotMeta,
-    MASTER_CLOCK_HZ,
+    decode_file_with_meta, encode_file_with_meta, now_unix_ms, verify_file_integrity_and_meta,
+    SlotMeta, MASTER_CLOCK_HZ,
 };
 use super::{
     restore_session, write_atomically, LoadableState, SaveStateError, StateFileError,
@@ -146,36 +148,49 @@ impl UndoRing {
     }
 
     /// Open an existing undo directory (if present), keeping the newest
-    /// [`UNDO_RING_CAPACITY`] compatible undo entries (oldest excess evicted)
-    /// and pruning session-local redo files from any prior run. Damaged or
-    /// incompatible undo files are left untouched on disk and never reused by
-    /// `next_seq`.
+    /// [`UNDO_RING_CAPACITY`] intact compatible undo entries and the newest
+    /// [`REDO_RING_CAPACITY`] intact compatible redo entries (oldest excess
+    /// evicted). Damaged or incompatible files are left untouched on disk,
+    /// excluded from the 8-slot caps so they never evict intact entries, and
+    /// skipped by `next_seq`.
     pub fn open(directory: PathBuf, rom_sha256: [u8; 32]) -> Self {
-        let mut found: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
+        let mut found_undo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
+        let mut found_redo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
         let mut max_seen_seq = 0u64;
         if let Ok(read_dir) = std::fs::read_dir(&directory) {
             for item in read_dir.flatten() {
                 let path = item.path();
                 if let Some(seq) = parse_seq(&path, "redo-") {
                     max_seen_seq = max_seen_seq.max(seq);
-                    let _ = std::fs::remove_file(&path);
+                    if let Ok(meta) = verify_file_integrity_and_meta(rom_sha256, &path) {
+                        found_redo.push((seq, path, meta));
+                    }
                     continue;
                 }
                 let Some(seq) = parse_seq(&path, "undo-") else {
                     continue;
                 };
                 max_seen_seq = max_seen_seq.max(seq);
-                if let Ok(meta) = read_file_meta(rom_sha256, &path) {
-                    found.push((seq, path, meta));
+                if let Ok(meta) = verify_file_integrity_and_meta(rom_sha256, &path) {
+                    found_undo.push((seq, path, meta));
                 }
             }
         }
-        found.sort_by_key(|(seq, _, _)| *seq);
-        while found.len() > UNDO_RING_CAPACITY {
-            let (_, oldest, _) = found.remove(0);
+        found_undo.sort_by_key(|(seq, _, _)| *seq);
+        while found_undo.len() > UNDO_RING_CAPACITY {
+            let (_, oldest, _) = found_undo.remove(0);
             let _ = std::fs::remove_file(oldest);
         }
-        let undo_entries = found
+        found_redo.sort_by_key(|(seq, _, _)| *seq);
+        while found_redo.len() > REDO_RING_CAPACITY {
+            let (_, oldest, _) = found_redo.remove(0);
+            let _ = std::fs::remove_file(oldest);
+        }
+        let undo_entries = found_undo
+            .into_iter()
+            .map(|(seq, _, meta)| UndoEntry { seq, meta })
+            .collect();
+        let redo_entries = found_redo
             .into_iter()
             .map(|(seq, _, meta)| UndoEntry { seq, meta })
             .collect();
@@ -183,7 +198,7 @@ impl UndoRing {
             directory,
             rom_sha256,
             undo_entries,
-            redo_entries: VecDeque::new(),
+            redo_entries,
             next_seq: max_seen_seq.saturating_add(1).max(1),
         }
     }

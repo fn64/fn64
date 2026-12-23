@@ -348,3 +348,101 @@ fn read_exact_or_damaged(file: &mut std::fs::File, buf: &mut [u8]) -> Result<(),
         _ => error.into(),
     })
 }
+
+/// Verify header, metadata SHA-256, and compressed state SHA-256 of `path`
+/// without inflating the multi-MiB session payload. Used by `UndoRing::open`
+/// so payload-damaged files never occupy one of the 8 history slots or evict
+/// an intact older entry.
+pub(super) fn verify_file_integrity_and_meta(
+    rom_sha256: [u8; 32],
+    path: &Path,
+) -> Result<SlotMeta, StateFileError> {
+    let mut file = std::fs::File::open(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => StateFileError::Empty,
+        _ => error.into(),
+    })?;
+    let fs_meta = file.metadata()?;
+    let file_len = fs_meta.len();
+    if file_len > MAX_FILE_BYTES {
+        return Err(StateFileError::Damaged);
+    }
+    let mtime_ms = fs_meta.modified().ok().and_then(system_time_to_unix_ms);
+
+    let mut magic = [0u8; 8];
+    read_exact_or_damaged(&mut file, &mut magic)?;
+    if magic == MAGIC_V2 {
+        let mut header = [0u8; 4 + 32 + 32 + 4];
+        read_exact_or_damaged(&mut file, &mut header)?;
+        let found = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        if found != FORMAT_VERSION {
+            return Err(StateFileError::OtherFormat { found });
+        }
+        if header[4..36] != rom_sha256 {
+            return Err(StateFileError::OtherRom);
+        }
+        let meta_checksum = &header[36..68];
+        let meta_len = u32::from_le_bytes(header[68..72].try_into().unwrap());
+        if meta_len > MAX_META_BYTES {
+            return Err(StateFileError::Damaged);
+        }
+        let min_len = V2_PREFIX_LEN + u64::from(meta_len) + 32;
+        if file_len < min_len {
+            return Err(StateFileError::Damaged);
+        }
+        let mut meta_bytes = vec![0u8; meta_len as usize];
+        read_exact_or_damaged(&mut file, &mut meta_bytes)?;
+        if Sha256::digest(&meta_bytes)[..] != meta_checksum[..] {
+            return Err(StateFileError::Damaged);
+        }
+        let mut meta = decode_meta(&meta_bytes)?;
+        if meta.saved_at_unix_ms.is_none() {
+            meta.saved_at_unix_ms = mtime_ms;
+        }
+        let mut state_checksum = [0u8; 32];
+        read_exact_or_damaged(&mut file, &mut state_checksum)?;
+        verify_stream_sha256(&mut file, &state_checksum)?;
+        return Ok(meta);
+    }
+    if magic == MAGIC {
+        if file_len < V1_HEADER_LEN {
+            return Err(StateFileError::Damaged);
+        }
+        let mut header = [0u8; 4 + 32 + 32];
+        read_exact_or_damaged(&mut file, &mut header)?;
+        let found = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        if found != FORMAT_VERSION {
+            return Err(StateFileError::OtherFormat { found });
+        }
+        if header[4..36] != rom_sha256 {
+            return Err(StateFileError::OtherRom);
+        }
+        verify_stream_sha256(&mut file, &header[36..68])?;
+        return Ok(SlotMeta {
+            saved_at_unix_ms: mtime_ms,
+            play_time_secs: None,
+            thumbnail: None,
+        });
+    }
+    Err(StateFileError::NotAState)
+}
+
+fn verify_stream_sha256(file: &mut std::fs::File, expected: &[u8]) -> Result<(), StateFileError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_FILE_BYTES {
+            return Err(StateFileError::Damaged);
+        }
+        hasher.update(&buf[..n]);
+    }
+    if hasher.finalize()[..] != expected[..] {
+        return Err(StateFileError::Damaged);
+    }
+    Ok(())
+}

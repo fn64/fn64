@@ -270,11 +270,18 @@ mod session {
             let undo = UndoRing::open(slots.undo_dir(), slots.rom_sha256());
             let board = SaveStateBoard::default();
             let initial_slots = metas_to_board_slots(slots.slot_metas());
-            let initial_banner = (!undo.is_empty()).then(|| BoardUndoBanner {
-                label: "Before your last load".to_owned(),
-                can_undo: true,
-                can_redo: false,
-                busy: false,
+            let initial_banner = (!undo.is_empty() || undo.has_redo()).then(|| {
+                let label = if !undo.is_empty() {
+                    "Before your last load"
+                } else {
+                    "Back to pre-load state"
+                };
+                BoardUndoBanner {
+                    label: label.to_owned(),
+                    can_undo: !undo.is_empty(),
+                    can_redo: undo.has_redo(),
+                    busy: false,
+                }
             });
             board.set_available_slots(initial_slots, initial_banner, undo.len(), undo.redo_len());
             Self {
@@ -486,9 +493,16 @@ mod session {
             match writer.join() {
                 Ok(Ok(())) => {
                     self.board.set_slot(slot, Some(board_slot));
-                    // Clear the "Loaded slot N · Undo" banner on the next save.
+                    // Clear the banner on save unless a redo entry still needs
+                    // a reachable button.
+                    let banner = self.undo.has_redo().then(|| BoardUndoBanner {
+                        label: format!("Saved slot {}", slot.label()),
+                        can_undo: !self.undo.is_empty(),
+                        can_redo: true,
+                        busy: false,
+                    });
                     self.board
-                        .set_history_state(None, self.undo.len(), self.undo.redo_len());
+                        .set_history_state(banner, self.undo.len(), self.undo.redo_len());
                     self.board.post(format!("Saved {}", slot_name(slot)), false);
                 }
                 Ok(Err(error)) => self.report_failed("save", slot, &error),
@@ -980,6 +994,95 @@ mod session {
                     "unexpected notice: {}",
                     notice.text
                 );
+            });
+        }
+
+        #[test]
+        fn restart_after_undo_twice_keeps_newest_ingame_save_and_offers_redo() {
+            const SAVE_SLOT: [u8; 8] = *b"slotAAAA";
+            const SAVE_P1: [u8; 8] = *b"prog1111";
+            const SAVE_P2: [u8; 8] = *b"prog2222";
+            const SAVE_BEST: [u8; 8] = *b"BESTsave";
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x51; 32];
+                let rom_sha_hex = "51".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+
+                // Run 1: save slot 1, load twice, then play and save BESTsave in-game.
+                let mut states = SaveStates::new(slots.clone(), save_path.clone(), Rc::downgrade(&pak_file));
+                write_eeprom(SAVE_SLOT);
+                states.save(StateSlot::One, None);
+                states.finish();
+                write_eeprom(SAVE_P1);
+                assert!(states.load(StateSlot::One, None));
+                write_eeprom(SAVE_P2);
+                assert!(states.load(StateSlot::One, None));
+                write_eeprom(SAVE_BEST);
+                fn64_abi::flush_save().expect("flush BESTsave");
+                let best_state = capture_session().expect("capture BESTsave state");
+                drop(states);
+
+                // Run 2: restart, Undo twice (now BESTsave lives only in redo), then quit.
+                let mut states = SaveStates::new(slots.clone(), save_path.clone(), Rc::downgrade(&pak_file));
+                assert!(states.undo_load(None));
+                assert!(states.undo_load(None));
+                assert_eq!(std::fs::read(&save_path).expect("sav")[..8], SAVE_P1);
+                drop(states);
+
+                // Run 3: restart must keep redo on disk, offer Redo at startup,
+                // and stepping Redo twice must restore BESTsave bit-for-bit!
+                let mut states = SaveStates::new(slots.clone(), save_path.clone(), Rc::downgrade(&pak_file));
+                let snap = states.board().snapshot();
+                assert_eq!(snap.redo_depth, 2, "restart must keep redo entries on disk");
+                let banner = snap.undo_banner.expect("startup banner must offer Redo");
+                assert!(banner.can_redo, "startup banner must expose Redo");
+                assert!(!banner.can_undo);
+                assert!(states.redo_load(None));
+                assert!(states.redo_load(None));
+                assert_eq!(capture_session().expect("restored BESTsave state"), best_state);
+                assert_eq!(std::fs::read(&save_path).expect("sav")[..8], SAVE_BEST);
+            });
+        }
+
+        #[test]
+        fn undo_then_slot_save_keeps_redo_button_reachable() {
+            on_shell_session_thread(|| {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let rom_sha = [0x52; 32];
+                let rom_sha_hex = "52".repeat(32);
+                let save_path = dir.path().join("saves").join(format!("{rom_sha_hex}.sav"));
+                std::fs::create_dir_all(save_path.parent().unwrap()).expect("saves dir");
+                let pak_file = boot_shell_guest(&save_path, &dir.path().join("saves"), &rom_sha_hex);
+                let slots = StateSlots::new(&dir.path().join("states"), rom_sha);
+                let mut states = SaveStates::new(slots, save_path, Rc::downgrade(&pak_file));
+
+                states.save(StateSlot::One, None);
+                states.finish();
+                for _ in 0..4 {
+                    assert!(fn64_abi::run_one_step());
+                }
+                assert!(states.load(StateSlot::One, None));
+                for _ in 0..16 {
+                    assert!(fn64_abi::run_one_step());
+                }
+                let undone_state = capture_session().expect("state before undo");
+                assert!(states.undo_load(None));
+
+                // Save to Slot 2 while a redo entry exists: banner must stay visible with Redo.
+                states.save(StateSlot::Two, None);
+                states.finish();
+                let snap = states.board().snapshot();
+                assert_eq!(snap.redo_depth, 1);
+                assert!(
+                    snap.undo_banner.as_ref().is_some_and(|b| b.can_redo),
+                    "slot save must keep Redo reachable while a redo entry exists"
+                );
+                assert!(states.redo_load(None));
+                assert_eq!(capture_session().expect("after redo"), undone_state);
             });
         }
     }

@@ -541,15 +541,23 @@ fn undo_ring_evicts_oldest_at_capacity() {
         );
     }
 
-    // Drop a stale redo file in the same directory; reopening on restart must
-    // preserve all 8 undo entries and clear session-local redo files.
-    let stale_redo = ring.redo_path_for(99);
-    std::fs::write(&stale_redo, b"stale-redo").expect("write stale redo");
+    // Drop 10 compatible redo files in the same directory plus 1 damaged redo
+    // file; reopening on restart must keep all 8 undo entries and the newest 8
+    // intact redo entries without letting the damaged file evict a good one.
+    for seq in 20..30u64 {
+        let bytes = encode_file_with_meta(ROM, &SlotMeta::default(), format!("redo-{seq}").as_bytes());
+        write_atomically(&ring.redo_path_for(seq), &bytes).expect("write redo");
+    }
+    let damaged_redo = ring.redo_path_for(99);
+    std::fs::write(&damaged_redo, b"damaged-redo").expect("write damaged redo");
     let reopened = UndoRing::open(dir, ROM);
     let seqs: Vec<u64> = reopened.entries().map(|e| e.seq).collect();
     assert_eq!(seqs, (4..=11).collect::<Vec<_>>());
-    assert_eq!(reopened.redo_len(), 0);
-    assert!(!stale_redo.exists(), "restart must prune stale redo files");
+    let redo_seqs: Vec<u64> = reopened.redo_entries().map(|e| e.seq).collect();
+    assert_eq!(redo_seqs, (22..30).collect::<Vec<_>>());
+    assert!(!reopened.redo_path_for(20).exists(), "evicted oldest redo-20 deleted");
+    assert!(!reopened.redo_path_for(21).exists(), "evicted oldest redo-21 deleted");
+    assert!(damaged_redo.exists(), "damaged redo file left untouched on disk");
 }
 
 #[test]
@@ -818,22 +826,31 @@ fn damaged_newest_undo_entry_is_skipped_without_deleting_and_older_restores() {
         bytes[last] ^= 1;
         std::fs::write(&bad_path, bytes).expect("corrupt newest");
 
-        let mut reopened = UndoRing::open(dir, ROM);
-        // read_newest skips the damaged newest entry and returns undo-1 (progress).
-        let (entry, payload) = reopened.read_newest().expect("skips damaged newest");
+        // 1. Live-session corruption (without reopen): read_newest and undo_load
+        //    skip damaged undo-2, report skipped_damaged=1, leave undo-2 on disk,
+        //    and restore older undo-1 (progress).
+        let (entry, payload) = ring.read_newest().expect("skips damaged newest");
         assert_eq!(entry.seq, older_seq);
         assert_eq!(payload, progress);
         assert!(bad_path.exists(), "damaged file must not be deleted on read");
 
-        // undo_load skips undo-2, restores undo-1 (progress), reports skipped_damaged=1,
-        // deletes only the restored good undo-1, and leaves damaged undo-2 on disk!
-        let outcome = reopened.undo_load(SlotMeta::default(), ok).expect("undo skips damaged");
+        // Reopen also excludes damaged undo-2 from the 8-slot count while
+        // keeping it on disk and exposing intact undo-1 directly.
+        let reopened = UndoRing::open(dir, ROM);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.newest().expect("intact undo-1").seq, older_seq);
+        assert!(bad_path.exists(), "damaged file must not be deleted on reopen");
+
+        // Live-session undo_load skips undo-2, restores undo-1 (progress),
+        // reports skipped_damaged=1, deletes only the restored good undo-1,
+        // and leaves damaged undo-2 on disk!
+        let outcome = ring.undo_load(SlotMeta::default(), ok).expect("undo skips damaged");
         assert_eq!(outcome.skipped_damaged, 1);
         assert_eq!(capture_session().expect("restored progress"), progress);
         assert!(bad_path.exists(), "damaged file must not be silently deleted");
-        assert!(!reopened.path_for(older_seq).exists(), "restored good entry removed after commit");
-        assert_eq!(reopened.len(), 0);
-        assert_eq!(reopened.redo_len(), 1);
+        assert!(!ring.path_for(older_seq).exists(), "restored good entry removed after commit");
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.redo_len(), 1);
 
         // If every remaining entry in a stack is damaged, undo reports AllDamaged
         // and leaves the damaged file and live state untouched.
@@ -849,4 +866,55 @@ fn damaged_newest_undo_entry_is_skipped_without_deleting_and_older_restores() {
         assert!(only_path.exists());
         assert_eq!(capture_session().expect("live untouched"), progress);
     });
+}
+
+#[test]
+fn undo_once_then_restart_preserves_replaced_state_for_redo() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("undo");
+        let mut ring = UndoRing::new(dir.clone(), ROM);
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+
+        boot_to_save_point();
+        let slot = capture_session().expect("slot");
+        (0..3).for_each(|_| run_field());
+        ring.load_with_undo(LoadableState::decode(&slot).unwrap(), SlotMeta::default(), ok)
+            .expect("load");
+        (0..9).for_each(|_| run_field());
+        let played_since_load = capture_session().expect("play since load");
+        ring.undo_load(SlotMeta::default(), ok).expect("undo once");
+        drop(ring);
+
+        // Reopen across restart: the state Undo replaced must survive in redo
+        // and Redo must restore it bit-for-bit.
+        let mut reopened = UndoRing::open(dir, ROM);
+        assert_eq!(reopened.redo_len(), 1, "restart must preserve redo state");
+        reopened.redo_load(SlotMeta::default(), ok).expect("redo after restart");
+        assert_eq!(capture_session().expect("restored play"), played_since_load);
+    });
+}
+
+#[test]
+fn damaged_undo_file_does_not_evict_oldest_good_entry_on_reopen() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    let mut ring = UndoRing::new(dir.clone(), ROM);
+
+    // Push 8 intact entries (seq 1..=8), then write an extra payload-damaged
+    // undo file (seq 9) whose header is still valid.
+    for seq in 1..=(UNDO_RING_CAPACITY as u64) {
+        ring.push(SlotMeta::default(), format!("good-{seq}").as_bytes()).expect("push");
+    }
+    let bad_path = ring.path_for(9);
+    let mut raw = encode_file_with_meta(ROM, &SlotMeta::default(), b"corrupt-payload");
+    let last = raw.len() - 1;
+    raw[last] ^= 1;
+    write_atomically(&bad_path, &raw).expect("write damaged file");
+
+    let reopened = UndoRing::open(dir, ROM);
+    assert_eq!(reopened.len(), UNDO_RING_CAPACITY);
+    assert!(reopened.path_for(1).exists(), "damaged entry must not evict oldest good undo-1");
+    assert_eq!(reopened.read_seq(1).expect("read undo-1"), b"good-1");
+    assert!(bad_path.exists(), "damaged file must be left untouched on disk");
 }

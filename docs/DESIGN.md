@@ -1518,13 +1518,16 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   undo file only after the restore succeeds and the replaced state is stored;
   `Redo` steps forward symmetrically. A new `Load` after an `Undo` starts a new
   branch by clearing redo entries while preserving older undo history. Across a
-  restart, compatible `undo-*.fn64state` entries persist and the drawer offers
-  `"Before your last load · Undo"`; session-local `redo-*.fn64state` files do
-  not survive restart and are pruned when `UndoRing::open` runs. If the newest
-  undo or redo entry is damaged, it is skipped with a player-visible notice and
-  left untouched on disk so older intact entries remain reachable. Duplicate
-  Load, Undo, and Redo requests are ignored while one transition is pending;
-  the banner clears on the next successful save.
+  restart, both compatible `undo-*.fn64state` (up to 8) and `redo-*.fn64state`
+  (up to 8) entries persist and the drawer offers Undo and/or Redo at startup
+  when any exist; `UndoRing::open` verifies each file's checksum without
+  inflating RDRAM so damaged files stay untouched on disk and never occupy a
+  slot or evict an intact entry. If the newest undo or redo entry becomes
+  damaged during a session, it is skipped with a player-visible notice and left
+  untouched on disk so older intact entries remain reachable. Duplicate Load,
+  Undo, and Redo requests are ignored while one transition is pending; a slot
+  save clears the banner unless redo entries remain, in which case the banner
+  stays visible so Redo stays reachable.
 - **Drawer cards and live preview:** the Saves tab displays a live `"NOW"`
   preview above the four slot cards (empty, filled, loading, unavailable with
   reason). The preview downscales staged frames on the main thread with a box
