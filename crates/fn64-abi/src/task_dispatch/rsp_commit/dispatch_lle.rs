@@ -53,7 +53,7 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 }
 
 mod polling;
-use polling::{PollingTask, RspWait};
+use polling::{CarriedDpc, PollingTask, RspWait};
 pub(crate) use polling::{
     abandon_lle_poll, advance_lle_poll, advance_paced_rsp, cancel_lle_poll_on_cpu_halt,
     lle_poll_pending, paced_rsp_deadline, take_poll_observation, with_paced_rsp,
@@ -209,6 +209,11 @@ unsafe fn run_segment(
         Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
         _ => crate::sim_time(),
     };
+    let dpc_since = match &segment {
+        Segment::Resume(pending) => pending.deferred_dpc.as_ref().map(|carried| carried.since),
+        _ => None,
+    }
+    .unwrap_or_else(crate::sim_time);
     let mut initial_imem = imem;
     let mut initial_generation = imem_generation;
     let mut initial_recognized_family = None;
@@ -260,8 +265,8 @@ unsafe fn run_segment(
             machine.sync_dpc_transaction_status(live_dpc_status);
         }
         machine.set_sp_status_raw(crate::pi::live_sp_status());
-        if let Some(history) = pending.deferred_dpc {
-            machine.resume_deferred_dpc_history(history);
+        if let Some(carried) = pending.deferred_dpc {
+            machine.resume_deferred_dpc_history(carried.history);
         }
     } else if let Some(state) = machine_state {
         continue_rsp_interpreter_phase(owner, &mut machine, state);
@@ -460,10 +465,13 @@ unsafe fn run_segment(
     // A slice limit falls anywhere in the DPC stream, also inside a command.
     // Carry the work to BREAK, or to a poll that may wait for it.
     let carried_dpc = (raw_graphics && wait == Some(RspWait::Paced)).then(|| {
-        std::mem::replace(
-            &mut deferred_dpc_history,
-            machine.take_deferred_dpc_history(),
-        )
+        CarriedDpc {
+            history: std::mem::replace(
+                &mut deferred_dpc_history,
+                machine.take_deferred_dpc_history(),
+            ),
+            since: dpc_since,
+        }
     });
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
@@ -560,7 +568,7 @@ unsafe fn run_segment(
                     &mut raw_rdp_ns,
                 )
             };
-            publish_settled_dpc_before_break(settled, total_rsp_cycles.max(1));
+            publish_settled_dpc_before_break(settled, total_rsp_cycles.max(1), dpc_since);
             let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
             state.sync_dpc_transaction_status(live_dpc_status);
         }
@@ -687,6 +695,7 @@ unsafe fn run_segment(
         let mut dpc = core::mem::take(&mut pending.observations);
         observations.append(&mut dpc);
         pending.observations = observations;
+        pending.set_issued_since(dpc_since);
     } else {
         record_rsp_rdp_observations(observations);
     }
@@ -804,11 +813,16 @@ struct SettledRspDpSubmissions {
 }
 
 /// Publish DPC work settled while no SP completion can carry its DP edge.
-fn publish_settled_dpc_before_break(settled: SettledRspDpSubmissions, rsp_cycles: u64) {
+fn publish_settled_dpc_before_break(
+    settled: SettledRspDpSubmissions,
+    rsp_cycles: u64,
+    issued_since: u64,
+) {
     if let Some(mut pending) = settled.pending_raw_dpc_task_batch {
         let mut dpc = settled.dpc_observations;
         dpc.append(&mut pending.observations);
         pending.observations = dpc;
+        pending.set_issued_since(issued_since);
         schedule_raw_dpc_task_batch(pending, rsp_cycles);
     } else {
         record_rsp_rdp_observations(settled.dpc_observations);

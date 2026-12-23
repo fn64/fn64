@@ -15,14 +15,20 @@ pub(super) enum RspWait {
     Paced,
 }
 
+/// DPC work a graphics slice issued and has not handed to the renderer.
+pub(crate) struct CarriedDpc {
+    pub history: fn64_audio::rsp::runtime::RspDeferredDpcHistory,
+    /// The master-clock instant the first carried slice began.
+    pub since: u64,
+}
+
 pub(crate) struct PollingTask {
     pub owner: RspInterpreterOwner,
     /// What DMEM named when the run started, for the audio stage census.
     pub audio_task: bool,
     /// A raw graphics kick, sliced so the CPU's yield request reaches it.
     pub raw_graphics: bool,
-    /// DPC work a graphics slice issued and has not handed to the renderer.
-    pub deferred_dpc: Option<fn64_audio::rsp::runtime::RspDeferredDpcHistory>,
+    pub deferred_dpc: Option<CarriedDpc>,
     pub wait: RspWait,
     pub state: fn64_audio::rsp::runtime::RspMachineState,
     pub recognize_graphics_microcode: bool,
@@ -86,7 +92,7 @@ pub(crate) fn with_paced_rsp<T>(
             .filter(|task| {
                 task.deferred_dpc
                     .as_ref()
-                    .is_none_or(|history| history.submissions().is_empty())
+                    .is_none_or(|carried| carried.history.submissions().is_empty())
             })?;
         Some(observe(
             task.next_poll,
@@ -108,8 +114,8 @@ pub(crate) fn cancel_lle_poll_on_cpu_halt() {
     let Some(mut task) = POLLING.with(|pending| pending.borrow_mut().take()) else {
         return;
     };
-    if let Some(history) = task.deferred_dpc.take() {
-        settle_dpc_work_of_a_halted_task(history);
+    if let Some(carried) = task.deferred_dpc.take() {
+        settle_dpc_work_of_a_halted_task(carried);
     }
     let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
     task.state.sync_dpc_transaction_status(live_dpc_status);
@@ -137,7 +143,8 @@ pub(crate) fn cancel_lle_poll_on_cpu_halt() {
 
 /// The RDP keeps drawing the ranges a graphics task submitted before the CPU
 /// halted it.
-fn settle_dpc_work_of_a_halted_task(mut history: fn64_audio::rsp::runtime::RspDeferredDpcHistory) {
+fn settle_dpc_work_of_a_halted_task(carried: CarriedDpc) {
+    let CarriedDpc { mut history, since } = carried;
     let submissions = history.take_submissions();
     if submissions.is_empty() {
         return;
@@ -157,7 +164,7 @@ fn settle_dpc_work_of_a_halted_task(mut history: fn64_audio::rsp::runtime::RspDe
             &mut 0,
         )
     };
-    publish_settled_dpc_before_break(settled, 1);
+    publish_settled_dpc_before_break(settled, 1, since);
 }
 
 pub(crate) fn take_poll_observation(

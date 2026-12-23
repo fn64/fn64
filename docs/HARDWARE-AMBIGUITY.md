@@ -80,7 +80,9 @@ next lane doesn't argue it again and a capture can settle it later.
   reads the live `SP_STATUS`, so a CPU SIG0 write reaches the microcode at
   most one slice late. Only the microcode acknowledges it. DPC work stays
   with the task across slices and reaches the renderer as one batch at
-  BREAK, at a poll, or when the CPU halts the RSP. A resumed task appends at
+  BREAK, at a poll, or when the CPU halts the RSP. The RDP's estimated
+  duration still counts from the first of those slices, because the RDP draws
+  while the RSP issues. A resumed task appends at
   the DPC_END it yielded at, so a graphics kick first retires the batch the
   renderer still holds. The slice length is a host policy.
 - **Evidence** — The public RSP Programmer's Guide, "Task Yielding",

@@ -1227,11 +1227,14 @@ impl Drop for ScheduledRawDpcTaskBatch {
 ///
 /// Called right after the task's SP completion is scheduled at
 /// `now + rsp_cycles_to_master(sp_rsp_cycles)`. The batch retires at
-/// `now + clamp(estimate, sp + 1, vi_field_interval)`: the RDP cannot retire
+/// `since + clamp(estimate, sp + 1, vi_field_interval)`: the RDP cannot retire
 /// before the RSP finished producing its commands, and one batch never spans
-/// a whole VI field. Without a configured VI field there is no presentation
-/// period to bound, so the estimate stands. The handoff also completes
-/// command fetch, so a following RSP boot never waits on this batch.
+/// a whole VI field. `since` is `now` for a task that ran whole at its kick.
+/// For a sliced task it is the instant the phase that issued the work began,
+/// so slicing does not move the retirement. Without a configured VI field
+/// there is no presentation period to bound, so the estimate stands. The
+/// handoff also completes command fetch, so a following RSP boot never waits
+/// on this batch.
 pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
     let estimate = fn64_render::estimate_rdp_retirement_cycles(
         fn64_render::RdpRetirementPolicyId::DEFAULT.model(),
@@ -1243,8 +1246,12 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
     let cap = with_host(|host| host.device_fabric.vi_field_interval())
         .map_or(u64::MAX, fn64_runtime::Cycles::get)
         .max(floor);
-    let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
+    let overlap = pending.elapsed_overlap(scheduled_at);
+    let latency = estimate
+        .get()
+        .saturating_sub(overlap)
+        .clamp(floor, cap.saturating_sub(overlap).max(floor));
     let retirement = crate::pi::hand_off_live_dpc_batch(
         pending.first_dpc_token(),
         fn64_runtime::Cycles::new(latency),

@@ -1785,6 +1785,10 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
 /// A raw graphics kick that submits `words` up to `split`, spins past a slice
 /// limit, then submits the rest and breaks.
 fn kick_raw_graphics_with_split_dpc(rdram: &mut [u8], words: &[u32], split: usize) {
+    kick_raw_task_with_split_dpc(rdram, fn64_runtime::M_GFXTASK, words, split);
+}
+
+fn kick_raw_task_with_split_dpc(rdram: &mut [u8], task_type: u32, words: &[u32], split: usize) {
     const START: usize = 0x0002_0000;
     for (index, word) in words.iter().enumerate() {
         rdram[START + index * 4..][..4].copy_from_slice(&word.to_ne_bytes());
@@ -1800,7 +1804,7 @@ fn kick_raw_graphics_with_split_dpc(rdram: &mut [u8], words: &[u32], split: usiz
                     fn64_runtime::RspMemoryBank::Dmem,
                     fn64_runtime::OS_TASK_DMEM_OFFSET as u16,
                 ),
-                &fn64_runtime::M_GFXTASK.to_be_bytes(),
+                &task_type.to_be_bytes(),
             )
             .unwrap();
         write_imem_program(
@@ -1959,4 +1963,52 @@ fn a_resumed_raw_graphics_task_appends_to_the_dpc_end_it_yielded_at() {
     crate::advance_virtual_time(async_retirement_deadline().unwrap().get());
     assert!(dp_pending());
     teardown_gated();
+}
+
+/// Kick the split program and run it to its handoff: `(SP completion,
+/// retirement deadline)`, both relative to the kick.
+fn split_dpc_retirement(task_type: u32, words: &[u32], sliced: bool) -> (u64, u64) {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    let kicked_at = crate::sim_time();
+    kick_raw_task_with_split_dpc(&mut rdram, task_type, words, words.len() - 2);
+    assert_eq!(lle_poll_pending(), sliced);
+    while lle_poll_pending() {
+        let deadline = crate::next_device_deadline().expect("the slice resumes");
+        crate::advance_virtual_time(deadline);
+    }
+    let retirement = async_retirement_deadline().unwrap().get();
+    let sp_done = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    gate.release.send(()).unwrap();
+    crate::advance_virtual_time(retirement);
+    assert!(dp_pending());
+    teardown_gated();
+    (sp_done - kicked_at, retirement - kicked_at)
+}
+
+/// The RDP draws while the RSP is still issuing. Slicing the RSP task must not
+/// restart the RDP's estimate at the last slice.
+#[test]
+fn slicing_a_raw_graphics_task_keeps_its_rdp_overlap() {
+    const UNSLICED_TASK_TYPE: u32 = 0;
+    let mut words = whole_target_fill_words();
+    let fill: [u32; 2] = words[words.len() - 2..].try_into().unwrap();
+    for _ in 0..600 {
+        words.extend(fill);
+    }
+    words.extend_from_slice(&[0x2900_0000, 0x0000_0000]); // SYNC_FULL
+
+    let (whole_sp, whole_dp) = split_dpc_retirement(UNSLICED_TASK_TYPE, &words, false);
+    let (sliced_sp, sliced_dp) = split_dpc_retirement(fn64_runtime::M_GFXTASK, &words, true);
+
+    assert!(
+        whole_dp > whole_sp + 1,
+        "the RDP estimate, not the SP floor, must decide this deadline"
+    );
+    assert!(sliced_sp.abs_diff(whole_sp) <= 8, "{sliced_sp} {whole_sp}");
+    assert_eq!(sliced_dp, whole_dp);
 }

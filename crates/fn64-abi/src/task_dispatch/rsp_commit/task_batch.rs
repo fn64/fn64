@@ -292,6 +292,9 @@ pub(crate) struct PendingRawDpcTaskBatch {
     /// Exact structural plus declared TMEM/color footprint of every member,
     /// the sole input to the batch's deterministic retirement deadline.
     retirement_workload: fn64_render::RawDpcWorkloadInputs,
+    /// The master-clock instant the RSP phase that issued this work began,
+    /// when that precedes the handoff. The RDP has drawn alongside it since.
+    issued_since: Option<u64>,
 }
 
 struct PendingRawDpcVisualMemberEvidence {
@@ -325,6 +328,20 @@ impl PendingRawDpcTaskBatch {
 
     pub(crate) fn retirement_workload(&self) -> fn64_render::RawDpcWorkloadInputs {
         self.retirement_workload
+    }
+
+    pub(crate) fn set_issued_since(&mut self, since: u64) {
+        self.issued_since = Some(since);
+    }
+
+    /// Master cycles the RDP has already overlapped with the issuing RSP phase
+    /// when the batch is handed off at `now`.
+    pub(crate) fn elapsed_overlap(&self, now: fn64_runtime::EmulatedInstant) -> u64 {
+        self.issued_since.map_or(0, |since| {
+            now.get()
+                .checked_sub(since)
+                .expect("raw-DPC work was issued after its handoff")
+        })
     }
 
     pub(crate) fn retirement_completion(&self) -> fn64_runtime::DpcRetirementCompletion {
@@ -667,6 +684,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         visual_evidence,
         census_command_words,
         retirement_workload,
+        issued_since: None,
     };
     let Some(prepared) = prepared else {
         return RawDpcTaskBatchDispatch::Pending(pending);
