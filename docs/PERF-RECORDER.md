@@ -93,6 +93,9 @@ thread's scheduled time during pump work, when the OS supplies it.
   nanoseconds and new steps. Segment wall time excludes drawing joins inside
   that segment. A resume excludes steps already counted.
   The legacy census uses its broader non-graphics LLE definition.
+  Its `vi_present_calls` and `vi_present_ns` now include declined presentation
+  attempts. Earlier captures excluded them, so these two counters cannot be
+  compared across the change.
 - `new_blocks` and `translation_ns` measure new dynamic basic-block admissions.
   Timing begins after both cache lookups miss and excludes decoding and key
   lookup. `native_image_ns` measures native image selection, including hashing
@@ -105,11 +108,14 @@ thread's scheduled time during pump work, when the OS supplies it.
   `pipeline_ns`. These durations overlap stages.
 - `next_start_debt_ns` is the following start's lateness against the scheduled
   deadline before reanchoring. It splits into `carried_lag_ns` from prior
-  work and `next_start_gap_ns` from time spent after both the previous
-  finish and the deadline. An immediate start after a slow pump has zero
-  gap even when it is far behind schedule. Only a gap greater than this
+  work or an earlier gap and `next_start_gap_ns` from time spent after both
+  the previous finish and the deadline. An immediate start after a slow
+  pump has zero gap even when it is far behind schedule. Only a gap greater than this
   row's `budget_ns` sets `next_start_cause` to `between_pumps` and retains
   context around both sides of the delay.
+  Normal timer lateness and redraw preparation past the deadline contribute
+  to `between_pumps_ns`, so even a healthy session usually has a nonzero
+  total. Netplay stalls re-anchor the clock and do not appear in `between_pumps`.
   The last row of each segment has no successor. `wait` describes
   the last positive timed receive before a pump. It records `intended_wait_ns`
   and `wake_reason`. Only a timeout yields `timeout_return_late_ns`, measured
