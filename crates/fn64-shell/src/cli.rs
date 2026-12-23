@@ -394,6 +394,11 @@ pub struct Cli {
     #[arg(long)]
     pub print_config: bool,
 
+    /// Print build metadata (version, engine revision, linked title, features)
+    /// as JSON and exit.
+    #[arg(long, conflicts_with_all = ["demo", "settings", "print_config", "export_app_identity"])]
+    pub print_build_info: bool,
+
     /// Export the cartridge's application metadata and 1024px icon, then exit.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "settings", "print_config"])]
     pub export_app_identity: Option<PathBuf>,
@@ -760,6 +765,8 @@ pub struct Knobs {
     pub demo: bool,
     /// Print the resolved configuration as TOML and exit.
     pub print_config: bool,
+    /// Print build metadata as JSON and exit.
+    pub print_build_info: bool,
     pub controller_replay: Option<PathBuf>,
     pub field_replay: Option<FieldReplayPaths>,
     pub netplay: Option<NetplayConfig>,
@@ -798,6 +805,7 @@ impl PartialEq for Knobs {
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
+            && self.print_build_info == other.print_build_info
             && self.controller_replay == other.controller_replay
             && self.field_replay == other.field_replay
             && self.netplay == other.netplay
@@ -1089,6 +1097,7 @@ impl Default for Knobs {
             settings: false,
             demo: false,
             print_config: false,
+            print_build_info: false,
             controller_replay: None,
             field_replay: None,
             netplay: None,
@@ -1633,6 +1642,7 @@ impl Knobs {
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
+            print_build_info: cli.print_build_info,
             controller_replay: cli.controller_replay,
             field_replay: cli
                 .field_replay
@@ -1800,8 +1810,11 @@ impl Knobs {
             .shard_root
             .clone()
             .or_else(|| process_env("FN64_SHARD_ROOT").map(PathBuf::from));
-        let is_read_only =
-            cli.print_config || cli.demo || cli.export_app_identity.is_some() || cli.config.is_some();
+        let is_read_only = cli.print_config
+            || cli.print_build_info
+            || cli.demo
+            || cli.export_app_identity.is_some()
+            || cli.config.is_some();
         if !is_read_only {
             let search_paths = config_search_paths_with_profile(
                 cli.profile_dir.as_deref(),
@@ -1822,7 +1835,7 @@ impl Knobs {
             shard_root_hint.as_deref(),
         );
         if let Some(path) = &source_path {
-            if cli.print_config {
+            if cli.print_config || cli.print_build_info {
                 eprintln!("[fn64-shell] config loaded from {}", path.display());
             } else {
                 println!("[fn64-shell] config loaded from {}", path.display());
@@ -2445,6 +2458,34 @@ pub fn import_legacy_configs_once_checked(
         input_imported,
         games_imported,
     })
+}
+
+/// Build metadata emitted by `--print-build-info` as JSON.
+pub fn build_info_json() -> String {
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    let engine_revision = crate::aot_manager::engine_revision();
+    #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
+    let engine_revision: Option<&str> = None;
+
+    let linked_title = crate::title::LINKED_TITLE_MANIFEST
+        .as_ref()
+        .map(|manifest| manifest.title);
+
+    let mut features: Vec<&'static str> = Vec::new();
+    if cfg!(feature = "runtime-rom") {
+        features.push("runtime-rom");
+    }
+    if cfg!(feature = "rt64") {
+        features.push("rt64");
+    }
+
+    let payload = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "engine_revision": engine_revision,
+        "linked_title": linked_title,
+        "features": features,
+    });
+    serde_json::to_string_pretty(&payload).expect("build info JSON serialization cannot fail")
 }
 
 #[cfg(test)]
@@ -3927,5 +3968,30 @@ frame-rate = \"120hz\"
         let reparsed: FileConfig = toml::from_str(&printed).unwrap();
         let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
         assert_eq!(roundtrip.video.input_overlay, Some(true));
+    }
+
+    #[test]
+    fn print_build_info_flag_parses_and_emits_expected_json_shape() {
+        let knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--print-build-info"]),
+            None,
+            |_| None,
+        );
+        assert!(knobs.print_build_info);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&build_info_json()).expect("valid JSON");
+        assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+        assert!(parsed["engine_revision"].is_null() || parsed["engine_revision"].is_string());
+        assert!(
+            parsed["linked_title"].is_null(),
+            "content-free test build must report linked_title: null, got {parsed}"
+        );
+        let features = parsed["features"]
+            .as_array()
+            .expect("features must be a JSON array");
+        if cfg!(feature = "runtime-rom") {
+            assert!(features.iter().any(|v| v == "runtime-rom"));
+        }
     }
 }

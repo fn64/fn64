@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Assemble a portable, content-free macOS fn64.app and .dmg for Apple silicon.
+
+Sibling of scripts/package-macos-game.py (which packages per-game bundles).
+Desktop app bundles use CFBundleIdentifier app.fn64.desktop and must never share
+an output directory with per-game bundles (org.fn64.game.*).
+
+Signing modes:
+  --signing adhoc         Ad-hoc sign (codesign -s -) for local/unsigned
+                          Apple silicon testing. Never uses or falls back to
+                          any keychain identity.
+  --signing developer-id  Hardened-runtime Developer ID sign, notarize, and
+                          staple both fn64.app and the .dmg. Requires
+                          --sign-identity ("Developer ID Application: ..."),
+                          --team-id, and --notary-profile; refuses loudly if
+                          any are missing or if a personal Apple Development
+                          identity is supplied.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ICON_SVG = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.svg"
+DEFAULT_ICON_RGBA = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.rgba"
+DEFAULT_MIN_MACOS = "13.0"
+BUNDLE_ID = "app.fn64.desktop"
+PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
+MICROPHONE_USAGE_DESCRIPTION = (
+    "fn64 uses the microphone for optional voice chat during multiplayer sessions."
+)
+TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
+
+
+def read_workspace_version(cargo_toml: Path = REPO_ROOT / "Cargo.toml") -> str:
+    """Read [workspace.package].version from the workspace Cargo.toml."""
+    text = cargo_toml.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        version = data.get("workspace", {}).get("package", {}).get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+        raise ValueError(f"missing [workspace.package].version in {cargo_toml}")
+
+    in_section = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_section = line == "[workspace.package]"
+            continue
+        if in_section:
+            match = re.match(r'^version\s*=\s*"([^"]+)"\s*$', line)
+            if match:
+                return match.group(1)
+    raise ValueError(f"missing [workspace.package].version in {cargo_toml}")
+
+
+def build_info_plist(
+    *,
+    short_version: str,
+    bundle_version: str,
+    min_macos_version: str = DEFAULT_MIN_MACOS,
+) -> dict[str, object]:
+    """Return the Info.plist dictionary for the content-free fn64.app bundle."""
+    if not short_version.strip():
+        raise ValueError("CFBundleShortVersionString must not be empty")
+    if not bundle_version.strip():
+        raise ValueError("CFBundleVersion must not be empty")
+    if not min_macos_version.strip():
+        raise ValueError("LSMinimumSystemVersion must not be empty")
+    return {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "fn64",
+        "CFBundleExecutable": "fn64",
+        "CFBundleIconFile": "fn64.icns",
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "fn64",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": short_version,
+        "CFBundleURLTypes": [
+            {
+                "CFBundleURLName": f"{BUNDLE_ID}.url",
+                "CFBundleURLSchemes": ["fn64"],
+            }
+        ],
+        "CFBundleVersion": bundle_version,
+        "LSApplicationCategoryType": "public.app-category.games",
+        "LSMinimumSystemVersion": min_macos_version,
+        "NSHighResolutionCapable": True,
+        "NSMicrophoneUsageDescription": MICROPHONE_USAGE_DESCRIPTION,
+    }
+
+
+def build_entitlements() -> dict[str, object]:
+    """Return hardened-runtime entitlements (audio input only; no JIT)."""
+    return {
+        "com.apple.security.device.audio-input": True,
+    }
+
+
+def validate_signing_args(
+    signing: str,
+    sign_identity: str | None,
+    team_id: str | None,
+    notary_profile: str | None,
+) -> None:
+    """Validate signing arguments and refuse personal or missing Developer ID config."""
+    if signing == "adhoc":
+        if sign_identity or team_id or notary_profile:
+            raise ValueError(
+                "--sign-identity, --team-id, and --notary-profile require --signing developer-id"
+            )
+        return
+    if signing != "developer-id":
+        raise ValueError(f"unsupported signing mode: {signing!r}")
+
+    missing: list[str] = []
+    if not sign_identity or not sign_identity.strip():
+        missing.append("--sign-identity")
+    if not team_id or not team_id.strip():
+        missing.append("--team-id")
+    if not notary_profile or not notary_profile.strip():
+        missing.append("--notary-profile")
+    if missing:
+        raise ValueError(
+            "Developer ID signing/notarization requires "
+            + ", ".join(missing)
+            + "; refusing to fall back to ad-hoc or Apple Development identities"
+        )
+
+    assert sign_identity is not None and team_id is not None
+    identity = sign_identity.strip()
+    if identity.startswith("Apple Development"):
+        raise ValueError(
+            f"refusing personal/development signing identity {identity!r}; "
+            "pass a company 'Developer ID Application: ...' identity instead"
+        )
+    if not identity.startswith("Developer ID Application:"):
+        raise ValueError(
+            f"invalid --sign-identity {identity!r}: must start with "
+            "'Developer ID Application:'"
+        )
+    if not TEAM_ID_RE.fullmatch(team_id.strip()):
+        raise ValueError(
+            f"invalid --team-id {team_id!r}: expected 10-character uppercase alphanumeric Apple Team ID"
+        )
+
+
+def validate_build_info_payload(raw_json: str) -> dict[str, object]:
+    """Ensure the staged binary is content-free (linked_title is null, runtime-rom enabled)."""
+    try:
+        info = json.loads(raw_json)
+    except ValueError as err:
+        raise ValueError(f"fn64 --print-build-info did not return valid JSON: {err}") from err
+    if not isinstance(info, dict):
+        raise ValueError("fn64 --print-build-info must return a JSON object")
+    if info.get("linked_title") is not None:
+        raise ValueError(
+            f"refusing to package a game-linked binary as fn64.app "
+            f"(linked_title={info.get('linked_title')!r})"
+        )
+    features = info.get("features")
+    if not isinstance(features, list) or "runtime-rom" not in features:
+        raise ValueError(
+            f"fn64.app requires the runtime-rom feature; binary reported features={features!r}"
+        )
+    return info
+
+
+def check_output_dir_not_per_game(output_dir: Path) -> None:
+    """Refuse to share an output directory with per-game bundles (org.fn64.game.*)."""
+    if not output_dir.exists():
+        return
+    for candidate in sorted(output_dir.glob("*.app")):
+        plist_path = candidate / "Contents/Info.plist"
+        if not plist_path.is_file():
+            continue
+        try:
+            with plist_path.open("rb") as fh:
+                plist = plistlib.load(fh)
+        except Exception:
+            continue
+        bid = plist.get("CFBundleIdentifier")
+        if isinstance(bid, str) and bid.startswith(PER_GAME_BUNDLE_PREFIX):
+            raise ValueError(
+                f"refusing to share output directory {output_dir} with per-game bundle "
+                f"{candidate.name} ({bid})"
+            )
+
+
+def encode_rgba_png(rgba: bytes, width: int, height: int) -> bytes:
+    """Encode raw 8-bit RGBA bytes into a PNG using Python stdlib only."""
+    expected = width * height * 4
+    if len(rgba) != expected:
+        raise ValueError(f"expected {expected} RGBA bytes for {width}x{height}, got {len(rgba)}")
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    stride = width * 4
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0 (None)
+        raw_rows.extend(rgba[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def render_app_icon_png(icon_svg: Path, icon_rgba: Path, output_png: Path, work: Path) -> None:
+    """Produce a 1024x1024 PNG for fn64.icns from the repo's app icon assets."""
+    rsvg = shutil.which("rsvg-convert")
+    if rsvg and icon_svg.is_file():
+        subprocess.run(
+            [rsvg, "-w", "1024", "-h", "1024", str(icon_svg), "-o", str(output_png)],
+            check=True,
+        )
+        return
+    if icon_rgba.is_file():
+        base_png = work / "icon-256.png"
+        base_png.write_bytes(encode_rgba_png(icon_rgba.read_bytes(), 256, 256))
+        subprocess.run(
+            ["sips", "-z", "1024", "1024", str(base_png), "--out", str(output_png)],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        return
+    raise FileNotFoundError(
+        f"no app icon source found (checked {icon_svg} and {icon_rgba})"
+    )
+
+
+def make_icns(png: Path, output: Path, work: Path) -> None:
+    """Build a multi-resolution macOS .icns from a 1024x1024 PNG."""
+    with png.open("rb") as source:
+        header = source.read(24)
+    if header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or struct.unpack(">II", header[16:]) != (1024, 1024):
+        raise ValueError("app icon PNG must be 1024x1024")
+    iconset = work / "fn64.iconset"
+    iconset.mkdir()
+    images = {1024: png}
+    for points in (16, 32, 128, 256, 512):
+        for scale in (1, 2):
+            pixels = points * scale
+            suffix = "" if scale == 1 else "@2x"
+            image = iconset / f"icon_{points}x{points}{suffix}.png"
+            if pixels in images:
+                shutil.copyfile(images[pixels], image)
+            else:
+                subprocess.run(
+                    ["sips", "-z", str(pixels), str(pixels), str(png), "--out", str(image)],
+                    stdout=subprocess.DEVNULL,
+                    check=True,
+                )
+                images[pixels] = image
+    subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(output)], check=True)
+
+
+def verify_arm64_binary(binary: Path) -> None:
+    """Verify the staged executable is strictly Apple silicon (arm64)."""
+    archs = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
+    if archs != ["arm64"]:
+        raise ValueError(f"expected arm64-only macOS binary, got architectures: {archs}")
+
+
+def sign_bundle_adhoc(bundle: Path) -> None:
+    subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
+
+
+def sign_and_notarize_bundle(
+    bundle: Path,
+    *,
+    sign_identity: str,
+    notary_profile: str,
+    work: Path,
+) -> None:
+    entitlements_path = work / "entitlements.plist"
+    with entitlements_path.open("wb") as fh:
+        plistlib.dump(build_entitlements(), fh)
+    subprocess.run(
+        [
+            "codesign",
+            "--force",
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--entitlements",
+            str(entitlements_path),
+            "--sign",
+            sign_identity,
+            str(bundle),
+        ],
+        check=True,
+    )
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
+    notary_zip = work / "fn64-notarize.zip"
+    subprocess.run(
+        ["ditto", "-c", "-k", "--keepParent", str(bundle), str(notary_zip)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "xcrun",
+            "notarytool",
+            "submit",
+            str(notary_zip),
+            "--keychain-profile",
+            notary_profile,
+            "--wait",
+        ],
+        check=True,
+    )
+    subprocess.run(["xcrun", "stapler", "staple", str(bundle)], check=True)
+    subprocess.run(["xcrun", "stapler", "validate", str(bundle)], check=True)
+    subprocess.run(
+        ["spctl", "--assess", "--type", "execute", "--verbose", str(bundle)],
+        check=True,
+    )
+
+
+def create_dmg(bundle: Path, dmg_path: Path, work: Path) -> None:
+    staging = work / "dmg-staging"
+    staging.mkdir()
+    staged_app = staging / bundle.name
+    shutil.copytree(bundle, staged_app, symlinks=True)
+    os.symlink("/Applications", staging / "Applications")
+    subprocess.run(
+        [
+            "hdiutil",
+            "create",
+            "-volname",
+            "fn64",
+            "-srcfolder",
+            str(staging),
+            "-ov",
+            "-format",
+            "UDZO",
+            str(dmg_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def sign_and_notarize_dmg(
+    dmg_path: Path,
+    *,
+    sign_identity: str,
+    notary_profile: str,
+) -> None:
+    subprocess.run(
+        ["codesign", "--force", "--timestamp", "--sign", sign_identity, str(dmg_path)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "xcrun",
+            "notarytool",
+            "submit",
+            str(dmg_path),
+            "--keychain-profile",
+            notary_profile,
+            "--wait",
+        ],
+        check=True,
+    )
+    subprocess.run(["xcrun", "stapler", "staple", str(dmg_path)], check=True)
+    subprocess.run(["xcrun", "stapler", "validate", str(dmg_path)], check=True)
+
+
+def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
+    validate_signing_args(
+        args.signing,
+        args.sign_identity,
+        args.team_id,
+        args.notary_profile,
+    )
+    if not args.binary.is_file():
+        raise FileNotFoundError(f"fn64 binary not found: {args.binary}")
+
+    short_version = args.version or read_workspace_version()
+    bundle_version = args.build_version or short_version
+    output_dir = args.output_dir.resolve()
+    check_output_dir_not_per_game(output_dir)
+
+    final_app = output_dir / "fn64.app"
+    final_dmg = output_dir / f"fn64-{short_version}-macos-arm64.dmg"
+    for dest in (final_app, final_dmg):
+        if dest.exists() or dest.is_symlink():
+            if not args.force:
+                raise FileExistsError(
+                    f"destination already exists: {dest} (pass --force to replace)"
+                )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".fn64-desktop-pkg-") as temp:
+        work = Path(temp).resolve()
+        bundle = work / "fn64.app"
+        executables = bundle / "Contents/MacOS"
+        resources = bundle / "Contents/Resources"
+        executables.mkdir(parents=True)
+        resources.mkdir(parents=True)
+
+        staged_bin = executables / "fn64"
+        shutil.copy2(args.binary, staged_bin)
+        staged_bin.chmod(0o755)
+
+        verify_arm64_binary(staged_bin)
+        build_info_raw = subprocess.check_output(
+            [str(staged_bin), "--print-build-info"],
+            text=True,
+        )
+        validate_build_info_payload(build_info_raw)
+
+        icon_png = work / "fn64-icon-1024.png"
+        render_app_icon_png(args.icon_svg, args.icon_rgba, icon_png, work)
+        make_icns(icon_png, resources / "fn64.icns", work)
+
+        plist_data = build_info_plist(
+            short_version=short_version,
+            bundle_version=bundle_version,
+            min_macos_version=args.min_macos_version,
+        )
+        with (bundle / "Contents/Info.plist").open("wb") as fh:
+            plistlib.dump(plist_data, fh)
+
+        if args.signing == "adhoc":
+            sign_bundle_adhoc(bundle)
+        else:
+            sign_and_notarize_bundle(
+                bundle,
+                sign_identity=args.sign_identity.strip(),
+                notary_profile=args.notary_profile.strip(),
+                work=work,
+            )
+
+        staged_dmg = work / final_dmg.name
+        create_dmg(bundle, staged_dmg, work)
+        if args.signing == "developer-id":
+            sign_and_notarize_dmg(
+                staged_dmg,
+                sign_identity=args.sign_identity.strip(),
+                notary_profile=args.notary_profile.strip(),
+            )
+
+        if args.force:
+            if final_app.exists() or final_app.is_symlink():
+                if final_app.is_dir() and not final_app.is_symlink():
+                    shutil.rmtree(final_app)
+                else:
+                    final_app.unlink()
+            if final_dmg.exists() or final_dmg.is_symlink():
+                final_dmg.unlink()
+
+        bundle.rename(final_app)
+        staged_dmg.rename(final_dmg)
+        return final_app, final_dmg
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        required=True,
+        help="portable arm64 fn64 executable to package",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="directory for fn64.app and the .dmg (must not contain per-game bundles)",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="override CFBundleShortVersionString (defaults to Cargo.toml [workspace.package].version)",
+    )
+    parser.add_argument(
+        "--build-version",
+        default=None,
+        help="override CFBundleVersion (defaults to --version / workspace version)",
+    )
+    parser.add_argument(
+        "--min-macos-version",
+        default=DEFAULT_MIN_MACOS,
+        help=f"LSMinimumSystemVersion (default: {DEFAULT_MIN_MACOS})",
+    )
+    parser.add_argument(
+        "--signing",
+        choices=("adhoc", "developer-id"),
+        default="adhoc",
+        help="adhoc (unsigned/local Apple silicon) or developer-id (sign, notarize, staple)",
+    )
+    parser.add_argument(
+        "--sign-identity",
+        default=None,
+        help="Developer ID Application signing identity (required with --signing developer-id)",
+    )
+    parser.add_argument(
+        "--team-id",
+        default=None,
+        help="10-character Apple Developer Team ID (required with --signing developer-id)",
+    )
+    parser.add_argument(
+        "--notary-profile",
+        default=None,
+        help="xcrun notarytool keychain profile name (required with --signing developer-id)",
+    )
+    parser.add_argument(
+        "--icon-svg",
+        type=Path,
+        default=DEFAULT_ICON_SVG,
+        help="SVG source for fn64.icns (default: crates/fn64-shell/assets/fn64-app-icon.svg)",
+    )
+    parser.add_argument(
+        "--icon-rgba",
+        type=Path,
+        default=DEFAULT_ICON_RGBA,
+        help="256x256 raw RGBA fallback for fn64.icns",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace existing fn64.app and .dmg in --output-dir",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if sys.platform != "darwin":
+        print("package-desktop-app: macOS is required to build fn64.app and .dmg", file=sys.stderr)
+        return 1
+    try:
+        app_path, dmg_path = package_desktop_app(args)
+    except ValueError as err:
+        print(f"package-desktop-app: {err}", file=sys.stderr)
+        return 2
+    except (OSError, subprocess.CalledProcessError) as err:
+        print(f"package-desktop-app: {err}", file=sys.stderr)
+        return 1
+
+    print(json.dumps({"app": str(app_path), "dmg": str(dmg_path)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

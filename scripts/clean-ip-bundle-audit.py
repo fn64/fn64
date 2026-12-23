@@ -180,6 +180,15 @@ def collect_bundle_files(bundle_path: Path) -> tuple[list[Path], list[str]]:
     return files, violations
 
 
+def scan_content_free_bundle(bundle_path: Path) -> tuple[bool, list[str]]:
+    """Verify a content-free bundle has zero forbidden files and zero bad symlinks."""
+    targets, violations = collect_bundle_files(bundle_path)
+    for path in targets:
+        if path.suffix.lower() in FORBIDDEN_EXTENSIONS:
+            violations.append(f"forbidden ROM/archive/save file present in bundle: {path}")
+    return (len(violations) == 0, violations)
+
+
 def scan_bundle(
     rom_path: Path,
     bundle_path: Path,
@@ -237,6 +246,10 @@ def run_self_test() -> int:
         ok, violations = scan_bundle(rom_path, clean_dir)
         assert ok and not violations, f"clean bundle unexpectedly failed: {violations}"
 
+        # 1b. Content-free scan MUST PASS on clean bundle and FAIL on forbidden ext / dangling symlink.
+        ok, violations = scan_content_free_bundle(clean_dir)
+        assert ok and not violations, f"content-free clean bundle failed: {violations}"
+
         # 2. Forbidden extensions (.z64, .zip, .eep) MUST FAIL.
         for ext in (".z64", ".zip", ".eep"):
             dirty_ext = root / f"DirtyExt_{ext[1:]}.app"
@@ -284,6 +297,11 @@ def run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="run built-in clean + planted-ROM self-tests")
+    ap.add_argument(
+        "--content-free",
+        action="store_true",
+        help="audit a content-free bundle (forbidden extensions and symlink integrity) without requiring --rom",
+    )
     ap.add_argument("--rom", type=Path, help="reference .z64 ROM to search for")
     ap.add_argument("--bundle", type=Path, help="artifact file or .app/directory to scan")
     ap.add_argument("--run-len", type=int, default=64)
@@ -294,18 +312,23 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
-    if not args.rom or not args.bundle:
-        ap.error("--rom and --bundle are required unless --self-test is passed")
+    if not args.bundle:
+        ap.error("--bundle is required unless --self-test is passed")
+    if not args.rom and not args.content_free:
+        ap.error("--rom is required unless --content-free or --self-test is passed")
 
     try:
-        ok, violations = scan_bundle(
-            args.rom,
-            args.bundle,
-            run_len=args.run_len,
-            stride=args.stride,
-            min_distinct=args.min_distinct,
-            control_offset=args.control_offset,
-        )
+        if args.rom:
+            ok, violations = scan_bundle(
+                args.rom,
+                args.bundle,
+                run_len=args.run_len,
+                stride=args.stride,
+                min_distinct=args.min_distinct,
+                control_offset=args.control_offset,
+            )
+        else:
+            ok, violations = scan_content_free_bundle(args.bundle)
     except RuntimeError as err:
         print(f"clean-ip-bundle-audit: FATAL: {err}", file=sys.stderr)
         return 2
@@ -314,10 +337,16 @@ def main() -> int:
         return 1
 
     if ok:
-        print(
-            f"clean-ip-bundle-audit: PASS -- {args.bundle} has zero forbidden files, "
-            f"zero bad symlinks, and zero 4-ordering ROM hits (stride={args.stride})"
-        )
+        if args.rom:
+            print(
+                f"clean-ip-bundle-audit: PASS -- {args.bundle} has zero forbidden files, "
+                f"zero bad symlinks, and zero 4-ordering ROM hits (stride={args.stride})"
+            )
+        else:
+            print(
+                f"clean-ip-bundle-audit: PASS -- {args.bundle} has zero forbidden files "
+                f"and zero bad symlinks (content-free audit)"
+            )
         return 0
     print(f"clean-ip-bundle-audit: FAIL -- {len(violations)} violation(s) in {args.bundle}:", file=sys.stderr)
     for v in violations[:40]:

@@ -260,6 +260,10 @@ fn launch_knobs() -> Option<cli::Knobs> {
         }
         return None;
     }
+    if knobs.print_build_info {
+        println!("{}", cli::build_info_json());
+        return None;
+    }
     if knobs.print_config {
         print!("{}", knobs.to_toml());
         return None;

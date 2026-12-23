@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/package-desktop-app.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT_PATH = Path(__file__).with_name("package-desktop-app.py")
+SPEC = importlib.util.spec_from_file_location("package_desktop_app", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+MOD = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MOD)
+
+
+class PackageDesktopAppTests(unittest.TestCase):
+    def test_workspace_version_reads_cargo_toml(self) -> None:
+        version = MOD.read_workspace_version()
+        self.assertTrue(version and "." in version, f"unexpected version: {version!r}")
+
+    def test_info_plist_matches_spec(self) -> None:
+        plist = MOD.build_info_plist(short_version="0.1.0", bundle_version="0.1.0")
+        self.assertEqual(plist["CFBundleIdentifier"], "app.fn64.desktop")
+        self.assertEqual(plist["CFBundleExecutable"], "fn64")
+        self.assertEqual(plist["CFBundleName"], "fn64")
+        self.assertEqual(plist["CFBundleShortVersionString"], "0.1.0")
+        self.assertEqual(plist["CFBundleVersion"], "0.1.0")
+        self.assertEqual(plist["LSMinimumSystemVersion"], MOD.DEFAULT_MIN_MACOS)
+        self.assertEqual(plist["LSApplicationCategoryType"], "public.app-category.games")
+        self.assertTrue(plist["NSMicrophoneUsageDescription"])
+        url_types = plist["CFBundleURLTypes"]
+        self.assertEqual(len(url_types), 1)
+        self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
+
+    def test_entitlements_audio_input_only_no_jit(self) -> None:
+        ent = MOD.build_entitlements()
+        self.assertEqual(ent, {"com.apple.security.device.audio-input": True})
+        self.assertNotIn("com.apple.security.cs.allow-jit", ent)
+
+    def test_developer_id_refuses_missing_arguments(self) -> None:
+        with self.assertRaisesRegex(ValueError, "--sign-identity.*--team-id.*--notary-profile"):
+            MOD.validate_signing_args("developer-id", None, None, None)
+
+        with self.assertRaisesRegex(ValueError, "--team-id"):
+            MOD.validate_signing_args(
+                "developer-id",
+                "Developer ID Application: Example Co (ABCDE12345)",
+                None,
+                "fn64-notary",
+            )
+
+        with self.assertRaisesRegex(ValueError, "--notary-profile"):
+            MOD.validate_signing_args(
+                "developer-id",
+                "Developer ID Application: Example Co (ABCDE12345)",
+                "ABCDE12345",
+                None,
+            )
+
+    def test_developer_id_refuses_apple_development_identity(self) -> None:
+        with self.assertRaisesRegex(ValueError, "refusing personal/development signing identity"):
+            MOD.validate_signing_args(
+                "developer-id",
+                "Apple Development: Personal Name (ABCDE12345)",
+                "ABCDE12345",
+                "fn64-notary",
+            )
+
+        with self.assertRaisesRegex(ValueError, "must start with 'Developer ID Application:'"):
+            MOD.validate_signing_args(
+                "developer-id",
+                "Mac Developer: Someone (ABCDE12345)",
+                "ABCDE12345",
+                "fn64-notary",
+            )
+
+    def test_developer_id_accepts_valid_company_arguments(self) -> None:
+        MOD.validate_signing_args(
+            "developer-id",
+            "Developer ID Application: Example Co (ABCDE12345)",
+            "ABCDE12345",
+            "fn64-notary",
+        )
+
+    def test_adhoc_rejects_developer_id_flags(self) -> None:
+        with self.assertRaisesRegex(ValueError, "require --signing developer-id"):
+            MOD.validate_signing_args("adhoc", "Developer ID Application: Co", None, None)
+
+    def test_build_info_validation_rejects_linked_title(self) -> None:
+        MOD.validate_build_info_payload(
+            '{"version":"0.0.0","engine_revision":null,"linked_title":null,"features":["runtime-rom"]}'
+        )
+        with self.assertRaisesRegex(ValueError, "game-linked binary"):
+            MOD.validate_build_info_payload(
+                '{"version":"0.0.0","engine_revision":null,"linked_title":"Some Game","features":["runtime-rom"]}'
+            )
+        with self.assertRaisesRegex(ValueError, "runtime-rom"):
+            MOD.validate_build_info_payload(
+                '{"version":"0.0.0","engine_revision":null,"linked_title":null,"features":[]}'
+            )
+
+    def test_refuses_output_dir_with_per_game_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_app = root / "SampleGame.app/Contents"
+            game_app.mkdir(parents=True)
+            with (game_app / "Info.plist").open("wb") as fh:
+                plistlib.dump({"CFBundleIdentifier": "org.fn64.game." + "0" * 64}, fh)
+            with self.assertRaisesRegex(ValueError, "per-game bundle"):
+                MOD.check_output_dir_not_per_game(root)
+
+    def test_cli_refuses_developer_id_without_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fn64"
+            fake_bin.write_bytes(b"")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--binary",
+                    str(fake_bin),
+                    "--output-dir",
+                    tmp,
+                    "--signing",
+                    "developer-id",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("--sign-identity", res.stderr)
+            self.assertIn("refusing to fall back", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
