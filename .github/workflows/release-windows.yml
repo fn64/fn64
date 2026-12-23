@@ -63,25 +63,7 @@ jobs:
       - name: Test staging and audit failures
         run: python scripts/test-package-windows.py
       - name: Build the unlinked release executable
-        shell: pwsh
-        run: |
-          foreach ($key in @('RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
-                             'CFLAGS', 'CXXFLAGS', 'FN64_AOT_CACHE_REVISION', 'FN64_BUILD_SHA',
-                             'RECOMPILED_DIR', 'RECOMP_H_DIR', 'ROM', 'FN64_RECOMP',
-                             'FN64_APP_TITLE', 'FN64_BOOT_CONTEXT')) {
-            Remove-Item "Env:$key" -ErrorAction SilentlyContinue
-          }
-          $cargoHome = $env:CARGO_HOME ?? "$HOME\.cargo"
-          $rustupHome = $env:RUSTUP_HOME ?? "$HOME\.rustup"
-          $env:CARGO_ENCODED_RUSTFLAGS = @(
-            "-Ctarget-feature=+crt-static",
-            "--remap-path-prefix=$HOME=/builder",
-            "--remap-path-prefix=$cargoHome=/cargo",
-            "--remap-path-prefix=$rustupHome=/rustup",
-            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src",
-            "--remap-path-prefix=$env:GITHUB_WORKSPACE\target=/target"
-          ) -join [char]31
-          cargo build --locked --release --target $env:TARGET -p fn64-shell --bin fn64
+        run: python scripts/build-windows.py
       - name: Audit and verify the unsigned preview zip
         run: >-
           python scripts/package-windows.py --ci-preview
