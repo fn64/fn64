@@ -47,7 +47,10 @@ use crate::device::Cycles;
 use crate::pfs::{ControllerPak, ControllerPakEvidenceSnapshot, ControllerPakState};
 use crate::rdram::RdramAddr;
 use crate::rsp::{OsTaskHeader, RawKickAdmission, TaskLog};
-use crate::si::{PifEvidenceSnapshot, PifModel, PortState, RumbleError};
+use crate::si::{
+    PifEvidenceSnapshot, PifModel, PortAccessory, PortState, RumbleError, SwapAccessory,
+};
+use crate::EmulatedInstant;
 use crate::transfer_pak::{
     HostUnixNanos, Mbc3BatteryMetadata, Mbc3BatteryRestore, TransferPak, TransferPakError,
     TransferPakEvidenceSnapshot,
@@ -139,16 +142,17 @@ pub struct RetraceTick {
 
 /// Saved peripheral state. Which controllers are plugged in, live input and
 /// rumble belong to the host at load time, and [`TaskLog`] is diagnostic.
-/// `ports` is saved only to refuse a session with another accessory. A pak
-/// that is not in its controller is the host's alone and is not saved.
+/// `accessories` refuses a session with another accessory, and carries how far
+/// the game has got with a swapped one. A Controller Pak the player has put
+/// aside is the host's alone and is not saved.
 #[derive(Clone)]
 pub struct PeripheralsState {
     vi: ViState,
     retrace: Option<RetraceSchedule>,
-    ports: [PortState; 4],
+    accessories: [PortAccessory; 4],
     controller_paks: [Option<ControllerPakState>; 4],
 }
-crate::state_struct!(PeripheralsState { vi, retrace, ports, controller_paks });
+crate::state_struct!(PeripheralsState { vi, retrace, accessories, controller_paks });
 
 impl PeripheralsState {
     pub(crate) fn controller_pak_image(&self, port: usize) -> Option<&[u8]> {
@@ -175,7 +179,10 @@ impl Peripherals {
     /// its memory does not know, or a pak would get another pak's bytes.
     pub(crate) fn accessory_mismatch(&self, state: &PeripheralsState) -> Option<&'static str> {
         use PortState::{Absent, StandardControllerControllerPak as Pak};
-        (0..4).find_map(|port| match (state.ports[port], self.pif.port_state(port)) {
+        (0..4).find_map(|port| match (
+            state.accessories[port].chosen(),
+            self.pif.accessory(port).chosen(),
+        ) {
             (saved, live) if saved == live => None,
             (Pak, _) => Some(
                 "it was made with a Controller Pak, and this game is running without one. Turn on \
@@ -194,9 +201,12 @@ impl Peripherals {
         PeripheralsState {
             vi: self.vi,
             retrace: self.retrace,
-            ports: std::array::from_fn(|port| self.pif.port_state(port)),
+            accessories: std::array::from_fn(|port| self.pif.accessory(port)),
             controller_paks: std::array::from_fn(|port| {
-                self.controller_pak(port).map(ControllerPak::save_state)
+                (self.pif.accessory(port).chosen() == PortState::StandardControllerControllerPak)
+                    .then(|| self.controller_paks[port].as_ref())
+                    .flatten()
+                    .map(ControllerPak::save_state)
             }),
         }
     }
@@ -204,6 +214,12 @@ impl Peripherals {
     pub(crate) fn load_state(&mut self, state: PeripheralsState) {
         self.vi = state.vi;
         self.retrace = state.retrace;
+        for (port, saved) in state.accessories.into_iter().enumerate() {
+            // `accessory_mismatch` leaves only differences that are the host's.
+            if saved.chosen() == self.pif.accessory(port).chosen() {
+                self.pif.restore_accessory(port, saved);
+            }
+        }
         for (mounted, saved) in self.controller_paks.iter_mut().zip(state.controller_paks) {
             // The host keeps a pak the state does not hold.
             if let Some(saved) = saved {
@@ -367,6 +383,33 @@ impl Peripherals {
         self.controller_paks[port] = Some(pak);
     }
 
+    /// See [`PifModel::remove_accessory`]. A Controller Pak stays retained
+    /// with its bytes and loses its bank latch, like an unpowered one. One about
+    /// to go in must already be retained: a swap never makes a blank one.
+    pub fn remove_accessory(&mut self, port: usize, insert: SwapAccessory, since: EmulatedInstant) {
+        assert!(
+            insert != SwapAccessory::ControllerPak || self.controller_paks[port].is_some(),
+            "controller port {port} has no Controller Pak to insert"
+        );
+        self.pif.remove_accessory(port, insert, since);
+        if let Some(pak) = &mut self.controller_paks[port] {
+            pak.power_off();
+        }
+    }
+
+    /// See [`PifModel::insert_accessory`].
+    pub fn insert_accessory(&mut self, port: usize) {
+        self.pif.insert_accessory(port);
+    }
+
+    pub fn identify_controller(&mut self, port: usize) -> [u8; 3] {
+        self.pif.identify(port)
+    }
+
+    pub fn init_motor(&mut self, port: usize) -> Result<(), RumbleError> {
+        self.pif.init_motor(port)
+    }
+
     pub fn set_rumble(&mut self, port: usize, active: bool) -> Result<(), RumbleError> {
         self.pif.set_rumble(port, active)
     }
@@ -389,6 +432,10 @@ impl Peripherals {
             return None;
         }
         self.controller_paks.get_mut(port)?.as_mut()
+    }
+
+    pub fn retained_controller_pak(&self, port: usize) -> Option<&ControllerPak> {
+        self.controller_paks.get(port)?.as_ref()
     }
 
     /// Persist the retained Pak slot even when its controller is disconnected.
@@ -553,5 +600,127 @@ mod tests {
             .cartridge
             .is_some());
         assert!(snapshot.voice_units[0].as_ref().unwrap().initialized);
+    }
+
+    const PAK: PortState = PortState::StandardControllerControllerPak;
+    const RUMBLE: PortState = PortState::StandardControllerRumblePak;
+
+    fn with_pak_and(state: PortState) -> Peripherals {
+        let mut peripherals = Peripherals::new();
+        peripherals.set_controller_port_state(0, PAK);
+        peripherals.set_controller_port_state(0, state);
+        peripherals
+    }
+
+    fn mark_pak(peripherals: &mut Peripherals, byte: u8) {
+        peripherals.controller_paks[0]
+            .as_mut()
+            .unwrap()
+            .raw_write_block(0x4000, &[byte; crate::pfs::PFS_BLOCK_SIZE])
+            .unwrap();
+    }
+
+    fn pak_byte(peripherals: &Peripherals) -> u8 {
+        peripherals.controller_paks[0].as_ref().unwrap().raw_image()[0x4000]
+    }
+
+    fn reload(peripherals: &mut Peripherals, state: &PeripheralsState) {
+        assert_eq!(peripherals.accessory_mismatch(state), None);
+        peripherals.load_state(state.clone());
+    }
+
+    #[test]
+    fn a_save_state_resumes_a_swap_where_it_was_made() {
+        let at = EmulatedInstant::new(7);
+        for (from, insert) in [
+            (PAK, SwapAccessory::RumblePak),
+            (RUMBLE, SwapAccessory::ControllerPak),
+        ] {
+            let mut live = with_pak_and(from);
+            live.remove_accessory(0, insert, at);
+            let empty = live.save_state();
+            live.insert_accessory(0);
+            let unread = live.save_state();
+            for _ in 0..3 {
+                reload(&mut live, &unread);
+                let again = live.save_state();
+                reload(&mut live, &again);
+            }
+            assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x03]);
+            assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x01]);
+
+            reload(&mut live, &empty);
+            assert_eq!(
+                live.pif().accessory_link(0),
+                crate::si::AccessoryLink::Removed { insert, since: at }
+            );
+            assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x02]);
+            live.insert_accessory(0);
+            assert_eq!(live.pif().port_state(0), insert.port_state());
+            assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x03]);
+
+            reload(&mut live, &unread);
+            assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x03]);
+        }
+    }
+
+    #[test]
+    fn a_save_state_records_whether_a_swapped_motor_was_ready() {
+        let mut live = with_pak_and(PAK);
+        live.remove_accessory(0, SwapAccessory::RumblePak, EmulatedInstant::ZERO);
+        live.insert_accessory(0);
+        live.identify_controller(0);
+        let seen = live.save_state();
+        live.init_motor(0).unwrap();
+        live.set_rumble(0, true).unwrap();
+        let ready = live.save_state();
+
+        reload(&mut live, &ready);
+        assert!(live.pif().rumble_active(0), "the same accessory runs on");
+        reload(&mut live, &seen);
+        assert!(!live.pif().motor_ready(0));
+        assert!(!live.pif().rumble_active(0));
+        reload(&mut live, &ready);
+        assert!(live.pif().motor_ready(0));
+    }
+
+    /// The pak in a save state belongs to the controller it was saved in. One
+    /// the player has put aside keeps its newer bytes.
+    #[test]
+    fn only_the_chosen_pak_is_saved_and_a_swap_never_mixes_two_sessions() {
+        let mut live = with_pak_and(PAK);
+        mark_pak(&mut live, 1);
+        let with_pak = live.save_state();
+        live.remove_accessory(0, SwapAccessory::RumblePak, EmulatedInstant::ZERO);
+        let leaving = live.save_state();
+        assert!(leaving.controller_pak_image(0).is_none());
+        assert!(live.accessory_mismatch(&with_pak).is_some());
+        live.insert_accessory(0);
+        assert!(live.save_state().controller_pak_image(0).is_none());
+        assert!(live.accessory_mismatch(&with_pak).is_some());
+        mark_pak(&mut live, 2);
+        reload(&mut live, &leaving);
+        assert_eq!(pak_byte(&live), 2);
+        live.insert_accessory(0);
+
+        live.remove_accessory(0, SwapAccessory::ControllerPak, EmulatedInstant::ZERO);
+        assert!(live.accessory_mismatch(&leaving).is_some());
+        let arriving = live.save_state();
+        assert_eq!(arriving.controller_pak_image(0).unwrap()[0x4000], 2);
+        live.insert_accessory(0);
+        mark_pak(&mut live, 3);
+        reload(&mut live, &arriving);
+        assert_eq!(pak_byte(&live), 2);
+
+        // A swap that waits for the pak to go quiet sees a load that changed it.
+        let writes = |live: &Peripherals| live.retained_controller_pak(0).unwrap().writes();
+        let before = writes(&live);
+        reload(&mut live, &with_pak);
+        assert_eq!(pak_byte(&live), 1);
+        assert_eq!(writes(&live), before + 1);
+        reload(&mut live, &with_pak);
+        assert_eq!(writes(&live), before + 1);
+        assert_eq!(live.pif().port_state(0), PAK);
+        assert_eq!(live.identify_controller(0), [0x05, 0x00, 0x01]);
     }
 }

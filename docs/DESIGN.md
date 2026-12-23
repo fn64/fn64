@@ -1623,6 +1623,16 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
   Format 4 records the accessory in each controller port. A Controller Pak that
   is not in its controller is not in the state.
+- **A state records an accessory swap at any point.** Format 5 adds, per port,
+  whether the slot is empty for a swap (since when, and what goes in next),
+  whether the game has yet to see the new accessory, and whether its motor is
+  ready. Saving reads the port without identifying it, so the game still gets
+  its one "changed" reply. While the slot is empty, the port counts as holding
+  what goes in next: that decides which sessions can load the state and whether
+  it carries the Controller Pak. A pak the player has swapped out stays the
+  host's, with its newer bytes. After a load the host asks
+  `AccessorySwap::unfinished` for a swap to continue; one that the load
+  overtook reports `SwapStep::Superseded` and changes nothing.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on
@@ -3993,6 +4003,10 @@ batch counting loops.
   same timed `ControllerQuery` fabric. A typed transaction owns the caller
   thread, exact queue/message route, registered-RDRAM result address, and
   latched Pak bitmap across both hardware-pending and completion-posted phases.
+  On a port whose accessory was swapped during play, completion replaces the
+  submitted bit with what the executed query found
+  ([`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md) #22). Every other port keeps
+  the submitted bit.
   This makes the future output fixed-cycle evidence rather than an invisible
   coroutine-stack local. Completion posts directly through that captured route;
   the coroutine consumes the matching transaction and writes the bitmap only

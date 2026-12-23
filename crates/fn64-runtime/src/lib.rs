@@ -162,8 +162,8 @@ pub use save::{
     SaveOperationKind, SaveStorage, SaveType, EEPROM_WRITE_CYCLES,
 };
 pub use si::{
-    ContInput, PifEvidenceSnapshot, PifModel, PortState, RumbleError, CONT_ABSENT, CONT_CARD_ON,
-    CONT_TYPE_STANDARD,
+    AccessoryLink, ContInput, PifEvidenceSnapshot, PifModel, PortState, RumbleError, SwapAccessory,
+    CONT_ABSENT, CONT_CARD_ON, CONT_CARD_PULL, CONT_TYPE_STANDARD,
 };
 pub use thread::{
     is_idle_drain_priority, CheckpointPreemption, GameThread, Priority, Resume, RunToken,

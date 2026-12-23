@@ -1004,3 +1004,33 @@ that path.
   column. Raw frame hashes are unaffected.
 - **Capture.** Record composite or RGB output of a solid white framebuffer for
   `H_START` windows 108-748, 98-748 and 108-758, and count the lit dots.
+
+## 22. Swapping a controller accessory during play
+
+- **Decision.** `crates/fn64-abi/src/si/accessory_swap.rs` picks three
+  durations in emulated time. A Controller Pak comes out after half a second
+  without a write; the swap is refused after three seconds without that. The
+  slot then stays empty for one second. `PifModel` in
+  `crates/fn64-runtime/src/si.rs` reports the swap as status `0x02` while the
+  slot is empty and `0x03` for one identify command after the insertion. Until
+  that command, accessory reads return zeros, reads and writes return the
+  inverted data CRC, and the motor does not run. A `osPfs*` call or
+  `osMotorInit` counts as identifying the accessory.
+- **Evidence.** ISC `ares` (`n64/controller/gamepad/gamepad.cpp`, at
+  `433d07fbdb90`) reports those status values, clears the change on the info
+  command and refuses accessory traffic until then. Unlicense libdragon
+  (`include/joybus.h`, `JOYBUS_IDENTIFY_STATUS_ACCESSORY_*`) names the same
+  values. The libultra programming manual, section 26.1.7, tells games to look
+  for the pulled flag, then the inserted flag, and to initialize the device
+  again. Its section 26.3.2.3 says every PFS function reads the pak's serial
+  number, which an unidentified pak would not answer. No source times a swap.
+- **Alternatives.** Any other durations. `ares` also reports `0x02` for a slot
+  that was always empty and `0x03` after power-on. fn64 keeps `0x00` and `0x01`
+  there, because nothing in a swap needs them to change and every existing
+  corpus run was made with them. `osPfs*` calls could leave the change unread.
+- **Affected ROMs.** None without a swap, which only a host can start. With
+  one, any ROM that checks its accessory less than once a second and ignores
+  the pulled flag.
+- **Capture.** On hardware, log the status byte of `0x00` and `0xFF` every
+  field from power-on through a removal and a reinsertion, with accessory reads
+  between the insertion and the first identify command.

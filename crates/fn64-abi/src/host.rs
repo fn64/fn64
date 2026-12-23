@@ -2826,7 +2826,21 @@ mod simulation_digest {
         voice_units
     });
     // The authoritative gate supplies every pad sample while the digest is usable.
-    structure!(PifEvidenceSnapshot { ports, rumble_on } ignore { inputs });
+    impl Encode for PifEvidenceSnapshot {
+        fn encode(&self, out: &mut Encoding) {
+            let Self { ports, inputs: _, rumble_on, accessory_links: _ } = self;
+            out.field(ports);
+            out.field(rumble_on);
+            if let Some(links) = self.swapped_accessory_links() {
+                out.field(links);
+            }
+        }
+    }
+    variants!(AccessoryLink {
+        0 => Wired, 1 => Removed { insert, since }, 2 => Unidentified,
+        3 => Identified { motor_ready },
+    });
+    variants!(SwapAccessory { 0 => ControllerPak, 1 => RumblePak });
     variants!(PortState {
         0 => StandardControllerNoPak, 1 => StandardControllerControllerPak,
         2 => StandardControllerRumblePak, 3 => StandardControllerTransferPak,

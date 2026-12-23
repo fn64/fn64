@@ -560,6 +560,26 @@ pub(super) fn encode_runtime_peripherals(
     for active in peripherals.pif.rumble_on {
         out.push(active as u8);
     }
+    if let Some(links) = peripherals.pif.swapped_accessory_links() {
+        // Not a valid presence byte, which is what follows without a swap.
+        out.push(0xA5);
+        for link in links {
+            use fn64_runtime::{AccessoryLink, SwapAccessory};
+            match link {
+                AccessoryLink::Wired => out.push(0),
+                AccessoryLink::Removed { insert, since } => {
+                    out.push(match insert {
+                        SwapAccessory::ControllerPak => 1,
+                        SwapAccessory::RumblePak => 2,
+                    });
+                    push_u64(out, since.get());
+                }
+                AccessoryLink::Unidentified => out.push(3),
+                AccessoryLink::Identified { motor_ready: false } => out.push(4),
+                AccessoryLink::Identified { motor_ready: true } => out.push(5),
+            }
+        }
+    }
     for pak in peripherals.controller_paks {
         match pak {
             Some(pak) => {

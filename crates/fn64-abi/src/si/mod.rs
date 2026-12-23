@@ -1,6 +1,8 @@
 use super::*;
 
+mod accessory_swap;
 mod boot_capture;
+pub use accessory_swap::{AccessorySwap, SwapRefusal, SwapStep};
 pub use boot_capture::{BootCapturePif, BootDeviceProfile, BootPifError};
 
 const EEPROM_CHANNEL: usize = 4;
@@ -500,6 +502,16 @@ fn preflight_frame(
     Ok(reads)
 }
 
+/// The port as accessory reads and writes find it: a swapped-in accessory the
+/// game has not identified yet answers like an empty slot.
+fn responding_accessory(pif: &fn64_runtime::PifModel, port: usize) -> fn64_runtime::PortState {
+    if pif.accessory_responds(port) {
+        pif.port_state(port)
+    } else {
+        fn64_runtime::PortState::StandardControllerNoPak
+    }
+}
+
 fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     now: Cycles,
     pif_ram: &mut [u8; 64],
@@ -579,7 +591,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 if state == fn64_runtime::PortState::Absent {
                     mark_no_response(pif_ram, cursor);
                 } else {
-                    let mut response = executor.pif().query_response(port);
+                    let mut response = executor.identify_controller(port);
                     if state == fn64_runtime::PortState::VoiceRecognitionUnit {
                         response[2] = u8::from(
                             executor
@@ -630,7 +642,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             0x02 if port < EEPROM_CHANNEL => {
                 let address = accessory_address(pif_ram, cursor, command, port);
                 let mut data = [0u8; ACCESSORY_BLOCK_BYTES];
-                match executor.pif().port_state(port) {
+                match responding_accessory(executor.pif(), port) {
                     fn64_runtime::PortState::StandardControllerRumblePak => {
                         if address == ACCESSORY_ADDR_RUMBLE_PROBE {
                             data.fill(0x80);
@@ -700,7 +712,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     .try_into()
                     .expect("fixed accessory write payload must be 32 bytes");
                 let data_crc = joybus_data_crc(&data);
-                match executor.pif().port_state(port) {
+                match responding_accessory(executor.pif(), port) {
                     fn64_runtime::PortState::StandardControllerRumblePak => {
                         if address == ACCESSORY_ADDR_RUMBLE_MOTOR {
                             executor
@@ -1740,6 +1752,29 @@ fn completed_controller_channels(
     channels
 }
 
+/// `osPfsIsPlug`'s port bits once its query has run. A swap may have changed a
+/// port since `submitted` was latched, so that port's bit comes from its status
+/// reply in `packet`. Every other port keeps the submitted bit.
+pub(crate) fn pak_bitpattern_after_swaps(submitted: u8, packet: &[u8; 64]) -> u8 {
+    let swapped = with_executor(|executor| {
+        std::array::from_fn::<bool, 4, _>(|port| {
+            executor.pif().accessory_link(port) != fn64_runtime::AccessoryLink::Wired
+        })
+    });
+    if swapped == [false; 4] {
+        return submitted;
+    }
+    completed_controller_channels(packet, ControllerPollKind::Query)
+        .iter()
+        .enumerate()
+        .filter(|(port, _)| swapped[*port])
+        .fold(submitted, |pattern, (port, channel)| {
+            let present =
+                channel.error == 0 && channel.response[2] & fn64_runtime::CONT_CARD_ON != 0;
+            pattern & !(1 << port) | (u8::from(present) << port)
+        })
+}
+
 fn completed_controller_packet(kind: ControllerPollKind) -> Vec<CompletedControllerChannel> {
     let packet = with_host(|host| *host.device_fabric.pif_ram());
     completed_controller_channels(&packet, kind)
@@ -2176,6 +2211,7 @@ pub unsafe extern "C" fn osContStartReadData_recomp(_rdram: *mut u8, ctx: *mut R
 }
 
 const PFS_ERR_NOPACK: u32 = 1;
+const PFS_ERR_CONTRFAIL: u32 = 4;
 const PFS_ERR_DEVICE: u32 = 11;
 const MOTOR_INITIALIZED: u32 = 8;
 
@@ -2200,7 +2236,7 @@ pub unsafe extern "C" fn osMotorInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
         let queue = ctx.r4 as u32;
         let pfs = RdramAddr::from_gpr(ctx.r5);
         let channel = ctx.r6 as usize;
-        let result = with_executor(|exec| exec.set_rumble(channel, false));
+        let result = with_executor(|exec| exec.init_motor(channel));
         match result {
             Ok(()) => {
                 let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
@@ -2243,6 +2279,13 @@ fn motor_access(rdram: *mut u8, ctx: &mut RecompContext) {
                 .expect("OSPfs channel field address overflow"),
         )
     } as usize;
+    // The libultra manual: `osMotorStart` checks no Rumble Pak status, and
+    // after a removal and reinsertion the motor cannot run until `osMotorInit`
+    // is called again. `PFS_ERR_CONTRFAIL` is the only error it documents.
+    if !with_executor(|exec| exec.pif().motor_ready(channel)) {
+        ctx.r2 = u64::from(PFS_ERR_CONTRFAIL);
+        return;
+    }
     ctx.r2 = match with_executor(|exec| exec.set_rumble(channel, active)) {
         Ok(()) => {
             crate::record_controller_operation(
@@ -2326,6 +2369,8 @@ pub(crate) fn with_committed_poll_gate<R>(
     })
 }
 
+#[cfg(test)]
+mod accessory_swap_tests;
 #[cfg(test)]
 mod netplay_tests;
 #[cfg(test)]

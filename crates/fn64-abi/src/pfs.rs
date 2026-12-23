@@ -109,17 +109,22 @@ fn with_controller_pak<R>(
     channel: usize,
     operation: impl FnOnce(&mut fn64_runtime::ControllerPak) -> Result<R, fn64_runtime::PfsError>,
 ) -> Result<R, u32> {
-    with_executor(|exec| match exec.pif().port_state(channel) {
-        fn64_runtime::PortState::StandardControllerControllerPak => operation(
-            exec.controller_pak_mut(channel)
-                .expect("Controller Pak identity exists without ControllerPak storage"),
-        )
-        .map_err(pfs_error_code),
-        fn64_runtime::PortState::StandardControllerRumblePak
-        | fn64_runtime::PortState::StandardControllerTransferPak => Err(PFS_ERR_DEVICE),
-        fn64_runtime::PortState::VoiceRecognitionUnit => Err(PFS_ERR_DEVICE),
-        fn64_runtime::PortState::StandardControllerNoPak | fn64_runtime::PortState::Absent => {
-            Err(PFS_ERR_NOPACK)
+    with_executor(|exec| {
+        // The libultra programming manual (26.3.2.3) says every PFS function
+        // reads the pak's serial number, which only an identified pak answers.
+        exec.identify_controller(channel);
+        match exec.pif().port_state(channel) {
+            fn64_runtime::PortState::StandardControllerControllerPak => operation(
+                exec.controller_pak_mut(channel)
+                    .expect("Controller Pak identity exists without ControllerPak storage"),
+            )
+            .map_err(pfs_error_code),
+            fn64_runtime::PortState::StandardControllerRumblePak
+            | fn64_runtime::PortState::StandardControllerTransferPak
+            | fn64_runtime::PortState::VoiceRecognitionUnit => Err(PFS_ERR_DEVICE),
+            fn64_runtime::PortState::StandardControllerNoPak | fn64_runtime::PortState::Absent => {
+                Err(PFS_ERR_NOPACK)
+            }
         }
     })
 }
@@ -219,7 +224,7 @@ pub unsafe extern "C" fn osPfsIsPlug_recomp(rdram: *mut u8, ctx: *mut RecompCont
         // The compatibility transaction latches the same typed PIF status image
         // that the request owns. A host hot-plug after SI completion but before
         // this coroutine is scheduled again must not rewrite an already-finished
-        // query's result.
+        // query's result. Only an accessory swap before that completion does.
         let bitpattern = with_executor(|exec| {
             (0..channels).fold(0u8, |pattern, port| {
                 let status = exec.pif().query_response(port)[2];
@@ -279,7 +284,11 @@ pub unsafe extern "C" fn osPfsIsPlug_recomp(rdram: *mut u8, ctx: *mut RecompCont
                     )
                 })
         });
-        assert_eq!(completed, transaction, "osPfsIsPlug transaction drifted");
+        assert_eq!(
+            PfsIsPlugTransaction { bitpattern: transaction.bitpattern, ..completed },
+            transaction,
+            "osPfsIsPlug transaction drifted"
+        );
         assert_eq!(
             delivered, completed.message,
             "osPfsIsPlug_recomp: private queue delivered a non-transaction message"

@@ -1024,7 +1024,11 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         .expect("SI hardware completed without OS-side completion metadata");
                     assert_eq!(pending.request, request, "SI completion request drifted");
                     match pending.owner {
-                        PendingSiCompletionOwner::PfsIsPlug(transaction) => {
+                        PendingSiCompletionOwner::PfsIsPlug(mut transaction) => {
+                            transaction.bitpattern = crate::si::pak_bitpattern_after_swaps(
+                                transaction.bitpattern,
+                                host.device_fabric.pif_ram(),
+                            );
                             let replaced = host
                                 .completed_pfs_is_plug
                                 .insert(transaction.thread, transaction);

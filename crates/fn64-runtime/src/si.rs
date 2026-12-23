@@ -32,6 +32,8 @@
 //! typed port identity rather than independently claiming incompatible
 //! hardware.
 
+use crate::EmulatedInstant;
+
 /// PIF-format controller-type response for a standard N64 controller (no
 /// Controller Pak, no Rumble Pak accessory) -- the public libultra manual's
 /// documented `CONT_TYPE_STANDARD` constant, high byte first per PIF wire
@@ -42,8 +44,10 @@ pub const CONT_TYPE_STANDARD: u16 = 0x0500;
 /// documented constants): `CONT_CARD_ON` (accessory present) and
 /// `CONT_ABSENT` (no controller in this port at all).
 pub const CONT_CARD_ON: u8 = 0x01;
-#[allow(dead_code)]
-pub const CONT_ADDR_CRC_ER: u8 = 0x02;
+/// The accessory was pulled out. Set alone while the slot is empty, and
+/// together with [`CONT_CARD_ON`] after a reinsertion the game has not yet
+/// identified (libdragon `JOYBUS_IDENTIFY_STATUS_ACCESSORY_ABSENT`/`_CHANGED`).
+pub const CONT_CARD_PULL: u8 = 0x02;
 pub const CONT_ABSENT: u8 = 0x80;
 
 /// One port's controller/accessory identity. Keeping accessory type in the
@@ -67,6 +71,78 @@ crate::state_enum!(PortState {
     4 => VoiceRecognitionUnit,
     5 => Absent,
 });
+
+/// An accessory a player can swap into a running session's controller.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SwapAccessory {
+    ControllerPak,
+    RumblePak,
+}
+
+impl SwapAccessory {
+    pub const fn port_state(self) -> PortState {
+        match self {
+            Self::ControllerPak => PortState::StandardControllerControllerPak,
+            Self::RumblePak => PortState::StandardControllerRumblePak,
+        }
+    }
+}
+
+/// What the game knows about the accessory slot of one controller.
+///
+/// Provenance: ares (ISC) `n64/controller/gamepad/gamepad.cpp` latches every
+/// accessory change until the next identify command and refuses accessory reads
+/// and writes until then. The motor rule is the libultra manual's
+/// `osMotorStart` page and programming manual section 26.4.4.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AccessoryLink {
+    /// Host configuration, not a swap. Keeps the boot-time status answers:
+    /// `0` for an empty slot and [`CONT_CARD_ON`] for an accessory.
+    #[default]
+    Wired,
+    /// A swap emptied the slot at `since`, and `insert` goes in next.
+    Removed {
+        insert: SwapAccessory,
+        since: EmulatedInstant,
+    },
+    /// A swap filled the slot and no identify command has run since.
+    Unidentified,
+    /// The game has seen the inserted accessory. `motor_ready` once
+    /// `osMotorInit` has run for this insertion.
+    Identified { motor_ready: bool },
+}
+
+crate::state_enum!(SwapAccessory {
+    0 => ControllerPak,
+    1 => RumblePak,
+});
+crate::state_enum!(AccessoryLink {
+    0 => Wired,
+    1 => Removed { insert insert, since since },
+    2 => Unidentified,
+    3 => Identified { motor_ready motor_ready },
+});
+
+/// One port as a save state records it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PortAccessory {
+    state: PortState,
+    link: AccessoryLink,
+}
+crate::state_struct!(PortAccessory { state, link });
+
+impl PortAccessory {
+    /// The accessory the player has given this port: the one in the slot, or
+    /// the one a swap is about to insert.
+    pub(crate) const fn chosen(self) -> PortState {
+        match self.link {
+            AccessoryLink::Removed { insert, .. } => insert.port_state(),
+            AccessoryLink::Wired
+            | AccessoryLink::Unidentified
+            | AccessoryLink::Identified { .. } => self.state,
+        }
+    }
+}
 
 /// Guest-visible failure classes for Rumble Pak initialization/access.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -112,6 +188,15 @@ pub struct PifEvidenceSnapshot {
     pub ports: [PortState; 4],
     pub inputs: [ContInput; 4],
     pub rumble_on: [bool; 4],
+    pub accessory_links: [AccessoryLink; 4],
+}
+
+impl PifEvidenceSnapshot {
+    /// The accessory links, when a swap has touched any port. Encoders write
+    /// them only then, so a session without a swap keeps its evidence bytes.
+    pub fn swapped_accessory_links(&self) -> Option<&[AccessoryLink; 4]> {
+        (self.accessory_links != [AccessoryLink::Wired; 4]).then_some(&self.accessory_links)
+    }
 }
 
 /// The minimal PIF/SI model: which of the 4 controller ports are populated.
@@ -128,6 +213,7 @@ pub struct PifModel {
     /// default, which is inert anyway (the game checks `errno`/absence first).
     inputs: [ContInput; 4],
     rumble_on: [bool; 4],
+    accessory_links: [AccessoryLink; 4],
 }
 
 impl Default for PifModel {
@@ -141,6 +227,7 @@ impl Default for PifModel {
             ],
             inputs: [ContInput::default(); 4],
             rumble_on: [false; 4],
+            accessory_links: [AccessoryLink::Wired; 4],
         }
     }
 }
@@ -155,6 +242,7 @@ impl PifModel {
             ports: self.ports,
             inputs: self.inputs,
             rumble_on: self.rumble_on,
+            accessory_links: self.accessory_links,
         }
     }
 
@@ -171,6 +259,92 @@ impl PifModel {
             .unwrap_or_else(|| panic!("controller port {port} is outside physical ports 0..=3"));
         *slot = state;
         self.rumble_on[port] = false;
+        self.accessory_links[port] = AccessoryLink::Wired;
+    }
+
+    pub fn accessory_link(&self, port: usize) -> AccessoryLink {
+        self.accessory_links.get(port).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn accessory(&self, port: usize) -> PortAccessory {
+        PortAccessory {
+            state: self.port_state(port),
+            link: self.accessory_link(port),
+        }
+    }
+
+    /// Put one port at the point of a swap a save state recorded.
+    pub(crate) fn restore_accessory(&mut self, port: usize, saved: PortAccessory) {
+        if self.accessory(port) != saved {
+            self.set_port_state(port, saved.state);
+            self.accessory_links[port] = saved.link;
+        }
+    }
+
+    /// Pull the accessory out of a connected standard controller at `since`,
+    /// to make room for `insert`. The motor stops and the controller itself
+    /// stays connected.
+    pub fn remove_accessory(&mut self, port: usize, insert: SwapAccessory, since: EmulatedInstant) {
+        assert!(
+            matches!(
+                self.port_state(port),
+                PortState::StandardControllerNoPak
+                    | PortState::StandardControllerControllerPak
+                    | PortState::StandardControllerRumblePak
+            ),
+            "controller port {port} holds {:?}, which has no swappable accessory",
+            self.port_state(port)
+        );
+        self.set_port_state(port, PortState::StandardControllerNoPak);
+        self.accessory_links[port] = AccessoryLink::Removed { insert, since };
+    }
+
+    /// Fill the slot [`Self::remove_accessory`] emptied. The accessory stays
+    /// unusable until the game identifies the controller again, even if the
+    /// game asked while the slot was empty.
+    pub fn insert_accessory(&mut self, port: usize) {
+        let AccessoryLink::Removed { insert, .. } = self.accessory_link(port) else {
+            panic!("controller port {port} was not emptied before an insertion");
+        };
+        self.set_port_state(port, insert.port_state());
+        self.accessory_links[port] = AccessoryLink::Unidentified;
+    }
+
+    /// Run one identify command: the reply, after which a changed accessory
+    /// counts as seen. [`Self::query_response`] is the same reply without the
+    /// side effect.
+    pub fn identify(&mut self, port: usize) -> [u8; 3] {
+        let response = self.query_response(port);
+        if self.accessory_link(port) == AccessoryLink::Unidentified {
+            self.accessory_links[port] = AccessoryLink::Identified { motor_ready: false };
+        }
+        response
+    }
+
+    /// Whether accessory reads and writes reach the inserted accessory. Until
+    /// the game identifies a swapped one they fail like an empty slot.
+    pub fn accessory_responds(&self, port: usize) -> bool {
+        self.accessory_link(port) != AccessoryLink::Unidentified
+    }
+
+    /// `osMotorInit`: identify the accessory and ready a Rumble Pak, stopped.
+    pub fn init_motor(&mut self, port: usize) -> Result<(), RumbleError> {
+        self.identify(port);
+        self.set_rumble(port, false)?;
+        if let Some(AccessoryLink::Identified { motor_ready }) = self.accessory_links.get_mut(port)
+        {
+            *motor_ready = true;
+        }
+        Ok(())
+    }
+
+    /// Whether `osMotorStart`/`osMotorStop` reach the motor: always for a
+    /// wired Rumble Pak, and only after `osMotorInit` for a swapped-in one.
+    pub fn motor_ready(&self, port: usize) -> bool {
+        !matches!(
+            self.accessory_link(port),
+            AccessoryLink::Unidentified | AccessoryLink::Identified { motor_ready: false }
+        )
     }
 
     /// Start or stop the Rumble Pak attached to `port`.
@@ -210,7 +384,8 @@ impl PifModel {
     }
 
     /// `osContStartQuery`/`__osSiRawStartDma`'s status-query response for
-    /// `port`: the 3-byte PIF-format `[type_hi, type_lo, status]` a real
+    /// `port`, without marking a swapped accessory as seen ([`Self::identify`]
+    /// does that): the 3-byte PIF-format `[type_hi, type_lo, status]` a real
     /// 0xFF PIF command produces (public libultra manual). `Absent` reports
     /// `CONT_ABSENT` set and a zeroed type for host-side callers. These are
     /// not wire bytes: an empty port sends none, so the PIF walk sets the
@@ -219,13 +394,21 @@ impl PifModel {
         match self.port_state(port) {
             PortState::StandardControllerNoPak => {
                 let ty = CONT_TYPE_STANDARD;
-                [(ty >> 8) as u8, (ty & 0xFF) as u8, 0]
+                let status = match self.accessory_link(port) {
+                    AccessoryLink::Removed { .. } => CONT_CARD_PULL,
+                    _ => 0,
+                };
+                [(ty >> 8) as u8, (ty & 0xFF) as u8, status]
             }
             PortState::StandardControllerControllerPak
             | PortState::StandardControllerRumblePak
             | PortState::StandardControllerTransferPak => {
                 let ty = CONT_TYPE_STANDARD;
-                [(ty >> 8) as u8, (ty & 0xFF) as u8, CONT_CARD_ON]
+                let status = match self.accessory_link(port) {
+                    AccessoryLink::Unidentified => CONT_CARD_ON | CONT_CARD_PULL,
+                    _ => CONT_CARD_ON,
+                };
+                [(ty >> 8) as u8, (ty & 0xFF) as u8, status]
             }
             // Public VRU Joybus captures identify the device as wire bytes
             // 00 01. `osContGetQuery` deliberately assembles those bytes in

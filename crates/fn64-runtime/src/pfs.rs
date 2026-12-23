@@ -111,6 +111,9 @@ pub struct ControllerPak {
     bank_count: ControllerPakBankCount,
     active_bank: u8,
     dirty: bool,
+    /// Accepted writes and loads that changed the bytes, never cleared by a
+    /// persist. Host bookkeeping, so evidence and save states leave it out.
+    writes: u64,
 }
 
 /// A mounted pak's bytes and bank latch in a save state.
@@ -172,6 +175,7 @@ impl ControllerPak {
             bank_count,
             active_bank: 0,
             dirty: true,
+            writes: 0,
         }
     }
 
@@ -203,6 +207,7 @@ impl ControllerPak {
             bank_count,
             active_bank: 0,
             dirty: false,
+            writes: 0,
         })
     }
 
@@ -222,12 +227,13 @@ impl ControllerPak {
     /// Mount a saved pak image. Changed bytes become dirty, so the host's
     /// next persist writes them like any guest write.
     pub(crate) fn from_save_state(state: ControllerPakState, mounted: Option<&Self>) -> Self {
-        let unchanged = mounted.is_some_and(|pak| pak.raw == state.raw && !pak.dirty);
+        let same_bytes = mounted.is_some_and(|pak| pak.raw == state.raw);
         Self {
             raw: state.raw,
             bank_count: state.bank_count,
             active_bank: state.active_bank,
-            dirty: !unchanged,
+            dirty: !same_bytes || mounted.is_some_and(|pak| pak.dirty),
+            writes: mounted.map_or(0, |pak| pak.writes) + u64::from(!same_bytes),
         }
     }
 
@@ -238,6 +244,27 @@ impl ControllerPak {
             self.dirty = false;
         }
         Ok(())
+    }
+
+    fn note_write(&mut self) {
+        self.dirty = true;
+        self.writes += 1;
+    }
+
+    /// How many writes this mount has accepted, persisted or not.
+    pub const fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// Whether the management pages agree and every note decodes. A game part
+    /// way through a save usually fails this. Repairs nothing.
+    pub fn notes_are_consistent(&self) -> bool {
+        self.decode_notes().is_ok()
+    }
+
+    /// The accessory lost power: its bank latch returns to zero.
+    pub(crate) fn power_off(&mut self) {
+        self.active_bank = 0;
     }
 
     pub const fn bank_count(&self) -> ControllerPakBankCount {
@@ -346,7 +373,7 @@ impl ControllerPak {
         }
         self.write_fat_copies(&fat);
         self.write_directory_entry(slot, key, pages[0]);
-        self.dirty = true;
+        self.note_write();
         Ok(slot)
     }
 
@@ -375,7 +402,7 @@ impl ControllerPak {
         self.write_fat_copies(&fat);
         let start = self.directory_entry_offset(slot);
         self.raw[start..start + PFS_DIRECTORY_ENTRY_SIZE].fill(0);
-        self.dirty = true;
+        self.note_write();
         Ok(())
     }
 
@@ -416,7 +443,7 @@ impl ControllerPak {
             .ok_or(PfsError::Invalid)?;
         validate_io_range(note.pages.len() * PFS_PAGE_SIZE, offset, source.len())?;
         write_note_bytes(&mut self.raw[..], &note.pages, offset, source);
-        self.dirty = true;
+        self.note_write();
         Ok(())
     }
 
@@ -473,7 +500,7 @@ impl ControllerPak {
         }
         let physical = usize::from(self.active_bank) * PFS_BANK_CAPACITY + address;
         self.raw[physical..physical + PFS_BLOCK_SIZE].copy_from_slice(source);
-        self.dirty = true;
+        self.note_write();
         Ok(())
     }
 
@@ -583,7 +610,7 @@ impl ControllerPak {
             .try_into()
             .expect("fixed Controller Pak FAT page");
         self.raw[destination..destination + PFS_PAGE_SIZE].copy_from_slice(&bytes);
-        self.dirty = true;
+        self.note_write();
     }
 
     fn directory_entry_offset(&self, slot: usize) -> usize {

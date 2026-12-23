@@ -33,7 +33,8 @@ use std::collections::HashMap;
 /// Version 2 stores FR=0 pairs in the two halves of the even physical FPR.
 /// Version 3 adds reserved RDP image format tags 5–7.
 /// Version 4 records the accessory in each port.
-pub const FORMAT_VERSION: u32 = 4;
+/// Version 5 adds how far a swap of that accessory has got.
+pub const FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {

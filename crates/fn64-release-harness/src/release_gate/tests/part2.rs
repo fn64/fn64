@@ -467,6 +467,21 @@ fn device_evidence_wire_binds_executor_peripheral_and_manager_state() {
         }
     );
     changed!(
+        "emptied accessory slot",
+        |value: &mut fn64_abi::RuntimePeripheralEvidenceSnapshot| {
+            value.peripherals.pif.accessory_links[0] = fn64_runtime::AccessoryLink::Removed {
+                insert: fn64_runtime::SwapAccessory::RumblePak,
+                since: fn64_runtime::EmulatedInstant::ZERO,
+            };
+        }
+    );
+    changed!(
+        "swapped accessory",
+        |value: &mut fn64_abi::RuntimePeripheralEvidenceSnapshot| {
+            value.peripherals.pif.accessory_links[0] = fn64_runtime::AccessoryLink::Unidentified;
+        }
+    );
+    changed!(
         "Controller Pak raw image",
         |value: &mut fn64_abi::RuntimePeripheralEvidenceSnapshot| {
             let mut pak = ControllerPak::new().evidence_snapshot();

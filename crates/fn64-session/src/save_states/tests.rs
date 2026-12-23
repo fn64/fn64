@@ -532,6 +532,95 @@ fn attach_pak_filled(byte: u8) {
     fn64_abi::attach_controller_pak(0, pak);
 }
 
+fn port_one() -> (fn64_runtime::PortState, fn64_runtime::AccessoryLink) {
+    let pif = fn64_abi::host_evidence_snapshot().runtime_peripherals.peripherals.pif;
+    (pif.ports[0], pif.accessory_links[0])
+}
+
+/// Save and load three times, as a player would between two button presses.
+/// The game never asks about its accessory in between.
+fn save_and_load_during_play() {
+    let expected = port_one();
+    for _ in 0..3 {
+        let state = capture_session().expect("save during a swap");
+        assert_eq!(port_one(), expected, "saving changes nothing");
+        run_field();
+        restore(LoadableState::decode(&state).expect("decode")).expect("load during a swap");
+        assert_eq!(port_one(), expected);
+        assert_eq!(capture_session().expect("save again"), state);
+    }
+}
+
+#[test]
+fn a_session_can_be_saved_and_loaded_at_every_point_of_an_accessory_swap() {
+    use fn64_abi::{AccessorySwap, SwapStep};
+    use fn64_runtime::{AccessoryLink, ControllerPort, PortState, SwapAccessory};
+    let request = |accessory| {
+        AccessorySwap::request(ControllerPort::PORT_1, accessory).expect("request")
+    };
+    let resume = || AccessorySwap::unfinished(ControllerPort::PORT_1);
+    let step = |swap: AccessorySwap| {
+        run_field();
+        swap.advance(|| Ok(()))
+    };
+    let finish = move |mut swap: AccessorySwap| loop {
+        match step(swap) {
+            SwapStep::Waiting(next) => swap = next,
+            SwapStep::Inserted => break,
+            other => panic!("{other:?}"),
+        }
+    };
+    on_session_thread(move || {
+        boot();
+        fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
+        run_field();
+        let with_pak = capture_session().expect("save before the swap");
+
+        let mut swap = request(SwapAccessory::RumblePak);
+        save_and_load_during_play();
+        while resume().is_none() {
+            swap = match step(swap) {
+                SwapStep::Waiting(next) => next,
+                other => panic!("{other:?}"),
+            };
+        }
+        save_and_load_during_play();
+        let empty = capture_session().expect("save with an empty slot");
+        finish(swap);
+        let changed = (PortState::StandardControllerRumblePak, AccessoryLink::Unidentified);
+        assert_eq!(port_one(), changed);
+        save_and_load_during_play();
+        let unread = capture_session().expect("save before the game looks");
+
+        // Loading brings the empty slot back, and the host finishes that swap.
+        restore(LoadableState::decode(&empty).expect("decode")).expect("load");
+        assert_eq!(capture_session().expect("save"), empty);
+        finish(resume().expect("the loaded swap is unfinished"));
+        assert_eq!(port_one(), changed);
+
+        // A load can also end a swap that is under way.
+        restore(LoadableState::decode(&unread).expect("decode")).expect("load");
+        assert_eq!(resume(), None);
+
+        // Any PFS call identifies the accessory, here as the wrong device.
+        let mut buffer = [0u32; 0x40];
+        let mut ctx = fn64_abi::RecompContext::zeroed();
+        ctx.r5 = 0xffff_ffff_8000_0000;
+        // SAFETY: the failed call writes nothing to `buffer`.
+        unsafe { fn64_abi::osPfsInitPak_recomp(buffer.as_mut_ptr().cast(), &mut ctx) };
+        assert_eq!(ctx.r2, 11, "PFS_ERR_DEVICE");
+        assert_eq!(port_one().1, AccessoryLink::Identified { motor_ready: false });
+        save_and_load_during_play();
+
+        // The other accessory's state fits only once that accessory is back.
+        let load_with_pak = || restore(LoadableState::decode(&with_pak).expect("decode"));
+        assert!(matches!(load_with_pak(), Err(SaveStateError::Incompatible(_))));
+        finish(request(SwapAccessory::ControllerPak));
+        load_with_pak().expect("load with the pak back in");
+        assert_eq!(capture_session().expect("save"), with_pak);
+    });
+}
+
 fn current_pak_bytes() -> Vec<u8> {
     let state = capture_session().expect("capture");
     LoadableState::decode(&state)

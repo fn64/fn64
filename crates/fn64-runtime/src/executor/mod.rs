@@ -2336,6 +2336,27 @@ impl Executor {
         self.peripherals.attach_controller_pak(port, pak);
     }
 
+    pub fn remove_accessory(&mut self, port: usize, insert: crate::si::SwapAccessory) {
+        self.peripherals
+            .remove_accessory(port, insert, self.sim_time);
+    }
+
+    pub fn insert_accessory(&mut self, port: usize) {
+        self.peripherals.insert_accessory(port);
+    }
+
+    pub fn identify_controller(&mut self, port: usize) -> [u8; 3] {
+        self.peripherals.identify_controller(port)
+    }
+
+    pub fn init_motor(&mut self, port: usize) -> Result<(), crate::si::RumbleError> {
+        self.peripherals.init_motor(port)
+    }
+
+    pub fn retained_controller_pak(&self, port: usize) -> Option<&crate::pfs::ControllerPak> {
+        self.peripherals.retained_controller_pak(port)
+    }
+
     pub fn set_rumble(&mut self, port: usize, active: bool) -> Result<(), crate::si::RumbleError> {
         self.peripherals.set_rumble(port, active)
     }
