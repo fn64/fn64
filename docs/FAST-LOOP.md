@@ -1434,8 +1434,11 @@ command includes the backlog through the last closed boundary, stopping
 before the first commit dated at or after it by committer time. A rebase
 can move every runtime commit past the cutoff. An empty window with
 runtime changes pending exits 2 without a receipt. Use the next window
-or screen the reviewed HEAD explicitly in a reserved slot. The command switches
-to a new local branch if there is a pending suffix. A window containing
+or screen the reviewed HEAD explicitly in a reserved slot. For a pending
+suffix the command switches to a new local branch, unless the suffix
+touches a protected file. In that case the command exits 2 before switching.
+Check out the printed closed tip and start its own runner in a new process
+so later Python edits cannot decide the earlier receipt. A window containing
 runner, policy or guard edits requires a CoS signature for the exact
 closed tip. A loss stops that window before ejection. Review the failure,
 assemble a replacement and sign its new tip. No scheduler is installed.

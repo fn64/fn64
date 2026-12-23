@@ -596,6 +596,10 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
             return 2
         print("no closed runtime window")
         return 0
+    # Switching files cannot replace the Python modules imported from HEAD.
+    if tip != head and receipt.protected_commits(tip, head):
+        print(f"pending runner edits: switch to the closed tip {tip} and run its own runner", file=sys.stderr)
+        return 2
     if not slot.fits(budget.ORDINARY):
         print(TOO_LATE, file=sys.stderr)
         return 2
@@ -624,6 +628,8 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
         if rest:
             git("cherry-pick", *rest)
         tip = commit("HEAD")
+        if receipt.protected_commits(base, tip):
+            refuse("protected files changed while rebuilding the survivor branch")
         if not receipt.eligible(base, tip):
             print("no runtime changes remain")
             return 1

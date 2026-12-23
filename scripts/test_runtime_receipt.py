@@ -1,5 +1,7 @@
 """Drive the real land.sh preflight in a synthetic, local-only Git repository."""
+import contextlib
 import copy
+import io
 import fcntl
 import json
 import os
@@ -330,6 +332,23 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
             self.assertEqual(screen.window(out, self.base, head, 24, now=day + 23 * 3600), 2)
             self.assertFalse(self.built)
         self.assertEqual(screen.window(out, self.base, head, 24, now=day + 14 * 3600 + 1), 0)
+
+    def test_window_pending_runner(self):
+        self.replay_fixture()
+        day = 1797984000
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-22T15:00:00Z"):
+            tip = self.change("runtime")
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-23T01:00:00Z"):
+            head = self.change("scripts/runtime_screen.py")
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(screen.window(out, self.base, head, 24, now=day + 15 * 3600), 2)
+        self.assertIn(f"switch to the closed tip {tip} and run its own runner", err.getvalue())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertFalse(self.built)
+        self.assertFalse(receipt.path_for(self.base, tip).exists())
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, tip)
 
     def test_rebased_empty_window(self):
         self.replay_fixture()
