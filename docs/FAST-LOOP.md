@@ -184,8 +184,10 @@ The generated driver stages the images with
 catalog install with the same resident artifact identity adopts them, and each
 image becomes one generation of `BackedPrecompiledGenerationCatalogV1`. The
 runtime selects an image by the SHA-256 of live memory. A declared write to an
-active image retires it. An image that does not match runs in the dynamic
-runtime.
+active image retires it. Renderer, RSP and save-state copies declare only the
+bytes the mutation journal watches, so each one also compares the active images
+with live memory and retires those that differ. An image that does not match
+runs in the dynamic runtime.
 
 **One native turn is one dynamic basic block.** Both lanes book pipeline stalls
 when a turn ends, so a load and its use must share a turn in both or in neither.

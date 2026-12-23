@@ -820,6 +820,9 @@ impl CatalogNestedWriterTransactionV1 {
 
     pub(crate) fn commit(self, rdram: &[u8]) {
         let view = fn64_runtime::RdramView::from_storage(rdram);
+        if let Some(live) = &self.live {
+            live.retire_changed_overlays(rdram);
+        }
         self.commit_with_optional_view(
             |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)),
             Some(&view),
@@ -867,6 +870,7 @@ impl CatalogNestedWriterTransactionV1 {
         // the baseline update. For the same reason a view that could not
         // answer is not handed down at all (#355).
         let read = |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical));
+        live.retire_changed_overlays(rdram);
         match reusable_changed {
             Some(changed) => self.commit_with_reused_changed(read, &view, changed),
             None => self.commit_with_optional_view(read, None),

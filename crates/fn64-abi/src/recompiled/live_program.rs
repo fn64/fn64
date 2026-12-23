@@ -2758,6 +2758,15 @@ impl CanonicalLiveBlockProgramV1 {
             })
     }
 
+    /// Drop the native overlays a renderer, RSP or save-state copy replaced. The
+    /// next fetch selects again from the live bytes.
+    pub(super) fn retire_changed_overlays(&self, storage: &[u8]) {
+        if let (Some(overlays), Some(generations)) = (&self.install.overlays, &self.generations) {
+            let evidence = self.install.program_evidence();
+            overlays.retire_changed_images(&mut generations.borrow_mut(), evidence, storage);
+        }
+    }
+
     /// Snapshot the watched region so a C shim's writes can be declared.
     ///
     /// Generated C shims receive a raw `rdram` pointer and write guest memory

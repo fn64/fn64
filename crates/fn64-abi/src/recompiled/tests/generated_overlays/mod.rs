@@ -399,6 +399,91 @@ fn writing_data_beside_proven_code_leaves_it_native() {
     assert_eq!(calls[0].stall, 50);
 }
 
+/// Writes that reach the image without a declaration for its bytes.
+fn undeclared_copies() -> [(&'static str, fn(&mut [u8], &[u8])); 3] {
+    [
+        ("save state", |live, saved| {
+            track_save_state_load(live, saved)
+        }),
+        ("renderer", |live, saved| {
+            track_rdp_renderer_mutation(live, |live| live.copy_from_slice(saved))
+        }),
+        ("RSP", |live, saved| {
+            track_rsp_execution_or_hle_mutation(live, |live| live.copy_from_slice(saved));
+        }),
+    ]
+}
+
+#[test]
+fn a_restore_or_render_copy_retires_exactly_the_images_it_changed() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let unused = 4 * (IMAGE_WORDS.len() - 1);
+    let first = (IMAGE_PC.get() & 0x1fff_ffff) as usize;
+    for (name, copy) in undeclared_copies() {
+        let mut booted = boot(Build::Native);
+        booted.load_image();
+        let whole = booted.call(IMAGE_PC);
+        let intact = live_storage().to_vec();
+        let active = |booted: &Booted| {
+            let generations = booted.live.generations.as_ref().unwrap();
+            let active = generations.borrow().active_generations().len();
+            active
+        };
+        assert_eq!((active(&booted), NATIVE_TURNS.get()[0]), (1, 1), "{name}");
+
+        // Bytes elsewhere change: the image still matches.
+        let mut elsewhere = intact.clone();
+        elsewhere[first + 0x800] ^= 0xff;
+        copy(live_storage(), &elsewhere);
+        assert_eq!(active(&booted), 1, "{name}");
+
+        // Only a word no call runs changes. The image is no longer the one that
+        // was compiled, so it may not run natively.
+        let mut changed = intact.clone();
+        changed[first + unused] ^= 0xff;
+        copy(live_storage(), &changed);
+        assert_eq!(active(&booted), 0, "{name}");
+        assert_eq!(booted.call(IMAGE_PC), whole, "{name}");
+        assert_eq!(NATIVE_TURNS.get()[0], 1, "{name}");
+
+        // And back, as an undone load does.
+        copy(live_storage(), &intact);
+        assert_eq!(booted.call(IMAGE_PC), whole, "{name}");
+        assert_eq!(NATIVE_TURNS.get()[0], 2, "{name}");
+    }
+}
+
+#[test]
+fn a_restore_brings_back_the_image_of_its_own_time() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let mut booted = boot(Build::Native);
+    let before_the_load = live_storage().to_vec();
+    booted.load_image();
+    let whole = booted.call(IMAGE_PC);
+    let after_the_load = live_storage().to_vec();
+
+    // Into the time before the load, where resident bytes lie in the slot.
+    track_save_state_load(live_storage(), &before_the_load);
+    assert_eq!(
+        resolve_unified_catalog_target(
+            &booted.live,
+            INSTALL_BANK,
+            IMAGE_PC,
+            &RsContext::new(),
+            &Rdram::new(live_storage()),
+        )
+        .unwrap(),
+        UnifiedCatalogTargetV1::Dynamic {
+            source_bank: INSTALL_BANK,
+            target_pc: IMAGE_PC
+        }
+    );
+    // Undo.
+    track_save_state_load(live_storage(), &after_the_load);
+    assert_eq!(booted.call(IMAGE_PC), whole);
+    assert_eq!(NATIVE_TURNS.get()[0], 2);
+}
+
 #[test]
 fn overlays_do_not_shorten_dynamic_blocks_but_proven_code_does() {
     let _reset = PublicSiRuntimeStateTestReset;

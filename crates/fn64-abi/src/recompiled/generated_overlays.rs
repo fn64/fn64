@@ -118,6 +118,40 @@ impl AdoptedOverlays {
         after > 0 && physical_start < self.backing[after - 1].physical_end()
     }
 
+    /// Retire every active image that `storage` contradicts, after a copy that
+    /// declared only the changes the mutation journal watches. The journal does
+    /// not watch the images.
+    pub(super) fn retire_changed_images(
+        &self,
+        catalog: &mut BackedPrecompiledGenerationCatalogV1,
+        evidence: &BlockProgramEvidenceSnapshot,
+        storage: &[u8],
+    ) {
+        let active = catalog.active_generations();
+        let changed: Vec<_> = catalog
+            .generations()
+            .iter()
+            .filter(|generation| active.contains(&generation.id()))
+            .filter(|generation| {
+                image_and_live(generation, evidence, storage)
+                    .is_none_or(|(words, live)| !fn64_cpu_runtime::storage_holds_words(live, words))
+            })
+            .map(|generation| {
+                let start = direct_rdram_physical_address(generation.image_start().get())
+                    .expect("adopted images are direct-mapped");
+                (
+                    start,
+                    start + (generation.image_end().get() - generation.image_start().get()),
+                )
+            })
+            .collect();
+        for (start, end) in changed {
+            catalog
+                .invalidate_physical_write(start, end)
+                .unwrap_or_else(|error| panic!("retiring a changed overlay image: {error}"));
+        }
+    }
+
     /// Whether a static span has to be journaled as resident code.
     pub(super) fn journals(&self, bank: BankId, start: GuestPc) -> bool {
         self.banks.binary_search(&bank).is_err() && !self.in_resident_gap(start.get())
