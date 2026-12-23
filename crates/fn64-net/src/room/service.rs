@@ -50,9 +50,12 @@ pub enum RoomCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
-    /// To one member, or everyone else in the room when `to` is `None`.
+    /// To everyone else in the room. Control only: the relay knows of
+    /// newcomers before this app does, so a broadcast can reach a member who
+    /// does not have the game.
+    Announce(ControlMessage),
     Send {
-        to: Option<MemberId>,
+        to: MemberId,
         message: RoomMessage,
     },
     /// Host: read the save files and call [`RoomService::propose_match`].
@@ -195,32 +198,20 @@ impl RoomService {
         let id = active.plan.id;
         let others = active.playing.iter().copied().filter(|&id| id != self.me);
         let message = RoomMessage::Frame { id, frame };
-        // One broadcast costs the relay's message budget once; members who are
-        // not playing never get match data.
-        if self.peers.keys().copied().eq(others.clone()) {
-            self.out.push(Output::Send { to: None, message });
-        } else {
-            self.out.extend(others.map(|to| Output::Send {
-                to: Some(to),
-                message: message.clone(),
-            }));
-        }
+        self.out.extend(others.map(|to| Output::Send {
+            to,
+            message: message.clone(),
+        }));
     }
 
-    /// Round trips to every playing member fit in this many flushes a second.
+    /// Relay messages that one match frame costs.
     pub fn match_frame_copies(&self) -> usize {
-        let Some(active) = &self.active else {
-            return 1;
-        };
-        let others = active.playing.len().saturating_sub(1);
-        if others == self.peers.len() {
-            1
-        } else {
-            others.max(1)
-        }
+        self.active
+            .as_ref()
+            .map_or(1, |active| active.playing.len().saturating_sub(1).max(1))
     }
 
-    fn send(&mut self, to: Option<MemberId>, message: ControlMessage) {
+    fn send(&mut self, to: MemberId, message: ControlMessage) {
         self.out.push(Output::Send {
             to,
             message: RoomMessage::Control(message),
@@ -239,21 +230,22 @@ impl RoomService {
         if self.is_host() {
             self.on_request(self.me, message);
         } else {
-            self.send(Some(MemberId::HOST), message);
+            self.send(MemberId::HOST, message);
         }
     }
 
     /// Host: tell everyone, this app included.
     fn announce(&mut self, message: ControlMessage, now: Instant) {
         debug_assert!(self.is_host());
-        self.send(None, message.clone());
+        self.out.push(Output::Announce(message.clone()));
         self.on_announcement(message, now);
     }
 
     fn publish_roster(&mut self) {
         self.roster.playing = self.active.is_some();
         let roster = self.roster.clone();
-        self.send(None, ControlMessage::Roster { roster });
+        let message = ControlMessage::Roster { roster };
+        self.out.push(Output::Announce(message));
     }
 
     pub fn note(&mut self, text: impl Into<String>) {
@@ -359,7 +351,8 @@ impl RoomService {
                     Some(self.name.as_str().to_owned()),
                     text.as_str().to_owned(),
                 );
-                self.send(None, ControlMessage::Chat { text });
+                self.out
+                    .push(Output::Announce(ControlMessage::Chat { text }));
             }
             RoomCommand::RequestSeat(seat) => {
                 self.send_to_host(ControlMessage::RequestSeat { seat });
@@ -464,7 +457,7 @@ impl RoomService {
         for save in saves {
             for player in players.iter().filter(|player| player.id != self.me) {
                 self.out.push(Output::Send {
-                    to: Some(player.id),
+                    to: player.id,
                     message: RoomMessage::BootSave {
                         id,
                         save: save.clone(),
@@ -508,7 +501,7 @@ impl RoomService {
             id: active.plan.id,
             reason,
         };
-        self.send(None, gone);
+        self.out.push(Output::Announce(gone));
         self.on_runner_gone(self.me, reason, now);
     }
 
@@ -517,7 +510,8 @@ impl RoomService {
         let Some(id) = self.active.as_ref().map(|active| active.plan.id) else {
             return;
         };
-        self.send(None, ControlMessage::Desync { id, poll, odd });
+        self.out
+            .push(Output::Announce(ControlMessage::Desync { id, poll, odd }));
         self.on_desync(poll, odd);
     }
 
@@ -727,7 +721,7 @@ impl RoomService {
                 self.push_chat(Some(author), text.into());
             }
             ControlMessage::Ping { sent_ms } => {
-                self.send(Some(from), ControlMessage::Pong { sent_ms });
+                self.send(from, ControlMessage::Pong { sent_ms });
             }
             ControlMessage::Pong { sent_ms } => {
                 let rtt = self.clock_ms(now).saturating_sub(sent_ms);
@@ -761,7 +755,7 @@ impl RoomService {
         match message {
             ControlMessage::Hello { protocol, .. } if protocol != ROOM_PROTOCOL_VERSION => {
                 let protocol = ROOM_PROTOCOL_VERSION;
-                self.send(Some(from), ControlMessage::WrongVersion { protocol });
+                self.send(from, ControlMessage::WrongVersion { protocol });
             }
             ControlMessage::Hello { name, .. } => {
                 if let Some(member) = self.roster.member_mut(from) {
@@ -923,7 +917,8 @@ impl RoomService {
         self.next_ping = now + PING_INTERVAL;
         if !self.peers.is_empty() {
             let sent_ms = self.clock_ms(now);
-            self.send(None, ControlMessage::Ping { sent_ms });
+            self.out
+                .push(Output::Announce(ControlMessage::Ping { sent_ms }));
         }
         if let Some(worst_ping_ms) = self.peers.values().filter_map(Link::worst).max() {
             self.send_to_host(ControlMessage::LinkReport { worst_ping_ms });

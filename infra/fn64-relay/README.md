@@ -20,7 +20,8 @@ hold them.
 
 - `CODE`: 6 characters from `[2-9A-HJ-NP-Z]` (no ambiguous `0/O/1/I`).
 - Control frames (binary, prefixed with magic `0xF6`):
-  - `0xF6 0x01 <peer_id>` — server assigns peer ID (`0` = host, `1..=3` = guest).
+  - `0xF6 0x01 <peer_id>` — server assigns peer ID (`0` = host, `1..=254` = guest). Guest
+    IDs are handed out in turn, so frames on their way to a peer who left never reach a newcomer.
   - `0xF6 0x02 <peer_id>` — server announces peer joined.
   - `0xF6 0x03 <peer_id>` — server announces peer disconnected.
   - `0xF6 0x04 <code (6 bytes)> <len (u8)> <host secret> <len (u8)> <join key>` — sent once, to the
@@ -41,7 +42,7 @@ hold them.
 
 | Cap | Default | Notes |
 |---|---|---|
-| Max peers per room | `4` | Host (`0`) + up to 3 peers (`1..=3`) |
+| Max peers per room | `4` | Host (`0`) + up to 3 guests |
 | Max frame payload | `140 KiB` (`143360 B`) | Covers match frames + one host save |
 | Room idle TTL | `10 min` (`600000 ms`) | Enforced by Durable Object alarm |
 | Max concurrent conns / IP bucket | `6` | IPv6 addresses normalized to `/64` prefix |

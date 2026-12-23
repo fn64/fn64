@@ -53,6 +53,7 @@ export class RelayRoom extends DurableObject<Env> {
   private hostSecret: string | null = null;
   /** Empty when the room code alone admits a guest. */
   private joinKey = "";
+  private lastGuestId = 0;
   private lastActivityMs = Date.now();
 
   private maxPeers(): number {
@@ -163,12 +164,18 @@ export class RelayRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  /**
+   * Frames already on their way to a peer who left must not reach a newcomer,
+   * so an ID returns only after all the others had their turn.
+   */
   private allocateGuestId(): number {
-    const cap = this.maxPeers();
-    for (let id = 1; id < cap; id++) {
-      if (!this.peers.has(id)) return id;
-    }
-    return -1;
+    if (this.peers.size >= this.maxPeers()) return -1;
+    let id = this.lastGuestId;
+    do {
+      id = (id % (BROADCAST_PEER - 1)) + 1;
+    } while (this.peers.has(id));
+    this.lastGuestId = id;
+    return id;
   }
 
   private onMessage(sender: PeerState, raw: string | ArrayBuffer): void {

@@ -501,6 +501,10 @@ the game, has a different version (same media and cartridge ID, other contents),
 The host cannot start while a seated member lacks the exact game. A member who only watches may lack
 it; that member receives control messages and nothing else.
 
+Match frames and saves are addressed to each player and never broadcast. The relay lets a newcomer in
+before the other apps hear of it, so a broadcast could reach a member who does not have the game. For
+the same reason the relay does not give a departed member's ID to the next newcomer.
+
 Chat lines hold at most 280 characters. Control and text-direction characters are removed before
 sending, and a received line that contains them is refused.
 

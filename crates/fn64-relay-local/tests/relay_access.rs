@@ -161,6 +161,25 @@ fn frames_carry_the_senders_id_and_reach_only_their_target() {
     }
 }
 
+#[test]
+fn a_newcomer_never_inherits_the_id_of_a_peer_who_just_left() {
+    let relay = relay();
+    let mut host = create(&relay, false);
+    let code = code_of(&host);
+    // Past the end of the ID space, with one guest staying throughout.
+    let staying = join(&relay, &code).unwrap();
+    assert_eq!(staying.local_peer_id(), 1);
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    for turn in 0..260 {
+        let guest = join(&relay, &code).unwrap();
+        let id = guest.local_peer_id();
+        assert_eq!(id, (turn % 253) as u8 + 2);
+        assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(id));
+        drop(guest);
+        assert_eq!(next_event(&mut host), RelayEvent::PeerLeft(id));
+    }
+}
+
 /// Terminates TLS in front of a plain relay, as a production proxy would.
 fn tls_front(upstream: SocketAddr) -> (SocketAddr, RootCertStore) {
     let certified = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
@@ -310,9 +329,29 @@ fn a_running_worker_follows_the_same_access_rules() {
     let payload = vec![7; 128 * 1024];
     guest.send_to(Some(0), &payload).unwrap();
     assert_eq!(next_event(&mut host), RelayEvent::Data { from: 1, payload });
+    let brief = connect(enter(key)).unwrap();
+    assert_eq!(brief.local_peer_id(), 2);
+    drop(brief);
+    for expected in [RelayEvent::PeerJoined(2), RelayEvent::PeerLeft(2)] {
+        assert_eq!(next_event(&mut host), expected);
+    }
+    let next = connect(enter(key)).unwrap();
+    assert_eq!(next.local_peer_id(), 3);
+    drop(next);
+    for expected in [RelayEvent::PeerJoined(3), RelayEvent::PeerLeft(3)] {
+        assert_eq!(next_event(&mut host), expected);
+    }
     drop(host);
-    assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
-    assert_eq!(next_event(&mut guest), RelayEvent::PeerLeft(0));
+    for expected in [
+        RelayEvent::PeerJoined(0),
+        RelayEvent::PeerJoined(2),
+        RelayEvent::PeerLeft(2),
+        RelayEvent::PeerJoined(3),
+        RelayEvent::PeerLeft(3),
+        RelayEvent::PeerLeft(0),
+    ] {
+        assert_eq!(next_event(&mut guest), expected);
+    }
     assert_eq!(connect(claim(secret)).unwrap().local_peer_id(), 0);
 
     let wrong = if code == "ZZZZZZ" { "ZZZZZ2" } else { "ZZZZZZ" };

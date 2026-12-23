@@ -382,11 +382,9 @@ impl Supervisor {
                     let copies = self.service.match_frame_copies() as u32;
                     self.next_frame = now + FRAME_INTERVAL * copies;
                 }
-                let sent = self.transport.send_to(to.map(|id| id.0), &message.encode());
-                if sent.is_err() || self.transport.is_closed() {
-                    self.service.close("Lost the connection to the relay.");
-                }
+                self.transmit(Some(to), &message);
             }
+            Output::Announce(message) => self.transmit(None, &RoomMessage::Control(message)),
             Output::ReadSaves => self.propose(now),
             Output::LaunchRunner { plan, saves } => {
                 if let Err(error) = self.launch(plan, saves) {
@@ -407,6 +405,13 @@ impl Supervisor {
                     runner.stop(now);
                 }
             }
+        }
+    }
+
+    fn transmit(&mut self, to: Option<MemberId>, message: &RoomMessage) {
+        let sent = self.transport.send_to(to.map(|id| id.0), &message.encode());
+        if sent.is_err() || self.transport.is_closed() {
+            self.service.close("Lost the connection to the relay.");
         }
     }
 

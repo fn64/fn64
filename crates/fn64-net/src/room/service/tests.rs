@@ -28,6 +28,7 @@ struct Room {
     services: BTreeMap<u8, RoomService>,
     queue: VecDeque<(u8, u8, Vec<u8>)>,
     outputs: BTreeMap<u8, Vec<Output>>,
+    held_hello: BTreeMap<u8, Vec<Output>>,
     /// Data and save messages each member was sent.
     bulk_received: BTreeMap<u8, usize>,
 }
@@ -39,6 +40,7 @@ impl Room {
             services: BTreeMap::new(),
             queue: VecDeque::new(),
             outputs: BTreeMap::new(),
+            held_hello: BTreeMap::new(),
             bulk_received: BTreeMap::new(),
         };
         for id in 0..members {
@@ -48,14 +50,29 @@ impl Room {
     }
 
     fn join(&mut self, id: u8) {
+        self.connect(id);
+        self.notice(id);
+        self.settle();
+    }
+
+    /// The relay has let `id` in, but nobody has processed that yet.
+    fn connect(&mut self, id: u8) {
         let mut service =
             RoomService::new(MemberId(id), None, "ABC234".into(), String::new(), self.now);
-        for (&other, existing) in &mut self.services {
-            existing.peer_joined(MemberId(id), self.now);
+        for &other in self.services.keys() {
             service.peer_joined(MemberId(other), self.now);
         }
+        self.held_hello.insert(id, service.take_outputs());
         self.services.insert(id, service);
-        self.settle();
+    }
+
+    /// The news arrives, and the newcomer's own first message after it.
+    fn notice(&mut self, newcomer: u8) {
+        for (_, service) in self.services.iter_mut().filter(|(id, _)| **id != newcomer) {
+            service.peer_joined(MemberId(newcomer), self.now);
+        }
+        let hello = self.held_hello.remove(&newcomer).unwrap_or_default();
+        self.at(newcomer).out.extend(hello);
     }
 
     fn leave(&mut self, id: u8) {
@@ -78,9 +95,13 @@ impl Room {
         let ids: Vec<u8> = self.services.keys().copied().collect();
         for &from in &ids {
             for output in self.at(from).take_outputs() {
-                let Output::Send { to, message } = output else {
-                    self.outputs.entry(from).or_default().push(output);
-                    continue;
+                let (to, message) = match output {
+                    Output::Send { to, message } => (Some(to), message),
+                    Output::Announce(message) => (None, RoomMessage::Control(message)),
+                    output => {
+                        self.outputs.entry(from).or_default().push(output);
+                        continue;
+                    }
                 };
                 let bytes = message.encode();
                 let targets = ids
@@ -310,6 +331,35 @@ fn a_seated_member_without_the_game_is_named_and_a_watching_one_is_left_out() {
     assert_eq!(room.bulk_received, BTreeMap::from([(0, 1), (1, 2)]));
     assert_eq!(room.taken(2), []);
     assert_eq!(room.at(2).view().phase, MatchPhase::OthersPlaying);
+}
+
+#[test]
+fn a_late_joiner_gets_no_match_data_even_before_anyone_notices_it() {
+    let mut room = Room::new(2);
+    room.pick_game(&[RomStatus::HasGame; 2]);
+    // One newcomer beats the saves, the other the match frames.
+    room.connect(2);
+    room.propose(vec![
+        BootSave::new(SaveKind::Cartridge, vec![7; 512]).unwrap(),
+    ]);
+    for id in 0..2 {
+        room.ready(id, identity());
+    }
+    room.connect(3);
+    let exchange = |room: &mut Room, poll| {
+        for id in 0..2 {
+            let lockstep = room.at(id).lockstep().unwrap();
+            lockstep.local_input(sample(id, poll, 1));
+            room.at(id).flush_match_frame();
+        }
+        room.settle();
+    };
+    exchange(&mut room, 0);
+    assert_eq!(room.bulk_received, BTreeMap::from([(0, 1), (1, 2)]));
+    room.notice(2);
+    room.notice(3);
+    exchange(&mut room, 1);
+    assert_eq!(room.bulk_received, BTreeMap::from([(0, 2), (1, 3)]));
 }
 
 #[test]
@@ -582,7 +632,7 @@ fn the_room_closes_when_its_host_leaves_and_turns_away_other_versions() {
     assert!(matches!(
         &outputs[..],
         [Output::Send {
-            to: Some(MemberId(2)),
+            to: MemberId(2),
             message: RoomMessage::Control(ControlMessage::WrongVersion { .. }),
         }]
     ));

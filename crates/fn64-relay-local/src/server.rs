@@ -210,7 +210,20 @@ struct RoomState {
     /// Empty when the room code alone admits a guest.
     join_key: String,
     peers: HashMap<u8, PeerHandle>,
+    last_guest_id: u8,
     last_activity: Instant,
+}
+
+impl RoomState {
+    /// Frames already on their way to a peer who left must not reach a
+    /// newcomer, so an ID returns only after all the others had their turn.
+    fn next_guest_id(&self) -> u8 {
+        let last = self.last_guest_id;
+        (last + 1..BROADCAST_PEER)
+            .chain(1..=last)
+            .find(|id| !self.peers.contains_key(id))
+            .expect("a room has fewer peers than IDs")
+    }
 }
 
 struct FailedJoins {
@@ -273,7 +286,7 @@ impl RelayState {
         if failed >= self.config.max_failed_joins {
             return Err(Refusal::new(429, "Too many failed joins"));
         }
-        let max_peers = self.config.max_peers_per_room.clamp(2, 4) as u8;
+        let max_peers = self.config.max_peers_per_room.clamp(2, 4);
         let secret = secret.unwrap_or("");
         let refused = match self.rooms.get(code) {
             None => Refusal::new(404, "Room not found"),
@@ -290,12 +303,10 @@ impl RelayState {
             Some(room) if !room.peers.contains_key(&0) => {
                 return Err(Refusal::new(404, "Room has no active host"));
             }
-            Some(room) => {
-                return (1..max_peers)
-                    .find(|id| !room.peers.contains_key(id))
-                    .map(|id| (code.clone(), id))
-                    .ok_or(Refusal::new(409, "Room is full"));
+            Some(room) if room.peers.len() >= max_peers => {
+                return Err(Refusal::new(409, "Room is full"));
             }
+            Some(room) => return Ok((code.clone(), room.next_guest_id())),
         };
         self.count_failed_join(ip_bucket);
         Err(refused)
@@ -312,6 +323,7 @@ impl RelayState {
             host_secret: random_secret(),
             join_key: if private { random_secret() } else { String::new() },
             peers: HashMap::new(),
+            last_guest_id: 0,
             last_activity: self.clock.now(),
         };
         self.rooms.insert(code.clone(), room);
@@ -590,6 +602,9 @@ fn handle_connection(
         *guard.ip_counts.entry(ip_bucket.clone()).or_insert(0) += 1;
         let room = guard.rooms.get_mut(&room_code).expect("admitted to it");
         room.last_activity = now;
+        if peer_id != 0 {
+            room.last_guest_id = peer_id;
+        }
 
         // Every frame for a peer is queued under this lock, so all peers see
         // joins, departures and data in one order, and a reused peer ID never
