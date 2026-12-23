@@ -94,6 +94,9 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
     })
 }
 
+#[path = "boot_clock.rs"]
+mod boot_clock;
+
 fn derive_cic_boot_context(
     rom: &[u8],
     entry_pc: u32,
@@ -101,7 +104,8 @@ fn derive_cic_boot_context(
 ) -> (BootContext, TvType) {
     let rom_sha256: [u8; 32] = Sha256::digest(rom).into();
     let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[fn64_runtime::IPL3_ROM_START..fn64_runtime::IPL3_ROM_END]).into();
-    let cic_seed: u64 = match fn64_runtime::Ipl3Build::identify(rom) {
+    let build = fn64_runtime::Ipl3Build::identify(rom);
+    let cic_seed: u64 = match build {
         fn64_runtime::Ipl3Build::Cic6103Or7103 => 0x78,
         fn64_runtime::Ipl3Build::Cic6105Or7105 => 0x91,
         fn64_runtime::Ipl3Build::Cic6106Or7106 => 0x85,
@@ -128,7 +132,9 @@ fn derive_cic_boot_context(
     cp0[12] = 0x3400_0000;
     cp0[15] = 0x0000_0b10;
     cp0[16] = 0x7006_e463;
-    cp0[9] = entry_count.map_or(0, u64::from);
+    cp0[9] = u64::from(boot_clock::entry_count(
+        build, rom[..4].try_into().expect("normalized ROM header"), entry_count,
+    ));
     let context = BootContext {
         schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
         producer: "cic-architectural-derived (non-black-box)".to_string(),

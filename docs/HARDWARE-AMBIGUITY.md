@@ -306,9 +306,11 @@ that path.
 
 ## 3. CP0 Count at game entry
 
-- **Decision:** 0. `derive_cic_boot_context` (`tools/corpus-reel/src/boot.rs`)
-  leaves Count unset in the derived boot context. `k10-probe
-  --diag-entry-count TICKS` seeds it for diagnosis only.
+- **Candidate (#959):** use the software estimate in
+  [IPL3 elapsed Count](DESIGN.md#ipl3-elapsed-count) for the five observed
+  builds. Keep zero for unmeasured builds and honor explicit diagnostic
+  overrides. Every replayed build resets Count before RDRAM setup, so
+  pre-IPL3 elapsed time contributes zero even though its duration is unknown.
 - **Alternatives:**
   - A value measured at the IPL3 handoff: one constant per IPL3 variant, since
     each CIC's IPL3 runs different code. Never one value per ROM.
@@ -369,11 +371,9 @@ that path.
   but entry-PC breakpoints never fired, so no value was captured (#413). Then
   seed one documented value per IPL3 variant and rerun the four ROMs and
   controls40 under GuestKernel.
-- **Next:** the nightly arms `census-entry-count-05s` (23,437,500) and
-  `census-entry-count-10s` (46,875,000) run the whole corpus against the
-  default. If the results do not change above the lower bound, the default
-  becomes 23,437,500. That value is derived, not tuned: these carts work on
-  hardware, so Count at their `osContInit` is at least the threshold.
+- **Validation:** timer-threshold probes measure sensitivity only. Freeze
+  independently derived timing before paired replays. Any protected tier
+  loss blocks promotion. Do not calibrate against a target's pass rate.
 
 ## 4. DPC counter rates (CLOCK, BUFBUSY, PIPEBUSY, TMEM)
 

@@ -2574,6 +2574,56 @@ above forbids, and the savestate parser because the path it fed cannot work,
 for the reason stated here. The historical run they produced is preserved in
 `crates/fn64-diff/docs/2026-07-14-first-divergence-report.md`.
 
+#### IPL3 elapsed Count
+
+The shared derived cold boot estimates CP0 Count at cartridge entry in
+`tools/corpus-reel/src/boot_clock.rs`. It changes the initial register only.
+An explicit diagnostic value, including zero, takes precedence. Unrecognized
+images and 7102 retain zero. The model has no title key or controller timer
+input. For LAT 64, PWD 18, PGS 7 and RLS 3 the frozen estimates are
+
+| IPL3 | Mean SP instructions after reset | Checksum instructions | Entry ticks |
+| --- | ---: | ---: | ---: |
+| 6101 | 437102 | 5902803 | 22600869 |
+| 6102/7101 | 437174 | 5902803 | 22602297 |
+| 6103/7103 | 440356 | 5903925 | 22666653 |
+| 6105/7105 | 437373 | 7213741 | 28370606 |
+| 6106/7106 | 441266 | 5903474 | 22684907 |
+
+These are software estimates. A private interpreter counted cold paths
+through each locally observed IPL3 build (measured observations under
+`docs/CLEAN-ROOM.md`). Each writes zero to Count before RDRAM setup.
+Thus the contribution from everything before that write is exactly zero
+regardless of PIF duration. No PIF firmware was used. Divide accumulated
+CPU cycles by two once, rounding down, following ISC ares
+`99a40a48677075c4b6b120ef69c656fe48fbed98`, `ares/n64/cpu/cpu.cpp`
+and `interpreter-scc.cpp` (Count reads and writes).
+
+- SP DMEM executes uncached. Apply fn64's `cpi` KSEG1 fetch cost to
+  each instruction, add integer stalls and charge register reads at
+  the RCP floor. The simplified four-chip calibration replay uses the
+  current ranges in that ares revision's `rdram/rdram.cpp`. Run each
+  low 8–11 and high 14–17 pairing uniformly on all four chips, restarting
+  Python Random(959) for each pair and sampling enabled bits in ascending
+  order. Average each event count over 16 runs and round to nearest.
+  Charge the 5232 mean RDRAM reads at the uncached access cost.
+- Stage 2 enters KSEG0. Count two direct PI header reads, one register
+  read and six stall cycles outside the polling loop. For the transfer
+  from offset 4096, use `RcpPiTiming` with the normalized header domain.
+  Locally observed 6103 and 6106 program four extra bytes beyond 1 MiB.
+  Round the deadline up to a complete warm poll (one register read and
+  one interlock per iteration). This includes the concurrent CPU work.
+- Replay the checksum loop on 262144 synthetic words from a fresh Python
+  Random(959).getrandbits(32) stream, counting delay slots and executed
+  branches. Each word incurs one load interlock. Charge 40 cycles per
+  16-byte line per ares `cpu/dcache.cpp`. 6105 also reads uncached on
+  each iteration. Other builds clear two SP banks in three instructions
+  per word (see [SP exit](HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3)).
+- The model omits small exit sequences, cold stage-2 instruction refills,
+  bus contention and the 6105 RSP tail. SP latency, analog calibration
+  and synthetic branch frequencies remain approximations. No hardware
+  handoff or per-image exact timing is claimed.
+
 ### 1.1 The two lanes: how the game arrives, and what draws it
 
 Two independent switches select a build configuration. They are orthogonal,
