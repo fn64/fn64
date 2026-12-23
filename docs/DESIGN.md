@@ -1028,20 +1028,25 @@ replaced under the bank exits as `ImageChanged` instead of running stale.
 `scripts/install-desktop-app.sh` builds the app and its engine (generator,
 shell library, toolchain path) from one clean revision into
 `<data>/fn64/aot-engine/<revision>`. Builds run two to four at a time as
-subprocesses in their own process groups and publish
-`<data>/fn64/aot-cache/<rom sha256>/fn64-<rom sha256>` with a receipt naming the
-engine revision and the executable's digest. Another revision or a damaged file
-is a miss. Starting a game from the home view kills running builds, and the next
-home view resumes them. A native build is faster, not a 60 fps guarantee. On an
-M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced window at 59.6
-fields/s (33.9 on the dynamic engine before this change), but 9,000 fields that
-reach its attract-mode matches average 17.5 ms and 54.4 fields/s. RSP microcode
-interpretation, dynamic overlays and per-block dispatch split the rest.
-Comparing frames with the dynamic engine needs care when a game's idle thread
-spins on `rand()`: a few cycles of slice skew reseed later attract matches. The
-dynamic engine diverged from itself at the same field when `--diag-entry-count`
-moved the entry Count from 0 to 5000. Native games embed code derived from the
-user's ROM and are tuned to the local CPU: they are private and must not be distributed.
+subprocesses in their own process groups. Each compiles a private copy of the
+ROM bytes that were hashed, and a result is stored only if the ROM digest the
+builder reports matches. Finished games are
+`<data>/fn64/aot-cache/<rom sha256>/fn64-<rom sha256>`
+with a receipt naming the engine revision and the executable's digest. Another
+revision or a damaged file is a miss. A native game never starts itself again:
+if its cache entry turns out to hold another ROM's code, it drops the entry and
+boots dynamically. Starting a game from the home view kills running builds, and
+the next home view resumes them. A native build is faster, not a 60 fps
+guarantee. On an M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced
+window at 59.6 fields/s (33.9 on the dynamic engine before this change), but
+9,000 fields that reach its attract-mode matches average 17.5 ms and 54.4
+fields/s. RSP microcode interpretation, dynamic overlays and per-block dispatch
+split the rest. Comparing frames with the dynamic engine needs care when a
+game's idle thread spins on `rand()`: a few cycles of slice skew reseed later
+attract matches. The dynamic engine diverged from itself at the same field when
+`--diag-entry-count` moved the entry Count from 0 to 5000. Native games embed
+code derived from the user's ROM and are tuned to the local CPU: they are
+private and must not be distributed.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread

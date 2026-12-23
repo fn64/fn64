@@ -204,15 +204,8 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .map_err(|e| format!("measuring shard archive: {e}"))?
             .len();
     }
-    let mut source = render_field_driver(
-        &units,
-        &shards,
-        bank,
-        Sha256::digest(&discovery.rom.bytes).into(),
-        args,
-        revision,
-        dirty,
-    );
+    let rom_digest: [u8; 32] = Sha256::digest(&discovery.rom.bytes).into();
+    let mut source = render_field_driver(&units, &shards, bank, rom_digest, args, revision, dirty);
     let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
     let build =
         |source: &str| link_driver(&temp, source, &compiled.rlibs, &flags.driver, &link.driver);
@@ -259,6 +252,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "schema": BUILD_SCHEMA,
         "status": "built",
         "refusal": null,
+        "rom_sha256": rom_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
         "profile": args.profile.name(),
         "fn64_sha": revision,
         "dirty": dirty,

@@ -43,8 +43,24 @@ pub fn engine_revision() -> Option<&'static str> {
 
 /// SHA-256 (hex) of a ROM's normalized bytes, whatever its byte order on disk.
 pub fn rom_sha256(rom: &Path) -> Result<String, String> {
-    let image = fn64_rom_intake::ingest_rom_file(rom).map_err(|error| error.to_string())?;
-    Ok(hex_digest(&image.bytes))
+    RomImage::read(rom).map(|image| image.sha256)
+}
+
+/// One read of a ROM file. A build digests and compiles these bytes, never the
+/// path again, so replacing the file cannot file one game under another.
+struct RomImage {
+    bytes: Vec<u8>,
+    sha256: String,
+}
+
+impl RomImage {
+    fn read(rom: &Path) -> Result<Self, String> {
+        let image = fn64_rom_intake::ingest_rom_file(rom).map_err(|error| error.to_string())?;
+        Ok(Self {
+            sha256: hex_digest(&image.bytes),
+            bytes: image.bytes,
+        })
+    }
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -105,6 +121,44 @@ impl Cache {
         std::fs::write(&staged, serde_json::to_vec_pretty(&receipt)?)?;
         std::fs::rename(staged, self.receipt(sha))
     }
+
+    /// The native game a process running `current_exe`, with native code for
+    /// `installed`, should become to play `sha`.
+    ///
+    /// Never the running executable: it does not carry `sha`, so starting it
+    /// again would repeat forever. Such an entry is misfiled and is dropped.
+    fn relaunch_target(
+        &self,
+        sha: &str,
+        installed: Option<&str>,
+        current_exe: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if installed == Some(sha) {
+            return None;
+        }
+        let game = self.lookup(sha)?;
+        // An unknown executable could be the game itself.
+        if !same_file(current_exe?, &game) {
+            return Some(game);
+        }
+        eprintln!(
+            "[fn64-shell] native build {} carries code for {}, not this ROM; \
+             discarding it and using the dynamic engine",
+            game.display(),
+            installed.unwrap_or("no ROM")
+        );
+        if let Err(error) = std::fs::remove_file(self.receipt(sha)) {
+            eprintln!("[fn64-shell] cannot discard it: {error}");
+        }
+        None
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// The cached native game for `rom`, or `None` to run it dynamically.
@@ -114,10 +168,11 @@ pub fn native_executable(paths: &ProfilePaths, rom: &Path) -> Option<PathBuf> {
         revision: engine_revision()?.to_owned(),
     };
     let sha = rom_sha256(rom).ok()?;
-    if crate::native_program::covers(&sha) {
-        return None;
-    }
-    cache.lookup(&sha)
+    cache.relaunch_target(
+        &sha,
+        crate::native_program::installed().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
 }
 
 /// Where one ROM stands on its way to native code.
@@ -290,10 +345,11 @@ impl Shared {
     fn build(&self, rom: &Path) -> Result<(), String> {
         let engine = self.engine.as_ref().map_err(Clone::clone)?;
         self.set_phase(rom, Phase::Discovering);
-        let sha = rom_sha256(rom)?;
+        let image = RomImage::read(rom)?;
+        let sha = &image.sha256;
         {
             let mut state = self.state();
-            while state.building.contains(&sha) && !state.closing {
+            while state.building.contains(sha) && !state.closing {
                 state = self
                     .changed
                     .wait(state)
@@ -301,28 +357,31 @@ impl Shared {
             }
             state.building.insert(sha.clone());
         }
-        let result = if self.cache.lookup(&sha).is_some() {
+        let result = if self.cache.lookup(sha).is_some() {
             Ok(())
         } else {
-            self.compile(engine, rom, &sha)
+            self.compile(engine, rom, &image)
         };
-        self.state().building.remove(&sha);
+        self.state().building.remove(sha);
         self.changed.notify_all();
         result
     }
 
-    fn compile(&self, engine: &Engine, rom: &Path, sha: &str) -> Result<(), String> {
+    fn compile(&self, engine: &Engine, rom: &Path, image: &RomImage) -> Result<(), String> {
         let io = |what: &'static str| move |error: std::io::Error| format!("{what}: {error}");
         let scratch = self.cache.root.join("scratch");
         private_dir(&scratch).map_err(io("cannot create the build scratch folder"))?;
+        let sha = &image.sha256;
         let dir = self.cache.dir(sha);
         private_dir(&dir).map_err(io("cannot create the native cache folder"))?;
         let staging = Staging::create(&dir).map_err(io("cannot create a staging folder"))?;
         let out = staging.0.join("game");
+        let staged_rom = staging.0.join("rom.z64");
+        std::fs::write(&staged_rom, &image.bytes).map_err(io("cannot stage the ROM"))?;
         let log = dir.join("build.log");
         let stderr = std::fs::File::create(&log).map_err(io("cannot create the build log"))?;
 
-        let mut command = engine.command(rom, &out, &scratch, self.jobs_per_worker);
+        let mut command = engine.command(&staged_rom, &out, &scratch, self.jobs_per_worker);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -354,7 +413,15 @@ impl Shared {
         self.state().children.remove(&child.id());
         let status = child.wait().map_err(io("lost the native compiler"))?;
         match last {
-            Some(BuildRecord::Built { build_secs }) if status.success() => {
+            Some(BuildRecord::Built {
+                rom_sha256,
+                build_secs,
+            }) if status.success() => {
+                if rom_sha256 != *sha {
+                    return Err(format!(
+                        "the compiler built {rom_sha256}, not this ROM ({sha})"
+                    ));
+                }
                 self.cache
                     .publish(sha, &out, build_secs)
                     .map_err(io("cannot store the native game"))?;
@@ -374,7 +441,7 @@ impl Shared {
 
 #[derive(Debug, PartialEq)]
 enum BuildRecord {
-    Built { build_secs: f64 },
+    Built { rom_sha256: String, build_secs: f64 },
     Refused { reason: String },
     Error,
 }
@@ -393,6 +460,7 @@ impl BuildLine {
             "fn64.aot-probe.stage.v1" => (value["stage"] == "compiling").then_some(Self::Compiling),
             "fn64.aot-probe.build.v1" => Some(Self::Finished(match value["status"].as_str()? {
                 "built" => BuildRecord::Built {
+                    rom_sha256: value["rom_sha256"].as_str()?.to_owned(),
                     build_secs: value["build_secs"].as_f64()?,
                 },
                 "refused" => BuildRecord::Refused {
@@ -610,7 +678,8 @@ mod tests {
     }
 
     impl Bench {
-        /// An engine whose builder is `script`; `$OUT` is the requested output.
+        /// An engine whose builder is `script`; `$ROM` is its input, `$SHA` that
+        /// file's digest and `$OUT` the requested output.
         fn new(script: &str) -> Self {
             let bench = Self {
                 dir: tempfile::tempdir().unwrap(),
@@ -619,8 +688,9 @@ mod tests {
             let builder = bench.engine_dir().join(BUILDER);
             std::fs::create_dir_all(bench.engine_dir()).unwrap();
             let text = format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && OUT=$2; shift; done\n\
-                 B={}\n{script}\n",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n\
+                 [ \"$1\" = --out ] && OUT=$2; [ \"$1\" = --rom ] && ROM=$2; shift; done\n\
+                 SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\nB={}\n{script}\n",
                 bench.dir.path().display()
             );
             std::fs::write(&builder, text).unwrap();
@@ -669,8 +739,7 @@ mod tests {
         }
     }
 
-    const BUILT: &str =
-        r#"echo '{"schema":"fn64.aot-probe.build.v1","status":"built","build_secs":1.5}'"#;
+    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5}""#;
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {
@@ -717,6 +786,77 @@ mod tests {
         until("scan", || next.phase(&rom) == Some(Phase::Ready));
         std::fs::write(&game, "truncated").unwrap();
         assert_eq!(cache.lookup(&sha), None, "a damaged game is a miss");
+    }
+
+    #[test]
+    fn a_rom_replaced_during_its_build_does_not_change_what_is_published() {
+        let bench = Bench::new(&format!(
+            "touch $B/started\nwhile [ ! -e $B/go ]; do sleep 0.01; done\n\
+             SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\necho $SHA > $OUT\n{BUILT}"
+        ));
+        let rom = bench.rom("a.z64", 1);
+        let original = rom_sha256(&rom).unwrap();
+        let manager = bench.manager();
+        manager.enqueue([rom.clone()]);
+        until("builder start", || {
+            bench.dir.path().join("started").exists()
+        });
+        bench.rom("a.z64", 2);
+        let replacement = rom_sha256(&rom).unwrap();
+        std::fs::write(bench.dir.path().join("go"), "").unwrap();
+        until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+
+        let cache = bench.cache(REVISION);
+        let game = cache.lookup(&original).expect("published");
+        assert_eq!(std::fs::read_to_string(game).unwrap().trim(), original);
+        assert_eq!(cache.lookup(&replacement), None);
+    }
+
+    #[test]
+    fn a_build_of_another_rom_is_not_published() {
+        let bench = Bench::new(&format!("echo native > $OUT\nSHA=beef\n{BUILT}"));
+        let rom = bench.rom("a.z64", 1);
+        let manager = bench.manager();
+        manager.enqueue([rom.clone()]);
+        until("failure", || {
+            matches!(manager.phase(&rom), Some(Phase::Failed(_)))
+        });
+        let sha = rom_sha256(&rom).unwrap();
+        assert_eq!(bench.cache(REVISION).lookup(&sha), None);
+    }
+
+    #[test]
+    fn a_misfiled_native_game_is_started_at_most_once() {
+        let bench = Bench::new("");
+        let cache = bench.cache(REVISION);
+        let publish = |sha: &str| {
+            private_dir(&cache.dir(sha)).unwrap();
+            let built = bench.dir.path().join("built");
+            std::fs::write(&built, sha).unwrap();
+            cache.publish(sha, &built, 1.0).unwrap();
+            cache.executable(sha)
+        };
+        let app = bench.dir.path().join("fn64");
+        std::fs::write(&app, "app").unwrap();
+        let (wanted, other) = ("aa", "bb");
+        let game = publish(wanted);
+        let other_game = publish(other);
+
+        let target = |installed, exe| cache.relaunch_target(wanted, installed, exe);
+        assert_eq!(target(None, Some(&app)), Some(game.clone()));
+        assert_eq!(target(Some(other), Some(&other_game)), Some(game.clone()));
+        assert_eq!(target(Some(wanted), Some(&game)), None);
+        assert_eq!(target(Some(other), None), None, "it may be the game itself");
+        assert_eq!(cache.lookup(wanted), Some(game.clone()));
+
+        // The app started `game`, which turns out to carry `other`'s code. It
+        // may have been started through a link.
+        let link = bench.dir.path().join("link");
+        std::os::unix::fs::symlink(&game, &link).unwrap();
+        assert_eq!(target(Some(other), Some(&link)), None);
+        assert_eq!(cache.lookup(wanted), None, "a later build can replace it");
+        assert_eq!(target(None, Some(&app)), None);
+        assert_eq!(cache.lookup(other), Some(other_game));
     }
 
     #[test]

@@ -194,8 +194,8 @@ After argument parsing, `build-aot-probe` writes a
 `fn64.aot-probe.build.v1` JSON record on stdout. Keep stderr separate for
 private diagnostics. Count the `refusal.reason` field only when `status` is
 `refused`. Both a refusal and a tooling `error` exit 1. A successful build
-exits 0 with `status` set to `built`. A missing or malformed record is a
-tooling failure.
+exits 0 with `status` set to `built` and `rom_sha256` set to the digest of the
+normalized ROM it compiled. A missing or malformed record is a tooling failure.
 
 | Refusal reason | Meaning |
 | --- | --- |
