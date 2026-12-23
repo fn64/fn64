@@ -1501,8 +1501,8 @@ the missing requirements.
 
 `fn64_abi::save_state` saves and restores a whole session, and
 `fn64_session::save_states` stores it in four slots per ROM, at
-`<data-dir>/fn64/states/<rom-digest>/slot-<1..4>.fn64state`, plus an 8-entry
-Undo Load ring under `<data-dir>/fn64/states/<rom-digest>/undo/`. The desktop
+`<data-dir>/fn64/states/<rom-digest>/slot-<1..4>.fn64state`, plus the Undo Load
+history under `<data-dir>/fn64/states/<rom-digest>/undo/`. The desktop
 app binds **F5** (save), **F9** (load) and the Couch Drawer's **Saves** tab.
 
 It works because a GuestKernel session is one coroutine that parks in a catalog
@@ -1536,29 +1536,43 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   another format or any damage is a typed error raised before the session
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
-- **Player saves and Undo / Redo Load:** before any load applies, `UndoRing`
-  captures the settled session (inside `restore_session`'s `before_apply` hook,
-  after pending EEPROM writes commit) and stages it atomically onto an 8-entry
-  undo stack (`undo-<seq>.fn64state`, oldest evicted), then runs the existing
-  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak. If
-  safety capture, staging, backup, or restore fails, any staged file is removed
-  and the session, save files, and history remain untouched. `Undo` steps back
-  one entry per press until the oldest, moving the replaced live state onto a
-  bounded 8-entry redo stack (`redo-<seq>.fn64state`) and deleting the restored
+- **Player saves are never lost to Undo and Load.** A loaded state's in-game
+  save (cartridge save and Controller Paks) becomes the active one and stays
+  active after a restart. The in-game save it displaces stays in the history and
+  can be reached with the Undo and Redo buttons, across any mix of Load, Undo,
+  Redo, slot saves and restarts. Only the game itself, by saving in-game, can
+  overwrite an in-game save.
+- **Undo / Redo Load:** before any load applies, `UndoRing` captures the settled
+  session (inside `restore_session`'s `before_apply` hook, after pending EEPROM
+  writes commit), stages it atomically as `undo-<seq>.fn64state`, then runs the
+  existing `.pre-load.bak` backup of the cartridge save and port 1 Controller
+  Pak. If safety capture, staging, backup, or restore fails, any staged file is
+  removed and the session, save files, and history remain untouched. `Undo`
+  steps back one entry per press until the oldest, moving the replaced live
+  state onto the redo stack (`redo-<seq>.fn64state`) and deleting the restored
   undo file only after the restore succeeds and the replaced state is stored;
-  `Redo` steps forward symmetrically. A new `Load` after an `Undo` starts a new
-  branch by clearing redo entries while preserving older undo history. Across a
-  restart, both compatible `undo-*.fn64state` (up to 8) and `redo-*.fn64state`
-  (up to 8) entries persist and the drawer offers Undo and/or Redo at startup
-  when any exist; `UndoRing::open` verifies each file's format version and
-  checksum without inflating RDRAM so newer-version, older-version, or
-  unreadable/damaged files stay untouched on disk and never occupy a slot or
-  evict an intact entry. If the newest undo or redo entry becomes
-  damaged during a session, it is skipped with a player-visible notice and left
-  untouched on disk so older intact entries remain reachable. Duplicate Load,
-  Undo, and Redo requests are ignored while one transition is pending; a slot
-  save clears the banner unless redo entries remain, in which case the banner
-  stays visible so Redo stays reachable.
+  `Redo` steps forward symmetrically. A `Load` after an `Undo` deletes no redo
+  entry: it renames them onto the undo stack just below the state it replaced,
+  the one played last on top. The next `Undo` therefore returns to before the
+  `Load`, and the one after it to the newest undone play.
+- **History size:** each stack always keeps its newest 8 entries. An older entry
+  is deleted only when another intact entry holds the same in-game save, so a
+  stack holds at most 8 entries plus one per distinct displaced in-game save.
+  That second part has no fixed limit: a player who loads often after saving
+  in-game grows the directory by one state file each time, and each start reads
+  every file to verify it. A limit would delete a player's save, so any limit
+  must ask the player first; none is implemented.
+- **History files the app cannot read:** `UndoRing::open` verifies each file's
+  format version and checksum. Newer-version, older-version, and damaged files
+  stay untouched on disk and never occupy a place or evict an intact entry. If
+  an entry becomes damaged during a session, Undo or Redo skips it with a
+  player-visible notice. No later step deletes, renames, or overwrites it. New
+  entries take only numbers that no undo or redo file uses. Names the app does
+  not write (leading zeros, or numbers above `u64::MAX / 2`) are ignored and
+  left on disk.
+- **Drawer:** the drawer offers Undo and/or Redo whenever the matching stack has
+  entries, including at startup and after a slot save. Duplicate Load, Undo, and
+  Redo requests are ignored while one transition is pending.
 - **Drawer cards and live preview:** the Saves tab displays a live `"NOW"`
   preview above the four slot cards (empty, filled, loading, unavailable with
   reason). The preview downscales staged frames on the main thread with a box

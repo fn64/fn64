@@ -371,7 +371,7 @@ mod session {
                         Some(BoardUndoBanner {
                             label: format!("Loaded slot {}", slot.label()),
                             can_undo: !self.undo.is_empty(),
-                            can_redo: false,
+                            can_redo: self.undo.has_redo(),
                             busy: false,
                         }),
                         self.undo.len(),
@@ -507,12 +507,14 @@ mod session {
             match writer.join() {
                 Ok(Ok(())) => {
                     self.board.set_slot(slot, Some(board_slot));
-                    // Clear the banner on save unless a redo entry still needs
-                    // a reachable button.
-                    let banner = self.undo.has_redo().then(|| BoardUndoBanner {
+                    // History may hold the player's only copy of an in-game
+                    // save, so its buttons stay while there is any.
+                    let can_undo = !self.undo.is_empty();
+                    let can_redo = self.undo.has_redo();
+                    let banner = (can_undo || can_redo).then(|| BoardUndoBanner {
                         label: format!("Saved slot {}", slot.label()),
-                        can_undo: !self.undo.is_empty(),
-                        can_redo: true,
+                        can_undo,
+                        can_redo,
                         busy: false,
                     });
                     self.board
@@ -1163,6 +1165,331 @@ mod session {
                 assert!(!reopened.load(StateSlot::One, None));
                 assert!(!reopened.board().snapshot().slots[0].as_ref().expect("slot 1").loadable);
             });
+        }
+
+        type InGameSave = ([u8; 8], u8);
+
+        /// A booted synthetic guest with its save files and history directory.
+        struct Rig {
+            _dir: tempfile::TempDir,
+            tag: u8,
+            slots: StateSlots,
+            save: PathBuf,
+            pak: Rc<ControllerPakFile>,
+        }
+
+        impl Rig {
+            fn new(tag: u8) -> Self {
+                let _ = fn64_abi::teardown_and_reset_session();
+                let dir = tempfile::tempdir().expect("temp dir");
+                let hex = format!("{tag:02x}").repeat(32);
+                let save = dir.path().join("saves").join(format!("{hex}.sav"));
+                std::fs::create_dir_all(save.parent().unwrap()).expect("saves dir");
+                let pak = boot_shell_guest(&save, save.parent().unwrap(), &hex);
+                let slots = StateSlots::new(&dir.path().join("states"), [tag; 32]);
+                Self { _dir: dir, tag, slots, save, pak }
+            }
+
+            fn open(&self) -> SaveStates {
+                SaveStates::new(self.slots.clone(), self.save.clone(), Rc::downgrade(&self.pak))
+            }
+
+            /// Quit and start again: a new guest boots from the save files.
+            fn restart(&mut self, states: SaveStates) -> SaveStates {
+                drop(states);
+                fn64_abi::flush_save().expect("flush at exit");
+                let _ = fn64_abi::teardown_and_reset_session();
+                let saves = self.save.parent().unwrap().to_owned();
+                // Releases the open pak file's lock before the same file opens again.
+                self.pak = Rc::new(
+                    ControllerPakFile::open(&saves.join("parked"), &"ff".repeat(32))
+                        .expect("parked pak")
+                        .0,
+                );
+                self.pak = boot_shell_guest(&self.save, &saves, &format!("{:02x}", self.tag).repeat(32));
+                self.open()
+            }
+
+            /// Save in-game to the cartridge and the Controller Pak.
+            fn save_in_game(&self, (cartridge, pak): InGameSave) {
+                write_eeprom(cartridge);
+                fn64_abi::flush_save().expect("flush in-game save");
+                set_pak_byte(&self.pak, pak);
+                play(3);
+            }
+
+            fn save_on_disk(&self) -> InGameSave {
+                let cartridge = std::fs::read(&self.save).expect("read .sav");
+                let pak = std::fs::read(self.pak.path()).expect("read pak");
+                (cartridge[..8].try_into().unwrap(), pak[1])
+            }
+
+            fn history_files(&self) -> std::collections::BTreeSet<PathBuf> {
+                std::fs::read_dir(self.slots.undo_dir())
+                    .map(|entries| entries.map(|entry| entry.expect("entry").path()).collect())
+                    .unwrap_or_default()
+            }
+
+            fn history_file_save(&self, path: &Path) -> InGameSave {
+                let raw = std::fs::read(path).expect("read history file");
+                let payload =
+                    fn64_session::save_states::decode_file(self.slots.rom_sha256(), &raw)
+                        .expect("intact history file");
+                save_in(&payload)
+            }
+        }
+
+        fn play(steps: usize) {
+            for _ in 0..steps {
+                assert!(fn64_abi::run_one_step());
+            }
+        }
+
+        fn save_in(payload: &[u8]) -> InGameSave {
+            let state = LoadableState::decode(payload).expect("decode state");
+            let cartridge = state.cartridge_save().expect("cartridge save")[..8]
+                .try_into()
+                .unwrap();
+            (cartridge, state.controller_pak_image(0).expect("pak")[1])
+        }
+
+        /// Undo parks the newest in-game save on the redo stack; the next Load
+        /// must not delete it there.
+        fn assert_undo_then_load_keeps_newest_save(tag: u8, restart_between: bool) {
+            const SLOT: InGameSave = (*b"slotAAAA", 1);
+            const BEFORE: InGameSave = (*b"prog1111", 2);
+            const NEWEST: InGameSave = (*b"BESTsave", 3);
+            on_shell_session_thread(move || {
+                let mut rig = Rig::new(tag);
+                let mut states = rig.open();
+                rig.save_in_game(SLOT);
+                states.save(StateSlot::One, None);
+                states.finish();
+                rig.save_in_game(BEFORE);
+                assert!(states.load(StateSlot::One, None));
+                rig.save_in_game(NEWEST);
+                let newest_state = capture_session().expect("newest state");
+                assert!(states.undo_load(None));
+                assert_eq!(rig.save_on_disk(), BEFORE);
+
+                if restart_between {
+                    states = rig.restart(states);
+                }
+                assert!(states.load(StateSlot::One, None));
+                let held: Vec<InGameSave> =
+                    rig.history_files().iter().map(|path| rig.history_file_save(path)).collect();
+                assert!(held.contains(&NEWEST), "no history file holds the newest save: {held:?}");
+                let snap = states.board().snapshot();
+                assert_eq!((snap.undo_depth, snap.redo_depth), (2, 0));
+
+                // The loaded state's in-game save is the active one, also after a restart.
+                states = rig.restart(states);
+                assert_eq!(rig.save_on_disk(), SLOT);
+                assert_eq!(save_in(&capture_session().expect("live after restart")), SLOT);
+
+                // Undo first returns to before the Load, then to the newest save.
+                assert!(states.undo_load(None));
+                assert_eq!(rig.save_on_disk(), BEFORE);
+                assert!(states.undo_load(None));
+                assert_eq!(rig.save_on_disk(), NEWEST);
+                assert_eq!(capture_session().expect("restored"), newest_state);
+            });
+        }
+
+        #[test]
+        fn undo_then_load_keeps_the_newest_ingame_save_reachable() {
+            assert_undo_then_load_keeps_newest_save(0x80, false);
+        }
+
+        #[test]
+        fn undo_then_restart_then_load_keeps_the_newest_ingame_save_reachable() {
+            assert_undo_then_load_keeps_newest_save(0x81, true);
+        }
+
+        /// A slot save must not hide the button that leads to a displaced save.
+        #[test]
+        fn slot_save_after_load_keeps_undo_button_reachable() {
+            on_shell_session_thread(|| {
+                let rig = Rig::new(0x82);
+                let mut states = rig.open();
+                rig.save_in_game((*b"slotAAAA", 1));
+                states.save(StateSlot::One, None);
+                states.finish();
+                rig.save_in_game((*b"BESTsave", 2));
+                assert!(states.load(StateSlot::One, None));
+                states.save(StateSlot::Two, None);
+                states.finish();
+                let banner = states.board().snapshot().undo_banner.expect("banner");
+                assert!(banner.can_undo && !banner.can_redo);
+                assert!(states.undo_load(None));
+                assert_eq!(rig.save_on_disk(), (*b"BESTsave", 2));
+            });
+        }
+
+        /// The history rule restated over plain vectors.
+        #[derive(Default)]
+        struct HistoryModel {
+            undo: Vec<Vec<u8>>,
+            redo: Vec<Vec<u8>>,
+        }
+
+        impl HistoryModel {
+            fn saves(&self) -> std::collections::BTreeSet<InGameSave> {
+                self.undo.iter().chain(&self.redo).map(|state| save_in(state)).collect()
+            }
+
+            fn load(&mut self, live: Vec<u8>) {
+                while let Some(state) = self.redo.pop() {
+                    self.undo.push(state);
+                }
+                self.undo.push(live);
+                Self::trim(&mut self.undo, &self.redo);
+            }
+
+            fn trim(stack: &mut Vec<Vec<u8>>, other: &[Vec<u8>]) {
+                let mut index = 0;
+                while stack.len() - index > 8 {
+                    let save = save_in(&stack[index]);
+                    let copies = stack.iter().chain(other).filter(|state| save_in(state) == save);
+                    if copies.count() > 1 {
+                        stack.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+        }
+
+        /// 12 seeds of 60 steps mixing play, in-game saves, Load, Undo, Redo,
+        /// slot saves and real restarts. Only an in-game save may replace an
+        /// in-game save: every other step keeps each one live or in history.
+        fn assert_random_history_never_loses_an_ingame_save(seeds: std::ops::RangeInclusive<u64>) {
+            use std::collections::{BTreeMap, BTreeSet};
+            on_shell_session_thread(move || {
+                let mut deepest = 0;
+                let mut loads_with_redo = 0;
+                for seed in seeds {
+                    let mut rig = Rig::new(0x60 + seed as u8);
+                    let mut states = rig.open();
+                    let mut model = HistoryModel::default();
+                    let mut slots: [Option<Vec<u8>>; 4] = Default::default();
+                    let mut file_saves: BTreeMap<PathBuf, InGameSave> = BTreeMap::new();
+                    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                    let mut newest = (*b"FIRSTsav", 0);
+                    let mut written = 0u32;
+                    rig.save_in_game(newest);
+                    let mut kept = BTreeSet::from([newest]);
+                    for step in 0..60 {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let slot = ((rng >> 40) % 4) as usize;
+                        let op = match (rng >> 20) % 10 {
+                            0 | 1 => "in-game save",
+                            2 | 3 => "load",
+                            4 | 5 => "undo",
+                            6 => "redo",
+                            7 => "slot save",
+                            _ => "restart",
+                        };
+                        let at = format!("seed {seed} step {step} {op}");
+                        match op {
+                            "in-game save" => {
+                                written += 1;
+                                newest = (
+                                    format!("S{seed:02}N{written:04}").as_bytes().try_into().unwrap(),
+                                    (written % 3) as u8,
+                                );
+                                rig.save_in_game(newest);
+                            }
+                            "load" => {
+                                let live = capture_session().expect("live");
+                                let loaded = states.load(StateSlot::ALL[slot], None);
+                                assert_eq!(loaded, slots[slot].is_some(), "{at}");
+                                if let Some(target) = &slots[slot] {
+                                    loads_with_redo += usize::from(!model.redo.is_empty());
+                                    model.load(live);
+                                    assert_eq!(&capture_session().expect("loaded"), target, "{at}");
+                                }
+                            }
+                            "undo" | "redo" => {
+                                let live = capture_session().expect("live");
+                                let undo = op == "undo";
+                                let done = if undo { states.undo_load(None) } else { states.redo_load(None) };
+                                let (from, to) = if undo {
+                                    (&mut model.undo, &mut model.redo)
+                                } else {
+                                    (&mut model.redo, &mut model.undo)
+                                };
+                                assert_eq!(done, !from.is_empty(), "{at}");
+                                if let Some(target) = from.pop() {
+                                    to.push(live);
+                                    HistoryModel::trim(to, from);
+                                    assert_eq!(capture_session().expect("restored"), target, "{at}");
+                                }
+                            }
+                            "slot save" => {
+                                states.save(StateSlot::ALL[slot], None);
+                                states.finish();
+                                slots[slot] = Some(capture_session().expect("slot state"));
+                            }
+                            _ => states = rig.restart(states),
+                        }
+
+                        let snap = states.board().snapshot();
+                        let depths = (snap.undo_depth, snap.redo_depth);
+                        assert_eq!(depths, (model.undo.len(), model.redo.len()), "{at}");
+                        deepest = deepest.max(depths.0);
+                        let banner = snap.undo_banner.as_ref();
+                        assert_eq!(banner.is_some_and(|b| b.can_undo), depths.0 > 0, "{at}");
+                        assert_eq!(banner.is_some_and(|b| b.can_redo), depths.1 > 0, "{at}");
+
+                        let files = rig.history_files();
+                        assert_eq!(files.len(), depths.0 + depths.1, "{at}: {files:?}");
+                        file_saves.retain(|path, _| files.contains(path));
+                        for path in files {
+                            let save = rig.history_file_save(&path);
+                            file_saves.insert(path, save);
+                        }
+                        let mut now: BTreeSet<InGameSave> = file_saves.values().copied().collect();
+                        assert_eq!(now, model.saves(), "{at}");
+                        now.insert(rig.save_on_disk());
+                        assert!(now.contains(&newest), "{at} lost the newest in-game save");
+                        if op != "in-game save" {
+                            assert!(kept.is_subset(&now), "{at} lost {:?}", kept.difference(&now));
+                        }
+                        kept = now;
+                    }
+
+                    // Every kept save is reachable with the buttons after one more restart.
+                    states = rig.restart(states);
+                    let mut reached = BTreeSet::from([rig.save_on_disk()]);
+                    while states.redo_load(None) {
+                        reached.insert(rig.save_on_disk());
+                    }
+                    while states.undo_load(None) {
+                        reached.insert(rig.save_on_disk());
+                    }
+                    assert!(kept.is_subset(&reached), "seed {seed}: {:?}", kept.difference(&reached));
+                }
+                assert!(loads_with_redo > 0, "no Load ran with undone states");
+                println!("deepest undo {deepest}, loads with undone states {loads_with_redo}");
+            });
+        }
+
+        #[test]
+        fn random_history_seeds_1_to_4_never_lose_an_ingame_save() {
+            assert_random_history_never_loses_an_ingame_save(1..=4);
+        }
+
+        #[test]
+        fn random_history_seeds_5_to_8_never_lose_an_ingame_save() {
+            assert_random_history_never_loses_an_ingame_save(5..=8);
+        }
+
+        #[test]
+        fn random_history_seeds_9_to_12_never_lose_an_ingame_save() {
+            assert_random_history_never_loses_an_ingame_save(9..=12);
         }
     }
 }

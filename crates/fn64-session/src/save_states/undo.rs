@@ -1,25 +1,30 @@
-//! Bounded on-disk Undo / Redo Load history (capacity 8 each, oldest evicted).
+//! On-disk Undo / Redo Load history that never drops an in-game save.
 //!
 //! Safety capture runs inside [`super::restore_session`]'s `before_apply` hook,
 //! strictly after `settle(load_blocker)` and right before the target state
 //! applies.
 //!
-//! - Every `Load` captures the live settled state onto the undo stack (evicting
-//!   the oldest past [`UNDO_RING_CAPACITY`]) and starts a new branch by
-//!   clearing redo entries while preserving older undo history.
+//! - Every `Load` captures the live settled state onto the undo stack. Undone
+//!   states still on the redo stack move below it, the most recently played one
+//!   on top, so `Undo` first returns to before the `Load` and then to them.
 //! - `Undo` steps back through undo history one entry per press, moving the
-//!   replaced live state onto the redo stack (bounded to [`REDO_RING_CAPACITY`]).
+//!   replaced live state onto the redo stack.
 //! - `Redo` steps forward through redo history one entry per press, moving the
 //!   replaced live state back onto the undo stack.
+//! - Each stack keeps its newest [`UNDO_RING_CAPACITY`] / [`REDO_RING_CAPACITY`]
+//!   entries. An older entry is deleted only when another intact entry holds the
+//!   same in-game save (cartridge save and Controller Paks), so a stack grows
+//!   past its capacity by at most one entry per distinct in-game save.
 //! - A restored entry is never deleted from disk until BOTH `state.restore()`
 //!   succeeds AND the replaced live state has been stored atomically on disk.
 //! - A damaged newest entry is skipped (left intact on disk, never silently
 //!   deleted) so older good entries remain reachable, and the caller is told
-//!   how many damaged entries were skipped.
-//! - On restart ([`UndoRing::open`]), both compatible `undo-*.fn64state` and
-//!   `redo-*.fn64state` files survive (up to 8 each, verified by SHA-256 without
-//!   inflating RDRAM so damaged files stay on disk without taking a slot or
-//!   evicting an intact entry).
+//!   how many damaged entries were skipped. No later step deletes, renames or
+//!   overwrites a file that cannot be read.
+//! - On restart ([`UndoRing::open`]), compatible `undo-*.fn64state` and
+//!   `redo-*.fn64state` files survive under the same rule, verified by SHA-256
+//!   so damaged files stay on disk without taking a slot or evicting an intact
+//!   entry.
 
 use super::meta::{
     decode_file_with_meta, encode_file_with_meta, now_unix_ms, verify_file_integrity_and_meta,
@@ -29,17 +34,22 @@ use super::{
     restore_session, write_atomically, LoadableState, SaveStateError, StateFileError,
     MAX_FILE_BYTES,
 };
+use fn64_runtime::multiplayer::CONTROLLER_PORT_COUNT;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// Maximum safety snapshots kept in the undo stack; pushing a ninth evicts the
-/// oldest entry from memory and disk.
+/// Newest safety snapshots always kept in the undo stack. Older ones stay only
+/// while no other entry holds their in-game save.
 pub const UNDO_RING_CAPACITY: usize = 8;
 
-/// Maximum undone snapshots kept in the redo stack; pushing a ninth evicts the
-/// oldest redo entry from memory and disk.
+/// Newest undone snapshots always kept in the redo stack, under the same rule.
 pub const REDO_RING_CAPACITY: usize = 8;
+
+/// Highest sequence number the app writes. A larger one in a file name is not
+/// ours, and leaves no room to number the entries after it.
+const MAX_SEQ: u64 = u64::MAX / 2;
 
 /// Metadata for one safety snapshot stored in [`UndoRing`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +118,63 @@ enum StackKind {
     Redo,
 }
 
+impl StackKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Undo => "undo-",
+            Self::Redo => "redo-",
+        }
+    }
+
+    const fn capacity(self) -> usize {
+        match self {
+            Self::Undo => UNDO_RING_CAPACITY,
+            Self::Redo => REDO_RING_CAPACITY,
+        }
+    }
+}
+
+/// What a history entry would bring back of the player's in-game saves.
+/// Reading it inflates the whole session, so it happens only once a stack is
+/// over capacity, and once per entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InGameSave {
+    Unread,
+    /// The file cannot be read back; nothing may treat it as redundant.
+    Unknown,
+    /// The state carries no cartridge save and no Controller Pak.
+    Nothing,
+    Digest([u8; 32]),
+}
+
+impl InGameSave {
+    fn of(state: &LoadableState) -> Self {
+        let images = std::iter::once(state.cartridge_save())
+            .chain((0..CONTROLLER_PORT_COUNT).map(|port| state.controller_pak_image(port)));
+        let mut hasher = Sha256::new();
+        let mut any = false;
+        for image in images {
+            any |= image.is_some();
+            hasher.update([u8::from(image.is_some())]);
+            hasher.update((image.map_or(0, <[u8]>::len) as u64).to_le_bytes());
+            hasher.update(image.unwrap_or_default());
+        }
+        if any { Self::Digest(hasher.finalize().into()) } else { Self::Nothing }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    entry: UndoEntry,
+    in_game_save: InGameSave,
+}
+
+impl HistoryEntry {
+    fn new(entry: UndoEntry) -> Self {
+        Self { entry, in_game_save: InGameSave::Unread }
+    }
+}
+
 /// An uncommitted history file written atomically before `state.restore()`. If
 /// anything fails before commit, [`Self::cleanup`] removes it so neither stack
 /// nor the directory leaks stray files.
@@ -115,6 +182,9 @@ struct StagedEntry {
     kind: StackKind,
     entry: UndoEntry,
     path: PathBuf,
+    /// First of the free numbers reserved below `entry.seq`, one for each redo
+    /// entry a `Load` moves under it.
+    first_reserved_seq: u64,
 }
 
 impl StagedEntry {
@@ -123,14 +193,14 @@ impl StagedEntry {
     }
 }
 
-/// Bounded Undo + Redo history for one ROM, persisted atomically under
+/// Undo + Redo history for one ROM, persisted atomically under
 /// `<states>/<rom-digest>/undo/{undo,redo}-<seq>.fn64state`.
 #[derive(Clone, Debug)]
 pub struct UndoRing {
     directory: PathBuf,
     rom_sha256: [u8; 32],
-    undo_entries: VecDeque<UndoEntry>,
-    redo_entries: VecDeque<UndoEntry>,
+    undo_entries: VecDeque<HistoryEntry>,
+    redo_entries: VecDeque<HistoryEntry>,
     next_seq: u64,
 }
 
@@ -147,60 +217,44 @@ impl UndoRing {
         }
     }
 
-    /// Open an existing undo directory (if present), keeping the newest
-    /// [`UNDO_RING_CAPACITY`] intact compatible undo entries and the newest
-    /// [`REDO_RING_CAPACITY`] intact compatible redo entries (oldest excess
-    /// evicted). Newer-version, older-version, damaged, or otherwise
-    /// unreadable files are left untouched on disk, excluded from the 8-slot
-    /// caps so they never evict intact entries, and skipped by `next_seq`.
+    /// Open an existing undo directory (if present), keeping every intact
+    /// compatible entry except those past capacity whose in-game save another
+    /// entry holds. Newer-version, older-version, damaged, or otherwise
+    /// unreadable files are left untouched on disk, never count against a
+    /// capacity, and are skipped by `next_seq`. So are files whose name the app
+    /// does not write (leading zeros, numbers above [`MAX_SEQ`]).
     pub fn open(directory: PathBuf, rom_sha256: [u8; 32]) -> Self {
-        let mut found_undo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
-        let mut found_redo: Vec<(u64, PathBuf, SlotMeta)> = Vec::new();
+        let mut found_undo: Vec<UndoEntry> = Vec::new();
+        let mut found_redo: Vec<UndoEntry> = Vec::new();
         let mut max_seen_seq = 0u64;
         if let Ok(read_dir) = std::fs::read_dir(&directory) {
             for item in read_dir.flatten() {
                 let path = item.path();
-                if let Some(seq) = parse_seq(&path, "redo-") {
-                    max_seen_seq = max_seen_seq.max(seq);
-                    if let Ok(meta) = verify_file_integrity_and_meta(rom_sha256, &path) {
-                        found_redo.push((seq, path, meta));
-                    }
-                    continue;
-                }
-                let Some(seq) = parse_seq(&path, "undo-") else {
+                let (seq, found) = if let Some(seq) = parse_seq(&path, StackKind::Undo) {
+                    (seq, &mut found_undo)
+                } else if let Some(seq) = parse_seq(&path, StackKind::Redo) {
+                    (seq, &mut found_redo)
+                } else {
                     continue;
                 };
                 max_seen_seq = max_seen_seq.max(seq);
                 if let Ok(meta) = verify_file_integrity_and_meta(rom_sha256, &path) {
-                    found_undo.push((seq, path, meta));
+                    found.push(UndoEntry { seq, meta });
                 }
             }
         }
-        found_undo.sort_by_key(|(seq, _, _)| *seq);
-        while found_undo.len() > UNDO_RING_CAPACITY {
-            let (_, oldest, _) = found_undo.remove(0);
-            let _ = std::fs::remove_file(oldest);
-        }
-        found_redo.sort_by_key(|(seq, _, _)| *seq);
-        while found_redo.len() > REDO_RING_CAPACITY {
-            let (_, oldest, _) = found_redo.remove(0);
-            let _ = std::fs::remove_file(oldest);
-        }
-        let undo_entries = found_undo
-            .into_iter()
-            .map(|(seq, _, meta)| UndoEntry { seq, meta })
-            .collect();
-        let redo_entries = found_redo
-            .into_iter()
-            .map(|(seq, _, meta)| UndoEntry { seq, meta })
-            .collect();
-        Self {
+        found_undo.sort_by_key(|entry| entry.seq);
+        found_redo.sort_by_key(|entry| entry.seq);
+        let mut ring = Self {
             directory,
             rom_sha256,
-            undo_entries,
-            redo_entries,
-            next_seq: max_seen_seq.saturating_add(1).max(1),
-        }
+            undo_entries: found_undo.into_iter().map(HistoryEntry::new).collect(),
+            redo_entries: found_redo.into_iter().map(HistoryEntry::new).collect(),
+            next_seq: max_seen_seq + 1,
+        };
+        ring.trim(StackKind::Undo);
+        ring.trim(StackKind::Redo);
+        ring
     }
 
     pub fn directory(&self) -> &Path {
@@ -208,17 +262,28 @@ impl UndoRing {
     }
 
     pub fn path_for(&self, seq: u64) -> PathBuf {
-        self.directory.join(format!("undo-{seq}.fn64state"))
+        self.path_for_kind(StackKind::Undo, seq)
     }
 
     pub fn redo_path_for(&self, seq: u64) -> PathBuf {
-        self.directory.join(format!("redo-{seq}.fn64state"))
+        self.path_for_kind(StackKind::Redo, seq)
     }
 
     fn path_for_kind(&self, kind: StackKind, seq: u64) -> PathBuf {
+        self.directory.join(format!("{}{seq}.fn64state", kind.prefix()))
+    }
+
+    fn stack(&self, kind: StackKind) -> &VecDeque<HistoryEntry> {
         match kind {
-            StackKind::Undo => self.path_for(seq),
-            StackKind::Redo => self.redo_path_for(seq),
+            StackKind::Undo => &self.undo_entries,
+            StackKind::Redo => &self.redo_entries,
+        }
+    }
+
+    fn stack_mut(&mut self, kind: StackKind) -> &mut VecDeque<HistoryEntry> {
+        match kind {
+            StackKind::Undo => &mut self.undo_entries,
+            StackKind::Redo => &mut self.redo_entries,
         }
     }
 
@@ -239,27 +304,27 @@ impl UndoRing {
     }
 
     pub fn newest(&self) -> Option<&UndoEntry> {
-        self.undo_entries.back()
+        self.undo_entries.back().map(|held| &held.entry)
     }
 
     pub fn oldest(&self) -> Option<&UndoEntry> {
-        self.undo_entries.front()
+        self.undo_entries.front().map(|held| &held.entry)
     }
 
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &UndoEntry> {
-        self.undo_entries.iter()
+        self.undo_entries.iter().map(|held| &held.entry)
     }
 
     pub fn redo_entries(&self) -> impl DoubleEndedIterator<Item = &UndoEntry> {
-        self.redo_entries.iter()
+        self.redo_entries.iter().map(|held| &held.entry)
     }
 
-    /// Push a safety snapshot directly onto the undo stack, evicting the
-    /// oldest entry past [`UNDO_RING_CAPACITY`] and clearing redo entries.
+    /// Push a safety snapshot directly onto the undo stack, as a `Load` does.
     pub fn push(&mut self, meta: SlotMeta, payload: &[u8]) -> Result<UndoEntry, StateFileError> {
         let staged = self.stage_write(StackKind::Undo, meta, payload)?;
+        let entry = staged.entry.clone();
         self.commit_load(staged);
-        Ok(self.undo_entries.back().expect("just pushed").clone())
+        Ok(entry)
     }
 
     /// Read and decode the newest *intact* entry in the undo stack, skipping
@@ -269,7 +334,7 @@ impl UndoRing {
             return Err(StateFileError::Empty);
         }
         let mut last_err = StateFileError::Empty;
-        for entry in self.undo_entries.iter().rev() {
+        for entry in self.entries().rev() {
             match self.read_seq(entry.seq) {
                 Ok(payload) => return Ok((entry.clone(), payload)),
                 Err(error) => last_err = error,
@@ -303,8 +368,8 @@ impl UndoRing {
     }
 
     /// Load `target` after safety-capturing the current settled session onto
-    /// the undo stack. On success, drops any pending redo branch while keeping
-    /// older undo history.
+    /// the undo stack. On success, undone states still on the redo stack move
+    /// onto the undo stack below it.
     pub fn load_with_undo<E>(
         &mut self,
         target: LoadableState,
@@ -415,10 +480,7 @@ impl UndoRing {
             StackKind::Undo => StackKind::Redo,
             StackKind::Redo => StackKind::Undo,
         };
-        let stack_len = match source {
-            StackKind::Undo => self.undo_entries.len(),
-            StackKind::Redo => self.redo_entries.len(),
-        };
+        let stack_len = self.stack(source).len();
         if stack_len == 0 {
             return Err(match source {
                 StackKind::Undo => UndoLoadError::Empty,
@@ -431,14 +493,7 @@ impl UndoRing {
         let mut chosen: Option<(usize, LoadableState)> = None;
 
         for idx in (0..stack_len).rev() {
-            let seq = match source {
-                StackKind::Undo => self.undo_entries[idx].seq,
-                StackKind::Redo => self.redo_entries[idx].seq,
-            };
-            let path = self.path_for_kind(source, seq);
-            match self.read_path(&path).and_then(|bytes| {
-                LoadableState::decode(&bytes).map_err(|_| StateFileError::Damaged)
-            }) {
+            match self.read_state(source, self.stack(source)[idx].entry.seq) {
                 Ok(state) => {
                     chosen = Some((idx, state));
                     break;
@@ -472,33 +527,15 @@ impl UndoRing {
         // 1. Detach skipped damaged entries from memory ONLY (leave files on disk).
         // 2. Pop the restored good entry and delete its file now that the
         //    restored state is live and the replaced state is stored.
-        let (source_stack, dest_stack, dest_cap) = match source {
-            StackKind::Undo => (&mut self.undo_entries, &mut self.redo_entries, REDO_RING_CAPACITY),
-            StackKind::Redo => (&mut self.redo_entries, &mut self.undo_entries, UNDO_RING_CAPACITY),
-        };
-        for _ in 0..skipped_damaged {
-            source_stack.pop_back();
-        }
-        debug_assert_eq!(source_stack.len(), good_idx + 1);
+        let source_stack = self.stack_mut(source);
+        source_stack.truncate(good_idx + 1);
         let restored = source_stack.pop_back().expect("good_idx was valid");
-        let restored_path = match source {
-            StackKind::Undo => self.directory.join(format!("undo-{}.fn64state", restored.seq)),
-            StackKind::Redo => self.directory.join(format!("redo-{}.fn64state", restored.seq)),
-        };
-        let _ = std::fs::remove_file(restored_path);
+        let _ = std::fs::remove_file(self.path_for_kind(source, restored.entry.seq));
 
-        // 3. Push the replaced live state onto `dest`, evicting oldest past cap.
-        self.next_seq = self.next_seq.max(staged.entry.seq.saturating_add(1));
-        dest_stack.push_back(staged.entry);
-        while dest_stack.len() > dest_cap {
-            if let Some(oldest) = dest_stack.pop_front() {
-                let oldest_path = match dest {
-                    StackKind::Undo => self.directory.join(format!("undo-{}.fn64state", oldest.seq)),
-                    StackKind::Redo => self.directory.join(format!("redo-{}.fn64state", oldest.seq)),
-                };
-                let _ = std::fs::remove_file(oldest_path);
-            }
-        }
+        // 3. Push the replaced live state onto `dest`.
+        self.next_seq = staged.entry.seq + 1;
+        self.stack_mut(dest).push_back(HistoryEntry::new(staged.entry));
+        self.trim(dest);
 
         Ok(UndoOutcome { stored, skipped_damaged })
     }
@@ -548,32 +585,128 @@ impl UndoRing {
         meta: SlotMeta,
         payload: &[u8],
     ) -> Result<StagedEntry, StateFileError> {
-        let seq = self.next_seq;
+        let moved_below = match kind {
+            StackKind::Undo => self.redo_entries.len() as u64,
+            StackKind::Redo => 0,
+        };
+        let first_reserved_seq = self.free_seqs(moved_below + 1)?;
+        let seq = first_reserved_seq + moved_below;
         let path = self.path_for_kind(kind, seq);
         let bytes = encode_file_with_meta(self.rom_sha256, &meta, payload);
         write_atomically(&path, &bytes)?;
-        Ok(StagedEntry { kind, entry: UndoEntry { seq, meta }, path })
+        Ok(StagedEntry { kind, entry: UndoEntry { seq, meta }, path, first_reserved_seq })
+    }
+
+    /// First of `count` consecutive numbers at or above `next_seq` that no undo
+    /// or redo file uses, so a write or rename never lands on an existing file.
+    fn free_seqs(&self, count: u64) -> Result<u64, StateFileError> {
+        let taken = |seq: u64| {
+            [StackKind::Undo, StackKind::Redo]
+                .into_iter()
+                .any(|kind| self.path_for_kind(kind, seq).symlink_metadata().is_ok())
+        };
+        let mut first = self.next_seq;
+        while let Some(last) = first.checked_add(count - 1).filter(|last| *last <= MAX_SEQ) {
+            match (first..=last).rev().find(|seq| taken(*seq)) {
+                Some(used) => first = used + 1,
+                None => return Ok(first),
+            }
+        }
+        Err(io::Error::other("no undo history number is left").into())
     }
 
     fn commit_load(&mut self, staged: StagedEntry) {
         debug_assert_eq!(staged.kind, StackKind::Undo);
-        self.next_seq = self.next_seq.max(staged.entry.seq.saturating_add(1));
-        self.undo_entries.push_back(staged.entry);
-        while self.undo_entries.len() > UNDO_RING_CAPACITY {
-            if let Some(oldest) = self.undo_entries.pop_front() {
-                let _ = std::fs::remove_file(self.path_for(oldest.seq));
+        // Redo entries hold play the player undid, possibly the newest in-game
+        // save. Popping from the top puts the state played last just below the
+        // new entry. A process stop between renames leaves every file in place
+        // under one of its two names.
+        let mut seq = staged.first_reserved_seq;
+        let mut not_moved = VecDeque::new();
+        while let Some(mut undone) = self.redo_entries.pop_back() {
+            let from = self.redo_path_for(undone.entry.seq);
+            if verify_file_integrity_and_meta(self.rom_sha256, &from).is_err() {
+                continue;
+            }
+            if std::fs::rename(&from, self.path_for(seq)).is_err() {
+                not_moved.push_front(undone);
+                continue;
+            }
+            undone.entry.seq = seq;
+            self.undo_entries.push_back(undone);
+            seq += 1;
+        }
+        self.redo_entries = not_moved;
+        self.next_seq = staged.entry.seq + 1;
+        self.undo_entries.push_back(HistoryEntry::new(staged.entry));
+        self.trim(StackKind::Undo);
+    }
+
+    fn read_state(&self, kind: StackKind, seq: u64) -> Result<LoadableState, StateFileError> {
+        let payload = self.read_path(&self.path_for_kind(kind, seq))?;
+        LoadableState::decode(&payload).map_err(|_| StateFileError::Damaged)
+    }
+
+    /// Delete entries past `kind`'s capacity, oldest first, except those whose
+    /// in-game save no other intact entry holds.
+    fn trim(&mut self, kind: StackKind) {
+        let mut idx = 0;
+        while self.stack(kind).len() - idx > kind.capacity() {
+            if !self.is_redundant(kind, idx) {
+                idx += 1;
+                continue;
+            }
+            if let Some(redundant) = self.stack_mut(kind).remove(idx) {
+                let _ = std::fs::remove_file(self.path_for_kind(kind, redundant.entry.seq));
             }
         }
-        // A new load after Undo starts a new branch: drop only redo entries,
-        // keeping older undo history intact.
-        while let Some(redo) = self.redo_entries.pop_front() {
-            let _ = std::fs::remove_file(self.redo_path_for(redo.seq));
+    }
+
+    fn is_redundant(&mut self, kind: StackKind, idx: usize) -> bool {
+        let save = self.in_game_save(kind, idx);
+        if matches!(save, InGameSave::Unread | InGameSave::Unknown) || !self.is_intact(kind, idx) {
+            return false;
         }
+        if save == InGameSave::Nothing {
+            return true;
+        }
+        for other_kind in [StackKind::Undo, StackKind::Redo] {
+            for other in (0..self.stack(other_kind).len()).rev() {
+                if (other_kind, other) != (kind, idx)
+                    && self.in_game_save(other_kind, other) == save
+                    && self.is_intact(other_kind, other)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the file is still readable now, whatever was cached earlier.
+    fn is_intact(&self, kind: StackKind, idx: usize) -> bool {
+        let path = self.path_for_kind(kind, self.stack(kind)[idx].entry.seq);
+        verify_file_integrity_and_meta(self.rom_sha256, &path).is_ok()
+    }
+
+    fn in_game_save(&mut self, kind: StackKind, idx: usize) -> InGameSave {
+        let held = &self.stack(kind)[idx];
+        if held.in_game_save != InGameSave::Unread {
+            return held.in_game_save;
+        }
+        let save = self
+            .read_state(kind, held.entry.seq)
+            .map_or(InGameSave::Unknown, |state| InGameSave::of(&state));
+        self.stack_mut(kind)[idx].in_game_save = save;
+        save
     }
 }
 
-fn parse_seq(path: &Path, prefix: &str) -> Option<u64> {
+/// The sequence number in a name exactly as [`UndoRing::path_for_kind`] writes
+/// it. Any other spelling would name a different file when read back.
+fn parse_seq(path: &Path, kind: StackKind) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
-    let middle = name.strip_prefix(prefix)?.strip_suffix(".fn64state")?;
-    middle.parse::<u64>().ok()
+    let digits = name.strip_prefix(kind.prefix())?.strip_suffix(".fn64state")?;
+    let seq = digits.parse::<u64>().ok()?;
+    (seq <= MAX_SEQ && seq.to_string() == digits).then_some(seq)
 }

@@ -533,20 +533,52 @@ fn load_then_undo_and_undo_of_undo_restore_exact_state_and_save_bytes() {
     });
 }
 
+fn boot_with_eeprom() {
+    boot_to_save_point();
+    fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::Eeprom4k,
+    )));
+}
+
+/// A state one field further on, holding `save` as its in-game save.
+fn next_state_with_save(save: [u8; 8]) -> Vec<u8> {
+    write_eeprom_block(save);
+    run_field();
+    capture_session().expect("capture")
+}
+
+/// `count` different states that all hold the same in-game save.
+fn states_with_one_save(count: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|_| next_state_with_save(*b"sameSAVE")).collect()
+}
+
+fn damage(path: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).expect("read file to damage");
+    *bytes.last_mut().expect("file has bytes") ^= 1;
+    std::fs::write(path, &bytes).expect("damage file");
+    bytes
+}
+
 #[test]
 fn undo_ring_evicts_oldest_at_capacity() {
+    on_session_thread(undo_ring_evicts_oldest_at_capacity_body);
+}
+
+fn undo_ring_evicts_oldest_at_capacity_body() {
+    boot_with_eeprom();
+    let states = states_with_one_save(UNDO_RING_CAPACITY + 3);
     let root = tempfile::tempdir().expect("temp dir");
     let dir = root.path().join("undo");
     let mut ring = UndoRing::new(dir.clone(), ROM);
 
     for seq in 1..=(UNDO_RING_CAPACITY as u64 + 3) {
-        let payload = format!("state-{seq}").into_bytes();
+        let payload = &states[seq as usize - 1];
         let meta = SlotMeta {
             saved_at_unix_ms: Some(1_700_000_000_000 + seq * 1_000),
             play_time_secs: Some(seq * 10),
             thumbnail: None,
         };
-        ring.push(meta, &payload).expect("push");
+        ring.push(meta, payload).expect("push");
     }
 
     assert_eq!(ring.len(), UNDO_RING_CAPACITY);
@@ -556,17 +588,14 @@ fn undo_ring_evicts_oldest_at_capacity() {
         assert!(!ring.path_for(evicted).exists(), "evicted undo-{evicted} must be deleted");
     }
     for kept in 4..=11u64 {
-        assert_eq!(
-            ring.read_seq(kept).expect("kept entry"),
-            format!("state-{kept}").into_bytes()
-        );
+        assert_eq!(ring.read_seq(kept).expect("kept entry"), states[kept as usize - 1]);
     }
 
     // Drop 10 compatible redo files in the same directory plus 1 damaged redo
     // file; reopening on restart must keep all 8 undo entries and the newest 8
     // intact redo entries without letting the damaged file evict a good one.
     for seq in 20..30u64 {
-        let bytes = encode_file_with_meta(ROM, &SlotMeta::default(), format!("redo-{seq}").as_bytes());
+        let bytes = encode_file_with_meta(ROM, &SlotMeta::default(), &states[seq as usize - 20]);
         write_atomically(&ring.redo_path_for(seq), &bytes).expect("write redo");
     }
     let damaged_redo = ring.redo_path_for(99);
@@ -764,22 +793,24 @@ fn load_slot_one_then_two_same_slot_twice_and_new_branch_after_undo() {
         assert_eq!((ring.len(), ring.redo_len()), (0, 2));
         assert!(matches!(ring.undo_load(SlotMeta::default(), ok), Err(UndoLoadError::Empty)));
 
-        // Redo #1 -> slot 1, then new Load (slot 2) starts a new branch:
-        // drops remaining redo entry while keeping older undo entry [P]!
+        // Redo #1 -> slot 1, then a new Load (slot 2) moves the remaining redo
+        // entry (slot 2) onto the undo stack, above the older entry [P].
         ring.redo_load(SlotMeta::default(), ok).expect("redo 1");
         assert_eq!(capture_session().expect("after redo 1"), slot_one);
         assert_eq!((ring.len(), ring.redo_len()), (1, 1));
-        let doomed_redo = ring.redo_entries().next_back().expect("redo").seq;
+        let undone = ring.redo_entries().next_back().expect("redo").seq;
 
         ring.load_with_undo(decode(&slot_two), SlotMeta::default(), ok).expect("branch load");
-        assert_eq!(ring.redo_len(), 0, "new load after undo clears redo");
-        assert!(!ring.redo_path_for(doomed_redo).exists(), "dropped redo file deleted");
-        assert_eq!(ring.len(), 2, "older history [P, slot_one] preserved");
+        assert_eq!(ring.redo_len(), 0, "new load after undo leaves nothing to redo");
+        assert!(!ring.redo_path_for(undone).exists(), "undone state moved, not copied");
+        assert_eq!(ring.len(), 3, "history is [P, slot_two, slot_one]");
 
-        // Two Undos still reach P!
+        // Undo returns to before the Load, then to the undone state, then to P.
         ring.undo_load(SlotMeta::default(), ok).expect("branch undo 1");
         assert_eq!(capture_session().expect("slot 1"), slot_one);
         ring.undo_load(SlotMeta::default(), ok).expect("branch undo 2");
+        assert_eq!(capture_session().expect("slot 2"), slot_two);
+        ring.undo_load(SlotMeta::default(), ok).expect("branch undo 3");
         assert_eq!(capture_session().expect("back to P"), progress);
         assert_eq!(read_sav(), SAVE_P);
 
@@ -803,9 +834,7 @@ fn redo_stack_is_bounded_to_capacity() {
         let s = capture_session().expect("s");
         let decode = || LoadableState::decode(&s).expect("decode");
 
-        // Fill undo to 8, undo 6 (redo=6), then push 4 more loads? No: a load
-        // clears redo, so to test redo eviction at REDO_RING_CAPACITY (8) we
-        // verify 8 consecutive undos stay bounded at 8 (cannot exceed cap).
+        // A load empties the redo stack, so only consecutive undos fill it.
         for _ in 0..(UNDO_RING_CAPACITY + 2) {
             ring.load_with_undo(decode(), SlotMeta::default(), ok).expect("load");
         }
@@ -942,20 +971,25 @@ fn damaged_undo_file_does_not_evict_oldest_good_entry_on_reopen() {
 
 #[test]
 fn different_version_and_unreadable_undo_redo_files_survive_reopen_byte_identical() {
+    on_session_thread(different_version_and_unreadable_files_survive_reopen_body);
+}
+
+fn different_version_and_unreadable_files_survive_reopen_body() {
+    boot_with_eeprom();
+    let states = states_with_one_save(UNDO_RING_CAPACITY + REDO_RING_CAPACITY + 1);
+    let (good_undo, rest) = states.split_at(UNDO_RING_CAPACITY);
+    let (good_redo, after_reopen) = rest.split_at(REDO_RING_CAPACITY);
     let root = tempfile::tempdir().expect("temp dir");
     let dir = root.path().join("undo");
     let mut ring = UndoRing::new(dir.clone(), ROM);
 
     // Fill both undo and redo stacks to capacity (8 intact current-version files each).
     for seq in 1..=(UNDO_RING_CAPACITY as u64) {
-        ring.push(SlotMeta::default(), format!("good-undo-{seq}").as_bytes()).expect("push undo");
+        ring.push(SlotMeta::default(), &good_undo[seq as usize - 1]).expect("push undo");
     }
     for seq in 1..=(REDO_RING_CAPACITY as u64) {
-        let bytes = encode_file_with_meta(
-            ROM,
-            &SlotMeta::default(),
-            format!("good-redo-{seq}").as_bytes(),
-        );
+        let bytes =
+            encode_file_with_meta(ROM, &SlotMeta::default(), &good_redo[seq as usize - 1]);
         write_atomically(&ring.redo_path_for(seq), &bytes).expect("write redo");
     }
 
@@ -992,11 +1026,11 @@ fn different_version_and_unreadable_undo_redo_files_survive_reopen_byte_identica
     for seq in 1..=8u64 {
         assert_eq!(
             reopened.read_seq(seq).expect("read intact undo"),
-            format!("good-undo-{seq}").into_bytes()
+            good_undo[seq as usize - 1]
         );
         assert_eq!(
             reopened.read_redo_seq(seq).expect("read intact redo"),
-            format!("good-redo-{seq}").into_bytes()
+            good_redo[seq as usize - 1]
         );
     }
     for (path, expected) in &preserved {
@@ -1008,11 +1042,15 @@ fn different_version_and_unreadable_undo_redo_files_survive_reopen_byte_identica
         );
     }
 
-    // A subsequent load advances next_seq past the skipped files and clears
-    // only readable redo entries, leaving every preserved file byte-identical.
-    let pushed = reopened.push(SlotMeta::default(), b"after-reopen").expect("push after reopen");
-    assert_eq!(pushed.seq, 12);
-    assert_eq!(reopened.len(), UNDO_RING_CAPACITY);
+    // A subsequent load numbers past the skipped files (first free: 12), moves
+    // only the 8 readable redo entries below itself, and leaves every preserved
+    // file byte-identical.
+    let pushed = reopened.push(SlotMeta::default(), &after_reopen[0]).expect("push after reopen");
+    assert_eq!(pushed.seq, 12 + REDO_RING_CAPACITY as u64);
+    assert_eq!(
+        reopened.entries().map(|e| e.seq).collect::<Vec<_>>(),
+        (13..=20).collect::<Vec<_>>()
+    );
     assert_eq!(reopened.redo_len(), 0);
     for (path, expected) in &preserved {
         assert_eq!(
@@ -1032,4 +1070,204 @@ fn different_version_and_unreadable_undo_redo_files_survive_reopen_byte_identica
             *expected
         );
     }
+}
+
+/// Capacity bounds redundant entries only: each distinct in-game save stays,
+/// in memory and across a restart, however many loads follow.
+#[test]
+fn entries_past_capacity_stay_while_they_hold_the_only_copy_of_an_ingame_save() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("undo");
+        let mut ring = UndoRing::new(dir.clone(), ROM);
+        boot_with_eeprom();
+        let saves: Vec<[u8; 8]> = (0..UNDO_RING_CAPACITY as u8 + 4).map(|n| [n + 1; 8]).collect();
+        let unique: Vec<Vec<u8>> = saves.iter().map(|save| next_state_with_save(*save)).collect();
+        for state in &unique {
+            ring.push(SlotMeta::default(), state).expect("push unique");
+        }
+        assert_eq!(ring.len(), unique.len(), "every entry holds the only copy of its save");
+
+        // More loads without a new in-game save: the unique ones stay, and of
+        // the redundant ones only the newest 8.
+        for state in states_with_one_save(UNDO_RING_CAPACITY + 5) {
+            ring.push(SlotMeta::default(), &state).expect("push redundant");
+        }
+        let check = |ring: &UndoRing| {
+            assert_eq!(ring.len(), unique.len() + UNDO_RING_CAPACITY);
+            for (entry, state) in ring.entries().zip(&unique) {
+                assert_eq!(&ring.read_seq(entry.seq).expect("unique entry"), state);
+            }
+        };
+        check(&ring);
+        check(&UndoRing::open(dir, ROM));
+    });
+}
+
+/// A copy that has since been damaged does not make another entry redundant.
+#[test]
+fn a_damaged_copy_does_not_make_an_ingame_save_redundant() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+        boot_with_eeprom();
+        let first = next_state_with_save(*b"KEEPsave");
+        ring.push(SlotMeta::default(), &first).expect("push first");
+        let copy = next_state_with_save(*b"KEEPsave");
+        let copy = ring.push(SlotMeta::default(), &copy).expect("push copy").seq;
+        damage(&ring.path_for(copy));
+        for state in states_with_one_save(UNDO_RING_CAPACITY + 4) {
+            ring.push(SlotMeta::default(), &state).expect("push");
+        }
+        assert_eq!(ring.read_seq(1).expect("only intact copy"), first);
+        assert!(ring.path_for(copy).exists());
+    });
+}
+
+/// The same when the damage comes after the ring compared the two entries:
+/// neither the damaged one nor its intact twin may then be deleted.
+#[test]
+fn damage_after_ingame_saves_were_compared_still_protects_both_files() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        // Entry 1 leaves the newest 8 at the ninth push, which compares it with
+        // every other entry; entry 2 follows at the tenth.
+        let mut saves: Vec<[u8; 8]> = (1..=10).map(|n| [n; 8]).collect();
+        saves[1] = *b"KEEPsave";
+        saves[8] = *b"KEEPsave";
+        let states: Vec<Vec<u8>> = saves.iter().map(|save| next_state_with_save(*save)).collect();
+        for damaged in [2u64, 9] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+            for state in &states[..9] {
+                ring.push(SlotMeta::default(), state).expect("push");
+            }
+            damage(&ring.path_for(damaged));
+            ring.push(SlotMeta::default(), &states[9]).expect("push tenth");
+            assert!(ring.path_for(2).exists(), "entry {damaged} damaged");
+            assert!(ring.path_for(9).exists(), "entry {damaged} damaged");
+        }
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+        for state in &states {
+            ring.push(SlotMeta::default(), state).expect("push");
+        }
+        assert!(!ring.path_for(2).exists(), "with both intact the older one is redundant");
+    });
+}
+
+/// "Left on disk" holds for the rest of the session and after a restart.
+#[test]
+fn files_reported_as_left_on_disk_survive_every_later_load() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("undo");
+        let mut ring = UndoRing::new(dir.clone(), ROM);
+        let ok = |_: &LoadableState| -> Result<(), std::io::Error> { Ok(()) };
+        boot_with_eeprom();
+        let slot = next_state_with_save(*b"sameSAVE");
+        let load = |ring: &mut UndoRing| {
+            run_field();
+            let target = LoadableState::decode(&slot).expect("decode");
+            ring.load_with_undo(target, SlotMeta::default(), ok).expect("load");
+        };
+
+        // All undone states are damaged, and Redo said so.
+        load(&mut ring);
+        ring.undo_load(SlotMeta::default(), ok).expect("undo");
+        let redo = ring.redo_path_for(ring.redo_entries().next_back().expect("redo").seq);
+        let redo_bytes = damage(&redo);
+        let err = ring.redo_load(SlotMeta::default(), ok).unwrap_err();
+        assert!(matches!(err, UndoLoadError::AllDamaged { skipped: 1, .. }), "{err}");
+
+        // The same for Undo, after its in-game save was already compared.
+        load(&mut ring);
+        assert_eq!(std::fs::read(&redo).expect("damaged redo"), redo_bytes);
+        assert_eq!((ring.len(), ring.redo_len()), (1, 0));
+        let undo = ring.path_for(ring.newest().expect("undo").seq);
+        let undo_bytes = damage(&undo);
+        let err = ring.undo_load(SlotMeta::default(), ok).unwrap_err();
+        assert!(matches!(err, UndoLoadError::AllDamaged { skipped: 1, .. }), "{err}");
+
+        for _ in 0..UNDO_RING_CAPACITY + 3 {
+            load(&mut ring);
+        }
+        let mut ring = UndoRing::open(dir, ROM);
+        for _ in 0..UNDO_RING_CAPACITY + 3 {
+            load(&mut ring);
+        }
+        assert_eq!(std::fs::read(&redo).expect("damaged redo"), redo_bytes);
+        assert_eq!(std::fs::read(&undo).expect("damaged undo"), undo_bytes);
+    });
+}
+
+/// An intact file whose session does not decode is one Undo reports as damaged,
+/// so capacity must not delete it either.
+#[test]
+fn an_entry_whose_session_does_not_decode_is_never_deleted() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    let mut ring = UndoRing::new(dir.clone(), ROM);
+    for seq in 1..=UNDO_RING_CAPACITY as u64 + 4 {
+        ring.push(SlotMeta::default(), format!("opaque-{seq}").as_bytes()).expect("push");
+    }
+    let reopened = UndoRing::open(dir, ROM);
+    for seq in 1..=UNDO_RING_CAPACITY as u64 + 4 {
+        assert_eq!(
+            reopened.read_seq(seq).expect("kept"),
+            format!("opaque-{seq}").into_bytes()
+        );
+    }
+}
+
+/// No write or rename lands on an existing file: not on names that only parse
+/// as sequence numbers, and not on files that appeared after the ring opened.
+#[test]
+fn history_never_overwrites_a_file_it_did_not_write() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    std::fs::create_dir_all(&dir).expect("undo dir");
+    let intact = encode_file_with_meta(ROM, &SlotMeta::default(), b"intact");
+    let mut foreign: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for kind in ["undo", "redo"] {
+        for number in ["18446744073709551615", "18446744073709551614", "007", "+8", "99999999999999999999"] {
+            foreign.push((dir.join(format!("{kind}-{number}.fn64state")), intact.clone()));
+            foreign.push((dir.join(format!("{kind}-0{number}.fn64state")), b"unreadable".to_vec()));
+        }
+    }
+    for (path, bytes) in &foreign {
+        std::fs::write(path, bytes).expect("write foreign file");
+    }
+    let mut ring = UndoRing::open(dir.clone(), ROM);
+    assert_eq!((ring.len(), ring.redo_len()), (0, 0), "unreadable names take no place");
+
+    for (name, bytes) in [("undo-2.fn64state", b"late undo"), ("redo-3.fn64state", b"late redo")] {
+        std::fs::write(dir.join(name), bytes).expect("write late file");
+        foreign.push((dir.join(name), bytes.to_vec()));
+    }
+    let seqs: Vec<u64> = (0..4)
+        .map(|n| ring.push(SlotMeta::default(), format!("new-{n}").as_bytes()).expect("push").seq)
+        .collect();
+    assert_eq!(seqs, [1, 4, 5, 6]);
+
+    let reopened = UndoRing::open(dir, ROM);
+    assert_eq!(reopened.entries().map(|entry| entry.seq).collect::<Vec<_>>(), seqs);
+    for (path, bytes) in &foreign {
+        assert_eq!(&std::fs::read(path).expect("foreign file"), bytes, "{}", path.display());
+    }
+}
+
+/// With no number left the load is refused; nothing is replaced.
+#[test]
+fn an_exhausted_numbering_refuses_the_snapshot_instead_of_overwriting() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("undo");
+    let last = UndoRing::new(dir.clone(), ROM).path_for(u64::MAX / 2);
+    let bytes = encode_file_with_meta(ROM, &SlotMeta::default(), b"last");
+    write_atomically(&last, &bytes).expect("write last");
+    let mut ring = UndoRing::open(dir, ROM);
+    assert_eq!(ring.len(), 1);
+    let err = ring.push(SlotMeta::default(), b"one more").unwrap_err();
+    assert!(matches!(err, StateFileError::Io(_)), "{err}");
+    assert_eq!(std::fs::read(&last).expect("last"), bytes);
 }

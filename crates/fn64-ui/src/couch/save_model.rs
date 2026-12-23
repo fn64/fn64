@@ -87,10 +87,10 @@ pub struct SaveStates<'a> {
     /// Visual state for slots 1 through 4.
     pub cards: [SlotCardState<'a>; 4],
     /// Persistent `"Loaded slot N · Undo"` / `"Before your last load · Undo"`
-    /// row (with `"Redo"` only when redo history is non-empty) until the next save.
+    /// row (with `"Redo"` only when redo history is non-empty).
     pub undo_banner: Option<UndoBanner<'a>>,
-    /// Entries currently held in the undo stack (`0..=8`).
+    /// Entries currently held in the undo stack.
     pub undo_depth: usize,
-    /// Entries currently held in the redo stack (`0..=8`).
+    /// Entries currently held in the redo stack.
     pub redo_depth: usize,
 }
