@@ -1478,7 +1478,13 @@ Real elapsed time and same-commit stability remain adoption checks.
 
 The foreground lock reserves one fixed private source and target path.
 Each build starts empty so a backdated archive cannot reuse a newer local
-crate. The screen keeps the binaries separately with the evidence.
+crate. After an interruption, retry the screen. It acquires the build
+owner lock inherited by the probe and checks the private `screen-build`
+tree with `lsof` for orphaned writers and working directories. Any holder,
+unsafe path or uncertain scan blocks recovery. Wait for the old build to
+exit and resolve scan errors before retrying. Never remove a live tree.
+The next attempt renames an unused tree into a private `abandoned-*`
+directory for inspection and creates an empty fixed path. The screen keeps the binaries separately with the evidence.
 Only equal, nonempty binary hashes, the pinned index, unchanged runner
 and policy files, and identical verified raw and normalized inputs under
 the shared replay context qualify. Both arms use the same union of guard

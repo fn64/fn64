@@ -1,5 +1,6 @@
 """Drive the real land.sh preflight in a synthetic, local-only Git repository."""
 import copy
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -269,6 +270,42 @@ class Landing(unittest.TestCase):
             self.perform(self.base, head)
         self.assertEqual(order[180][:2], [slow] * 2)
         self.assertEqual(order[25][::2], keys[::-1])
+
+    def test_fixed_paths_and_interruption(self):
+        for name in ("probe-at-main.sh", "with-file-lock.py"):
+            shutil.copy2(screen.ROOT / "scripts" / name, "scripts")
+        Path("tools/stage-d/Cargo.toml").touch()
+        slot = Path("scripts/cargo-slot.sh")
+        slot.write_text("""#!/bin/bash
+set -eu
+test ! -e "$FN64_TOOL_CACHE/old"
+mkdir -p "$CARGO_TARGET_DIR"
+echo "$PWD $CARGO_TARGET_DIR" > "$CARGO_TARGET_DIR/probe"
+chmod 700 "$CARGO_TARGET_DIR/probe"
+echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable":"'"$CARGO_TARGET_DIR"'/probe"}'
+""")
+        slot.chmod(0o700)
+        self.git("add", "scripts", "tools")
+        head = self.change("runtime")
+        scratch = receipt.HOME / "screen-build"
+        with patch.object(screen, "ROOT", self.root):
+            first = screen.build(head, receipt.HOME / "first")
+            scratch.mkdir(mode=0o700)
+            (scratch / "old").write_text("unverified")
+            with (receipt.HOME / "build-owner.lock").open("a") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, "active build"):
+                    screen.build(head, receipt.HOME / "busy")
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"42", b"")):
+                with self.assertRaisesRegex(ValueError, "open files"):
+                    screen.build(head, receipt.HOME / "orphan")
+            self.assertTrue((scratch / "old").exists())
+            with patch.object(screen, "check_abandoned", return_value=None):
+                second = screen.build(head, receipt.HOME / "second")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            self.assertIn(str(scratch / "work/stage-d/tools/stage-d"), first.read_text())
+            self.assertIn(str(scratch / "target/stage-d"), first.read_text())
+            self.assertEqual(len(list(receipt.HOME.glob("abandoned-*/screen-build/old"))), 1)
 
     def test_rebased_empty_window(self):
         self.replay_fixture()

@@ -41,6 +41,19 @@ def guards(keys: list[str], head: str, path: Path) -> list[str]:
     return receipt.select_guards(keys, head, json.loads(path.read_bytes()))
 
 
+def check_abandoned(scratch: Path) -> None:
+    if scratch.is_symlink() or not scratch.is_dir():
+        refuse("unsafe screen-build path")
+    paired.check_private(scratch.lstat())
+    try:
+        scan = subprocess.run(["lsof", "-nP", "-t", "+D", str(scratch)],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        refuse("cannot check screen-build for open files")
+    if scan.returncode != 1 or scan.stdout or scan.stderr:
+        refuse("screen-build has open files or the ownership scan was inconclusive")
+
+
 def build(sha: str, out: Path) -> Path:
     dest = out / "build/bin/stage-d" / sha / "fn64-stage-d"
     if dest.exists():  # Same-commit benchmark.
@@ -48,17 +61,27 @@ def build(sha: str, out: Path) -> Path:
     # Under the screen lock, give each build the same physical source and target
     # paths. Never reuse Cargo fingerprints across backdated git archives.
     scratch = receipt.HOME / "screen-build"
-    scratch.mkdir(mode=0o700)
-    try:
+    with (receipt.HOME / "build-owner.lock").open("a") as owner:
+        # A killed screen can leave its probe running before Cargo opens
+        # the export. The probe inherits this lock across that gap.
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            refuse("active build still owns screen-build")
+        if scratch.exists() or scratch.is_symlink():
+            check_abandoned(scratch)
+            archive = Path(tempfile.mkdtemp(dir=receipt.HOME, prefix="abandoned-"))
+            scratch.rename(archive / scratch.name)
+            print(f"quarantined interrupted build in {archive}", file=sys.stderr)
+        scratch.mkdir(mode=0o700)
         binary = subprocess.check_output(
             ["bash", "scripts/probe-at-main.sh", "--no-fetch", "--ref", sha, "--tool", "stage-d"],
             cwd=ROOT, env={**os.environ, "FN64_TOOL_CACHE": str(scratch), "FN64_SCREEN_BUILD": "1"},
-            text=True)
+            text=True, pass_fds=(owner.fileno(),))
         dest.parent.mkdir(parents=True, exist_ok=True)
         Path(binary.strip()).resolve(strict=True).replace(dest)
-        return dest
-    finally:
         shutil.rmtree(scratch)
+        return dest
 
 
 def inputs(index: dict, keys: list[str]) -> dict:
