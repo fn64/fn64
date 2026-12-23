@@ -132,9 +132,18 @@ def short_prefix(run: dict) -> dict | None:
     return row if paired.well_formed(row, target=SHORT, may_stop_early=False) else None
 
 
+def wait_budget(slot: budget.ReplaySlot) -> int:
+    # The slot CLI can wait twice. Preserve the full capture wall allowance.
+    seconds = int(slot.remaining()) - stage_d.capture_wall_secs(paired.CAP_SECS)
+    if seconds <= 2:
+        raise budget.DeadlineReached()
+    return min(stage_d.RUN_SLOT_WAIT_SECS, (seconds - 1) // 2)
+
+
 class ScreenCaptures(paired.Captures):
-    def __init__(self, plan, allow, crit, dest, *, keys, fields, prior, benchmark, prefixes):
+    def __init__(self, plan, allow, crit, dest, *, keys, fields, prior, benchmark, prefixes, slot):
         super().__init__(plan, allow, crit, dest)
+        self.slot = slot
         self.fields = fields
         self.prefixes = prefixes
         self.derived = 0
@@ -156,11 +165,17 @@ class ScreenCaptures(paired.Captures):
         # paired.replay calls load before starting each additional muted role.
         if self.stop.is_set():
             raise Stopped()
-        return super().load(*args)
+        row = super().load(*args)
+        if self.slot and row is None:
+            wait_budget(self.slot)
+        return row
 
     def replay(self, args, gate, arm, rom):
         if self.stop.is_set():
             raise Stopped()
+        if self.slot:
+            self.slot.require()
+            args = argparse.Namespace(**vars(args), wait_budget=lambda: wait_budget(self.slot))
         key = self.keys[rom]
         reused = arm == "control" and rom in self.hits
         prior = None
@@ -235,6 +250,8 @@ class ScreenCaptures(paired.Captures):
                 with self.lock:
                     self.derived += 1
                 return
+        if self.slot:
+            wait_budget(self.slot)
         stage_d.capture_role(args, gate, Path(self.allow.roms[rom][0]), root, "driven", seconds, None)
 
 
@@ -332,7 +349,7 @@ def capture_settings(fields: int | None):
 
 
 def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | None, *,
-          prior=None, benchmark=False, manifest=None, prefixes=None) -> dict:
+          prior=None, benchmark=False, manifest=None, prefixes=None, slot: budget.ReplaySlot | None = None) -> dict:
     start = time.monotonic()
     name = f"run-{fields or 0:04}"
     dest = out / name
@@ -347,11 +364,14 @@ def panel(out: Path, keys: list[str], roms: dict, binaries: dict, fields: int | 
                             {policy_id: str(POLICY)}, {})
     paired.check_membership(plan, allow)
     captures = ScreenCaptures(plan, allow, paired.frozen_criteria(plan), dest, keys=keys, fields=fields,
-                              prior=prior, benchmark=benchmark, prefixes=prefixes)
+                              prior=prior, benchmark=benchmark, prefixes=prefixes, slot=slot)
     try:
         with capture_settings(fields):
             args = argparse.Namespace(max_parallel=paired.MAX_PARALLEL, load_ceiling=LOAD_CEILING)
             paired.cmd_run(args, captures)
+    except budget.DeadlineReached:
+        stage_d.write_json(dest / "diff.json", captures.rows)
+        raise
     except Stopped:
         if not captures.stop.is_set() or (dest / "rejected.json").exists():
             refuse("base evidence rejected")
@@ -404,11 +424,19 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *
         diagnose = windowed and not receipt.protected_commits(base, head) and approved_index == receipt.INDEX_SHA
         status = run_screen(out, base, head, guard_path, benchmark, index_bytes, keys, slot=slot, diagnose=diagnose)
         return status
+    except budget.DeadlineReached:
+        return deferred(out)
     finally:
         if status and not benchmark:
             failure = {"base": base, "head": head, "run": out.name, "status": status}
             with receipt.attempts(base, head).open("a") as log:
                 print(json.dumps(failure), file=log)
+
+
+def deferred(out: Path) -> int:
+    stage_d.write_json(out / "deadline.json", {"stopped": True, "reason": TOO_LATE})
+    print(TOO_LATE, file=sys.stderr)
+    return 2
 
 
 def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool,
@@ -443,7 +471,11 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
     control = cache.copy_binary(prior, out) if prior else None
     if control is None:
         prior = None
+        if slot:
+            slot.require(plan.ordinary)
         control = build(base, out)
+    if slot:
+        slot.require(plan.replay + budget.BUILD)
     binaries = {"control": control, "candidate": build(head, out)}
     manifest = {"context": context, "head": head, "binary": nightly.file_sha256(binaries["candidate"]),
                 "panels": {}}
@@ -471,16 +503,20 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         costs = cache.estimates(keys, prior)
         fixed.sort(key=lambda k: -costs[k][1])
         keys = sorted(keys, key=lambda k: -costs[k][0])
-    for n in ([] if skip else windows):
+    for i, n in enumerate([] if skip else windows):
+        if slot:
+            slot.require(sum(plan.phases[i:]))
         label = str(n) if n else "full"
         cohort = keys if n else fixed
         selected = {by_key[k]: roms[by_key[k]] for k in cohort}
         phase = panel(out, cohort, selected, binaries, n, prior=prior, benchmark=benchmark,
-                      manifest=manifest, prefixes=prefixes)
+                      manifest=manifest, prefixes=prefixes, slot=slot)
         phases[label] = phase
         print(label, phase, flush=True)
         if phase["stopped"]:
             break
+    if slot:
+        slot.require()
     report = {"phases": phases, "seconds": round(time.monotonic() - start, 2), "stopped": any(p["stopped"] for p in phases.values())}
     if skip:
         report["skip"] = receipt.IDENTICAL
@@ -506,7 +542,7 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         if replay_context() != context:
             refuse("replay context changed")
         stage_d.write_json(out / "candidate.json", manifest)
-        receipt.issue(identity, out, identity["index"])
+        receipt.issue(identity, out, identity["index"], before_publish=slot.require if slot else None)
         if skip:
             return 0
         pointer = out / "base.tmp"
@@ -526,7 +562,7 @@ def closed_tip(base: str, head: str, cutoff: int) -> str:
     return tip
 
 
-def bisect_loss(out: Path, base: str, head: str) -> str:
+def bisect_loss(out: Path, base: str, head: str, slot: budget.ReplaySlot | None = None) -> str:
     failure = json.loads((out / "first.json").read_bytes())
     if failure["incomplete"] or not failure["losses"]:
         refuse("cannot bisect inconclusive evidence")
@@ -545,6 +581,8 @@ def bisect_loss(out: Path, base: str, head: str) -> str:
     binaries = {base: control, head: Path(original["binaries"]["candidate"])}
 
     def losses(sha: str, folder: Path) -> list[str]:
+        if slot:
+            slot.require(budget.BUILD if sha not in binaries else 0)
         dest = folder / sha
         dest.mkdir(parents=True)
         if sha not in binaries:
@@ -552,7 +590,9 @@ def bisect_loss(out: Path, base: str, head: str) -> str:
         candidate = binaries[sha]
         if replay_context() != original["context"]:
             refuse("replay context changed during bisect")
-        result = panel(dest, [key], roms, {"control": control, "candidate": candidate}, fields)
+        result = panel(dest, [key], roms, {"control": control, "candidate": candidate}, fields, slot=slot)
+        if slot:
+            slot.require()
         if result["incomplete"]:
             refuse("inconclusive bisect step")
         row = json.loads((dest / name / "diff.json").read_bytes())[key]
@@ -617,7 +657,10 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
         if not slot.can_diagnose(json.loads((out / "first.json").read_bytes())["key"]):
             print(TOO_LATE, file=sys.stderr)
             return 2
-        culprit = bisect_loss(out, base, tip)
+        try:
+            culprit = bisect_loss(out, base, tip, slot)
+        except budget.DeadlineReached:
+            return deferred(out)
         ejections.append({"base": base, "run": out.name, "status": rc,
                           **json.loads((out / "ejection.json").read_bytes())})
         if commit("HEAD") != tip or git("status", "--porcelain", "--untracked-files=no"):

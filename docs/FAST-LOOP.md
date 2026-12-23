@@ -1426,7 +1426,7 @@ and no stopped run earns a receipt.
 ### Reviewed windows
 
 Collect reviewed changes on a dedicated linear branch based on fetched
-main. Start after 14:00Z when the nightly has released the machine.
+main. Start at or after 14:00Z once the nightly has released the machine.
 Run `python3 scripts/runtime_screen.py --window-hours 24` once a day.
 The daily cutoff remains 00:00Z. The 12-hour option changes the cutoff
 but two cold trains exceed the ordinary daily budget. This foreground
@@ -1489,12 +1489,21 @@ builds. A signed tip stops for review instead of automatically ejecting.
 The CLI refuses to start before 14:00Z or if projected completion reaches
 the next 06:00Z nightly. Reserve at least six hours for an ordinary screen.
 For automatic ejection also reserve the slowest projected partial run and
-diagnosis before that survivor allowance. Recheck the remaining time for
-the actual witness before each diagnosis and again before each new screen.
-A benchmark budgets separate 600, 1,500 and full captures. Missing timing
-data for the entire baseline blocks admission. The estimate cannot bound
-unexpected load or waits. Coordinate the reserved slot and measure actual
-elapsed time before adoption.
+diagnosis before that survivor allowance. With the panel above, an unsigned
+33-commit train reserves 14.2 hours. Start between 14:00Z and about 15:48Z.
+At 100 commits the latest start moves to about 14:59Z. An ordinary signed
+train can start from 14:00Z until just before 00:00Z. Different panels can
+change these estimates. A benchmark budgets separate 600, 1,500 and full
+captures. Missing timing data for the entire baseline blocks admission.
+
+The deadline stays fixed across midnight, diagnosis and retries. The runner
+rechecks the forecast before builds, each replay phase and diagnosis. It
+limits slot waits to leave room for a full capture and checks again while
+waiting for local load to drop. When time runs out it stops dispatching,
+lets active captures finish and exits 2 without publishing a receipt.
+The final check runs after proof generation. A suspended machine can still
+delay an active capture past 06:00Z. Coordinate the reserved slot and
+measure elapsed time before adoption.
 
 ### Identical probes
 

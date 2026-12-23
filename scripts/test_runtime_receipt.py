@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -298,7 +299,15 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         head = self.change("runtime")
         scratch = receipt.HOME / "screen-build"
         with patch.object(screen, "ROOT", self.root):
-            first = screen.build(head, receipt.HOME / "first")
+            launch = subprocess.check_output
+
+            def probe(cmd, **kwargs):
+                self.assertTrue(any(os.path.samefile(fd, receipt.HOME / "build-owner.lock")
+                                    for fd in kwargs.get("pass_fds", ())))
+                return launch(cmd, **kwargs)
+
+            with patch.object(subprocess, "check_output", probe):
+                first = screen.build(head, receipt.HOME / "first")
             scratch.mkdir(mode=0o700)
             (scratch / "old").write_text("unverified")
             with (receipt.HOME / "build-owner.lock").open("a") as owner:
@@ -308,6 +317,10 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
             with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"42", b"")):
                 with self.assertRaisesRegex(ValueError, "open files"):
                     screen.build(head, receipt.HOME / "orphan")
+            for rc, stderr in ((2, b""), (1, b"scan failed")):
+                scan = subprocess.CompletedProcess([], rc, b"", stderr)
+                with patch.object(subprocess, "run", return_value=scan), self.assertRaisesRegex(ValueError, "open files"):
+                    screen.check_abandoned(scratch)
             self.assertTrue((scratch / "old").exists())
             with patch.object(screen, "check_abandoned", return_value=None):
                 second = screen.build(head, receipt.HOME / "second")
@@ -332,6 +345,98 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
             self.assertEqual(screen.window(out, self.base, head, 24, now=day + 23 * 3600), 2)
             self.assertFalse(self.built)
         self.assertEqual(screen.window(out, self.base, head, 24, now=day + 14 * 3600 + 1), 0)
+
+    def test_window_expired_during_work(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        start = 1797984000 + 15 * 3600
+        capture, panel, prove = stage_d.capture_role, screen.panel, receipt.proof
+
+        for where in ("capture", "between", "last", "proof"):
+            with self.subTest(where=where):
+                started, finished, phases = [], [], []
+                slot = screen.budget.ReplaySlot(start)
+                def advance():
+                    slot.started -= 15 * 3600
+
+                def slow(*args):
+                    started.append(args[3])
+                    if where == "capture" and len(started) == 1:
+                        advance()
+                    result = capture(*args)
+                    finished.append(args[3])
+                    return result
+
+                def phase(*args, **kwargs):
+                    result = panel(*args, **kwargs)
+                    phases.append(args[4])
+                    if (where == "between" and len(phases) == 1) or (where == "last" and len(phases) == 2):
+                        advance()
+                    return result
+
+                def proof(*args):
+                    result = prove(*args)
+                    if where == "proof":
+                        advance()
+                    return result
+
+                out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+                with patch.object(screen.paired, "MAX_PARALLEL", 1), patch.object(stage_d, "capture_role", slow), \
+                        patch.object(screen, "panel", phase), patch.object(receipt, "proof", proof):
+                    self.assertEqual(screen.screen(out, self.base, head, screen.GUARDS, False, slot=slot), 2)
+                self.assertEqual(started, finished)
+                if where == "capture":
+                    self.assertEqual(len(started), 1)
+                if where == "between":
+                    self.assertEqual(phases, [None])
+                self.assertFalse(receipt.path_for(self.base, head).exists())
+                self.assertFalse(receipt.alias(self.base, head).exists())
+                self.assertFalse((out / "receipt.tmp").exists())
+                self.assertFalse((out / "alias.tmp").exists())
+
+    def test_window_deadline_during_bisect(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        self.loss = True
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        panel = screen.panel
+
+        def slow(dest, *args, **kwargs):
+            result = panel(dest, *args, **kwargs)
+            if "bisect" in dest.parts:
+                kwargs["slot"].started -= 24 * 3600
+            return result
+
+        with patch.object(screen, "panel", slow):
+            self.assertEqual(screen.window(out, self.base, head, 24, now=10**10), 2)
+        self.assertTrue((out / "deadline.json").exists())
+        self.assertFalse((out / "ejection.json").exists())
+        self.assertFalse((out / "boundary").exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_window_blocks_late_diagnosis(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        self.loss = True
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        with patch.object(screen.budget.ReplaySlot, "can_diagnose", return_value=False) as check, \
+                patch.object(screen, "bisect_loss", side_effect=AssertionError):
+            self.assertEqual(screen.window(out, self.base, head, 24, now=10**10), 2)
+        check.assert_called_once()
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_window_explicit_head(self):
+        self.replay_fixture()
+        head = self.change("runtime")
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with patch.object(screen, "HOME", receipt.HOME), \
+                patch.object(sys, "argv", ["screen", "--head", head, "--base", self.base]), \
+                patch.object(screen.budget.time, "time", return_value=1797984000 + 7 * 3600):
+            self.assertEqual(screen.main(), 2)
+        self.assertFalse(self.built)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
 
     def test_window_pending_runner(self):
         self.replay_fixture()
@@ -386,7 +491,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
                         path.write_text(parent)
                     return path
 
-                def panel(dest, keys, roms, binaries, fields):
+                def panel(dest, keys, roms, binaries, fields, *, slot):
                     sha = binaries["candidate"].parent.name
                     calls.append(sha)
                     lost = sha in (culprit, head)

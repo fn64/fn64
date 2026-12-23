@@ -38,14 +38,22 @@ def schedule(costs: dict[str, float], jobs: list[str], *, longest=True) -> tuple
 
 @dataclass(frozen=True)
 class Cold:
-    replay: float
+    phases: tuple[float, ...]
     builds: int
     losses: dict[str, float]
     diagnosis: dict[str, float]
 
     @property
+    def replay(self) -> float:
+        return sum(self.phases)
+
+    @property
     def ordinary(self) -> float:
         return self.replay + BUILD * self.builds
+
+
+class DeadlineReached(Exception):
+    """Do not start another capture or publish this screen."""
 
 
 class ReplaySlot:
@@ -58,11 +66,18 @@ class ReplaySlot:
         self.live = now is None
         self.plan: Cold | None = None
 
-    def fits(self, seconds: float) -> bool:
+    def remaining(self) -> float:
         now = self.start + (time.monotonic() - self.started)
         if self.live:
             now = max(now, time.time())
-        return self.start % 86400 >= 14 * HOUR and now + seconds < self.deadline
+        return self.deadline - now
+
+    def fits(self, seconds: float) -> bool:
+        return self.start % 86400 >= 14 * HOUR and seconds < self.remaining()
+
+    def require(self, seconds: float = 0) -> None:
+        if not self.fits(seconds):
+            raise DeadlineReached()
 
     def admit(self, plan: Cold, *, diagnose: bool) -> bool:
         reserve = max(ORDINARY, plan.ordinary)
@@ -101,7 +116,7 @@ def cold_plan(short: dict, full: dict, panel: list[str], commits: int, *, benchm
         # Charge another complete short run for 600 fields, with no derived prefixes.
         guards, _ = schedule(full, [k for k in panel for _ in range(2)], longest=False)
         census, _ = schedule(short, [k for k in short for _ in range(2)], longest=False)
-        return Cold(guards + 2 * census, 2, {}, {})
+        return Cold((census, census, guards), 2, {}, {})
     rest = [k for k in short if k not in panel or needs_short(k)]
     guards, full_stop = schedule(full, [k for k in panel for _ in range(2)])
     census, short_stop = schedule(short, [k for k in rest for _ in range(2)])
@@ -115,7 +130,7 @@ def cold_plan(short: dict, full: dict, panel: list[str], commits: int, *, benchm
     for key in short:
         first = full_stop[key] if key in panel else guards + short_stop[key]
         losses[key] = first + diagnosis[key] + replay + 4 * BUILD
-    return Cold(replay, 2, losses, diagnosis)
+    return Cold((guards, census), 2, losses, diagnosis)
 
 
 def project(day: date, ref: str, hours: int) -> dict:

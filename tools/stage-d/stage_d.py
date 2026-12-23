@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from collections.abc import Callable
 import json
 import os
 import random
@@ -416,14 +417,25 @@ class Gate:
         self.load_ceiling = load_ceiling
         self.lock = threading.Lock()
 
-    def acquire(self) -> None:
+    def acquire(self, wait_budget: Callable[[], int] | None = None) -> int:
         self.sem.acquire()
-        with self.lock:
-            while hasattr(os, "getloadavg") and os.getloadavg()[0] >= self.load_ceiling:
-                time.sleep(15)
+        try:
+            with self.lock:
+                while hasattr(os, "getloadavg") and os.getloadavg()[0] >= self.load_ceiling:
+                    if wait_budget:
+                        wait_budget()
+                    time.sleep(15)
+                return wait_budget() if wait_budget else RUN_SLOT_WAIT_SECS
+        except BaseException:
+            self.sem.release()
+            raise
 
     def release(self) -> None:
         self.sem.release()
+
+
+def capture_wall_secs(cap_secs: int) -> int:
+    return 4 * cap_secs
 
 
 def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_from_s: float | None, snaps: bool,
@@ -448,12 +460,15 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     if os.name == "posix" and shutil.which("nice"):
         cmd = ["nice", "-n", str(args.nice)] + cmd
     slot = args.run_slot
-    cmd = slot + cmd
     # build-slot.mjs may wait --wait-sec for load admission and again for a
     # slot, so the wall backstop adds both before it can call a capture hung.
-    wall_limit = args.cap_secs * 4 + (2 * RUN_SLOT_WAIT_SECS if slot else 0)
-    gate.acquire()
+    wall_limit = capture_wall_secs(args.cap_secs) + (2 * RUN_SLOT_WAIT_SECS if slot else 0)
+    wait = gate.acquire(getattr(args, "wait_budget", None))
     try:
+        if wait < RUN_SLOT_WAIT_SECS and "--wait-sec" in slot:
+            slot = slot.copy()
+            slot[slot.index("--wait-sec") + 1] = str(wait)
+        cmd = slot + cmd
         with open(out_dir / "stderr.log", "wb") as err:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, start_new_session=os.name == "posix")
             try:

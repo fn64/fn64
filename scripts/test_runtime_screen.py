@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,37 @@ class Screen(unittest.TestCase):
             self.assertFalse(slot.admit(plan, diagnose=False))
             clock.return_value = 24 * 3600
             self.assertFalse(slot.fits(1))
+        with patch.object(budget.time, "time", return_value=day + 15 * 3600) as wall, \
+                patch.object(budget.time, "monotonic", return_value=1):
+            slot = budget.ReplaySlot()
+            self.assertTrue(slot.fits(1))
+            wall.return_value = slot.deadline
+            self.assertFalse(slot.fits(0))
+
+    def test_deadline_at_dispatch(self):
+        gate = stage_d.Gate(1, 20)
+        slot = screen.budget.ReplaySlot(1797984000 + 15 * 3600)
+
+        def wait_budget():
+            return screen.wait_budget(slot)
+
+        with patch.object(slot, "remaining", return_value=4 * paired.CAP_SECS), \
+                patch.object(os, "getloadavg", return_value=(40, 0, 0)), \
+                patch.object(stage_d.time, "sleep", side_effect=AssertionError):
+            with self.assertRaises(screen.budget.DeadlineReached):
+                gate.acquire(wait_budget)
+        self.assertTrue(gate.sem.acquire(blocking=False))
+        gate.release()
+        prefix = ["fixture", "--wait-sec", str(stage_d.RUN_SLOT_WAIT_SECS), "--"]
+        args = argparse.Namespace(policy="fixture", cap_secs=paired.CAP_SECS, nice=10, quiet=True,
+                                  run_slot=prefix, wait_budget=wait_budget)
+        with tempfile.TemporaryDirectory() as temp, patch.object(os, "getloadavg", return_value=(0, 0, 0)), \
+                patch.object(slot, "remaining", return_value=4 * paired.CAP_SECS + 43), \
+                patch.object(stage_d.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = stage_d.RUN_SLOT_BUSY_EXIT
+            stage_d.capture(args, gate, Path(temp) / "input", Path(temp) / "output", 1, None, False)
+            self.assertEqual(popen.call_args.args[0][2], "21")
+            self.assertEqual(prefix[2], str(stage_d.RUN_SLOT_WAIT_SECS))
 
     def test_short_boundary(self):
         trace = {"frame": ["x"] * 1800, "flags": [2] * 1800, "polls": [1] * 1800,

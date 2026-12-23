@@ -1,6 +1,7 @@
 """Private proof of a complete, passing runtime screen. No replay on verification."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import hmac
 import json
@@ -264,18 +265,27 @@ def proof(identity: dict, out: Path, approved_index: str | None = None) -> dict:
             "candidate_manifest": file_hash(out / "candidate.json"), "inputs": file_hash(out / "inputs.json")}
 
 
-def issue(identity: dict, out: Path, approved_index: str | None = None) -> None:
+def issue(identity: dict, out: Path, approved_index: str | None = None, *,
+          before_publish: Callable[[], None] | None = None) -> None:
     # Only the screen holding the exclusive foreground lock issues receipts.
     if not (HOME / ".key").exists():
         with (HOME / ".key").open("xb") as key:
             key.write(secrets.token_bytes(32))
     doc = proof(identity, out, approved_index)
     dest = path_for(identity["base"], identity["head"])
+    pointer = alias(identity["base"], identity["head"])
     tmp = out / "receipt.tmp"
+    link = out / "alias.tmp"
     tmp.write_text(json.dumps({"proof": doc, "mac": mac(doc)}, sort_keys=True))
-    tmp.replace(dest)
-    tmp.write_text(json.dumps([identity["base"], identity["head"]]))
-    tmp.replace(alias(identity["base"], identity["head"]))
+    try:
+        link.write_text(json.dumps([identity["base"], identity["head"]]))
+        if before_publish:
+            before_publish()
+        tmp.replace(dest)
+        link.replace(pointer)
+    finally:
+        tmp.unlink(missing_ok=True)
+        link.unlink(missing_ok=True)
 
 
 def authenticated(base: str, head: str) -> dict:
