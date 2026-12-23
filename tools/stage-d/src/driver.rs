@@ -1,11 +1,13 @@
 //! Adaptive, title-agnostic controller driver.
 //!
 //! The driver sees only emulator-level observations per VI field: whether the
-//! guest read the controller, and whether the presented frame changed. Every
+//! guest read the controller, presentation, and bucketed audio and SI activity. Every
 //! threshold and button list comes from a policy file; nothing here knows a
 //! title. Decisions depend only on those observations, the field number, and a
 //! seeded PRNG, so a replay of the same ROM makes the same decisions.
 
+mod recovery;
+use recovery::{Recovery, Rules};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -59,6 +61,7 @@ struct RawPolicy {
     nudge_max_s: f64,
     menu_taps: Vec<Vec<String>>,
     wander: RawWander,
+    recovery: Option<Rules>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,7 @@ pub struct Policy {
     waiting_taps: Vec<u16>,
     wander_nudge_fields: Option<u64>,
     wander_nudge_taps: Vec<u16>,
+    recovery: Option<Rules>,
 }
 
 pub fn button_mask(name: &str) -> Result<u16, PolicyError> {
@@ -136,10 +140,17 @@ fn secs(s: f64, what: &'static str) -> Result<u64, PolicyError> {
 }
 
 impl Policy {
+    pub fn attach_declared_pak(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|rules| rules.attach_declared_pak)
+    }
+
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
         let raw: RawPolicy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
         if raw.schema != POLICY_SCHEMA {
             return Err(PolicyError::Schema(raw.schema));
+        }
+        if let Some(rules) = &raw.recovery {
+            rules.validate(raw.release_fields, raw.tap_fields)?;
         }
         let menu_taps = masks(&raw.menu_taps)?;
         let waiting_taps = masks(&raw.wander.waiting_taps)?;
@@ -198,6 +209,7 @@ impl Policy {
             name: raw.name,
             sha256_hex: Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(),
             seed: raw.seed,
+            recovery: raw.recovery,
             tap_fields: raw.tap_fields,
             release_fields: raw.release_fields,
             poll_window_fields: raw.poll_window_fields,
@@ -225,6 +237,9 @@ impl Policy {
 pub struct FieldObservation {
     pub polled: bool,
     pub frame_changed: bool,
+    pub lit_hash: Option<u64>,
+    pub audible: bool,
+    pub si_total: Option<u64>,
 }
 
 /// Why the driver started a hold; recorded so a reader can audit decisions.
@@ -237,6 +252,11 @@ pub enum Reason {
     Nudge,
     /// Wander phase exploration.
     Wander,
+    Prompt,
+    MenuExit,
+    ConfirmSelection,
+    Resume,
+    Skip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +287,7 @@ impl Rng {
 
 pub struct Driver {
     policy: Policy,
+    recovery: Option<Recovery>,
     rng: Rng,
     current: Option<Hold>,
     /// First field a new hold may start (after the release gap).
@@ -282,8 +303,9 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn new(policy: Policy) -> Self {
+    pub fn new(mut policy: Policy) -> Self {
         Self {
+            recovery: policy.recovery.take().map(Recovery::new),
             rng: Rng(policy.seed),
             nudge_interval: policy.nudge_initial_fields,
             policy,
@@ -302,6 +324,9 @@ impl Driver {
 
     /// Fold in what happened during `field`.
     pub fn observe(&mut self, field: u64, obs: FieldObservation) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.observe(field, obs, self.current, self.policy.menu_until_field);
+        }
         if obs.polled {
             self.last_poll = Some(field);
         }
@@ -345,6 +370,16 @@ impl Driver {
         }
         if field < self.next_free || field < self.policy.first_input_field || !self.polling(field) {
             return (PadState::NEUTRAL, None);
+        }
+        if let Some(recovery) = &mut self.recovery {
+            match recovery.action(field) {
+                recovery::Action::Tap(buttons, reason) => {
+                    let hold = self.tap(field, buttons, reason);
+                    return (hold.pad, Some(hold));
+                }
+                recovery::Action::Wait => return (PadState::NEUTRAL, None),
+                recovery::Action::Explore => {}
+            }
         }
         let p = &self.policy;
         let since_last = self.last_hold_start.map_or(u64::MAX, |s| field - s);
@@ -425,14 +460,14 @@ mod tests {
     #[test]
     fn never_presses_when_the_guest_never_polls() {
         let p = Policy::parse(EXPLORE).unwrap();
-        let holds = run(&p, 20_000, |_| FieldObservation { polled: false, frame_changed: true });
+        let holds = run(&p, 20_000, |_| FieldObservation { polled: false, frame_changed: true, ..Default::default() });
         assert!(holds.is_empty());
     }
 
     #[test]
     fn static_polled_screen_gets_waiting_taps_after_first_input() {
         let p = Policy::parse(EXPLORE).unwrap();
-        let holds = run(&p, 1200, |_| FieldObservation { polled: true, frame_changed: false });
+        let holds = run(&p, 1200, |_| FieldObservation { polled: true, frame_changed: false, ..Default::default() });
         assert!(!holds.is_empty());
         assert!(holds.iter().all(|h| h.reason == Reason::Waiting));
         assert!(holds[0].from_field >= p.first_input_field);
@@ -460,6 +495,7 @@ mod tests {
         let holds = run(&p, p.menu_until_field + 3600, |_| FieldObservation {
             polled: true,
             frame_changed: false,
+            ..Default::default()
         });
         let (menu, wander): (Vec<&Hold>, Vec<&Hold>) =
             holds.iter().partition(|h| h.from_field < p.menu_until_field);
@@ -473,7 +509,7 @@ mod tests {
     #[test]
     fn animated_polled_screen_gets_backed_off_nudges() {
         let p = Policy::parse(EXPLORE).unwrap();
-        let holds = run(&p, p.menu_until_field, |_| FieldObservation { polled: true, frame_changed: true });
+        let holds = run(&p, p.menu_until_field, |_| FieldObservation { polled: true, frame_changed: true, ..Default::default() });
         assert!(holds.len() >= 3);
         assert!(holds.iter().all(|h| h.reason == Reason::Nudge));
         let gaps: Vec<u64> = holds.windows(2).map(|w| w[1].from_field - w[0].from_field).collect();
@@ -485,7 +521,7 @@ mod tests {
     #[test]
     fn wander_phase_moves_the_stick_and_is_seed_deterministic() {
         let p = Policy::parse(EXPLORE).unwrap();
-        let obs = |f: u64| FieldObservation { polled: true, frame_changed: f % 2 == 0 };
+        let obs = |f: u64| FieldObservation { polled: true, frame_changed: f.is_multiple_of(2), ..Default::default() };
         let a = run(&p, p.menu_until_field + 3600, obs);
         let b = run(&p, p.menu_until_field + 3600, obs);
         assert_eq!(a, b);
@@ -504,7 +540,7 @@ mod tests {
         let a_btn = button_mask("A").unwrap();
         let probe_start = 100 * FIELDS_PER_SECOND;
         let probe_end = 120 * FIELDS_PER_SECOND;
-        let obs = |f: u64| FieldObservation { polled: true, frame_changed: f % 2 == 0 };
+        let obs = |f: u64| FieldObservation { polled: true, frame_changed: f.is_multiple_of(2), ..Default::default() };
 
         // Shipped policy exercises START, D-pad, A, and analog stick during [100s, 120s].
         let p = Policy::parse(EXPLORE).unwrap();
@@ -570,3 +606,6 @@ mod tests {
         Policy::parse(&legacy).unwrap();
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

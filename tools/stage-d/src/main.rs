@@ -15,6 +15,7 @@ mod boot;
 #[allow(dead_code)]
 #[path = "../../corpus-reel/src/capture.rs"]
 mod capture;
+mod accessory;
 mod driver;
 mod save_manifest;
 mod saves;
@@ -91,12 +92,13 @@ struct Args {
     /// The shell's save directory layout; `None` keeps the cartridge save in memory.
     save_dir: Option<PathBuf>,
     controller_pak: bool,
+    save_chips: Option<PathBuf>,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--diag-census] [--audio-stages] \
-[--save-dir <dir> [--controller-pak]]";
+[--save-dir <dir> [--controller-pak] | --save-chips <table.json>]";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut rom = None;
@@ -115,6 +117,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut audio_stages = false;
     let mut save_dir = None;
     let mut controller_pak = false;
+    let mut save_chips = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -132,6 +135,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--audio-stages" => audio_stages = true,
             "--save-dir" => save_dir = Some(PathBuf::from(value("--save-dir"))),
             "--controller-pak" => controller_pak = true,
+            "--save-chips" => {
+                let path = PathBuf::from(value("--save-chips"));
+                assert!(save_chips.replace(path).is_none(), "--save-chips given twice");
+            }
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -173,6 +180,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         snap_every_fields == 0 || ffmpeg.is_some(),
         "--snap-every-s needs --ffmpeg (snapshots are encoded as PNG)"
     );
+    assert!(save_chips.is_none() || save_dir.is_none(), "--save-chips requires fresh in-memory saves");
     assert!(!controller_pak || save_dir.is_some(), "--controller-pak needs --save-dir");
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
@@ -191,6 +199,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         audio_stages,
         save_dir,
         controller_pak,
+        save_chips,
     }
 }
 
@@ -312,6 +321,7 @@ struct Run {
     emulation_secs: f64,
     save: Option<SaveState>,
     save_binding: Option<save_manifest::SaveBinding>,
+    accessory: Option<accessory::Binding>,
     /// `--audio-stages`: one cumulative row per completed 60-field bucket.
     audio_stages: Option<Vec<Vec<u64>>>,
 }
@@ -340,6 +350,8 @@ struct Record<'a> {
     /// With `--save-manifest` only; without it the record has no such key.
     #[serde(skip_serializing_if = "Option::is_none")]
     save_binding: &'a Option<save_manifest::SaveBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accessory: &'a Option<accessory::Binding>,
     trace: &'a Trace,
 }
 
@@ -368,6 +380,7 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         wall_secs: run.started.elapsed().as_secs_f64(),
         save: run.save.as_ref().map(|s| s.record(crash.is_some())),
         save_binding: &run.save_binding,
+        accessory: &run.accessory,
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
@@ -621,7 +634,11 @@ fn main() {
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
     let policy_text = std::fs::read_to_string(&args.policy).expect("read policy");
     let policy = Policy::parse(&policy_text).unwrap_or_else(|e| panic!("{e}"));
-    POLICY_ID.set((policy.name.clone(), policy.sha256_hex.clone())).ok().expect("policy id once");
+    let chips = args.save_chips.as_ref().map(|path| {
+        accessory::Table::parse(&std::fs::read(path).expect("read --save-chips"))
+            .expect("invalid --save-chips")
+    });
+    POLICY_ID.set((policy.name.clone(), policy.sha256_hex.clone())).expect("policy id once");
     *RUN.lock().unwrap() = Some(Run {
         started: Instant::now(),
         cart_id: None,
@@ -633,6 +650,7 @@ fn main() {
         emulation_secs: 0.0,
         save: None,
         save_binding: save_binding.clone(),
+        accessory: None,
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
@@ -675,6 +693,13 @@ fn main() {
     );
     if let Some(binding) = &save_binding {
         binding.assert_booted(&info.rom_sha256_hex, &info.save_type);
+    }
+    if let Some(table) = chips {
+        let binding = table.bind(&info.rom_sha256_hex, &policy);
+        if binding.controller_pak {
+            fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
+        }
+        with_run(|run| run.accessory = Some(binding));
     }
     let pak_file = args.controller_pak.then(|| {
         let dir = args.save_dir.as_ref().expect("checked in parse_args");
@@ -861,7 +886,14 @@ fn main() {
         for k in 0..delta {
             driver.observe(
                 field + k,
-                FieldObservation { polled: k == 0 && field_reads > 0, frame_changed: k == 0 && changed },
+                FieldObservation {
+                    polled: k == 0 && field_reads > 0,
+                    frame_changed: k == 0 && changed,
+                    lit_hash: latest.hash.filter(|_| latest.lit),
+                    si_total: (field + k + 1).is_multiple_of(driver::FIELDS_PER_SECOND).then_some(si_dma),
+                    audible: (field + k + 1).is_multiple_of(driver::FIELDS_PER_SECOND)
+                        && audio_stats.nonzero_samples > 0,
+                },
             );
         }
         let diverged = args.stop_on_divergence_from.as_ref().and_then(|reference| {
@@ -963,6 +995,16 @@ mod tests {
     }
 
     #[test]
+    fn declared_accessories_are_opt_in_and_fresh_per_role() {
+        assert!(parsed(&[]).unwrap().save_chips.is_none());
+        let args = parsed(&["--save-chips", "a", "--save-manifest", "m"]).unwrap();
+        assert_eq!(args.save_chips, Some(PathBuf::from("a")));
+        for extra in [["--save-chips", "a", "--save-dir", "dir"], ["--save-chips", "a", "--save-chips", "b"]] {
+            assert!(parsed(&extra).is_err());
+        }
+    }
+
+    #[test]
     fn save_manifest_is_off_by_default_and_given_at_most_once() {
         assert!(parsed(&[]).unwrap().save_manifest.is_none());
         assert_eq!(parsed(&["--save-manifest", "m"]).unwrap().save_manifest, Some(PathBuf::from("m")));
@@ -999,6 +1041,7 @@ mod tests {
             emulation_secs: 0.5,
             save: None,
             save_binding: None,
+            accessory: None,
             audio_stages: None,
         };
         let id = ("policy".to_string(), "sha".to_string());

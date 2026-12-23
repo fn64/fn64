@@ -75,6 +75,31 @@ One capture by hand:
     tools/stage-d/target/release/fn64-stage-d --rom ROM --out-dir DIR \
         --policy tools/stage-d/policy/explore.toml --seconds 180 [--mute-from-s 0]
 
+## Experimental controller policy
+
+The default and runtime guard policy stays `policy/explore.toml`. For an
+isolated policy comparison, pass `--policy tools/stage-d/policy/explore-v4.toml`
+to the probe. Pass `--save-chips PATH` on both arms and every role to supply
+declared Controller Pak hardware (see `docs/STAGE-D.md`). Keep cartridge
+`--save-manifest` usage fixed per input. The stock Python runners do not
+forward the chip table or bind it into their cache identity. Use fresh
+directories and bind the table digest separately when running this experiment.
+
+To compare decisions offline, supply one existing v3 `run.json` path per
+line on standard input. Use only fresh, accessory-free v3 captures from a
+verified epoch. From this directory run
+
+    cargo run --offline --locked --example compare_inputs -- "$CHIPS" < "$CAPTURE_PATHS"
+
+The example never opens an input cartridge. Each output line reports an
+accessory change, an unknown comparison, identical pad input, or the first
+changed decision and field. The old driver must reproduce the recorded
+holds on the per-field observations, since a pump may span several fields.
+The comparison ignores decisions masked by the control or probe mute. A
+neutral difference can be a wait or a release between taps. Only the
+observed prefix is covered. A passing-case count requires the complete
+driven, control and probe records and matching hardware.
+
 ## Declared save hardware (`--save-manifest`)
 
 By default the boot picks the cartridge save device from its neutral profile:

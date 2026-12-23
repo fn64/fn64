@@ -184,6 +184,51 @@ rotate the Stage D corpus-ledger identity (`policy_sha256` and
 Every hold is recorded with its reason and how many reads saw it, so a reader
 can audit each decision.
 
+### Opt-in explorer v4
+
+The default stays on v3. The candidate in `policy/explore-v4.toml` uses the
+same seed, tap timing and wander sequence until one of these observations
+triggers recovery. Its only inputs during play are the fields described
+above and cumulative SI DMA starts at the same 60-field boundaries as audio.
+The driver uses neither muted results nor scores. These tests indicate a
+possible wait, not proof of a particular screen.
+
+* After at least six delivered holds, try B once at field 3,600 if audio has
+  stayed silent, SI traffic per bucket has stayed constant since delivery,
+  and the last 1,800 fields are lit, polled on at least half the fields,
+  and either changing every field or still throughout.
+* In wander, inspect the last 1,800 fields every 600 fields. With at least
+  six deliveries and only 2–24 lit hashes under continuous polling and light,
+  try B, Up, A to back out and select a different item. With 2–48 lit hashes,
+  at least two fades and 450–900 blank fields, try two clean confirms instead.
+  Cancel pending taps on 12 distinct lit frames between taps.
+* If START interrupts rapid animation with a three-second polled freeze
+  after a short grace period, try START once to resume. After five seconds
+  of continuously polled blank output, wait up to five more seconds and try
+  START only on return to a lit, polled screen. Continuous animation alone
+  cannot distinguish a movie from gameplay and leaves the schedule alone.
+* Two long gaps in reads with blank output in quick succession suggest a
+  loading loop. Give the game two seconds of neutral input when reads return.
+
+The first recovery consumes the entire budget. Existing holds and release
+gaps finish before a tap, pending taps expire, and no recovery re-arms.
+Input changes can alter all subsequent observations. A saved-trace comparison
+can locate the first difference but cannot establish a D2 gain.
+
+The optional probe argument `--save-chips PATH` reads the same private
+`fn64.save-chips.v1` declaration format as the nightly save check. Only a
+positive Controller Pak declaration for the full normalized input digest
+and policy opt-in attach a fresh in-memory port-1 pak. A missing declaration
+does not imply a pak. The table never selects a cartridge device. Every
+role must get the same table and cartridge setup. The record adds
+`accessory` with the table digest, declaration and attachment. This mode
+excludes file-backed saves. The separate manual `--controller-pak` flag
+still requires a save directory.
+
+Keep v4 measurements separate from runtime scores. Compare both policies on
+one binary with the same criteria and scorer, and stop on a protected loss.
+See the Stage D tool README for the observation-only comparison.
+
 ## Timing census
 
 Driven runs also pass `--diag-census` (opt out with `run --no-diag-census`).
@@ -200,8 +245,8 @@ under `timing` in `summary.json`. See [TIMING-FIDELITY.md](TIMING-FIDELITY.md).
   product claim.
 - Port 1 only. A game that waits for input on another port shows
   `never_polled`.
-- No Controller Pak, Rumble Pak or Transfer Pak is attached beyond what boot
-  wiring already configures.
+- The default attaches no accessory beyond boot wiring. The explicit
+  Controller Pak modes above are separate measurement setups.
 - One policy and one seed. A ROM that needs a button the policy never presses
   (for example a C-button to start) fails D1. That is a driver blocker, not
   an emulator bug, and shows as `input_ignored` or `static_screen`.

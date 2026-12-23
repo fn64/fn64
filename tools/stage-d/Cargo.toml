@@ -49,3 +49,7 @@ codegen-units = 1
 
 [profile.release.package.fn64-render-wgpu]
 codegen-units = 1
+
+[[example]]
+name = "compare_inputs"
+path = "src/compare_inputs.rs"
