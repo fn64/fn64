@@ -85,11 +85,19 @@ struct Room {
     searched: Option<[u8; 32]>,
 }
 
-/// The platform's own file dialog, run off the event loop.
+#[cfg(any(test, windows))]
+mod windows_picker;
+#[cfg(windows)]
+use windows_picker::pick_rom;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pick_rom() -> Result<Option<PathBuf>, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("No file dialog on this platform: drop a ROM on the window.".to_owned());
-    }
+    Err("No file dialog on this platform: drop a ROM on the window.".to_owned())
+}
+
+/// The platform's own file dialog, run off the event loop.
+#[cfg(target_os = "macos")]
+fn pick_rom() -> Result<Option<PathBuf>, String> {
     let output = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",

@@ -71,6 +71,8 @@
 //! cargo run -p fn64-shell
 //! ```
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 // Every module below carrying #[allow(dead_code)] (app_identity,
 // device_timing_trace, frame_trip, framebuffer, gamepad, input_map, overlay,
 // presentation_trace, pump_census, screenshot, stack, timing, video_config,

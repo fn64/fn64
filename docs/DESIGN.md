@@ -1015,8 +1015,11 @@ steps the guest until its clock crosses a VI interrupt
 (`pump_guest_kernel_field`) instead of jumping to the edge and draining. With
 no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
 view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
-`roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS),
-and drag and drop. ABI state and the event loop are once-per-process, so a
+`roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
+Windows x64), and drag and drop. The Windows picker runs GetOpenFileNameW
+on the picker thread and passes a native path to the same vetting step.
+Windows release builds use the GUI subsystem. Debug builds retain a console.
+ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
 takes the right quarter of the window and the frame is fitted into the rest;
