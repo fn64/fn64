@@ -79,6 +79,7 @@
 //! *consumer* wired to these accessors yet. That is future work; this slice
 //! is the shared bitfield contract those consumers will read.
 
+use fn64_render::ReservedImageFormat;
 use fn64_render_ir::PhysicalAddress;
 #[cfg(test)]
 use fn64_render_ir::QueueIdentity;
@@ -493,6 +494,23 @@ pub enum ImageFormat {
     ColorIndex,
     IntensityAlpha,
     Intensity,
+    Reserved(ReservedImageFormat),
+}
+
+impl ImageFormat {
+    /// Decodes the three-bit `G_IM_FMT` field in the low bits of `raw`.
+    pub(crate) const fn from_wire(raw: u32) -> Self {
+        match raw & 7 {
+            0 => Self::Rgba,
+            1 => Self::Yuv,
+            2 => Self::ColorIndex,
+            3 => Self::IntensityAlpha,
+            4 => Self::Intensity,
+            5 => Self::Reserved(ReservedImageFormat::Format5),
+            6 => Self::Reserved(ReservedImageFormat::Format6),
+            _ => Self::Reserved(ReservedImageFormat::Format7),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

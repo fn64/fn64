@@ -145,7 +145,8 @@ pub fn uint16_to_float4(i: u32, fmt: ImageFormat) -> [f32; 4] {
         ImageFormat::ColorIndex
         | ImageFormat::IntensityAlpha
         | ImageFormat::Intensity
-        | ImageFormat::Yuv => [0.0, 0.0, 0.0, 0.0],
+        | ImageFormat::Yuv
+        | ImageFormat::Reserved(_) => [0.0, 0.0, 0.0, 0.0],
     }
 }
 
@@ -173,7 +174,8 @@ pub fn uint32_to_float4(i: u32, fmt: ImageFormat) -> [f32; 4] {
         ImageFormat::ColorIndex
         | ImageFormat::IntensityAlpha
         | ImageFormat::Intensity
-        | ImageFormat::Yuv => [0.0, 0.0, 0.0, 0.0],
+        | ImageFormat::Yuv
+        | ImageFormat::Reserved(_) => [0.0, 0.0, 0.0, 0.0],
     }
 }
 
@@ -205,13 +207,17 @@ pub fn uint_to_float4(i: u32, siz: PixelSize, fmt: ImageFormat) -> [f32; 4] {
 /// (`FbCommon.hlsli:91-93`) and both route to
 /// `FloatToUINT8(oddColumn ? i.g : i.r)` -- `i[1]` (green) when
 /// `odd_column`, else `i[0]` (red). `Rgba`/`IntensityAlpha` are RT64's own
-/// stub arms and `Yuv` hits RT64's `default:` arm; all three return `0`.
+/// stub arms; `Yuv` and the reserved codes hit RT64's `default:` arm. All
+/// return `0`.
 pub fn float4_to_uint8(i: [f32; 4], fmt: ImageFormat, odd_column: bool) -> u8 {
     match fmt {
         ImageFormat::Intensity | ImageFormat::ColorIndex => {
             float_to_uint8(if odd_column { i[1] } else { i[0] })
         }
-        ImageFormat::Rgba | ImageFormat::IntensityAlpha | ImageFormat::Yuv => 0,
+        ImageFormat::Rgba
+        | ImageFormat::IntensityAlpha
+        | ImageFormat::Yuv
+        | ImageFormat::Reserved(_) => 0,
     }
 }
 
@@ -227,7 +233,8 @@ pub fn float4_to_uint32(i: [f32; 4], fmt: ImageFormat) -> u32 {
         ImageFormat::ColorIndex
         | ImageFormat::IntensityAlpha
         | ImageFormat::Intensity
-        | ImageFormat::Yuv => 0,
+        | ImageFormat::Yuv
+        | ImageFormat::Reserved(_) => 0,
     }
 }
 

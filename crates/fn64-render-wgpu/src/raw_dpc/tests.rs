@@ -8,6 +8,7 @@ use fn64_render_ir::{
 
 use super::*;
 use crate::TmemLoadKind;
+use fn64_render::ReservedImageFormat;
 
 mod load_span;
 
@@ -2152,6 +2153,77 @@ fn set_texture_image_upper_bits_do_not_change_the_load_block_journal() {
             0x224,
         )]
     );
+}
+
+/// The load reads the image's address, width and size, never its format, so a
+/// reserved format journals and moves the same bytes as format 0. Shape taken
+/// from the corpus stream in `docs/HARDWARE-AMBIGUITY.md` ("Reserved image
+/// formats"): both the image and the load tile carry the reserved value.
+#[test]
+fn reserved_image_formats_load_the_same_bytes_as_rgba() {
+    let decode = |format: u32| {
+        let mut words = vec![word(0, SET_TEXTURE_IMAGE, format << 21 | 2 << 19 | 7), 0x200];
+        words.extend([word(0, SET_TILE, format << 21 | 2 << 19), 7 << 24]);
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 7 << 12 | 0x200]);
+        decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(0x200, 0x210)])),
+            &RdpState::default(),
+        )
+        .unwrap()
+    };
+    let hle_load = |format: u32| {
+        let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let mut state = crate::tmem::TmemState::default();
+        let mut words = vec![word(0, SET_TEXTURE_IMAGE, format << 21 | 2 << 19 | 7), 0x200];
+        words.extend([word(0, SET_TILE, format << 21 | 2 << 19), 7 << 24]);
+        words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 7 << 12 | 0x200]);
+        words
+            .chunks_exact(2)
+            .filter_map(|pair| {
+                let opcode = (pair[0] >> 24 & 0x3f) as u8;
+                crate::tmem::decode_tmem_command_for_hle(opcode, pair[0], pair[1], layout, &mut state)
+                    .unwrap()
+            })
+            .map(|load| (load.source_ranges, load.layout, load.words_per_row))
+            .collect::<Vec<_>>()
+    };
+    let baseline = decode(0);
+    for (raw, format) in [
+        (5, ReservedImageFormat::Format5),
+        (6, ReservedImageFormat::Format6),
+        (7, ReservedImageFormat::Format7),
+    ] {
+        let decoded = decode(raw);
+        assert_eq!(u32::from(format.wire_code()), raw);
+        assert_eq!(
+            decoded.resource_plan().accesses(),
+            baseline.resource_plan().accesses()
+        );
+        let words = |decoded: &crate::DecodedRawDpc| {
+            let RawDpcCommandKind::LoadBlock(load) = decoded.commands()[3].kind() else {
+                panic!("expected LoadBlock");
+            };
+            decoded
+                .resource_plan()
+                .bind_tmem_transfer(load)
+                .unwrap()
+                .words()
+                .iter()
+                .map(|word| format!("{word:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(&decoded), words(&baseline));
+        assert_eq!(hle_load(raw), hle_load(0));
+        let tile = decoded
+            .staged_state()
+            .tmem()
+            .tile(crate::TileIndex::try_new(7).unwrap());
+        assert_eq!(
+            tile.descriptor().unwrap().format(),
+            ImageFormat::Reserved(format)
+        );
+    }
 }
 
 #[test]

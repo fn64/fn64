@@ -14,6 +14,41 @@ pub enum NeutralImageFormat {
     ColorIndex,
     IntensityAlpha,
     Intensity,
+    Reserved(ReservedImageFormat),
+}
+
+impl NeutralImageFormat {
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Self::Rgba => 0,
+            Self::Yuv => 1,
+            Self::ColorIndex => 2,
+            Self::IntensityAlpha => 3,
+            Self::Intensity => 4,
+            Self::Reserved(format) => format.wire_code(),
+        }
+    }
+}
+
+/// The three `G_IM_FMT` encodings the public manuals leave undefined. The
+/// tile and texture-image registers latch them like any other value; what a
+/// texel decodes to is recorded in `docs/HARDWARE-AMBIGUITY.md`
+/// ("Reserved image formats").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReservedImageFormat {
+    Format5,
+    Format6,
+    Format7,
+}
+
+impl ReservedImageFormat {
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Self::Format5 => 5,
+            Self::Format6 => 6,
+            Self::Format7 => 7,
+        }
+    }
 }
 
 /// Neutral mirror of the public `G_IM_SIZ` texel-size field.
@@ -523,7 +558,7 @@ impl RdpStateIdentity {
 
 fn descriptor_bytes(descriptor: NeutralTileDescriptor) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(16);
-    bytes.push(descriptor.format as u8);
+    bytes.push(descriptor.format.wire_code());
     bytes.push(descriptor.size as u8);
     bytes.extend_from_slice(&descriptor.line_words.to_be_bytes());
     bytes.extend_from_slice(&descriptor.tmem_word_address.to_be_bytes());
@@ -541,7 +576,7 @@ fn descriptor_bytes(descriptor: NeutralTileDescriptor) -> Vec<u8> {
 
 fn texture_image_bytes(image: NeutralTextureImage) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(8);
-    bytes.push(image.format as u8);
+    bytes.push(image.format.wire_code());
     bytes.push(image.size as u8);
     bytes.extend_from_slice(&image.width.to_be_bytes());
     bytes.extend_from_slice(&image.address.get().to_be_bytes());
@@ -583,7 +618,7 @@ pub struct NeutralColorImage {
 
 fn color_image_bytes(value: NeutralColorImage) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(10);
-    bytes.push(value.format as u8);
+    bytes.push(value.format.wire_code());
     bytes.push(value.size as u8);
     bytes.extend_from_slice(&value.width.to_be_bytes());
     bytes.extend_from_slice(&value.address.get().to_be_bytes());

@@ -27,7 +27,7 @@ pub use production::{
     RawDpcPlanRequest, RawDpcRetirementHandle, RawDpcRetirementStage, RawDpcSemanticCommandRef,
     RawDpcTerminalOutcome, RdpFillRectangleCommand, RdpFullSyncSite, RdpStateCommand,
     RdpStateIdentity, RdpTriangleCommand, ReadyPublication, ReadyRawDpcCommitCapsule,
-    RectViewportPixels, TmemLoadEpoch, TmemLoadKind, TmemLoadSemantics, TmemLoadShape,
+    RectViewportPixels, ReservedImageFormat, TmemLoadEpoch, TmemLoadKind, TmemLoadSemantics, TmemLoadShape,
     TmemTransferLayout, TriangleAccessSpan, TriangleSource,
 };
 

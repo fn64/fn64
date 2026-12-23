@@ -145,6 +145,29 @@ that path.
   it with each combination of those two bits. Compare the rendered texels
   against the low pattern, the previous TMEM contents and zero.
 
+## Reserved image formats
+
+- **Decision** — Set Texture Image and Set Tile latch image formats 5, 6 and
+  7. The raw and HLE decoders keep the value (`ImageFormat::Reserved`), and a
+  load moves the same bytes as with format 0. A 32-bit load tile keeps its
+  existing non-RGBA lane gap. With the TLUT on, sampling ignores the tile
+  format, as for every other format. With the TLUT off, sampling such a
+  tile traps by name. `fn64-render-reference` stores the raw field and traps
+  on the same sample. Set Color Image still rejects 5 to 7 in the raw
+  decoder. The reference refuses them for 16- and 32-bit targets when it
+  draws, not when it decodes, so an early rejection is a temporary lane gap.
+- **Evidence** — paraLLEl-RDP (ares 99a40a4) `op_set_texture_image` and
+  `op_set_tile` in `rdp_device.cpp` store the three bits unchecked. Its
+  `shaders/texture.h` `sample_texture` has no case for 5 to 7 and leaves the
+  texel uninitialized, so it does not settle sampling. In Stage D,
+  `d24b70cb3303` uses format 5, 16-bit for Set Texture Image and Set Tile
+  at field 7,259 for a Load Block through tile 7, then samples the bytes
+  through tile 0 as CI4. The surrounding commands are all defined and in the usual order.
+- **Alternatives and capture** — direct sampling could alias a defined
+  format. On hardware, load a known pattern, then draw it through a tile of
+  each reserved format at each size with the TLUT off, and compare the
+  texels with formats 0 to 4.
+
 ## Mirrored 32-bit texture loads
 
 - **Decision** — For a non-YUV 32-bit image and non-YUV 16-bit load tile,

@@ -275,6 +275,7 @@ fn neutral_image_format(format: fn64_render::NeutralImageFormat) -> ImageFormat 
         fn64_render::NeutralImageFormat::ColorIndex => ImageFormat::ColorIndex,
         fn64_render::NeutralImageFormat::IntensityAlpha => ImageFormat::IntensityAlpha,
         fn64_render::NeutralImageFormat::Intensity => ImageFormat::Intensity,
+        fn64_render::NeutralImageFormat::Reserved(format) => ImageFormat::Reserved(format),
     }
 }
 

@@ -647,6 +647,7 @@ mod texrect_timing_census {
             ImageFormat::ColorIndex => 2,
             ImageFormat::IntensityAlpha => 3,
             ImageFormat::Intensity => 4,
+            ImageFormat::Reserved(format) => format.wire_code(),
         }
     }
 

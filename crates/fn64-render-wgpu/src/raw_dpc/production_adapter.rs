@@ -256,6 +256,7 @@ fn neutral_image_format(format: ImageFormat) -> NeutralImageFormat {
         ImageFormat::ColorIndex => NeutralImageFormat::ColorIndex,
         ImageFormat::IntensityAlpha => NeutralImageFormat::IntensityAlpha,
         ImageFormat::Intensity => NeutralImageFormat::Intensity,
+        ImageFormat::Reserved(format) => NeutralImageFormat::Reserved(format),
     }
 }
 

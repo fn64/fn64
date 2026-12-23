@@ -52,6 +52,7 @@ const fn format_code(format: ImageFormat) -> u32 {
         ImageFormat::ColorIndex => 2,
         ImageFormat::IntensityAlpha => 3,
         ImageFormat::Intensity => 4,
+        ImageFormat::Reserved(format) => format.wire_code() as u32,
     }
 }
 
@@ -68,15 +69,9 @@ const fn size_code(size: PixelSize) -> u32 {
 /// `fn64_render`'s neutral wire-mirror enums (`NeutralImageFormat`/
 /// `NeutralPixelSize`) instead of this crate's own `ImageFormat`/
 /// `PixelSize` -- the two enums are 1:1 in variant meaning but distinct
-/// Rust types, so each needs its own match arm.
+/// Rust types, so each needs its own encoder.
 const fn neutral_format_code(format: fn64_render::NeutralImageFormat) -> u32 {
-    match format {
-        fn64_render::NeutralImageFormat::Rgba => 0,
-        fn64_render::NeutralImageFormat::Yuv => 1,
-        fn64_render::NeutralImageFormat::ColorIndex => 2,
-        fn64_render::NeutralImageFormat::IntensityAlpha => 3,
-        fn64_render::NeutralImageFormat::Intensity => 4,
-    }
+    format.wire_code() as u32
 }
 
 const fn neutral_size_code(size: fn64_render::NeutralPixelSize) -> u32 {

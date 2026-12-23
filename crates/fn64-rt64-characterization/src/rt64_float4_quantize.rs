@@ -352,7 +352,8 @@ pub fn float4_to_uint16(
         ImageFormat::ColorIndex
         | ImageFormat::IntensityAlpha
         | ImageFormat::Intensity
-        | ImageFormat::Yuv => 0,
+        | ImageFormat::Yuv
+        | ImageFormat::Reserved(_) => 0,
     }
 }
 

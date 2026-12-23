@@ -537,6 +537,7 @@ fn decode_ia16(value: u32) -> DecodedTexel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fn64_render::ReservedImageFormat;
 
     fn decode(format: ImageFormat, size: PixelSize, value: u32) -> DecodedTexel {
         let raw = RawTexel::try_new(size, value).unwrap();
@@ -762,14 +763,17 @@ mod tests {
         assert_eq!(decoded.rgba8888(), [0xff, 0xff, 0xff, 0xff]);
     }
 
-    // -- exhaustive 20 (format, size) pairs --
+    // -- exhaustive 32 (format, size) pairs --
 
-    const ALL_FORMATS: [ImageFormat; 5] = [
+    const ALL_FORMATS: [ImageFormat; 8] = [
         ImageFormat::Rgba,
         ImageFormat::Yuv,
         ImageFormat::ColorIndex,
         ImageFormat::IntensityAlpha,
         ImageFormat::Intensity,
+        ImageFormat::Reserved(ReservedImageFormat::Format5),
+        ImageFormat::Reserved(ReservedImageFormat::Format6),
+        ImageFormat::Reserved(ReservedImageFormat::Format7),
     ];
     const ALL_SIZES: [PixelSize; 4] = [
         PixelSize::Bits4,
@@ -779,7 +783,7 @@ mod tests {
     ];
 
     #[test]
-    fn exhaustive_20_pairs_classify_correctly() {
+    fn exhaustive_32_pairs_classify_correctly() {
         for &format in &ALL_FORMATS {
             for &size in &ALL_SIZES {
                 let raw = RawTexel::try_new(size, 0).unwrap();

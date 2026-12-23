@@ -335,13 +335,13 @@ impl MemberPlan {
                     plan.triangles += count;
                     let Some(key) = target else { continue };
                     let covers = scissor_rect(scissor, Rect::of(key));
-                    let yuv = matches!(
-                        table[usize::from(tile & 7)].0,
-                        Some(descriptor) if descriptor.format() == crate::ImageFormat::Yuv
+                    let undecoded_format = matches!(
+                        table[usize::from(tile & 7)].0.map(|descriptor| descriptor.format()),
+                        Some(crate::ImageFormat::Yuv | crate::ImageFormat::Reserved(_))
                     );
                     let supported = key.format() != ColorTargetFormat::Index8
                         && mode.cycle_type() != CycleType::Fill
-                        && !yuv;
+                        && !undecoded_format;
                     let depth = (mode.depth_compare_enabled() || mode.depth_update_enabled())
                         .then_some(z_image)
                         .flatten()

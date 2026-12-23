@@ -7,6 +7,7 @@ pub(super) fn image_format(format: fn64_render::NeutralImageFormat) -> crate::Im
         fn64_render::NeutralImageFormat::ColorIndex => crate::ImageFormat::ColorIndex,
         fn64_render::NeutralImageFormat::IntensityAlpha => crate::ImageFormat::IntensityAlpha,
         fn64_render::NeutralImageFormat::Intensity => crate::ImageFormat::Intensity,
+        fn64_render::NeutralImageFormat::Reserved(format) => crate::ImageFormat::Reserved(format),
     }
 }
 
@@ -28,6 +29,7 @@ pub(super) fn neutral_image_format(format: crate::ImageFormat) -> fn64_render::N
         crate::ImageFormat::ColorIndex => fn64_render::NeutralImageFormat::ColorIndex,
         crate::ImageFormat::IntensityAlpha => fn64_render::NeutralImageFormat::IntensityAlpha,
         crate::ImageFormat::Intensity => fn64_render::NeutralImageFormat::Intensity,
+        crate::ImageFormat::Reserved(format) => fn64_render::NeutralImageFormat::Reserved(format),
     }
 }
 

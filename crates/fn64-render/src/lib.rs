@@ -107,6 +107,7 @@ pub use render_ir::{
     RawDpcRetirementStage, RawDpcSemanticCommandRef, RawDpcTerminalOutcome,
     RdpFillRectangleCommand, RdpFullSyncSite, RdpStateCommand, RdpStateIdentity,
     RdpTriangleCommand, ReadyPublication, ReadyRawDpcCommitCapsule, RectViewportPixels,
+    ReservedImageFormat,
     StagedIrRdramWrite, TmemLoadEpoch, TmemLoadKind, TmemLoadSemantics, TmemLoadShape,
     TmemTransferLayout, TriangleAccessSpan, TriangleSource,
 };

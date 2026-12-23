@@ -1154,6 +1154,28 @@ mod tests {
         assert_eq!(decoded.texel().rgba8888(), [0xff, 0x00, 0x00, 0xff]);
     }
 
+    /// A reserved format takes the same two paths: the TLUT ignores it, and a
+    /// direct read has no defined decode, so it traps by name.
+    #[test]
+    fn reserved_formats_index_an_enabled_tlut_and_trap_on_a_direct_read() {
+        let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
+        let mut source = SparseSource::new();
+        source.write(0, 0x42);
+        source.write_quadricated_entry(0x42, 0xf801);
+        for raw in 5..=7 {
+            let format = ImageFormat::from_wire(raw);
+            let subject = tile(format, PixelSize::Bits8, 0, 0);
+            let decoded = read_texel(&source, subject, addressed, TextureLutMode::Rgba16).unwrap();
+            assert_eq!(decoded.texel().rgba8888(), [0xff, 0x00, 0x00, 0xff]);
+            assert!(matches!(
+                read_texel(&source, subject, addressed, TextureLutMode::Disabled),
+                Err(PhysicalTexelReadError::Direct(
+                    DirectTexelDecodeError::UnsupportedPair { format: refused, size: PixelSize::Bits8 }
+                )) if refused == format
+            ));
+        }
+    }
+
     /// The companion refutation: the SAME tile and bytes with the TLUT
     /// DISABLED must still refuse by format, so the test above cannot pass
     /// by the format check having been deleted outright.

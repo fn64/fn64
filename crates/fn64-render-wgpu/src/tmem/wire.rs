@@ -348,7 +348,7 @@ fn decode_texture_image(
     w1: u32,
     layout: PhysicalMemoryLayout,
 ) -> Result<TextureImage, TmemWireError> {
-    let format = image_format((w0 >> 21) & 7)?;
+    let format = ImageFormat::from_wire(w0 >> 21);
     let size = pixel_size((w0 >> 19) & 3);
     let width = u16::try_from((w0 & 0x0fff) + 1)
         .map_err(|_| TmemWireError::new("SetTextureImage width overflows u16"))?;
@@ -365,7 +365,7 @@ fn decode_texture_image(
 
 fn decode_tile_descriptor(w0: u32, w1: u32) -> Result<TileDescriptor, TmemWireError> {
     Ok(TileDescriptor::from_wire(
-        image_format((w0 >> 21) & 7)?,
+        ImageFormat::from_wire(w0 >> 21),
         pixel_size((w0 >> 19) & 3),
         ((w0 >> 9) & 0x01ff) as u16,
         TmemWordAddress::try_new((w0 & 0x01ff) as u16).map_err(TmemWireError::new)?,
@@ -1289,17 +1289,6 @@ fn tile_index(w1: u32) -> Result<TileIndex, TmemWireError> {
 
 fn coordinate(raw: u32) -> Result<TileCoordinate, TmemWireError> {
     TileCoordinate::try_new(raw as u16).map_err(TmemWireError::new)
-}
-
-fn image_format(raw: u32) -> Result<ImageFormat, TmemWireError> {
-    match raw {
-        0 => Ok(ImageFormat::Rgba),
-        1 => Ok(ImageFormat::Yuv),
-        2 => Ok(ImageFormat::ColorIndex),
-        3 => Ok(ImageFormat::IntensityAlpha),
-        4 => Ok(ImageFormat::Intensity),
-        _ => Err(TmemWireError::new("image format is reserved")),
-    }
 }
 
 const fn pixel_size(raw: u32) -> PixelSize {
