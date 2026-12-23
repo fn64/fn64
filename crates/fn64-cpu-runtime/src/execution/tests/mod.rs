@@ -1691,6 +1691,129 @@ mod successors {
         assert_eq!(observed[8].destination.bank, second);
     }
 
+    /// The last shard of an image may run past it. Those words belong to no
+    /// generation, and a runner that was linked there does not change that.
+    #[test]
+    fn a_warm_link_does_not_enter_a_shard_past_its_image() {
+        use crate::generation::{
+            BackedExecutableSpanV1, BackedPrecompiledGenerationCatalogV1, GenerationId,
+            PrecompiledGeneration, PrecompiledGenerationBackingV1, PrecompiledGenerationCatalog,
+            PrecompiledShard,
+        };
+        const PAST_IMAGE: GuestPc = GuestPc::new(VA.get() + 4);
+        fn run(
+            entry: ExecutionKey,
+            _: InstructionBudget,
+            _: &mut RecompContext,
+            _: &mut Rdram<'_>,
+        ) -> BlockRun {
+            let exit = if entry.pc == VA {
+                BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: PAST_IMAGE,
+                }
+            } else {
+                BlockExit::ThreadReturn
+            };
+            BlockRun::new(exit, 1)
+        }
+        let bank = BankId::new(0xc111);
+        let word = 0x2402_0001u32;
+        let image = word.to_be_bytes();
+        let shard_end = GuestPc::new(VA.get() + 8);
+        let mut blocks = BlockProgram::new();
+        blocks
+            .register(
+                CodeBank::new(bank, VA, vec![word; 2]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    run,
+                    ProgramArtifactIdentity::new([0x91; 32]),
+                ),
+            )
+            .unwrap();
+        let program = CatalogBlockProgramV1::new(
+            blocks,
+            ExecutionKey::new(bank, VA),
+            InstructionBudget::new(4).unwrap(),
+        )
+        .unwrap();
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog
+            .register(
+                PrecompiledGeneration::new(
+                    GenerationId::new(1),
+                    VA,
+                    PAST_IMAGE,
+                    VA,
+                    PAST_IMAGE,
+                    Sha256::digest(image).into(),
+                    vec![PrecompiledShard::new(bank, VA, shard_end).unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let backing = PrecompiledGenerationBackingV1::new(
+            GenerationId::new(1),
+            vec![BackedExecutableSpanV1::new(VA, 0x100, 4).unwrap()],
+        )
+        .unwrap();
+        let mut generations =
+            BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
+        program.validate_precompiled_generations(&generations).unwrap();
+        generations
+            .activate_for_fetch_with_physical(VA, |physical| {
+                image[usize::try_from(physical - 0x100).unwrap()]
+            })
+            .unwrap();
+        let generations = std::cell::RefCell::new(generations);
+        let hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+        let dispatch = |native_images: bool| {
+            let dispatch = if native_images {
+                CatalogBlockProgramV1::dispatch_native_images_at_budget
+            } else {
+                CatalogBlockProgramV1::dispatch_exposing_exceptions_with_generation_cell_at_budget
+            };
+            let run = dispatch(
+                &program,
+                program.entry(),
+                &hosts,
+                &NoLateHostBindings,
+                &generations,
+                InstructionBudget::new(4).unwrap(),
+                &mut RecompContext::new(),
+                &mut Rdram::new(&mut []),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    run.exit,
+                    BlockExit::Fault(CpuFault {
+                        kind: CpuFaultKind::UnmappedPc { .. },
+                        ..
+                    })
+                ),
+                "{:?}",
+                run.exit
+            );
+            assert_eq!(run.blocks, 1);
+        };
+        dispatch(false);
+        dispatch(true);
+        // A dispatch without generations links the word.
+        let linked = program
+            .dispatch_exposing_exceptions_at(
+                ExecutionKey::new(bank, PAST_IMAGE),
+                &hosts,
+                &mut RecompContext::new(),
+                &mut Rdram::new(&mut []),
+            )
+            .unwrap();
+        assert_eq!(linked.exit, BlockExit::ThreadReturn);
+        dispatch(false);
+        dispatch(true);
+    }
+
     fn zero_progress_executable_write_runner(
         entry: ExecutionKey,
         _budget: InstructionBudget,

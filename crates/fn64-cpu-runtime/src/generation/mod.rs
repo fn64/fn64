@@ -8,6 +8,7 @@
 //! native artifact rather than recompiling it.
 
 use std::fmt;
+use std::ops::Range;
 
 use sha2::{Digest, Sha256};
 
@@ -621,6 +622,9 @@ pub struct ActiveGenerationSegment {
 pub struct PrecompiledGenerationCatalog {
     generations: Vec<PrecompiledGeneration>,
     active: Vec<ActiveSegment>,
+    /// Every address some generation's image holds: sorted, and neither
+    /// overlapping nor touching.
+    covered: Vec<Range<GuestPc>>,
 }
 
 impl PrecompiledGenerationCatalog {
@@ -658,10 +662,32 @@ impl PrecompiledGenerationCatalog {
                 second: generation.id,
             });
         }
+        self.cover(generation.image_start..generation.image_end);
         self.generations.push(generation);
         self.generations
             .sort_unstable_by_key(|candidate| candidate.id);
         Ok(())
+    }
+
+    fn cover(&mut self, mut image: Range<GuestPc>) {
+        let first = self
+            .covered
+            .partition_point(|range| range.end < image.start);
+        let last = self
+            .covered
+            .partition_point(|range| range.start <= image.end);
+        let touching = &self.covered[first..last];
+        if let (Some(head), Some(tail)) = (touching.first(), touching.last()) {
+            image = image.start.min(head.start)..image.end.max(tail.end);
+        }
+        self.covered.splice(first..last, [image]);
+    }
+
+    /// Whether some generation's image holds `pc`, active or not.
+    #[inline]
+    pub fn covers(&self, pc: GuestPc) -> bool {
+        let after = self.covered.partition_point(|range| range.start <= pc);
+        after > 0 && pc < self.covered[after - 1].end
     }
 
     pub fn active_generations(&self) -> Vec<GenerationId> {
@@ -737,11 +763,7 @@ impl PrecompiledGenerationCatalog {
         {
             return Ok(self.generations[segment.generation].key(pc));
         }
-        if self
-            .generations
-            .iter()
-            .any(|generation| generation.contains(pc))
-        {
+        if self.covers(pc) {
             Err(GenerationLookupError::NoActiveGeneration { pc })
         } else {
             Err(GenerationLookupError::UnmappedPc { pc })
@@ -1197,6 +1219,12 @@ impl BackedPrecompiledGenerationCatalogV1 {
         }
 
         digest.finalize().into()
+    }
+
+    /// Whether some generation's image holds `pc`, active or not.
+    #[inline]
+    pub fn covers(&self, pc: GuestPc) -> bool {
+        self.catalog.covers(pc)
     }
 
     pub fn contains_reserved_bank(&self, bank: BankId) -> bool {

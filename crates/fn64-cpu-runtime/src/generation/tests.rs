@@ -1215,6 +1215,41 @@
     }
 
     #[test]
+    fn covered_addresses_are_those_of_the_images_in_any_order() {
+        // Overlapping, nested, touching, apart, and one that joins two others.
+        let images: [(u32, usize); 8] = [
+            (0x400, 4),
+            (0x100, 8),
+            (0x108, 2),
+            (0x11c, 3),
+            (0x128, 1),
+            (0x300, 2),
+            (0x0f0, 2),
+            (0x308, 62),
+        ];
+        for rotation in 0..images.len() {
+            let mut catalog = PrecompiledGenerationCatalog::new();
+            let mut registered = Vec::new();
+            for index in 0..images.len() {
+                let id = (index + rotation) % images.len();
+                let (offset, words) = images[id];
+                let start = GuestPc::new(VA.get() + offset);
+                let id = id as u64 + 1;
+                let bytes = vec![id as u8; 4 * words];
+                catalog
+                    .register(generation_at(id, 10 + id, start, &bytes))
+                    .unwrap();
+                registered.push(start.get()..start.get() + 4 * words as u32);
+                for pc in (VA.get()..VA.get() + 0x440).step_by(2) {
+                    let held = registered.iter().any(|image| image.contains(&pc));
+                    assert_eq!(catalog.covers(GuestPc::new(pc)), held, "{pc:#x}");
+                }
+            }
+            assert_eq!(catalog.covered.len(), 3, "{:?}", catalog.covered);
+        }
+    }
+
+    #[test]
     fn cpu_receipt_lazy_overlay_retry_preserves_indirect_provenance() {
         use crate::{BlockExit, CpuFault, CpuFaultKind, ProgramArtifactIdentity};
         let mut catalog = PrecompiledGenerationCatalog::new();
