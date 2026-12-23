@@ -4,7 +4,7 @@
 //! header that refuses another game, another format or a damaged file before
 //! any of it is decoded, and waits for an instant the session can be saved at.
 
-use fn64_abi::save_state::{blocker, FORMAT_VERSION};
+use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
@@ -14,6 +14,8 @@ use std::time::SystemTime;
 const MAGIC: [u8; 8] = *b"fn64stat";
 /// Far above any real payload; bounds what a crafted file can make us inflate.
 const MAX_PAYLOAD_BYTES: u64 = 64 << 20;
+/// Bounds what a damaged file can make us read. A real payload compresses.
+const MAX_FILE_BYTES: u64 = MAX_PAYLOAD_BYTES;
 /// Two NTSC fields of master cycles. An RDP batch or interrupt delivery that
 /// blocks a save clears well inside one.
 const MAX_SETTLE_CYCLES: u64 = 2 * 93_750_000 / 60;
@@ -142,18 +144,21 @@ impl StateSlots {
     }
 
     pub fn read(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
-        match std::fs::read(self.path(slot)) {
-            Ok(file) => decode_file(self.rom_sha256, &file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(StateFileError::Empty)
-            }
-            Err(error) => Err(error.into()),
+        let file = std::fs::File::open(self.path(slot)).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => StateFileError::Empty,
+            _ => error.into(),
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(StateFileError::Damaged);
         }
+        decode_file(self.rom_sha256, &bytes)
     }
 }
 
-/// Step the session to the next instant it can be saved or replaced at.
-fn settle() -> Result<(), SaveStateError> {
+/// Step the session to the next instant `blocker` allows.
+fn settle(blocker: fn() -> Option<SaveBlocker>) -> Result<(), SaveStateError> {
     let limit = fn64_abi::sim_time() + MAX_SETTLE_CYCLES;
     loop {
         match blocker() {
@@ -173,14 +178,22 @@ fn settle() -> Result<(), SaveStateError> {
 
 /// Capture this thread's session, stepping it first if it is mid-work.
 pub fn capture_session() -> Result<Vec<u8>, SaveStateError> {
-    settle()?;
+    settle(blocker)?;
     fn64_abi::save_state::capture()
 }
 
 /// Replace this thread's session. An error leaves it running where it was.
-pub fn restore_session(state: LoadableState) -> Result<(), SaveStateError> {
-    settle()?;
-    state.restore()
+///
+/// Settling runs the guest, which can still write the player's saves.
+/// `before_apply` runs after that and right before the state replaces them, so
+/// back them up there and nowhere earlier. Its error cancels the load.
+pub fn restore_session<E: From<SaveStateError>>(
+    state: LoadableState,
+    before_apply: impl FnOnce(&LoadableState) -> Result<(), E>,
+) -> Result<(), E> {
+    settle(load_blocker)?;
+    before_apply(&state)?;
+    Ok(state.restore()?)
 }
 
 #[cfg(test)]

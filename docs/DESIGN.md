@@ -1502,7 +1502,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   versions; raise `fn64_abi::save_state::FORMAT_VERSION` with any encoding
   change.
 - **Player saves:** a load restores the cartridge save and the port 1 Controller
-  Pak. Whichever file differs is first copied to `<file>.pre-load.bak`.
+  Pak. Whichever file differs is first copied to `<file>.pre-load.bak`. The
+  copy is made after the session settles, including any EEPROM block still being
+  programmed, because settling runs the guest and the guest can save.
 
 #### Instruction-exact savestate transplant is NOT REPRESENTABLE on the function lanes (negative result, 2026-07-14)
 

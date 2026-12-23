@@ -81,6 +81,7 @@ pub use session::SaveStates;
 #[cfg(fn64_runtime_rom)]
 mod session {
     use super::*;
+    use crate::save_file::ControllerPakFile;
     use fn64_session::save_states::{
         capture_session, restore_session, write_atomically, LoadableState, StateFileError,
         StateSlots,
@@ -88,6 +89,7 @@ mod session {
     use std::error::Error;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::rc::Weak;
     use std::thread::JoinHandle;
 
     /// Suffix of the save files a load is about to replace.
@@ -97,7 +99,7 @@ mod session {
     pub struct SaveStates {
         slots: StateSlots,
         cartridge_save: PathBuf,
-        controller_pak: PathBuf,
+        controller_pak: Weak<ControllerPakFile>,
         board: SaveStateBoard,
         /// Compression and the disk write of the last save.
         writer: Option<(StateSlot, JoinHandle<Result<(), StateFileError>>)>,
@@ -106,7 +108,11 @@ mod session {
     impl SaveStates {
         /// `cartridge_save` and `controller_pak` are the player's save files,
         /// backed up before a load replaces what they hold.
-        pub fn new(slots: StateSlots, cartridge_save: PathBuf, controller_pak: PathBuf) -> Self {
+        pub fn new(
+            slots: StateSlots,
+            cartridge_save: PathBuf,
+            controller_pak: Weak<ControllerPakFile>,
+        ) -> Self {
             let board = SaveStateBoard::default();
             board.set_saved_at(slots.saved_at());
             Self { slots, cartridge_save, controller_pak, board, writer: None }
@@ -167,15 +173,15 @@ mod session {
 
         fn try_load(&self, slot: StateSlot) -> Result<(), Box<dyn Error>> {
             let state = LoadableState::decode(&self.slots.read(session_slot(slot))?)?;
-            if let Some(blocker @ fn64_abi::save_state::SaveBlocker::Unsupported(_)) =
-                fn64_abi::save_state::blocker()
-            {
-                return Err(fn64_abi::save_state::SaveStateError::from(blocker).into());
-            }
-            fn64_abi::flush_save()?;
-            back_up(&self.cartridge_save, state.cartridge_save())?;
-            back_up(&self.controller_pak, state.controller_pak_image(0))?;
-            Ok(restore_session(state)?)
+            restore_session(state, |state| {
+                fn64_abi::flush_save()?;
+                back_up(&self.cartridge_save, state.cartridge_save())?;
+                if let Some(pak) = self.controller_pak.upgrade() {
+                    pak.flush_port_one()?;
+                    back_up(pak.path(), state.controller_pak_image(0))?;
+                }
+                Ok(())
+            })
         }
 
         fn report_failed(&self, verb: &str, slot: StateSlot, reason: &(impl std::fmt::Display + ?Sized)) {
@@ -235,7 +241,7 @@ mod session {
             let mut states = SaveStates::new(
                 slots.clone(),
                 dir.path().join("game.sav"),
-                dir.path().join("game.mpk"),
+                Weak::new(),
             );
             let board = states.board();
             // No guest was booted on this thread.

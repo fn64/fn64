@@ -379,6 +379,16 @@ pub fn blocker() -> Option<SaveBlocker> {
     })
 }
 
+/// Why the session cannot be replaced right now: [`blocker`], or an EEPROM
+/// block the chip accepted but has not programmed. A load would drop that
+/// block before the player's save file, or a backup of it, ever held it.
+pub fn load_blocker() -> Option<SaveBlocker> {
+    blocker().or_else(|| {
+        with_host(|host| host.device_fabric.pi_dma().pending_eeprom_write_snapshot())
+            .map(|_| SaveBlocker::Busy("the cartridge is writing a save"))
+    })
+}
+
 /// Encode the session, then continue it from the encoded state, so this
 /// timeline and a later [`LoadableState::restore`] start from the same
 /// machine: anything left out of the format is reset in both.

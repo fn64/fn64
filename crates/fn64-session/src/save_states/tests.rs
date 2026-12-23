@@ -74,6 +74,10 @@ fn boot_cartridge(prepared: crate::PreparedRom) {
     installed.start(StartOptions::default()).expect("start");
 }
 
+fn restore(state: LoadableState) -> Result<(), SaveStateError> {
+    restore_session(state, |_| Ok(()))
+}
+
 fn run_field() {
     let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
     let start = vi_interrupts();
@@ -141,7 +145,7 @@ fn a_loaded_session_replays_120_fields_bit_for_bit() {
             let serviced = read_u32((COUNTERS & 0xff_ffff) + 4 * source);
             assert!(serviced > 100, "interrupt source {source} ran {serviced} times");
         }
-        LoadableState::decode(&state).and_then(restore_session).expect("restore");
+        LoadableState::decode(&state).and_then(restore).expect("restore");
         (state, saved, run_and_digest(FIELDS_COMPARED))
     });
     let distinct: std::collections::HashSet<_> = saved.iter().collect();
@@ -155,7 +159,7 @@ fn a_loaded_session_replays_120_fields_bit_for_bit() {
     let from_disk = slots.read(StateSlot::default()).expect("read");
     let fresh = on_session_thread(move || {
         boot();
-        LoadableState::decode(&from_disk).and_then(restore_session).expect("restore");
+        LoadableState::decode(&from_disk).and_then(restore).expect("restore");
         run_and_digest(FIELDS_COMPARED)
     });
     assert_same_timeline("a fresh session", &saved, &fresh);
@@ -185,7 +189,7 @@ fn a_refused_load_leaves_the_session_unchanged() {
             fn64_runtime::SaveType::Eeprom4k,
         )));
         let before = capture_session().expect("capture");
-        let error = LoadableState::decode(&state).and_then(restore_session).unwrap_err();
+        let error = LoadableState::decode(&state).and_then(restore).unwrap_err();
         assert!(matches!(error, SaveStateError::Incompatible(_)), "{error}");
         assert_eq!(capture_session().expect("capture"), before);
     });
@@ -209,19 +213,73 @@ fn a_supplied_rom_replays_120_fields_bit_for_bit() {
         (0..fields).for_each(|_| run_field());
         let state = capture_session().expect("capture");
         let saved = run_and_digest(FIELDS_COMPARED);
-        LoadableState::decode(&state).and_then(restore_session).expect("restore");
+        LoadableState::decode(&state).and_then(restore).expect("restore");
         (state, saved, run_and_digest(FIELDS_COMPARED))
     });
     assert_same_timeline("the loaded session", &saved, &loaded);
     let fresh = on_session_thread(move || {
         boot_again();
-        LoadableState::decode(&state).and_then(restore_session).expect("restore");
+        LoadableState::decode(&state).and_then(restore).expect("restore");
         run_and_digest(FIELDS_COMPARED)
     });
     assert_same_timeline("a fresh session", &saved, &fresh);
 }
 
+/// The guest writes its save while the load settles: the backup hook must find
+/// those bytes in the save file, before the state replaces them.
+#[test]
+fn a_save_that_lands_while_a_load_settles_is_on_disk_before_the_load_applies() {
+    const WRITTEN: [u8; 8] = *b"progress";
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let save = root.path().join("game.sav");
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(
+            fn64_runtime::FileSaveStorage::open_for_device(&save, fn64_runtime::SaveType::Eeprom4k)
+                .expect("save file"),
+        ));
+        let state = capture_session().expect("capture");
+
+        let mut buffer = [0u32; 2];
+        for (word, bytes) in buffer.iter_mut().zip(WRITTEN.chunks_exact(4)) {
+            *word = u32::from_be_bytes(bytes.try_into().unwrap());
+        }
+        let mut ctx = fn64_abi::RecompContext::zeroed();
+        ctx.r6 = 0xffff_ffff_8000_0000;
+        // SAFETY: the call reads one eight-byte block at the start of `buffer`.
+        unsafe { fn64_abi::osEepromWrite_recomp(buffer.as_mut_ptr().cast(), &mut ctx) };
+        assert_eq!(ctx.r2, 0, "the chip accepted the block");
+        let on_disk = || std::fs::read(&save).expect("save file")[..8].to_vec();
+        assert_eq!(on_disk(), [0xff; 8], "the block is latched, not programmed");
+
+        let load = || LoadableState::decode(&state).expect("decode");
+        let cancelled = restore_session(load(), |state| {
+            assert_eq!(on_disk(), WRITTEN);
+            assert_eq!(state.cartridge_save().expect("save")[..8], [0xff; 8]);
+            Err(SaveStateError::Busy("the backup failed"))
+        });
+        assert!(matches!(cancelled, Err(SaveStateError::Busy("the backup failed"))));
+        assert_eq!(on_disk(), WRITTEN, "a failed backup cancels the load");
+        restore(load()).expect("restore");
+        assert_eq!(on_disk(), [0xff; 8]);
+    });
+}
+
 const ROM: [u8; 32] = [7; 32];
+
+#[test]
+fn an_oversized_slot_file_is_refused_without_reading_it_whole() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let slots = StateSlots::new(root.path(), ROM);
+    slots.write(StateSlot::One, b"session").expect("write");
+    // Sparse, and more than any allocation could hold.
+    std::fs::File::options()
+        .write(true)
+        .open(slots.path(StateSlot::One))
+        .and_then(|file| file.set_len(1 << 40))
+        .expect("grow the file");
+    assert!(matches!(slots.read(StateSlot::One), Err(StateFileError::Damaged)));
+}
 
 #[test]
 fn a_state_file_opens_only_for_its_own_game() {

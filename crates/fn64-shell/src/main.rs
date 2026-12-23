@@ -1928,8 +1928,11 @@ mod game {
                 );
                 crate::save_states::SaveStates::new(
                     fn64_session::save_states::StateSlots::new(&profile_paths.states_dir(), digest),
-                    save.clone(),
-                    save.with_extension("p1.mpk"),
+                    save,
+                    controller_pak_file
+                        .as_ref()
+                        .map(std::rc::Rc::downgrade)
+                        .unwrap_or_default(),
                 )
             });
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
