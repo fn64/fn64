@@ -97,6 +97,14 @@ class Approval(fixtures.Landing):
         self.assertFalse(decision.exists())
         self.train_push.assert_called_once_with(doc)
 
+    def test_decision_elapsed_limit(self):
+        head = self.change("scripts/runtime_screen.py")
+        path = self.sign(head)
+        issued = json.loads(path.read_bytes())["monotonic_ns"]
+        with patch.object(time, "monotonic_ns", return_value=issued + receipt.APPROVAL_TTL * 10**9):
+            with self.assertRaisesRegex(ValueError, "stale"):
+                receipt.verify(self.base, head)
+
     def test_decision_clock_rollback(self):
         head = self.change("scripts/runtime_screen.py")
         self.sign(head)

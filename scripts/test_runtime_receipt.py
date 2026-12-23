@@ -402,6 +402,26 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
         with self.assertRaises(ValueError):
             receipt.verify(self.base, commits[-1])
 
+    def test_input_drift_prevents_skip(self):
+        self.replay_fixture()
+        original, read = screen.build, screen.inputs
+
+        def same(sha, out):
+            path = original(sha, out)
+            path.write_bytes(b"same")
+            return path
+
+        def changed_after_build(index, keys):
+            data = read(index, keys)
+            if len(self.built) == 2:
+                data["rom-0000"] = ("changed", "different")
+            return data
+
+        head = self.change("runtime")
+        with patch.object(screen, "build", same), patch.object(screen, "inputs", changed_after_build):
+            out = self.perform(self.base, head)
+        self.assertEqual(set(json.loads((out / "report.json").read_bytes())["phases"]), {"full", "1500"})
+
     def test_identical_build_receipt(self):
         self.replay_fixture()
         original = screen.build
