@@ -963,9 +963,9 @@ mod game {
         frame_dump_dir: Option<std::path::PathBuf>,
         last_presented_source_generation: Option<fn64_abi::PresentedSourceFieldGeneration>,
         last_presented_post_vi_generation: Option<fn64_abi::PresentedPostViFieldGeneration>,
-        /// Immutable emulated-cycle/host-wall epoch, established only after
-        /// guest code installs H_SYNC/V_SYNC. Individual VI deadlines are
-        /// always mapped from this epoch rather than accumulated or rebased.
+        /// Emulated-cycle/host-wall epoch, established only after guest code
+        /// installs H_SYNC/V_SYNC. Individual VI deadlines are mapped from it
+        /// rather than accumulated; lag beyond the catch-up bound moves it.
         emulated_wall_clock: Option<crate::timing::EmulatedWallClock>,
         last_pump_started: Option<std::time::Instant>,
         frame_intervals: TimingWindow,
@@ -3703,7 +3703,7 @@ mod game {
                 };
             }
 
-            let wall_clock = *self.emulated_wall_clock.get_or_insert_with(|| {
+            let wall_clock = self.emulated_wall_clock.get_or_insert_with(|| {
                 crate::timing::EmulatedWallClock::new(fn64_abi::emulated_now(), now_t)
             });
             let scheduled_deadline = wall_clock.deadline(
@@ -3713,6 +3713,8 @@ mod game {
             if self.in_flight_field.is_none() && now_t < scheduled_deadline {
                 return Flow::Continue;
             }
+            let reanchored = self.in_flight_field.is_none()
+                && wall_clock.forgive_lag(scheduled_deadline, now_t);
             if self.in_flight_field.is_none() {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
             }
@@ -3771,7 +3773,7 @@ mod game {
                 now_t,
                 scheduled_deadline,
                 following_deadline,
-                false,
+                reanchored,
                 present_dependency,
             ) {
                 // Bounded run. The DPC copy census reports from an `atexit`

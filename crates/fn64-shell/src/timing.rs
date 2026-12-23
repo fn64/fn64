@@ -126,9 +126,15 @@ fn emulated_duration_to_wall(cycles: fn64_runtime::Cycles) -> Duration {
     )
 }
 
-/// Immutable correspondence between the monotonic emulated master clock and
-/// host wall time. Every deadline is derived from the original epoch, so
-/// per-field rounding and late host work cannot accumulate or rewrite pace.
+/// Maximum time the emulator can recover by running faster. A short
+/// hitch is repaid, which refills the audio ring. Without a bound, a slow scene
+/// is repaid too: the game later runs above full speed for as long as it ran
+/// below it, and overflows the ring while it does.
+pub const MAX_CATCH_UP: Duration = Duration::from_millis(50);
+
+/// Correspondence between the monotonic emulated master clock and host wall
+/// time. Every deadline is derived from one epoch, so per-field rounding does
+/// not accumulate; [`Self::forgive_lag`] is the only thing that moves it.
 #[derive(Clone, Copy, Debug)]
 pub struct EmulatedWallClock {
     emulated_epoch: fn64_runtime::EmulatedInstant,
@@ -144,6 +150,16 @@ impl EmulatedWallClock {
             emulated_epoch,
             wall_epoch,
         }
+    }
+
+    /// Write off all but [`MAX_CATCH_UP`] of the lag at a pump that starts at
+    /// `now` for `deadline`. Returns whether the epoch moved.
+    pub fn forgive_lag(&mut self, deadline: std::time::Instant, now: std::time::Instant) -> bool {
+        let lost = now
+            .saturating_duration_since(deadline)
+            .saturating_sub(MAX_CATCH_UP);
+        self.wall_epoch += lost;
+        !lost.is_zero()
     }
 
     pub fn deadline(self, target: fn64_runtime::EmulatedInstant) -> std::time::Instant {
@@ -524,6 +540,22 @@ mod tests {
                 .duration_since(wall),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn a_hitch_is_repaid_in_full_and_a_slow_scene_only_up_to_the_bound() {
+        let wall = std::time::Instant::now();
+        let field = fn64_runtime::EmulatedInstant::new(0);
+        let mut clock = EmulatedWallClock::new(field, wall);
+
+        assert!(!clock.forgive_lag(clock.deadline(field), wall + MAX_CATCH_UP));
+        assert_eq!(clock.deadline(field), wall);
+        assert!(!clock.forgive_lag(wall + Duration::from_millis(1), wall), "early pump");
+        assert_eq!(clock.deadline(field), wall);
+
+        let now = wall + Duration::from_secs(3);
+        assert!(clock.forgive_lag(clock.deadline(field), now));
+        assert_eq!(clock.deadline(field), now - MAX_CATCH_UP);
     }
 
     #[test]

@@ -1090,7 +1090,8 @@ CONTROL-gated or FIFO-waiting payload cannot start host playback. An idle
 enabled AI starts its first accepted DMA immediately in emulated time.
 Letting host depth leak into `AI_LEN` would make guest buffer sizing depend on
 host latency rather than N64 hardware state. The host ring allocates its full
-250 ms bound before playback and keeps the producer's drop-oldest policy. A
+250 ms bound before playback and keeps the producer's drop-oldest policy as a
+last resort; ring depth control (below) holds it near 80 ms. A
 preallocated lock-free queue gives the emulation thread unique admission
 ownership and the cpal closure unique normal-consumption ownership;
 producer-side overflow eviction is the only second pop authority. Every
@@ -1120,9 +1121,9 @@ The backend reports that generation even while it has no complete anchor, so a
 joined presentation diagnostic can discard the prior correlation immediately
 and wait for a later DMA to establish a complete anchor in the new generation.
 
-The shell maps exact scheduled VI instants through one fixed emulated-cycle to
-host-wall epoch rather than accumulating rounded field durations or rebasing
-after slow work. Audio presentation anchors are correlation measurements only:
+The shell maps exact scheduled VI instants through one emulated-cycle to
+host-wall epoch rather than accumulating rounded field durations. Lag beyond
+50 ms moves that epoch (`EmulatedWallClock::forgive_lag`). Audio presentation anchors are correlation measurements only:
 callback-inserted silence or host buffering must not feed back into VI or guest
 pace. The callback never advances or retimes the executor, AI, VI, a timer, or
 any guest-visible clock.
@@ -3077,18 +3078,20 @@ event heap, VI epoch, AI start/deadline state, and device trace timestamps use
 that distinction internally. Stable evidence encoders continue to write their
 numeric cycle values, preserving the versioned wire while preventing runtime
 code from adding two positions or treating a duration as a deadline.
-The shell retains one immutable wall epoch and projects each exact VI deadline
-from its absolute cycle position. It does not add rounded field durations,
-replace the epoch when host work misses a deadline, or recalibrate from cpal
-playback observations. Complete cpal anchors measure the host presentation
+The shell retains one wall epoch and projects each exact VI deadline from its
+absolute cycle position. It does not add rounded field durations or recalibrate
+from cpal playback observations. A hitch of up to 50 ms is repaid by running
+fast, which refills the audio ring. The epoch moves past any lag beyond that:
+repaying a slow scene in full made the game later run above full speed for as
+long as it had run below it, and overflowed the ring. Complete cpal anchors measure the host presentation
 phase of the deterministic clock; they are never pace inputs.
 Before that epoch can be established, the graphical shell submits one
 content-neutral black field through the same pixels texture upload,
 presentation shader, viewport, queue, and surface path used by ordinary
 fields. This host-only prewarm cannot advance guest time or create a VI
 observation. It prevents lazy host pipeline construction from becoming debt on
-the first guest VI deadline; subsequent real stalls remain debt and the
-immutable mapping repays them without changing the emulated clock rate.
+the first guest VI deadline; subsequent real stalls remain debt, repaid up to
+the bound above without changing the emulated clock rate.
 The shell likewise starts the host cpal stream before establishing that epoch,
 while an explicit inactive delivery gate makes every early callback emit
 content-neutral silence without touching queued guest PCM, underrun health, or
@@ -3097,7 +3100,15 @@ metadata before a Release activates delivery; the realtime callback must
 Acquire that state before it can inspect the ring. Host device activation is
 therefore setup, while guest AI start remains the sole authority that admits
 tracked PCM to playback.
-When the ring runs short, the callback takes whole frames only, fades each
+Ring depth control (`fn64_audio::rate_control`) runs on the producer once per
+AI DMA and aims for 80 ms. It bends the resampling ratio by at most 1%, enough
+for clock drift. The resampler keeps its phase and filter history through every
+ratio change, including `osAiSetFrequency`. A game that misses its frame rate
+needs more: a DMA that would leave less than 65 ms queued is preceded by a
+repeat of up to three signal periods, and one that would leave more than 130 ms
+skips a period (`fn64_audio::time_splice`). Splices keep pitch and are chosen
+where the waveform matches itself. None of this changes guest time or `AI_LEN`.
+When the ring still runs short, the callback takes whole frames only, fades each
 channel from its last sample to silence over 5 ms, waits until 50 ms of PCM is
 queued again, and fades back in over 5 ms. Silence during that wait counts as
 underrun.

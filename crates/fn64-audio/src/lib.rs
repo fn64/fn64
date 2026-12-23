@@ -65,9 +65,11 @@ pub mod hle_outcome;
 pub mod hle_rspboot;
 pub mod hle_snapshot;
 pub mod hle_transaction;
+mod rate_control;
 pub mod rsp;
 pub mod standard_abi;
 pub mod task_capture;
+mod time_splice;
 mod units;
 pub mod whole_task;
 
@@ -743,6 +745,12 @@ impl OutputLandmarks {
         match kind {
             LandmarkKind::Presentation => self.presentation = Some((id, offset)),
             LandmarkKind::Sync => self.sync = Some((id, offset)),
+        }
+    }
+
+    fn shift(&mut self, slots: isize) {
+        for (_, offset) in [&mut self.presentation, &mut self.sync].into_iter().flatten() {
+            *offset = offset.saturating_add_signed(slots);
         }
     }
 }
@@ -1622,6 +1630,11 @@ impl HostPcmDeliveryGate {
             .unwrap_or_else(|state| {
                 panic!("host PCM delivery gate activated from invalid state {state}")
             });
+    }
+
+    /// Whether the callback is draining the ring.
+    fn is_draining(&self) -> bool {
+        self.is_active() && self.primed.load(Ordering::Acquire)
     }
 
     fn is_active(&self) -> bool {
@@ -2590,6 +2603,7 @@ pub struct CpalBackend {
     /// analysis, never as the exact conversion authority.
     guest_sample_period: Option<AiSamplePeriod>,
     resampler: BandlimitedResampler,
+    depth_control: rate_control::RingDepthControl,
     /// Reused producer-side conversion storage. Its capacity is reserved from
     /// the exact rate ratio before resampling, avoiding a guaranteed growth
     /// allocation for common 28.8/32 kHz -> 48 kHz conversion.
@@ -2641,6 +2655,7 @@ impl CpalBackend {
             guest_rate_hz: None,
             guest_sample_period: None,
             resampler: BandlimitedResampler::new(),
+            depth_control: rate_control::RingDepthControl::default(),
             resample_output: Vec::new(),
             warned_overflow: false,
             callback_count: Arc::new(AtomicU64::new(0)),
@@ -2729,7 +2744,7 @@ impl CpalBackend {
         self.stream_rate_hz = Some(built.stream_rate_hz);
         self.output_controls
             .set_host_sample_rate_hz(built.stream_rate_hz);
-        self.resampler = BandlimitedResampler::new();
+        self.reset_resampler();
         self.stream = Some(built.stream);
         self.device_recovery.install_stream(*cfg, built.error_flag);
         // After the retiring stream dropped (cpal stops its callbacks on
@@ -2746,6 +2761,11 @@ impl CpalBackend {
             self.pcm_delivery_gate.activate();
         }
         Ok(())
+    }
+
+    fn reset_resampler(&mut self) {
+        self.resampler = BandlimitedResampler::new();
+        self.depth_control = rate_control::RingDepthControl::default();
     }
 
     /// Attach host-only callback attribution before [`AudioBackend::create`].
@@ -2965,6 +2985,7 @@ struct BandlimitedResampler {
     channels: Option<ChannelCount>,
     in_period: Option<AiSamplePeriod>,
     out_hz: Option<HostSampleRateHz>,
+    correction: rate_control::RateCorrection,
     /// Fractional read position in input-frame coordinates. Keeping the phase
     /// as an integer rational prevents long-running chunk boundaries from
     /// accumulating floating-point step error.
@@ -2982,6 +3003,7 @@ impl BandlimitedResampler {
             channels: None,
             in_period: None,
             out_hz: None,
+            correction: rate_control::RateCorrection::UNITY,
             phase_numerator: 0,
             phase_denominator: 1,
             pending_landmarks: VecDeque::new(),
@@ -2989,8 +3011,8 @@ impl BandlimitedResampler {
     }
 
     /// Convert `input` (interleaved, `channels` per frame, produced at
-    /// `in_hz`) to `out_hz`, appending to `out`. Equal rates pass through
-    /// unchanged (byte-identical to the pre-resampler behavior).
+    /// `in_hz`) to `out_hz`, appending to `out`. Equal rates land every read on
+    /// an input frame, where the kernel returns that frame exactly.
     #[cfg(test)]
     fn process(
         &mut self,
@@ -3003,6 +3025,7 @@ impl BandlimitedResampler {
             input,
             AiSamplePeriod::new(in_hz.get(), 1),
             out_hz,
+            rate_control::RateCorrection::UNITY,
             OutputLandmarks::default(),
             out,
         );
@@ -3013,36 +3036,25 @@ impl BandlimitedResampler {
         input: GuestPcm16<'_>,
         in_period: AiSamplePeriod,
         out_hz: HostSampleRateHz,
+        correction: rate_control::RateCorrection,
         landmarks: OutputLandmarks,
         out: &mut Vec<i16>,
     ) -> OutputLandmarks {
         let channels = input.channels();
         let channel_slots = channels.as_usize();
-        if u128::from(in_period.video_clock_hz())
-            == u128::from(in_period.dacrate_plus_one()) * u128::from(out_hz.get())
-        {
-            self.reset();
-            let mut crossed = OutputLandmarks::default();
-            if let Some((id, frame)) = landmarks.presentation {
-                crossed.presentation = Some((id, out.len() + frame * channel_slots));
-            }
-            if let Some((id, frame)) = landmarks.sync {
-                crossed.sync = Some((id, out.len() + frame * channel_slots));
-            }
-            out.extend_from_slice(input.samples());
-            return crossed;
-        }
-
-        if self.channels != Some(channels)
-            || self.in_period != Some(in_period)
-            || self.out_hz != Some(out_hz)
-        {
+        if self.channels != Some(channels) || self.out_hz != Some(out_hz) {
             self.reset();
             self.channels = Some(channels);
-            self.in_period = Some(in_period);
             self.out_hz = Some(out_hz);
-            self.phase_denominator =
-                u128::from(in_period.dacrate_plus_one()) * u128::from(out_hz.get());
+        }
+        if self.in_period != Some(in_period) || self.correction != correction {
+            self.in_period = Some(in_period);
+            self.correction = correction;
+            self.retune(
+                u128::from(in_period.dacrate_plus_one())
+                    * u128::from(out_hz.get())
+                    * u128::from(correction.parts()),
+            );
         }
 
         let in_frames = input.samples().len() / channel_slots;
@@ -3068,7 +3080,8 @@ impl BandlimitedResampler {
             return OutputLandmarks::default();
         }
 
-        let step_numerator = u128::from(in_period.video_clock_hz());
+        let step_numerator = u128::from(in_period.video_clock_hz())
+            * u128::from(rate_control::RateCorrection::PARTS);
         let mut crossed = OutputLandmarks::default();
         let mut surround_sums = if channel_slots > 2 {
             vec![0.0; channel_slots]
@@ -3114,6 +3127,15 @@ impl BandlimitedResampler {
         crossed
     }
 
+    /// Change the step size and keep the read position and filter history, so a
+    /// new ratio starts at the exact frame the old one stopped at.
+    fn retune(&mut self, denominator: u128) {
+        self.phase_numerator =
+            (self.phase_numerator * denominator + self.phase_denominator / 2)
+                / self.phase_denominator;
+        self.phase_denominator = denominator;
+    }
+
     fn reset(&mut self) {
         self.frames.clear();
         self.channels = None;
@@ -3130,23 +3152,27 @@ impl BandlimitedResampler {
         in_hz: GuestSampleRateHz,
         out_hz: HostSampleRateHz,
     ) -> usize {
-        Self::output_samples_hint_for_period(input, AiSamplePeriod::new(in_hz.get(), 1), out_hz)
+        Self::output_samples_hint_for_period(
+            input,
+            AiSamplePeriod::new(in_hz.get(), 1),
+            out_hz,
+            rate_control::RateCorrection::UNITY,
+        )
     }
 
     fn output_samples_hint_for_period(
         input: GuestPcm16<'_>,
         in_period: AiSamplePeriod,
         out_hz: HostSampleRateHz,
+        correction: rate_control::RateCorrection,
     ) -> usize {
-        if u128::from(in_period.video_clock_hz())
-            == u128::from(in_period.dacrate_plus_one()) * u128::from(out_hz.get())
-        {
-            return input.samples().len();
-        }
         let channels = input.channels().as_usize();
         let input_frames = input.samples().len() / channels;
         let output_frames =
-            resampled_output_frames_ceil(input_frames as u128, in_period, out_hz).saturating_add(1);
+            resampled_output_frames_ceil(input_frames as u128, in_period, out_hz)
+                .saturating_mul(u128::from(correction.parts()))
+                .div_ceil(u128::from(rate_control::RateCorrection::PARTS))
+                .saturating_add(1);
         usize::try_from(output_frames.saturating_mul(channels as u128)).unwrap_or(usize::MAX)
     }
 
@@ -3155,46 +3181,55 @@ impl BandlimitedResampler {
         let channels = sums.len();
         let frame_count = self.frames.len() / channels;
         let center = pos.floor() as isize;
+        let weights = Self::kernel(pos - center as f64);
         sums.fill(0.0);
-        let mut weight_sum = 0.0;
-        for index in center - Self::RADIUS + 1..=center + Self::RADIUS {
-            let distance = pos - index as f64;
-            let Some(weight) = Self::windowed_sinc(distance) else {
-                continue;
-            };
+        for (index, weight) in (center - Self::RADIUS + 1..).zip(weights) {
             let clamped = index.clamp(0, frame_count.saturating_sub(1) as isize) as usize;
             let start = clamped * channels;
             for (sum, sample) in sums.iter_mut().zip(&self.frames[start..start + channels]) {
                 *sum += f64::from(*sample) * weight;
             }
-            weight_sum += weight;
         }
         for &sum in sums.iter() {
-            let normalized = if weight_sum != 0.0 {
-                sum / weight_sum
-            } else {
-                sum
-            };
-            out.push(normalized.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+            out.push(sum.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
         }
     }
 
-    fn windowed_sinc(distance: f64) -> Option<f64> {
-        let radius = Self::RADIUS as f64;
-        let abs = distance.abs();
-        if abs > radius {
-            return None;
+    /// Blackman-windowed sinc weights, normalized to unit DC gain, for the
+    /// `2 * RADIUS` frames around a read `fraction` past the center frame.
+    /// Tap `k` is `fraction - k` away, so its sine and window cosine follow
+    /// from one evaluation of each by the angle-difference identities.
+    fn kernel(fraction: f64) -> [f64; 2 * Self::RADIUS as usize] {
+        use std::f64::consts::PI;
+        const TAPS: usize = 2 * BandlimitedResampler::RADIUS as usize;
+        static TAP_ANGLES: std::sync::OnceLock<[(f64, f64); TAPS]> = std::sync::OnceLock::new();
+        let first = 1 - Self::RADIUS;
+        let angles = TAP_ANGLES.get_or_init(|| {
+            std::array::from_fn(|tap| {
+                (PI * (first + tap as isize) as f64 / Self::RADIUS as f64).sin_cos()
+            })
+        });
+        let sine = (PI * fraction).sin();
+        let (window_sin, window_cos) = (PI * fraction / Self::RADIUS as f64).sin_cos();
+        let mut total = 0.0;
+        let mut weights = std::array::from_fn(|tap| {
+            let offset = first + tap as isize;
+            let distance = fraction - offset as f64;
+            let sinc = if distance.abs() < f64::EPSILON {
+                1.0
+            } else {
+                (if offset % 2 == 0 { sine } else { -sine }) / (PI * distance)
+            };
+            let (tap_sin, tap_cos) = angles[tap];
+            let cos = window_cos * tap_cos + window_sin * tap_sin;
+            let weight = sinc * (0.42 + 0.5 * cos + 0.08 * (2.0 * cos * cos - 1.0));
+            total += weight;
+            weight
+        });
+        for weight in &mut weights {
+            *weight /= total;
         }
-        let sinc = if abs < f64::EPSILON {
-            1.0
-        } else {
-            let x = std::f64::consts::PI * distance;
-            x.sin() / x
-        };
-        let window = 0.42
-            + 0.5 * (std::f64::consts::PI * abs / radius).cos()
-            + 0.08 * (2.0 * std::f64::consts::PI * abs / radius).cos();
-        Some(sinc * window)
+        weights
     }
 }
 
@@ -3530,6 +3565,7 @@ impl CpalBackend {
             pcm,
             guest_sample_period,
             stream_rate_hz,
+            self.depth_control.correction(),
         );
         self.resample_output.clear();
         if self.resample_output.capacity() < reserve {
@@ -3549,16 +3585,27 @@ impl CpalBackend {
                 .dma_id
                 .store(id.get(), Ordering::Release);
         }
-        let output_landmarks = self.resampler.process_tagged(
+        let mut output_landmarks = self.resampler.process_tagged(
             pcm,
             guest_sample_period,
             stream_rate_hz,
+            self.depth_control.correction(),
             OutputLandmarks {
                 presentation: dma_id.map(|id| (id, 0)),
                 sync: guest_landmark,
             },
             &mut self.resample_output,
         );
+        let depth = self
+            .pcm_delivery_gate
+            .is_draining()
+            .then(|| self.ring.len() / self.channels.as_usize());
+        output_landmarks.shift(self.depth_control.steer(
+            &mut self.resample_output,
+            depth,
+            self.channels,
+            stream_rate_hz,
+        ));
         if !self.output_dump_checked
             && (!output_stream_dump_arm_on_nonzero()
                 || self.resample_output.iter().any(|&sample| sample != 0))
@@ -3638,7 +3685,7 @@ impl AudioBackend for CpalBackend {
             .set_host_sample_rate_hz(built.stream_rate_hz);
         self.guest_rate_hz = Some(cfg.sample_rate_hz);
         self.guest_sample_period = Some(AiSamplePeriod::new(cfg.sample_rate_hz.get(), 1));
-        self.resampler = BandlimitedResampler::new();
+        self.reset_resampler();
         self.output_dump = None;
         self.output_dump_checked = false;
         self.stream = Some(built.stream);
@@ -4277,6 +4324,7 @@ mod tests {
                 stereo(chunk),
                 period,
                 output_rate,
+                rate_control::RateCorrection::UNITY,
                 OutputLandmarks::default(),
                 &mut output,
             );
@@ -4321,6 +4369,7 @@ mod tests {
                 stereo(chunk),
                 period,
                 out_rate,
+                rate_control::RateCorrection::UNITY,
                 OutputLandmarks::default(),
                 &mut output,
             );
@@ -4377,6 +4426,7 @@ mod tests {
                 stereo(chunk),
                 period,
                 out_rate,
+                rate_control::RateCorrection::UNITY,
                 OutputLandmarks::default(),
                 &mut output,
             );
@@ -4416,7 +4466,54 @@ mod tests {
             host_rate(32000),
             &mut out,
         );
-        assert_eq!(out, input);
+        let settled = input.len() - 2 * BandlimitedResampler::RADIUS as usize;
+        assert_eq!(out, input[..settled], "only the kernel's lookahead is withheld");
+    }
+
+    /// Every adjustment the live path makes between two DMAs: buffer length,
+    /// rate correction, and the guest retuning its DAC. A sampled sine obeys
+    /// `x[n+1] + x[n-1] = 2 cos(w) x[n]`; lost history, a phase jump or a
+    /// repeated frame breaks it by thousands.
+    #[test]
+    fn a_sine_stays_continuous_across_dmas_corrections_and_dac_changes() {
+        const HZ: f64 = 440.0;
+        const AMPLITUDE: f64 = 20_000.0;
+        const HOST: u32 = 44_100;
+        let mut resampler = BandlimitedResampler::new();
+        let mut out = Vec::new();
+        let mut seconds = 0.0;
+        for dma in 0..600usize {
+            // 28806 and 32006 Hz, as `osAiSetFrequency` derives them (NTSC).
+            let period = AiSamplePeriod::new(48_681_812, if dma / 100 % 2 == 0 { 1690 } else { 1521 });
+            let rate = 48_681_812.0 / f64::from(period.dacrate_plus_one());
+            let input: Vec<i16> = (0..[368, 552, 736][dma % 3])
+                .flat_map(|_| {
+                    let sample = AMPLITUDE * (std::f64::consts::TAU * HZ * seconds).sin();
+                    seconds += 1.0 / rate;
+                    [sample.round() as i16; 2]
+                })
+                .collect();
+            let correction = rate_control::RateCorrection::from_ratio(
+                1.0 + 0.01 * (dma as f64 / 7.0).sin(),
+            );
+            resampler.process_tagged(
+                stereo(&input),
+                period,
+                host_rate(HOST),
+                correction,
+                OutputLandmarks::default(),
+                &mut out,
+            );
+        }
+        let recurrence = 2.0 * (std::f64::consts::TAU * HZ / f64::from(HOST)).cos();
+        let left: Vec<f64> = out.iter().step_by(2).map(|&s| f64::from(s)).collect();
+        let worst = left
+            .windows(3)
+            .skip(64)
+            .map(|x| (x[2] + x[0] - recurrence * x[1]).abs())
+            .fold(0.0, f64::max);
+        // A DAC change bends the slope of a 440 Hz sine by 11%, or 140 here.
+        assert!(worst < 160.0, "worst discontinuity {worst}");
     }
 
     #[test]
@@ -5352,6 +5449,7 @@ mod tests {
                 stereo(&first),
                 AiSamplePeriod::new(32_000, 1),
                 host_rate(48_000),
+                rate_control::RateCorrection::UNITY,
                 OutputLandmarks {
                     presentation: None,
                     sync: Some((id, 18)),
@@ -5366,6 +5464,7 @@ mod tests {
                 stereo(&second),
                 AiSamplePeriod::new(32_000, 1),
                 host_rate(48_000),
+                rate_control::RateCorrection::UNITY,
                 OutputLandmarks::default(),
                 &mut second_output,
             )
