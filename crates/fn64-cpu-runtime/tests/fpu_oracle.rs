@@ -882,6 +882,83 @@ fn fr0_double_load_preserves_an_fr1_odd_single() {
     assert_eq!(ctx.f_s(27), 2.0);
 }
 
+/// FR=0 arithmetic selects registers differently from moves and loads: `fs`
+/// ignores its low index bit, while `ft` and `fd` name the physical FGR itself.
+/// Operands and results from n64-systemtest (MIT) `cop1/full_vs_half_mode.rs`,
+/// `UpperBitsOf32BitOperationHalf`, `UpperBitsOf32BitConversionHalf` and
+/// `ComparisonInHalfModeWithOddRegisters`; only the low words are compared.
+#[test]
+fn fr0_single_arithmetic_selects_physical_registers() {
+    const FR: u32 = 1 << 26;
+    let mut seed = [0x0123_4567_0000_0000u64; 32];
+    seed[4] = 0x2222_2222_1234_5678;
+    seed[5] = 0x2222_2222_2234_5678;
+    seed[24] = 0x0000_0123_1122_3344;
+    seed[25] = 0x0000_0012_2122_3355;
+    for (idx, value) in [(28, -10f32), (29, 10.0), (30, 16.0), (31, -16.0)] {
+        seed[idx] |= u64::from(value.to_bits());
+    }
+    let run = |fd: u8, op: &dyn Fn(&mut RecompContext)| -> u32 {
+        let mut ctx = RecompContext::new();
+        ctx.write_cop0(12, FR);
+        for (idx, bits) in seed.into_iter().enumerate() {
+            ctx.set_d_bits(idx as u8, bits);
+        }
+        ctx.write_cop0(12, 0);
+        op(&mut ctx);
+        let after = ctx.physical_fgr_state().into_words();
+        for (idx, bits) in after.into_iter().enumerate() {
+            assert!(idx == usize::from(fd) || bits == seed[idx], "f{fd} op changed f{idx}");
+        }
+        after[usize::from(fd)] as u32
+    };
+
+    type Binary = fn(&mut RecompContext, u8, u8, u8) -> bool;
+    let binary: [(Binary, [(u8, u8, u8, f32); 3]); 4] = [
+        (RecompContext::fpu_add_s, [(0, 28, 30, 6.0), (1, 29, 30, 6.0), (2, 28, 31, -26.0)]),
+        (RecompContext::fpu_sub_s, [(3, 28, 30, -26.0), (4, 29, 30, -26.0), (5, 28, 31, 6.0)]),
+        (RecompContext::fpu_mul_s, [(6, 28, 30, -160.0), (7, 29, 30, -160.0), (8, 28, 31, 160.0)]),
+        (RecompContext::fpu_div_s, [(9, 28, 30, -0.625), (10, 29, 30, -0.625), (11, 28, 31, 0.625)]),
+    ];
+    for (op, cases) in binary {
+        for (fd, fs, ft, expected) in cases {
+            let bits = run(fd, &|ctx| assert!(!op(ctx, fd, fs, ft)));
+            assert_eq!(f32::from_bits(bits), expected, "f{fd} <- f{fs}, f{ft}");
+        }
+    }
+    type Unary = fn(&mut RecompContext, u8, u8) -> bool;
+    let unary: [(Unary, u8, u8, f32); 6] = [
+        (RecompContext::fpu_sqrt_s, 12, 30, 4.0),
+        (RecompContext::fpu_sqrt_s, 13, 31, 4.0),
+        (RecompContext::fpu_abs_s, 14, 28, 10.0),
+        (RecompContext::fpu_abs_s, 15, 29, 10.0),
+        (RecompContext::fpu_neg_s, 16, 30, -16.0),
+        (RecompContext::fpu_neg_s, 17, 31, -16.0),
+    ];
+    for (op, fd, fs, expected) in unary {
+        let bits = run(fd, &|ctx| assert!(!op(ctx, fd, fs)));
+        assert_eq!(f32::from_bits(bits), expected, "f{fd} <- f{fs}");
+    }
+    let moved = run(19, &|ctx| ctx.fpu_movz_s(19, 31, 0));
+    assert_eq!(f32::from_bits(moved), 16.0);
+
+    let mut ctx = RecompContext::new();
+    ctx.write_cop0(12, FR);
+    for (idx, bits) in seed.into_iter().enumerate() {
+        ctx.set_d_bits(idx as u8, bits);
+    }
+    ctx.write_cop0(12, 0);
+    assert_eq!(ctx.cvt_s_w_bits(25), (0x1122_3344 as f32).to_bits());
+    assert_eq!(ctx.cvt_d_w_bits(25), f64::from(0x1122_3344).to_bits());
+    assert_eq!(ctx.cvt_d_s_bits(31), 16f64.to_bits());
+    assert_eq!(ctx.fpu_to_i32_s(31, None), 16);
+    assert_eq!(ctx.fpu_to_i64_s(31, Some(1)), 16);
+    for (fs, ft, equal) in [(5, 4, true), (4, 5, false), (5, 5, false)] {
+        ctx.fpu_compare_s(fs, ft, 2);
+        assert_eq!(ctx.fpu_cond, equal, "c.eq.s f{fs}, f{ft}");
+    }
+}
+
 #[test]
 fn fr1_odd_operands_flow_through_compare_and_float_to_fixed() {
     const FR: u32 = 1 << 26;
@@ -1294,7 +1371,7 @@ fn arithmetic_arms_emit_shim_calls() {
                                                                  // The arithmetic call is wrapped so an enabled exception traps.
     assert!(emit1(0x46041000).contains("if ctx.fpu_add_s(0, 2, 4) {")); // ADD.S trap-wrap
                                                                         // MOV.S/MOV.D are bit copies, not arithmetic: still a raw bit move.
-    assert!(emit1(0x46001006).contains("ctx.set_f_bits(0, ctx.f_bits(2));")); // MOV.S
+    assert!(emit1(0x46001006).contains("ctx.set_fd_bits(0, ctx.fs_bits(2));")); // MOV.S
                                                                               // No raw host float arithmetic operators leak into the emitted arithmetic.
     let divs = emit1(0x46041003);
     assert!(

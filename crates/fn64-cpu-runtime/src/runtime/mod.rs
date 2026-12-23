@@ -374,6 +374,12 @@ impl PhysicalFgrState {
 /// their contents, unreachable, until FR=1 returns. The VR4300 User's Manual
 /// sections 5.2 and 5.3 do not say where FR=0 state lands after a mode switch;
 /// n64-systemtest (MIT) `MixedMode` records it, and ares (ISC) `fgr_t` agrees.
+///
+/// That is the view of moves, loads and stores. FR=0 single/W arithmetic,
+/// MOV.S, conversions and compares never use a high word: `fs` ignores its low
+/// index bit, while `ft` and `fd` name the physical register, odd ones included
+/// (n64-systemtest `UpperBitsOf32BitOperationHalf`,
+/// `ComparisonInHalfModeWithOddRegisters`; ares `fgr_s`, `fgr_d`).
 #[derive(Clone, Debug, Default)]
 struct FprFile {
     fgr: [u64; 32],
@@ -401,6 +407,21 @@ impl FprFile {
         let (slot, shift) = Self::word_slot(idx, fr);
         let kept = self.fgr[slot] & !(0xFFFF_FFFF << shift);
         self.fgr[slot] = kept | (u64::from(bits) << shift);
+    }
+
+    #[inline]
+    fn physical_word(&self, idx: u8) -> u32 {
+        self.fgr[idx as usize] as u32
+    }
+
+    #[inline]
+    fn set_physical_word(&mut self, idx: u8, bits: u32) {
+        self.set_word(idx, bits, true);
+    }
+
+    #[inline]
+    fn source_word(&self, fs: u8, fr: bool) -> u32 {
+        self.physical_word(if fr { fs } else { fs & !1 })
     }
 
     #[inline]

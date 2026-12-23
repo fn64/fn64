@@ -265,21 +265,30 @@ obey RM/fixed direction, return the integer-indefinite value on invalid, set
 Cause and sticky Flag bits, and trap loudly when enabled.
 
 The FGR file is 32 physical 64-bit registers. FR=1 exposes all of them as
-independent FPRs, including odd doubleword operands. FR=0 reaches only the 16
-even ones: a doubleword is the whole register, an even single its low word and
-an odd single its high word. Changing Status.FR changes only the view, and FR=0
-writes leave the odd registers intact (n64-systemtest `MixedMode`). Under FR=0,
+independent FPRs, including odd doubleword operands. FR=0 moves, loads and
+stores reach only the 16 even ones: a doubleword is the whole register, an even
+single its low word and an odd single its high word. Changing Status.FR changes
+only the view, and those FR=0 writes leave the odd registers intact
+(n64-systemtest `MixedMode`). Under FR=0,
 LDC1, SDC1, DMTC1 and DMFC1 ignore the register index's low bit, so an odd
 index names its even pair (n64-systemtest `LDC1InHalfMode`, `SDC1InHalfMode`,
 `HalfMode`). Any other FR=0 doubleword operand with an odd index is a host
 panic, not a guest trap.
 `PhysicalFgrState` is the view-independent import/export currency for ABI
-bridges, coroutine ownership, and deterministic state snapshots. Two hardware
-details are not modeled: hardware clears the destination's high word on
-single-precision arithmetic and copies it on MOV.S, while both preserve it here
-(`UpperBitsOf32BitOperationFull`/`Half`); and FR=0 arithmetic with an odd
-single index uses the MTC1/MFC1 view here, while hardware reads the even
-register's low word for `fs` and the hidden odd register for `ft` and `fd`.
+bridges, coroutine ownership, and deterministic state snapshots.
+
+FR=0 single/W arithmetic, MOV.S, conditional moves, conversions and compares
+select registers differently from LWC1, SWC1, MTC1 and MFC1. `fs` ignores its
+low index bit, while `ft` and `fd` name the physical register, odd ones
+included, and no operand uses a high word. ADD.S f4,f0,f3 therefore reads the
+low word of physical f3, and LDC1 f26 leaves physical f27 untouched
+(n64-systemtest `UpperBitsOf32BitOperationHalf`,
+`UpperBitsOf32BitConversionHalf`, `ComparisonInHalfModeWithOddRegisters`).
+The generated-C lane still names odd singles through `f_odd`.
+
+One hardware detail is not modeled: hardware clears the destination's high word
+on single-precision arithmetic and copies it on MOV.S, while both preserve it
+here (`UpperBitsOf32BitOperationFull`/`Half`).
 
 S/D ADD, SUB, MUL, DIV, and SQRT use the host-independent soft-float shim,
 honor all four FCSR rounding modes, canonicalize legacy-encoded NaNs, and

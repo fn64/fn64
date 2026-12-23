@@ -52,8 +52,8 @@
 //! comparisons, and conversions share the AOT lane's softfloat/FCSR helpers;
 //! disabled COP1 or COP2 use becomes a typed Coprocessor Unusable fault.
 //! COP1 accesses use the physical-FGR model: FR=0 reaches only the even FGRs (an
-//! odd single is the high word of its even partner, a double requires an even
-//! register) and FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
+//! odd single moves through the high word of its even partner, a double requires
+//! an even register, and arithmetic operands follow the `fs_bits` rule) and FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
 //! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
 //! [`CpuException::IntegerOverflow`] without modifying the destination
 //! register. Enabled COP2 operations remain unsupported.
@@ -1808,7 +1808,7 @@ fn convert_fpu_i32(
     } else {
         ctx.try_fpu_to_i32_d(fs, mode)?
     };
-    ctx.set_f_bits(fd, value as u32);
+    ctx.set_fd_bits(fd, value as u32);
     Ok(())
 }
 
@@ -2255,7 +2255,7 @@ fn exec_straight(
             .map_err(|_| fpu_trap())?,
         CvtSW { fd, fs } => {
             let value = ctx.try_cvt_s_w_bits(fs).map_err(|_| fpu_trap())?;
-            ctx.set_f_bits(fd, value);
+            ctx.set_fd_bits(fd, value);
         }
         CvtDW { fd, fs } => {
             let value = ctx.try_cvt_d_w_bits(fs).map_err(|_| fpu_trap())?;
@@ -2263,7 +2263,7 @@ fn exec_straight(
         }
         CvtSL { fd, fs } => {
             let value = ctx.try_cvt_s_l_bits(fs).map_err(|_| fpu_trap())?;
-            ctx.set_f_bits(fd, value);
+            ctx.set_fd_bits(fd, value);
         }
         CvtDL { fd, fs } => {
             let value = ctx.try_cvt_d_l_bits(fs).map_err(|_| fpu_trap())?;
@@ -2275,7 +2275,7 @@ fn exec_straight(
         }
         CvtSD { fd, fs } => {
             let value = ctx.try_cvt_s_d_bits(fs).map_err(|_| fpu_trap())?;
-            ctx.set_f_bits(fd, value);
+            ctx.set_fd_bits(fd, value);
         }
         CvtWS { fd, fs } => convert_fpu_i32(ctx, fd, fs, true, None).map_err(|_| fpu_trap())?,
         CvtWD { fd, fs } => convert_fpu_i32(ctx, fd, fs, false, None).map_err(|_| fpu_trap())?,
@@ -2363,7 +2363,7 @@ fn exec_straight(
         NegS { .. } => {}
         SqrtS { fd, fs } if ctx.fpu_sqrt_s(fd, fs) => return Err(fpu_trap()),
         SqrtS { .. } => {}
-        MovS { fd, fs } => ctx.set_f_bits(fd, ctx.f_bits(fs)),
+        MovS { fd, fs } => ctx.set_fd_bits(fd, ctx.fs_bits(fs)),
         MovcfS { fd, fs, tf } => ctx.fpu_movcf_s(fd, fs, tf),
         MovzS { fd, fs, rt } => ctx.fpu_movz_s(fd, fs, rt),
         MovnS { fd, fs, rt } => ctx.fpu_movn_s(fd, fs, rt),

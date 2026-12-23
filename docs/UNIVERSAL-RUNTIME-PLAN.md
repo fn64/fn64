@@ -927,8 +927,10 @@ clock, so its post-block advance remains single-counted.
 The exact checkpoint-match/handler/acknowledge/ERET interleaving passed 20
 consecutive clean runs.
 Status.FR is now a lossless view switch over all 32 physical FGRs:
-FR=0 reaches only the 16 even registers (a doubleword is the whole register,
-an odd single its high word), while FR=1 exposes each full 64-bit register.
+FR=0 moves, loads and stores reach only the 16 even registers (a doubleword is
+the whole register, an odd single its high word), while FR=1 exposes each full
+64-bit register. FR=0 single arithmetic masks an odd `fs` to the even register
+and uses the physical low word of `ft` and `fd`.
 COP1 doubleword transfers (LDC1, SDC1, DMTC1, DMFC1) under FR=0 ignore the
 register index's low bit, so an odd index names its even pair. The manual
 leaves this undefined; n64-systemtest (MIT) records it on hardware

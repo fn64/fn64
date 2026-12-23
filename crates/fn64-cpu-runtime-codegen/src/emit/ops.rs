@@ -62,11 +62,11 @@ pub(super) fn emit_fpu_i32(
     let mode = mode.map_or_else(|| "None".to_string(), |m| format!("Some({})", m));
     match mem_fault {
         MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let r = ctx.fpu_to_i32_{suffix}({fs}, {mode}); ctx.set_f_bits({fd}, r as u32); }}");
+            let _ = writeln!(out, "            {{ let r = ctx.fpu_to_i32_{suffix}({fs}, {mode}); ctx.set_fd_bits({fd}, r as u32); }}");
         }
         MemFault::Fault { .. } => {
             let finish = mem_fault.fpu_exception_finish();
-            let _ = writeln!(out, "            {{ let r = match ctx.try_fpu_to_i32_{suffix}({fs}, {mode}) {{ Ok(value) => value, Err(_) => {{ {finish} }} }}; ctx.set_f_bits({fd}, r as u32); }}");
+            let _ = writeln!(out, "            {{ let r = match ctx.try_fpu_to_i32_{suffix}({fs}, {mode}) {{ Ok(value) => value, Err(_) => {{ {finish} }} }}; ctx.set_fd_bits({fd}, r as u32); }}");
         }
     }
 }
@@ -103,7 +103,7 @@ pub(super) fn emit_fixed_to_float(
     let destination_lower = destination.to_ascii_lowercase();
     let source_lower = source.to_ascii_lowercase();
     let setter = if destination == 'S' {
-        "set_f_bits"
+        "set_fd_bits"
     } else {
         "set_d_bits"
     };
@@ -135,7 +135,7 @@ pub(super) fn emit_float_to_float(
     let destination_lower = destination.to_ascii_lowercase();
     let source_lower = source.to_ascii_lowercase();
     let setter = if destination == 'S' {
-        "set_f_bits"
+        "set_fd_bits"
     } else {
         "set_d_bits"
     };
@@ -1165,7 +1165,8 @@ pub(super) fn emit_straight(
         //
         // All FPU register reads/writes go through typed `RecompContext`
         // accessors (`f_s`/`set_f_s` single, `f_d`/`set_f_d` double,
-        // `f_bits`/`d_bits` raw) that resolve the FR=0 even/odd pairing
+        // `f_bits`/`d_bits` raw, `fs_bits`/`set_fd_bits` for arithmetic
+        // operands) that resolve the FR=0 register selection
         // internally — the emitter never open-codes the `f_odd[(N-1)*2]`
         // pointer arithmetic the C oracle uses. Semantics are clean-roomed
         // from the MIPS III / VR4300 reference (and cross-checked against the
@@ -1244,7 +1245,7 @@ pub(super) fn emit_straight(
         NegS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_neg_s({fd}, {fs})"))),
         SqrtS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_s({fd}, {fs})"))),
         // MOV.S is a bit-exact copy (not an arithmetic op): move the raw word.
-        MovS { fd, fs } => line(out, format!("ctx.set_f_bits({}, ctx.f_bits({}));", fd, fs)),
+        MovS { fd, fs } => line(out, format!("ctx.set_fd_bits({}, ctx.fs_bits({}));", fd, fs)),
         // Conditional moves: pure register copies, never trap (no `if`-guard).
         MovcfS { fd, fs, tf } => line(out, format!("ctx.fpu_movcf_s({fd}, {fs}, {tf});")),
         MovzS { fd, fs, rt } => line(out, format!("ctx.fpu_movz_s({fd}, {fs}, {rt});")),

@@ -720,6 +720,26 @@ fn programs() -> Vec<Program> {
             rdram_len: 0,
             init_mem: &[],
         },
+        // FR=0 loads reach an odd register through its even partner, while
+        // single arithmetic masks only `fs` and names `ft`/`fd` physically.
+        Program {
+            name: "p_fpu_fr0_odd_registers",
+            bank: 0x3FE0,
+            vram: BASE,
+            words: &[
+                0xD51A_0000, // ldc1 $f26,0($t0)
+                0x4603_0100, // add.s $f4,$f0,$f3
+                0x4602_0940, // add.s $f5,$f1,$f2
+                0x4600_19C6, // mov.s $f7,$f3
+                0x4600_1A64, // cvt.w.s $f9,$f3
+                0x4680_1AE0, // cvt.s.w $f11,$f3
+            ],
+            entry: BASE,
+            budget: 6,
+            init_regs: &[(8, 0xFFFF_FFFF_8000_0000)],
+            rdram_len: 8,
+            init_mem: &[],
+        },
         Program {
             name: "p_cop1_word_moves",
             bank: 0x1E,
@@ -1383,6 +1403,29 @@ fn assert_fixed_to_float_case(
     }}
 }}
 
+fn assert_fr0_odd_register_case(name: &str, state: &State) {{
+    if name != "p_fpu_fr0_odd_registers" {{
+        return;
+    }}
+    let fgr = state.fprs.into_words();
+    assert_eq!(fgr[26], 0);
+    assert_eq!(fgr[27], fr0_odd_register_seed(27), "ldc1 $f26 must not reach f27");
+    assert_eq!(fgr[4] as u32, 9f32.to_bits(), "add.s $f4,$f0,$f3 reads f3's low word");
+    assert_eq!(fgr[5] as u32, 5f32.to_bits(), "add.s $f5,$f1,$f2 reads f0 and writes f5");
+    assert_eq!(fgr[7] as u32, 4f32.to_bits(), "mov.s $f7,$f3 reads f2");
+    assert_eq!(fgr[9] as u32, 4, "cvt.w.s $f9,$f3 reads f2");
+    assert_eq!(fgr[11] as u32, (4f32.to_bits() as f32).to_bits(), "cvt.s.w $f11,$f3 reads f2");
+    for idx in [0, 1, 2, 3, 6, 8, 10] {{
+        assert_eq!(fgr[idx], fr0_odd_register_seed(idx), "f{{idx}}");
+    }}
+}}
+
+/// Low words are 1.0, 2.0, 4.0, 8.0 for f0..f3; high words are 0.5.
+fn fr0_odd_register_seed(idx: usize) -> u64 {{
+    let low = [1f32, 2.0, 4.0, 8.0].get(idx).copied().unwrap_or(3.0);
+    (u64::from(0.5f32.to_bits()) << 32) | u64::from(low.to_bits())
+}}
+
 fn assert_float_to_float_case(
     name: &str,
     bank: BankId,
@@ -1575,6 +1618,11 @@ fn make_ctx(name: &str, init_regs: &[(u8, u64)]) -> RecompContext {{
             }}),
         ));
     }}
+    if name == "p_fpu_fr0_odd_registers" {{
+        ctx.replace_physical_fgr_state(PhysicalFgrState::from_words(
+            std::array::from_fn(fr0_odd_register_seed),
+        ));
+    }}
     match name {{
         "p_cop1_compare_s" => {{
             ctx.set_f_s(0, 1.0);
@@ -1729,6 +1777,8 @@ fn check(
     assert_fixed_to_float_case(name, bank, vram, &aot_run, &aot_state);
     assert_float_to_float_case(name, bank, vram, &interp_run, &interp_state);
     assert_float_to_float_case(name, bank, vram, &aot_run, &aot_state);
+    assert_fr0_odd_register_case(name, &interp_state);
+    assert_fr0_odd_register_case(name, &aot_state);
     assert_cop0_authority_case(name, bank, vram, &interp_run, &interp_state);
     assert_cop0_authority_case(name, bank, vram, &aot_run, &aot_state);
 
