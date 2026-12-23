@@ -1,0 +1,60 @@
+# One bounded replay per game whose thread dies or stops on a value that
+# arrived bad (docs/UNMODELED-CENSUS.md#exception-forensics). Used by
+# forensics_replay.py. Rows are 12-digit keys of the normalized ROM's SHA-256.
+#
+# `seen` is what the saved runs show, in words: addresses, registers and guest
+# instructions belong in the private report, not here. `fields` ends a little
+# after it. `question` is what the replay must answer. `secs` is an estimate of
+# the wall time: the saved unwatched run scaled to `fields`, times 1.3 for the
+# watch on guest stores (measured on a synthetic loop) and 5 ms a field for
+# comparing 8 MiB around commits.
+
+schema = "fn64.stage-d.forensics-replays.v1"
+
+[defaults]
+# All 8 MiB, so any operand's last writer is known without a second run.
+ram_watch = "0x0..0x800000"
+
+[[replay]]
+key = "4721c09d2f5e"
+fields = 120
+secs = 10
+seen = "TLB load miss in second 0, on a load through a null pointer that came from memory"
+question = "Who last wrote the pointer's word, or was it never written; and which caller passed the object it is in?"
+
+[[replay]]
+key = "0b5d9904cf45"
+fields = 1500
+secs = 20
+seen = "TLB load miss through a bad argument, then a store address error; last new frame 1282"
+question = "Which word held the bad argument and who wrote it; and what wrote the pointer the store went through?"
+
+[[replay]]
+key = "b8b0db1259ca"
+fields = 2400
+secs = 30
+seen = "Integer overflow of an addition to a saturated value; last new frame 2262"
+question = "Which word held the saturated value and who wrote it?"
+
+[[replay]]
+key = "86db95f334c5"
+fields = 4800
+secs = 170
+declared_save = true
+seen = "Store address error in overwritten code; last DP interrupt in second 68"
+question = "Which jump left good code (xfer), and who wrote the bytes there (word.by)?"
+
+[[replay]]
+key = "9c32d0087fa2"
+fields = 600
+secs = 15
+declared_save = true
+seen = "0/0 floating-point exception in a single-precision division; last DP interrupt in second 7"
+question = "Which instructions and words produced both operands, and who wrote them?"
+
+[[replay]]
+key = "f6070df42b54"
+fields = 5100
+secs = 280
+seen = "No exception is known. Pad reads and audio stop at field 4754 while frames keep changing"
+question = "Does any exception fire at all? None by the end rules out this cluster: the thread is blocked, not dead."

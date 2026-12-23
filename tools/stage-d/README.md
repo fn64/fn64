@@ -67,6 +67,22 @@ More flags on the bin:
   driven runs, and `analyze` scores it with
   `scripts/check-timing-invariants.py` (see `docs/TIMING-FIDELITY.md`).
 
+  With `FN64_EXC_VECTOR_WATCH=1` and `FN64_EXC_STORM_CUTOFF=1` it also records
+  who wrote the exception vectors and ends a run stuck in one exception.
+  `FN64_EXC_RAM_WATCH=0x1000..0x1200` records who wrote that physical range
+  (`docs/UNMODELED-CENSUS.md#exception-forensics`). A cut-off `run.json` has
+  `stopped_by: "exception_storm"`. Diagnostic runs only: a stopped run is
+  short, so scoring reads it as not surviving. `forensics_replay.py` runs the
+  bounded replays in `forensics_replays.toml` with all three set, and with
+  `FN64_EXC_SNAPSHOTS` for thread and device state at each sample, at a stall
+  and at the end (`<out>/<key>/snapshots/`);
+  `forensics_replay.py list` shows them without running anything. A sample
+  holds guest instructions and memory words, so the output folder must be
+  outside every git checkout and readable by the owner alone. The samples go
+  to `<out>/<key>/samples.txt` and only a summary is printed. A comparison
+  with a saved run that covers too few fields reads `INCOMPLETE`, never
+  identical.
+
 - `--audio-stages` writes `audio-stages.json`, counts that suggest where to
   look when guest PCM is silent (next section).
 
