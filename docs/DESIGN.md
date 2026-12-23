@@ -1062,14 +1062,17 @@ and `--overlays` that were asked for. Finished games are
 with a receipt naming all of these and the executable's digest. Anything else
 or a damaged file is a miss. A finished game is replaced under a lock that a
 launch holds from checking it until it has become it. The launch also leaves a
-`starting` marker, removed by the first frame, a clean exit, Ctrl-C or SIGTERM
-(`native_start.rs`). If the next launch finds one whose process is gone, the
-native game crashed, or hung until it was killed, before it started: that build
-is recorded as failed and the game runs on the dynamic engine until the player
-asks for another build or the engine changes. A native game never starts itself
-again:
-if its cache entry turns out to hold another ROM's code, it drops the entry and
-boots dynamically. A native build is faster, not a 60 fps
+marker of its own, named after the build it starts and held by a file lock that
+passes to the game (`native_start.rs`). The first frame removes it, and so does
+any exit without a panic, headless modes and rejected options included, and
+Ctrl-C, SIGTERM or SIGHUP. A marker nobody holds is a start that crashed, or
+hung until it was killed. The launch after it uses the dynamic engine, and the
+one after that tries the native game once more. If that crashes too, with no
+good start of this build in between, the build is recorded as failed and the
+game stays on the dynamic engine until the player asks for another build or the
+engine changes. A native game never starts itself again: if its cache entry
+turns out to hold another ROM's code, it drops the entry and boots dynamically.
+A native build is faster, not a 60 fps
 guarantee. On an M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced
 window at 59.6 fields/s (33.9 on the dynamic engine before this change), but
 9,000 fields that reach its attract-mode matches average 17.5 ms and 54.4
@@ -1088,14 +1091,17 @@ builds derives it from the shelf and the cache. A game is built because it was
 played or added and has no build, or because its build is another engine's.
 Games only found in a folder wait until they are played. The most recently
 played go first. What the player asks for goes before all of these and may
-take the place of an automatic build, which starts over later. A refused or
-failed game leaves `failed.json` beside its build and is tried again only by
-another engine or on request.
+take the place of an automatic build, which starts over later. A game the
+compiler refuses or fails on leaves `failed.json` beside its build and is tried
+again only by another engine or on request. A failure that is not the game's,
+such as a full disk, a compiler ended by a signal or a file fn64 could not
+write, lasts only until the process that saw it ends.
 
 - **One state per profile.** Every window looks at the same three things before
-  it starts a build, before the compiler starts, before it publishes, and every
-  250 ms while it has work: whether a match runs, whether a solo game runs, and
-  the switch (`profile_state.rs`). A game holds a shared lock on
+  it starts a build, before the compiler starts, right before the renames that
+  publish it, and every 250 ms while it has work: whether a match runs, whether
+  a solo game runs, and the switch (`profile_state.rs`). The wait for the
+  publish lock can be cancelled like the rest. A game holds a shared lock on
   `<data>/fn64/playing.lock`; a match holds one on `match.lock`, taken by the
   window that hosts or joined it, since a guest's game runs in a profile of its
   own. The kernel drops both after a crash. If the locks cannot be read, builds
@@ -1110,19 +1116,35 @@ another engine or on request.
   keep the drawer of the running game waiting. Finished shards are reused;
   discovery and the final link start over.
 - **After a game.** When the player closes a game without a native build, its
-  window goes away and the process builds that one game under the background
-  policy, hidden, with "Building" on its Dock icon. It ends when that is done,
-  when the player quits it, when automatic builds are switched off, or when
-  another game starts, which goes first. It does not stay after a match, a
-  restart, a failed or measured run, or Quit from the menu.
-- **Quitting and crashing.** Each build has a guard, a shell process waiting on
-  a pipe held by fn64 (`aot_guard.rs`). When the builder exits, or fn64 ends or
-  replaces its image, the guard kills what is left of the group. The builder is
-  reaped only after that, so its id cannot have been reused.
+  process starts another one from the same executable (`finishing.rs`) and
+  exits. That one has no window, Dock icon or terminal, builds this game alone
+  at the pace of the home window, and ends with it. Any new game or match, the
+  switch and the home window's Stop Building end it for good, whatever
+  `beside-game` says. Nothing is started after a match, a restart, a failed or
+  measured run, or Quit from the menu.
+- **Stopping one build.** Stop Building on the home view works for every build
+  shown as waiting or running. The window looks at the played games again when
+  it gets the focus, so a game played elsewhere shows up as building: its own
+  build of it waits for the other process's lock on the game. To stop that
+  process the window writes a word into the lock file, which the lock's holder
+  empties when it starts and looks at every 250 ms. Any other process waiting
+  for the lock sees it too and does not take over. A stopped game is left alone
+  until the player asks for it or opens fn64 again.
+- **Quitting and crashing.** Each build is a process group (`aot_guard.rs`).
+  fn64 kills what is left of it when the builder exits or has to stop, and reaps
+  the builder only afterwards, so the group's id cannot have been reused. For
+  when fn64 ends or replaces its image there is a guard, a shell process waiting
+  on a pipe held by fn64. It then kills the group once, at once.
 - **One switch.** `[native] automatic`, shown on the shelf and in the drawer's
   Export tab, is on by default. Off kills and forgets every automatic build in
-  every window. Without an engine nothing is shown or built.
-- **Disk.** A game keeps one build. The old engine's is replaced by the new one
+  every window. The saved file is the only truth: if it cannot be written, the
+  player is told and nothing changes. Without an engine nothing is shown or
+  built.
+- **Disk.** No build starts with less than 5 GB free. A shard averages 6 MB (820
+  of them in a development cache, 4.7 GB) and the largest games have around 100,
+  so a build with its final link may take 1 GB; up to four run at once, and 1 GB
+  is left for saves and everything else. The peak of a real build was not
+  measured. A game keeps one build. The old engine's is replaced by the new one
   once that is finished. An unfinished build's shards stay in the game's
   `scratch` folder until it is published or fails. Leftovers of dead builds and
   other engines' shards are removed when the home window opens. Only `aot-cache`

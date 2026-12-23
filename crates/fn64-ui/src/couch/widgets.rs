@@ -92,6 +92,7 @@ pub(super) fn automatic_native_switch(
 }
 
 pub(super) const COMPILE_NATIVE: &str = "Compile Native";
+pub(super) const STOP_NATIVE: &str = "Stop Building";
 
 pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()

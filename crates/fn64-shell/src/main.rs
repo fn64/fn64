@@ -86,6 +86,9 @@
 mod aot_manager;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod aot_guard;
+/// The native build of a game the player just closed.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod finishing;
 /// What native compilation to do when; data only.
 #[allow(dead_code)]
 mod aot_policy;
@@ -383,6 +386,10 @@ fn run_unlinked() {
     let Some(knobs) = launch_knobs() else {
         return;
     };
+    #[cfg(fn64_runtime_rom)]
+    if knobs.finish_native_build {
+        return finishing::run(&knobs);
+    }
     #[cfg(fn64_runtime_rom)]
     enter_native_build(&knobs);
     // Unconditional, and FIRST: a content-free build is itself a stack fact
@@ -751,8 +758,6 @@ const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTR
 mod game {
     #[cfg(fn64_game_linked)]
     mod field_replay;
-    #[cfg(not(fn64_game_linked))]
-    mod finishing;
     mod guest_rdram;
     mod protocol;
     mod window;
@@ -789,7 +794,6 @@ mod game {
     use crate::recompiled;
 
     use winit::event_loop::{ControlFlow, EventLoop};
-    use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 
     // `env_path` lived here: a helper that panicked with "required environment
     // variable <NAME> not set" and named no way to supply it. Both its callers
@@ -4891,7 +4895,7 @@ mod game {
 
         #[cfg(not(fn64_game_linked))]
         let playing = crate::profile_state::play_begins(&effective_knobs);
-        let mut event_loop = EventLoop::<SessionEvent>::with_user_event()
+        let event_loop = EventLoop::<SessionEvent>::with_user_event()
             .build()
             .expect("fn64-shell: failed to build winit event loop");
         let proxy = std::sync::Mutex::new(event_loop.create_proxy());
@@ -4938,7 +4942,7 @@ mod game {
             app.offer_native_build(&effective_knobs, rom, running);
         }
         event_loop.set_control_flow(ControlFlow::Poll);
-        if let Err(e) = event_loop.run_app_on_demand(&mut app) {
+        if let Err(e) = event_loop.run_app(&mut app) {
             eprintln!("[fn64-shell] event loop error: {e}");
         }
         let report = app.finish();
@@ -4960,9 +4964,12 @@ mod game {
             std::process::exit(1);
         }
         #[cfg(not(fn64_game_linked))]
-        if let (0, true, Some(rom)) = (exit_code, app.leaves_a_build(), &effective_knobs.rom) {
-            drop((app, playing));
-            finishing::run(&mut event_loop, &effective_knobs, rom);
+        if exit_code == 0 && app.leaves_a_build() {
+            // First, or the build would find this game still running.
+            drop(playing);
+            if let Err(error) = crate::finishing::start() {
+                eprintln!("[fn64-shell] cannot finish the native build: {error}");
+            }
         }
         if exit_code == 0 {
             println!("[fn64-shell] exited cleanly.");

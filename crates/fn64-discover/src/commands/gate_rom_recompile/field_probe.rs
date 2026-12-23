@@ -5,7 +5,7 @@ use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
     cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units,
     prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
-    CompileUnit, MaterializedPackedBank, TempDirGuard, MAX_ROM_BYTES,
+    CompileUnit, MaterializedPackedBank, TempDirGuard, COMPILER_KILLED, MAX_ROM_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -67,6 +67,9 @@ fn failure_record(profile: BuildProfile, error: BuildError) -> (Value, String) {
     // Keep paths, compiler diagnostics and ROM-derived messages out of census rows.
     let (status, refusal, message) = match error {
         BuildError::Refused(reason, detail) => ("refused", Some(reason), detail),
+        BuildError::Failed(detail) if detail.starts_with(COMPILER_KILLED) => {
+            ("interrupted", None, detail)
+        }
         BuildError::Failed(detail) => ("error", None, detail),
     };
     let report = json!({
@@ -655,5 +658,18 @@ mod tests {
         assert_eq!(record["status"], "error");
         assert!(record["refusal"].is_null());
         assert!(!record.to_string().contains(detail.as_str()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_compiler_is_not_reported_as_an_error_of_the_rom() {
+        let status = |script| {
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", script]).status().unwrap()
+        };
+        assert!(super::super::refuse_killed_compiler(status("exit 1")).is_ok());
+        let killed = super::super::refuse_killed_compiler(status("kill -9 $$")).unwrap_err();
+        let (record, _) = failure_record(BuildProfile::PlayNative, killed.into());
+        assert_eq!(record["status"], "interrupted");
     }
 }

@@ -393,6 +393,11 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         assert!(label(&frame, text).is_some(), "{text}");
     }
     assert!(label(&frame, "Compile Native").is_none());
+    click(&mut ui, &frame, "Stop Building");
+    assert_eq!(
+        home_frame(&mut ui, &busy).commands,
+        [CouchCommand::StopNative { id: "a".into() }]
+    );
 
     let games = with_native([
         NativeStatus::Failed {
@@ -408,6 +413,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     assert!(label(&frame, "Native Failed: discovery rejected").is_some());
     assert!(label(&frame, "Native Ready").is_some());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
+    assert!(label(&frame, "Stop Building").is_none());
 }
 
 #[test]

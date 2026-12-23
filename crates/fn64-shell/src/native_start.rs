@@ -1,61 +1,173 @@
-//! Notices a native game that crashed before it started.
+//! Notices a native game that crashes before it starts.
 //!
-//! A marker beside the build names the process that is starting it. The first
-//! frame removes it, and so does every way a player ends a game: a clean exit,
-//! or SIGINT, SIGTERM and SIGHUP from the terminal it was started in. One left
-//! behind by a dead process therefore means a crash, or a start that hung
-//! until it was killed. Native builds need Unix, and so does this.
+//! Each launch of a native game leaves a marker beside the build. It is named
+//! after that build and held by a file lock, which passes from the launcher to
+//! the game it becomes. The first frame removes it, and so does every end that
+//! fn64 or the player chose: an exit, or SIGINT, SIGTERM and SIGHUP from the
+//! terminal. A marker nobody holds is a start that crashed, or hung until it
+//! was killed.
+//!
+//! One of those can be a forced quit or a power cut. So the next launch uses
+//! the dynamic engine, the one after that tries the native game once more, and
+//! only a second crash without a good start in between condemns the build.
+//! Native builds need Unix, and so does this.
 
-use std::path::Path;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 
-/// Whether the process that left `marker` died before its game started.
-#[cfg(unix)]
-pub fn crashed(marker: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(marker) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<libc::pid_t>() else {
-        return true;
-    };
-    // SAFETY: signal 0 only asks whether the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    !alive
+use crate::aot_manager::{exists, new_file, remove_children, remove_if_there};
+
+const STARTING: &str = "starting-";
+/// A marker whose crash has been answered with the dynamic engine.
+const CRASHED: &str = "crashed-";
+
+/// What the starts so far say about the next one.
+pub enum Next {
+    /// Become the native game, whose marker this is.
+    Native(Marker),
+    /// It crashed last time: play this time without it.
+    Dynamic,
+    /// It crashed twice in a row.
+    Never,
 }
 
-#[cfg(not(unix))]
-pub fn crashed(_marker: &Path) -> bool {
-    false
+/// The marker of a start under way.
+pub struct Marker {
+    path: PathBuf,
+    /// Outlives an exec, with the lock on it.
+    _held: File,
 }
 
-/// This process is the native game `marker` was left for.
-#[cfg(unix)]
-pub fn begin(marker: &Path) {
-    use std::os::unix::ffi::OsStrExt as _;
-    let marker = std::ffi::CString::new(marker.as_os_str().as_bytes());
-    unix::begin(marker.expect("this process was started from the same folder"));
+/// Decide about starting `build`, a native game in the cache folder `game`.
+/// One process at a time: the caller holds the game's launch lock.
+pub fn next(game: &Path, build: &str) -> io::Result<Next> {
+    let marker = format!("{STARTING}{build}-");
+    let crashed = game.join(format!("{CRASHED}{build}"));
+    let mut dead = Vec::new();
+    for file in std::fs::read_dir(game)? {
+        let file = file?;
+        if file.file_name().to_string_lossy().starts_with(&marker) && is_dead(&file.path()) {
+            dead.push(file.path());
+        }
+    }
+    match (dead.as_slice(), exists(&crashed)?) {
+        ([], _) => {
+            let path = game.join(format!("{marker}{}", std::process::id()));
+            let held = new_file(&path)?;
+            held.lock()?;
+            #[cfg(unix)]
+            unix::pass_on(&held)?;
+            Ok(Next::Native(Marker { path, _held: held }))
+        }
+        ([one], false) => std::fs::rename(one, crashed).map(|()| Next::Dynamic),
+        _ => Ok(Next::Never),
+    }
 }
 
-#[cfg(not(unix))]
-pub fn begin(_marker: &Path) {}
+/// Whether the process that left `marker` ended without removing it.
+fn is_dead(marker: &Path) -> bool {
+    File::open(marker).is_ok_and(|file| file.try_lock().is_ok())
+}
 
-/// The game started, or the player ended it. Costs nothing once called.
-pub fn over() {
+/// Forget the crashes of every build in the cache folder `game`.
+pub fn forget(game: &Path) -> io::Result<()> {
+    remove_children(game, |name, _| {
+        let text = name.to_string_lossy();
+        text.starts_with(CRASHED) || (text.starts_with(STARTING) && is_dead(&game.join(name)))
+    })
+}
+
+impl Marker {
+    /// The game was not started after all.
+    pub fn give_up(&self) -> io::Result<()> {
+        remove_if_there(&self.path)
+    }
+}
+
+/// This process was launched as the native game in the cache folder `game`.
+pub fn begin(game: &Path) {
     #[cfg(unix)]
-    unix::over();
+    unix::begin(game);
+    #[cfg(not(unix))]
+    let _ = game;
+}
+
+/// The game started. Costs nothing once called.
+pub fn started() {
+    #[cfg(unix)]
+    if let Some(game) = unix::remove_marker().and_then(Path::parent) {
+        if let Err(error) = forget(game) {
+            eprintln!("[fn64-shell] cannot forget an earlier native crash: {error}");
+        }
+    }
+}
+
+/// This process is about to end or become another, on purpose.
+pub fn ended() {
+    #[cfg(unix)]
+    unix::ended();
 }
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::{c_char, c_int, CString};
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::ffi::{c_char, c_int, CStr, CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Write as _};
+    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
     /// The marker, until the game starts. Leaked, so a signal handler can
     /// never see it freed.
     static MARKER: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+    /// A panic may still end in an orderly exit.
+    static PANICKED: AtomicBool = AtomicBool::new(false);
 
-    pub fn begin(marker: CString) {
-        MARKER.store(marker.into_raw(), Ordering::SeqCst);
+    fn set_descriptor_flags(fd: RawFd, flags: c_int) -> io::Result<()> {
+        // SAFETY: F_SETFD takes no pointers, and any number may be passed.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Keep `held` open in the program this process becomes, and tell it where.
+    pub fn pass_on(mut held: &File) -> io::Result<()> {
+        write!(held, "{}", held.as_raw_fd())?;
+        set_descriptor_flags(held.as_raw_fd(), 0)
+    }
+
+    pub fn begin(game: &Path) {
+        // Becoming the game kept the launcher's process id.
+        let own = format!("-{}", std::process::id());
+        let marker = std::fs::read_dir(game).into_iter().flatten().flatten();
+        let marker = marker.map(|file| file.file_name()).find(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with(super::STARTING) && name.ends_with(&own)
+        });
+        let Some(marker) = marker.map(|name| game.join(name)) else {
+            return;
+        };
+        // What the game starts must not go on holding the lock after it.
+        let fd = std::fs::read_to_string(&marker).ok();
+        if let Some(fd) = fd.and_then(|fd| fd.parse().ok()) {
+            if let Err(error) = set_descriptor_flags(fd, libc::FD_CLOEXEC) {
+                eprintln!("[fn64-shell] cannot keep a native start to this process: {error}");
+            }
+        }
+        let path = CString::new(marker.into_os_string().as_bytes());
+        let path = path.expect("this process was started from the same folder");
+        MARKER.store(path.into_raw(), Ordering::SeqCst);
+
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            PANICKED.store(true, Ordering::SeqCst);
+            report(panic);
+        }));
+        // SAFETY: `ended` may run at exit, on any thread.
+        unsafe { libc::atexit(ended) };
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             let handler = quit as extern "C" fn(c_int) as libc::sighandler_t;
             // SAFETY: `quit` only makes async-signal-safe calls.
@@ -68,17 +180,30 @@ mod unix {
         }
     }
 
-    pub fn over() {
+    /// Remove this start's marker and return where it was. Async-signal-safe.
+    pub fn remove_marker() -> Option<&'static Path> {
         let marker = MARKER.swap(std::ptr::null_mut(), Ordering::SeqCst);
-        if !marker.is_null() {
-            // SAFETY: a leaked C string. unlink(2) is async-signal-safe.
-            unsafe { libc::unlink(marker) };
+        if marker.is_null() {
+            return None;
+        }
+        // SAFETY: a leaked C string. unlink(2) is async-signal-safe.
+        let path = unsafe {
+            libc::unlink(marker);
+            CStr::from_ptr(marker)
+        };
+        Some(Path::new(OsStr::from_bytes(path.to_bytes())))
+    }
+
+    /// Async-signal-safe.
+    pub extern "C" fn ended() {
+        if !PANICKED.load(Ordering::SeqCst) {
+            remove_marker();
         }
     }
 
     /// End as the signal would have, but not as a crash.
     extern "C" fn quit(signal: c_int) {
-        over();
+        ended();
         // SAFETY: both are async-signal-safe.
         unsafe {
             libc::signal(signal, libc::SIG_DFL);

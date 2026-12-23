@@ -1962,6 +1962,7 @@ impl ShardCacheContext {
         let output = command
             .output()
             .map_err(|error| format!("invoking rustc on shard {unit_index}: {error}"))?;
+        refuse_killed_compiler(output.status)?;
         if !output.status.success() {
             return Err(format!(
                 "generated shard {unit_index} failed to compile: {}",
@@ -2183,6 +2184,16 @@ fn compile_and_run_harness(
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
 }
 
+const COMPILER_KILLED: &str = "a signal ended the compiler";
+
+/// A compiler the system or the user stopped says nothing about the ROM.
+fn refuse_killed_compiler(status: std::process::ExitStatus) -> Result<(), String> {
+    match status.code() {
+        Some(_) => Ok(()),
+        None => Err(format!("{COMPILER_KILLED}: {status}")),
+    }
+}
+
 struct CompiledShards {
     rlibs: Vec<PathBuf>,
     hits: usize,
@@ -2287,6 +2298,7 @@ fn link_driver(
     let output = command
         .output()
         .map_err(|error| format!("invoking rustc on the generated runner: {error}"))?;
+    refuse_killed_compiler(output.status)?;
     if !output.status.success() {
         let report = std::env::var_os("FN64_RECOMPILE_REPORT").map(PathBuf::from);
         return Err(link_failure(report.as_deref(), &output.stderr));

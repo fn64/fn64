@@ -260,6 +260,11 @@ impl RomDropApp {
                 let rom = self.shelf_path(&id);
                 self.compile(rom.into_iter().collect());
             }
+            CouchCommand::StopNative { id } => {
+                if let Some(rom) = self.shelf_path(&id) {
+                    self.native.stop(&rom);
+                }
+            }
             CouchCommand::CompileAllNative => {
                 let roms = self
                     .shelf
@@ -654,6 +659,11 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.request_redraw();
             }
             other => {
+                if other == WindowEvent::Focused(true) {
+                    // A game started elsewhere may have been played and be
+                    // building since.
+                    self.refresh_shelf();
+                }
                 let Some(window) = &self.window else { return };
                 let consumed = self
                     .couch

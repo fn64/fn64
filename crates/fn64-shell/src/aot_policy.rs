@@ -57,8 +57,6 @@ pub fn reason_to_build(source: Source, standing: &Standing) -> Option<Reason> {
 pub enum Play {
     #[default]
     Nothing,
-    /// The game this process ran has closed; its own build may finish.
-    Closed,
     Solo,
     /// A room's match: one late machine stalls everyone in it.
     Match,
@@ -88,7 +86,7 @@ pub struct Rules {
 pub fn automatic_may_run(rules: Rules, play: Play) -> bool {
     rules.automatic
         && match play {
-            Play::Nothing | Play::Closed => true,
+            Play::Nothing => true,
             Play::Solo => rules.beside_game == BesideGame::Background,
             Play::Match => false,
         }
@@ -154,7 +152,7 @@ pub fn decide<K: Clone>(
     });
     let (mut free, pace) = match play {
         Play::Nothing => (rules.workers, Pace::Full),
-        Play::Closed | Play::Solo => (1, Pace::Background),
+        Play::Solo => (1, Pace::Background),
         Play::Match => (0, Pace::Background),
     };
     let mut steps = Vec::new();
@@ -337,7 +335,7 @@ mod tests {
             automatic: false,
             ..BESIDE
         };
-        for play in [Play::Nothing, Play::Closed, Play::Solo, Play::Match] {
+        for play in [Play::Nothing, Play::Solo, Play::Match] {
             let running = [build(job("running", Reason::Played, 0), Pace::Background)];
             let waiting = [
                 job("asked", Reason::Requested, 0),
@@ -382,7 +380,7 @@ mod tests {
                     pace: [Pace::Full, Pace::Background][usize::from(bit(6 + 2 * u32::from(n)))],
                 })
                 .collect();
-            for play in [Play::Nothing, Play::Closed, Play::Solo, Play::Match] {
+            for play in [Play::Nothing, Play::Solo, Play::Match] {
                 for _ in 0..2 {
                     for step in decide(rules, play, &waiting, &running) {
                         let at = |key| running.iter().position(|build| build.job.key == key);
@@ -408,7 +406,7 @@ mod tests {
                     [],
                     "{case:#b} {play:?}"
                 );
-                let most = [2, 1, 1, 0][play as usize];
+                let most = [2, 1, 0][play as usize];
                 assert!(running.len() <= most, "{case:#b} {play:?}");
             }
         }

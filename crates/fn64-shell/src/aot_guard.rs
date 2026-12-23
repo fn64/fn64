@@ -1,9 +1,11 @@
 //! A build's process group, which never outlives its builder or fn64.
 //!
-//! A small shell process, the guard, waits on a pipe held by fn64. When the
-//! build ends, or fn64 quits, crashes, is killed or replaces its image, the
-//! pipe closes and the guard kills the group. The builder waits for a go
-//! signal that is sent once its guard exists, so no build is ever unguarded.
+//! While fn64 lives it kills the group itself, always before it reaps the
+//! builder, whose id is the group's and could then name another. For when fn64
+//! quits, crashes, is killed or replaces its image, a small shell process, the
+//! guard, waits on a pipe held by fn64: it closes, and the guard kills the
+//! group at once. The builder waits for a go signal that is sent once its guard
+//! exists, so no build is ever unguarded.
 //!
 //! Spawn under one lock: a child forked while another build's pipes are being
 //! made could inherit them and hide fn64's death from that build's guard.
@@ -54,7 +56,7 @@ pub struct Leash(std::convert::Infallible);
 
 #[cfg(not(unix))]
 impl Leash {
-    pub fn kill(&mut self) {
+    pub fn kill(&mut self) -> bool {
         match self.0 {}
     }
 }
@@ -70,18 +72,19 @@ mod unix {
     use super::Guarded;
     use std::io::{self, Write as _};
     use std::os::unix::process::CommandExt as _;
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
 
     const GATE: &str = r#"read -r go && exec "$@" </dev/null"#;
-    /// Killing twice catches a process forked during the first pass.
-    const GUARD: &str = r#"read -r closed
-        { kill -s KILL -- "-$0"; sleep 0.1; kill -s KILL -- "-$0"; } 2>/dev/null"#;
+    /// Once and at once: nobody holds the builder's id any more, so a later
+    /// signal could reach a stranger.
+    const GUARD: &str = r#"read -r closed; kill -s KILL -- "-$0" 2>/dev/null"#;
 
-    /// Holds a builder's group. Dropping it kills what is left of the group:
-    /// do so before reaping the builder, whose id could then name another.
+    /// Holds a builder's group. Dropping it kills what is left of the group.
+    /// The builder must not be reaped before that.
     pub struct Leash {
-        /// `None` once the guard has been told to kill.
-        pipe: Option<ChildStdin>,
+        group: libc::pid_t,
+        /// Its stdin is the pipe.
         guard: Child,
     }
 
@@ -114,11 +117,9 @@ mod unix {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .and_then(|mut guard| {
-                let leash = Leash {
-                    pipe: guard.stdin.take(),
-                    guard,
-                };
+            .and_then(|guard| {
+                let group = builder.id() as libc::pid_t;
+                let leash = Leash { group, guard };
                 go.write_all(b"go\n").map(|()| leash)
             });
         drop(go);
@@ -150,16 +151,47 @@ mod unix {
     }
 
     impl Leash {
-        /// Have the guard kill the group, without waiting for it.
-        pub fn kill(&mut self) {
-            self.pipe = None;
+        /// Kill the group, without waiting for it. Returns whether there was
+        /// anything left to kill.
+        pub fn kill(&mut self) -> bool {
+            // SAFETY: kill(2) takes no pointers. The group is this builder's
+            // for as long as the leash exists.
+            unsafe { libc::kill(-self.group, libc::SIGKILL) == 0 }
         }
     }
 
     impl Drop for Leash {
         fn drop(&mut self) {
-            self.pipe = None;
+            // Again, because one pass misses a process forked during it. Linux
+            // goes on finding the dead builder, hence the limit.
+            for _ in 0..100 {
+                if !self.kill() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = self.guard.kill();
             let _ = self.guard.wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// fn64 is gone by then, and with it the claim on the builder's id.
+        #[test]
+        fn the_guard_sends_one_signal_as_soon_as_fn64_is_gone() {
+            let _forks = crate::hold_test_forks();
+            let script = format!("kill() {{ echo \"$@\"; }}\nPATH=\n{GUARD}");
+            let output = Command::new("/bin/sh")
+                .args(["-c", &script, "123"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            // Anything but a builtin, such as `sleep`, would be an error here.
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "-s KILL -- -123\n");
         }
     }
 }

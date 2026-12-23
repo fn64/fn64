@@ -364,9 +364,7 @@ impl WindowApp {
         match self.joined.take()? {
             Ok(report) => {
                 #[cfg(not(fn64_game_linked))]
-                if report.exit_code.unwrap_or(0) == 0 {
-                    crate::native_start::over();
-                }
+                crate::native_start::ended();
                 Some(report)
             }
             Err(panic) => std::panic::resume_unwind(panic),
@@ -957,6 +955,7 @@ impl WindowApp {
             | CouchCommand::OpenRomDialog
             | CouchCommand::PathDropped(_)
             | CouchCommand::CompileNative { .. }
+            | CouchCommand::StopNative { .. }
             | CouchCommand::CompileAllNative
             | CouchCommand::Play { .. }
             | CouchCommand::HostOnline { .. }
@@ -1554,7 +1553,7 @@ impl WindowApp {
                     return;
                 }
                 #[cfg(not(fn64_game_linked))]
-                crate::native_start::over();
+                crate::native_start::started();
                 if self.surface_occluded {
                     // Hidden windows can stop receiving RedrawRequested; the
                     // CPU-side diagnostics that need every field already ran
@@ -1638,11 +1637,6 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         // its ABI teardown completes before process teardown can begin. Its
         // panic, if any, is kept for `finish`: unwinding from here would cross
         // AppKit frames.
-        #[cfg(not(fn64_game_linked))]
-        if !self.shutdown_sent {
-            // Quit from the menu or the Dock: this process never returns.
-            crate::native_start::over();
-        }
         self.join_session();
     }
 }

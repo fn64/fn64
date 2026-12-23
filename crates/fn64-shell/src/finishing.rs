@@ -1,0 +1,55 @@
+//! After the player closes a game, its native build goes on in a process of
+//! its own, without a window, and only for as long as that build takes.
+//!
+//! Many games are started from scripts that never open the home window, so
+//! this may be the only time a build can run without a game beside it.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::aot_manager::AotManager;
+use crate::aot_policy::{BesideGame, Play};
+use crate::cli::Knobs;
+
+const OPTION: &str = "--finish-native-build";
+
+/// Leave the build of the game this process just closed to a new process with
+/// the same arguments, so the same profile, settings and ROM.
+pub fn start() -> io::Result<()> {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    args.push(OPTION.into());
+    detached(&std::env::current_exe()?, &args).spawn().map(drop)
+}
+
+/// A process that outlives this one and the terminal it was started from.
+pub fn detached(program: &Path, args: &[OsString]) -> Command {
+    let mut process = crate::relaunch::child_command(program, args);
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    // SAFETY: setsid(2) is async-signal-safe.
+    unsafe {
+        // Closing a terminal ends every process of its session.
+        std::os::unix::process::CommandExt::pre_exec(&mut process, || match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    process
+}
+
+/// Be that process. Returns when the game is built, or had to give way.
+pub fn run(knobs: &Knobs) {
+    let Some(rom) = &knobs.rom else {
+        return;
+    };
+    // As the shelf names it.
+    let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
+    // It always gives way to a game, whatever `beside-game` says.
+    let (paths, config_file) = (knobs.profile_paths(), knobs.config_file());
+    AotManager::new(&paths, config_file, BesideGame::Hold, Play::Nothing, || {}).finish(rom);
+}

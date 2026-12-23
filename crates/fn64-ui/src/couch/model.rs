@@ -329,6 +329,10 @@ pub enum CouchCommand {
     CompileNative {
         id: String,
     },
+    /// Stop compiling this game, or forget that it waits.
+    StopNative {
+        id: String,
+    },
     /// Compile every listed game that has no native code yet.
     CompileAllNative,
     /// Compile games without being asked, or stop doing so.

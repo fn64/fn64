@@ -341,6 +341,11 @@ pub struct Cli {
     #[arg(long)]
     pub no_native: bool,
 
+    /// How fn64 starts itself after a game: build `--rom` natively, without a
+    /// window, and end.
+    #[arg(long, hide = true)]
+    pub finish_native_build: bool,
+
     /// Open Video settings before gameplay. A content-free build opens the settings editor.
     #[arg(long, conflicts_with = "demo")]
     pub settings: bool,
@@ -835,6 +840,7 @@ pub struct Knobs {
     pub native: NativeKnobs,
     /// Ignore a cached native build of `rom`.
     pub no_native: bool,
+    pub finish_native_build: bool,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -880,6 +886,7 @@ impl PartialEq for Knobs {
             && self.netplay_relay_url == other.netplay_relay_url
             && self.native == other.native
             && self.no_native == other.no_native
+            && self.finish_native_build == other.finish_native_build
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1178,6 +1185,7 @@ impl Default for Knobs {
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
             native: NativeKnobs::default(),
             no_native: false,
+            finish_native_build: false,
             settings: false,
             demo: false,
             print_config: false,
@@ -1730,6 +1738,7 @@ impl Knobs {
                 beside_game: file.native.beside_game.unwrap_or(default.native.beside_game),
             },
             no_native: cli.no_native,
+            finish_native_build: cli.finish_native_build,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,

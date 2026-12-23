@@ -10,8 +10,8 @@ use super::model::{
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
-    tab, COMPILE_NATIVE,
+    automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge,
+    port_status, primary_button, tab, COMPILE_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR: f32 = 60.0;
@@ -317,6 +317,11 @@ fn draw_hero(
     content.horizontal(|ui| {
         if game.native.can_compile() && ui.small_button(COMPILE_NATIVE).clicked() {
             commands.push(CouchCommand::CompileNative {
+                id: game.id.to_owned(),
+            });
+        }
+        if game.native.in_progress() && ui.small_button(STOP_NATIVE).clicked() {
+            commands.push(CouchCommand::StopNative {
                 id: game.id.to_owned(),
             });
         }
