@@ -6,15 +6,15 @@
 //! extract the destination lane from a specific accumulator slice with a
 //! specific clamp mode. See `RSP-VU-ISA.md` §6.1 and §7.
 //!
-//! Every op here is portable scalar Rust: `i16` source lanes, `i32`/`i64`
-//! intermediates for the multiply and the 48-bit accumulator, no SIMD. The
-//! per-op math (operand signedness, pre-add shift/round, which ACC slice the
+//! Each op names its per-lane product term; the accumulator applies it to all
+//! eight lanes. The per-op math (operand signedness, pre-add shift/round, which ACC slice the
 //! result comes from, and the clamp mode) is exactly the part that must be
 //! bit-exact; each op has a dedicated fail-against-reference test that would
 //! turn red if the clamp mode or the shift were swapped.
 
 use crate::rsp::ops::OpInvocation;
-use crate::rsp::vu::{clamp_signed, clamp_unsigned, element_select, VuState, LANES};
+use super::{product_terms, terms};
+use crate::rsp::vu::{clamp_signed, element_select, VuState, LANES};
 
 /// `VMULF` — signed fractional multiply, round, signed-clamp (§6.1).
 ///
@@ -25,31 +25,17 @@ use crate::rsp::vu::{clamp_signed, clamp_unsigned, element_select, VuState, LANE
 /// The `-1.0 × -1.0` case (`vs = vt = 0x8000`) naturally rounds-and-clamps to
 /// `0x7FFF` rather than wrapping.
 pub fn vmulf(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        let p = vs[i] as i32 as i64 * vt_e[i] as i32 as i64;
-        let acc_val = (p << 1) + 0x8000;
-        state.acc.set(i, acc_val);
-        vd[i] = clamp_signed(state.acc.signed(i) >> 16);
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::rounded_fraction);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.clamped_signed();
 }
 
 /// `VMULU` — the same signed fractional product and rounding as `VMULF`,
 /// extracted with the RSP's unsigned clamp (Programmer's Guide, Table 3-4).
 pub fn vmulu(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        let p = vs[i] as i32 as i64 * vt_e[i] as i32 as i64;
-        let acc_val = (p << 1) + 0x8000;
-        state.acc.set(i, acc_val);
-        vd[i] = clamp_unsigned(state.acc.signed(i) >> 16) as i16;
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::rounded_fraction);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.clamped_unsigned();
 }
 
 /// `VMULQ` — MPEG inverse-quantization multiply. The signed product is placed
@@ -76,16 +62,9 @@ pub fn vmulq(state: &mut VuState, inv: &OpInvocation) {
 /// acc_mid:acc_hi, acc_lo = 0). `vd[i] = clamp_signed(ACC >> 16)`, i.e. the
 /// signed-clamp of the raw 32-bit product.
 pub fn vmudh(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        let p = vs[i] as i32 as i64 * vt_e[i] as i32 as i64;
-        let acc_val = p << 16;
-        state.acc.set(i, acc_val);
-        vd[i] = clamp_signed(state.acc.signed(i) >> 16);
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::high);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.clamped_signed();
 }
 
 /// `VMUDM` — signed(vs) × unsigned(vt), middle (§6.1).
@@ -94,16 +73,9 @@ pub fn vmudh(state: &mut VuState, inv: &OpInvocation) {
 /// bits 31..0, sign-extended above). `vd[i] = clamp_signed(ACC >> 16)` (the
 /// high half of the signed×unsigned product).
 pub fn vmudm(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        // vs signed, vt unsigned.
-        let p = vs[i] as i32 as i64 * (vt_e[i] as u16) as i64;
-        state.acc.set(i, p);
-        vd[i] = clamp_signed(state.acc.signed(i) >> 16);
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::mid_signed_unsigned);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.clamped_signed();
 }
 
 /// `VMUDN` — unsigned(vs) × signed(vt), low, NO clamp (§6.1).
@@ -114,16 +86,9 @@ pub fn vmudm(state: &mut VuState, inv: &OpInvocation) {
 /// Contrast `VMADN`, which applies the unsigned-low clamp — the §7 trap. This
 /// op truncates.
 pub fn vmudn(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        // vs unsigned, vt signed.
-        let p = (vs[i] as u16) as i64 * vt_e[i] as i32 as i64;
-        state.acc.set(i, p);
-        vd[i] = state.acc.read_lo(i) as i16;
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::mid_unsigned_signed);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.low_lanes();
 }
 
 /// `VMUDL` — unsigned × unsigned, low fractional, NO clamp (§6.1).
@@ -132,16 +97,9 @@ pub fn vmudn(state: &mut VuState, inv: &OpInvocation) {
 /// (only the high 16 bits of the unsigned product survive, into acc_lo;
 /// acc_mid/acc_hi = 0). `vd[i] = acc_lo` (**truncated, no clamp**).
 pub fn vmudl(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
-    for i in 0..LANES {
-        let p = (vs[i] as u16) as u32 * (vt_e[i] as u16) as u32;
-        let acc_val = (p >> 16) as i64;
-        state.acc.set(i, acc_val);
-        vd[i] = state.acc.read_lo(i) as i16;
-    }
-    state.regs.r[inv.vd] = vd;
+    let products = product_terms(state, inv, terms::low);
+    state.acc.set_products(&products);
+    state.regs.r[inv.vd] = state.acc.low_lanes();
 }
 
 #[cfg(test)]

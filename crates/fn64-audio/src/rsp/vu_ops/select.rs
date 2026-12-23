@@ -4,9 +4,8 @@
 //! (`VCCL`/`VCCH`/`VCOL`/`VCOH`/`VCE`).
 //!
 //! Implemented per `RSP-VU-ISA.md` §6.6 (compares + merge), §6.7 (clip), and
-//! §6.8 (the register-slice names). Everything is portable scalar Rust over the
-//! `[i16; 8]` lane model and the `VuState`/`Accumulator`/`Flags` API in
-//! [`crate::rsp::vu`]; no SIMD, no GPL implementation read.
+//! §6.8 (the register-slice names). Each op computes its predicates for all
+//! lanes, then selects; no GPL implementation read.
 //!
 //! ## Shared skeleton (compares + merge, §6.6)
 //!
@@ -27,7 +26,10 @@
 //! dedicated test below.
 
 use crate::rsp::ops::{OpInvocation, OpStatus, VuOp};
-use crate::rsp::vu::{element_select, Flags, VuState};
+use super::sources;
+use crate::rsp::vu::{
+    blend, lane_flags, lanes, mask, pack_lane_flags, Flags, LaneMask, Vec8, VuState, LANES,
+};
 
 // ---------------------------------------------------------------------------
 // §6.8 — VCC/VCO/VCE register-slice named accessors
@@ -98,79 +100,84 @@ pub fn write_vce(flags: &mut Flags, value: u8) {
 // §6.6 — Compares (VLT/VEQ/VNE/VGE) and merge (VMRG)
 // ---------------------------------------------------------------------------
 
+/// The two predicates of VCO or VCC, low byte first.
+#[inline(always)]
+fn unpack(field: u16) -> (LaneMask, LaneMask) {
+    let [low, high] = field.to_le_bytes();
+    (lane_flags(low), lane_flags(high))
+}
+
+#[inline(always)]
+fn pack(low: &LaneMask, high: &LaneMask) -> u16 {
+    u16::from_le_bytes([pack_lane_flags(low), pack_lane_flags(high)])
+}
+
+/// Write `selected ? on : off` to `vd` and `acc_lo`.
+#[inline(always)]
+fn write_selected(
+    state: &mut VuState,
+    inv: &OpInvocation,
+    selected: &LaneMask,
+    on: &Vec8,
+    off: &Vec8,
+) {
+    let result = blend(selected, on, off);
+    state.acc.write_lo_lanes(&result);
+    state.regs.r[inv.vd] = result;
+}
+
 /// Shared body for the four compares: compute `cond` per lane, set `VCC.low`,
 /// clear `VCC.high`, write `cond ? vs : vt_e` into `vd` and `acc_lo`, and clear
-/// both VCO bytes for the lane. `cond_fn` receives `(vs, vt_e, eq, ne, carry)`.
-#[inline]
-fn compare<F>(state: &mut VuState, inv: &OpInvocation, cond_fn: F)
-where
-    F: Fn(i16, i16, bool, bool, bool) -> bool,
-{
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let a = vs[i];
-        let b = vt_e[i];
-        let eq = a == b;
-        let ne = state.flags.vco_ne(i);
-        let carry = state.flags.vco_carry(i);
-        let cond = cond_fn(a, b, eq, ne, carry);
-        let result = if cond { a } else { b };
-        vd[i] = result;
-        state.acc.write_lo(i, result as u16);
-        state.flags.set_vcc_low(i, cond);
-        state.flags.set_vcc_high(i, false);
-        // Compares consume and then clear both VCO bytes for the lane.
-        state.flags.clear_vco_lane(i);
-    }
-    state.regs.r[inv.vd] = vd;
+/// both VCO bytes. `equal_case` receives `(ne, carry)` and decides the lanes
+/// where the operands are equal; `unequal_case` decides the others.
+#[inline(always)]
+fn compare(
+    state: &mut VuState,
+    inv: &OpInvocation,
+    unequal_case: impl Fn(i16, i16) -> bool,
+    equal_case: impl Fn(i16, i16) -> i16,
+) {
+    let (vs, vt_e) = sources(state, inv);
+    let (carry, ne) = unpack(state.flags.vco);
+    let equal = mask(|i| vs[i] == vt_e[i]);
+    let unequal_case = mask(|i| unequal_case(vs[i], vt_e[i]));
+    let equal_case = lanes(|i| equal_case(ne[i], carry[i]));
+    let cond = blend(&equal, &equal_case, &unequal_case);
+    write_selected(state, inv, &cond, &vs, &vt_e);
+    state.flags.vcc = u16::from(pack_lane_flags(&cond));
+    state.flags.vco = 0;
 }
 
 /// `VLT` — set-if-less-than (signed). §6.6.
 /// `cond = (vs < vt) || (eq && ne && carry)` — the equal-but-flagged case
 /// reproduces the RSP's exact behavior after a preceding `VSUBC`.
 pub fn vlt(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |a, b, eq, ne, carry| {
-        a < b || (eq && ne && carry)
-    });
+    compare(state, inv, |a, b| a < b, |ne, carry| ne & carry);
 }
 
 /// `VEQ` — set-if-equal. §6.6. `cond = eq && !ne`.
 pub fn veq(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |_, _, eq, ne, _| eq && !ne);
+    compare(state, inv, |_, _| false, |ne, _| !ne);
 }
 
 /// `VNE` — set-if-not-equal. §6.6. `cond = !eq || ne`.
 pub fn vne(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |_, _, eq, ne, _| !eq || ne);
+    compare(state, inv, |_, _| true, |ne, _| ne);
 }
 
 /// `VGE` — set-if-greater-or-equal (signed). §6.6.
 /// `cond = (vs > vt) || (eq && !(ne && carry))`.
 pub fn vge(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |a, b, eq, ne, carry| {
-        a > b || (eq && !(ne && carry))
-    });
+    compare(state, inv, |a, b| a > b, |ne, carry| !(ne & carry));
 }
 
 /// `VMRG` — merge/select by `VCC.low`. §6.6.
 /// `vd[i] = acc_lo[i] = VCC.low[i] ? vs[i] : vt_e[i]`. Clears VCO.
 pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let result = if state.flags.vcc_low(i) {
-            vs[i]
-        } else {
-            vt_e[i]
-        };
-        vd[i] = result;
-        state.acc.write_lo(i, result as u16);
-        state.flags.clear_vco_lane(i);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let selected = lane_flags(read_vccl(&state.flags));
+    write_selected(state, inv, &selected, &vs, &vt_e);
+    state.flags.vco = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,164 +185,126 @@ pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
 //
 // These follow the documented RSP clip algorithm. `s`/`t` are the signed 16-bit
 // operands; the sign-dependent branch is keyed on whether the operands have
-// opposite signs (`(s ^ t) < 0`). The intermediate sums are computed in `i32`
-// so the ±0x8000 boundary cases never overflow.
+// opposite signs (`(s ^ t) < 0`). A sum of opposite-signed `i16`s cannot
+// overflow, so the opposite-sign predicates stay in 16 bits; they are ignored
+// on same-sign lanes, where the sum may wrap.
 // ---------------------------------------------------------------------------
+
+/// The lane comparisons the clip ops choose between.
+struct ClipCompares {
+    opposite: LaneMask,
+    vt_negative: LaneMask,
+    signed_ge: LaneMask,
+    unsigned_ge: LaneMask,
+    differs: LaneMask,
+    sum_zero: LaneMask,
+    sum_minus_one: LaneMask,
+    sum_negative: LaneMask,
+    sum_no_carry: LaneMask,
+}
+
+impl ClipCompares {
+    #[inline(always)]
+    fn new(vs: &Vec8, vt: &Vec8) -> Self {
+        let mut compares = Self {
+            opposite: [0; LANES],
+            vt_negative: [0; LANES],
+            signed_ge: [0; LANES],
+            unsigned_ge: [0; LANES],
+            differs: [0; LANES],
+            sum_zero: [0; LANES],
+            sum_minus_one: [0; LANES],
+            sum_negative: [0; LANES],
+            sum_no_carry: [0; LANES],
+        };
+        compares.fill(vs, vt);
+        compares
+    }
+
+    /// Outlined so the ops see whole masks: folded into the selections that
+    /// consume them, the comparisons compile lane by lane.
+    #[inline(never)]
+    fn fill(&mut self, vs: &Vec8, vt: &Vec8) {
+        let sum = lanes(|i| vs[i].wrapping_add(vt[i]));
+        self.opposite = mask(|i| (vs[i] ^ vt[i]) < 0);
+        self.vt_negative = mask(|i| vt[i] < 0);
+        self.signed_ge = mask(|i| vs[i] >= vt[i]);
+        self.unsigned_ge = mask(|i| vs[i] as u16 >= vt[i] as u16);
+        self.differs = mask(|i| vs[i] != vt[i]);
+        self.sum_zero = mask(|i| sum[i] == 0);
+        self.sum_minus_one = mask(|i| sum[i] == -1);
+        self.sum_negative = mask(|i| sum[i] < 0);
+        self.sum_no_carry = mask(|i| sum[i] as u16 >= vs[i] as u16);
+    }
+}
 
 /// `VCH` — clip, high half. Sets VCO(carry+ne), both VCC bytes, and VCE. §6.7.
 pub fn vch(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let s = vs[i] as i32;
-        let t = vt_e[i] as i32;
-        let opposite = (s ^ t) < 0; // operands have opposite signs
-        let result: i32 = if opposite {
-            // carry set; the "clip to -t" branch.
-            state.flags.set_vco_carry(i, true);
-            let vce = s == (-t - 1);
-            state.flags.set_vce(i, vce);
-            // ne set unless s == -t or s == -t-1 (the two exact-boundary cases).
-            let ne = !(s == -t || s == (-t - 1));
-            state.flags.set_vco_ne(i, ne);
-            let clip_low = (s + t) <= 0;
-            state.flags.set_vcc_low(i, clip_low);
-            state.flags.set_vcc_high(i, t < 0);
-            if clip_low {
-                -t
-            } else {
-                s
-            }
-        } else {
-            // same signs; carry clear, VCE clear, "clip to t" branch.
-            state.flags.set_vco_carry(i, false);
-            state.flags.set_vce(i, false);
-            let ne = s != t;
-            state.flags.set_vco_ne(i, ne);
-            let clip_high = (s - t) >= 0;
-            state.flags.set_vcc_high(i, clip_high);
-            state.flags.set_vcc_low(i, t < 0);
-            if clip_high {
-                t
-            } else {
-                s
-            }
-        };
-        let r16 = result as i16;
-        vd[i] = r16;
-        state.acc.write_lo(i, r16 as u16);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let c = ClipCompares::new(&vs, &vt_e);
+    let opposite = c.opposite;
+    // `s == -t - 1`, the boundary VCL extends the comparison across.
+    let vce = lanes(|i| opposite[i] & c.sum_minus_one[i]);
+    // Opposite signs: clear at the two exact boundaries `-t` and `-t - 1`.
+    let off_boundary = lanes(|i| !(c.sum_zero[i] | c.sum_minus_one[i]));
+    let ne = blend(&opposite, &off_boundary, &c.differs);
+    let sum_not_positive = lanes(|i| c.sum_zero[i] | c.sum_negative[i]);
+    let clip_low = blend(&opposite, &sum_not_positive, &c.vt_negative);
+    let clip_high = blend(&opposite, &c.vt_negative, &c.signed_ge);
+    let clip = blend(&opposite, &clip_low, &clip_high);
+    let bound = blend(&opposite, &lanes(|i| vt_e[i].wrapping_neg()), &vt_e);
+    write_selected(state, inv, &clip, &bound, &vs);
+    state.flags.vco = pack(&opposite, &ne);
+    state.flags.vcc = pack(&clip_low, &clip_high);
+    state.flags.vce = pack_lane_flags(&vce);
 }
 
 /// `VCL` — clip, low half. Consumes the VCO/VCC/VCE state a prior `VCH` left,
 /// refines VCC via an unsigned 16-bit compare + the VCE extension, then clears
 /// VCO and VCE. §6.7 / §7.
 pub fn vcl(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let s = vs[i];
-        let t = vt_e[i];
-        let su = s as u16;
-        let tu = t as u16;
-        let carry = state.flags.vco_carry(i);
-        let ne = state.flags.vco_ne(i);
-        let vce = state.flags.vce(i);
-
-        let result: i16 = if carry {
-            // Opposite-sign path from VCH: decides "clip to -t" via unsigned
-            // compare of the low 16 bits, extended by VCE for the -t-1 boundary.
-            if !ne {
-                // ge = (u16)s >= (u16)(-t); the sum s+t as a 17-bit unsigned add
-                // carrying out tells us s >= -t (unsigned). Recompute directly.
-                let sum = su as u32 + tu as u32; // low-16 unsigned add
-                let low = sum as u16;
-                let sum_zero = low == 0;
-                // The hardware comparison is equivalent to comparing the
-                // wrapping sum with unsigned-saturating(s+t). This is true
-                // without carry and for the special 0x1ffff sum, but false for
-                // the other overflowing sums. VCE selects OR versus AND with
-                // the zero test (Programmer's Guide pp. 72-73; independently
-                // cross-checked against CEN64's vector algorithm).
-                let no_carry = sum <= 0xFFFF;
-                let new_low = if vce {
-                    sum_zero || no_carry
-                } else {
-                    sum_zero && no_carry
-                };
-                state.flags.set_vcc_low(i, new_low);
-            }
-            // ne set: keep VCC.low as VCH left it.
-            let clip_low = state.flags.vcc_low(i);
-            if clip_low {
-                (-(t as i32)) as i16
-            } else {
-                s
-            }
-        } else {
-            // Same-sign path from VCH: decides "clip to t" via unsigned compare.
-            if !ne {
-                let ge = su >= tu;
-                state.flags.set_vcc_high(i, ge);
-            }
-            // ne set: keep VCC.high unchanged.
-            let clip_high = state.flags.vcc_high(i);
-            if clip_high {
-                t
-            } else {
-                s
-            }
-        };
-        vd[i] = result;
-        state.acc.write_lo(i, result as u16);
-        // VCL clears VCO and VCE afterward.
-        state.flags.clear_vco_lane(i);
-        state.flags.set_vce(i, false);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let (carry, ne) = unpack(state.flags.vco);
+    let (old_low, old_high) = unpack(state.flags.vcc);
+    let vce = lane_flags(state.flags.vce);
+    let c = ClipCompares::new(&vs, &vt_e);
+    // The hardware compares the wrapping sum with unsigned-saturating `s + t`,
+    // which agree without a carry out and for the special 0x1ffff sum. VCE
+    // selects OR versus AND with the zero test (Programmer's Guide pp. 72-73;
+    // independently cross-checked against CEN64's vector algorithm).
+    let refined_low = blend(
+        &vce,
+        &lanes(|i| c.sum_zero[i] | c.sum_no_carry[i]),
+        &lanes(|i| c.sum_zero[i] & c.sum_no_carry[i]),
+    );
+    // `ne` set: VCC stays as VCH left it. Otherwise only the half belonging to
+    // this lane's VCH branch is refined.
+    let clip_low = blend(&lanes(|i| carry[i] & !ne[i]), &refined_low, &old_low);
+    let clip_high = blend(&lanes(|i| !carry[i] & !ne[i]), &c.unsigned_ge, &old_high);
+    let clip = blend(&carry, &clip_low, &clip_high);
+    let bound = blend(&carry, &lanes(|i| vt_e[i].wrapping_neg()), &vt_e);
+    write_selected(state, inv, &clip, &bound, &vs);
+    state.flags.vcc = pack(&clip_low, &clip_high);
+    state.flags.vco = 0;
+    state.flags.vce = 0;
 }
 
 /// `VCR` — clip range (one-shot signed; no VCE, no VCO). §6.7.
 /// Note the `~t` (`-t-1`, ones-complement) selection — distinct from VCH's
 /// `-t`. Sets both VCC bytes; clears VCO and VCE.
 pub fn vcr(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let s = vs[i] as i32;
-        let t = vt_e[i] as i32;
-        let opposite = (s ^ t) < 0;
-        let result: i32 = if opposite {
-            let clip_low = (s + t + 1) <= 0; // s <= -t - 1
-            state.flags.set_vcc_low(i, clip_low);
-            state.flags.set_vcc_high(i, t < 0);
-            if clip_low {
-                !t // ~t = -t-1
-            } else {
-                s
-            }
-        } else {
-            let clip_high = (s - t) >= 0;
-            state.flags.set_vcc_high(i, clip_high);
-            state.flags.set_vcc_low(i, t < 0);
-            if clip_high {
-                t
-            } else {
-                s
-            }
-        };
-        let r16 = result as i16;
-        vd[i] = r16;
-        state.acc.write_lo(i, r16 as u16);
-        // VCR clears VCO and VCE.
-        state.flags.clear_vco_lane(i);
-        state.flags.set_vce(i, false);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let c = ClipCompares::new(&vs, &vt_e);
+    let opposite = c.opposite;
+    // Opposite signs: `s <= -t - 1`, i.e. a negative sum.
+    let clip_low = blend(&opposite, &c.sum_negative, &c.vt_negative);
+    let clip_high = blend(&opposite, &c.vt_negative, &c.signed_ge);
+    let clip = blend(&opposite, &clip_low, &clip_high);
+    let bound = blend(&opposite, &lanes(|i| !vt_e[i]), &vt_e);
+    write_selected(state, inv, &clip, &bound, &vs);
+    state.flags.vcc = pack(&clip_low, &clip_high);
+    state.flags.vco = 0;
+    state.flags.vce = 0;
 }
 
 /// Dispatch the "select" op family. Returns `Some(Executed)` for the ops this

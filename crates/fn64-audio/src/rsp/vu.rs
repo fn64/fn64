@@ -3,8 +3,8 @@
 //!
 //! This module is the stable interface the ops-phase agents call. It owns:
 //! - the 32×8-lane `i16` vector register file (`VuRegs` / `VuState.regs`),
-//! - the per-lane 48-bit signed accumulator (`Accumulator`, one `i64` per
-//!   lane keeping the low 48 bits meaningful),
+//! - the per-lane 48-bit signed accumulator (`Accumulator`, HI:MD and LO
+//!   lane arrays),
 //! - the `VCO` / `VCC` / `VCE` flag registers (`Flags`),
 //! - the reciprocal/inverse-sqrt div latch (`div_in` / `div_out`) VRCP*/VRSQ*
 //!   thread through,
@@ -13,8 +13,12 @@
 //!   `clamp_unsigned_low`) and accumulator slice read/write helpers.
 //!
 //! See `RSP-VU-ISA.md` §1–§5 for the behavioral spec these implement. All of
-//! it is portable scalar Rust — `[i16; 8]` lanes, `i32`/`i64` intermediates,
-//! no SIMD.
+//! it is safe, portable Rust over `[i16; 8]` lanes.
+//!
+//! The per-instruction ops work on whole lane arrays with branch-free bodies
+//! so the compiler vectorizes them; this crate forbids `unsafe`, which rules
+//! out `std::arch` intrinsics. `tests/rsp_vu_differential.rs` holds the scalar
+//! reference they are checked against.
 
 /// One RSP vector register: 8 lanes of signed 16-bit, lane 0 = most-
 /// significant halfword (big-endian lane order, RSP-VU-ISA.md §1).
@@ -43,64 +47,57 @@ impl Default for VuRegs {
     }
 }
 
-/// The 48-bit signed accumulator: one independent 48-bit lane per vector lane,
-/// modeled as an `i64` keeping only the low 48 bits meaningful (RSP-VU-ISA.md
-/// §2). Slices HI (bits 47..32), MD (bits 31..16), LO (bits 15..0) are read
-/// via `read_hi`/`read_mid`/`read_lo` (each returns the raw 16-bit slice) and
-/// the whole signed value via `signed`.
+/// The 48-bit signed accumulator: one independent 48-bit lane per vector lane
+/// (RSP-VU-ISA.md §2). Slices HI (bits 47..32), MD (bits 31..16), LO (bits
+/// 15..0) are read via `read_hi`/`read_mid`/`read_lo` (each returns the raw
+/// 16-bit slice) and the whole signed value via `signed`.
+///
+/// Stored as HI:MD and LO lane arrays. HI:MD wraps as an `i32` exactly where
+/// the 48-bit value wraps, and the ops that only replace LO touch one array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Accumulator {
-    /// Per-lane accumulator, low 48 bits meaningful, sign-extended when read
-    /// as a signed value. Stored as `i64` so add/accumulate wrap naturally in
-    /// two's complement; callers must mask/sign-extend to 48 bits on read.
-    lanes: [i64; LANES],
-}
-
-/// Sign-extend the low 48 bits of an `i64` to a full signed `i64`.
-#[inline]
-fn sign_extend_48(v: i64) -> i64 {
-    // Shift the 48-bit value up to the top of the i64 and arithmetic-shift
-    // back, so bit 47 becomes the sign.
-    (v << 16) >> 16
+    hi_mid: [i32; LANES],
+    lo: [u16; LANES],
 }
 
 impl Accumulator {
     /// The signed 48-bit value of a lane (sign-extended from bit 47).
     #[inline]
     pub fn signed(&self, lane: usize) -> i64 {
-        sign_extend_48(self.lanes[lane])
+        (i64::from(self.hi_mid[lane]) << 16) | i64::from(self.lo[lane])
     }
 
     /// Overwrite a lane's full 48-bit accumulator (used by `VMULx`/`VMUDx`
     /// which SET the accumulator). Only the low 48 bits are retained.
     #[inline]
     pub fn set(&mut self, lane: usize, value: i64) {
-        self.lanes[lane] = value & 0xFFFF_FFFF_FFFF;
+        self.hi_mid[lane] = (value >> 16) as i32;
+        self.lo[lane] = value as u16;
     }
 
     /// Add into a lane's 48-bit accumulator (used by `VMACx`/`VMADx` which
     /// ACCUMULATE). Wraps within 48 bits.
     #[inline]
     pub fn add(&mut self, lane: usize, delta: i64) {
-        self.lanes[lane] = (self.lanes[lane].wrapping_add(delta)) & 0xFFFF_FFFF_FFFF;
+        self.set(lane, self.signed(lane).wrapping_add(delta));
     }
 
     /// The LO slice (bits 15..0) of a lane, as a raw 16-bit value.
     #[inline]
     pub fn read_lo(&self, lane: usize) -> u16 {
-        (self.lanes[lane] & 0xFFFF) as u16
+        self.lo[lane]
     }
 
     /// The MD slice (bits 31..16) of a lane, as a raw 16-bit value.
     #[inline]
     pub fn read_mid(&self, lane: usize) -> u16 {
-        ((self.lanes[lane] >> 16) & 0xFFFF) as u16
+        self.hi_mid[lane] as u16
     }
 
     /// The HI slice (bits 47..32) of a lane, as a raw 16-bit value.
     #[inline]
     pub fn read_hi(&self, lane: usize) -> u16 {
-        ((self.lanes[lane] >> 32) & 0xFFFF) as u16
+        (self.hi_mid[lane] >> 16) as u16
     }
 
     /// Write the LO slice of a lane, leaving MD/HI untouched. Used by the
@@ -108,8 +105,13 @@ impl Accumulator {
     /// §2, §6.3–§6.6).
     #[inline]
     pub fn write_lo(&mut self, lane: usize, value: u16) {
-        let hi_mid = self.lanes[lane] & !0xFFFF;
-        self.lanes[lane] = hi_mid | (value as i64);
+        self.lo[lane] = value;
+    }
+
+    /// [`Self::write_lo`] for every lane, from a register image.
+    #[inline]
+    pub(crate) fn write_lo_lanes(&mut self, values: &Vec8) {
+        self.lo = values.map(|value| value as u16);
     }
 
     /// The signed 32-bit value `acc[47..16]` (the top 32 bits of the lane,
@@ -117,7 +119,76 @@ impl Accumulator {
     /// (RSP-VU-ISA.md §4 mode 2, §6.2 VMADN/VMADL). Sign-extended from bit 47.
     #[inline]
     pub fn read_hi_mid_signed(&self, lane: usize) -> i32 {
-        (self.signed(lane) >> 16) as i32
+        self.hi_mid[lane]
+    }
+
+    /// Replace every lane with its product term.
+    #[inline(always)]
+    pub(crate) fn set_products(&mut self, products: &Products) {
+        self.hi_mid = products.hi_mid;
+        self.lo = products.lo;
+    }
+
+    /// Add a product term into every lane, wrapping within 48 bits.
+    #[inline(always)]
+    pub(crate) fn add_products(&mut self, products: &Products) {
+        for i in 0..LANES {
+            let lo = u32::from(self.lo[i]) + u32::from(products.lo[i]);
+            self.lo[i] = lo as u16;
+            self.hi_mid[i] = self.hi_mid[i]
+                .wrapping_add(products.hi_mid[i])
+                .wrapping_add((lo >> 16) as i32);
+        }
+    }
+
+    /// `clamp_signed(acc[47..16])` for every lane (RSP-VU-ISA.md §4 mode 1).
+    #[inline(always)]
+    pub(crate) fn clamped_signed(&self) -> Vec8 {
+        self.hi_mid
+            .map(|value| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+    }
+
+    /// [`clamp_unsigned`] of `acc[47..16]` for every lane.
+    #[inline(always)]
+    pub(crate) fn clamped_unsigned(&self) -> Vec8 {
+        self.hi_mid.map(|value| {
+            let in_range = if value > i32::from(i16::MAX) { -1 } else { value as i16 };
+            if value < 0 { 0 } else { in_range }
+        })
+    }
+
+    /// [`clamp_unsigned_low`] for every lane.
+    #[inline(always)]
+    pub(crate) fn clamped_low(&self) -> Vec8 {
+        lanes(|i| {
+            let value = self.hi_mid[i];
+            let outside = if value < 0 { 0 } else { -1 };
+            if value == i32::from(value as i16) { self.lo[i] as i16 } else { outside }
+        })
+    }
+
+    /// LO of every lane as a register image, with no clamp.
+    #[inline(always)]
+    pub(crate) fn low_lanes(&self) -> Vec8 {
+        self.lo.map(|value| value as i16)
+    }
+}
+
+/// One 48-bit term per lane, split like [`Accumulator`].
+pub(crate) struct Products {
+    hi_mid: [i32; LANES],
+    lo: [u16; LANES],
+}
+
+impl Products {
+    /// Terms from each lane's `(acc[47..16], acc[15..0])` contribution.
+    #[inline(always)]
+    pub(crate) fn from_lanes(vs: &Vec8, vt: &Vec8, term: impl Fn(i16, i16) -> (i32, u16)) -> Self {
+        let mut products = Self { hi_mid: [0; LANES], lo: [0; LANES] };
+        for i in 0..LANES {
+            (products.hi_mid[i], products.lo[i]) = term(vs[i], vt[i]);
+        }
+        products
     }
 }
 
@@ -135,6 +206,60 @@ pub struct Flags {
     /// VCE: 8 bits, one per lane, the compare-extension bit set by VCH and
     /// consumed by VCL.
     pub vce: u8,
+}
+
+/// One predicate per lane: 0 where it is false, -1 where it is true. Masks as
+/// wide as the lanes they govern vectorize; `bool` lanes do not.
+pub(crate) type LaneMask = [i16; LANES];
+
+/// Build a register image lane by lane.
+#[inline(always)]
+pub(crate) fn lanes(value: impl Fn(usize) -> i16) -> Vec8 {
+    let mut out = [0; LANES];
+    for (i, lane) in out.iter_mut().enumerate() {
+        *lane = value(i);
+    }
+    out
+}
+
+/// Build a predicate lane by lane.
+#[inline(always)]
+pub(crate) fn mask(predicate: impl Fn(usize) -> bool) -> LaneMask {
+    lanes(|i| if predicate(i) { -1 } else { 0 })
+}
+
+/// `mask ? on : off` for every lane.
+#[inline(always)]
+pub(crate) fn blend(mask: &LaneMask, on: &Vec8, off: &Vec8) -> Vec8 {
+    lanes(|i| (on[i] & mask[i]) | (off[i] & !mask[i]))
+}
+
+/// The eight lane bits of one flag byte, lane 0 in bit 0.
+#[inline(always)]
+pub(crate) fn lane_flags(byte: u8) -> LaneMask {
+    let mut lanes = [0; LANES];
+    lane_flags_into(byte, &mut lanes);
+    lanes
+}
+
+/// Outlined for the reason [`element_select_into`] is.
+#[inline(never)]
+fn lane_flags_into(byte: u8, out: &mut LaneMask) {
+    let bits = i16::from(byte);
+    *out = mask(|i| bits & (1 << i) != 0);
+}
+
+/// Pack a predicate back into a flag byte. Inverse of [`lane_flags`].
+///
+/// Outlined for the reason [`element_select_into`] is: this reduction reads
+/// lanes one by one, and inlined it would make its op compute them that way.
+#[inline(never)]
+pub(crate) fn pack_lane_flags(mask: &LaneMask) -> u8 {
+    let mut byte = 0i16;
+    for (i, lane) in mask.iter().enumerate() {
+        byte |= lane & (1 << i);
+    }
+    byte as u8
 }
 
 /// Read/write helpers for a single lane's bit in a byte-packed flag field.
@@ -282,13 +407,32 @@ pub fn element_source(e: usize, i: usize) -> usize {
 /// Produce the element-selected view of `vt` for modifier `e`: for each lane
 /// `i`, `out[i] = vt[element_source(e, i)]`. This is the ONE helper every
 /// `Vt`-consuming op calls (RSP-VU-ISA.md §5).
+///
 #[inline]
 pub fn element_select(vt: &Vec8, e: usize) -> Vec8 {
-    let mut out = [0i16; LANES];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = vt[element_source(e, i)];
-    }
-    out
+    let mut selected = [0; LANES];
+    element_select_into(vt, e, &mut selected);
+    selected
+}
+
+/// Outlined, and returning through memory, so the op bodies see one opaque
+/// vector. Inlined, its branches would hand them eight separate lane values,
+/// which the compiler does not regroup, and every op would compile to scalar
+/// code. One arm per modifier shape keeps each shuffle a constant permute.
+#[inline(never)]
+fn element_select_into(vt: &Vec8, e: usize, selected: &mut Vec8) {
+    let quarter = |k: usize| lanes(|i| vt[(i & 6) + k]);
+    let half = |k: usize| lanes(|i| vt[(i & 4) + k]);
+    *selected = match e & 0xF {
+        0 | 1 => *vt,
+        2 => quarter(0),
+        3 => quarter(1),
+        4 => half(0),
+        5 => half(1),
+        6 => half(2),
+        7 => half(3),
+        whole => [vt[whole - 8]; LANES],
+    };
 }
 
 /// The single source lane a scalar op (VRCP/VRSQ/VMOV) reads from `vt` for a
@@ -360,6 +504,24 @@ mod tests {
         let vt = [10, 20, 30, 40, 50, 60, 70, 80];
         assert_eq!(element_select(&vt, 0), vt);
         assert_eq!(element_select(&vt, 1), vt);
+    }
+
+    #[test]
+    fn element_select_agrees_with_element_source_for_every_modifier() {
+        let vt = [10, 11, 12, 13, 14, 15, 16, 17];
+        for e in 0..32 {
+            let expected = core::array::from_fn(|i| vt[element_source(e, i)]);
+            assert_eq!(element_select(&vt, e), expected, "e={e}");
+        }
+    }
+
+    #[test]
+    fn lane_flags_round_trip_every_byte() {
+        for byte in 0..=u8::MAX {
+            let lanes = lane_flags(byte);
+            assert!((0..8).all(|i| lanes[i] == -i16::from((byte >> i) & 1)));
+            assert_eq!(pack_lane_flags(&lanes), byte);
+        }
     }
 
     #[test]

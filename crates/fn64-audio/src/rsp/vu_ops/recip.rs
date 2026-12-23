@@ -32,9 +32,7 @@ pub fn vmov(state: &mut VuState, vd: usize, de: usize, vt: usize, e: usize) {
     let de = de & 7;
     // Hardware loads the whole broadcasted vt_e into acc_lo across all lanes.
     let vt_e = element_select(&state.regs.r[vt], e);
-    for (i, &v) in vt_e.iter().enumerate() {
-        state.acc.write_lo(i, v as u16);
-    }
+    state.acc.write_lo_lanes(&vt_e);
     // Only the de lane of vd is written.
     state.regs.r[vd][de] = state.regs.r[vt][e & 7];
 }
@@ -204,9 +202,7 @@ fn recip_scalar(
     let result = recip_core(input, is_rsq);
     // Broadcast vt_e into acc_lo (VMOV-like side effect).
     let vt_e = element_select(&state.regs.r[vt], e);
-    for (i, &v) in vt_e.iter().enumerate() {
-        state.acc.write_lo(i, v as u16);
-    }
+    state.acc.write_lo_lanes(&vt_e);
     state.div_out = ((result as u32) >> 16) as u16;
     state.div_in_loaded = false;
     state.regs.r[vd][de] = (result & 0xFFFF) as u16 as i16;
@@ -236,9 +232,7 @@ fn recip_high(state: &mut VuState, vd: usize, de: usize, vt: usize, e: usize) {
     state.div_in_loaded = true;
     // Broadcast vt_e into acc_lo.
     let vt_e = element_select(&state.regs.r[vt], e);
-    for (i, &v) in vt_e.iter().enumerate() {
-        state.acc.write_lo(i, v as u16);
-    }
+    state.acc.write_lo_lanes(&vt_e);
     // Emit the previously-computed high result.
     state.regs.r[vd][de] = state.div_out as i16;
 }

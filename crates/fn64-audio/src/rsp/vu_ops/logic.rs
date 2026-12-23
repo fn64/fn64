@@ -24,11 +24,8 @@
 //!   [`element_select`], the one shared shuffle helper — a broadcast `e`
 //!   changes *which* `vt` lane each destination lane reads, so a logic op with
 //!   `e != 0` is emphatically not the identity even for `VOR x, x`.
-//!
-//! Everything here is portable scalar Rust — `[i16; 8]` lanes, per-lane `u16`
-//! bit math, no SIMD.
 
-use super::super::vu::{element_select, Vec8, VuState, LANES};
+use super::super::vu::{element_select, lanes, Vec8, VuState};
 
 /// The specific bitwise combination a logic op performs on the two raw 16-bit
 /// lane patterns. Kept as one enum + one combine function so all six ops share
@@ -80,14 +77,24 @@ pub fn exec_logic(state: &mut VuState, kind: LogicKind, vd: usize, vs: usize, vt
     let vs_v: Vec8 = state.regs.r[vs];
     let vt_e: Vec8 = element_select(&state.regs.r[vt], e);
 
-    let mut result: Vec8 = [0i16; LANES];
-    for i in 0..LANES {
-        let res = kind.combine(vs_v[i] as u16, vt_e[i] as u16);
-        result[i] = res as i16;
-        // acc_lo[i] = vd[i] (same 16-bit pattern); acc_mid/acc_hi untouched.
-        state.acc.write_lo(i, res);
-    }
+    let result: Vec8 = match kind {
+        LogicKind::And => combine_lanes(LogicKind::And, &vs_v, &vt_e),
+        LogicKind::Nand => combine_lanes(LogicKind::Nand, &vs_v, &vt_e),
+        LogicKind::Or => combine_lanes(LogicKind::Or, &vs_v, &vt_e),
+        LogicKind::Nor => combine_lanes(LogicKind::Nor, &vs_v, &vt_e),
+        LogicKind::Xor => combine_lanes(LogicKind::Xor, &vs_v, &vt_e),
+        LogicKind::Nxor => combine_lanes(LogicKind::Nxor, &vs_v, &vt_e),
+    };
+    // acc_lo[i] = vd[i] (same 16-bit pattern); acc_mid/acc_hi untouched.
+    state.acc.write_lo_lanes(&result);
     state.regs.r[vd] = result;
+}
+
+/// Inlined into each constant-`kind` arm above, so the operator is chosen once
+/// per instruction rather than once per lane.
+#[inline(always)]
+fn combine_lanes(kind: LogicKind, a: &Vec8, b: &Vec8) -> Vec8 {
+    lanes(|i| kind.combine(a[i] as u16, b[i] as u16) as i16)
 }
 
 /// `VNOP` — no operation. Touches nothing: no register, no accumulator, no
@@ -100,7 +107,7 @@ pub fn exec_vnop(_state: &mut VuState) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::vu::VuState;
+    use super::super::super::vu::{VuState, LANES};
     use super::*;
 
     /// Build a VuState with vs in reg 1 and vt in reg 2, run `kind` with

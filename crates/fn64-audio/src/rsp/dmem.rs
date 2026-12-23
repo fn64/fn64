@@ -30,13 +30,29 @@ pub const DMEM_SIZE: usize = 0x1000;
 /// The DMEM address mask. RSP data addresses wrap within the 4 KiB DMEM.
 pub const DMEM_MASK: u32 = 0x0FFF;
 
-fn trace_write(kind: &str, address: u32, width: usize, value: u32) {
-    use std::sync::OnceLock;
+/// `RSP_TRACE_DMEM_WRITES`, parsed at the first write that may trace.
+static WATCH: std::sync::OnceLock<Option<std::ops::Range<usize>>> = std::sync::OnceLock::new();
 
+/// Whether the environment is known to request no write tracing, so a store
+/// need not be reported byte by byte.
+#[inline]
+fn write_tracing_ruled_out() -> bool {
+    matches!(WATCH.get(), Some(None))
+}
+
+#[inline]
+fn trace_write(kind: &str, address: u32, width: usize, value: u32) {
+    if !write_tracing_ruled_out() {
+        trace_watched_write(kind, address, width, value);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_watched_write(kind: &str, address: u32, width: usize, value: u32) {
     if crate::rsp::recomp::content_safe_diagnostics() {
         return;
     }
-    static WATCH: OnceLock<Option<std::ops::Range<usize>>> = OnceLock::new();
     let Some(watch) = WATCH
         .get_or_init(|| {
             crate::diag_env::diag_env("RSP_TRACE_DMEM_WRITES").map(|spec| {
@@ -107,21 +123,87 @@ impl Dmem {
         &mut self.bytes
     }
 
+    /// Load the halfwords at even `offset`, `offset + 2`, ... into `lanes`.
+    /// An aligned big-endian halfword is one little-endian pair in its `^2`
+    /// lane, so no byte needs its own swizzle.
+    #[inline]
+    pub(crate) fn read_aligned_halves(&self, offset: u32, lanes: &mut [i16]) {
+        debug_assert_eq!(offset & 1, 0);
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let o = ((offset.wrapping_add(2 * i as u32) ^ 2) & DMEM_MASK) as usize;
+            *lane = i16::from_le_bytes([self.bytes[o], self.bytes[o | 1]]);
+        }
+    }
+
+    /// The aligned 16-byte row at `offset` as eight lanes.
+    #[inline]
+    pub(crate) fn read_row(&self, offset: u32) -> [i16; 8] {
+        let start = (offset & DMEM_MASK & !0xF) as usize;
+        let row: [u8; 16] = self.bytes[start..start + 16].try_into().expect("16-byte row");
+        std::array::from_fn(|i| i16::from_le_bytes([row[(2 * i) ^ 2], row[(2 * i) ^ 3]]))
+    }
+
+    /// Inverse of [`Self::read_aligned_halves`]. Returns `false`, storing
+    /// nothing, while write tracing may want the bytes one at a time.
+    #[inline]
+    #[must_use]
+    pub(crate) fn write_aligned_halves(
+        &mut self,
+        offset: u32,
+        lanes: impl Iterator<Item = i16>,
+    ) -> bool {
+        debug_assert_eq!(offset & 1, 0);
+        if !write_tracing_ruled_out() {
+            return false;
+        }
+        for (i, lane) in lanes.enumerate() {
+            let o = ((offset.wrapping_add(2 * i as u32) ^ 2) & DMEM_MASK) as usize;
+            [self.bytes[o], self.bytes[o | 1]] = lane.to_le_bytes();
+        }
+        true
+    }
+
+    /// Inverse of [`Self::read_row`], refusing like
+    /// [`Self::write_aligned_halves`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn write_row(&mut self, offset: u32, lanes: &[i16; 8]) -> bool {
+        if !write_tracing_ruled_out() {
+            return false;
+        }
+        let start = (offset & DMEM_MASK & !0xF) as usize;
+        let row: [u8; 16] = std::array::from_fn(|i| lanes[(i ^ 2) / 2].to_le_bytes()[i & 1]);
+        self.bytes[start..start + 16].copy_from_slice(&row);
+        true
+    }
+
     /// `RSP_MEM_W_LOAD`: four consecutive architectural big-endian bytes.
     /// The public SGI RSP guide specifies no LW alignment exception and uses
     /// all twelve effective-address bits, so an unaligned word must not be
     /// reinterpreted as four consecutive bytes of native-word backing.
+    #[inline]
     pub fn read_w(&self, offset: u32) -> i32 {
+        if offset & 3 == 0 {
+            let start = (offset & DMEM_MASK) as usize;
+            let word = self.bytes[start..start + 4].try_into().expect("4-byte word");
+            return i32::from_le_bytes(word);
+        }
         i32::from_be_bytes(core::array::from_fn(|byte| {
             self.read_bu(offset.wrapping_add(byte as u32))
         }))
     }
 
     /// `RSP_MEM_W_STORE`: four consecutive architectural big-endian bytes.
+    #[inline]
     pub fn write_w(&mut self, offset: u32, value: i32) {
-        for (byte, value) in value.to_be_bytes().into_iter().enumerate() {
-            let address = offset.wrapping_add(byte as u32);
-            self.bytes[((address ^ 3) & DMEM_MASK) as usize] = value;
+        if offset & 3 == 0 {
+            let start = (offset & DMEM_MASK) as usize;
+            self.bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        } else {
+            for (byte, value) in value.to_be_bytes().into_iter().enumerate() {
+                let address = offset.wrapping_add(byte as u32);
+                self.bytes[((address ^ 3) & DMEM_MASK) as usize] = value;
+            }
         }
         trace_write("word", offset, 4, value as u32);
     }

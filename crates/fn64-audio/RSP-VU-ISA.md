@@ -67,7 +67,8 @@ rsp.VNOP();                                                  // e ignored
   most-significant 16 bits of the 128-bit register, lane 7 the least-significant
   (big-endian lane order — element index 0 is the "first"/high halfword).
 - Recommended Rust representation: `[i16; 8]` (or `[u16; 8]` reinterpreted per
-  op). Portable scalar per-lane math; no SIMD required.
+  op). Portable per-lane math; no SIMD intrinsics required. The implementation
+  works on whole lane arrays without branches so the compiler vectorizes it.
 - All arithmetic ops operate **lane-wise**: lane *i* of the result is computed
   from lane *i* of `vs` and the (element-selected) lane of `vt`.
 

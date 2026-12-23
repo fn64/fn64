@@ -38,6 +38,16 @@ pub enum Unit {
     Vector,
 }
 
+impl Unit {
+    #[inline(always)]
+    const fn other(self) -> Self {
+        match self {
+            Self::Scalar => Self::Vector,
+            Self::Vector => Self::Scalar,
+        }
+    }
+}
+
 /// What an instruction's destination becomes readable after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultClass {
@@ -64,38 +74,37 @@ impl ResultClass {
 /// set), vector registers, and the CP2 control registers VCO/VCC/VCE.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegSet {
-    pub gpr: u32,
-    pub vr: u32,
-    pub ctl: u8,
+    /// GPRs in bits 0..32, vector registers in bits 32..64.
+    regs: u64,
+    ctl: u8,
 }
 
 impl RegSet {
     fn gpr(regs: &[u8]) -> Self {
-        let gpr = regs.iter().fold(0u32, |mask, &r| mask | (1u32 << (r & 31)));
-        Self { gpr: gpr & !1, ..Self::default() }
+        let gpr = regs.iter().fold(0u64, |mask, &r| mask | (1u64 << (r & 31)));
+        Self { regs: gpr & !1, ctl: 0 }
     }
 
     fn vr(regs: &[u8]) -> Self {
-        let vr = regs.iter().fold(0u32, |mask, &r| mask | (1u32 << (r & 31)));
-        Self { vr, ..Self::default() }
+        let vr = regs.iter().fold(0u64, |mask, &r| mask | (1u64 << (32 + (r & 31))));
+        Self { regs: vr, ctl: 0 }
     }
 
     /// The group of eight registers a transposed `ltv`/`stv` touches.
     fn vr_group(first: u8) -> Self {
-        let group = 0xffu32 << (first & 0x18);
-        Self { vr: group, ..Self::default() }
+        Self { regs: 0xffu64 << (32 + (first & 0x18)), ctl: 0 }
     }
 
     fn ctl(index: u8) -> Self {
-        Self { ctl: 1 << (index & 3).min(2), ..Self::default() }
+        Self { regs: 0, ctl: 1 << (index & 3).min(2) }
     }
 
     fn union(self, other: Self) -> Self {
-        Self { gpr: self.gpr | other.gpr, vr: self.vr | other.vr, ctl: self.ctl | other.ctl }
+        Self { regs: self.regs | other.regs, ctl: self.ctl | other.ctl }
     }
 
     fn intersects(self, other: Self) -> bool {
-        self.gpr & other.gpr != 0 || self.vr & other.vr != 0 || self.ctl & other.ctl != 0
+        (self.regs & other.regs) | u64::from(self.ctl & other.ctl) != 0
     }
 }
 
@@ -111,7 +120,7 @@ pub struct OpTiming {
     pub branch: bool,
 }
 
-const ALL_CTL: RegSet = RegSet { gpr: 0, vr: 0, ctl: 0b111 };
+const ALL_CTL: RegSet = RegSet { regs: 0, ctl: 0b111 };
 
 impl OpTiming {
     fn scalar(reads: RegSet, writes: RegSet, result: ResultClass) -> Self {
@@ -216,22 +225,29 @@ pub enum Slot {
     Delay { taken: bool },
 }
 
-#[derive(Clone, Copy, Debug)]
-struct OpenIssue {
-    unit: Unit,
-    writes: RegSet,
-    cycle: u64,
-}
+/// The longest result latency, [`ResultClass::Vector`].
+const MAX_LATENCY: usize = 4;
 
 /// Scoreboard over an executed instruction stream. The cycle count starts at
 /// zero for each fresh pipeline; hazards carry across calls on one machine.
+///
+/// `busy[k]` holds the registers whose result is readable only after cycle
+/// `next_issue - 1 + k`. The sets are nested, so how many of them an operand
+/// set meets is how long it must wait.
+///
+/// Stalls and pairs follow the data dependencies of the microcode, which a
+/// branch predictor cannot learn, so the update selects instead of branching.
 #[derive(Clone, Debug)]
 pub struct RspPipeline {
     next_issue: u64,
-    gpr_ready: [u64; 32],
-    vr_ready: [u64; 32],
-    last_load: Option<u64>,
-    open: Option<OpenIssue>,
+    busy: [u64; MAX_LATENCY],
+    /// Cycle at which a store stalls behind the last load; `u64::MAX` before
+    /// any load.
+    load_hazard: u64,
+    /// The only unit that can still pair with the last instruction, which
+    /// issued at `next_issue - 1` and wrote `open_writes`.
+    pairs_with: Option<Unit>,
+    open_writes: RegSet,
     at_branch_target: bool,
 }
 
@@ -239,32 +255,40 @@ impl Default for RspPipeline {
     fn default() -> Self {
         Self {
             next_issue: 0,
-            gpr_ready: [0; 32],
-            vr_ready: [0; 32],
-            last_load: None,
-            open: None,
+            busy: [0; MAX_LATENCY],
+            load_hazard: u64::MAX,
+            pairs_with: None,
+            open_writes: RegSet::default(),
             at_branch_target: false,
         }
     }
 }
 
-fn ready_at(ready: &[u64; 32], mask: u32) -> u64 {
-    let mut latest = 0;
-    let mut bits = mask;
-    while bits != 0 {
-        let reg = bits.trailing_zeros() as usize;
-        latest = latest.max(ready[reg]);
-        bits &= bits - 1;
-    }
-    latest
+/// All ones when `condition` holds.
+#[inline(always)]
+fn mask(condition: bool) -> u64 {
+    0u64.wrapping_sub(u64::from(condition))
 }
 
-fn mark_ready(ready: &mut [u64; 32], mask: u32, at: u64) {
-    let mut bits = mask;
-    while bits != 0 {
-        ready[bits.trailing_zeros() as usize] = at;
-        bits &= bits - 1;
-    }
+/// `busy` renamed for a `next_issue` that moved `cycles` forward.
+#[inline(always)]
+fn aged(busy: [u64; MAX_LATENCY], cycles: u64) -> [u64; MAX_LATENCY] {
+    let [zero, one, two, three] = busy;
+    let by_one = mask(cycles & 1 != 0);
+    let [zero, one, two, three] = [
+        (one & by_one) | (zero & !by_one),
+        (two & by_one) | (one & !by_one),
+        (three & by_one) | (two & !by_one),
+        three & !by_one,
+    ];
+    let by_two = mask(cycles & 2 != 0);
+    let within = mask(cycles < MAX_LATENCY as u64);
+    [
+        ((two & by_two) | (zero & !by_two)) & within,
+        ((three & by_two) | (one & !by_two)) & within,
+        two & !by_two & within,
+        three & !by_two & within,
+    ]
 }
 
 impl RspPipeline {
@@ -287,38 +311,38 @@ impl RspPipeline {
     /// Return the previous instruction's final end of issue. A second
     /// instruction that pairs can stall both units after the first issued
     /// provisionally. An independent stall cannot move the previous end.
+    #[inline(always)]
     pub(crate) fn issue_resolving_previous(&mut self, op: &OpTiming, pc: u32, slot: Slot) -> u64 {
         let previous = self.last_issue_end();
-        let operands = ready_at(&self.gpr_ready, op.reads.gpr).max(ready_at(&self.vr_ready, op.reads.vr));
-        let at_target = std::mem::take(&mut self.at_branch_target);
-        let delay = matches!(slot, Slot::Delay { .. });
-        let paired_with = self.open.take().filter(|first| {
-            !delay
-                && !op.branch
-                && first.unit != op.unit
-                && !first.writes.intersects(op.reads.union(op.writes))
+        let unpairable = matches!(slot, Slot::Delay { .. }) | op.branch;
+        let touched = op.reads.union(op.writes);
+        let paired = (self.pairs_with == Some(op.unit))
+            & !unpairable
+            & !self.open_writes.intersects(touched);
+        // Both waits count from `next_issue - 1`, the open pair's cycle.
+        let [zero, one, two, three] = self.busy.map(|busy| u64::from(busy & op.reads.regs != 0));
+        let operands = zero + one + two + three;
+        let mut wait = operands.max(u64::from(!paired));
+        wait += u64::from(op.store & (self.load_hazard == self.next_issue + wait - 1));
+        let cycle = self.next_issue + wait - 1;
+        self.next_issue = cycle + 1;
+        self.load_hazard = if op.load { cycle + 2 } else { self.load_hazard };
+
+        let latency = op.result.latency();
+        let busy = aged(self.busy, wait);
+        self.busy = std::array::from_fn(|k| {
+            (busy[k] & !op.writes.regs) | (op.writes.regs & mask((k as u64) < latency))
         });
-        let mut cycle = match paired_with {
-            Some(first) => first.cycle.max(operands),
-            None => self.next_issue.max(operands),
-        };
-        if op.store && self.last_load.is_some_and(|load| cycle == load + 2) {
-            cycle += 1;
-        }
-        self.next_issue = self.next_issue.max(cycle + 1);
-        if op.load {
-            self.last_load = Some(cycle);
-        }
-        let ready = cycle + op.result.latency();
-        mark_ready(&mut self.gpr_ready, op.writes.gpr, ready);
-        mark_ready(&mut self.vr_ready, op.writes.vr, ready);
-        let pairable = paired_with.is_none() && !delay && !op.branch && !(at_target && pc & 4 != 0);
-        self.open = pairable.then_some(OpenIssue { unit: op.unit, writes: op.writes, cycle });
+        let pairable = !paired & !unpairable & !(self.at_branch_target & (pc & 4 != 0));
+        self.pairs_with = if pairable { Some(op.unit.other()) } else { None };
+        self.open_writes = op.writes;
+        self.at_branch_target = false;
         if let Slot::Delay { taken: true } = slot {
             self.next_issue += 1;
+            self.busy = aged(self.busy, 1);
             self.at_branch_target = true;
         }
-        if paired_with.is_some() { cycle + 1 } else { previous }
+        if paired { cycle + 1 } else { previous }
     }
 }
 
@@ -539,6 +563,167 @@ mod tests {
                 addi(T3, T3, 3),
             ];
             assert_eq!(seq(&words), 6);
+        }
+    }
+
+    /// The scoreboard written directly from the rules in the module header: an
+    /// absolute ready cycle per register.
+    mod timestamps {
+        use super::super::*;
+
+        fn gpr(set: RegSet) -> u32 {
+            set.regs as u32
+        }
+
+        fn vr(set: RegSet) -> u32 {
+            (set.regs >> 32) as u32
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct OpenIssue {
+            unit: Unit,
+            writes: RegSet,
+            cycle: u64,
+        }
+
+        /// Scoreboard over an executed instruction stream. The cycle count starts at
+        /// zero for each fresh pipeline; hazards carry across calls on one machine.
+        #[derive(Clone, Debug)]
+        pub(super) struct TimestampPipeline {
+            next_issue: u64,
+            gpr_ready: [u64; 32],
+            vr_ready: [u64; 32],
+            last_load: Option<u64>,
+            open: Option<OpenIssue>,
+            at_branch_target: bool,
+        }
+
+        impl Default for TimestampPipeline {
+            fn default() -> Self {
+                Self {
+                    next_issue: 0,
+                    gpr_ready: [0; 32],
+                    vr_ready: [0; 32],
+                    last_load: None,
+                    open: None,
+                    at_branch_target: false,
+                }
+            }
+        }
+
+        fn ready_at(ready: &[u64; 32], mask: u32) -> u64 {
+            let mut latest = 0;
+            let mut bits = mask;
+            while bits != 0 {
+                let reg = bits.trailing_zeros() as usize;
+                latest = latest.max(ready[reg]);
+                bits &= bits - 1;
+            }
+            latest
+        }
+
+        fn mark_ready(ready: &mut [u64; 32], mask: u32, at: u64) {
+            let mut bits = mask;
+            while bits != 0 {
+                ready[bits.trailing_zeros() as usize] = at;
+                bits &= bits - 1;
+            }
+        }
+
+        impl TimestampPipeline {
+            /// RSP cycles elapsed: the first cycle at which another instruction could
+            /// issue.
+            pub(super) const fn cycles(&self) -> u64 {
+                self.next_issue
+            }
+
+            /// The bubble following a taken delay slot is outside its issue cycle.
+            pub(super) fn last_issue_end(&self) -> u64 {
+                self.next_issue - u64::from(self.at_branch_target)
+            }
+
+            /// Return the previous instruction's final end of issue. A second
+            /// instruction that pairs can stall both units after the first issued
+            /// provisionally. An independent stall cannot move the previous end.
+            pub(super) fn issue_resolving_previous(&mut self, op: &OpTiming, pc: u32, slot: Slot) -> u64 {
+                let previous = self.last_issue_end();
+                let operands = ready_at(&self.gpr_ready, gpr(op.reads)).max(ready_at(&self.vr_ready, vr(op.reads)));
+                let at_target = std::mem::take(&mut self.at_branch_target);
+                let delay = matches!(slot, Slot::Delay { .. });
+                let paired_with = self.open.take().filter(|first| {
+                    !delay
+                        && !op.branch
+                        && first.unit != op.unit
+                        && !first.writes.intersects(op.reads.union(op.writes))
+                });
+                let mut cycle = match paired_with {
+                    Some(first) => first.cycle.max(operands),
+                    None => self.next_issue.max(operands),
+                };
+                if op.store && self.last_load.is_some_and(|load| cycle == load + 2) {
+                    cycle += 1;
+                }
+                self.next_issue = self.next_issue.max(cycle + 1);
+                if op.load {
+                    self.last_load = Some(cycle);
+                }
+                let ready = cycle + op.result.latency();
+                mark_ready(&mut self.gpr_ready, gpr(op.writes), ready);
+                mark_ready(&mut self.vr_ready, vr(op.writes), ready);
+                let pairable = paired_with.is_none() && !delay && !op.branch && !(at_target && pc & 4 != 0);
+                self.open = pairable.then_some(OpenIssue { unit: op.unit, writes: op.writes, cycle });
+                if let Slot::Delay { taken: true } = slot {
+                    self.next_issue += 1;
+                    self.at_branch_target = true;
+                }
+                if paired_with.is_some() { cycle + 1 } else { previous }
+            }
+        }
+    }
+
+    #[test]
+    fn busy_sets_agree_with_per_register_ready_cycles() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32 % bound
+        };
+        for _ in 0..200 {
+            let mut masks = RspPipeline::default();
+            let mut stamps = timestamps::TimestampPipeline::default();
+            for step in 0..5_000 {
+                // Few registers, so dependencies, pairs and hazards are dense.
+                let (rd, rs, rt) = (random(4), random(4), random(4));
+                let sub = random(64);
+                let word = match random(8) {
+                    0 | 1 => (0x12 << 26) | (1 << 25) | (rt << 16) | (rs << 11) | (rd << 6) | sub,
+                    2 => (0x32 << 26) | (rs << 21) | (rt << 16) | (random(12) << 11),
+                    3 => (0x3a << 26) | (rs << 21) | (rt << 16) | (random(12) << 11),
+                    4 => ([0x23, 0x24, 0x2b, 0x28][random(4) as usize] << 26) | (rs << 21) | (rt << 16),
+                    5 => ([0x10, 0x12][random(2) as usize] << 26)
+                        | ([0, 2, 4, 6][random(4) as usize] << 21)
+                        | (rt << 16)
+                        | (rd << 11),
+                    6 => ([0x04, 0x05, 0x02, 0x03][random(4) as usize] << 26) | (rs << 21) | (rt << 16),
+                    _ => (rs << 21) | (rt << 16) | (rd << 11) | 0x21,
+                };
+                let slot = match random(6) {
+                    0 => Slot::Delay { taken: true },
+                    1 => Slot::Delay { taken: false },
+                    _ => S,
+                };
+                let pc = 0x1000 + 4 * random(2);
+                let op = OpTiming::of(&decode(word, pc));
+                assert_eq!(
+                    masks.issue_resolving_previous(&op, pc, slot),
+                    stamps.issue_resolving_previous(&op, pc, slot),
+                    "previous end at step {step}: {word:#010x} {slot:?}"
+                );
+                assert_eq!(masks.cycles(), stamps.cycles(), "cycles at step {step}");
+                assert_eq!(masks.last_issue_end(), stamps.last_issue_end());
+            }
         }
     }
 

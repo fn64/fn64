@@ -238,7 +238,7 @@ pub fn run_cached_imem(
     run_predecoded_imem(
         program.words.as_slice(),
         program.decoded.as_slice(),
-        |idx| program.timings.get(idx).copied(),
+        |idx| program.timings.get(idx),
         pc,
         machine,
         step_budget,
@@ -264,10 +264,10 @@ pub fn run_imem(
     run_predecoded_imem(words, &decoded, timing_at, pc, machine, step_budget)
 }
 
-fn run_predecoded_imem(
+fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
     words: &[u32],
     decoded: &[Instr],
-    timing_at: impl Fn(usize) -> Option<OpTiming>,
+    timing_at: impl Fn(usize) -> Option<T>,
     pc: u32,
     machine: &mut RspMachine<'_>,
     step_budget: u64,
@@ -337,16 +337,15 @@ fn run_predecoded_imem(
             None
         };
         let delay_pc = next_pc(pc);
-        let delay_word = delay_idx.map(|i| words[i]);
         // In-bounds: `words.get(idx)` succeeded above and
         // `decoded.len() == words.len()`.
         let instr = decoded[idx];
-        // `Some` iff `delay_word` is `Some`, by construction of the table.
-        let delay = delay_idx.and_then(|i| decoded.get(i).copied().zip(timing_at(i)));
+        // Only control transfers look at the delay slot.
+        let delay = || delay_idx.and_then(|i| decoded.get(i).copied().zip(timing_at(i)));
         debug_assert_eq!(instr, decode(word, pc));
         debug_assert_eq!(
-            delay.map(|(instr, _)| instr),
-            delay_word.map(|delay_word| decode(delay_word, delay_pc))
+            delay().map(|(instr, _)| instr),
+            delay_idx.map(|i| decode(words[i], delay_pc))
         );
         if let Some((trace_limit, trace_gprs)) = trace {
             let sequence = EXEC_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -355,7 +354,7 @@ fn run_predecoded_imem(
                     "[fn64-rsp-exec] seq={} step={steps} pc={pc:#06x} word={word:#010x} \
                      delay={:#010x} instr={instr:?}",
                     sequence + 1,
-                    delay_word.unwrap_or_default(),
+                    delay_idx.map_or(0, |i| words[i]),
                 );
                 if !trace_gprs.is_empty() {
                     let values = trace_gprs
@@ -367,7 +366,7 @@ fn run_predecoded_imem(
             }
         }
         let timing = timing_at(idx).expect("in-bounds: `decoded[idx]` exists");
-        machine.issue_instruction(&timing, pc, Slot::Sequential);
+        machine.issue_instruction(timing.borrow(), pc, Slot::Sequential);
         let reason = match instr {
             Instr::Break => {
                 machine.break_rsp();
@@ -519,7 +518,7 @@ fn run_predecoded_imem(
                 };
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -550,7 +549,7 @@ fn run_predecoded_imem(
                 };
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -562,7 +561,7 @@ fn run_predecoded_imem(
                 let resume = target as u32;
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -575,7 +574,7 @@ fn run_predecoded_imem(
                 let resume = target as u32;
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -587,7 +586,7 @@ fn run_predecoded_imem(
                 let resume = canonical_rsp_pc(machine.reg(rs));
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -600,7 +599,7 @@ fn run_predecoded_imem(
                 machine.set_reg(rd, ret as u32);
                 let reason = run_delay(
                     machine,
-                    delay,
+                    delay(),
                     delay_pc,
                     resume,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
@@ -667,14 +666,14 @@ fn next_pc(pc: u32) -> u32 {
 
 fn run_delay(
     machine: &mut RspMachine<'_>,
-    delay: Option<(Instr, OpTiming)>,
+    delay: Option<(Instr, impl std::borrow::Borrow<OpTiming>)>,
     delay_pc: u32,
     resume_pc: u32,
     step: RspDpEndStep,
 ) -> Option<RspExitReason> {
     let delay = delay.map(|(instr, timing)| {
         let taken = resume_pc != next_pc(delay_pc);
-        machine.issue_instruction(&timing, delay_pc, Slot::Delay { taken });
+        machine.issue_instruction(timing.borrow(), delay_pc, Slot::Delay { taken });
         instr
     });
     match delay {

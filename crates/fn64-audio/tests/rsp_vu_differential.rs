@@ -624,6 +624,149 @@ fn all_44_compute_ops_match_reference_at_instruction_boundaries() {
     }
 }
 
+/// xorshift64*: a fixed stream, so a failure names a reproducible case.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() >> 32) as usize % bound
+    }
+}
+
+const EDGE_LANES: [i16; 16] = [
+    0x0000,
+    0x0001,
+    0x0002,
+    0x7FFE,
+    0x7FFF,
+    i16::MIN,
+    i16::MIN + 1,
+    -1,
+    -2,
+    0x4000,
+    -0x4000,
+    0x00FF,
+    -0x0100,
+    0x5555,
+    -0x5556,
+    0x1234,
+];
+
+/// Values either side of every carry and clamp boundary in the 48-bit lane.
+const EDGE_ACC: [i64; 16] = [
+    0,
+    -1,
+    0xFFFF,
+    0x1_0000,
+    0x7FFF_FFFF,
+    0x8000_0000,
+    -0x8000_0000,
+    -0x8000_0001,
+    0xFFFF_FFFF,
+    0x1_0000_0000,
+    -0x1_0000_0000,
+    (1 << 47) - 1,
+    -(1 << 47),
+    0x7FFF_0000,
+    -0x7FFF_0001,
+    0x1234_5678_9ABC,
+];
+
+/// Every op over every pair of edge lanes, under every combination of the five
+/// flag bits a lane can enter with and rotating accumulator edges.
+#[test]
+fn every_op_matches_reference_over_crossed_edge_lanes_and_flags() {
+    for op in ALL_VU_OPS {
+        for (s_index, _) in EDGE_LANES.iter().enumerate() {
+            for t_rotation in 0..16 {
+                for flags in 0..32u16 {
+                    let mut actual = VuState::new();
+                    for lane in 0..LANES {
+                        actual.regs.r[1][lane] = EDGE_LANES[(s_index + lane) & 15];
+                        actual.regs.r[2][lane] = EDGE_LANES[(s_index + lane + t_rotation) & 15];
+                        actual
+                            .acc
+                            .set(lane, EDGE_ACC[(usize::from(flags) + lane + t_rotation) & 15]);
+                        // Rotate the 5-bit pattern so neighbours differ.
+                        let bits = flags.rotate_left(lane as u32) | flags.rotate_right(5 - lane as u32 % 5);
+                        set_flag(&mut actual.flags.vco, lane, bits & 1 != 0);
+                        set_flag(&mut actual.flags.vco, lane + 8, bits & 2 != 0);
+                        set_flag(&mut actual.flags.vcc, lane, bits & 4 != 0);
+                        set_flag(&mut actual.flags.vcc, lane + 8, bits & 8 != 0);
+                        set_flag(&mut actual.flags.vce, lane, bits & 16 != 0);
+                    }
+                    let mut reference = ReferenceVu::capture(&actual);
+                    let inv = OpInvocation { vd: 3, vs: 1, vt: 2, ..Default::default() };
+                    assert_eq!(dispatch(&mut actual, op, inv), OpStatus::Executed);
+                    reference.exec(op, inv);
+                    reference.assert_matches(
+                        &actual,
+                        &format!("{op:?} s={s_index} t={t_rotation} flags={flags:#07b}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Long dependent streams: random ops, registers (so `vd` aliases sources),
+/// modifiers and lane values, compared after every instruction. State carries
+/// over, so a wrong flag or accumulator bit reaches later ops too.
+#[test]
+fn random_dependent_streams_match_reference_after_every_instruction() {
+    for seed in 1..=24u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut actual = seeded_state(seed as usize);
+        let mut reference = ReferenceVu::capture(&actual);
+        for step in 0..8_000 {
+            // Four live registers keep `vd` aliasing common. Refresh one lane
+            // per step so saturated values cannot take over the stream.
+            let (register, lane) = (random.below(4), random.below(LANES));
+            let value = if random.below(2) == 0 {
+                EDGE_LANES[random.below(16)]
+            } else {
+                random.next() as i16
+            };
+            actual.regs.r[register][lane] = value;
+            reference.regs[register][lane] = value;
+            if random.below(16) == 0 {
+                let value = EDGE_ACC[random.below(16)];
+                actual.acc.set(lane, value);
+                reference.set_acc(lane, value);
+            }
+            if random.below(8) == 0 {
+                let bits = random.next();
+                let flags = Flags {
+                    vco: bits as u16,
+                    vcc: (bits >> 16) as u16,
+                    vce: (bits >> 32) as u8,
+                };
+                actual.flags = flags;
+                reference.flags = flags;
+            }
+            let op = ALL_VU_OPS[random.below(ALL_VU_OPS.len())];
+            let inv = OpInvocation {
+                vd: random.below(4),
+                vs: random.below(4),
+                vt: random.below(4),
+                e: random.below(16),
+                de: random.below(8),
+                vs_index: random.below(2),
+            };
+            assert_eq!(dispatch(&mut actual, op, inv), OpStatus::Executed);
+            reference.exec(op, inv);
+            reference.assert_matches(&actual, &format!("seed={seed} step={step} {op:?} {inv:?}"));
+        }
+    }
+}
+
 #[test]
 fn reciprocal_and_rsqrt_match_at_signed_16_and_32_bit_boundaries() {
     let scalar_inputs = [i16::MIN, i16::MIN + 1, -1, 0, 1, i16::MAX];
@@ -1042,6 +1185,43 @@ fn all_23_vector_load_store_ops_match_reference_at_alignment_boundaries() {
                         &format!("{op:?} vt={vt} e={e} addr={address:#x}"),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Every element and every alignment within a row, including the DMEM wrap,
+/// for the ops with an aligned fast path.
+#[test]
+fn elementwise_and_quad_transfers_match_reference_at_every_element_and_alignment() {
+    let pairs = [
+        (VLoadOp::Lbv, VStoreOp::Sbv),
+        (VLoadOp::Lsv, VStoreOp::Ssv),
+        (VLoadOp::Llv, VStoreOp::Slv),
+        (VLoadOp::Ldv, VStoreOp::Sdv),
+        (VLoadOp::Lqv, VStoreOp::Sqv),
+    ];
+    let mut rdram = [0; 1];
+    let mut reference = memory_fixture();
+    let mut actual = actual_machine(&reference, &mut rdram);
+    for (load, store) in pairs {
+        for e in 0..16usize {
+            for address in (0x100..0x110).chain(0xFF0..0x1000) {
+                // Distinct registers and a moving destination keep the DMEM
+                // image from collapsing into copies of itself.
+                actual.vload(load, 8, e as u8, address, 1);
+                reference.load(load, 8, e, address, 1);
+                assert_eq!(
+                    actual.ctx.rsp.regs.r, reference.regs,
+                    "{load:?} e={e} addr={address:#x}"
+                );
+                actual.vstore(store, 9 + (address & 7) as u8, e as u8, address, 2);
+                reference.store(store, 9 + (address as usize & 7), e, address, 2);
+                assert_memory_matches(
+                    &actual,
+                    &reference,
+                    &format!("{store:?} e={e} addr={address:#x}"),
+                );
             }
         }
     }

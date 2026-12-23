@@ -1456,6 +1456,7 @@ impl<'a> RspMachine<'a> {
         self.signal_writes.take().unwrap_or_default()
     }
 
+    #[inline]
     pub(crate) fn issue_instruction(
         &mut self,
         timing: &crate::rsp::pipeline::OpTiming,
@@ -1488,7 +1489,16 @@ impl<'a> RspMachine<'a> {
         self.sp_interrupt_effect.take()
     }
 
+    #[inline]
     fn finish_signal(&mut self, end: u64) {
+        if self.pending_signal.is_some() {
+            self.publish_signal(end);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_signal(&mut self, end: u64) {
         if let Some(command) = self.pending_signal.take() {
             // Keep an open pair across interpreter slices. Only a resolved
             // cumulative RSP cycle can be converted to a device deadline.
@@ -1563,6 +1573,25 @@ impl<'a> RspMachine<'a> {
     /// the base scalar reg; `off` is the raw (unscaled) element offset from
     /// the instruction. The DMEM address is `base_val + off*scale` per op.
     pub fn vload(&mut self, op: VLoadOp, vt: u8, e: u8, base_val: u32, off: i16) {
+        if let Some((addr, len)) = halfword_transfer(TransferLen::of_load(op), e, base_val, off) {
+            let reg = &mut self.ctx.rsp.regs.r[vt as usize];
+            let first = (e as usize & 0xF) / 2;
+            if op == VLoadOp::Lqv {
+                if first == 0 && len == 16 {
+                    *reg = self.dmem.read_row(addr);
+                } else {
+                    // A quad load stops at the end of the register.
+                    let end = (first + len / 2).min(LANES);
+                    self.dmem.read_aligned_halves(addr, &mut reg[first..end]);
+                }
+            } else {
+                for i in 0..len / 2 {
+                    let lane = std::slice::from_mut(&mut reg[(first + i) & 7]);
+                    self.dmem.read_aligned_halves(addr.wrapping_add(2 * i as u32), lane);
+                }
+            }
+            return;
+        }
         let mut bytes = vec_to_bytes(&self.ctx.rsp.regs.r[vt as usize]);
         let e = e as usize & 0xF;
         match op {
@@ -1678,6 +1707,18 @@ impl<'a> RspMachine<'a> {
     /// Execute a vector store from register `vt`.
     pub fn vstore(&mut self, op: VStoreOp, vt: u8, e: u8, base_val: u32, off: i16) {
         let reg = self.ctx.rsp.regs.r[vt as usize];
+        if let Some((addr, len)) = halfword_transfer(TransferLen::of_store(op), e, base_val, off) {
+            let first = (e as usize & 0xF) / 2;
+            let stored = if first == 0 && len == 16 {
+                self.dmem.write_row(addr, &reg)
+            } else {
+                self.dmem
+                    .write_aligned_halves(addr, (0..len / 2).map(|i| reg[(first + i) & 7]))
+            };
+            if stored {
+                return;
+            }
+        }
         let bytes = vec_to_bytes(&reg);
         let e = e as usize & 0xF;
         match op {
@@ -2412,6 +2453,65 @@ fn checksum_rsp_memory(
         mem = (mem + line_len) & (DMEM_SIZE - 1);
     }
     checksum
+}
+
+/// How far a contiguous vector transfer reaches from its first DMEM byte.
+#[derive(Clone, Copy)]
+enum TransferLen {
+    /// `L[sld]v`/`S[sld]v`: this many bytes, which also scale the offset.
+    Fixed(usize),
+    /// `lqv`/`sqv`: to the end of the 16-byte DMEM row.
+    Row,
+}
+
+impl TransferLen {
+    #[inline(always)]
+    fn of_load(op: VLoadOp) -> Option<Self> {
+        match op {
+            VLoadOp::Lsv => Some(Self::Fixed(2)),
+            VLoadOp::Llv => Some(Self::Fixed(4)),
+            VLoadOp::Ldv => Some(Self::Fixed(8)),
+            VLoadOp::Lqv => Some(Self::Row),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn of_store(op: VStoreOp) -> Option<Self> {
+        match op {
+            VStoreOp::Ssv => Some(Self::Fixed(2)),
+            VStoreOp::Slv => Some(Self::Fixed(4)),
+            VStoreOp::Sdv => Some(Self::Fixed(8)),
+            VStoreOp::Sqv => Some(Self::Row),
+            _ => None,
+        }
+    }
+}
+
+/// The DMEM address and byte length of a contiguous transfer that moves only
+/// whole aligned halfwords between whole lanes. `None` leaves the instruction
+/// to the byte-by-byte path, which covers every case.
+#[inline(always)]
+fn halfword_transfer(
+    len: Option<TransferLen>,
+    e: u8,
+    base_val: u32,
+    off: i16,
+) -> Option<(u32, usize)> {
+    let len = len?;
+    let scale = match len {
+        TransferLen::Fixed(bytes) => bytes as i32,
+        TransferLen::Row => 16,
+    };
+    let addr = base_val.wrapping_add((i32::from(off) * scale) as u32);
+    if (addr | u32::from(e)) & 1 != 0 {
+        return None;
+    }
+    let bytes = match len {
+        TransferLen::Fixed(bytes) => bytes,
+        TransferLen::Row => 16 - (addr & 0xF) as usize,
+    };
+    Some((addr, bytes))
 }
 
 /// Convert an 8-lane big-endian vector register into its 16-byte image (lane

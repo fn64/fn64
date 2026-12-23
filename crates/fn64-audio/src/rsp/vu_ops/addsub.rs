@@ -2,11 +2,11 @@
 //! `VABS`, and the (recompiler-unused-but-defined) `VZERO` pseudo-op
 //! (RSP-VU-ISA.md §6.3, §6.4, §6.5).
 //!
-//! Portable scalar Rust against the [`super::super::vu`] `VuState` API —
-//! per-lane `i16` math with `i32` intermediates, no SIMD. Each op follows the
-//! spec exactly, in particular the split between the *wrapped* value written to
-//! `acc_lo` and the *clamped* value written to `vd`, the VCO carry/ne
-//! production and clearing, and the `-0x8000` negate quirk in VABS.
+//! Lane-parallel Rust against the [`super::super::vu`] `VuState` API:
+//! `i16` math with `i32` intermediates. Each op follows the spec exactly, in
+//! particular the split between the *wrapped* value written to `acc_lo` and the
+//! *clamped* value written to `vd`, the VCO carry/ne production and clearing,
+//! and the `-0x8000` negate quirk in VABS.
 //!
 //! ## Contract with the spec
 //!
@@ -32,7 +32,8 @@
 //!   but it is defined for completeness.
 
 use super::super::ops::{OpInvocation, OpStatus, VuOp};
-use super::super::vu::{clamp_signed, element_select, VuState};
+use super::sources;
+use super::super::vu::{lane_flags, lanes, mask, pack_lane_flags, VuState, LANES};
 
 /// Attempt to execute one of the add/sub-family ops. Returns `Some(Executed)`
 /// if `op` belongs to this family, or `None` if it does not (so the top-level
@@ -49,104 +50,84 @@ pub fn dispatch_addsub(state: &mut VuState, op: VuOp, inv: &OpInvocation) -> Opt
     Some(OpStatus::Executed)
 }
 
+#[inline(always)]
+fn wide_lanes(value: impl Fn(usize) -> i32) -> [i32; LANES] {
+    let mut out = [0; LANES];
+    for (i, lane) in out.iter_mut().enumerate() {
+        *lane = value(i);
+    }
+    out
+}
+
+/// `vd` receives each signed-clamped value, `acc_lo` its raw low 16 bits.
+#[inline(always)]
+fn write_clamped_and_wrapped(state: &mut VuState, inv: &OpInvocation, values: [i32; LANES]) {
+    state.acc.write_lo_lanes(&values.map(|value| value as i16));
+    state.regs.r[inv.vd] =
+        values.map(|value| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+}
+
 /// `VADD` — signed add with carry-in, signed-clamp result, wrapped acc_lo.
 /// Clears both VCO bytes (RSP-VU-ISA.md §6.3).
 pub fn vadd(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let carry_in = state.flags.vco_carry(i) as i32;
-        let sum = vs[i] as i32 + vt_e[i] as i32 + carry_in;
-        // acc_lo receives the raw 16-bit wrapped sum (NOT the clamped result).
-        state.acc.write_lo(i, (sum & 0xFFFF) as u16);
-        // vd receives the signed-clamped sum.
-        vd[i] = clamp_signed(sum as i64);
-    }
-    for i in 0..8 {
-        state.flags.clear_vco_lane(i);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    // A set flag lane is -1, so subtracting it carries in.
+    let carry = lane_flags(state.flags.vco as u8);
+    let sum = wide_lanes(|i| {
+        i32::from(vs[i]) + i32::from(vt_e[i]) - i32::from(carry[i])
+    });
+    write_clamped_and_wrapped(state, inv, sum);
+    state.flags.vco = 0;
 }
 
 /// `VADDC` — unsigned add producing carry-out, truncated (no clamp) result.
 /// Sets VCO.carry to the 17th bit, clears VCO.ne (RSP-VU-ISA.md §6.3).
 pub fn vaddc(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let sum = (vs[i] as u16) as u32 + (vt_e[i] as u16) as u32;
-        let low = (sum & 0xFFFF) as u16;
-        state.acc.write_lo(i, low);
-        vd[i] = low as i16;
-        state.flags.set_vco_carry(i, (sum >> 16) & 1 != 0);
-        state.flags.set_vco_ne(i, false);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let low = lanes(|i| vs[i].wrapping_add(vt_e[i]));
+    // An unsigned sum wrapped exactly when it is below either addend.
+    let carry = mask(|i| (low[i] as u16) < vs[i] as u16);
+    state.flags.vco = u16::from(pack_lane_flags(&carry));
+    state.acc.write_lo_lanes(&low);
+    state.regs.r[inv.vd] = low;
 }
 
 /// `VSUB` — signed subtract with borrow-in, signed-clamp result, wrapped
 /// acc_lo. Clears both VCO bytes (RSP-VU-ISA.md §6.3).
 pub fn vsub(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let carry_in = state.flags.vco_carry(i) as i32;
-        let diff = vs[i] as i32 - vt_e[i] as i32 - carry_in;
-        state.acc.write_lo(i, (diff & 0xFFFF) as u16);
-        vd[i] = clamp_signed(diff as i64);
-    }
-    for i in 0..8 {
-        state.flags.clear_vco_lane(i);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    // A set flag lane is -1, so adding it borrows.
+    let borrow = lane_flags(state.flags.vco as u8);
+    let diff = wide_lanes(|i| {
+        i32::from(vs[i]) - i32::from(vt_e[i]) + i32::from(borrow[i])
+    });
+    write_clamped_and_wrapped(state, inv, diff);
+    state.flags.vco = 0;
 }
 
 /// `VSUBC` — unsigned subtract producing borrow + not-equal, truncated (no
 /// clamp) result (RSP-VU-ISA.md §6.3).
 pub fn vsubc(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        // 17-bit unsigned subtract; the borrow is 1 iff vs < vt unsigned.
-        let a = (vs[i] as u16) as u32;
-        let b = (vt_e[i] as u16) as u32;
-        let raw = a.wrapping_sub(b);
-        let low = (raw & 0xFFFF) as u16;
-        state.acc.write_lo(i, low);
-        vd[i] = low as i16;
-        state.flags.set_vco_carry(i, a < b);
-        // ne: set when the operands differ (equivalently low != 0).
-        state.flags.set_vco_ne(i, low != 0);
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let low = lanes(|i| vs[i].wrapping_sub(vt_e[i]));
+    let borrow = mask(|i| (vs[i] as u16) < vt_e[i] as u16);
+    let ne = mask(|i| vs[i] != vt_e[i]);
+    state.flags.vco = u16::from_le_bytes([pack_lane_flags(&borrow), pack_lane_flags(&ne)]);
+    state.acc.write_lo_lanes(&low);
+    state.regs.r[inv.vd] = low;
 }
 
 /// `VABS` — apply the sign of `vs[i]` to `vt_e[i]` (RSP-VU-ISA.md §6.4).
 /// The `-0x8000` negate overflows: `vd` gets the signed-clamped `0x7FFF`, but
 /// `acc_lo` gets the raw wrapped `0x8000`. No flags.
 pub fn vabs(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let (lo, res): (u16, i16) = if vs[i] > 0 {
-            (vt_e[i] as u16, vt_e[i])
-        } else if vs[i] < 0 {
-            // Negate with the -0x8000 quirk. -(vt) computed in i32 so the
-            // 0x8000 case is +32768 before clamp; wrapped low is 0x8000.
-            let neg = -(vt_e[i] as i32);
-            ((neg & 0xFFFF) as u16, clamp_signed(neg as i64))
-        } else {
-            (0, 0)
-        };
-        state.acc.write_lo(i, lo);
-        vd[i] = res;
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let signed = wide_lanes(|i| {
+        let t = i32::from(vt_e[i]);
+        let negated = if vs[i] < 0 { -t } else { t };
+        if vs[i] == 0 { 0 } else { negated }
+    });
+    write_clamped_and_wrapped(state, inv, signed);
 }
 
 /// `VZERO` — the recompiler-unused "add-and-discard-clamp" pseudo (RSP-VU-ISA.md
@@ -154,16 +135,10 @@ pub fn vabs(state: &mut VuState, inv: &OpInvocation) {
 /// no flags. Not dispatched (the recompiler never emits it), but defined for
 /// completeness and unit-tested.
 pub fn vzero(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; 8];
-    for i in 0..8 {
-        let sum = vs[i] as i32 + vt_e[i] as i32;
-        let low = (sum & 0xFFFF) as u16;
-        state.acc.write_lo(i, low);
-        vd[i] = low as i16;
-    }
-    state.regs.r[inv.vd] = vd;
+    let (vs, vt_e) = sources(state, inv);
+    let low = lanes(|i| vs[i].wrapping_add(vt_e[i]));
+    state.acc.write_lo_lanes(&low);
+    state.regs.r[inv.vd] = low;
 }
 
 #[cfg(test)]
