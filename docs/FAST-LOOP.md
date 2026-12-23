@@ -401,7 +401,8 @@ drives three fields. The pad stays fixed across all reads in a field, even
 when the game polls more than once or skips a poll. Both diagnostics use the
 K10 pump. It stops at the VI edge, so guest work awakened by that edge
 sees the following row. The interactive shell retains its own pacing and
-post-retrace drain. The shell's separate
+post-retrace drain. The Stage D probe plays the same array on its own field
+clock ([STAGE-D.md](STAGE-D.md#fixed-input-scripts---field-scripts)). The shell's separate
 `--controller-replay` advances on successful reads.
 
 Run these commands from the repository root with matching private inputs

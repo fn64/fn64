@@ -15,7 +15,7 @@ impl FieldScript {
         Self::parse(&std::fs::read(path)?)
     }
 
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         let pads: Vec<(u16, i8, i8)> = serde_json::from_slice(bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if pads.is_empty() {
@@ -32,6 +32,21 @@ impl FieldScript {
 
     pub fn fields(&self) -> u64 {
         self.pads.len() as u64
+    }
+
+    /// SHA-256 of the bytes this script was parsed from.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Row `field`; `None` past the end.
+    pub fn input(&self, field: u64) -> Option<ContInput> {
+        let &(button, stick_x, stick_y) = self.pads.get(usize::try_from(field).ok()?)?;
+        Some(ContInput {
+            button,
+            stick_x,
+            stick_y,
+        })
     }
 
     pub fn install(self) -> Replay {

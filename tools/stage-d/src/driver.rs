@@ -257,6 +257,9 @@ pub enum Reason {
     ConfirmSelection,
     Resume,
     Skip,
+    /// A run of equal rows in a `--field-scripts` script.
+    #[allow(dead_code)] // examples/compare_inputs compiles this module without the script player
+    Script,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

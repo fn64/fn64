@@ -237,6 +237,39 @@ Keep v4 measurements separate from runtime scores. Compare both policies on
 one binary with the same criteria and scorer, and stop on a protected loss.
 See the Stage D tool README for the observation-only comparison.
 
+## Fixed input scripts (`--field-scripts`)
+
+Opt-in. `--field-scripts TABLE` replaces the generic player with one fixed
+script per ROM. The script is the field replay that K10 and the shell already
+read ([FAST-LOOP.md](FAST-LOOP.md#field-indexed-replay)). That form has no
+game, version or field numbers, so a private `fn64.field-scripts.v1` table,
+keyed by normalized ROM SHA-256, supplies them. The README has the format.
+
+- **Clock.** Row N is held during field N as Stage D counts fields. A pump
+  without a VI edge counts as a field here. K10 and shell replay fold the ones
+  before the guest starts VI into field 0, so their rows would play early. Each
+  entry must declare `field_clock: "stage-d"`, and nothing else is accepted.
+- **Every row or nothing.** The driven run must be exactly as long as the
+  script. The control and probe runs use its opening rows, muted as usual. If
+  one pump covers several fields and the pad the guest should have had changes
+  among them, the run stops.
+- **Harness failures.** That stop, and any refused table or script, is recorded
+  as `harness_failure` with no trace and no crash. It gets no verdict and is
+  counted apart from the games.
+- **Scoring.** The verdict and criteria are the ones above. Results go to
+  `script-verdicts.json` and `script-summary.json` in an `--out` of their own,
+  with each script's digest. `scoreboard` refuses that directory. The generic
+  player's count stays the score of record: a scripted D2 is reported beside
+  it and never added to it.
+- **Evidence.** `run.json` gains `field_script` (what was played) and
+  `final_state` (virtual time and a digest of guest RDRAM after the last field;
+  CPU and device registers are not covered). `policy` reads `field-script`, and
+  `policy_sha256` is the script's digest. Holds are the script's runs of equal
+  rows, with reason `script`.
+
+A script holds controller input only. Tables and scripts for real games stay
+in the private root, never in git.
+
 ## Timing census
 
 Driven runs also pass `--diag-census` (opt out with `run --no-diag-census`).

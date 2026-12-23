@@ -11,6 +11,8 @@ Definitions live in docs/STAGE-D.md; thresholds in criteria.toml. Outputs go
 under --out (default ~/.local/state/pm/fn64-stage-d/<label>), never into git.
 `run --save-manifest` measures declared cartridge hardware in an --out of its
 own and writes hardware-*.json instead (README.md, "Declared save hardware").
+`run --field-scripts` plays fixed input scripts instead of the generic player, also
+in an --out of its own, and writes script-*.json (README.md, "Fixed input scripts").
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 from collections.abc import Callable
+import hashlib
 import json
 import os
 import random
@@ -32,6 +35,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+import field_scripts
 import save_manifest
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +44,7 @@ CRITERIA_SCHEMA = "fn64.stage-d.criteria.v1"
 RUN_SCHEMA = "fn64.stage-d.run.v1"
 DEFAULT_OUT = Path.home() / ".local" / "state" / "pm" / "fn64-stage-d" / "sample"
 BIN = HERE / "target" / "release" / ("fn64-stage-d.exe" if os.name == "nt" else "fn64-stage-d")
+DEFAULT_POLICY = HERE / "policy" / "explore.toml"
 STAGE_C_OUTCOMES = {"live_vi_gfx", "live_vi_gfx_audio"}
 # Every capture holds one Studio `run` slot (FIFO, shared cap, load-gated) for
 # its whole life; the local Gate below only bounds this driver's own fan-out.
@@ -53,6 +58,16 @@ SAVE_REJECTED_EXIT = 6
 SAVE_REJECTED = "save_manifest_rejected"
 # An --out holding this file is a declared-hardware run and never a neutral one.
 SAVE_MANIFEST_PIN = "save-manifest.json"
+# An --out holding this file is a scripted run: never the generic player's score.
+FIELD_SCRIPTS_PIN = "field-scripts.json"
+SCRIPT_SUMMARY_SCHEMA = "fn64.stage-d.script-summary.v1"
+# fn64-stage-d's exit when it did not play the script it was given: a fault of the
+# harness or its inputs, never a result for the game.
+HARNESS_FAILURE_EXIT = 8
+# A Rust panic before the probe's hook, so before any boot: a probe too old to know
+# the option, for one. Later panics exit 3 or 4.
+UNHOOKED_PANIC_EXIT = 101
+HARNESS_FAILURE = "harness_failure"
 RUN_SLOT_CLI_DEFAULTS = (
     str(Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"),
     "/Volumes/External/Code/pm/scripts/build-slot.mjs",
@@ -268,6 +283,23 @@ def save_binding_matches(run: dict, expected: save_manifest.Expected | None) -> 
     return rom == expected.fields["input_digest"] or (rom is None and crashed)
 
 
+def field_script_matches(run: dict, expected: dict | None) -> bool:
+    """Does this record name the script its launch asked for? `expected` is None for the generic
+    player, whose records name none. Neither does a record `capture` wrote for a probe that left none."""
+    if expected is None:
+        return "field_script" not in run and HARNESS_FAILURE not in run
+    if "trace" not in run and "field_script" not in run:
+        return True
+    rom = run.get("rom_sha256")
+    # As text, because in Python True == 1 == 1.0. A crash during boot precedes the ROM digest.
+    return (json.dumps(run.get("field_script"), sort_keys=True) == json.dumps(expected, sort_keys=True)
+            and (rom == expected["input_digest"] or (rom is None and bool(run.get("crash")))))
+
+
+def harness_failure(records) -> str | None:
+    return next((r[HARNESS_FAILURE] for r in records if r and HARNESS_FAILURE in r), None)
+
+
 def same_save_binding(records) -> bool:
     """One ROM resolves alike in every role, including the neutral profile only the boot can tell."""
     return len({json.dumps(r.get("save_binding"), sort_keys=True) for r in records if r and "trace" in r}) <= 1
@@ -449,7 +481,9 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     if record.exists():
         return load_run(record)
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cmd = [str(getattr(args, "binary", BIN)), "--rom", str(rom), "--out-dir", str(out_dir), "--policy", str(args.policy),
+    table = getattr(args, "field_scripts", None)
+    player = ["--policy", str(args.policy)] if table is None else ["--field-scripts", str(table)]
+    cmd = [str(getattr(args, "binary", BIN)), "--rom", str(rom), "--out-dir", str(out_dir), *player,
            "--seconds", str(seconds), "--timeout-secs", str(args.cap_secs)]
     if mute_from_s is not None:
         cmd += ["--mute-from-s", str(mute_from_s)]
@@ -496,6 +530,10 @@ def capture(args, gate: Gate, rom: Path, out_dir: Path, seconds: float, mute_fro
     elif run is None and save_manifest_path is not None and rc == SAVE_REJECTED_EXIT:
         tail = (out_dir / "stderr.log").read_text(errors="replace").strip().splitlines()[-1:]
         run = {"schema": RUN_SCHEMA, "crash": None, SAVE_REJECTED: "".join(tail)}
+        write_json(record, run)
+    elif run is None and table is not None and rc in (HARNESS_FAILURE_EXIT, UNHOOKED_PANIC_EXIT):
+        tail = (out_dir / "stderr.log").read_text(errors="replace").strip().splitlines()[-1:]
+        run = {"schema": RUN_SCHEMA, "crash": None, HARNESS_FAILURE: "".join(tail)}
         write_json(record, run)
     elif run is None:
         # Aborted before the hook could write (e.g. SIGBUS/abort): keep the
@@ -592,26 +630,36 @@ def cmd_select(args) -> None:
 def bind_out(out: Path, manifest: Path | None) -> Path | None:
     """Tie `out` to one save manifest, or to none, before anything is captured there. Captures use
     the copy, so editing the source later changes nothing."""
-    pin = out / SAVE_MANIFEST_PIN
+    return bind_pin(out, SAVE_MANIFEST_PIN, manifest, "--save-manifest", Path.read_bytes, save_manifest.validate)
+
+
+def bind_scripts(out: Path, table: Path | None) -> Path | None:
+    """The same for a field-script table."""
+    return bind_pin(out, FIELD_SCRIPTS_PIN, table, "--field-scripts", field_scripts.read_bounded, field_scripts.Table)
+
+
+def bind_pin(out: Path, name: str, source: Path | None, flag: str, read, validate) -> Path | None:
+    pin = out / name
+    what = flag.removeprefix("--").replace("-", " ")
     pinned = pin.read_bytes() if pin.exists() else None
-    if manifest is None:
+    if source is None:
         if pinned is not None:
-            raise SystemExit(f"stage_d: {out} holds a --save-manifest run; use another --out")
+            raise SystemExit(f"stage_d: {out} holds a {flag} run; use another --out")
         return None
     try:
-        data = manifest.read_bytes()
-        save_manifest.validate(data)
-    except (OSError, save_manifest.SourceError) as e:
-        raise SystemExit(f"stage_d: --save-manifest: {e}") from None
+        data = read(source)
+        validate(data)
+    except (OSError, save_manifest.SourceError, field_scripts.TableError) as e:
+        raise SystemExit(f"stage_d: {flag}: {e}") from None
     if pinned is None:
         if (out / "runs").exists():
-            raise SystemExit(f"stage_d: {out} holds neutral runs; use another --out for --save-manifest")
+            raise SystemExit(f"stage_d: {out} holds neutral runs; use another --out for {flag}")
         tmp = pin.with_suffix(".tmp")
         tmp.write_bytes(data)
         os.chmod(tmp, 0o600)
         tmp.replace(pin)
     elif pinned != data:
-        raise SystemExit(f"stage_d: {out} is bound to another save manifest; use another --out")
+        raise SystemExit(f"stage_d: {out} is bound to another {what}; use another --out")
     return pin
 
 
@@ -636,10 +684,43 @@ def check_save_bindings(out: Path, sel: list[dict]) -> str | None:
     return manifest.digest if manifest else None
 
 
+def check_field_scripts(out: Path, sel: list[dict], crit: dict, *, scripts: bool = False) -> dict[str, dict] | None:
+    """Refuse `out` if a record there does not name the script its table, or none, gives its ROM.
+    Returns what each ROM of a scripted directory plays, or None. `scripts` reads the scripts too,
+    before a run starts."""
+    pin = out / FIELD_SCRIPTS_PIN
+    expected: dict[str, dict] = {}
+    try:
+        table = field_scripts.Table(field_scripts.read_bounded(pin)) if pin.exists() else None
+        for e in sel:
+            if table is not None:
+                rom = hashlib.sha256(save_manifest.normalize_rom(Path(e["path"]).read_bytes())).hexdigest()
+                expected[e["sha256"]] = table.expect(rom, crit["driven_s"] * FPS)
+                if scripts:
+                    table.check_script(rom)
+            root = out / "runs" / e["sha256"][:12]
+            records = [r for role in ("driven", "control", "probe") if (r := load_run(root / role / "run.json"))]
+            if not all(field_script_matches(r, expected.get(e["sha256"])) for r in records):
+                raise SystemExit(f"stage_d: {root}: a record was made with other input")
+    except (OSError, save_manifest.SourceError, field_scripts.TableError) as e:
+        raise SystemExit(f"stage_d: cannot check field scripts: {e}") from None
+    return None if table is None else expected
+
+
 def cmd_run(args) -> None:
+    if args.field_scripts is not None and (args.policy is not None or args.save_manifest is not None):
+        raise SystemExit("stage_d: --field-scripts replaces the generic player and takes no --policy or --save-manifest")
+    args.policy = args.policy or DEFAULT_POLICY
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
-    args.save_manifest = bind_out(args.out, args.save_manifest)
+    # Both pins are checked before either is written.
+    if args.field_scripts is None:
+        bind_scripts(args.out, None)
+        args.save_manifest = bind_out(args.out, args.save_manifest)
+    else:
+        bind_out(args.out, None)
+        args.field_scripts = bind_scripts(args.out, args.field_scripts)
+        check_field_scripts(args.out, sel, crit, scripts=True)
     if args.save_manifest is not None:
         check_save_bindings(args.out, sel)
     gate = Gate(args.max_parallel, args.load_ceiling)
@@ -691,10 +772,38 @@ def timing_check(run_dirs: list[Path], out: Path) -> dict:
             "failing_roms_by_invariant": dict(sorted(failing.items()))}
 
 
+def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, dict]) -> None:
+    """The unchanged verdict on scripted runs, under names and a shape no reader of the generic
+    score accepts. A harness failure gets no verdict and is counted apart."""
+    rows = {}
+    for e in sel:
+        root = out / "runs" / e["sha256"][:12]
+        records = [load_run(root / role / "run.json") for role in ("driven", "control", "probe")]
+        failure = harness_failure(records)
+        rows[e["sha256"]] = {"field_script": scripts[e["sha256"]]} | (
+            {HARNESS_FAILURE: failure} if failure is not None else {"verdict": verdict(*records, crit)})
+    write_json(out / "script-verdicts.json", rows)
+    scored = {sha: row["verdict"] for sha, row in rows.items() if "verdict" in row}
+    summary = {
+        "schema": SCRIPT_SUMMARY_SCHEMA,
+        "script_assisted": summarize(scored),
+        "harness_failures": len(rows) - len(scored),
+        "field_scripts": {sha[:12]: script for sha, script in scripts.items()},
+        "criteria": crit,
+        "timing": timing_check([out / "runs" / e["sha256"][:12] / "driven" for e in sel if e["sha256"] in scored], out),
+    }
+    write_json(out / "script-summary.json", summary)
+    print(json.dumps({k: v for k, v in summary.items() if k != "criteria"}, indent=1))
+
+
 def cmd_analyze(args) -> None:
     crit = load_criteria()
     sel = json.loads((args.out / "selection.json").read_text())["roms"]
     manifest_id = check_save_bindings(args.out, sel)
+    scripts = check_field_scripts(args.out, sel, crit)
+    if scripts is not None:
+        analyze_scripted(args.out, sel, crit, scripts)
+        return
     # The ledger and the scoreboard read the unprefixed names, so they never see declared hardware.
     prefix = "" if manifest_id is None else "hardware-"
     verdicts = {}
@@ -715,8 +824,9 @@ def cmd_analyze(args) -> None:
 
 def cmd_scoreboard(args) -> None:
     """Read-modify-write only the Stage D fields of the shared scoreboard."""
-    if (args.out / SAVE_MANIFEST_PIN).exists():
-        raise SystemExit("stage_d: the scoreboard takes neutral runs only, not a --save-manifest run")
+    for pin, flag in ((SAVE_MANIFEST_PIN, "--save-manifest"), (FIELD_SCRIPTS_PIN, "--field-scripts")):
+        if (args.out / pin).exists():
+            raise SystemExit(f"stage_d: the scoreboard takes neutral runs only, not a {flag} run")
     summary = json.loads((args.out / "summary.json").read_text())
     path = Path(args.summary_json)
     board = json.loads(path.read_text())
@@ -754,7 +864,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--n", type=int, default=20)
     s.add_argument("--seed", type=int, default=20261214)
     r = sub.add_parser("run")
-    r.add_argument("--policy", type=Path, default=HERE / "policy" / "explore.toml")
+    r.add_argument("--policy", type=Path, help=f"the generic player's policy (default {DEFAULT_POLICY.name})")
     r.add_argument("--max-parallel", type=int, default=6)
     r.add_argument("--load-ceiling", type=float, default=20.0)
     r.add_argument("--nice", type=int, default=10)
@@ -764,8 +874,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="skip the per-second timing census on driven runs (docs/TIMING-FIDELITY.md)")
     r.add_argument("--save-manifest", type=Path, action=Once,
                    help="bind declared cartridge save hardware (save_manifest.py); needs its own --out")
+    r.add_argument("--field-scripts", type=Path, action=Once,
+                   help="play the fixed input script this table gives each ROM; needs its own --out")
     a = sub.add_parser("analyze")
-    a.add_argument("--policy", type=Path, default=HERE / "policy" / "explore.toml")
+    a.add_argument("--policy", type=Path, default=DEFAULT_POLICY)
     b = sub.add_parser("scoreboard")
     b.add_argument("--summary-json", required=True)
     args = ap.parse_args(argv)

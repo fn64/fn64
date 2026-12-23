@@ -1,0 +1,374 @@
+//! The whole probe on a synthetic cartridge, each run in a process of its own: the probe exits
+//! the process, and its boot owners are process-wide.
+//!
+//! The guest reads the controller once per field over raw SI DMA, folds the answer into a running
+//! value and draws that value, so every frame depends on every earlier input. No game content.
+
+use super::*;
+use serde_json::{json, Value};
+use std::process::Command;
+
+const ENTRY: u32 = 0x8000_0400;
+const HANDLER: u32 = 0x8000_4000;
+const ROM_START: u32 = 0x1000;
+const BANK_LEN: u32 = 0x10_0000;
+const VI_COUNT: u32 = 0x8011_0000;
+const PIF_BLOCK: u32 = 0x0012_0000;
+const FRAMEBUFFER: u32 = 0x0020_0000;
+const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
+
+const ZERO: u32 = 0;
+const T0: u32 = 8;
+const T1: u32 = 9;
+const T2: u32 = 10;
+const T3: u32 = 11;
+const S0: u32 = 16;
+const S1: u32 = 17;
+const S2: u32 = 18;
+const S3: u32 = 19;
+const K0: u32 = 26;
+const K1: u32 = 27;
+const NOP: u32 = 0;
+const ERET: u32 = 0x4200_0018;
+
+fn imm(op: u32, rs: u32, rt: u32, value: i32) -> u32 {
+    op << 26 | rs << 21 | rt << 16 | (value as u32 & 0xffff)
+}
+fn lui(rt: u32, high: u32) -> u32 { imm(15, 0, rt, high as i32) }
+fn ori(rt: u32, rs: u32, low: u32) -> u32 { imm(13, rs, rt, low as i32) }
+fn andi(rt: u32, rs: u32, mask: u32) -> u32 { imm(12, rs, rt, mask as i32) }
+fn addiu(rt: u32, rs: u32, value: i32) -> u32 { imm(9, rs, rt, value) }
+fn lw(rt: u32, at: i32, rs: u32) -> u32 { imm(35, rs, rt, at) }
+fn sw(rt: u32, at: i32, rs: u32) -> u32 { imm(43, rs, rt, at) }
+fn beq(rs: u32, rt: u32, words: i32) -> u32 { imm(4, rs, rt, words) }
+fn bne(rs: u32, rt: u32, words: i32) -> u32 { imm(5, rs, rt, words) }
+fn addu(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 33 }
+fn or(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 37 }
+fn sll(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 }
+fn srl(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 | 2 }
+fn mtc0(rt: u32, rd: u32) -> u32 { 16 << 26 | 4 << 21 | rt << 16 | rd << 11 }
+fn jump(target: u32) -> u32 { 2 << 26 | (target >> 2 & 0x03ff_ffff) }
+
+fn store(code: &mut Vec<u32>, address: u32, value: u32) {
+    code.extend([
+        lui(T0, address >> 16),
+        ori(T0, T0, address & 0xffff),
+        lui(T1, value >> 16),
+        ori(T1, T1, value & 0xffff),
+        sw(T1, 0, T0),
+    ]);
+}
+
+/// Start one SI DMA between `PIF_BLOCK + offset` and PIF RAM, then wait for it.
+fn si_dma(code: &mut Vec<u32>, offset: u32, start_register: u32) {
+    store(code, 0xa480_0000, PIF_BLOCK + offset);
+    store(code, 0xa480_0000 + start_register, 0x1fc0_07c0);
+    code.extend([lui(T0, 0xa480), lw(T1, 0x18, T0), andi(T1, T1, 3), bne(T1, ZERO, -3), NOP]);
+    code.push(sw(ZERO, 0x18, T0));
+}
+
+/// `burst_at` shrinks each field to a few hundred cycles once that many have passed, so that one
+/// slice of guest instructions, and so one pump, covers several.
+fn boot_code(burst_at: Option<i32>) -> Vec<u32> {
+    let mut code = Vec::new();
+    store(&mut code, 0x8000_0180, jump(HANDLER));
+    store(&mut code, 0x8000_0184, NOP);
+    // 320x240 16-bit NTSC scanout, interrupt on half-line 2.
+    for (register, value) in [
+        (0x00, 0x3202), (0x04, FRAMEBUFFER), (0x08, 320), (0x0c, 2), (0x14, 0x03e5_2239), (0x18, 0x20d),
+        (0x1c, 0xc15), (0x20, 0x0c15_0c15), (0x24, 0x006c_02ec), (0x28, 0x0025_01ff), (0x2c, 0x000e_0204),
+        (0x30, 0x200), (0x34, 0x400),
+    ] {
+        store(&mut code, 0xa440_0000 + register, value);
+    }
+    // One "read controller" command on channel 0; the answer lands in word 1.
+    for (index, word) in [0xff01_0401, 0xffff_ffff, 0xfe00_0000].into_iter().enumerate() {
+        store(&mut code, 0xa000_0000 + PIF_BLOCK + 4 * index as u32, word);
+    }
+    store(&mut code, 0xa000_0000 + PIF_BLOCK + 60, 1);
+    store(&mut code, 0xa430_000c, 0x80); // unmask VI
+    code.extend([lui(S0, VI_COUNT >> 16), ori(S1, ZERO, 1), ori(T1, ZERO, 0x0401), mtc0(T1, 12)]);
+    let top = code.len();
+    code.extend([lw(T2, 0, S0), lw(T1, 0, S0), beq(T1, T2, -2), NOP]);
+    si_dma(&mut code, 0, 0x10);
+    si_dma(&mut code, 0x40, 0x04);
+    code.extend([
+        lui(T0, 0xa000 + (PIF_BLOCK >> 16)),
+        lw(T3, 0x44, T0),
+        // value = rotate(value, 5) + pad + 1
+        sll(T1, S1, 5),
+        srl(T2, S1, 27),
+        or(S1, T1, T2),
+        addu(S1, S1, T3),
+        addiu(S1, S1, 1),
+        // Draw it over eight lines.
+        lui(S2, 0xa000 + (FRAMEBUFFER >> 16)),
+        ori(S2, S2, 640 * 40),
+        ori(S3, ZERO, 160 * 8),
+        sw(S1, 0, S2),
+        addiu(S3, S3, -1),
+        bne(S3, ZERO, -3),
+        addiu(S2, S2, 4),
+    ]);
+    if let Some(at) = burst_at {
+        let mut shrink = Vec::new();
+        store(&mut shrink, 0xa440_0018, 1);
+        store(&mut shrink, 0xa440_001c, 0x40);
+        code.extend([lw(T1, 0, S0), addiu(T1, T1, -at), bne(T1, ZERO, shrink.len() as i32 + 1), NOP]);
+        code.extend(shrink);
+    }
+    let back = top as i32 - code.len() as i32 - 1;
+    code.extend([beq(ZERO, ZERO, back), NOP]);
+    code
+}
+
+fn cartridge(burst_at: Option<i32>) -> Vec<u8> {
+    let mut rom = vec![0; (ROM_START + BANK_LEN) as usize];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+    rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+    // Count the VI interrupt and acknowledge it.
+    let handler = vec![
+        lui(K0, VI_COUNT >> 16), lw(K1, 0, K0), addiu(K1, K1, 1), sw(K1, 0, K0),
+        lui(K0, 0xa440), sw(ZERO, 0x10, K0), ERET, NOP,
+    ];
+    for (address, code) in [(ENTRY, boot_code(burst_at)), (HANDLER, handler)] {
+        for (index, word) in code.into_iter().enumerate() {
+            let at = (address - ENTRY + ROM_START) as usize + index * 4;
+            rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+    rom
+}
+
+#[test]
+#[ignore = "the tests below start it with arguments"]
+fn synthetic_child() {
+    let Ok(args) = std::env::var(CHILD_ARGS) else { return };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    run(parse_args(args), |args, options| {
+        let rom = std::fs::read(&args.rom).unwrap();
+        let prepared = fn64_session::PreparedRom::from_boot_bank_for_test(
+            rom, ROM_START, ROM_START + BANK_LEN, ENTRY, fn64_session::DiscoverOptions::default(),
+        );
+        fn64_session::headless::boot_prepared(prepared, options, None)
+    });
+    std::process::exit(0);
+}
+
+struct Lab {
+    dir: PathBuf,
+    rom: Vec<u8>,
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+type Row = (u16, i8, i8);
+
+impl Lab {
+    fn new(name: &str) -> Self {
+        Self::with(name, cartridge(None))
+    }
+
+    fn with(name: &str, rom: Vec<u8>) -> Self {
+        let dir = std::env::temp_dir().join(format!("fn64-stage-d-synthetic-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rom.z64"), &rom).unwrap();
+        Self { dir, rom }
+    }
+
+    fn at(&self, name: &str) -> String {
+        self.dir.join(name).to_str().unwrap().to_string()
+    }
+
+    /// Exit code, `run.json` if there is one, and stderr.
+    fn probe(&self, out: &str, fields: usize, extra: &[&str]) -> (i32, Option<Value>, String) {
+        let seconds = (fields as f64 / driver::FIELDS_PER_SECOND as f64).to_string();
+        let mut args = vec!["--rom".to_string(), self.at("rom.z64"), "--out-dir".into(), self.at(out)];
+        args.extend(["--seconds".to_string(), seconds]);
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", "synthetic::synthetic_child"])
+            .env(CHILD_ARGS, serde_json::to_string(&args).unwrap())
+            .env("RUST_MIN_STACK", (64 << 20).to_string())
+            .output()
+            .unwrap();
+        let record = std::fs::read(self.dir.join(out).join("run.json")).ok();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code().unwrap_or(-1), record.map(|r| serde_json::from_slice(&r).unwrap()), stderr)
+    }
+
+    /// Bind `rows` to the synthetic cartridge; returns the table's path.
+    fn table(&self, name: &str, rows: &[Row]) -> String {
+        let script = serde_json::to_vec(rows).unwrap();
+        std::fs::write(self.at(&format!("{name}-rows.json")), &script).unwrap();
+        let rom = save_manifest::sha256_hex(&self.rom);
+        let table = json!({"schema": field_scripts::SCHEMA, "scripts": {rom: {
+            "field_clock": field_scripts::FIELD_CLOCK, "path": self.at(&format!("{name}-rows.json")),
+            "sha256": save_manifest::sha256_hex(&script), "fields": rows.len(),
+        }}});
+        std::fs::write(self.at(&format!("{name}.json")), table.to_string()).unwrap();
+        self.at(&format!("{name}.json"))
+    }
+
+    fn scripted(&self, name: &str, rows: &[Row]) -> Value {
+        let (code, record, stderr) =
+            self.probe(&format!("out-{name}"), rows.len(), &["--field-scripts", &self.table(name, rows)]);
+        assert_eq!(code, 0, "{stderr}");
+        record.expect("run.json")
+    }
+}
+
+fn divergence(a: &Value, b: &Value) -> Option<usize> {
+    let frames = |run: &Value| run["trace"]["frame"].as_array().unwrap().clone();
+    let (a, b) = (frames(a), frames(b));
+    assert_eq!(a.len(), b.len());
+    (0..a.len()).find(|&f| a[f] != b[f])
+}
+
+fn rows(fields: usize, presses: &[(usize, Row)]) -> Vec<Row> {
+    let mut rows = vec![(0, 0, 0); fields];
+    for &(field, row) in presses {
+        rows[field] = row;
+    }
+    rows
+}
+
+#[test]
+fn one_script_played_twice_gives_the_same_fields_and_final_state() {
+    let lab = Lab::new("twice");
+    let mut script = rows(240, &[(61, (0x1000, 0, 0)), (150, (0x8000, -128, 127))]);
+    for (field, row) in script.iter_mut().enumerate().skip(90).take(30) {
+        *row = (0x0100, field as i8, 0);
+    }
+    let [a, b] = ["a", "b"].map(|name| lab.scripted(name, &script));
+    assert_eq!(a["vi_fields"], 240);
+    assert_eq!(a["trace"], b["trace"]);
+    assert_eq!(a["final_state"], b["final_state"]);
+    assert_eq!(a["final_state"]["rdram_sha256"].as_str().unwrap().len(), 64);
+
+    let digest = save_manifest::sha256_hex(&serde_json::to_vec(&script).unwrap());
+    for run in [&a, &b] {
+        assert_eq!(run["field_script"]["script_sha256"], json!(digest));
+        assert_eq!((&run["policy"], &run["policy_sha256"]), (&json!("field-script"), &json!(digest)));
+        assert_eq!(run["crash"], Value::Null);
+    }
+    // The comparison is worth something only if the guest notices the script.
+    script[230].0 ^= 1;
+    let other = lab.scripted("c", &script);
+    assert!(divergence(&a, &other).is_some_and(|field| field >= 230));
+    assert_ne!(a["final_state"], other["final_state"]);
+}
+
+#[test]
+fn row_n_reaches_the_guest_at_field_n() {
+    let lab = Lab::new("order");
+    let neutral = lab.scripted("neutral", &rows(120, &[]));
+    assert_eq!(neutral["trace"]["holds"], json!([]));
+    let lag: Vec<usize> = [60, 61, 90]
+        .into_iter()
+        .map(|field| {
+            let run = lab.scripted(&format!("at-{field}"), &rows(120, &[(field, (0x8000, 0, 0))]));
+            let hold = json!({"from": field, "to": field + 1, "buttons": 0x8000, "stick": [0, 0],
+                              "reason": "script", "reads": 1});
+            assert_eq!(run["trace"]["holds"], json!([hold]));
+            divergence(&neutral, &run).expect("the guest draws its input") - field
+        })
+        .collect();
+    assert!(lag[0] <= 2 && lag.iter().all(|&l| l == lag[0]), "{lag:?}");
+}
+
+#[test]
+fn a_generic_run_replayed_as_a_script_is_the_same_run() {
+    let lab = Lab::new("generic");
+    // The shipped policy, with its waits shortened to fit both phases into eight seconds.
+    let policy = include_str!("../policy/explore.toml")
+        .lines()
+        .map(|line| match line.split(' ').next() {
+            Some("first_input_s") => "first_input_s = 0.5",
+            Some("menu_until_s") => "menu_until_s = 3.0",
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(lab.at("policy.toml"), policy).unwrap();
+    let (code, generic, stderr) = lab.probe("generic", 480, &["--policy", &lab.at("policy.toml")]);
+    assert_eq!(code, 0, "{stderr}");
+    let mut generic = generic.unwrap();
+    for key in ["field_script", "final_state", "harness_failure"] {
+        assert!(generic.get(key).is_none(), "{key} in a generic record");
+    }
+
+    let mut script = rows(480, &[]);
+    for hold in generic["trace"]["holds"].as_array().unwrap() {
+        let int = |value: &Value| value.as_i64().unwrap();
+        for row in &mut script[int(&hold["from"]) as usize..(int(&hold["to"]) as usize).min(480)] {
+            *row = (int(&hold["buttons"]) as u16, int(&hold["stick"][0]) as i8, int(&hold["stick"][1]) as i8);
+        }
+    }
+    let mut scripted = lab.scripted("scripted", &script);
+    for run in [&mut generic, &mut scripted] {
+        let holds = run["trace"]["holds"].as_array_mut().unwrap();
+        assert!(holds.len() > 4, "{}", holds.len());
+        for hold in holds {
+            hold["reason"] = Value::Null;
+            // A hold still open at the end keeps the length the player planned for it.
+            hold["to"] = hold["to"].as_i64().unwrap().min(480).into();
+        }
+    }
+    assert_eq!(generic["trace"], scripted["trace"]);
+}
+
+#[test]
+fn muting_a_script_matches_it_up_to_the_mute_and_a_neutral_script_after() {
+    let lab = Lab::new("mute");
+    let script = rows(180, &[(30, (0x1000, 0, 0)), (150, (0x8000, 0, 0))]);
+    let driven = lab.scripted("driven", &script);
+    let table = lab.at("driven.json");
+    let muted = |out, seconds| {
+        let (code, record, stderr) = lab.probe(out, 180, &["--field-scripts", &table, "--mute-from-s", seconds]);
+        assert_eq!(code, 0, "{stderr}");
+        record.unwrap()
+    };
+    let control = muted("control", "0");
+    assert_eq!(divergence(&control, &lab.scripted("neutral", &rows(180, &[]))), None);
+    assert!(divergence(&control, &driven).is_some_and(|field| (30..=32).contains(&field)));
+    let probe = muted("probe", "2");
+    assert!(divergence(&probe, &driven).is_some_and(|field| (150..=152).contains(&field)));
+}
+
+#[test]
+fn a_refused_script_leaves_no_output_directory() {
+    let lab = Lab::new("refused");
+    let table = lab.table("t", &rows(60, &[]));
+    let mut rom = lab.rom.clone();
+    rom[0x3f] = 1;
+    std::fs::write(lab.at("rom.z64"), rom).unwrap();
+    let (code, record, stderr) = lab.probe("out", 60, &["--field-scripts", &table]);
+    assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
+    assert!(stderr.contains("field-scripts refused: the table has no script"), "{stderr}");
+    assert!(record.is_none() && !lab.dir.join("out").exists());
+}
+
+#[test]
+fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
+    let lab = Lab::with("skip", cartridge(Some(30)));
+    // Without a change to miss, the same pumps are fine.
+    assert_eq!(lab.scripted("held", &[(0x0100, 5, 5); 120])["vi_fields"], 120);
+
+    let changing: Vec<Row> = (0..120).map(|field| (field, 0, 0)).collect();
+    let table = lab.table("changing", &changing);
+    let (code, record, stderr) = lab.probe("changing", 120, &["--field-scripts", &table]);
+    assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
+    let record = record.expect("run.json");
+    let keys: Vec<&String> = record.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["crash", "field_script", "harness_failure", "rom_sha256", "schema"], "no trace to score");
+    assert_eq!(record["crash"], Value::Null);
+    assert!(record["harness_failure"].as_str().unwrap().contains("whose scripted pad differs"), "{record}");
+    assert_eq!(record["field_script"]["input_digest"], record["rom_sha256"]);
+}

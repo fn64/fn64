@@ -88,6 +88,16 @@ pub fn boot_with_program(
     )
     .unwrap_or_else(|error| panic!("{error}"));
     drop(raw);
+    boot_prepared(prepared, options, generated)
+}
+
+/// The boot after discovery. `options.log_tag` and `options.host_kernel` were
+/// discovery's to read and do nothing here.
+pub fn boot_prepared(
+    prepared: PreparedRom,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+) -> BootInfo {
     let tv_type = prepared.tv_type();
     let save_type = options
         .save_type

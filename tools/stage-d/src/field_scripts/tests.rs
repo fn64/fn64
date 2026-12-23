@@ -1,0 +1,257 @@
+use super::*;
+use serde_json::{json, Value};
+
+struct Files(PathBuf);
+
+impl Files {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fn64-stage-d-scripts-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const SCRIPT: &[u8] = b"[[0,0,0],[32768,20,-10],[32768,20,-10],[0,0,0],[4096,0,0]]";
+const ROWS: u64 = 5;
+
+fn image(tag: u8) -> Vec<u8> {
+    let mut rom = vec![tag; 0x1000];
+    rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    rom
+}
+
+/// A valid table for `image(1)` with one part of it replaced.
+fn table(script: &Path, change: impl FnOnce(&mut Value)) -> Value {
+    let mut doc = json!({"schema": SCHEMA, "scripts": {sha256_hex(&image(1)): {
+        "field_clock": "stage-d", "path": script, "sha256": sha256_hex(SCRIPT), "fields": ROWS,
+    }}});
+    change(&mut doc);
+    doc
+}
+
+fn entry(doc: &mut Value) -> &mut Value {
+    doc["scripts"].as_object_mut().unwrap().values_mut().next().unwrap()
+}
+
+struct Case {
+    files: Files,
+    script: PathBuf,
+    rom: PathBuf,
+}
+
+impl Case {
+    fn new(name: &str) -> Self {
+        let files = Files::new(name);
+        let (script, rom) = (files.write("script.json", SCRIPT), files.write("a.z64", &image(1)));
+        Self { files, script, rom }
+    }
+
+    fn bind_text(&self, table: &[u8], fields: u64, mute: Option<u64>) -> Result<(Binding, Player), Rejection> {
+        bind(&self.files.write("table.json", table), &self.rom, fields, mute)
+    }
+
+    fn bind(&self, change: impl FnOnce(&mut Value)) -> Result<(Binding, Player), Rejection> {
+        self.bind_text(table(&self.script, change).to_string().as_bytes(), ROWS, None)
+    }
+
+    fn refused(&self, change: impl FnOnce(&mut Value)) -> Rejection {
+        self.bind(change).err().expect("table accepted")
+    }
+}
+
+#[test]
+fn binding_names_the_table_the_script_and_the_game() {
+    let case = Case::new("binding");
+    let text = table(&case.script, |_| {}).to_string();
+    let (binding, _) = case.bind_text(text.as_bytes(), ROWS, None).unwrap();
+    let rom = sha256_hex(&image(1));
+    assert_eq!(
+        serde_json::to_value(&binding).unwrap(),
+        json!({"table_sha256": sha256_hex(text.as_bytes()), "script_sha256": sha256_hex(SCRIPT),
+               "input_digest": rom, "field_clock": "stage-d", "fields": ROWS})
+    );
+    assert!(binding.is_for(&rom) && !binding.is_for(&sha256_hex(&image(2))));
+    // The key is the normalized image, so byte order does not matter.
+    let swapped: Vec<u8> = image(1).as_chunks::<2>().0.iter().flat_map(|p| [p[1], p[0]]).collect();
+    std::fs::write(&case.rom, swapped).unwrap();
+    assert_eq!(case.bind_text(text.as_bytes(), ROWS, None).unwrap().0, binding);
+}
+
+#[test]
+fn another_game_is_refused() {
+    let case = Case::new("game");
+    std::fs::write(&case.rom, image(2)).unwrap();
+    assert_eq!(case.refused(|_| {}), Rejection::NoScript { rom: sha256_hex(&image(2)) });
+    std::fs::write(&case.rom, b"not a ROM").unwrap();
+    assert!(matches!(case.refused(|_| {}), Rejection::Rom(_)));
+}
+
+#[test]
+fn unknown_versions_clocks_and_fields_are_refused() {
+    let case = Case::new("version");
+    // A newer version is named as such even when it also brings new fields.
+    let newer = |doc: &mut Value| (doc["schema"], doc["extra"]) = ("fn64.field-scripts.v2".into(), 1.into());
+    assert_eq!(case.refused(newer), Rejection::UnknownSchema("fn64.field-scripts.v2".into()));
+    for clock in ["k10", "shell", "Stage-D", ""] {
+        let got = case.refused(|doc| entry(doc)["field_clock"] = clock.into());
+        assert_eq!(got, Rejection::FieldClock(clock.into()));
+    }
+    for (key, why) in [("field_clock", "missing field"), ("fields", "missing field"), ("extra", "unknown field")] {
+        let got = case.refused(|doc| {
+            let entry = entry(doc).as_object_mut().unwrap();
+            if entry.remove(key).is_none() {
+                entry.insert(key.into(), 1.into());
+            }
+        });
+        assert!(matches!(&got, Rejection::Malformed(e) if e.contains(why)), "{key}: {got:?}");
+    }
+    assert!(matches!(case.refused(|doc| doc["extra"] = 1.into()), Rejection::Malformed(_)));
+}
+
+#[test]
+fn malformed_entries_are_refused() {
+    let case = Case::new("entries");
+    for digest in ["A".repeat(64), "a".repeat(63), "g".repeat(64)] {
+        assert_eq!(case.refused(|doc| entry(doc)["sha256"] = json!(digest)), Rejection::Digest(digest.clone()));
+        let got = case.refused(|doc| {
+            let value = entry(doc).take();
+            doc["scripts"] = json!({ digest.clone(): value });
+        });
+        assert_eq!(got, Rejection::Digest(digest));
+    }
+    assert_eq!(case.refused(|doc| entry(doc)["path"] = "a.json".into()), Rejection::RelativePath("a.json".into()));
+    for fields in [0, MAX_FIELDS + 1] {
+        assert_eq!(case.refused(|doc| entry(doc)["fields"] = fields.into()), Rejection::Length(fields));
+    }
+    for fields in [json!(-1), json!(5.0), json!("5")] {
+        assert!(matches!(case.refused(|doc| entry(doc)["fields"] = fields.clone()), Rejection::Malformed(_)));
+    }
+    let array = case.refused(|doc| *entry(doc) = json!(["stage-d", "/a", "a".repeat(64), 5]));
+    assert!(matches!(array, Rejection::Malformed(_)));
+}
+
+#[test]
+fn a_game_listed_twice_is_refused() {
+    let case = Case::new("twice");
+    let text = table(&case.script, |_| {}).to_string();
+    let row = serde_json::to_string(&table(&case.script, |_| {})["scripts"]).unwrap();
+    let row = &row[1..row.len() - 1];
+    let twice = text.replacen(row, &format!("{row},{row}"), 1);
+    let got = case.bind_text(twice.as_bytes(), ROWS, None).err().unwrap();
+    assert!(matches!(&got, Rejection::Malformed(e) if e.contains("repeated ROM")), "{got:?}");
+}
+
+/// Each script goes with its true digest and row count, so only its values can be at fault.
+#[test]
+fn out_of_range_and_malformed_rows_are_refused() {
+    let case = Case::new("rows");
+    let bind = |script: &str| {
+        std::fs::write(&case.script, script).unwrap();
+        let doc = table(&case.script, |doc| {
+            (entry(doc)["sha256"], entry(doc)["fields"]) = (sha256_hex(script.as_bytes()).into(), 1.into());
+        });
+        case.bind_text(doc.to_string().as_bytes(), 1, None)
+    };
+    bind("[[65535,-128,127]]").unwrap();
+    for bad in [
+        "[[65536,0,0]]", "[[-1,0,0]]", "[[0,-129,0]]", "[[0,0,128]]", "[[0,0]]", "[[0,0,0,0]]", "[[0.5,0,0]]",
+        "[[0,0,0]] x", "[]", "{}", "",
+    ] {
+        let got = bind(bad).err().unwrap_or_else(|| panic!("{bad} accepted"));
+        assert!(matches!(&got, Rejection::Malformed(e) if e.starts_with("script: ")), "{bad}: {got:?}");
+    }
+}
+
+#[test]
+fn a_changed_script_is_refused() {
+    let case = Case::new("changed");
+    let changed = String::from_utf8(SCRIPT.to_vec()).unwrap().replace("4096", "4097");
+    std::fs::write(&case.script, &changed).unwrap();
+    assert_eq!(case.refused(|_| {}), Rejection::ScriptDigest { found: sha256_hex(changed.as_bytes()) });
+}
+
+#[test]
+fn the_driven_run_uses_every_row_and_muted_runs_the_opening_ones() {
+    let case = Case::new("length");
+    assert_eq!(
+        case.refused(|doc| entry(doc)["fields"] = 6.into()),
+        Rejection::RowCount { declared: 6, found: ROWS }
+    );
+    let text = table(&case.script, |_| {}).to_string();
+    let run = |fields, mute| case.bind_text(text.as_bytes(), fields, mute).err();
+    for fields in [ROWS - 1, ROWS + 1] {
+        assert_eq!(run(fields, None), Some(Rejection::RunLength { run: fields, script: ROWS }));
+    }
+    assert_eq!(run(ROWS - 1, Some(0)), None);
+    assert_eq!(run(ROWS, Some(0)), None);
+    assert_eq!(run(ROWS + 1, Some(0)), Some(Rejection::RunLength { run: ROWS + 1, script: ROWS }));
+}
+
+#[test]
+fn oversized_and_irregular_files_are_refused_before_they_are_read() {
+    let case = Case::new("size");
+    let huge = case.files.write("huge.json", b"");
+    std::fs::File::options().write(true).open(&huge).unwrap().set_len(1 << 40).unwrap();
+    assert_eq!(bind(&huge, &case.rom, ROWS, None).err(), Some(Rejection::TooLarge(huge.clone())));
+    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(huge)), Rejection::TooLarge(huge.clone()));
+    let dir = case.files.0.clone();
+    assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(dir)), Rejection::NotAFile(dir.clone()));
+    let absent = dir.join("absent.json");
+    assert!(matches!(case.refused(|doc| entry(doc)["path"] = json!(absent)), Rejection::Unreadable(_)));
+    struct Untouchable;
+    impl std::io::Read for Untouchable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("read before its size was checked")
+        }
+    }
+    assert_eq!(read_at_most(Untouchable, MAX_FILE_BYTES + 1).unwrap(), None);
+    assert_eq!(read_at_most(std::io::repeat(b' '), 1).unwrap(), None, "a file that grew after the check");
+    // The limit itself is allowed, and the longest script fits under it.
+    let edge = case.files.write("edge", &vec![b' '; MAX_FILE_BYTES as usize]);
+    assert_eq!(read_bounded(&edge).unwrap().len() as u64, MAX_FILE_BYTES);
+    assert!("[65535,-128,-128],".len() as u64 * MAX_FIELDS < MAX_FILE_BYTES);
+}
+
+/// The form has no field numbers to be out of order: a row's place is its field.
+#[test]
+fn row_n_plays_at_field_n_and_equal_rows_are_one_hold() {
+    let (_, mut player) = Case::new("order").bind(|_| {}).unwrap();
+    let pad = |buttons, stick_x, stick_y| PadState { buttons, stick_x, stick_y };
+    let rows = [pad(0, 0, 0), pad(32768, 20, -10), pad(32768, 20, -10), pad(0, 0, 0), pad(4096, 0, 0)];
+    let mut holds = Vec::new();
+    for (field, row) in rows.iter().enumerate() {
+        let (played, hold) = player.pad_for(field as u64);
+        assert_eq!(played, *row, "field {field}");
+        holds.extend(hold);
+    }
+    let hold = |from_field, to_field, pad| Hold { from_field, to_field, pad, reason: Reason::Script };
+    assert_eq!(holds, [hold(1, 3, rows[1]), hold(4, 5, rows[4])]);
+}
+
+#[test]
+fn a_pump_may_cover_several_fields_only_while_the_delivered_pad_stays_the_same() {
+    let case = Case::new("skip");
+    let text = table(&case.script, |_| {}).to_string();
+    let player = |mute| case.bind_text(text.as_bytes(), ROWS, mute).unwrap().1;
+    let skipped = |field, skipped| Some(SkippedInput { field, skipped });
+    let driven = player(None);
+    assert_eq!(driven.skipped_input(0, 1), None);
+    assert_eq!(driven.skipped_input(1, 2), None, "rows 1 and 2 are equal");
+    assert_eq!(driven.skipped_input(0, 2), skipped(0, 1));
+    assert_eq!(driven.skipped_input(1, 4), skipped(1, 3), "a neutral row counts");
+    assert_eq!(player(Some(0)).skipped_input(0, 5), None, "the guest gets a neutral pad throughout");
+    assert_eq!(player(Some(2)).skipped_input(1, 2), skipped(1, 2), "the mute itself was skipped");
+}

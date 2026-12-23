@@ -129,7 +129,7 @@ impl TryFrom<String> for Device {
 
 /// `T` from a JSON object only. A derived struct also reads a bare array of its fields, which
 /// `save_manifest.py` refuses.
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -328,7 +328,7 @@ fn neutral_save_type(rom: &NormalizedRom) -> Option<SaveType> {
     Some(fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty()).save_type())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 

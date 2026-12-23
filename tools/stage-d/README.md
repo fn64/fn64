@@ -26,6 +26,8 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
   in one thing, and reports the difference per cohort (see "Paired replays").
 - `save_manifest.py` writes and checks the `--save-manifest` document (see
   "Declared save hardware").
+- `src/field_scripts.rs` binds and plays a fixed input script, and
+  `field_scripts.py` checks its table (see "Fixed input scripts").
 
 ## Run
 
@@ -203,6 +205,42 @@ only that manifest. Results go to `hardware-verdicts.json` and
 `hardware-summary.json`, and `scoreboard` refuses the directory, so declared
 hardware never enters the neutral score. A refused cartridge has the blocker
 `save_manifest_rejected`.
+
+## Fixed input scripts (`--field-scripts`)
+
+Plays exactly the given pad at exactly the given fields instead of the generic
+player. Off by default, and without it every output is unchanged. What a
+scripted result means is in `docs/STAGE-D.md`.
+
+    python3 tools/stage-d/stage_d.py --out PRIVATE/scripted run --field-scripts PRIVATE/table.json
+
+A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
+`[buttons, stick_x, stick_y]` row per field. The table says which ROM plays it:
+
+    {"schema": "fn64.field-scripts.v1", "scripts": {
+      "<sha256 of the normalized ROM>": {
+        "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800
+    }}}
+
+`fields` is the row count and must equal the driven run (`driven_s` times 60).
+`stage-d` is the only field clock. A script recorded by K10 or the shell counts
+fields differently and must be converted first.
+
+Refused: an unknown version, clock or field, a repeated or missing ROM, a
+relative path, a digest or row count that does not match, a value outside its
+type, a table or script over 1 MiB, and more than 36,000 fields. The probe checks
+all of it before it creates the output directory, and parses the same bytes it
+digests. `stage_d.py` checks everything but the rows before the first capture.
+
+The probe exits 8 when it did not play its script. `stage_d.py` records that, and
+a probe too old to know the option (exit 101), as `harness_failure`, never as a
+result for the game.
+
+`--field-scripts` takes no `--policy`, `--save-manifest`, `--save-dir` or
+`--save-chips`. `run` needs an `--out` of its own. It copies the table there as
+`field-scripts.json`, and from then on that directory accepts only that table.
+Script files are not copied; an edited one fails its digest. Analysis needs the
+ROM files, to check each record against the table.
 
 ## Paired replays (`paired.py`)
 
@@ -400,6 +438,10 @@ a lead:
 
     cargo test --release --manifest-path tools/stage-d/Cargo.toml
     python3 -m unittest discover -s tools/stage-d -p 'test_*.py'
+
+The `synthetic::` tests run the whole probe on a made-up cartridge that reads
+the controller and draws what it read. They need a wgpu adapter. The ignored
+`synthetic_child` is the process they start.
 
 ## Portability
 

@@ -1,0 +1,82 @@
+"""The `--field-scripts` table: which fixed input script each ROM plays.
+
+`src/field_scripts.rs` decides what a run plays and reads the rows. This module makes the same
+checks on the table, so a bad one fails before anything is captured, and says what each record
+must then carry. Tables and scripts for real games are private; keep them out of git.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+SCHEMA = "fn64.field-scripts.v1"
+FIELD_CLOCK = "stage-d"
+MAX_FILE_BYTES = 1 << 20
+MAX_FIELDS = 36_000
+ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields"}
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+class TableError(ValueError):
+    """A refused table, script or ROM."""
+
+
+def need(ok: bool, what: str) -> None:
+    if not ok:
+        raise TableError(what)
+
+
+def read_bounded(path: Path) -> bytes:
+    """The size is checked before the file is read."""
+    need(path.is_file(), f"{path} is not a regular file")
+    need(path.stat().st_size <= MAX_FILE_BYTES, f"{path} is over {MAX_FILE_BYTES} bytes")
+    with path.open("rb") as f:
+        data = f.read(MAX_FILE_BYTES + 1)
+    need(len(data) <= MAX_FILE_BYTES, f"{path} is over {MAX_FILE_BYTES} bytes")
+    return data
+
+
+def unique(pairs):
+    need(len({k for k, _ in pairs}) == len(pairs), "repeated key")
+    return dict(pairs)
+
+
+class Table:
+    def __init__(self, data: bytes):
+        need(len(data) <= MAX_FILE_BYTES, f"over {MAX_FILE_BYTES} bytes")
+        try:
+            # json.loads would guess UTF-16 and UTF-32 and skip a BOM if given bytes; the probe does not.
+            doc = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        except (ValueError, RecursionError) as e:
+            raise TableError(str(e)) from None
+        need(isinstance(doc, dict) and doc.get("schema") == SCHEMA, f"schema is not {SCHEMA}")
+        need(set(doc) == {"schema", "scripts"} and isinstance(doc["scripts"], dict), "unknown or missing field")
+        for rom, entry in doc["scripts"].items():
+            need(HEX64.fullmatch(rom) is not None, "a key is not a lowercase SHA-256")
+            key = rom[:12]
+            need(isinstance(entry, dict) and set(entry) == ENTRY_FIELDS, f"{key}: unknown or missing field")
+            need(entry["field_clock"] == FIELD_CLOCK, f"{key}: field_clock is not {FIELD_CLOCK}")
+            need(isinstance(entry["path"], str) and Path(entry["path"]).is_absolute(), f"{key}: path is not absolute")
+            need(isinstance(entry["sha256"], str) and HEX64.fullmatch(entry["sha256"]) is not None,
+                 f"{key}: sha256 is not a lowercase SHA-256")
+            need(type(entry["fields"]) is int and 1 <= entry["fields"] <= MAX_FIELDS, f"{key}: fields")
+        self.digest = hashlib.sha256(data).hexdigest()
+        self.scripts: dict[str, dict] = doc["scripts"]
+
+    def expect(self, rom: str, driven_fields: int) -> dict:
+        """The `field_script` every record of the ROM with this normalized digest must carry."""
+        entry = self.scripts.get(rom)
+        need(entry is not None, f"no script for ROM {rom[:12]}")
+        need(entry["fields"] == driven_fields,
+             f"{rom[:12]}: a script of {entry['fields']} fields, but the driven run has {driven_fields}")
+        return {"table_sha256": self.digest, "script_sha256": entry["sha256"], "input_digest": rom,
+                "field_clock": FIELD_CLOCK, "fields": entry["fields"]}
+
+    def check_script(self, rom: str) -> None:
+        """The script file is the one the table names. The probe checks this again on what it plays."""
+        entry = self.scripts[rom]
+        found = hashlib.sha256(read_bounded(Path(entry["path"]))).hexdigest()
+        need(found == entry["sha256"], f"{rom[:12]}: the script's SHA-256 is {found}, not the table's")

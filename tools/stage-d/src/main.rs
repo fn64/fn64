@@ -17,9 +17,12 @@ mod boot;
 mod capture;
 mod accessory;
 mod driver;
+mod field_scripts;
 mod rcp_trace;
 mod save_manifest;
 mod saves;
+#[cfg(test)]
+mod synthetic;
 
 use fn64_boot_harness::save_file;
 use driver::{Driver, FieldObservation, PadState, Policy, Reason};
@@ -77,7 +80,10 @@ struct Args {
     rom: PathBuf,
     out_dir: PathBuf,
     fields: u64,
-    policy: PathBuf,
+    /// The generic player's policy; `None` exactly when `field_scripts` is given.
+    policy: Option<PathBuf>,
+    /// Play the fixed script this table binds to the ROM instead of the generic player.
+    field_scripts: Option<PathBuf>,
     mute_from: Option<u64>,
     save_type: Option<fn64_runtime::SaveType>,
     /// Declared cartridge hardware; excludes `save_type`.
@@ -97,7 +103,7 @@ struct Args {
     save_chips: Option<PathBuf>,
 }
 
-const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> --policy <policy.toml> \
+const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> (--policy <policy.toml> | --field-scripts <table.json>) \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
 [--save-dir <dir> [--controller-pak] | --save-chips <table.json>]";
@@ -106,6 +112,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut rom = None;
     let mut out_dir = None;
     let mut policy = None;
+    let mut field_scripts = None;
     let mut seconds = 180.0f64;
     let mut mute_from_s: Option<f64> = None;
     let mut save_type = None;
@@ -128,6 +135,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--rom" => rom = Some(PathBuf::from(value("--rom"))),
             "--out-dir" => out_dir = Some(PathBuf::from(value("--out-dir"))),
             "--policy" => policy = Some(PathBuf::from(value("--policy"))),
+            "--field-scripts" => {
+                let path = PathBuf::from(value("--field-scripts"));
+                assert!(field_scripts.replace(path).is_none(), "--field-scripts given twice");
+            }
             "--seconds" => seconds = value("--seconds").parse().expect("--seconds number"),
             "--mute-from-s" => mute_from_s = Some(value("--mute-from-s").parse().expect("--mute-from-s number")),
             "--timeout-secs" => timeout_secs = value("--timeout-secs").parse().expect("--timeout-secs integer"),
@@ -189,10 +200,20 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     );
     assert!(save_chips.is_none() || save_dir.is_none(), "--save-chips requires fresh in-memory saves");
     assert!(!controller_pak || save_dir.is_some(), "--controller-pak needs --save-dir");
+    if field_scripts.is_some() {
+        assert!(policy.is_none(), "--field-scripts replaces the generic player; do not give --policy");
+        assert!(
+            save_dir.is_none() && save_chips.is_none() && save_manifest.is_none(),
+            "--field-scripts takes no --save-dir, --save-chips or --save-manifest"
+        );
+    } else {
+        assert!(policy.is_some(), "{USAGE}");
+    }
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
         out_dir: out_dir.unwrap_or_else(|| panic!("{USAGE}")),
-        policy: policy.unwrap_or_else(|| panic!("{USAGE}")),
+        policy,
+        field_scripts,
         fields: to_fields(seconds),
         mute_from: mute_from_s.map(to_fields),
         save_type,
@@ -340,8 +361,27 @@ struct Run {
     save: Option<SaveState>,
     save_binding: Option<save_manifest::SaveBinding>,
     accessory: Option<accessory::Binding>,
+    field_script: Option<field_scripts::Binding>,
+    final_state: Option<FinalState>,
     /// `--audio-stages`: one cumulative row per completed 60-field bucket.
     audio_stages: Option<Vec<Vec<u64>>>,
+}
+
+/// What a scripted run left behind, so two replays can be compared past the last frame.
+#[derive(Serialize)]
+struct FinalState {
+    sim_time: u64,
+    rdram_sha256: String,
+}
+
+impl FinalState {
+    /// Reads only; call between pumps.
+    fn read() -> Self {
+        let mut rdram = Vec::new();
+        fn64_abi::with_registered_physical_rdram_read(|live| live.copy_storage_range(0, live.len(), &mut rdram))
+            .expect("the ABI owns guest RDRAM after boot");
+        Self { sim_time: fn64_abi::sim_time(), rdram_sha256: save_manifest::sha256_hex(&rdram) }
+    }
 }
 
 #[derive(Serialize)]
@@ -374,6 +414,11 @@ struct Record<'a> {
     save_binding: &'a Option<save_manifest::SaveBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accessory: &'a Option<accessory::Binding>,
+    /// With `--field-scripts` only, like `final_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field_script: &'a Option<field_scripts::Binding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_state: &'a Option<FinalState>,
     trace: &'a Trace,
 }
 
@@ -404,6 +449,8 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         save: run.save.as_ref().map(|s| s.record(crash.is_some())),
         save_binding: &run.save_binding,
         accessory: &run.accessory,
+        field_script: &run.field_script,
+        final_state: &run.final_state,
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
@@ -647,8 +694,67 @@ fn census_sample() -> Option<serde_json::Value> {
     ))
 }
 
+/// Who holds the pad.
+enum Input {
+    Explore(Box<Driver>),
+    Script(field_scripts::Player),
+}
+
+impl Input {
+    fn pad_for(&mut self, field: u64) -> (PadState, Option<driver::Hold>) {
+        match self {
+            Self::Explore(driver) => driver.pad_for(field),
+            Self::Script(player) => player.pad_for(field),
+        }
+    }
+
+    fn observe(&mut self, field: u64, observation: FieldObservation) {
+        if let Self::Explore(driver) = self {
+            driver.observe(field, observation);
+        }
+    }
+}
+
+/// End a scripted run that did not play its script. The record has no trace, so nothing can
+/// score it, and no crash, so nothing can count it against the game.
+fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) -> ! {
+    // The panic hook writes the same file; whoever claims this first is the only writer.
+    if CRASH_OWNER.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    eprintln!("[stage-d] harness failure: {failure}");
+    let record = with_run(|run| {
+        serde_json::json!({
+            "schema": SCHEMA,
+            "rom_sha256": run.rom_sha256,
+            "crash": null,
+            "harness_failure": failure.to_string(),
+            "field_script": run.field_script,
+        })
+    });
+    let tmp = args.out_dir.join("run.json.tmp");
+    let wrote = std::fs::write(&tmp, record.to_string())
+        .and_then(|()| std::fs::rename(tmp, args.out_dir.join("run.json")));
+    // Not a panic: its hook would park this thread. `stage_d.py` makes the record from this line.
+    if let Err(e) = wrote {
+        eprintln!("[stage-d] harness failure: {failure}; run.json write failed: {e}");
+    }
+    std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
+}
+
 fn main() {
-    let args = parse_args(std::env::args().skip(1));
+    run(parse_args(std::env::args().skip(1)), |args, options| boot::boot_with(&args.rom, options));
+}
+
+fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo) {
+    let script = args.field_scripts.as_deref().map(|table| {
+        field_scripts::bind(table, &args.rom, args.fields, args.mute_from).unwrap_or_else(|rejection| {
+            eprintln!("[stage-d] field-scripts refused: {rejection}");
+            std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
+        })
+    });
     let bound = args.save_manifest.as_deref().map(|manifest| {
         save_manifest::bind(manifest, &args.rom, args.save_dir.as_deref()).unwrap_or_else(|rejection| {
             eprintln!("[stage-d] save-manifest rejected: {rejection}");
@@ -660,13 +766,22 @@ fn main() {
         None => (None, args.save_type),
     };
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
-    let policy_text = std::fs::read_to_string(&args.policy).expect("read policy");
-    let policy = Policy::parse(&policy_text).unwrap_or_else(|e| panic!("{e}"));
+    let policy = args.policy.as_ref().map(|path| {
+        let text = std::fs::read_to_string(path).expect("read policy");
+        Policy::parse(&text).unwrap_or_else(|e| panic!("{e}"))
+    });
     let chips = args.save_chips.as_ref().map(|path| {
         accessory::Table::parse(&std::fs::read(path).expect("read --save-chips"))
             .expect("invalid --save-chips")
     });
-    POLICY_ID.set((policy.name.clone(), policy.sha256_hex.clone())).expect("policy id once");
+    // A scripted run names its script here, so nothing pinned to a policy accepts its record.
+    let policy_id = match (&policy, &script) {
+        (Some(policy), None) => (policy.name.clone(), policy.sha256_hex.clone()),
+        (None, Some((binding, _))) => ("field-script".to_string(), binding.script_sha256().to_string()),
+        _ => unreachable!("parse_args admits exactly one input source"),
+    };
+    POLICY_ID.set(policy_id).expect("policy id once");
+    let (field_script, player) = script.unzip();
     *RUN.lock().unwrap() = Some(Run {
         started: Instant::now(),
         cart_id: None,
@@ -680,6 +795,8 @@ fn main() {
         save: None,
         save_binding: save_binding.clone(),
         accessory: None,
+        field_script: field_script.clone(),
+        final_state: None,
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
@@ -707,8 +824,8 @@ fn main() {
             Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
         }) as boot::SaveOpener
     });
-    let info = boot::boot_with(
-        &args.rom,
+    let info = boot(
+        &args,
         boot::BootOptions {
             save_type,
             audio: Some(audio.backend()),
@@ -720,15 +837,22 @@ fn main() {
             diag_ipl3_stage2: false,
         },
     );
+    if let Some(binding) = &save_binding {
+        binding.assert_booted(&info.rom_sha256_hex, &info.save_type);
+    }
+    if let Some(binding) = &field_script {
+        if !binding.is_for(&info.rom_sha256_hex) {
+            eprintln!("[stage-d] field-scripts refused: the ROM changed after its script was bound");
+            std::process::exit(field_scripts::HARNESS_FAILURE_EXIT);
+        }
+    }
+    // Created only for an accepted boot, so a refused one can be retried in the same directory.
     if args.rcp_trace.is_some() {
         let kernel = fn64_abi::executor_control_evidence_snapshot().kernel_authority;
         rcp_trace::open(&args.out_dir, kernel).expect("open private RCP trace");
     }
-    if let Some(binding) = &save_binding {
-        binding.assert_booted(&info.rom_sha256_hex, &info.save_type);
-    }
     if let Some(table) = chips {
-        let binding = table.bind(&info.rom_sha256_hex, &policy);
+        let binding = table.bind(&info.rom_sha256_hex, policy.as_ref().expect("checked in parse_args"));
         if binding.controller_pak {
             fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
         }
@@ -801,7 +925,10 @@ fn main() {
     let deadline = args.timeout_secs as f64;
     with_run(|run| run.cap_kind = budget.kind());
     let mut drain = fn64_boot_harness::GuestDrain::default();
-    let mut driver = Driver::new(policy);
+    let mut input = match (policy, player) {
+        (_, Some(player)) => Input::Script(player),
+        (policy, None) => Input::Explore(Box::new(Driver::new(policy.expect("checked in parse_args")))),
+    };
     let mut latest = Latest::default();
     let mut field = 0u64;
     let mut current_hold: Option<usize> = None;
@@ -814,7 +941,7 @@ fn main() {
         if let Some(window) = &args.rcp_trace {
             window.begin(field);
         }
-        let (decided, started) = driver.pad_for(field);
+        let (decided, started) = input.pad_for(field);
         let muted = args.mute_from.is_some_and(|m| field >= m);
         let pad = if muted { PadState::NEUTRAL } else { decided };
         pad_cell.set(pad);
@@ -898,6 +1025,11 @@ fn main() {
             .saturating_sub(start_vi)
             .max(1)
             .min(args.fields - field);
+        if let Input::Script(player) = &input {
+            if let Some(skipped) = player.skipped_input(field, delta) {
+                stop_for_harness_failure(&args, &skipped);
+            }
+        }
         let field_reads = reads.get();
         let changed = latest.drain();
         let (gfx_tasks, _) = fn64_abi::task_counts();
@@ -946,7 +1078,7 @@ fn main() {
             }
         });
         for k in 0..delta {
-            driver.observe(
+            input.observe(
                 field + k,
                 FieldObservation {
                     polled: k == 0 && field_reads > 0,
@@ -991,6 +1123,13 @@ fn main() {
             eprintln!("[stage-d] field {field} emulation {:.1}s", budget.used_secs());
         }
     }
+
+    // A timeout stops at a host-dependent instant, which two replays would not share.
+    with_run(|run| {
+        if run.field_script.is_some() && !run.timed_out {
+            run.final_state = Some(FinalState::read());
+        }
+    });
 
     // The shell's exit path (`fn64-shell` seal): settle Flash and persist only when the guest is intact.
     let flush_failed = args.save_dir.is_some() && {
@@ -1075,6 +1214,25 @@ mod tests {
     }
 
     #[test]
+    fn a_script_replaces_the_policy_and_takes_no_other_setup() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = ["--rom", "r", "--out-dir", "o"].iter().chain(args).map(|s| s.to_string()).collect();
+            std::panic::catch_unwind(|| parse_args(args)).ok()
+        };
+        let script = ["--field-scripts", "t"];
+        let args = parse(&script).unwrap();
+        assert_eq!((args.policy, args.field_scripts), (None, Some(PathBuf::from("t"))));
+        assert!(parse(&["--policy", "p"]).unwrap().field_scripts.is_none());
+        assert!(parse(&[]).is_none(), "one of the two is required");
+        for extra in [
+            ["--policy", "p"], ["--field-scripts", "t"], ["--save-dir", "d"], ["--save-chips", "c"],
+            ["--save-manifest", "m"],
+        ] {
+            assert!(parse(&[script, extra].concat()).is_none(), "{extra:?}");
+        }
+    }
+
+    #[test]
     fn save_manifest_is_off_by_default_and_given_at_most_once() {
         assert!(parsed(&[]).unwrap().save_manifest.is_none());
         assert_eq!(parsed(&["--save-manifest", "m"]).unwrap().save_manifest, Some(PathBuf::from("m")));
@@ -1113,6 +1271,8 @@ mod tests {
             save: None,
             save_binding: None,
             accessory: None,
+            field_script: None,
+            final_state: None,
             audio_stages: None,
         };
         let id = ("policy".to_string(), "sha".to_string());
