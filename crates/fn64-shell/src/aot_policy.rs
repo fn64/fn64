@@ -57,6 +57,8 @@ pub fn reason_to_build(source: Source, standing: &Standing) -> Option<Reason> {
 pub enum Play {
     #[default]
     Nothing,
+    /// The game this process ran has closed; its own build may finish.
+    Closed,
     Solo,
     /// A room's match: one late machine stalls everyone in it.
     Match,
@@ -66,7 +68,7 @@ pub enum Play {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BesideGame {
-    /// Wait, stopping any that already run.
+    /// Wait, putting back any that already run.
     #[default]
     Hold,
     /// Run one at a time under the system's background policy.
@@ -86,7 +88,7 @@ pub struct Rules {
 pub fn automatic_may_run(rules: Rules, play: Play) -> bool {
     rules.automatic
         && match play {
-            Play::Nothing => true,
+            Play::Nothing | Play::Closed => true,
             Play::Solo => rules.beside_game == BesideGame::Background,
             Play::Match => false,
         }
@@ -112,20 +114,20 @@ pub struct Job<K> {
 pub struct Build<K> {
     pub job: Job<K>,
     pub pace: Pace,
-    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step<K> {
     Start(K, Pace),
-    Pause(K),
-    Resume(K),
+    /// Kill its build and let it wait again. Finished shards are kept.
+    PutBack(K),
     /// Forget a waiting job, or kill its build.
     Cancel(K),
 }
 
 /// The changes that bring `waiting` and `running` in line with the rules.
-/// Applying them and asking again yields nothing.
+/// Applying them and asking again until nothing is left takes two rounds: a
+/// build too fast for a game is put back before it starts again slowly.
 pub fn decide<K: Clone>(
     rules: Rules,
     play: Play,
@@ -152,7 +154,7 @@ pub fn decide<K: Clone>(
     });
     let (mut free, pace) = match play {
         Play::Nothing => (rules.workers, Pace::Full),
-        Play::Solo => (1, Pace::Background),
+        Play::Closed | Play::Solo => (1, Pace::Background),
         Play::Match => (0, Pace::Background),
     };
     let mut steps = Vec::new();
@@ -169,12 +171,7 @@ pub fn decide<K: Clone>(
         free -= usize::from(runs);
         match item {
             Item::Waiting(_) if runs => steps.push(Step::Start(job.key.clone(), pace)),
-            Item::Running(build) if runs && build.paused => {
-                steps.push(Step::Resume(job.key.clone()));
-            }
-            Item::Running(build) if !runs && !build.paused => {
-                steps.push(Step::Pause(job.key.clone()));
-            }
+            Item::Running(_) if !runs => steps.push(Step::PutBack(job.key.clone())),
             _ => {}
         }
     }
@@ -201,11 +198,7 @@ mod tests {
     }
 
     fn build(job: Job<&'static str>, pace: Pace) -> Build<&'static str> {
-        Build {
-            job,
-            pace,
-            paused: false,
-        }
+        Build { job, pace }
     }
 
     #[test]
@@ -260,46 +253,29 @@ mod tests {
                 from_ref(&asked),
                 &[old.clone(), new.clone()]
             ),
-            [Step::Start("asked", Pace::Full), Step::Pause("new")]
-        );
-        let paused = Build {
-            paused: true,
-            ..new
-        };
-        assert_eq!(
-            decide(RULES, Play::Nothing, &[], &[old.clone(), paused.clone()]),
-            [Step::Resume("new")],
-            "and gives it back"
+            [Step::Start("asked", Pace::Full), Step::PutBack("new")]
         );
         let arrival = job("arrival", Reason::Played, 0);
         assert_eq!(
-            decide(RULES, Play::Nothing, &[arrival], &[old, paused]),
-            [Step::Resume("new")],
+            decide(RULES, Play::Nothing, &[arrival], &[old, new]),
+            [],
             "started work is finished before new work"
         );
     }
 
     #[test]
-    fn held_automatic_builds_stop_and_wait_while_a_game_runs() {
+    fn held_automatic_builds_wait_while_a_game_runs() {
         let running = build(job("running", Reason::Played, 0), Pace::Full);
         let waiting = job("waiting", Reason::Added, 1);
         assert_eq!(
             decide(RULES, Play::Solo, from_ref(&waiting), from_ref(&running)),
-            [Step::Pause("running")]
+            [Step::PutBack("running")]
         );
         let background = build(running.job.clone(), Pace::Background);
         assert_eq!(
             decide(RULES, Play::Solo, from_ref(&waiting), &[background]),
-            [Step::Pause("running")],
+            [Step::PutBack("running")],
             "a slow build is held too"
-        );
-        let paused = Build {
-            paused: true,
-            ..running
-        };
-        assert_eq!(
-            decide(RULES, Play::Nothing, &[waiting], &[paused]),
-            [Step::Resume("running"), Step::Start("waiting", Pace::Full)]
         );
     }
 
@@ -313,10 +289,10 @@ mod tests {
         assert_eq!(
             decide(BESIDE, Play::Solo, &waiting, &[full]),
             [
-                Step::Pause("full"),
+                Step::PutBack("full"),
                 Step::Start("current game", Pace::Background)
             ],
-            "a build started at full pace cannot be slowed, so it stops"
+            "a build started at full pace cannot be slowed, so it starts over"
         );
         let running = build(waiting[0].clone(), Pace::Background);
         assert_eq!(decide(BESIDE, Play::Solo, &waiting[1..], &[running]), []);
@@ -350,7 +326,7 @@ mod tests {
             let waiting = [job("c", Reason::Requested, 1)];
             assert_eq!(
                 decide(rules, Play::Match, &waiting, &running),
-                [Step::Pause("a"), Step::Pause("b")]
+                [Step::PutBack("a"), Step::PutBack("b")]
             );
         }
     }
@@ -361,23 +337,18 @@ mod tests {
             automatic: false,
             ..BESIDE
         };
-        for play in [Play::Nothing, Play::Solo, Play::Match] {
-            let asked = Build {
-                paused: play == Play::Match,
-                ..build(job("asked", Reason::Requested, 0), Pace::Background)
-            };
-            let running = [
-                asked,
-                build(job("running", Reason::Played, 0), Pace::Background),
-                Build {
-                    paused: true,
-                    ..build(job("paused", Reason::Played, 1), Pace::Full)
-                },
+        for play in [Play::Nothing, Play::Closed, Play::Solo, Play::Match] {
+            let running = [build(job("running", Reason::Played, 0), Pace::Background)];
+            let waiting = [
+                job("asked", Reason::Requested, 0),
+                job("waiting", Reason::EngineChanged, 2),
             ];
-            let waiting = [job("waiting", Reason::EngineChanged, 2)];
-            assert_eq!(
-                decide(off, play, &waiting, &running),
-                ["running", "paused", "waiting"].map(Step::Cancel),
+            let steps = decide(off, play, &waiting, &running);
+            let cancelled = steps
+                .iter()
+                .filter(|step| !matches!(step, Step::Start("asked", _)));
+            assert!(
+                cancelled.eq(&["running", "waiting"].map(Step::Cancel)),
                 "{play:?}"
             );
         }
@@ -385,9 +356,9 @@ mod tests {
 
     /// Every small situation, so no combination makes the manager flap.
     #[test]
-    fn a_decision_once_carried_out_needs_nothing_more() {
+    fn decisions_settle_within_two_rounds() {
         let reasons = [Reason::Requested, Reason::Played];
-        for case in 0..(1u32 << 11) {
+        for case in 0..(1u32 << 9) {
             let bit = |at: u32| case >> at & 1 == 1;
             let rules = Rules {
                 automatic: bit(0),
@@ -405,32 +376,30 @@ mod tests {
                 .map(|n| Build {
                     job: Job {
                         key: 10 + n,
-                        reason: reasons[usize::from(bit(5 + 3 * u32::from(n)))],
+                        reason: reasons[usize::from(bit(5 + 2 * u32::from(n)))],
                         order: u64::from(n),
                     },
-                    pace: [Pace::Full, Pace::Background][usize::from(bit(6 + 3 * u32::from(n)))],
-                    paused: bit(7 + 3 * u32::from(n)),
+                    pace: [Pace::Full, Pace::Background][usize::from(bit(6 + 2 * u32::from(n)))],
                 })
                 .collect();
-            for play in [Play::Nothing, Play::Solo, Play::Match] {
-                for step in decide(rules, play, &waiting, &running) {
-                    match step {
-                        Step::Start(key, pace) => {
-                            let at = waiting.iter().position(|job| job.key == key).unwrap();
-                            running.push(Build {
-                                job: waiting.remove(at),
-                                pace,
-                                paused: false,
-                            });
-                        }
-                        Step::Pause(key) | Step::Resume(key) => {
-                            let build = running.iter_mut().find(|build| build.job.key == key);
-                            let build = build.unwrap();
-                            build.paused = !build.paused;
-                        }
-                        Step::Cancel(key) => {
-                            waiting.retain(|job| job.key != key);
-                            running.retain(|build| build.job.key != key);
+            for play in [Play::Nothing, Play::Closed, Play::Solo, Play::Match] {
+                for _ in 0..2 {
+                    for step in decide(rules, play, &waiting, &running) {
+                        let at = |key| running.iter().position(|build| build.job.key == key);
+                        match step {
+                            Step::Start(key, pace) => {
+                                let at = waiting.iter().position(|job| job.key == key).unwrap();
+                                let job = waiting.remove(at);
+                                running.push(Build { job, pace });
+                            }
+                            Step::PutBack(key) => {
+                                let at = at(key).unwrap();
+                                waiting.push(running.remove(at).job);
+                            }
+                            Step::Cancel(key) => {
+                                waiting.retain(|job| job.key != key);
+                                running.retain(|build| build.job.key != key);
+                            }
                         }
                     }
                 }
@@ -439,8 +408,8 @@ mod tests {
                     [],
                     "{case:#b} {play:?}"
                 );
-                let active = running.iter().filter(|build| !build.paused).count();
-                assert!(active <= [2, 1, 0][play as usize], "{case:#b} {play:?}");
+                let most = [2, 1, 1, 0][play as usize];
+                assert!(running.len() <= most, "{case:#b} {play:?}");
             }
         }
     }

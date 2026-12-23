@@ -32,9 +32,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::aot_manager::{AotManager, Phase, Shelved};
+use crate::aot_manager::{AotManager, Phase};
 use crate::aot_policy::Play;
-use crate::cli::{Knobs, NativeKnobs};
+use crate::cli::Knobs;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
@@ -120,8 +120,6 @@ fn pick_rom() -> Result<Option<PathBuf>, String> {
 struct RomDropApp {
     paths: ProfilePaths,
     native: AotManager,
-    /// Where the automatic-build setting is saved.
-    config_file: Option<PathBuf>,
     proxy: EventLoopProxy<Wake>,
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
@@ -215,7 +213,7 @@ impl RomDropApp {
     fn refresh_shelf(&mut self) {
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
-        self.native.shelve(shelved(&self.shelf));
+        self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
         if let Some(room) = &mut self.room {
             room.searched = None;
         }
@@ -230,12 +228,7 @@ impl RomDropApp {
     }
 
     fn set_automatic_native(&mut self, on: bool) {
-        self.native.set_automatic(on);
-        let saved = match &self.config_file {
-            Some(file) => crate::cli::save_automatic_native(file, on),
-            None => Err(std::io::Error::other("this system has no settings folder")),
-        };
-        if let Err(error) = saved {
+        if let Err(error) = self.native.set_automatic(on) {
             self.error = Some(format!("Cannot save this setting: {error}"));
         }
     }
@@ -707,24 +700,15 @@ fn shelf_ids(shelf: &[ShelfRom]) -> Vec<String> {
         .collect()
 }
 
-/// The shelf as the native builds see it.
-pub fn shelved(shelf: &[ShelfRom]) -> Vec<Shelved> {
-    shelf
-        .iter()
-        .map(|rom| Shelved {
-            path: rom.path.clone(),
-            source: rom.source,
-        })
-        .collect()
-}
-
 fn native_builds(
     paths: &ProfilePaths,
-    knobs: NativeKnobs,
+    knobs: &Knobs,
     proxy: &EventLoopProxy<Wake>,
 ) -> AotManager {
     let proxy = std::sync::Mutex::new(proxy.clone());
-    AotManager::new(paths, knobs, Play::Nothing, move || {
+    let config_file = knobs.config_file();
+    let beside_game = knobs.native.beside_game;
+    AotManager::new(paths, config_file, beside_game, Play::Nothing, move || {
         // A closed loop has nobody left to tell.
         let _ = proxy
             .lock()
@@ -760,8 +744,7 @@ pub fn run(knobs: &Knobs) -> ! {
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
     let mut app = RomDropApp {
-        native: native_builds(&paths, knobs.native, &proxy),
-        config_file: knobs.config_file(),
+        native: native_builds(&paths, knobs, &proxy),
         paths,
         proxy,
         couch,

@@ -268,6 +268,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         "refusal": null,
         "rom_sha256": rom_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
         "profile": args.profile.name(),
+        "overlays": args.overlays.name(),
         "fn64_sha": revision,
         "dirty": dirty,
         "shard_flags": flags.shard,

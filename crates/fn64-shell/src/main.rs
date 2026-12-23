@@ -89,9 +89,9 @@ mod aot_guard;
 /// What native compilation to do when; data only.
 #[allow(dead_code)]
 mod aot_policy;
-/// Whether a game is being played on this profile, across processes.
+/// What the windows of one profile must agree on before compiling.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-mod play_lease;
+mod profile_state;
 #[allow(dead_code)]
 mod app_identity;
 #[allow(dead_code)]
@@ -171,6 +171,9 @@ mod netplay;
 /// Native code for one ROM, linked in by a generated driver.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_program;
+/// Which native games crash before they start.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod native_start;
 #[allow(dead_code)]
 mod overlay;
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
@@ -351,9 +354,10 @@ fn enter_native_build(knobs: &cli::Knobs) {
     let Some(rom) = knobs.rom.as_deref().filter(|_| !knobs.no_native) else {
         return;
     };
-    if let Some(game) = aot_manager::native_executable(&knobs.profile_paths(), rom) {
-        println!("[fn64-shell] starting native build {}", game.display());
-        let error = relaunch::exec(&game, None);
+    if let Some(launch) = aot_manager::native_executable(&knobs.profile_paths(), rom) {
+        println!("[fn64-shell] starting native build {}", launch.game.display());
+        let error = relaunch::exec(&launch.game, None);
+        launch.give_up();
         eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
     }
 }
@@ -429,14 +433,6 @@ fn run_unlinked() {
     {
         if knobs.rom.is_some() || knobs.diagnostics.input_probe.is_some() {
             fn64_abi::install_crash_panic_hook();
-            // Held until this process exits or is replaced.
-            let _playing = play_lease::PlayLease::take(&knobs.profile_paths()).inspect_err(
-                |error| {
-                    eprintln!(
-                        "[fn64-shell] other fn64 windows cannot see this game running: {error}"
-                    );
-                },
-            );
             game::run(&knobs);
         } else {
             rom_drop::run(&knobs);
@@ -755,6 +751,8 @@ const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTR
 mod game {
     #[cfg(fn64_game_linked)]
     mod field_replay;
+    #[cfg(not(fn64_game_linked))]
+    mod finishing;
     mod guest_rdram;
     mod protocol;
     mod window;
@@ -791,6 +789,7 @@ mod game {
     use crate::recompiled;
 
     use winit::event_loop::{ControlFlow, EventLoop};
+    use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 
     // `env_path` lived here: a helper that panicked with "required environment
     // variable <NAME> not set" and named no way to supply it. Both its callers
@@ -4890,7 +4889,9 @@ mod game {
             }
         }
 
-        let event_loop = EventLoop::<SessionEvent>::with_user_event()
+        #[cfg(not(fn64_game_linked))]
+        let playing = crate::profile_state::play_begins(&effective_knobs);
+        let mut event_loop = EventLoop::<SessionEvent>::with_user_event()
             .build()
             .expect("fn64-shell: failed to build winit event loop");
         let proxy = std::sync::Mutex::new(event_loop.create_proxy());
@@ -4937,7 +4938,7 @@ mod game {
             app.offer_native_build(&effective_knobs, rom, running);
         }
         event_loop.set_control_flow(ControlFlow::Poll);
-        if let Err(e) = event_loop.run_app(&mut app) {
+        if let Err(e) = event_loop.run_app_on_demand(&mut app) {
             eprintln!("[fn64-shell] event loop error: {e}");
         }
         let report = app.finish();
@@ -4957,6 +4958,11 @@ mod game {
             let err = crate::relaunch::relaunch_process(next_rom);
             eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
             std::process::exit(1);
+        }
+        #[cfg(not(fn64_game_linked))]
+        if let (0, true, Some(rom)) = (exit_code, app.leaves_a_build(), &effective_knobs.rom) {
+            drop((app, playing));
+            finishing::run(&mut event_loop, &effective_knobs, rom);
         }
         if exit_code == 0 {
             println!("[fn64-shell] exited cleanly.");

@@ -10,13 +10,15 @@
 //! aot-engine/<revision>/{fn64-discover, shell.jsonl, engine.json, target/}
 //! aot-cache/<rom sha256>/fn64-<rom sha256>        the native game
 //! aot-cache/<rom sha256>/fn64-<rom sha256>.json   its receipt, written last
-//! aot-cache/<rom sha256>/failed.json              why this engine cannot build it
+//! aot-cache/<rom sha256>/failed.json              why this engine has none to run
+//! aot-cache/<rom sha256>/starting                 see [`crate::native_start`]
 //! aot-cache/<rom sha256>/scratch/<revision>/      an unfinished build's shards
 //! ```
 //!
 //! What to build and when is decided by [`crate::aot_policy`]; this module
 //! builds, publishes and cleans up. A game keeps one build: the next engine's
-//! replaces it once published. Nothing outside `aot-cache` is ever deleted.
+//! replaces it once published. Nothing outside `aot-cache` is ever deleted, and
+//! no link inside it is followed: see [`Cache::own`].
 //!
 //! The executable contains code derived from the user's own ROM: these
 //! directories are private and nothing here may be distributed.
@@ -36,18 +38,26 @@ use crate::aot_guard::{self, Guarded, Leash};
 use crate::aot_policy::{
     self, BesideGame, Build, Job, Pace, Play, Reason, Rules, Source, Standing, Step,
 };
-use crate::cli::NativeKnobs;
 use crate::profile_paths::ProfilePaths;
+use crate::profile_state::{Lease, ProfileState};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-/// How soon builds notice a game another process started or ended.
-const PLAY_POLL: Duration = Duration::from_millis(250);
+/// How soon builds notice what another window of the profile does.
+pub const PLAY_POLL: Duration = Duration::from_millis(250);
 const RECEIPT_SCHEMA: &str = "fn64.native-game.v1";
 const BUILDER: &str = "fn64-discover";
 const HOST_RECORDS: &str = "shell.jsonl";
 const ENGINE_MANIFEST: &str = "engine.json";
 const FAILURE_SCHEMA: &str = "fn64.native-game-failure.v1";
 const STAGING_PREFIX: &str = ".build-";
+/// Held while building or cleaning up a game.
+const BUILD_LOCK: &str = "build.lock";
+/// Held while replacing a finished game, and while starting it.
+const PUBLISH_LOCK: &str = "publish.lock";
+/// The builder's `--overlays` and `--profile`. Changing one makes every
+/// earlier build another engine's.
+const OVERLAYS: &str = "dynamic";
+const PROFILE: &str = "play-native";
 /// The builder's folder of finished shards inside its `TMPDIR`. A shard is
 /// renamed into it whole and checked on every use, so it survives a kill.
 const SHARD_CACHE: &str = "fn64-rom-recompile-rlib-cache-v1";
@@ -86,10 +96,23 @@ fn hex_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// What a build is a build by. The builder reports it, receipts and failures
+/// record it, and only an equal one counts for this process. Records from
+/// before profile and overlays were kept are another engine's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Identity {
+    engine_revision: String,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    overlays: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     schema: String,
-    engine_revision: String,
+    #[serde(flatten)]
+    identity: Identity,
     executable_sha256: String,
     build_secs: f64,
 }
@@ -97,7 +120,8 @@ struct Receipt {
 #[derive(Serialize, Deserialize)]
 struct FailureRecord {
     schema: String,
-    engine_revision: String,
+    #[serde(flatten)]
+    identity: Identity,
     reason: String,
 }
 
@@ -130,13 +154,56 @@ impl Cache {
         self.dir(sha).join("scratch")
     }
 
-    /// Held while building `sha`, or cleaning up after it, by any process.
-    fn build_lock(&self, sha: &str) -> std::io::Result<File> {
-        File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir(sha).join("build.lock"))
+    /// Left by a process that is starting `sha`'s native game.
+    fn starting(&self, sha: &str) -> PathBuf {
+        self.dir(sha).join("starting")
+    }
+
+    fn identity(&self) -> Identity {
+        Identity {
+            engine_revision: self.revision.clone(),
+            profile: PROFILE.to_owned(),
+            overlays: OVERLAYS.to_owned(),
+        }
+    }
+
+    /// Make sure `folder` exists and is this cache's own. A link on the way to
+    /// it would lead writes and deletions somewhere else, so it is refused.
+    fn own(&self, folder: &Path) -> std::io::Result<()> {
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let inside = folder.strip_prefix(&self.root).expect("a cache folder");
+        let mut at = self.root.clone();
+        let mut names = inside.iter();
+        loop {
+            match private_dir(&at) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error);
+                }
+                Err(_) if !std::fs::symlink_metadata(&at)?.is_dir() => {
+                    return Err(std::io::Error::other(format!(
+                        "{} is a link or a file; fn64 leaves it alone",
+                        at.display()
+                    )));
+                }
+                _ => {}
+            }
+            match names.next() {
+                Some(name) => at.push(name),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Open one of the lock files of `sha`.
+    fn lock_file(&self, sha: &str, name: &str) -> std::io::Result<File> {
+        self.own(&self.dir(sha))?;
+        let mut options = File::options();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        options.open(self.dir(sha).join(name))
     }
 
     fn read_receipt(&self, sha: &str) -> Option<Receipt> {
@@ -144,81 +211,98 @@ impl Cache {
     }
 
     fn standing(&self, sha: &str) -> Standing {
-        if self.lookup(sha).is_some() {
-            return Standing::Current;
-        }
         let failure = std::fs::read(self.failure(sha))
             .ok()
             .and_then(|text| serde_json::from_slice::<FailureRecord>(&text).ok())
             .filter(|failure| {
-                failure.schema == FAILURE_SCHEMA && failure.engine_revision == self.revision
+                failure.schema == FAILURE_SCHEMA && failure.identity == self.identity()
             });
         match failure {
+            // First: a build that crashed at the start is still there.
             Some(failure) => Standing::Failed(failure.reason),
+            None if self.lookup(sha).is_some() => Standing::Current,
             None if self.read_receipt(sha).is_some() => Standing::Stale,
             None => Standing::Missing,
         }
     }
 
     fn record_failure(&self, sha: &str, reason: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
         let record = FailureRecord {
             schema: FAILURE_SCHEMA.to_owned(),
-            engine_revision: self.revision.clone(),
+            identity: self.identity(),
             reason: reason.to_owned(),
         };
-        std::fs::write(self.failure(sha), serde_json::to_vec_pretty(&record)?)
+        new_file(&self.failure(sha))?.write_all(&serde_json::to_vec_pretty(&record)?)
     }
 
     /// The builder's `TMPDIR` for `sha`, holding only shards this engine
     /// finished in an interrupted build. Needs the build lock.
     fn prepare_scratch(&self, sha: &str) -> std::io::Result<PathBuf> {
+        let current = self.scratch(sha).join(&self.revision);
+        self.own(&current)?;
+        self.prune_scratch(sha)?;
+        Ok(current)
+    }
+
+    /// Leave only finished shards of this engine in `sha`'s scratch folder.
+    fn prune_scratch(&self, sha: &str) -> std::io::Result<()> {
         let all = self.scratch(sha);
         let current = all.join(&self.revision);
-        private_dir(&current)?;
-        remove_children(&all, |name| name != self.revision.as_str())?;
-        remove_children(&current, |name| name != SHARD_CACHE)?;
         let shards = current.join(SHARD_CACHE);
-        if shards.is_dir() {
-            // Only half-written shards are in folders.
-            remove_children(&shards, |_| true)?;
+        if exists(&all)? {
+            self.own(&all)?;
+            remove_children(&all, |name, _| name != self.revision.as_str())?;
         }
-        Ok(current)
+        if exists(&current)? {
+            self.own(&current)?;
+            remove_children(&current, |name, _| name != SHARD_CACHE)?;
+        }
+        if exists(&shards)? {
+            self.own(&shards)?;
+            // Only half-written shards are in folders.
+            remove_children(&shards, |_, is_dir| is_dir)?;
+        }
+        Ok(())
     }
 
     /// Remove what builds killed with their process left behind, except the
     /// shards their successors can use.
     fn sweep(&self) -> std::io::Result<()> {
-        let games = match std::fs::read_dir(&self.root) {
-            Ok(games) => games,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        if !exists(&self.root)? {
+            return Ok(());
+        }
+        self.own(&self.root)?;
         // Older versions shared one scratch folder between all games.
-        remove_children(&self.root, |name| name == "scratch")?;
-        for game in games {
-            let game = game?;
-            let name = game.file_name();
+        remove_children(&self.root, |name, _| name == "scratch")?;
+        for game in std::fs::read_dir(&self.root)? {
+            let name = game?.file_name();
             let Some(sha) = name.to_str().filter(|name| is_sha256(name)) else {
                 continue;
             };
-            // `file_type` does not follow a link out of the cache.
-            if !game.file_type()?.is_dir() {
-                continue;
-            }
-            match self.build_lock(sha)?.try_lock() {
-                // Unlocked again when the file closes at the end of this arm.
-                Ok(()) => remove_stagings(&game.path())?,
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
+            if let Err(error) = self.sweep_game(sha) {
+                eprintln!("[fn64-shell] cannot tidy the native cache: {error}");
             }
         }
         Ok(())
     }
 
+    fn sweep_game(&self, sha: &str) -> std::io::Result<()> {
+        let lock = self.lock_file(sha, BUILD_LOCK)?;
+        match lock.try_lock() {
+            Ok(()) => {
+                remove_stagings(&self.dir(sha))?;
+                self.prune_scratch(sha)
+            }
+            Err(TryLockError::WouldBlock) => Ok(()),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
     /// The native game for `sha`, if this engine built it and it is intact.
     fn lookup(&self, sha: &str) -> Option<PathBuf> {
         let receipt = self.read_receipt(sha)?;
-        if receipt.schema != RECEIPT_SCHEMA || receipt.engine_revision != self.revision {
+        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != self.identity() {
             return None;
         }
         let executable = self.executable(sha);
@@ -227,25 +311,55 @@ impl Cache {
     }
 
     /// Move a finished build into place. The receipt goes last and names the
-    /// executable's digest, so an interrupted publish is a miss.
+    /// executable's digest, so an interrupted publish is a miss. It is written
+    /// first, so a full disk leaves the earlier build alone.
     fn publish(&self, sha: &str, built: &Path, build_secs: f64) -> std::io::Result<()> {
         let receipt = Receipt {
             schema: RECEIPT_SCHEMA.to_owned(),
-            engine_revision: self.revision.clone(),
+            identity: self.identity(),
             executable_sha256: hex_digest(&std::fs::read(built)?),
             build_secs,
         };
-        std::fs::rename(built, self.executable(sha))?;
         let staged = built.with_extension("json");
         std::fs::write(&staged, serde_json::to_vec_pretty(&receipt)?)?;
+        // Without it: a launch verifies the old build, this replaces it, and
+        // the launch then starts the new one unverified.
+        let lock = self.lock_file(sha, PUBLISH_LOCK)?;
+        lock.lock()?;
+        std::fs::rename(built, self.executable(sha))?;
         std::fs::rename(staged, self.receipt(sha))?;
-        match std::fs::remove_file(self.failure(sha)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("[fn64-shell] cannot forget an earlier failed build: {error}");
+        for outdated in [self.failure(sha), self.starting(sha)] {
+            if let Err(error) = remove_if_there(&outdated) {
+                eprintln!("[fn64-shell] cannot forget an earlier build's failure: {error}");
             }
-            _ => {}
         }
         Ok(())
+    }
+
+    /// The native game for `sha`, held for a launch: it cannot be replaced
+    /// before the caller becomes it, which closes the lock, or gives up. If it
+    /// crashed at its last start it is not offered until it is built again.
+    fn hold_for_launch(&self, sha: &str) -> std::io::Result<Option<Launch>> {
+        use std::io::Write as _;
+        if self.read_receipt(sha).is_none() {
+            return Ok(None);
+        }
+        let lock = self.lock_file(sha, PUBLISH_LOCK)?;
+        lock.lock()?;
+        let marker = self.starting(sha);
+        if crate::native_start::crashed(&marker) && self.lookup(sha).is_some() {
+            self.record_failure(sha, "it crashed before the game started")?;
+            remove_if_there(&marker)?;
+        }
+        if self.standing(sha) != Standing::Current {
+            return Ok(None);
+        }
+        write!(new_file(&marker)?, "{}", std::process::id())?;
+        Ok(Some(Launch {
+            game: self.executable(sha),
+            marker,
+            _lock: lock,
+        }))
     }
 
     /// The native game a process running `current_exe`, with native code for
@@ -258,15 +372,24 @@ impl Cache {
         sha: &str,
         installed: Option<&str>,
         current_exe: Option<&Path>,
-    ) -> Option<PathBuf> {
+    ) -> Option<Launch> {
         if installed == Some(sha) {
+            crate::native_start::begin(&self.starting(sha));
             return None;
         }
-        let game = self.lookup(sha)?;
         // An unknown executable could be the game itself.
-        if !same_file(current_exe?, &game) {
-            return Some(game);
+        let current_exe = current_exe?;
+        let launch = self
+            .hold_for_launch(sha)
+            .inspect_err(|error| {
+                eprintln!("[fn64-shell] using the dynamic engine: {error}");
+            })
+            .ok()??;
+        let game = &launch.game;
+        if !same_file(current_exe, game) {
+            return Some(launch);
         }
+        launch.give_up();
         eprintln!(
             "[fn64-shell] native build {} carries code for {}, not this ROM; \
              discarding it and using the dynamic engine",
@@ -280,30 +403,77 @@ impl Cache {
     }
 }
 
+/// A native game about to be started.
+pub struct Launch {
+    pub game: PathBuf,
+    marker: PathBuf,
+    /// See [`Cache::publish`].
+    _lock: File,
+}
+
+impl Launch {
+    /// It was not started after all.
+    pub fn give_up(&self) {
+        if let Err(error) = remove_if_there(&self.marker) {
+            eprintln!("[fn64-shell] cannot forget a native start: {error}");
+        }
+    }
+}
+
 fn is_sha256(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn remove_stagings(game: &Path) -> std::io::Result<()> {
-    remove_children(game, |name| {
+    remove_children(game, |name, _| {
         name.to_str()
             .is_some_and(|name| name.starts_with(STAGING_PREFIX))
     })
 }
 
-/// Remove the folders in `folder` whose name `unwanted` accepts. Links and
-/// files stay.
+/// Remove the entries of `folder` that `unwanted` accepts, told each one's name
+/// and whether it is a folder. A link is removed, never what it leads to.
+/// `folder` itself must be [`Cache::own`].
 fn remove_children(
     folder: &Path,
-    unwanted: impl Fn(&std::ffi::OsStr) -> bool,
+    unwanted: impl Fn(&std::ffi::OsStr, bool) -> bool,
 ) -> std::io::Result<()> {
     for child in std::fs::read_dir(folder)? {
         let child = child?;
-        if child.file_type()?.is_dir() && unwanted(&child.file_name()) {
+        let is_dir = child.file_type()?.is_dir();
+        if !unwanted(&child.file_name(), is_dir) {
+            continue;
+        }
+        if is_dir {
             std::fs::remove_dir_all(child.path())?;
+        } else {
+            std::fs::remove_file(child.path())?;
         }
     }
     Ok(())
+}
+
+/// Whether anything, even a broken link, is at `path`.
+fn exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_if_there(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// An empty file at `path` in place of what was there. Opening the old one
+/// would write through a link.
+fn new_file(path: &Path) -> std::io::Result<File> {
+    remove_if_there(path)?;
+    File::options().write(true).create_new(true).open(path)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -314,7 +484,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The cached native game for `rom`, or `None` to run it dynamically.
-pub fn native_executable(paths: &ProfilePaths, rom: &Path) -> Option<PathBuf> {
+pub fn native_executable(paths: &ProfilePaths, rom: &Path) -> Option<Launch> {
     let cache = Cache {
         root: paths.aot_cache_dir(),
         revision: engine_revision()?.to_owned(),
@@ -335,8 +505,6 @@ pub enum Phase {
     Queued,
     Discovering,
     Compiling,
-    /// Stopped where it was until a game ends or a request is done.
-    Paused,
     Ready,
     Failed(String),
 }
@@ -349,7 +517,6 @@ impl Phase {
             Self::Queued => NativeStatus::Queued,
             Self::Discovering => NativeStatus::Discovering,
             Self::Compiling => NativeStatus::Compiling,
-            Self::Paused => NativeStatus::Paused,
             Self::Ready => NativeStatus::Ready,
             Self::Failed(reason) => NativeStatus::Failed { reason },
         }
@@ -413,7 +580,7 @@ impl Engine {
         command.args(yielding).arg(self.dir.join(BUILDER));
         command
             .args(["build-aot-probe", "--host", "shell", "--progress"])
-            .args(["--overlays", "dynamic", "--profile", "play-native"])
+            .args(["--overlays", OVERLAYS, "--profile", PROFILE])
             .arg("--rom")
             .arg(rom)
             .arg("--probe-artifacts")
@@ -452,7 +619,8 @@ struct Running {
     build: Build<PathBuf>,
     /// The builder's processes, while there are any.
     leash: Option<Leash>,
-    /// Being killed; its thread has yet to notice.
+    /// Being killed; its thread has yet to notice. The game may already wait
+    /// for its next turn.
     cancelled: bool,
 }
 
@@ -465,9 +633,18 @@ struct State {
     running: Vec<Running>,
     /// Requests so far, which orders them.
     requests: u64,
+    /// The player's switch, as last read.
     automatic: bool,
+    /// Set in this window but not saved, which overrides the saved one.
+    unsaved_automatic: Option<bool>,
     /// What this process plays, or runs as a child.
     play: Play,
+    /// Tells the other windows of a match run from this one.
+    match_lease: Option<Lease>,
+    /// The most demanding play on the profile, as last read.
+    profile_play: Play,
+    /// Threads still finding out where games stand.
+    scans: usize,
     watching: bool,
     swept: bool,
     closing: bool,
@@ -479,6 +656,16 @@ impl State {
         self.running
             .iter_mut()
             .find(|running| !running.cancelled && running.build.job.key == rom)
+    }
+
+    /// Kill the build of `rom`, if there is one, and return its job.
+    fn kill(&mut self, rom: &Path) -> Option<Job<PathBuf>> {
+        let running = self.live(rom)?;
+        running.cancelled = true;
+        if let Some(leash) = &mut running.leash {
+            leash.kill();
+        }
+        Some(running.build.job.clone())
     }
 
     fn idle(&self) -> bool {
@@ -506,8 +693,7 @@ struct Shared {
     notify: Box<dyn Fn() + Send + Sync>,
     cache: Cache,
     engine: Result<Engine, String>,
-    /// See [`crate::play_lease`].
-    lease: PathBuf,
+    profile: ProfileState,
     beside_game: BesideGame,
     worker_limit: usize,
     jobs_per_worker: usize,
@@ -526,16 +712,41 @@ impl Shared {
         }
     }
 
+    /// Look again at what all windows of the profile share, and do what the
+    /// policy says about it. Builds only start, go on to compile and publish
+    /// right after this, under the same lock. Returns whether anything changed.
+    fn advance(self: &Arc<Self>, state: &mut State) -> bool {
+        let unknown = |what: &str, error: std::io::Error| {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[fn64-shell] native builds cannot tell {what}: {error}"));
+        };
+        state.profile_play = self.profile.play(state.play).unwrap_or_else(|error| {
+            unknown("whether a game is running, so they wait", error);
+            Play::Match
+        });
+        match state
+            .unsaved_automatic
+            .map_or_else(|| self.profile.automatic(), Ok)
+        {
+            Ok(on) => state.automatic = on,
+            Err(error) => unknown("whether they are switched off", error),
+        }
+        self.replan(state);
+        self.drive(state)
+    }
+
     /// Queue the automatic builds the shelf calls for.
     fn replan(&self, state: &mut State) {
         // A process that cannot run them leaves the player's button alone.
         if !aot_policy::automatic_may_run(self.rules(state), state.play) {
             return;
         }
+        let waiting = state.waiting.iter().enumerate();
+        let waiting: HashMap<_, _> = waiting.map(|(at, job)| (job.key.clone(), at)).collect();
         for (order, game) in std::mem::take(&mut state.shelf).into_iter().enumerate() {
             let order = order as u64;
-            let queued = state.waiting.iter_mut().find(|job| job.key == game.path);
-            if let Some(job) = queued {
+            if let Some(at) = waiting.get(&game.path) {
+                let job = &mut state.waiting[*at];
                 if job.reason.is_automatic() {
                     job.order = order;
                 }
@@ -562,7 +773,6 @@ impl Shared {
         if state.closing || state.idle() {
             return false;
         }
-        let play = self.play(state);
         let live: Vec<Build<PathBuf>> = state
             .running
             .iter()
@@ -576,33 +786,19 @@ impl Shared {
             .filter(|job| state.running.iter().all(|run| run.build.job.key != job.key))
             .cloned()
             .collect();
-        let steps = aot_policy::decide(self.rules(state), play, &ready, &live);
+        let steps = aot_policy::decide(self.rules(state), state.profile_play, &ready, &live);
         let changed = !steps.is_empty();
         for step in steps {
             match step {
                 Step::Start(rom, pace) => self.start(state, &rom, pace),
-                Step::Pause(rom) => {
-                    let running = state.live(&rom).expect("paused builds are live");
-                    running.build.paused = true;
-                    if let Some(leash) = &running.leash {
-                        leash.stop();
-                    }
-                }
-                Step::Resume(rom) => {
-                    let running = state.live(&rom).expect("resumed builds are live");
-                    running.build.paused = false;
-                    if let Some(leash) = &running.leash {
-                        leash.resume();
-                    }
+                Step::PutBack(rom) => {
+                    let job = state.kill(&rom).expect("only live builds are put back");
+                    state.waiting.push(job);
+                    state.phases.insert(rom, Phase::Queued);
                 }
                 Step::Cancel(rom) => {
                     state.waiting.retain(|job| job.key != rom);
-                    if let Some(running) = state.live(&rom) {
-                        running.cancelled = true;
-                        if let Some(leash) = &mut running.leash {
-                            leash.kill();
-                        }
-                    }
+                    state.kill(&rom);
                     state.phases.insert(rom, Phase::InstantReady);
                 }
             }
@@ -617,34 +813,11 @@ impl Shared {
         changed
     }
 
-    fn play(&self, state: &State) -> Play {
-        if state.play != Play::Nothing {
-            return state.play;
-        }
-        match crate::play_lease::is_held(&self.lease) {
-            Ok(true) => Play::Solo,
-            Ok(false) => Play::Nothing,
-            Err(error) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    eprintln!(
-                        "[fn64-shell] native builds cannot tell whether a game is running: {error}"
-                    );
-                });
-                Play::Nothing
-            }
-        }
-    }
-
     fn start(self: &Arc<Self>, state: &mut State, rom: &Path, pace: Pace) {
         let waiting = state.waiting.iter().position(|job| job.key == rom);
         let job = state.waiting.remove(waiting.expect("started builds wait"));
         state.running.push(Running {
-            build: Build {
-                job,
-                pace,
-                paused: false,
-            },
+            build: Build { job, pace },
             leash: None,
             cancelled: false,
         });
@@ -657,7 +830,7 @@ impl Shared {
         }
     }
 
-    /// Follow games other processes start and end, while there is work.
+    /// Follow what other windows do, while there is work.
     fn watch(self: Arc<Self>) {
         let mut state = self.state();
         while !state.closing && !state.idle() {
@@ -666,15 +839,7 @@ impl Shared {
                 .wait_timeout(state, PLAY_POLL)
                 .expect("a native build worker panicked")
                 .0;
-            let changed = self.drive(&mut state);
-            for running in &state.running {
-                if let (true, false, Some(leash)) =
-                    (running.build.paused, running.cancelled, &running.leash)
-                {
-                    leash.stop();
-                }
-            }
-            if changed {
+            if self.advance(&mut state) {
                 drop(state);
                 (self.notify)();
                 state = self.state();
@@ -696,11 +861,15 @@ impl Shared {
             .expect("only its own thread removes a build");
         let cancelled = state.running.remove(at).cancelled;
         let standing = match result {
-            Ok(()) => Some(Standing::Current),
-            Err(Stop::Failed(reason)) => Some(Standing::Failed(reason)),
-            Err(Stop::Interrupted) => None,
+            // Published before the kill reached it: no need for another turn.
+            Ok(()) => {
+                state.waiting.retain(|job| job.key != rom);
+                Some(Standing::Current)
+            }
+            Err(Stop::Failed(reason)) if !cancelled => Some(Standing::Failed(reason)),
+            Err(_) => None,
         };
-        if let Some(standing) = standing.filter(|_| !state.closing && !cancelled) {
+        if let Some(standing) = standing.filter(|_| !state.closing) {
             if let Standing::Failed(reason) = &standing {
                 eprintln!(
                     "[fn64-shell] native build of {} failed: {reason}",
@@ -710,7 +879,7 @@ impl Shared {
             state.phases.insert(rom.to_path_buf(), (&standing).into());
             state.standings.insert(rom.to_path_buf(), standing);
         }
-        self.drive(&mut state);
+        self.advance(&mut state);
         drop(state);
         self.changed.notify_all();
         (self.notify)();
@@ -733,12 +902,11 @@ impl Shared {
         state.live(rom).ok_or(Stop::Interrupted)
     }
 
-    fn build(&self, rom: &Path, pace: Pace) -> Result<(), Stop> {
+    fn build(self: &Arc<Self>, rom: &Path, pace: Pace) -> Result<(), Stop> {
         let engine = self.engine.as_ref().map_err(Clone::clone)?;
         self.progress(rom, Phase::Discovering);
         let image = RomImage::read(rom)?;
         let sha = &image.sha256;
-        private_dir(&self.cache.dir(sha)).map_err(io("cannot create the native cache folder"))?;
         let _lock = self.lock_game(rom, sha)?;
         // A copy of this ROM, or another fn64, may have built it meanwhile.
         let automatic = {
@@ -768,7 +936,7 @@ impl Shared {
     /// Wait until no other build of `sha` runs, in this process or another.
     fn lock_game(&self, rom: &Path, sha: &str) -> Result<File, Stop> {
         const WHAT: &str = "cannot lock the native cache folder";
-        let lock = self.cache.build_lock(sha).map_err(io(WHAT))?;
+        let lock = self.cache.lock_file(sha, BUILD_LOCK).map_err(io(WHAT))?;
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(lock),
@@ -785,8 +953,17 @@ impl Shared {
         }
     }
 
+    /// Forget the builder's processes, for the caller to drop.
+    fn take_leash(&self, rom: &Path) -> Option<Leash> {
+        let mut state = self.state();
+        let mut running = state.running.iter_mut();
+        running
+            .find(|running| running.build.job.key == rom)
+            .and_then(|running| running.leash.take())
+    }
+
     fn compile(
-        &self,
+        self: &Arc<Self>,
         engine: &Engine,
         rom: &Path,
         image: &RomImage,
@@ -804,19 +981,15 @@ impl Shared {
         let staged_rom = staging.0.join("rom.z64");
         std::fs::write(&staged_rom, &image.bytes).map_err(io("cannot stage the ROM"))?;
         let log = dir.join("build.log");
-        let stderr = File::create(&log).map_err(io("cannot create the build log"))?;
+        let stderr = new_file(&log).map_err(io("cannot create the build log"))?;
         let command = engine.command(&staged_rom, &out, &scratch, self.jobs_per_worker, pace);
 
         let mut builder = {
-            // Spawned under the lock, so a pause or shutdown sees every
+            // Spawned under the lock, so a kill or shutdown sees every
             // builder, and each guard inherits only its own pipe.
             let mut state = self.state();
-            while self.uninterrupted(&mut state, rom)?.build.paused {
-                state = self
-                    .changed
-                    .wait(state)
-                    .expect("a native build worker panicked");
-            }
+            self.advance(&mut state);
+            self.uninterrupted(&mut state, rom)?;
             let Guarded { builder, leash } = aot_guard::spawn(&command, stderr.into())
                 .map_err(io("cannot start the native compiler"))?;
             self.uninterrupted(&mut state, rom)?.leash = Some(leash);
@@ -827,30 +1000,48 @@ impl Shared {
             .take()
             .expect("the builder's stdout is piped");
         let mut last = None;
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            match BuildLine::parse(&line) {
-                Some(BuildLine::Compiling) => self.progress(rom, Phase::Compiling),
-                Some(BuildLine::Finished(record)) => last = Some(record),
-                None => {}
+        std::thread::scope(|scope| {
+            // The end of its output says nothing about the builder: a compiler
+            // it left behind can hold the pipe open, and the builder can close
+            // it and go on. So its exit is awaited beside it, and whatever is
+            // left of the group dies before the builder is reaped below.
+            let end = std::thread::Builder::new().spawn_scoped(scope, || {
+                aot_guard::wait_for_exit(&builder);
+                drop(self.take_leash(rom));
+            });
+            if let Err(error) = end {
+                eprintln!("[fn64-shell] cannot watch a native build: {error}");
+                drop(self.take_leash(rom));
             }
-        }
-        let leash = self
-            .state()
-            .running
-            .iter_mut()
-            .find(|running| running.build.job.key == rom)
-            .and_then(|running| running.leash.take());
-        leash.expect("only this thread removes the leash").release();
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match BuildLine::parse(&line) {
+                    Some(BuildLine::Compiling) => self.progress(rom, Phase::Compiling),
+                    Some(BuildLine::Finished(record)) => last = Some(record),
+                    None => {}
+                }
+            }
+        });
         let status = builder.wait().map_err(io("lost the native compiler"))?;
-        self.uninterrupted(&mut self.state(), rom)?;
+        {
+            let mut state = self.state();
+            self.advance(&mut state);
+            self.uninterrupted(&mut state, rom)?;
+        }
         match last {
             Some(BuildRecord::Built {
                 rom_sha256,
+                identity,
+                dirty,
                 build_secs,
             }) if status.success() => {
                 if rom_sha256 != *sha {
                     return Err(Stop::Failed(format!(
                         "the compiler built {rom_sha256}, not this ROM ({sha})"
+                    )));
+                }
+                if identity != self.cache.identity() || dirty != "false" {
+                    return Err(Stop::Failed(format!(
+                        "the compiler is not this engine's: it reports {identity:?}, dirty {dirty}"
                     )));
                 }
                 self.cache
@@ -888,8 +1079,15 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()
 
 #[derive(Debug, PartialEq)]
 enum BuildRecord {
-    Built { rom_sha256: String, build_secs: f64 },
-    Refused { reason: String },
+    Built {
+        rom_sha256: String,
+        identity: Identity,
+        dirty: String,
+        build_secs: f64,
+    },
+    Refused {
+        reason: String,
+    },
     Error,
 }
 
@@ -903,11 +1101,19 @@ impl BuildLine {
     /// One stdout line of `build-aot-probe --progress`.
     fn parse(line: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        // What an older builder does not report cannot match either.
+        let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
         match value["schema"].as_str()? {
             "fn64.aot-probe.stage.v1" => (value["stage"] == "compiling").then_some(Self::Compiling),
             "fn64.aot-probe.build.v1" => Some(Self::Finished(match value["status"].as_str()? {
                 "built" => BuildRecord::Built {
-                    rom_sha256: value["rom_sha256"].as_str()?.to_owned(),
+                    rom_sha256: text("rom_sha256"),
+                    identity: Identity {
+                        engine_revision: text("fn64_sha"),
+                        profile: text("profile"),
+                        overlays: text("overlays"),
+                    },
+                    dirty: text("dirty"),
                     build_secs: value["build_secs"].as_f64()?,
                 },
                 "refused" => BuildRecord::Refused {
@@ -944,9 +1150,10 @@ impl Drop for Staging {
     }
 }
 
+/// Create one folder only this user can read. Fails if anything is there.
 fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[allow(unused_mut)] // Only Unix has a mode to set.
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)
@@ -962,11 +1169,13 @@ pub struct AotManager {
 }
 
 impl AotManager {
-    /// `play` is what this process itself runs. `notify` runs on a worker
-    /// thread whenever a phase changes.
+    /// `config_file` holds the switch for automatic builds and `play` is what
+    /// this process itself runs. `notify` runs on a worker thread whenever a
+    /// phase changes.
     pub fn new(
         paths: &ProfilePaths,
-        knobs: NativeKnobs,
+        config_file: Option<PathBuf>,
+        beside_game: BesideGame,
         play: Play,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -980,15 +1189,15 @@ impl AotManager {
             root: paths.aot_cache_dir(),
             revision: revision.to_owned(),
         };
-        let lease = crate::play_lease::lease_file(paths);
-        Self::with_engine(cache, engine, lease, knobs, play, notify)
+        let profile = ProfileState::new(paths, config_file);
+        Self::with_engine(cache, engine, profile, beside_game, play, notify)
     }
 
     fn with_engine(
         cache: Cache,
         engine: Result<Engine, String>,
-        lease: PathBuf,
-        knobs: NativeKnobs,
+        profile: ProfileState,
+        beside_game: BesideGame,
         play: Play,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -996,7 +1205,7 @@ impl AotManager {
         let worker_limit = worker_count(cores);
         let shared = Shared {
             state: Mutex::new(State {
-                automatic: knobs.automatic,
+                automatic: profile.automatic().unwrap_or_default(),
                 play,
                 ..State::default()
             }),
@@ -1004,8 +1213,8 @@ impl AotManager {
             notify: Box::new(notify),
             cache,
             engine,
-            lease,
-            beside_game: knobs.beside_game,
+            profile,
+            beside_game,
             worker_limit,
             jobs_per_worker: (cores / worker_limit).max(1),
         };
@@ -1036,23 +1245,40 @@ impl AotManager {
     fn update(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.shared.state();
         change(&mut state);
-        self.shared.replan(&mut state);
-        self.shared.drive(&mut state);
+        self.shared.advance(&mut state);
         drop(state);
         (self.shared.notify)();
     }
 
-    /// Turn builds nobody asked for on or off. Off kills the running ones.
-    pub fn set_automatic(&self, on: bool) {
-        self.update(|state| state.automatic = on);
+    /// Turn builds nobody asked for on or off, in every window of the profile.
+    /// Off kills the running ones. If it cannot be saved, it holds in this one.
+    pub fn set_automatic(&self, on: bool) -> std::io::Result<()> {
+        let saved = self.shared.profile.set_automatic(on);
+        self.update(|state| state.unsaved_automatic = saved.is_err().then_some(on));
+        saved
     }
 
-    /// Say what this process now plays, or runs as a child.
+    /// Say what this process now runs as a child.
     pub fn set_play(&self, play: Play) {
         if self.shared.state().play == play {
             return;
         }
-        self.update(|state| state.play = play);
+        // Before this window's own builds stop, so the others' stop with them.
+        let lease = (play == Play::Match).then(|| self.shared.profile.enter(play));
+        let lease = lease.and_then(|lease| {
+            let report = |error: &_| {
+                eprintln!("[fn64-shell] other fn64 windows cannot see this match: {error}");
+            };
+            lease.inspect_err(report).ok()
+        });
+        self.update(|state| (state.play, state.match_lease) = (play, lease));
+    }
+
+    /// Whether a build runs or may be about to. Not if all of them wait for
+    /// another window's game.
+    pub fn working(&self) -> bool {
+        let state = self.shared.state();
+        state.scans > 0 || !state.running.is_empty()
     }
 
     /// Learn, off this thread, where the games on the shelf stand, and build
@@ -1073,10 +1299,10 @@ impl AotManager {
             state.shelf = shelf;
             playing = state.play != Play::Nothing;
             sweep = !playing && !std::mem::replace(&mut state.swept, true);
+            state.scans += 1;
         });
         let shared = Arc::clone(&self.shared);
-        // A failure is reported by `spawn`; the games stay without a status.
-        let _ = spawn("fn64-aot-scan", move || {
+        let scan = spawn("fn64-aot-scan", move || {
             if playing {
                 aot_guard::run_thread_in_background();
             }
@@ -1087,7 +1313,7 @@ impl AotManager {
             }
             for rom in unknown {
                 if shared.state().closing {
-                    return;
+                    break;
                 }
                 let standing = match rom_sha256(&rom) {
                     Ok(sha) => shared.cache.standing(&sha),
@@ -1100,12 +1326,16 @@ impl AotManager {
                     .entry(rom.clone())
                     .or_insert_with(|| (&standing).into());
                 state.standings.entry(rom).or_insert(standing);
-                shared.replan(&mut state);
-                shared.drive(&mut state);
+                shared.advance(&mut state);
                 drop(state);
                 (shared.notify)();
             }
+            shared.state().scans -= 1;
         });
+        // Reported by `spawn`; the games stay without a status.
+        if scan.is_err() {
+            self.shared.state().scans -= 1;
+        }
     }
 
     /// Build ROMs the player asked for, before any others. A failed ROM is
@@ -1143,11 +1373,7 @@ impl AotManager {
     }
 
     pub fn phase(&self, rom: &Path) -> Option<Phase> {
-        let mut state = self.shared.state();
-        if state.live(rom).is_some_and(|running| running.build.paused) {
-            return Some(Phase::Paused);
-        }
-        state.phases.get(rom).cloned()
+        self.shared.state().phases.get(rom).cloned()
     }
 
     /// Kill running builds and return the player's unfinished requests.
@@ -1184,7 +1410,7 @@ impl Drop for AotManager {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
     use std::time::Instant;
@@ -1230,17 +1456,26 @@ mod tests {
 
         /// Builds only what is requested.
         fn manager(&self) -> AotManager {
-            manager_in(self.dir.path(), REVISION, REQUESTS_ONLY, Play::Nothing)
+            self.profile().set_automatic(false).unwrap();
+            manager_in(self.dir.path(), REVISION, BesideGame::Hold, Play::Nothing)
         }
 
         fn automatic(&self, revision: &str) -> AotManager {
-            manager_in(self.dir.path(), revision, AUTOMATIC, Play::Nothing)
+            manager_in(self.dir.path(), revision, BesideGame::Hold, Play::Nothing)
         }
 
-        fn lease(&self) -> File {
-            let lease = File::create(self.dir.path().join("playing.lock")).unwrap();
-            lease.lock_shared().unwrap();
-            lease
+        /// As the process of a running game hosts it.
+        fn beside_a_game(&self, beside_game: BesideGame) -> AotManager {
+            manager_in(self.dir.path(), REVISION, beside_game, Play::Solo)
+        }
+
+        fn profile(&self) -> ProfileState {
+            profile_in(self.dir.path())
+        }
+
+        /// Another window's game.
+        fn lease(&self) -> Lease {
+            self.profile().enter(Play::Solo).unwrap()
         }
 
         fn pids(&self) -> Vec<String> {
@@ -1267,16 +1502,12 @@ mod tests {
         }
     }
 
-    const REQUESTS_ONLY: NativeKnobs = NativeKnobs {
-        automatic: false,
-        beside_game: BesideGame::Hold,
-    };
-    const AUTOMATIC: NativeKnobs = NativeKnobs {
-        automatic: true,
-        beside_game: BesideGame::Hold,
-    };
+    fn profile_in(bench: &Path) -> ProfileState {
+        let paths = ProfilePaths::resolve(Some(bench));
+        ProfileState::new(&paths, Some(bench.join("fn64.toml")))
+    }
 
-    fn manager_in(bench: &Path, revision: &str, knobs: NativeKnobs, play: Play) -> AotManager {
+    fn manager_in(bench: &Path, revision: &str, beside: BesideGame, play: Play) -> AotManager {
         let engine = Engine {
             dir: bench.join("engine"),
             toolchain_bin: PathBuf::from("/usr/bin"),
@@ -1285,8 +1516,7 @@ mod tests {
             root: bench.join("cache"),
             revision: revision.to_owned(),
         };
-        let lease = bench.join("playing.lock");
-        AotManager::with_engine(cache, Ok(engine), lease, knobs, play, || {})
+        AotManager::with_engine(cache, Ok(engine), profile_in(bench), beside, play, || {})
     }
 
     fn shelf(games: &[(&PathBuf, Source)]) -> Vec<Shelved> {
@@ -1311,10 +1541,6 @@ mod tests {
             .to_owned()
     }
 
-    fn all_stopped(pids: &[String]) -> bool {
-        !pids.is_empty() && pids.iter().all(|pid| ps("stat", pid).starts_with('T'))
-    }
-
     fn all_gone(pids: &[String]) -> bool {
         assert!(!pids.is_empty());
         pids.iter().all(|pid| {
@@ -1334,7 +1560,8 @@ mod tests {
     /// A builder with a child of its own that runs until `$B/go` exists.
     const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
-    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5}""#;
+    /// Reports what this engine should, except what the script has set.
+    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-play-native}\",\"overlays\":\"${OVERLAYS-dynamic}\"}""#;
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {
@@ -1408,16 +1635,38 @@ mod tests {
     }
 
     #[test]
-    fn a_build_of_another_rom_is_not_published() {
-        let bench = Bench::new(&format!("echo native > $OUT\nSHA=beef\n{BUILT}"));
+    fn a_build_reported_as_anything_else_is_not_published() {
+        let bench = Bench::new(&format!("echo native > $OUT\n. $B/claims\n{BUILT}"));
         let rom = bench.rom("a.z64", 1);
-        let manager = bench.manager();
-        manager.request([rom.clone()]);
-        until("failure", || {
-            matches!(manager.phase(&rom), Some(Phase::Failed(_)))
-        });
         let sha = rom_sha256(&rom).unwrap();
-        assert_eq!(bench.cache(REVISION).lookup(&sha), None);
+        let manager = bench.manager();
+        for claim in [
+            "SHA=beef",
+            "REV=other",
+            "REV=",
+            "DIRTY=true",
+            "PROFILE=play-o2",
+            "OVERLAYS=refuse",
+            "OVERLAYS=",
+        ] {
+            std::fs::write(bench.dir.path().join("claims"), claim).unwrap();
+            manager.request([rom.clone()]);
+            until(claim, || {
+                matches!(manager.phase(&rom), Some(Phase::Failed(_)))
+            });
+            assert_eq!(bench.cache(REVISION).lookup(&sha), None, "{claim}");
+        }
+        std::fs::write(bench.dir.path().join("claims"), "").unwrap();
+        manager.request([rom.clone()]);
+        until("honest", || manager.phase(&rom) == Some(Phase::Ready));
+
+        // As written before receipts said how a game was built.
+        let cache = bench.cache(REVISION);
+        let text = std::fs::read(cache.receipt(&sha)).unwrap();
+        let mut receipt: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        receipt.as_object_mut().unwrap().remove("overlays");
+        std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
+        assert_eq!(cache.standing(&sha), Standing::Stale);
     }
 
     #[test]
@@ -1425,7 +1674,7 @@ mod tests {
         let bench = Bench::new("");
         let cache = bench.cache(REVISION);
         let publish = |sha: &str| {
-            private_dir(&cache.dir(sha)).unwrap();
+            cache.own(&cache.dir(sha)).unwrap();
             let built = bench.dir.path().join("built");
             std::fs::write(&built, sha).unwrap();
             cache.publish(sha, &built, 1.0).unwrap();
@@ -1437,7 +1686,11 @@ mod tests {
         let game = publish(wanted);
         let other_game = publish(other);
 
-        let target = |installed, exe| cache.relaunch_target(wanted, installed, exe);
+        let target = |installed, exe| {
+            let launch = cache.relaunch_target(wanted, installed, exe)?;
+            launch.give_up();
+            Some(launch.game)
+        };
         assert_eq!(target(None, Some(&app)), Some(game.clone()));
         assert_eq!(target(Some(other), Some(&other_game)), Some(game.clone()));
         assert_eq!(target(Some(wanted), Some(&game)), None);
@@ -1447,7 +1700,7 @@ mod tests {
         // The app started `game`, which turns out to carry `other`'s code. It
         // may have been started through a link.
         let link = bench.dir.path().join("link");
-        std::os::unix::fs::symlink(&game, &link).unwrap();
+        symlink(&game, &link).unwrap();
         assert_eq!(target(Some(other), Some(&link)), None);
         assert_eq!(cache.lookup(wanted), None, "a later build can replace it");
         assert_eq!(target(None, Some(&app)), None);
@@ -1520,8 +1773,8 @@ mod tests {
         let manager = AotManager::with_engine(
             bench.cache(REVISION),
             Err(error.clone()),
-            bench.dir.path().join("playing.lock"),
-            AUTOMATIC,
+            bench.profile(),
+            BesideGame::Hold,
             Play::Nothing,
             || {},
         );
@@ -1590,8 +1843,8 @@ mod tests {
             });
             // Asking the policy again must change nothing.
             manager.shelve(games.clone());
-            manager.set_automatic(false);
-            manager.set_automatic(true);
+            manager.set_automatic(false).unwrap();
+            manager.set_automatic(true).unwrap();
             std::thread::sleep(2 * PLAY_POLL);
             assert_eq!(bench.count("runs"), runs);
         };
@@ -1617,22 +1870,191 @@ mod tests {
     }
 
     #[test]
-    fn a_game_in_another_process_stops_a_build_where_it_is_until_it_ends() {
+    fn a_game_in_another_window_ends_a_build_which_starts_over_afterwards() {
         let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
         let rom = bench.rom("a.z64", 1);
         let manager = bench.automatic(REVISION);
         manager.shelve(shelf(&[(&rom, Source::Played)]));
         until("started", || bench.count("started") == 2);
         let game = bench.lease();
-        until("stopped", || {
-            manager.phase(&rom) == Some(Phase::Paused) && all_stopped(&bench.pids())
-        });
+        until("gone", || all_gone(&bench.pids()));
         bench.touch("go");
         std::thread::sleep(2 * PLAY_POLL);
-        assert_eq!(manager.phase(&rom), Some(Phase::Paused));
+        assert_eq!(manager.phase(&rom), Some(Phase::Queued));
+        assert_eq!(bench.count("started"), 2);
         drop(game);
         until("ready", || manager.phase(&rom) == Some(Phase::Ready));
-        assert_eq!(bench.count("started"), 2, "the same build went on");
+    }
+
+    /// Two copies of one game are one build, so the lock is per digest.
+    #[test]
+    fn a_home_build_gives_way_to_the_drawer_of_a_running_game() {
+        let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
+        let [rom, twin] = ["a.z64", "copy.z64"].map(|name| bench.rom(name, 1));
+        let home = bench.automatic(REVISION);
+        home.shelve(shelf(&[(&rom, Source::Added)]));
+        until("home build", || bench.count("started") == 2);
+        let _playing = bench.lease();
+        let drawer = bench.beside_a_game(BesideGame::Hold);
+        drawer.request([twin.clone()]);
+        until("drawer build", || bench.count("started") == 4);
+        assert_eq!(home.phase(&rom), Some(Phase::Queued));
+        bench.touch("go");
+        until("ready", || drawer.phase(&twin) == Some(Phase::Ready));
+    }
+
+    #[test]
+    fn a_match_run_from_one_window_stops_the_builds_of_all() {
+        let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
+        let [asked, played] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+        let room = bench.automatic(REVISION);
+        let peer = bench.automatic(REVISION);
+        peer.request([asked.clone()]);
+        until("started", || bench.count("started") == 2);
+        room.set_play(Play::Match);
+        // The policy value that lets builds run beside a solo game. Its own
+        // game is not the match.
+        let _playing = bench.lease();
+        let solo = bench.beside_a_game(BesideGame::Background);
+        solo.shelve(shelf(&[(&played, Source::Played)]));
+        until("stopped", || all_gone(&bench.pids()));
+        until("queued", || solo.phase(&played) == Some(Phase::Queued));
+        std::thread::sleep(2 * PLAY_POLL);
+        assert_eq!(peer.phase(&asked), Some(Phase::Queued), "requests too");
+        assert_eq!(bench.count("started"), 2);
+        room.set_play(Play::Nothing);
+        bench.touch("go");
+        until("both", || {
+            peer.phase(&asked) == Some(Phase::Ready) && solo.phase(&played) == Some(Phase::Ready)
+        });
+    }
+
+    #[test]
+    fn nothing_starts_when_nobody_can_tell_whether_a_match_runs() {
+        let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
+        let rom = bench.rom("a.z64", 1);
+        std::fs::create_dir(bench.dir.path().join("match.lock")).unwrap();
+        let manager = bench.manager();
+        manager.request([rom.clone()]);
+        std::thread::sleep(2 * PLAY_POLL);
+        assert_eq!(manager.phase(&rom), Some(Phase::Queued));
+        assert_eq!(bench.count("started"), 0);
+    }
+
+    #[test]
+    fn the_switch_ends_automatic_builds_in_every_window() {
+        let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
+        let [auto, asked] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+        let one = bench.automatic(REVISION);
+        let other = bench.automatic(REVISION);
+        other.shelve(shelf(&[(&auto, Source::Played)]));
+        until("started", || bench.count("started") == 2);
+        let automatic = bench.pids();
+        other.request([asked.clone()]);
+        until("both started", || bench.count("started") == 4);
+        one.set_automatic(false).unwrap();
+        until("killed", || all_gone(&automatic));
+        assert_eq!(other.automatic(), Some(false));
+        assert_eq!(other.phase(&auto), Some(Phase::InstantReady));
+        bench.touch("go");
+        until("request", || other.phase(&asked) == Some(Phase::Ready));
+        assert_eq!(bench.count("started"), 4);
+
+        // Not saved: this window still obeys the player.
+        std::fs::write(bench.dir.path().join("fn64.toml"), "native = [").unwrap();
+        assert!(one.set_automatic(true).is_err());
+        assert_eq!(one.automatic(), Some(true));
+        assert_eq!(other.automatic(), Some(false), "keeps what it last read");
+    }
+
+    /// The player may only ever start games from scripts, one after another.
+    #[test]
+    fn a_closed_game_is_built_alone_and_gives_way_to_the_next() {
+        let bench = Bench::new(&format!("{WAIT}echo native > $OUT\n{BUILT}"));
+        let rom = bench.rom("a.z64", 1);
+        let close = || {
+            let closed = manager_in(bench.dir.path(), REVISION, BesideGame::Hold, Play::Closed);
+            closed.shelve(shelf(&[(&rom, Source::Played)]));
+            closed
+        };
+        let closed = close();
+        until("started", || bench.count("started") == 2);
+        assert!(closed.working());
+        for pid in bench.pids() {
+            // The kernel may raise a process for an instant as it wakes.
+            until("in the background", || in_background(&pid));
+        }
+        let next = bench.lease();
+        until("gave way", || !closed.working());
+        assert!(all_gone(&bench.pids()));
+        assert!(
+            !until_settled(&close(), &rom),
+            "nor does it start beside a game"
+        );
+        drop(next);
+        drop(closed);
+
+        bench.touch("go");
+        assert!(until_settled(&close(), &rom));
+        let sha = rom_sha256(&rom).unwrap();
+        assert_eq!(bench.cache(REVISION).standing(&sha), Standing::Current);
+
+        // Switched off, there is nothing to stay for.
+        let other = bench.rom("b.z64", 2);
+        bench.profile().set_automatic(false).unwrap();
+        let off = close();
+        off.shelve(shelf(&[(&other, Source::Played)]));
+        assert!(!until_settled(&off, &other));
+        assert_eq!(off.phase(&other), Some(Phase::InstantReady));
+        assert_eq!(bench.count("started"), 4);
+    }
+
+    /// Wait as the closed game's process does. Returns whether `rom` is built.
+    fn until_settled(manager: &AotManager, rom: &Path) -> bool {
+        until("settled", || !manager.working());
+        manager.phase(rom) == Some(Phase::Ready)
+    }
+
+    fn in_background(pid: &str) -> bool {
+        if cfg!(target_os = "macos") {
+            // Priority 4 is the background band, on efficiency cores.
+            ps("pri", pid) == "4"
+        } else {
+            ps("nice", pid) == "19"
+        }
+    }
+
+    #[test]
+    fn what_a_dead_builder_leaves_running_dies_before_the_build_ends() {
+        // Its child holds the output pipe open, or lets go of it.
+        for output in ["", ">/dev/null"] {
+            for end in ["kill -9 $$", &format!("echo native > $OUT\n{BUILT}")] {
+                let bench = Bench::new(&format!(
+                    "sleep 600 {output} 2>&1 &\necho $! >> $B/started\n{end}"
+                ));
+                let rom = bench.rom("a.z64", 1);
+                let manager = bench.manager();
+                manager.request([rom.clone()]);
+                until("over", || {
+                    matches!(manager.phase(&rom), Some(Phase::Failed(_) | Phase::Ready))
+                });
+                assert!(all_gone(&bench.pids()), "{output:?} {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_builder_that_closed_its_output_can_still_be_stopped() {
+        let bench = Bench::new("echo $$ >> $B/started\nexec >&-\nexec sleep 600");
+        let rom = bench.rom("a.z64", 1);
+        let manager = bench.manager();
+        manager.request([rom.clone()]);
+        until("started", || bench.count("started") == 1);
+        // Long enough for the end of the output to be noticed.
+        std::thread::sleep(PLAY_POLL);
+        manager.set_play(Play::Match);
+        until("gone", || all_gone(&bench.pids()));
+        assert_eq!(manager.phase(&rom), Some(Phase::Queued));
     }
 
     #[test]
@@ -1641,11 +2063,7 @@ mod tests {
         let [current, other] = [("a", 1), ("b", 2)].map(|(n, fill)| bench.rom(n, fill));
         let games = shelf(&[(&current, Source::Played), (&other, Source::Played)]);
         let host = |beside_game, play| {
-            let knobs = NativeKnobs {
-                automatic: true,
-                beside_game,
-            };
-            let manager = manager_in(bench.dir.path(), REVISION, knobs, play);
+            let manager = manager_in(bench.dir.path(), REVISION, beside_game, play);
             manager.shelve(games.clone());
             until("scan", || manager.phase(&other).is_some());
             manager
@@ -1666,12 +2084,8 @@ mod tests {
         assert_eq!(manager.phase(&other), Some(Phase::Queued), "one at a time");
         assert_eq!(manager.phase(&current), Some(Phase::Discovering));
         for pid in bench.pids() {
-            if cfg!(target_os = "macos") {
-                // Priority 4 is the background band, on efficiency cores.
-                assert_eq!(ps("pri", &pid), "4");
-            } else {
-                assert_eq!(ps("nice", &pid), "19");
-            }
+            // The kernel may raise a process for an instant as it wakes.
+            until("in the background", || in_background(&pid));
         }
         bench.touch("go");
         until("both", || manager.phase(&other) == Some(Phase::Ready));
@@ -1693,16 +2107,17 @@ mod tests {
         until("request started", || {
             bench.count("started") == 2 * limit + 2
         });
-        let paused = roms
+        let running = roms
             .iter()
-            .filter(|rom| manager.phase(rom) == Some(Phase::Paused))
+            .filter(|rom| manager.phase(rom) == Some(Phase::Discovering))
             .count();
-        assert_eq!(paused, 1, "it borrowed one automatic build's place");
+        assert_eq!(running, limit, "it took one automatic build's place");
 
-        manager.set_automatic(false);
-        for rom in &roms[..5] {
-            assert_eq!(manager.phase(rom), Some(Phase::InstantReady));
-        }
+        manager.set_automatic(false).unwrap();
+        until("automatic builds forgotten", || {
+            let forgotten = |rom: &PathBuf| manager.phase(rom) == Some(Phase::InstantReady);
+            roms[..5].iter().all(forgotten)
+        });
         until("automatic builds killed", || all_gone(&automatic));
         assert_eq!(manager.phase(asked), Some(Phase::Discovering));
         assert_eq!(manager.automatic(), Some(false));
@@ -1712,24 +2127,11 @@ mod tests {
         });
         assert_eq!(bench.count("started"), 2 * limit + 2, "nothing else ran");
 
-        manager.set_automatic(true);
+        manager.set_automatic(true).unwrap();
         until("switched on again", || {
             roms.iter()
                 .all(|rom| manager.phase(rom) == Some(Phase::Ready))
         });
-    }
-
-    #[test]
-    fn shutting_down_a_stopped_build_leaves_no_process() {
-        let bench = Bench::new(WAIT);
-        let rom = bench.rom("a.z64", 1);
-        let manager = bench.manager();
-        manager.request([rom.clone()]);
-        until("started", || bench.count("started") == 2);
-        manager.set_play(Play::Match);
-        until("stopped", || all_stopped(&bench.pids()));
-        assert_eq!(manager.shutdown(), [rom]);
-        until("gone", || all_gone(&bench.pids()));
     }
 
     const HOST_DIR: &str = "AOT_TEST_HOST_DIR";
@@ -1742,7 +2144,7 @@ mod tests {
         let Some(dir) = std::env::var_os(HOST_DIR).map(PathBuf::from) else {
             return;
         };
-        let manager = manager_in(&dir, REVISION, AUTOMATIC, Play::Nothing);
+        let manager = manager_in(&dir, REVISION, BesideGame::Hold, Play::Nothing);
         manager.shelve(shelf(&[(&dir.join("a.z64"), Source::Played)]));
         if std::env::var_os(HOST_REPLACES_ITSELF).is_some() {
             until("shard", || dir.join("shard-done").exists());
@@ -1778,20 +2180,13 @@ mod tests {
     }
 
     #[test]
-    fn a_host_killed_with_its_build_stopped_leaves_no_process() {
+    fn a_killed_hosts_build_leaves_no_process() {
         let bench = Bench::new(WAIT);
         bench.rom("a.z64", 1);
-        for stopped in [false, true] {
-            let _ = std::fs::remove_file(bench.dir.path().join("started"));
-            let host = Host::start(&bench, false);
-            until("started", || bench.count("started") == 2);
-            let pids = bench.pids();
-            let game = stopped.then(|| bench.lease());
-            until("stopped", || !stopped || all_stopped(&pids));
-            drop(host);
-            until("gone", || all_gone(&pids));
-            drop(game);
-        }
+        let host = Host::start(&bench, false);
+        until("started", || bench.count("started") == 2);
+        drop(host);
+        until("gone", || all_gone(&bench.pids()));
     }
 
     /// Play replaces the home window's process, and short sessions depend on
@@ -1813,11 +2208,7 @@ mod tests {
         until("gone", || all_gone(&pids));
         assert!(host.0.try_wait().unwrap().is_none(), "the new image runs");
 
-        let knobs = NativeKnobs {
-            automatic: true,
-            beside_game: BesideGame::Background,
-        };
-        let game = manager_in(bench.dir.path(), REVISION, knobs, Play::Solo);
+        let game = bench.beside_a_game(BesideGame::Background);
         game.shelve(shelf(&[(&rom, Source::Played)]));
         until("ready", || game.phase(&rom) == Some(Phase::Ready));
         let seen = std::fs::read_to_string(bench.dir.path().join("seen")).unwrap();
@@ -1832,7 +2223,10 @@ mod tests {
         left.sort();
         let game = format!("fn64-{sha}");
         let receipt = format!("{game}.json");
-        assert_eq!(left, ["build.lock", "build.log", &game, &receipt]);
+        assert_eq!(
+            left,
+            [BUILD_LOCK, "build.log", &game, &receipt, PUBLISH_LOCK]
+        );
     }
 
     #[test]
@@ -1848,17 +2242,20 @@ mod tests {
         };
         let kept = [
             folder(cache.dir(&busy).join(".build-1-0")),
-            folder(cache.scratch(&dead).join(REVISION)),
+            folder(cache.scratch(&dead).join(REVISION).join(SHARD_CACHE)),
             folder(cache.dir("not a digest").join(".build-1-0")),
             folder(outside.join(".build-1-0")),
         ];
         let removed = [
             folder(cache.dir(&dead).join(".build-1-0")),
+            // Nobody may ever build this game again.
+            folder(cache.scratch(&dead).join("old engine")),
+            folder(cache.scratch(&dead).join(REVISION).join("half-linked")),
             folder(cache.root.join("scratch")),
         ];
-        std::os::unix::fs::symlink(&outside, cache.dir(&link)).unwrap();
-        std::os::unix::fs::symlink(&outside, cache.dir(&dead).join(".build-2-0")).unwrap();
-        let lock = cache.build_lock(&busy).unwrap();
+        symlink(&outside, cache.dir(&link)).unwrap();
+        symlink(&outside, cache.dir(&dead).join(".build-2-0")).unwrap();
+        let lock = cache.lock_file(&busy, BUILD_LOCK).unwrap();
         lock.try_lock().unwrap();
         cache.sweep().unwrap();
         for path in kept {
@@ -1874,6 +2271,208 @@ mod tests {
         }
         .sweep()
         .unwrap();
+    }
+
+    #[test]
+    fn a_link_in_the_cache_is_never_followed_to_write_or_delete() {
+        for level in [
+            "root", "game", "scratch", "revision", "shards", "log", "failure", "lock",
+        ] {
+            let bench = Bench::new(&format!("[ -e $B/fail ] && exit 3\necho x > $OUT\n{BUILT}"));
+            let rom = bench.rom("a.z64", 1);
+            let sha = rom_sha256(&rom).unwrap();
+            let cache = bench.cache(REVISION);
+            let outside = bench.dir.path().join("saves");
+            let scratch = cache.scratch(&sha).join(REVISION);
+            let (link, victim, followed) = match level {
+                "root" => (cache.root.clone(), "scratch/data", false),
+                "game" => (cache.dir(&sha), ".build-old/data", false),
+                "scratch" => (cache.scratch(&sha), "slot/data", false),
+                "revision" => (scratch, "slot/data", false),
+                "shards" => (scratch.join(SHARD_CACHE), "slot/data", false),
+                "log" => (cache.dir(&sha).join("build.log"), "save", true),
+                "failure" => (cache.failure(&sha), "save", true),
+                _ => (cache.dir(&sha).join(BUILD_LOCK), "save", false),
+            };
+            let victim = outside.join(victim);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+            std::fs::write(&victim, "KEEP").unwrap();
+            let target = if victim.ends_with("save") {
+                &victim
+            } else {
+                &outside
+            };
+            symlink(target, &link).unwrap();
+            if level == "failure" {
+                bench.touch("fail");
+            }
+            let _ = cache.sweep();
+            let manager = bench.automatic(REVISION);
+            manager.shelve(shelf(&[(&rom, Source::Played)]));
+            until(level, || match manager.phase(&rom) {
+                Some(Phase::Ready) => true,
+                Some(Phase::Failed(reason)) => {
+                    // Files are replaced; a linked folder is named and left.
+                    assert!(followed || reason.contains("cannot"), "{reason}");
+                    true
+                }
+                _ => false,
+            });
+            assert_eq!(
+                manager.phase(&rom) == Some(Phase::Ready),
+                level == "log",
+                "{level}"
+            );
+            manager.shutdown();
+            assert_eq!(std::fs::read(&victim).unwrap(), b"KEEP", "{level}");
+        }
+    }
+
+    /// The interleaving [`Cache::publish`] closes: a launch verified the old
+    /// build, and another engine's is published before the launch becomes it.
+    #[test]
+    fn a_build_cannot_be_replaced_between_its_check_and_its_launch() {
+        let bench = Bench::new("");
+        let [old, new] = ["old", "new"].map(|revision| bench.cache(revision));
+        let sha = "a".repeat(64);
+        old.own(&old.dir(&sha)).unwrap();
+        let built = |text: &str| {
+            let file = bench.dir.path().join(text);
+            std::fs::write(&file, text).unwrap();
+            file
+        };
+        old.publish(&sha, &built("one"), 1.0).unwrap();
+        let app = bench.dir.path().join("app");
+        let launch = old.relaunch_target(&sha, None, Some(&app)).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (new, sha, two) = (&new, &sha, built("two"));
+            scope.spawn(move || {
+                new.publish(sha, &two, 1.0).unwrap();
+                tell.send(()).unwrap();
+            });
+            assert!(told.recv_timeout(PLAY_POLL).is_err(), "it waits");
+            assert_eq!(std::fs::read(&launch.game).unwrap(), b"one");
+            launch.give_up();
+            drop(launch);
+            told.recv().unwrap();
+        });
+        assert_eq!(old.lookup(&sha), None);
+        assert!(new.lookup(&sha).is_some());
+
+        // A receipt that cannot be written leaves the last build usable.
+        let three = built("three");
+        std::fs::create_dir(three.with_extension("json")).unwrap();
+        assert!(old.publish(&sha, &three, 1.0).is_err());
+        assert!(new.lookup(&sha).is_some());
+    }
+
+    /// Not a test: the native game the next one starts.
+    #[test]
+    #[ignore = "a child process of another test"]
+    fn native_game() {
+        let Some(dir) = std::env::var_os(HOST_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let sha = "a".repeat(64);
+        let cache = Cache {
+            root: dir.join("cache"),
+            revision: REVISION.to_owned(),
+        };
+        if std::env::var_os(HOST_REPLACES_ITSELF).is_some() {
+            let launch = cache.relaunch_target(&sha, None, Some(&dir)).unwrap();
+            // The process that found the marker's game becomes it.
+            let error = Command::new(std::env::current_exe().unwrap())
+                .args(std::env::args_os().skip(1))
+                .env_remove(HOST_REPLACES_ITSELF)
+                .exec();
+            launch.give_up();
+            panic!("cannot become the game: {error}");
+        }
+        assert!(cache.relaunch_target(&sha, Some(&sha), None).is_none());
+        std::fs::write(dir.join("booting"), "").unwrap();
+        until("told", || dir.join("go").exists());
+        match std::fs::read_to_string(dir.join("go")).unwrap().as_str() {
+            "abort" => std::process::abort(),
+            "panic" => panic!("EntryNotAdmitted"),
+            "start" => {
+                crate::native_start::over();
+                std::process::abort();
+            }
+            _ => std::thread::sleep(Duration::from_secs(600)),
+        }
+    }
+
+    #[test]
+    fn a_native_game_that_crashes_before_it_starts_is_not_chosen_again() {
+        for (end, crashed) in [
+            ("abort", true),
+            ("panic", true),
+            ("KILL", true),
+            ("start", false),
+            ("INT", false),
+            ("TERM", false),
+            ("HUP", false),
+        ] {
+            let bench = Bench::new("");
+            let cache = bench.cache(REVISION);
+            let sha = "a".repeat(64);
+            let built = bench.dir.path().join("built");
+            cache.own(&cache.dir(&sha)).unwrap();
+            std::fs::write(&built, "game").unwrap();
+            cache.publish(&sha, &built, 1.0).unwrap();
+            let app = bench.dir.path().join("app");
+            let next = || cache.relaunch_target(&sha, None, Some(&app));
+
+            let mut game = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "aot_manager::tests::native_game", "--ignored"])
+                .env(HOST_DIR, bench.dir.path())
+                .env(HOST_REPLACES_ITSELF, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            until("booting", || bench.dir.path().join("booting").exists());
+            assert!(cache.starting(&sha).exists(), "{end}");
+            std::fs::write(bench.dir.path().join("told"), end).unwrap();
+            std::fs::rename(bench.dir.path().join("told"), bench.dir.path().join("go")).unwrap();
+            if end.chars().all(char::is_uppercase) {
+                let signal = format!("-{end}");
+                let mut kill = Command::new("/bin/kill");
+                kill.args([&signal, &game.id().to_string()]);
+                assert!(kill.status().unwrap().success());
+            }
+            assert!(!game.wait().unwrap().success());
+
+            let launch = next();
+            assert_eq!(launch.is_none(), crashed, "{end}");
+            launch.inspect(Launch::give_up);
+            if crashed {
+                assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+                assert!(next().is_none(), "for good");
+                // Until it is built again.
+                std::fs::write(&built, "better").unwrap();
+                cache.publish(&sha, &built, 1.0).unwrap();
+                assert!(next().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_still_starting_in_another_window_has_not_crashed() {
+        let bench = Bench::new("");
+        let cache = bench.cache(REVISION);
+        let sha = "a".repeat(64);
+        cache.own(&cache.dir(&sha)).unwrap();
+        let built = bench.dir.path().join("built");
+        std::fs::write(&built, "game").unwrap();
+        cache.publish(&sha, &built, 1.0).unwrap();
+        let app = bench.dir.path().join("app");
+        let first = cache.relaunch_target(&sha, None, Some(&app));
+        assert!(first.is_some());
+        drop(first);
+        assert!(cache.relaunch_target(&sha, None, Some(&app)).is_some());
     }
 
     #[test]

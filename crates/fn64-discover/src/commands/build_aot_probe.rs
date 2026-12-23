@@ -31,6 +31,17 @@ pub(super) enum OverlayPolicy {
     Native,
 }
 
+impl OverlayPolicy {
+    /// As given to `--overlays`, for the build record.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Refuse => "refuse",
+            Self::Dynamic => "dynamic",
+            Self::Native => "native",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "fn64-discover build-aot-probe")]
 pub(super) struct Args {

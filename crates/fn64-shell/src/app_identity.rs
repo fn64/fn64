@@ -119,6 +119,16 @@ pub fn install_platform_icon_from_rgba(rgba: &[u8]) {
     }
 }
 
+/// Label the Dock icon, for an app at work without a window.
+#[cfg(target_os = "macos")]
+pub fn set_dock_badge(text: &str) {
+    use objc2_foundation::{MainThreadMarker, NSString};
+    let mtm = MainThreadMarker::new().expect("fn64-shell: AppKit needs the main thread");
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    // SAFETY: on the main thread, with an object that outlives the call.
+    unsafe { app.dockTile().setBadgeLabel(Some(&NSString::from_str(text))) };
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn install_platform_icon_from_rgba(_rgba: &[u8]) {}
 

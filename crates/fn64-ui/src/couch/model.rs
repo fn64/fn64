@@ -28,8 +28,6 @@ pub enum NativeStatus<'a> {
     Queued,
     Discovering,
     Compiling,
-    /// Started, and waiting for something more urgent to finish.
-    Paused,
     Ready,
     Failed {
         reason: &'a str,
@@ -44,7 +42,6 @@ impl NativeStatus<'_> {
             Self::Queued => Some("Waiting to build"),
             Self::Discovering => Some("Reading the game…"),
             Self::Compiling => Some("Building native version…"),
-            Self::Paused => Some("Build paused"),
             Self::Ready => Some("Native Ready"),
             Self::Failed { .. } => Some("Native Failed"),
         }
@@ -56,10 +53,7 @@ impl NativeStatus<'_> {
     }
 
     pub const fn in_progress(self) -> bool {
-        matches!(
-            self,
-            Self::Queued | Self::Discovering | Self::Compiling | Self::Paused
-        )
+        matches!(self, Self::Queued | Self::Discovering | Self::Compiling)
     }
 }
 

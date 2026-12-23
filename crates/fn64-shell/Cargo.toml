@@ -105,8 +105,8 @@ libc = "0.2"
 # winit has no macOS window-icon operation; AppKit owns the process-wide Dock
 # icon. These are the same objc2 versions/features winit 0.30 already builds.
 objc2 = "0.5.2"
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSBitmapImageRep", "NSGraphics", "NSImage", "NSImageRep", "NSResponder"] }
-objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSBitmapImageRep", "NSDockTile", "NSGraphics", "NSImage", "NSImageRep", "NSResponder"] }
+objc2-foundation = { version = "0.2.2", features = ["NSGeometry", "NSString"] }
 
 [dev-dependencies]
 tempfile = "3"

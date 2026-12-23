@@ -89,6 +89,8 @@ pub(super) struct WindowApp {
     native: Option<NativeBuild>,
     #[cfg(target_os = "macos")]
     thermal_sample: Option<Instant>,
+    #[cfg(not(fn64_game_linked))]
+    leaves_a_build: bool,
     /// Handed to the drawer when the window opens.
     room: Option<fn64_net::room::RoomLinkClient>,
 }
@@ -104,8 +106,19 @@ struct NativeBuild {
     /// Nothing compiles during a match.
     in_match: bool,
     paths: crate::profile_paths::ProfilePaths,
-    /// Where the automatic-build setting is saved.
-    config_file: Option<std::path::PathBuf>,
+}
+
+#[cfg(not(fn64_game_linked))]
+impl NativeBuild {
+    /// Whether an automatic build could still help the next launch.
+    fn is_unfinished(&self) -> bool {
+        use crate::aot_manager::Phase;
+        let settled = matches!(
+            self.builds.phase(&self.rom),
+            Some(Phase::Ready | Phase::Failed(_))
+        );
+        !settled && !self.running && !self.in_match && self.builds.automatic() == Some(true)
+    }
 }
 
 impl WindowApp {
@@ -179,6 +192,8 @@ impl WindowApp {
             native: None,
             #[cfg(target_os = "macos")]
             thermal_sample: None,
+            #[cfg(not(fn64_game_linked))]
+            leaves_a_build: false,
             room,
         }
     }
@@ -199,17 +214,24 @@ impl WindowApp {
         let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
         let in_match = knobs.netplay.is_some();
         let play = if in_match { Play::Match } else { Play::Solo };
+        let config_file = knobs.config_file();
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let notify = changed.clone();
-        let builds = AotManager::new(&paths, knobs.native, play, move || {
-            notify.store(true, std::sync::atomic::Ordering::Release);
-        });
+        let builds = AotManager::new(
+            &paths,
+            config_file,
+            knobs.native.beside_game,
+            play,
+            move || {
+                notify.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
         let mut shelf = vec![Shelved {
             path: rom.clone(),
             source: Source::Played,
         }];
         if builds.may_build_automatically() {
-            let others = crate::rom_drop::shelved(&crate::rom_shelf::discover(&paths));
+            let others = crate::rom_shelf::build_candidates(&paths);
             shelf.extend(others.into_iter().filter(|game| game.path != rom));
         }
         builds.shelve(shelf);
@@ -220,7 +242,6 @@ impl WindowApp {
             running,
             in_match,
             paths,
-            config_file: knobs.config_file(),
         });
     }
 
@@ -229,12 +250,7 @@ impl WindowApp {
         let Some(native) = &self.native else {
             return;
         };
-        native.builds.set_automatic(on);
-        let saved = match &native.config_file {
-            Some(file) => crate::cli::save_automatic_native(file, on),
-            None => Err(std::io::Error::other("this system has no settings folder")),
-        };
-        if let Err(error) = saved {
+        if let Err(error) = native.builds.set_automatic(on) {
             self.couch_note(&format!("Cannot save this setting: {error}"));
         }
     }
@@ -334,6 +350,10 @@ impl WindowApp {
         // A build must not outlive this process image into a restart.
         #[cfg(not(fn64_game_linked))]
         if let Some(native) = self.native.take() {
+            self.leaves_a_build = native.is_unfinished()
+                && !self.restart_requested
+                && !self.census_armed
+                && ["window-close", "escape-key"].contains(&self.exit_path);
             let unfinished = native.builds.shutdown();
             let saved = crate::rom_shelf::add_unfinished_builds(&native.paths, &unfinished);
             if let Err(error) = saved {
@@ -342,9 +362,22 @@ impl WindowApp {
         }
         self.join_session();
         match self.joined.take()? {
-            Ok(report) => Some(report),
+            Ok(report) => {
+                #[cfg(not(fn64_game_linked))]
+                if report.exit_code.unwrap_or(0) == 0 {
+                    crate::native_start::over();
+                }
+                Some(report)
+            }
             Err(panic) => std::panic::resume_unwind(panic),
         }
+    }
+
+    /// Whether the player closed a game whose native build is to be finished
+    /// now that nothing runs beside it.
+    #[cfg(not(fn64_game_linked))]
+    pub(super) fn leaves_a_build(&self) -> bool {
+        self.leaves_a_build
     }
 
     pub(super) fn exit_code(&self) -> Option<i32> {
@@ -1520,6 +1553,8 @@ impl WindowApp {
                 if self.pending.is_none() {
                     return;
                 }
+                #[cfg(not(fn64_game_linked))]
+                crate::native_start::over();
                 if self.surface_occluded {
                     // Hidden windows can stop receiving RedrawRequested; the
                     // CPU-side diagnostics that need every field already ran
@@ -1603,6 +1638,11 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         // its ABI teardown completes before process teardown can begin. Its
         // panic, if any, is kept for `finish`: unwinding from here would cross
         // AppKit frames.
+        #[cfg(not(fn64_game_linked))]
+        if !self.shutdown_sent {
+            // Quit from the menu or the Dock: this process never returns.
+            crate::native_start::over();
+        }
         self.join_session();
     }
 }

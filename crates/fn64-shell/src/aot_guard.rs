@@ -1,10 +1,9 @@
-//! A build's process group, which can be stopped and never outlives fn64.
+//! A build's process group, which never outlives its builder or fn64.
 //!
-//! A small shell process, the guard, waits on a pipe only fn64 writes to. If
-//! fn64 quits, crashes, is killed or replaces its image, the pipe closes and
-//! the guard kills the group. SIGKILL also ends stopped processes. The builder
-//! waits for a go signal that is sent once its guard exists, so no build is
-//! ever unguarded.
+//! A small shell process, the guard, waits on a pipe held by fn64. When the
+//! build ends, or fn64 quits, crashes, is killed or replaces its image, the
+//! pipe closes and the guard kills the group. The builder waits for a go
+//! signal that is sent once its guard exists, so no build is ever unguarded.
 //!
 //! Spawn under one lock: a child forked while another build's pipes are being
 //! made could inherit them and hide fn64's death from that build's guard.
@@ -55,25 +54,16 @@ pub struct Leash(std::convert::Infallible);
 
 #[cfg(not(unix))]
 impl Leash {
-    pub fn stop(&self) {
-        match self.0 {}
-    }
-
-    pub fn resume(&self) {
-        match self.0 {}
-    }
-
     pub fn kill(&mut self) {
-        match self.0 {}
-    }
-
-    pub fn release(self) {
         match self.0 {}
     }
 }
 
+#[cfg(not(unix))]
+pub fn wait_for_exit(_builder: &Child) {}
+
 #[cfg(unix)]
-pub use unix::Leash;
+pub use unix::{wait_for_exit, Leash};
 
 #[cfg(unix)]
 mod unix {
@@ -84,12 +74,12 @@ mod unix {
 
     const GATE: &str = r#"read -r go && exec "$@" </dev/null"#;
     /// Killing twice catches a process forked during the first pass.
-    const GUARD: &str = r#"read -r finished || {
-        kill -s KILL -- "-$0"; sleep 0.1; kill -s KILL -- "-$0"; } 2>/dev/null"#;
+    const GUARD: &str = r#"read -r closed
+        { kill -s KILL -- "-$0"; sleep 0.1; kill -s KILL -- "-$0"; } 2>/dev/null"#;
 
-    /// Holds a running builder's group. Dropping it kills the group.
+    /// Holds a builder's group. Dropping it kills what is left of the group:
+    /// do so before reaping the builder, whose id could then name another.
     pub struct Leash {
-        group: libc::pid_t,
         /// `None` once the guard has been told to kill.
         pipe: Option<ChildStdin>,
         guard: Child,
@@ -126,7 +116,6 @@ mod unix {
             .spawn()
             .and_then(|mut guard| {
                 let leash = Leash {
-                    group: builder.id() as libc::pid_t,
                     pipe: guard.stdin.take(),
                     guard,
                 };
@@ -143,39 +132,27 @@ mod unix {
         }
     }
 
-    impl Leash {
-        /// Stop the group where it is. Repeat while it should stay stopped: a
-        /// process forked during one pass is caught by the next.
-        pub fn stop(&self) {
-            self.signal(libc::SIGSTOP);
-        }
-
-        pub fn resume(&self) {
-            self.signal(libc::SIGCONT);
-        }
-
-        fn signal(&self, signal: libc::c_int) {
-            // SAFETY: kill(2) takes no pointers. The builder leads this group
-            // and is not reaped before its leash is released, so the id cannot
-            // name another group.
-            unsafe {
-                libc::kill(-self.group, signal);
+    /// Wait until the builder itself ended, whatever became of its children
+    /// and its output, without reaping it.
+    pub fn wait_for_exit(builder: &Child) {
+        loop {
+            // SAFETY: an all-zero siginfo_t is valid, and waitid(2) only
+            // writes to it.
+            let result = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let flags = libc::WEXITED | libc::WNOWAIT;
+                libc::waitid(libc::P_PID, builder.id(), &mut info, flags)
+            };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
             }
         }
+    }
 
+    impl Leash {
         /// Have the guard kill the group, without waiting for it.
         pub fn kill(&mut self) {
             self.pipe = None;
-        }
-
-        /// The builder ended. Call before reaping it: a reaped id can be
-        /// reused, and the guard must not kill its next owner.
-        pub fn release(mut self) {
-            if let Some(mut pipe) = self.pipe.take() {
-                if let Err(error) = pipe.write_all(b"finished\n") {
-                    eprintln!("[fn64-shell] a native build lost its guard: {error}");
-                }
-            }
         }
     }
 

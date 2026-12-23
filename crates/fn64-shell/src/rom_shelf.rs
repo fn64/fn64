@@ -2,11 +2,14 @@
 //! player dropped on it, then ROMs found in the profile's `roms` folder, `~/ROMs` and its immediate subfolders. Nothing
 //! deeper is searched.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::aot_manager::Shelved;
 use crate::aot_policy::Source;
 use crate::profile_paths::ProfilePaths;
 
+/// How many games the shelf shows as recently played, and in all.
 const RECENT_LIMIT: usize = 12;
 const SHELF_LIMIT: usize = 256;
 
@@ -127,14 +130,13 @@ fn load_list(file: &Path) -> Vec<PathBuf> {
     })
 }
 
-/// Move `rom` to the front of the recent list.
+/// Move `rom` to the front of the list of played games.
 pub fn remember(paths: &ProfilePaths, rom: &Path) -> std::io::Result<()> {
     let rom = std::path::absolute(rom)?;
     let file = recent_file(paths);
     let mut recent = load_list(&file);
     recent.retain(|known| *known != rom);
     recent.insert(0, rom);
-    recent.truncate(RECENT_LIMIT);
     save_list(&file, &recent)
 }
 
@@ -198,21 +200,38 @@ fn collect(recent: Vec<PathBuf>, added: Vec<PathBuf>, folders: &[PathBuf]) -> Ve
         .iter()
         .flat_map(|folder| roms_in(folder))
         .map(|path| entry(path, Source::Found));
+    let mut known: HashSet<PathBuf> = shelf.iter().map(|rom| rom.path.clone()).collect();
     for rom in added.chain(found) {
-        if shelf.iter().all(|known| known.path != rom.path) {
+        if known.insert(rom.path.clone()) {
             shelf.push(rom);
         }
     }
+    shelf
+}
+
+fn library(paths: &ProfilePaths, played: usize) -> Vec<ShelfRom> {
+    let mut recent = load_list(&recent_file(paths));
+    recent.truncate(played);
+    collect(recent, load_list(&added_file(paths)), &game_folders(paths))
+}
+
+pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
+    let mut shelf = library(paths, RECENT_LIMIT);
     shelf.truncate(SHELF_LIMIT);
     shelf
 }
 
-pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
-    collect(
-        load_list(&recent_file(paths)),
-        load_list(&added_file(paths)),
-        &game_folders(paths),
-    )
+/// The games to consider for native builds: every one played or added, however
+/// many the shelf shows, and the found ones it has room for.
+pub fn build_candidates(paths: &ProfilePaths) -> Vec<Shelved> {
+    let games = library(paths, usize::MAX).into_iter().enumerate();
+    games
+        .filter(|(at, rom)| *at < SHELF_LIMIT || rom.source != Source::Found)
+        .map(|(_, rom)| Shelved {
+            path: rom.path,
+            source: rom.source,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -268,5 +287,39 @@ mod tests {
         save_unfinished_builds(&paths, std::slice::from_ref(&top)).unwrap();
         add_unfinished_builds(&paths, &[top.clone(), sub.clone()]).unwrap();
         assert_eq!(load_unfinished_builds(&paths), [top, sub]);
+    }
+
+    #[test]
+    fn every_played_or_added_game_can_be_built_however_long_the_shelf() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let games = |folder: &str, count: usize| -> Vec<PathBuf> {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let files = (0..count).map(|n| folder.join(format!("{n:03}.z64")));
+            files.inspect(|file| std::fs::write(file, "").unwrap()).collect()
+        };
+        let played = games("played", RECENT_LIMIT + 1);
+        let added = games("added", SHELF_LIMIT + 1);
+        let found = games("roms", 1);
+        for rom in &played {
+            remember(&paths, rom).unwrap();
+        }
+        add(&paths, &[dir.path().join("added")]).unwrap();
+
+        let shelf = discover(&paths);
+        assert_eq!(shelf.len(), SHELF_LIMIT);
+        let shown = |source| shelf.iter().filter(|rom| rom.source == source).count();
+        assert_eq!(shown(Source::Played), RECENT_LIMIT);
+        let builds = build_candidates(&paths);
+        let paths_of = |source| {
+            let games = builds.iter().filter(move |game| game.source == source);
+            games.map(|game| game.path.clone()).collect::<Vec<_>>()
+        };
+        let mut latest_first = played;
+        latest_first.reverse();
+        assert_eq!(paths_of(Source::Played), latest_first);
+        assert_eq!(paths_of(Source::Added), added);
+        assert_eq!(paths_of(Source::Found), [PathBuf::new(); 0], "{found:?}");
     }
 }
