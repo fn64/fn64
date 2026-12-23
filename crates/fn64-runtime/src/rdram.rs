@@ -400,6 +400,17 @@ impl<'a> RdramView<'a> {
         self.storage.get(start..start.checked_add(len)?)
     }
 
+    /// The guest words of a word-aligned span, or `None` if any is unmapped.
+    /// One bounds check covers them all, so a comparison loop vectorizes.
+    pub fn words(
+        self,
+        start: usize,
+        len: usize,
+    ) -> Option<impl ExactSizeIterator<Item = u32> + 'a> {
+        let words = self.storage_slice(start, len)?.chunks_exact(4);
+        Some(words.map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]])))
+    }
+
     /// Copy a device/struct byte sequence out in logical guest order.
     /// Copy a logical byte range out, one native word at a time.
     ///

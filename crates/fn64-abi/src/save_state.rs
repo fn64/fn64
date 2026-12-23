@@ -380,11 +380,20 @@ pub fn blocker() -> Option<SaveBlocker> {
     })
 }
 
-/// Why the session cannot be replaced right now: [`blocker`], or an EEPROM
-/// block the chip accepted but has not programmed. A load would drop that
-/// block before the player's save file, or a backup of it, ever held it.
+/// The `FN64_EXC_*` switches keep fields, last writers and recent history for
+/// one timeline. A load would mix another one into them.
+fn diagnostics_blocker() -> Option<SaveBlocker> {
+    crate::recompiled::exception_forensics::armed().then_some(SaveBlocker::Unsupported(
+        "an FN64_EXC_* switch is on, and its records cannot follow a load; run without it to load",
+    ))
+}
+
+/// Why the session cannot be replaced right now: exception diagnostics that a
+/// load would falsify, [`blocker`], or an EEPROM block the chip accepted but
+/// has not programmed. A load would drop that block before the player's save
+/// file, or a backup of it, ever held it.
 pub fn load_blocker() -> Option<SaveBlocker> {
-    blocker().or_else(|| {
+    diagnostics_blocker().or_else(blocker).or_else(|| {
         with_host(|host| host.device_fabric.pi_dma().pending_eeprom_write_snapshot())
             .map(|_| SaveBlocker::Busy("the cartridge is writing a save"))
     })
@@ -423,7 +432,7 @@ impl LoadableState {
     /// Replace the session, which must run the cartridge the state was
     /// captured from. An error leaves the session unchanged.
     pub fn restore(self) -> Result<(), SaveStateError> {
-        if let Some(blocker) = blocker() {
+        if let Some(blocker) = diagnostics_blocker().or_else(blocker) {
             return Err(blocker.into());
         }
         apply(self.0)?;

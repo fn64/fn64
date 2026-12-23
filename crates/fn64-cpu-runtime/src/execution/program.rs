@@ -239,6 +239,10 @@ pub fn generated_runner_runtime_source_receipt_v1() -> GeneratedRunnerRuntimeSou
             b"src/runtime/tests.rs",
             include_bytes!("../runtime/tests.rs"),
         ),
+        (
+            b"src/runtime/write_watch.rs",
+            include_bytes!("../runtime/write_watch.rs"),
+        ),
     ];
     let mut hasher = Sha256::new();
     hasher.update(b"fn64:generated-runner-runtime-source:v1:");
@@ -341,6 +345,10 @@ pub fn generated_runner_runtime_source_receipt_v2() -> GeneratedRunnerRuntimeSou
         (
             b"src/runtime/tests.rs",
             include_bytes!("../runtime/tests.rs"),
+        ),
+        (
+            b"src/runtime/write_watch.rs",
+            include_bytes!("../runtime/write_watch.rs"),
         ),
         (b"src/fpu.rs", include_bytes!("../fpu.rs")),
     ];

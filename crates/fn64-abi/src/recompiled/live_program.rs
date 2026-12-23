@@ -2790,9 +2790,11 @@ impl CanonicalLiveBlockProgramV1 {
                 ));
             }
         }
-        for (start, end) in changed {
-            fn64_cpu_runtime::notify_host_abi_write(start, end - start);
-        }
+        super::exception_forensics::publish_batch(
+            Some(view),
+            changed.iter().copied(),
+            fn64_cpu_runtime::notify_host_abi_write,
+        );
     }
 
     pub(super) fn reconcile_before_dispatch(&self, mem: &Rdram<'_>) {
@@ -3021,9 +3023,11 @@ impl CanonicalLiveBlockProgramV1 {
             }
         };
         let first_new_entry = state.borrow().entries.len();
-        for (physical_start, physical_end) in changed {
-            fn64_cpu_runtime::notify_host_abi_write(physical_start, physical_end - physical_start);
-        }
+        super::exception_forensics::publish_batch(
+            view.copied(),
+            changed.iter().copied(),
+            fn64_cpu_runtime::notify_host_abi_write,
+        );
         match (view, reusable_changed) {
             (Some(view), Some(changed)) => {
                 // Hand down the changed list computed at the top of this
@@ -3037,7 +3041,7 @@ impl CanonicalLiveBlockProgramV1 {
                 //
                 // Reuse is sound only if watched RDRAM cannot have changed
                 // between the two scans. The only thing that runs in between is
-                // the `notify_host_abi_write` loop above, and that writes no
+                // the `notify_host_abi_write` batch above, and that writes no
                 // guest memory: it is `notify_attributed_guest_write`
                 // (`fn64-cpu-runtime` `runtime/host.rs:464`), whose entire body is
                 // `mark_guest_write_pages` (a page-epoch counter),

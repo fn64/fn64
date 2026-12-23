@@ -317,6 +317,8 @@ struct Run {
     trace: Trace,
     timed_out: bool,
     stopped_at_divergence: Option<u64>,
+    /// `FN64_EXC_STORM_CUTOFF` ended the run.
+    exception_storm: bool,
     cap_kind: &'static str,
     emulation_secs: f64,
     save: Option<SaveState>,
@@ -338,6 +340,10 @@ struct Record<'a> {
     mute_from: Option<u64>,
     timed_out: bool,
     stopped_at_divergence: Option<u64>,
+    /// Present only when `FN64_EXC_STORM_CUTOFF` ended the run; the storm
+    /// itself is in `diag-census.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_by: Option<&'static str>,
     cap_kind: &'static str,
     cap_secs: u64,
     emulation_secs: f64,
@@ -373,6 +379,7 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         vi_fields: run.trace.frame.len() as u64,
         mute_from: args.mute_from,
         stopped_at_divergence: run.stopped_at_divergence,
+        stopped_by: run.exception_storm.then_some(fn64_diag::exception::ExceptionStorm::TAG),
         timed_out: run.timed_out,
         cap_kind: run.cap_kind,
         cap_secs: args.timeout_secs,
@@ -646,6 +653,7 @@ fn main() {
         trace: Trace::default(),
         timed_out: false,
         stopped_at_divergence: None,
+        exception_storm: false,
         cap_kind: "thread_cpu",
         emulation_secs: 0.0,
         save: None,
@@ -799,6 +807,10 @@ fn main() {
                 over_budget = true;
                 break;
             }
+            if fn64_diag::exception::storm().is_some() {
+                with_run(|run| run.exception_storm = true);
+                break;
+            }
             let next_priority = fn64_abi::next_runnable_priority();
             let guest_thread_started = fn64_abi::has_started_guest_thread();
             match drain.before_step(next_priority, guest_thread_started) {
@@ -835,6 +847,9 @@ fn main() {
         }
         if over_budget {
             with_run(|run| run.timed_out = true);
+            break;
+        }
+        if with_run(|run| run.exception_storm) {
             break;
         }
         // A pump that crossed several retraces is one observation spread over
@@ -1037,6 +1052,7 @@ mod tests {
             trace: Trace::default(),
             timed_out: false,
             stopped_at_divergence: None,
+            exception_storm: false,
             cap_kind: "thread_cpu",
             emulation_secs: 0.5,
             save: None,

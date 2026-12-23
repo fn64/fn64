@@ -32,7 +32,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-297 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+301 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -61,6 +61,10 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-abi | `FN64_DUMP_AUDIO_STREAM_PCM` | `crates/fn64-abi/src/task_dispatch/setup.rs` | 1 | runtime | diagnostic | Streaming PCM dump path for audio output. |
 | fn64-abi | `FN64_DUMP_AUDIO_TASK` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 5 | runtime | diagnostic | Dumps decoded audio-task structures. |
 | fn64-abi | `FN64_DUMP_AUDIO_TASK_INDEX` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 3 | runtime | diagnostic | Selects which audio task index to dump. |
+| fn64-abi | `FN64_EXC_RAM_WATCH` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 5 | runtime | diagnostic | Records who writes physical RDRAM ranges <start>..<end>[,<start>..<end>] (hex, end exclusive, word-aligned, up to all of RDRAM): writer, store PC, field and thread of the first 256 writes and of each word's last write. |
+| fn64-abi | `FN64_EXC_SNAPSHOTS` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 4 | runtime | diagnostic | An empty owner-only folder outside every checkout, for one JSON of threads, devices and recent switches and device operations per sampled exception, stall and run end, and an RDRAM image with last writers for the first of each kind. |
+| fn64-abi | `FN64_EXC_STORM_CUTOFF` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 4 | runtime | diagnostic | Flags a guest exception that repeats this many times without progress (1 = 100000) so Stage D and K10 end the run as exception_storm. |
+| fn64-abi | `FN64_EXC_VECTOR_WATCH` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 5 | runtime | diagnostic | Records who writes the exception vectors at physical 0..0x200: the first N writes (1 = 16) and each vector word's last writer. |
 | fn64-abi | `FN64_EXECUTOR_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 32 | runtime | diagnostic | Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing. |
 | fn64-abi | `FN64_FAST_MUTATION_JOURNAL` | `crates/fn64-abi/src/recompiled/live_program.rs` | 4 | runtime | diagnostic | Controls the fast write-attribution mutation-journal path (on by default in play mode; set to 0/false/off/empty to force continuous snapshot checks). |
 | fn64-abi | `FN64_FRAME_CENSUS` | `crates/fn64-abi/src/frame_census/mod.rs` | 12 | unknown | diagnostic | Top-level frame census gate; see also FN64_PROFILE. |
@@ -118,7 +122,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-audio | `FN64_DUMP_AUDIO_OUTPUT_STREAM_SECONDS` | `crates/fn64-audio/src/lib.rs` | 2 | runtime | diagnostic | Duration in seconds for the audio-output-stream dump. |
 | fn64-audio | `FN64_DUMP_AUDIO_STREAM_ARM_ON_NONZERO` | `crates/fn64-audio/src/lib.rs` | 1 | runtime | diagnostic | Arms the audio-stream dump only once a nonzero sample is seen. |
 | fn64-cpu-runtime | `FN64_COP1_RN_FINITE_FAST` | `crates/fn64-cpu-runtime/src/fpu.rs` | 3 | runtime | diagnostic | FPU round-to-nearest fast-path A/B control for measurement against the exact path. |
-| fn64-cpu-runtime | `FN64_WATCH_WRITE` | `crates/fn64-cpu-runtime/src/runtime/host.rs` | 4 | runtime | diagnostic | Arms a watched-write address trap in the CPU runtime. |
+| fn64-cpu-runtime | `FN64_WATCH_WRITE` | `crates/fn64-cpu-runtime/src/runtime/host.rs` | 5 | runtime | diagnostic | Arms a watched-write address trap in the CPU runtime. |
 | fn64-cpu-runtime | `FN64_WATCH_WRITE_BACKTRACE` | `crates/fn64-cpu-runtime/src/runtime/host.rs` | 2 | runtime | diagnostic | Includes a backtrace when the watched-write trap fires. |
 | fn64-cpu-runtime-codegen | `FN64_CONFIG` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 8 | runtime | user | recompile_rom CLI: path to the recompiler config TOML; a normal invocation sets this. |
 | fn64-cpu-runtime-codegen | `FN64_OUT` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 3 | runtime | user | recompile_rom CLI: output directory for generated code; a normal invocation sets this. |

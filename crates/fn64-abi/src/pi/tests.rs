@@ -1271,6 +1271,7 @@ fn managed_pi_dma_serializes_concurrent_callers_fifo() {
     rom[0x20..0x24].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
     rom[0x40..0x44].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
     load_rom_with_fixed_pi_latency(rom, 5);
+    fn64_runtime::device_history::keep(true);
 
     let mut rdram = vec![0u8; 0x1000];
     let cart_handle = install_cart_handle(&mut rdram, 0x800);
@@ -1337,6 +1338,16 @@ fn managed_pi_dma_serializes_concurrent_callers_fifo() {
         fn64_runtime::RecvMesgOutcome::Delivered(0)
     );
     assert!(with_host(|host| host.pending_pi_completions.is_empty()));
+
+    // The queued transfer was admitted at 5, but its bytes landed at issue.
+    let history = fn64_runtime::device_history::snapshot().expect("a history");
+    fn64_runtime::device_history::keep(false);
+    let times: Vec<_> = history
+        .operations(fn64_runtime::device_history::OperationClass::Pi)
+        .iter()
+        .map(|op| (op.started.get(), op.bytes.map(|at| at.get()), op.completed.map(|at| at.get())))
+        .collect();
+    assert_eq!(times, [(0, Some(0), Some(5)), (5, Some(0), Some(10))]);
 }
 
 #[test]

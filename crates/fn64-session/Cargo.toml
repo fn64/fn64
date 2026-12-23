@@ -19,4 +19,5 @@ sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
+fn64-diag = { path = "../fn64-diag" }
 tempfile = "3"

@@ -901,23 +901,67 @@ pub enum BlockExit {
 pub fn finalize_executable_write_exit(source_bank: BankId, exit: BlockExit) -> BlockExit {
     // A dispatcher serves an interrupt-window request at its next loop turn,
     // where it can pin the continuation's provenance, so it stays pending.
-    if !crate::runtime::executable_write_boundary_pending() {
+    if !crate::runtime::block_exit_request_pending() {
         return exit;
     }
-    exit_for_executable_write(source_bank, exit)
+    exit_for_pending_request_before(source_bank, exit)
+}
+
+/// [`finalize_executable_write_exit`] for a runner that knows its delay slot.
+#[inline]
+pub(crate) fn finalize_executable_write_exit_after(
+    source_bank: BankId,
+    exit: BlockExit,
+    site: impl FnOnce() -> crate::StoreSite,
+) -> BlockExit {
+    if !crate::runtime::block_exit_request_pending() {
+        return exit;
+    }
+    exit_for_pending_request(source_bank, exit, site())
 }
 
 /// [`finalize_executable_write_exit`] in place: a [`BlockRun`] is large, and
 /// this runs after every block.
 #[inline]
 pub(crate) fn finalize_executable_write_run(source_bank: BankId, run: &mut BlockRun) {
-    if crate::runtime::executable_write_boundary_pending() {
-        run.exit = exit_for_executable_write(source_bank, run.exit);
+    if crate::runtime::block_exit_request_pending() {
+        run.exit = exit_for_pending_request_before(source_bank, run.exit);
     }
+}
+
+/// All a typed exit says about a store the write watch still holds.
+fn store_site_before(exit: BlockExit) -> crate::StoreSite {
+    match exit {
+        BlockExit::Transfer(next) => crate::StoreSite::DelaySlotBefore(next.pc),
+        BlockExit::ResolveTransfer { target_pc, .. } | BlockExit::ResolveCall { target_pc, .. } => {
+            crate::StoreSite::DelaySlotBefore(target_pc)
+        }
+        _ => crate::StoreSite::Unattributed,
+    }
+}
+
+/// Out of line with its [`store_site_before`], which would otherwise be
+/// computed in every block's epilogue.
+#[cold]
+#[inline(never)]
+fn exit_for_pending_request_before(source_bank: BankId, exit: BlockExit) -> BlockExit {
+    exit_for_pending_request(source_bank, exit, store_site_before(exit))
 }
 
 #[cold]
 #[inline(never)]
+fn exit_for_pending_request(
+    source_bank: BankId,
+    exit: BlockExit,
+    site: crate::StoreSite,
+) -> BlockExit {
+    crate::runtime::release_watched_store_boundary(site);
+    if !crate::runtime::executable_write_boundary_pending() {
+        return exit;
+    }
+    exit_for_executable_write(source_bank, exit)
+}
+
 fn exit_for_executable_write(source_bank: BankId, exit: BlockExit) -> BlockExit {
     crate::runtime::discard_executable_write_boundary();
     match exit {
@@ -1022,6 +1066,12 @@ fn record_diagnostic_straight_instruction_checkpoint(resume: ExecutionKey) -> Op
     Some(BlockExit::Checkpoint(resume))
 }
 
+/// The ordinary instruction that fell through to `next_pc`.
+#[inline]
+pub(crate) const fn retired_before(next_pc: GuestPc) -> crate::StoreSite {
+    crate::StoreSite::Exact(GuestPc::new(next_pc.get().wrapping_sub(4)))
+}
+
 /// Select the host boundary, if any, after one ordinary instruction retires.
 ///
 /// Generated arbitrary-PC runners call this shared post-step instead of
@@ -1066,7 +1116,7 @@ fn requested_straight_instruction_exit(
     may_continue_locally: bool,
 ) -> Option<BlockExit> {
     let resume = ExecutionKey::new(source_bank, next_pc);
-    let pending = crate::runtime::take_post_instruction_boundaries();
+    let pending = crate::runtime::take_post_instruction_boundaries_after(|| retired_before(next_pc));
     if pending.executable_write() {
         pending.interrupt_window_only().restore();
         return Some(BlockExit::ExecutableWrite {

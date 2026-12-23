@@ -1583,6 +1583,8 @@ mod counter_loop;
 #[cfg(feature = "dynamic-mapped-runtime")]
 mod dynamic_execution;
 mod evidence_live_a;
+mod exception_forensics;
+mod machine_snapshot;
 mod exceptions_fabric;
 mod guest_exception;
 mod idle_spin;

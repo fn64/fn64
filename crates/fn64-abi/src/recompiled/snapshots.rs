@@ -1518,6 +1518,9 @@ fn track_catalog_nested_mutation<R>(
     };
     let result = operation(rdram);
     let view = fn64_runtime::RdramView::from_storage(rdram);
+    // Only the write watch needs the whole batch before its first notification.
+    let batched = super::exception_forensics::watching();
+    let mut changed = Vec::new();
     for (&(physical_start, physical_end), before) in ranges.iter().zip(before) {
         let mut physical = physical_start;
         while physical < physical_end {
@@ -1535,9 +1538,14 @@ fn track_catalog_nested_mutation<R>(
             {
                 physical += 1;
             }
-            notify(changed_start, physical - changed_start);
+            if batched {
+                changed.push((changed_start, physical));
+            } else {
+                notify(changed_start, physical - changed_start);
+            }
         }
     }
+    super::exception_forensics::publish_batch(Some(view), changed.into_iter(), notify);
     transaction.commit(rdram);
     result
 }
@@ -1556,11 +1564,13 @@ pub(crate) fn track_rdp_renderer_mutation<R>(
     rdram: &mut [u8],
     operation: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
-    track_catalog_nested_mutation(
-        rdram,
-        operation,
-        fn64_cpu_runtime::notify_rdp_renderer_write,
-    )
+    super::exception_forensics::attribute(WriterChannel::RdpRenderer, rdram, |rdram| {
+        track_catalog_nested_mutation(
+            rdram,
+            operation,
+            fn64_cpu_runtime::notify_rdp_renderer_write,
+        )
+    })
 }
 
 /// Record one renderer operation whose backend contract has crossed a commit
@@ -1631,10 +1641,16 @@ pub(crate) fn track_rsp_execution_or_hle_mutation<R>(
         .as_ref()
         .expect("tracked RSP/HLE publication lost its mutation journal");
     let initial_entry_count = state.borrow().entries.len();
-    let result = track_catalog_nested_mutation(
+    let result = super::exception_forensics::attribute(
+        WriterChannel::RspExecutionOrHleWriteback,
         rdram,
-        operation,
-        fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback,
+        |rdram| {
+            track_catalog_nested_mutation(
+                rdram,
+                operation,
+                fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback,
+            )
+        },
     );
     let journal_sequences = state.borrow().entries[initial_entry_count..]
         .iter()

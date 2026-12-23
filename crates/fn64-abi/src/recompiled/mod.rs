@@ -138,6 +138,7 @@ pub(crate) fn reset_for_session() {
     runners::reset_for_session();
     spin_telemetry::reset_for_session();
     snapshots::mprotect_census::reset_for_session();
+    exception_forensics::reset_for_session();
 
     fn64_cpu_runtime::set_host_lookup(None);
     fn64_cpu_runtime::set_host_pause(None);
@@ -2110,6 +2111,8 @@ impl CatalogResolverInstallV1 {
 
 #[cfg(feature = "dynamic-mapped-runtime")]
 mod dynamic_bindings;
+pub(crate) mod exception_forensics;
+mod machine_snapshot;
 mod execution;
 mod host_memory;
 mod live_program;
@@ -2138,25 +2141,15 @@ mod validation;
 pub(crate) fn enter_guest_exception(
     fault: fn64_cpu_runtime::CpuFault,
     ctx: &mut RsContext,
+    mem: &Rdram<'_>,
 ) -> Option<fn64_cpu_runtime::GuestPc> {
     if matches!(fault.kind, fn64_cpu_runtime::CpuFaultKind::UnbackedTransferTarget { .. }) {
         recompiled_gap_panic(fault.to_string());
     }
-    let vector = fault.enter_exception(ctx);
-    if vector.is_some() {
-        if let fn64_cpu_runtime::CpuFaultKind::Exception {
-            exception,
-            epc,
-            bad_vaddr,
-            ..
-        } = fault.kind
-        {
-            fn64_diag::guest_exception(exception.cause_code(), epc.get(), bad_vaddr, || {
-                crate::ACTIVE_THREAD_ID.with(|cell| cell.get())
-            });
-        }
-    }
-    vector
+    let status = ctx.cop0_status;
+    let vector = fault.enter_exception(ctx)?;
+    exception_forensics::observe_entry(fault, status, vector, ctx, mem);
+    Some(vector)
 }
 
 pub(crate) use host_memory::write_guest_physical_from_executor_queue_mirror;

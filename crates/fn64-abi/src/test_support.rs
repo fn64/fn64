@@ -20,6 +20,36 @@ pub(crate) fn process_lifetime_rdram() -> &'static mut [u8] {
     Box::leak(vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE].into_boxed_slice())
 }
 
+/// Set in the process [`child_test_output`] starts; a child test returns at
+/// once without it.
+#[cfg(feature = "recomp-rs")]
+pub(crate) const CHILD: &str = "GUEST_DIAGNOSTICS_TEST_CHILD";
+
+/// Runs `test` (a full test path) in its own process, because the census and
+/// its switches are process-global, and returns its stdout and stderr.
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn child_test_output(test: &str, env: &[(&str, &str)]) -> (String, String) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    (String::from_utf8(output.stdout).unwrap(), stderr)
+}
+
+/// The rest of the first line of `stdout` that contains `marker`, which
+/// libtest can precede with `test <name> ... `.
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn marked<'a>(stdout: &'a str, marker: &str) -> &'a str {
+    stdout
+        .lines()
+        .find_map(|line| line.split_once(marker).map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("no {marker} line in {stdout}"))
+}
+
 pub(crate) fn ctx_zeroed() -> RecompContext {
     RecompContext::zeroed()
 }
@@ -32,7 +62,7 @@ pub(crate) fn ctx_with(r4: u64, r5: u64, r6: u64) -> RecompContext {
     ctx
 }
 
-struct CompleteRenderBackend;
+pub(crate) struct CompleteRenderBackend;
 
 impl fn64_render::RenderBackend for CompleteRenderBackend {
     fn create(&mut self, _cfg: &fn64_render::RenderConfig) -> Result<(), fn64_render::RenderError> {

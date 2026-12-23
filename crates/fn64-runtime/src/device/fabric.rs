@@ -403,14 +403,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
     }
 
-    pub fn evidence_snapshot(&mut self) -> DeviceEvidenceSnapshot {
-        let pi_timing_policy = self.pi_timing.evidence_bytes();
-        assert!(
-            !pi_timing_policy.is_empty(),
-            "PiTimingModel::evidence_bytes must identify every future-affecting timing policy"
-        );
-        let scheduled_events = self
-            .events
+    /// Every scheduled device event, earliest first.
+    pub fn scheduled_events(&self) -> impl Iterator<Item = ScheduledDeviceEventSnapshot> + '_ {
+        self.events
             .iter()
             .map(|(&(at, sequence), event)| {
                 let (token, kind) = match *event {
@@ -438,7 +433,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     kind,
                 }
             })
-            .collect();
+    }
+
+    pub fn evidence_snapshot(&mut self) -> DeviceEvidenceSnapshot {
+        let pi_timing_policy = self.pi_timing.evidence_bytes();
+        assert!(
+            !pi_timing_policy.is_empty(),
+            "PiTimingModel::evidence_bytes must identify every future-affecting timing policy"
+        );
+        let scheduled_events = self.scheduled_events().collect();
         let pending_eeprom_write = self.pi_dma.pending_eeprom_write_snapshot();
         let save_bytes = self.pi_dma.save_snapshot_bytes();
         DeviceEvidenceSnapshot {
@@ -1770,6 +1773,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .map_err(DeviceFault::PiTransfer)?;
         self.pi_dma
             .record_sram_dma_commit(Cycles::new(self.now.get()), completion);
+        crate::device_history::note_early_pi_copy(self.now, request);
         Ok(())
     }
 
@@ -1792,6 +1796,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             device: request.device,
             len: request.len,
         });
+        crate::device_history::note_start_after_early_pi_copy(&request);
         self.record(DeviceTraceKind::PiBytesCommitted(request));
     }
 

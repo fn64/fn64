@@ -188,6 +188,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         host.installed_rom = Some(installed_rom);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
         host.pending_pi_completions.clear();
+        fn64_runtime::device_history::forget_early_pi_copies();
         host.pending_host_interrupt_routes.clear();
         host.save_operations.clear();
         host.controller_operations.clear();
@@ -1536,6 +1537,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             });
         } else if addr.get() == 0xA460_0010 && value & 1 != 0 {
             host.pending_pi_completions.clear();
+            fn64_runtime::device_history::forget_early_pi_copies();
         }
         (effect, rdram, rdram_len)
     });

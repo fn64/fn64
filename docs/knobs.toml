@@ -233,6 +233,22 @@ note = "Control-arm label for an FN64_PROFILE A/B report."
 class = "diagnostic"
 note = "Control-arm milliseconds input to an FN64_PROFILE A/B report."
 
+[FN64_EXC_RAM_WATCH]
+class = "diagnostic"
+note = "Records who writes physical RDRAM ranges <start>..<end>[,<start>..<end>] (hex, end exclusive, word-aligned, up to all of RDRAM): writer, store PC, field and thread of the first 256 writes and of each word's last write."
+
+[FN64_EXC_SNAPSHOTS]
+class = "diagnostic"
+note = "An empty owner-only folder outside every checkout, for one JSON of threads, devices and recent switches and device operations per sampled exception, stall and run end, and an RDRAM image with last writers for the first of each kind."
+
+[FN64_EXC_STORM_CUTOFF]
+class = "diagnostic"
+note = "Flags a guest exception that repeats this many times without progress (1 = 100000) so Stage D and K10 end the run as exception_storm."
+
+[FN64_EXC_VECTOR_WATCH]
+class = "diagnostic"
+note = "Records who writes the exception vectors at physical 0..0x200: the first N writes (1 = 16) and each vector word's last writer."
+
 [FN64_PROFILE_EXCEPTIONS]
 class = "diagnostic"
 note = "Profiling exceptions/exclusion list for the execution report."

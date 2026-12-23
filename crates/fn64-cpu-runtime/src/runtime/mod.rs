@@ -1121,6 +1121,14 @@ impl RecompContext {
             .expect("a full history is nonempty") = observation;
     }
 
+    /// [`Self::indirect_transfer_observations`] for a reader that must leave
+    /// the context alone.
+    pub fn recent_indirect_transfers(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &IndirectTransferObservation> + ExactSizeIterator {
+        self.indirect_transfers.iter()
+    }
+
     /// Exact retained order, oldest to newest.
     ///
     /// `&mut self`: a ring-buffered `VecDeque` is not contiguous once it has
@@ -1210,7 +1218,7 @@ impl RecompContext {
         const STATUS_ERL: u32 = 1 << 2;
 
         self.ll_reservation = None;
-        if self.cop0_status & STATUS_ERL != 0 {
+        let target = if self.cop0_status & STATUS_ERL != 0 {
             self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;
             self.note_interrupt_window();
@@ -1222,7 +1230,9 @@ impl RecompContext {
             self.cop0_status &= !STATUS_EXL;
             self.note_interrupt_window();
             self.cop0_epc
-        }
+        };
+        notify_exception_return(self, target);
+        target
     }
 
     /// Whether Status admits an interrupt already latched in Cause.IP: IE set,
@@ -1777,6 +1787,27 @@ impl RecompContext {
         }
     }
 
+    /// Physical address of a load from the full 64-bit `vaddr`, for diagnostic
+    /// tooling. `None` when it does not translate; never traps.
+    pub fn translate_load_address_diagnostic_v1(&self, vaddr: u64) -> Option<u32> {
+        const STATUS_EXL_ERL: u32 = 0b110;
+        const STATUS_KSU_MASK: u32 = 0b11 << 3;
+        // `cpu_mode` traps on the reserved mode.
+        if self.cop0_status & STATUS_EXL_ERL == 0
+            && self.cop0_status & STATUS_KSU_MASK == STATUS_KSU_MASK
+        {
+            return None;
+        }
+        match self
+            .translate_data_address_diagnostic(vaddr, DataAccessKind::Load)
+            .ok()?
+        {
+            TranslatedDataAddress::Direct(address) => Some(address as u32 & 0x1fff_ffff),
+            TranslatedDataAddress::DirectPhysical(physical)
+            | TranslatedDataAddress::Mapped(physical) => Some(physical),
+        }
+    }
+
     #[inline]
     pub fn read_cop0(&self, reg: u8) -> u32 {
         match reg {
@@ -1954,8 +1985,13 @@ impl RecompContext {
 
 mod fpu_ops;
 mod host;
+mod write_watch;
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
+pub use write_watch::{
+    set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
+    EXCEPTION_VECTOR_REGION_BYTES,
+};
 
 #[cfg(test)]
 mod tests;

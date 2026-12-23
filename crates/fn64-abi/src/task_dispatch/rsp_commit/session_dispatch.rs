@@ -607,10 +607,12 @@ pub(super) fn sync_gpu_resident_range_if_overlapping(
         let Some(backend) = backend.as_mut() else {
             return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
         };
-        backend
-            .backend_mut("sync_gpu_resident_rdram_range")
-            .sync_gpu_resident_rdram_range(range, real)
-            .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
+        attribute_renderer_write(real, |real| {
+            backend
+                .backend_mut("sync_gpu_resident_rdram_range")
+                .sync_gpu_resident_rdram_range(range, real)
+        })
+        .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
     });
     remove_gpu_resident_overlapping(range.start().get(), range.end());
     outcome

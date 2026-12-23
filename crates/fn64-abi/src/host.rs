@@ -136,8 +136,11 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             })
         {
             with_executor(|exec| exec.advance_clock_to(boundary));
+            let ticks = crate::pi::advance_device_time_before_dpc_retire(boundary);
+            #[cfg(feature = "recomp-rs")]
+            crate::recompiled::exception_forensics::note_vi_interrupts(ticks);
             vi_retrace_ticks = vi_retrace_ticks
-                .checked_add(crate::pi::advance_device_time_before_dpc_retire(boundary))
+                .checked_add(ticks)
                 .expect("VI retrace count overflow during pre-DPC authoritative SI gate");
             if let Some(wait) = crate::si::take_controller_gate_hold() {
                 hold_or_trap_on_missing_poll(wait, boundary, target);
@@ -163,8 +166,11 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             continue;
         }
         with_executor(|exec| exec.advance_clock_to(boundary));
+        let ticks = crate::pi::advance_device_time(boundary);
+        #[cfg(feature = "recomp-rs")]
+        crate::recompiled::exception_forensics::note_vi_interrupts(ticks);
         vi_retrace_ticks = vi_retrace_ticks
-            .checked_add(crate::pi::advance_device_time(boundary))
+            .checked_add(ticks)
             .expect("VI retrace count overflow during central time advance");
         if let Some(wait) = crate::si::take_controller_gate_hold() {
             hold_or_trap_on_missing_poll(wait, boundary, target);
@@ -411,6 +417,12 @@ pub unsafe fn register_process_rdram(rdram: *mut u8, rdram_len: usize) {
             crate::recompiled::write_guest_physical_from_executor_queue_mirror,
         );
     });
+    // SAFETY: this function's contract keeps the allocation live for the
+    // session, and teardown disarms the reader before dropping an owned one.
+    #[cfg(feature = "recomp-rs")]
+    unsafe {
+        crate::recompiled::exception_forensics::arm_from_env(rdram, rdram_len);
+    }
 }
 
 /// Move the validated bootstrap allocation into `HostState` and register it.
@@ -788,6 +800,11 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
                         crate::pi::latch_mi_interrupt_mask(u32::from(
                             switch.saved_rcp_interrupt_mask.bits(),
                         ));
+                        #[cfg(feature = "recomp-rs")]
+                        crate::recompiled::exception_forensics::note_host_thread_switch(
+                            switch.from,
+                            switch.to,
+                        );
                     })
                 })
             }
@@ -1027,6 +1044,8 @@ pub fn try_run_to_idle() -> Result<(), GuestCrashReport> {
 /// `osDestroyThread` behavior and must never be used to reset or continue a
 /// runtime in the same process.
 pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::exception_forensics::note_run_ended();
     // Take the barrier down before anything else. Teardown writes RDRAM from
     // several paths and then drops the allocation; a page left `PROT_READ`
     // would fault somewhere in that sequence, and after the drop the handler's
@@ -1173,6 +1192,8 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     // 4. Reset `HostState` completely (including dropping `owned_runtime_rdram`,
     //    `DeviceFabric`, ROM/save/overlay/thread/timer state, and `recomp-rs`
     //    program handles).
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::exception_forensics::reset_for_session();
     with_host(|host| *host = HostState::default());
 
     // 5. Reset every remaining session-scoped thread-local slot across

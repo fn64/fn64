@@ -562,7 +562,11 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
             0,
         ) {
             Ok(Step::Exit { exit, retired }) => Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit(bank, exit),
+                crate::execution::finalize_executable_write_exit_after(
+                    bank,
+                    exit,
+                    || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                ),
                 retired,
             )),
             Ok(Step::Fallthrough { .. }) => {
@@ -596,7 +600,9 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
         0,
     ) {
         Ok(Step::Fallthrough { next, retired }) => {
-            let pending = crate::runtime::take_post_instruction_boundaries();
+            let pending = crate::runtime::take_post_instruction_boundaries_after(
+                || crate::execution::retired_before(GuestPc::new(next)),
+            );
             if pending.executable_write() {
                 pending.interrupt_window_only().restore();
                 return Ok(BlockRun::new(
@@ -703,7 +709,10 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             if crate::runtime::retire_straight_instruction(retired) {
                 continue;
             }
-            if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len()) {
+            // This instruction stores nothing: a held store is an older one.
+            if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len(), || {
+                crate::StoreSite::Unattributed
+            }) {
                 return Ok(run);
             }
             continue;
@@ -728,7 +737,10 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             }) => {
                 retired = retired.saturating_add(step_retired);
                 pc = next;
-                if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len())
+                if let Some(run) =
+                    serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len(), || {
+                        crate::execution::retired_before(GuestPc::new(pc))
+                    })
                 {
                     return Ok(run);
                 }
@@ -809,7 +821,11 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 exit,
                 retired: step_retired,
             }) => Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit(bank, exit),
+                crate::execution::finalize_executable_write_exit_after(
+                    bank,
+                    exit,
+                    || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                ),
                 retired.saturating_add(step_retired),
             )),
             Ok(Step::Fallthrough { .. }) => {
@@ -855,8 +871,25 @@ fn serve_block_boundary(
     pc: u32,
     retired: u32,
     more_in_block: bool,
+    site: impl FnOnce() -> crate::StoreSite,
 ) -> Option<BlockRun> {
-    let pending = crate::runtime::take_post_instruction_boundaries();
+    if !crate::runtime::post_instruction_boundaries_pending() {
+        return None;
+    }
+    serve_pending_block_boundary(interp, pc, retired, more_in_block, site())
+}
+
+/// Out of line: inlined at each call, it costs the block loop registers.
+#[cold]
+#[inline(never)]
+fn serve_pending_block_boundary(
+    interp: &Interp<'_>,
+    pc: u32,
+    retired: u32,
+    more_in_block: bool,
+    site: crate::StoreSite,
+) -> Option<BlockRun> {
+    let pending = crate::runtime::take_post_instruction_boundaries_after(|| site);
     if pending.executable_write() {
         pending.interrupt_window_only().restore();
         return Some(BlockRun::new(
@@ -1019,7 +1052,11 @@ impl Interp<'_> {
                     Ok(Step::Exit { exit, retired }) => {
                         let executed = executed + retired;
                         return Ok(BlockRun::new(
-                            crate::execution::finalize_executable_write_exit(self.bank, exit),
+                            crate::execution::finalize_executable_write_exit_after(
+                                self.bank,
+                                exit,
+                                || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                            ),
                             executed,
                         ));
                     }
@@ -1059,7 +1096,9 @@ impl Interp<'_> {
             ) {
                 Ok(Step::Fallthrough { next, retired }) => {
                     executed += retired;
-                    let pending = crate::runtime::take_post_instruction_boundaries();
+                    let pending = crate::runtime::take_post_instruction_boundaries_after(
+                        || crate::execution::retired_before(GuestPc::new(next)),
+                    );
                     if pending.executable_write() {
                         pending.interrupt_window_only().restore();
                         return Ok(BlockRun::new(

@@ -642,3 +642,5 @@ mod dispatch_b;
 mod dispatch_c;
 mod raw_dpc_session_integration;
 mod render_ir_integration;
+#[cfg(feature = "recomp-rs")]
+mod write_watch;

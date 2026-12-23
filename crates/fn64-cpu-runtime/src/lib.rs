@@ -145,6 +145,10 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/runtime/host.rs", include_bytes!("runtime/host.rs")),
     ("src/runtime/mod.rs", include_bytes!("runtime/mod.rs")),
     ("src/runtime/tests.rs", include_bytes!("runtime/tests.rs")),
+    (
+        "src/runtime/write_watch.rs",
+        include_bytes!("runtime/write_watch.rs"),
+    ),
     ("src/semantic/mod.rs", include_bytes!("semantic/mod.rs")),
     ("src/semantic/tests.rs", include_bytes!("semantic/tests.rs")),
     (
@@ -429,7 +433,8 @@ pub use rom_image::{
 pub use runtime::{
     call_host_or_recompiled, discard_executable_write_boundary,
     discard_interrupt_window_boundary, guest_write_epoch, set_held_thread_switch,
-    set_rcp_interrupt_line, take_interrupt_window_boundary, HeldThreadSwitch, RcpInterruptLine,
+    set_exception_return_observer, set_rcp_interrupt_line, take_interrupt_window_boundary,
+    ExceptionReturnObserver, HeldThreadSwitch, RcpInterruptLine,
     take_post_instruction_boundaries, PostInstructionBoundaries,
     guest_write_token, note_external_rdram_writer,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,
@@ -449,7 +454,8 @@ pub use runtime::{
     RecompContextEvidenceSnapshotV1, RecompFunc, TlbEntryRaw, TlbFault, TlbFaultKind,
     TranslatedDataAddress, TranslatedFunctionIdentity, TranslatedInstructionAddress,
     UnsupportedObserver, WriteObserver, WriterChannel, FUNCTION_ENTRY_OBSERVATION_SCHEMA,
-    RDRAM_LEN, RDRAM_VBASE,
+    set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
+    EXCEPTION_VECTOR_REGION_BYTES, RDRAM_LEN, RDRAM_VBASE,
 };
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]
 pub use semantic::{

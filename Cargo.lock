@@ -1367,6 +1367,7 @@ dependencies = [
  "fn64-abi",
  "fn64-audio",
  "fn64-cpu-runtime",
+ "fn64-diag",
  "fn64-discover-core",
  "fn64-render",
  "fn64-render-wgpu",

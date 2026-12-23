@@ -14,12 +14,15 @@
 //!   to four words or a normalized message) and a [`Tag`]
 //!   (`docs/UNMODELED-CENSUS.md`). They are process-global, so the render
 //!   worker and the guest thread feed one table.
+//! - [`exception`]: exception-vector writes and exception storms, each behind
+//!   its own switch.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+pub mod exception;
 mod output;
 pub mod timing;
 
@@ -175,6 +178,7 @@ pub fn reset() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    exception::reset();
     timing::reset_for_session();
 }
 
@@ -273,15 +277,16 @@ pub const MAX_EXCEPTION_EPCS: usize = 8;
 /// no thread word when no guest thread was active. `epc` is the fault's
 /// reported EPC: the faulting instruction, or the branch before it for a
 /// delay-slot fault, even when EXL was already set and the CPU left CP0 EPC
-/// unchanged. `thread` is only called when armed.
+/// unchanged. `thread` is only called when armed. Returns whether this call
+/// admitted the EPC, so the caller can sample more about its first fault.
 pub fn guest_exception(
     code: u32,
     epc: u32,
     bad_vaddr: Option<u64>,
     thread: impl FnOnce() -> Option<u32>,
-) {
+) -> bool {
     if !armed() {
-        return;
+        return false;
     }
     let thread = thread();
     let code = u64::from(code);
@@ -312,16 +317,19 @@ pub fn guest_exception(
     let mut table = table();
     let count = table.entry(total).or_insert(0);
     *count = count.saturating_add(1);
+    let mut admitted = false;
     let site = if table.contains_key(&site) {
         site
     } else if table.range(low..=high).count() < MAX_EXCEPTION_EPCS {
         table.insert(first, 1);
+        admitted = true;
         site
     } else {
         other
     };
     let count = table.entry(site).or_insert(0);
     *count = count.saturating_add(1);
+    admitted
 }
 
 // Nothing that can panic runs while TABLE is held: callers build detail text
@@ -417,7 +425,11 @@ pub fn snapshot_json() -> String {
         out.push_str(entry.tag.as_str());
         let _ = write!(out, "\",\"count\":{}}}", entry.count);
     }
-    let _ = write!(out, "],\"timing\":{timing}}}");
+    let _ = write!(out, "],\"timing\":{timing}");
+    if let Some(section) = exception::section_json() {
+        let _ = write!(out, ",\"exception_forensics\":{section}");
+    }
+    out.push('}');
     out
 }
 

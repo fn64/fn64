@@ -100,7 +100,8 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   for row; a diff between commits is a behavior change.
 - `--record` JSON: `outcome` is `completed`, `timed_out` (the deadline cut a
   pump short or fewer fields ran than requested; a cut pump is never counted
-  or traced) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
+  or traced), `exception_storm` (only with `FN64_EXC_STORM_CUTOFF`,
+  `docs/UNMODELED-CENSUS.md#exception-forensics`) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
   ROM the run booted, matching the reel and Stage D; `file_sha256` is the file
   as given. Both come from one read, and the probe panics if boot saw different
   bytes. `kernel_authority`, `pump_thread_cpu_secs` and

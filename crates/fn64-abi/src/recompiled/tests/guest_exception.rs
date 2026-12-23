@@ -1,8 +1,7 @@
 use super::*;
 use fn64_cpu_runtime::{BankId, CpuFault};
-use std::process::Command;
 
-const CHILD: &str = "FN64_GUEST_EXCEPTION_CENSUS_CHILD";
+pub(super) use crate::test_support::CHILD;
 const STATUS_EXL: u32 = 1 << 1;
 
 fn unaligned_fetch(pc: u32) -> CpuFault {
@@ -35,7 +34,7 @@ fn enter_both(fault: CpuFault, start: impl Fn() -> RsContext) -> RsContext {
     let mut plain = start();
     let mut counted = start();
     let plain_vector = fault.enter_exception(&mut plain);
-    let counted_vector = super::super::enter_guest_exception(fault, &mut counted);
+    let counted_vector = super::super::enter_guest_exception(fault, &mut counted, &Rdram::new(&mut []));
     assert_eq!(plain_vector, counted_vector);
     assert_eq!(
         (
@@ -61,26 +60,21 @@ fn print_census() {
     }
 }
 
-/// Runs `child` in its own process (the census is process-global) and returns
-/// its census rows, sorted. Rows are found by marker, not line start, because
-/// libtest can print `test <name> ... ` on the same line first.
+/// [`crate::test_support::child_test_output`] for a test path under
+/// `recompiled::tests`.
+pub(super) fn child_output(child: &str, env: &[(&str, &str)]) -> (String, String) {
+    crate::test_support::child_test_output(&format!("recompiled::tests::{child}"), env)
+}
+
+/// Returns `child`'s census rows but the operand samples, sorted. Rows are
+/// found by marker, not line start, because libtest can print
+/// `test <name> ... ` on the same line first.
 fn child_census(child: &str) -> Vec<String> {
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("recompiled::tests::guest_exception::{child}"),
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{stderr}");
-    let mut census: Vec<String> = String::from_utf8(output.stdout)
-        .unwrap()
+    let (stdout, _) = child_output(&format!("guest_exception::{child}"), &[]);
+    let mut census: Vec<String> = stdout
         .lines()
         .filter_map(|l| l.split_once("CENSUS ").map(|(_, row)| row.to_owned()))
+        .filter(|row| !row.contains(" exc.sample:"))
         .collect();
     census.sort();
     census
@@ -155,7 +149,7 @@ fn guest_exception_census_child() {
         kind: CpuFaultKind::UnknownBank,
     };
     assert_eq!(
-        super::super::enter_guest_exception(host_defect, &mut RsContext::new()),
+        super::super::enter_guest_exception(host_defect, &mut RsContext::new(), &Rdram::new(&mut [])),
         None
     );
     print_census();

@@ -1613,6 +1613,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     pub(crate) fn record(&mut self, kind: DeviceTraceKind) {
         self.trace_summary.record(kind);
         crate::timing_census::note_device_event(self.now, &kind);
+        crate::device_history::note(self.now, &kind);
         let sequence = self.next_trace_sequence;
         self.next_trace_sequence = self
             .next_trace_sequence

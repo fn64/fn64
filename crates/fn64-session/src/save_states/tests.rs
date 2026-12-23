@@ -171,6 +171,95 @@ fn a_loaded_session_replays_120_fields_bit_for_bit() {
     assert_same_timeline("a session that never saved", &saved, &unsaved);
 }
 
+/// Runs [`diagnostics_child`] in its own process, because the switches are
+/// read from the environment at boot, and returns its lines.
+fn diagnostics_run(env: &[(&str, &str)]) -> Vec<String> {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "save_states::tests::diagnostics_child", "--nocapture"])
+        .env(DIAGNOSTICS_CHILD, "1")
+        .envs(env.iter().copied())
+        .output()
+        .expect("child process");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{env:?}: {stderr}");
+    assert_eq!(stderr.contains("[exception-forensics] vector_writes="), !env.is_empty(), "{stderr}");
+    String::from_utf8(output.stdout)
+        .expect("UTF-8")
+        .lines()
+        .filter_map(|line| line.strip_prefix("LINE ").map(str::to_owned))
+        .collect()
+}
+
+const DIAGNOSTICS_CHILD: &str = "FN64_SESSION_TEST_DIAGNOSTICS_CHILD";
+
+/// The first line says how a load went, the rest are [`run_and_digest`]'s.
+#[test]
+fn diagnostics_child() {
+    if std::env::var_os(DIAGNOSTICS_CHILD).is_none() {
+        return;
+    }
+    let lines = on_session_thread(|| {
+        fn64_diag::arm();
+        boot_to_save_point();
+        let state = capture_session().expect("a save changes nothing and is allowed");
+        let load = || LoadableState::decode(&state).expect("decode");
+        let before = fn64_abi::sim_time();
+        let through_session = restore(load());
+        let loaded = match (&through_session, load().restore()) {
+            (Ok(()), Ok(())) => "loaded".to_owned(),
+            (Err(session), Err(direct)) => {
+                assert!(matches!(session, SaveStateError::Unsupported(_)), "{session}");
+                assert_eq!(session.to_string(), direct.to_string());
+                assert_eq!(fn64_abi::sim_time(), before, "a refusal does not run the guest");
+                session.to_string()
+            }
+            mixed => panic!("{mixed:?}"),
+        };
+        let mut lines = vec![loaded];
+        lines.extend(run_and_digest(FIELDS_COMPARED));
+        lines
+    });
+    // libtest can leave its own text on the current line.
+    println!();
+    lines.iter().for_each(|line| println!("LINE {line}"));
+}
+
+/// Their records follow one timeline, so a load has no place in them. Apart
+/// from that refusal the guest cannot tell that any of them is on.
+#[test]
+fn exception_diagnostics_refuse_a_load_and_change_nothing_else() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folders = [(); 2].map(|()| {
+        let folder = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("owner-only folder");
+        folder
+    });
+    let snapshots = |run: usize| {
+        ("FN64_EXC_SNAPSHOTS", folders[run].path().to_str().expect("UTF-8 path"))
+    };
+    let vectors = ("FN64_EXC_VECTOR_WATCH", "1");
+    let storm = ("FN64_EXC_STORM_CUTOFF", "1");
+    let ram = ("FN64_EXC_RAM_WATCH", "0x0..0x800000");
+    let switches: [&[_]; 6] =
+        [&[], &[vectors], &[ram], &[storm], &[snapshots(0)], &[vectors, ram, storm, snapshots(1)]];
+    let runs = std::thread::scope(|scope| {
+        switches
+            .map(|env| scope.spawn(move || diagnostics_run(env)))
+            .map(|run| run.join().expect("run"))
+    });
+    let (off, on) = runs.split_first().expect("runs");
+    assert_eq!(off[0], "loaded");
+    for (env, run) in switches[1..].iter().zip(on) {
+        assert!(
+            run[0].starts_with("save states are not available: ") && run[0].contains("FN64_EXC_"),
+            "{env:?}: {}",
+            run[0]
+        );
+        assert_same_timeline(&format!("a session with {env:?}"), &off[1..], &run[1..]);
+    }
+}
+
 /// A payload that decodes but cannot belong to this session, or that stops
 /// anywhere, is refused with the session untouched.
 #[test]

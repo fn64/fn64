@@ -41,13 +41,21 @@ fn watch_guest_store_hit(physical: u32, len: u32, value: u64, kind: &str, watch:
 const WATCH_UNINIT: u64 = 0;
 const WATCH_DISABLED: u64 = 1;
 const WATCH_ACTIVE_BIT: u64 = 1 << 32;
+const WATCH_RANGES_BIT: u64 = 1 << 33;
 
 static WATCH_FAST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(WATCH_UNINIT);
 
 #[cold]
 #[inline(never)]
-fn watch_guest_store_slow(state: u64, physical: u32, len: u32, value: u64, kind: &str) {
+fn watch_guest_store_slow(
+    state: u64,
+    storage: &[u8],
+    physical: u32,
+    len: u32,
+    value: u64,
+    kind: &str,
+) {
     let resolved = if state == WATCH_UNINIT {
         use std::sync::OnceLock;
         static WATCH: OnceLock<Option<u32>> = OnceLock::new();
@@ -61,11 +69,22 @@ fn watch_guest_store_slow(state: u64, physical: u32, len: u32, value: u64, kind:
             Some(addr) => WATCH_ACTIVE_BIT | u64::from(addr),
             None => WATCH_DISABLED,
         };
-        WATCH_FAST.store(encoded, std::sync::atomic::Ordering::Relaxed);
+        // Closes `thread A reads UNINIT -> thread B arms the write watch ->
+        // A publishes its resolution and erases B's bit`: only the first
+        // resolution lands.
+        let _ = WATCH_FAST.compare_exchange(
+            WATCH_UNINIT,
+            encoded,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         encoded
     } else {
         state
     };
+    if (resolved & WATCH_RANGES_BIT) != 0 {
+        super::write_watch::cpu_store(storage, physical, len);
+    }
     if (resolved & WATCH_ACTIVE_BIT) != 0 {
         let watch = resolved as u32;
         if physical <= watch && watch < physical.saturating_add(len) {
@@ -74,11 +93,73 @@ fn watch_guest_store_slow(state: u64, physical: u32, len: u32, value: u64, kind:
     }
 }
 
+/// `storage` is what the store just wrote through.
 #[inline(always)]
-pub(super) fn watch_guest_store(physical: u32, len: u32, value: u64, kind: &str) {
+pub(super) fn watch_guest_store(storage: &[u8], physical: u32, len: u32, value: u64, kind: &str) {
     let state = WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed);
     if state != WATCH_DISABLED {
-        watch_guest_store_slow(state, physical, len, value, kind);
+        watch_guest_store_slow(state, storage, physical, len, value, kind);
+    }
+}
+
+/// Threads with a write watch installed. The hooks are per thread, but the
+/// bit that sends every guest store to the slow path is process-wide.
+static WATCHING_THREADS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Count the calling thread in or out, and send guest stores to the slow path
+/// while any thread is counted in.
+pub(super) fn count_watching_thread(watching: bool) {
+    // Resolves `FN64_WATCH_WRITE` first. A zero-length store covers nothing.
+    watch_guest_store(&[], 0, 0, 0, "arm");
+    // Closes `thread A counts down to zero -> thread B counts in and sets the
+    // bit -> A clears it`: the count and the bit change under one lock.
+    let mut threads = WATCHING_THREADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if watching {
+        *threads += 1;
+        WATCH_FAST.fetch_or(WATCH_RANGES_BIT, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        *threads -= 1;
+        if *threads == 0 {
+            WATCH_FAST.fetch_and(!WATCH_RANGES_BIT, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn write_watch_armed() -> bool {
+    WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) & WATCH_RANGES_BIT != 0
+}
+
+/// The bytes of its aligned word or doubleword that a store writes. SWL, SWR,
+/// SDL and SDR write part of it; the runtime stores the merged whole.
+#[derive(Clone, Copy)]
+struct WrittenBytes {
+    skip: u32,
+    len: u32,
+}
+
+impl WrittenBytes {
+    const WORD: Self = Self { skip: 0, len: 4 };
+    const DOUBLEWORD: Self = Self { skip: 0, len: 8 };
+
+    /// The bytes a merge store writes at `misalign` in a unit of `width`: from
+    /// there to the unit's end (SWL, SDL), or up to and with it (SWR, SDR).
+    #[inline(always)]
+    const fn left(misalign: u32, width: u32) -> Self {
+        Self {
+            skip: misalign,
+            len: width - misalign,
+        }
+    }
+
+    #[inline(always)]
+    const fn right(misalign: u32) -> Self {
+        Self {
+            skip: 0,
+            len: misalign + 1,
+        }
     }
 }
 
@@ -603,6 +684,15 @@ pub(crate) fn executable_write_boundary_pending() -> bool {
     })
 }
 
+/// Whether the end of a block owes an executable-write exit or a watched
+/// store's release, both left pending.
+#[inline]
+pub(crate) fn block_exit_request_pending() -> bool {
+    const REQUESTS: u8 =
+        PostInstructionBoundaries::EXECUTABLE_WRITE | PostInstructionBoundaries::WATCHED_STORE;
+    EXECUTION.with(|execution| execution.boundaries.get() & REQUESTS != 0)
+}
+
 /// Elapsed guest cycles at the current instruction, excluding its own stall.
 pub fn mmio_elapsed_cycles() -> u64 {
     EXECUTION.with(|execution| {
@@ -806,6 +896,26 @@ pub fn set_rcp_interrupt_line(probe: Option<RcpInterruptLine>) -> Option<RcpInte
     RCP_INTERRUPT_LINE.with(|slot| slot.replace(probe))
 }
 
+/// Called after an ERET took effect, with the context it left and its target.
+pub type ExceptionReturnObserver = fn(&super::RecompContext, u32);
+
+thread_local! {
+    static EXCEPTION_RETURN_OBSERVER: std::cell::Cell<Option<ExceptionReturnObserver>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install (or clear) the current thread's ERET observer.
+pub fn set_exception_return_observer(observer: Option<ExceptionReturnObserver>) {
+    EXCEPTION_RETURN_OBSERVER.with(|slot| slot.set(observer));
+}
+
+#[inline]
+pub(crate) fn notify_exception_return(ctx: &super::RecompContext, target: u32) {
+    if let Some(observe) = EXCEPTION_RETURN_OBSERVER.with(std::cell::Cell::get) {
+        observe(ctx, target);
+    }
+}
+
 /// HostKernel only: whether a runnable thread outranks the running one. The
 /// executor switches to it at the running thread's first checkpoint where an
 /// RCP or timer interrupt is admissible; until then the guest has every
@@ -856,6 +966,8 @@ pub struct PostInstructionBoundaries(u8);
 impl PostInstructionBoundaries {
     const EXECUTABLE_WRITE: u8 = 1;
     const INTERRUPT_WINDOW: u8 = 2;
+    /// Diagnostic only; never part of a drained value.
+    const WATCHED_STORE: u8 = 4;
 
     pub const fn executable_write(self) -> bool {
         self.0 & Self::EXECUTABLE_WRITE != 0
@@ -880,17 +992,52 @@ impl PostInstructionBoundaries {
     }
 }
 
+/// Whether any boundary request is pending. Drains nothing.
+#[inline]
+pub(crate) fn post_instruction_boundaries_pending() -> bool {
+    EXECUTION.with(|execution| execution.boundaries.get() != 0)
+}
+
 /// Drain every pending boundary request with one thread-local read.
 #[inline]
 pub fn take_post_instruction_boundaries() -> PostInstructionBoundaries {
-    EXECUTION.with(|execution| {
+    take_post_instruction_boundaries_after(|| StoreSite::Unattributed)
+}
+
+/// [`take_post_instruction_boundaries`] at a boundary that knows which
+/// instruction just retired. `site` runs only for a store the write watch
+/// is holding.
+#[inline]
+pub(crate) fn take_post_instruction_boundaries_after(
+    site: impl FnOnce() -> StoreSite,
+) -> PostInstructionBoundaries {
+    let bits = EXECUTION.with(|execution| {
         let pending = &execution.boundaries;
         let bits = pending.get();
         if bits != 0 {
             pending.set(0);
         }
-        PostInstructionBoundaries(bits)
-    })
+        bits
+    });
+    if bits & PostInstructionBoundaries::WATCHED_STORE != 0 {
+        super::write_watch::release_held_store(site());
+    }
+    PostInstructionBoundaries(bits & !PostInstructionBoundaries::WATCHED_STORE)
+}
+
+pub(super) fn request_watched_store_boundary() {
+    request_boundary(PostInstructionBoundaries::WATCHED_STORE);
+}
+
+/// Report a held watched store, if there is one, as made at `site`.
+pub(crate) fn release_watched_store_boundary(site: StoreSite) {
+    if take_boundary(PostInstructionBoundaries::WATCHED_STORE) {
+        super::write_watch::release_held_store(site);
+    }
+}
+
+pub(super) fn clear_watched_store_boundary() {
+    clear_boundary(PostInstructionBoundaries::WATCHED_STORE);
 }
 
 #[inline]
@@ -1016,6 +1163,9 @@ fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) 
             WriterChannel::PiDma | WriterChannel::SiDma | WriterChannel::SpDma
         ) {
             crate::run_evidence::dma_write(offset, len);
+        }
+        if channel != WriterChannel::CpuInstructionStore && write_watch_armed() {
+            super::write_watch::external_write(channel, offset, len);
         }
         if write_observer.is_some() || boundary_observer.is_some() {
             dispatch_write_observers(
@@ -1340,11 +1490,17 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
-    fn store_backed_word(&mut self, vaddr: u64, value: u32) {
+    fn store_backed_word(&mut self, vaddr: u64, value: u32, written: WrittenBytes) {
         let p = Self::backing_offset(vaddr);
         self.mem[p..p + 4].copy_from_slice(&value.to_ne_bytes());
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
-            watch_guest_store(offset, 4, u64::from(value), "store_backed_word");
+            watch_guest_store(
+                self.mem,
+                offset + written.skip,
+                written.len,
+                u64::from(value),
+                "store_backed_word",
+            );
             notify_cpu_instruction_store(offset, 4);
         }
     }
@@ -1608,28 +1764,39 @@ impl<'a> Rdram<'a> {
 
     #[cold]
     #[inline(never)]
-    fn store_w_slow(&mut self, vaddr: u64, val: u32) {
+    fn store_w_slow(&mut self, vaddr: u64, val: u32, written: WrittenBytes) {
         assert_eq!(vaddr & 3, 0, "unaligned SW at {vaddr:#018x}");
         if Self::write_mmio_word(vaddr, val) {
             return;
         }
-        self.store_backed_word(vaddr, val);
+        self.store_backed_word(vaddr, val, written);
     }
 
     /// Store the low word of `val`.
     #[inline]
     pub fn store_w(&mut self, vaddr: u64, val: u32) {
+        self.store_merged_w(vaddr, val, WrittenBytes::WORD);
+    }
+
+    #[inline(always)]
+    fn store_merged_w(&mut self, vaddr: u64, val: u32, written: WrittenBytes) {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 3) == 0 && off < RDRAM_LEN as u64 {
             let p = off as usize;
             if let Some(dst) = self.mem.get_mut(p..p + 4) {
                 dst.copy_from_slice(&val.to_ne_bytes());
-                watch_guest_store(off as u32, 4, u64::from(val), "store_backed_word");
+                watch_guest_store(
+                    self.mem,
+                    off as u32 + written.skip,
+                    written.len,
+                    u64::from(val),
+                    "store_backed_word",
+                );
                 notify_cpu_instruction_store_aligned(off as u32, 4);
                 return;
             }
         }
-        self.store_w_slow(vaddr, val);
+        self.store_w_slow(vaddr, val, written);
     }
 
     #[cold]
@@ -1642,7 +1809,7 @@ impl<'a> Rdram<'a> {
         let p = Self::backing_offset(vaddr) ^ 2;
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
-            watch_guest_store(offset, 2, u64::from(val), "store_h");
+            watch_guest_store(self.mem, offset, 2, u64::from(val), "store_h");
             notify_cpu_instruction_store16(offset, val);
         }
     }
@@ -1655,7 +1822,7 @@ impl<'a> Rdram<'a> {
             let p = (off as usize) ^ 2;
             if let Some(dst) = self.mem.get_mut(p..p + 2) {
                 dst.copy_from_slice(&val.to_ne_bytes());
-                watch_guest_store(off as u32, 2, u64::from(val), "store_h");
+                watch_guest_store(self.mem, off as u32, 2, u64::from(val), "store_h");
                 notify_cpu_instruction_store16(off as u32, val);
                 return;
             }
@@ -1672,7 +1839,7 @@ impl<'a> Rdram<'a> {
         let p = Self::backing_offset(vaddr) ^ 3;
         self.mem[p] = val;
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
-            watch_guest_store(offset, 1, u64::from(val), "store_b");
+            watch_guest_store(self.mem, offset, 1, u64::from(val), "store_b");
             notify_cpu_instruction_store_aligned(offset, 1);
         }
     }
@@ -1685,7 +1852,7 @@ impl<'a> Rdram<'a> {
             let p = (off as usize) ^ 3;
             if let Some(dst) = self.mem.get_mut(p) {
                 *dst = val;
-                watch_guest_store(off as u32, 1, u64::from(val), "store_b");
+                watch_guest_store(self.mem, off as u32, 1, u64::from(val), "store_b");
                 notify_cpu_instruction_store_aligned(off as u32, 1);
                 return;
             }
@@ -1738,7 +1905,7 @@ impl<'a> Rdram<'a> {
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 >> (misalign * 8));
         let shifted = val >> (misalign * 8);
-        self.store_w(word_addr, masked | shifted);
+        self.store_merged_w(word_addr, masked | shifted, WrittenBytes::left(misalign, 4));
     }
 
     /// Store-word-right.
@@ -1756,7 +1923,7 @@ impl<'a> Rdram<'a> {
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 << (24 - misalign * 8));
         let shifted = val << (24 - misalign * 8);
-        self.store_w(word_addr, masked | shifted);
+        self.store_merged_w(word_addr, masked | shifted, WrittenBytes::right(misalign));
     }
 
     // --- 64-bit doubleword loads/stores (LD/SD/LLD/SCD) ---
@@ -1796,7 +1963,7 @@ impl<'a> Rdram<'a> {
 
     #[cold]
     #[inline(never)]
-    fn store_d_slow(&mut self, vaddr: u64, val: u64) {
+    fn store_d_slow(&mut self, vaddr: u64, val: u64, written: WrittenBytes) {
         Self::reject_unsupported_mmio_width(vaddr, 8, true);
         assert_eq!(vaddr & 7, 0, "unaligned SD at {vaddr:#018x}");
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -1806,7 +1973,7 @@ impl<'a> Rdram<'a> {
             // observer runs only after both halves are coherent.
             self.mem[low..low + 4].copy_from_slice(&(val as u32).to_ne_bytes());
             self.mem[high..high + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
-            watch_guest_store(offset, 8, val, "store_d");
+            watch_guest_store(self.mem, offset + written.skip, written.len, val, "store_d");
             notify_cpu_instruction_store_aligned(offset, 8);
         } else {
             self.store_w(vaddr.wrapping_add(4), val as u32);
@@ -1818,18 +1985,29 @@ impl<'a> Rdram<'a> {
     /// `vaddr+4`, followed by one post-commit eight-byte write range.
     #[inline]
     pub fn store_d(&mut self, vaddr: u64, val: u64) {
+        self.store_merged_d(vaddr, val, WrittenBytes::DOUBLEWORD);
+    }
+
+    #[inline(always)]
+    fn store_merged_d(&mut self, vaddr: u64, val: u64, written: WrittenBytes) {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 7) == 0 && off < RDRAM_LEN as u64 {
             let p = off as usize;
             if let Some(dst) = self.mem.get_mut(p..p + 8) {
                 dst[4..8].copy_from_slice(&(val as u32).to_ne_bytes());
                 dst[0..4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
-                watch_guest_store(off as u32, 8, val, "store_d");
+                watch_guest_store(
+                    self.mem,
+                    off as u32 + written.skip,
+                    written.len,
+                    val,
+                    "store_d",
+                );
                 notify_cpu_instruction_store_aligned(off as u32, 8);
                 return;
             }
         }
-        self.store_d_slow(vaddr, val);
+        self.store_d_slow(vaddr, val, written);
     }
 
     // --- Unaligned doubleword loads/stores (LDL/LDR/SDL/SDR) ---
@@ -1869,7 +2047,7 @@ impl<'a> Rdram<'a> {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 >> (misalign * 8));
         let shifted = val >> (misalign * 8);
-        self.store_d(dword_addr, masked | shifted);
+        self.store_merged_d(dword_addr, masked | shifted, WrittenBytes::left(misalign, 8));
     }
 
     /// Store-doubleword-right.
@@ -1880,7 +2058,7 @@ impl<'a> Rdram<'a> {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 << (56 - misalign * 8));
         let shifted = val << (56 - misalign * 8);
-        self.store_d(dword_addr, masked | shifted);
+        self.store_merged_d(dword_addr, masked | shifted, WrittenBytes::right(misalign));
     }
 
     // --- Checked accessors for the bank/sparse block-runner lane (U4) ---
@@ -2224,7 +2402,7 @@ impl<'a> Rdram<'a> {
             return Ok(());
         }
         if self.word_backed(vaddr) {
-            self.store_backed_word(vaddr, val);
+            self.store_backed_word(vaddr, val, WrittenBytes::WORD);
             Ok(())
         } else {
             Err(vaddr)

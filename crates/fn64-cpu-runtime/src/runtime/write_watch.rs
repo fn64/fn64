@@ -1,0 +1,366 @@
+//! Opt-in attribution of guest writes into chosen physical RDRAM ranges.
+//!
+//! Guest stores reach [`super::Rdram`] without a PC, so a watched CPU store is
+//! held back until the runner's next instruction boundary, which knows which
+//! instruction just retired. The hold rides on the boundary cell every runner
+//! already drains, so an unwatched run executes no additional check, and the
+//! bit is masked out before a runner sees it, so a watched run takes the same
+//! exits as an unwatched one.
+
+use super::WriterChannel;
+use crate::execution::GuestPc;
+use std::cell::{Cell, RefCell};
+
+/// Physical `[0, 0x200)`: the four 0x80-byte VR4300 general vectors at BEV=0
+/// (User's Manual section 6.4) and the 0x80 bytes after the last one.
+pub const EXCEPTION_VECTOR_REGION_BYTES: u32 = 0x200;
+
+/// What is known about the instruction behind one watched CPU store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreSite {
+    Exact(GuestPc),
+    /// A generated runner's control transfer only reports where it goes next;
+    /// the store was in that transfer's delay slot.
+    DelaySlotBefore(GuestPc),
+    /// The store retired at a boundary that names no instruction.
+    Unattributed,
+    /// Host code stored through the guest accessors outside translated code.
+    HostHelper,
+}
+
+/// One committed write that overlaps a watched range. Offset and length are
+/// the writer's own, not clipped to the range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchedWrite {
+    pub channel: WriterChannel,
+    pub physical_offset: u32,
+    pub len: u32,
+    /// `Some` for [`WriterChannel::CpuInstructionStore`] only.
+    pub store_site: Option<StoreSite>,
+}
+
+/// Host callbacks of an armed watch.
+#[derive(Clone, Copy)]
+pub struct WriteWatchHooks {
+    pub in_translated_code: fn() -> bool,
+    /// Runs as soon as a watched CPU store of `(physical offset, length)` has
+    /// committed, with the storage it went through. That borrow is exclusive,
+    /// so this is the one place that may read it: `observe` comes at the next
+    /// instruction boundary, or never if this returns `false` because the
+    /// storage is not the watched one.
+    pub stored: fn(&[u8], u32, u32) -> bool,
+    /// Runs after the bytes commit, and for a CPU store after `stored`.
+    pub observe: fn(WatchedWrite),
+}
+
+thread_local! {
+    static HOOKS: Cell<Option<WriteWatchHooks>> = const { Cell::new(None) };
+    static RANGES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static HELD_STORE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
+
+/// Install (or, with `None`, clear) the current thread's watch over physical
+/// `(start, end)` ranges, dropping any held store.
+pub fn set_write_watch(ranges: &[(u32, u32)], hooks: Option<WriteWatchHooks>) {
+    let replaced = HOOKS.with(|slot| slot.replace(None));
+    RANGES.with(|watched| *watched.borrow_mut() = ranges.to_vec());
+    HELD_STORE.with(|held| held.set(None));
+    super::host::clear_watched_store_boundary();
+    if replaced.is_some() != hooks.is_some() {
+        super::host::count_watching_thread(hooks.is_some());
+    }
+    HOOKS.with(|slot| slot.set(hooks));
+}
+
+fn watched(physical_offset: u32, len: u32) -> bool {
+    let write_end = physical_offset.saturating_add(len);
+    RANGES.with(|ranges| {
+        ranges
+            .borrow()
+            .iter()
+            .any(|&(start, end)| physical_offset < end && start < write_end)
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn cpu_store(storage: &[u8], physical_offset: u32, len: u32) {
+    if !watched(physical_offset, len) {
+        return;
+    }
+    let Some(hooks) = HOOKS.with(Cell::get) else {
+        return;
+    };
+    release_held_store(StoreSite::Unattributed);
+    if !(hooks.stored)(storage, physical_offset, len) {
+        return;
+    }
+    if (hooks.in_translated_code)() {
+        HELD_STORE.with(|held| held.set(Some((physical_offset, len))));
+        super::host::request_watched_store_boundary();
+    } else {
+        observe_store(hooks, physical_offset, len, StoreSite::HostHelper);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn release_held_store(site: StoreSite) {
+    if let Some((physical_offset, len)) = HELD_STORE.with(Cell::take) {
+        if let Some(hooks) = HOOKS.with(Cell::get) {
+            observe_store(hooks, physical_offset, len, site);
+        }
+    }
+}
+
+fn observe_store(hooks: WriteWatchHooks, physical_offset: u32, len: u32, site: StoreSite) {
+    (hooks.observe)(WatchedWrite {
+        channel: WriterChannel::CpuInstructionStore,
+        physical_offset,
+        len,
+        store_site: Some(site),
+    });
+}
+
+/// A write from any channel but the CPU's, which [`cpu_store`] reports.
+#[cold]
+#[inline(never)]
+pub(super) fn external_write(channel: WriterChannel, physical_offset: u32, len: u32) {
+    if !watched(physical_offset, len) {
+        return;
+    }
+    if let Some(hooks) = HOOKS.with(Cell::get) {
+        (hooks.observe)(WatchedWrite {
+            channel,
+            physical_offset,
+            len,
+            store_site: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        finalize_executable_write_exit, post_straight_instruction_exit, run_bank, BankId,
+        BlockExit, BlockRun, CodeBank, CodeCatalog, ExecutionKey, InstructionBudget, Rdram,
+        RecompContext, RDRAM_VBASE,
+    };
+    const VECTORS: &[(u32, u32)] = &[(0, EXCEPTION_VECTOR_REGION_BYTES)];
+    const BANK: BankId = BankId::new(7);
+    const PC: u32 = 0x8000_1000;
+    const SW_R5_4_R4: u32 = 0xac85_0004;
+    const BEQ_R0_R0_2: u32 = 0x1000_0002;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<WatchedWrite>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const HOOKS_IN_GUEST: WriteWatchHooks = WriteWatchHooks {
+        in_translated_code: || true,
+        stored: |_, _, _| true,
+        observe: |write| SEEN.with(|seen| seen.borrow_mut().push(write)),
+    };
+
+    fn run(words: &[u32], base: u64) -> BlockRun {
+        let mut catalog = CodeCatalog::new();
+        catalog
+            .register(CodeBank::new(BANK, GuestPc::new(PC), words.to_vec()).unwrap())
+            .unwrap();
+        let mut bytes = vec![0u8; 0x2000];
+        let mut ctx = RecompContext::new();
+        ctx.set_r(4, base);
+        run_bank(
+            &catalog,
+            BANK,
+            ExecutionKey::new(BANK, GuestPc::new(PC)),
+            InstructionBudget::new(words.len() as u32).unwrap(),
+            &mut ctx,
+            &mut Rdram::new(&mut bytes),
+        )
+        .unwrap()
+    }
+
+    fn sites() -> Vec<StoreSite> {
+        SEEN.with(|seen| {
+            seen.take()
+                .into_iter()
+                .map(|write| write.store_site.unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_watched_store_names_its_pc_and_leaves_every_exit_alone() {
+        let general_vector = RDRAM_VBASE | 0x180;
+        for (words, store_pc) in [
+            (&[0, SW_R5_4_R4, 0][..], PC + 4),
+            (&[0, 0, SW_R5_4_R4][..], PC + 8),
+            (&[BEQ_R0_R0_2, SW_R5_4_R4, 0][..], PC + 4),
+        ] {
+            set_write_watch(&[], None);
+            let unwatched = run(words, general_vector);
+            assert!(sites().is_empty());
+            set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+            assert_eq!(run(words, general_vector), unwatched);
+            assert_eq!(sites(), [StoreSite::Exact(GuestPc::new(store_pc))]);
+            run(words, RDRAM_VBASE | 0x1fc);
+            assert!(sites().is_empty(), "0x200 is outside the region");
+        }
+        set_write_watch(&[], None);
+    }
+
+    #[test]
+    fn generated_runner_boundaries_release_the_held_store() {
+        set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+        let mut bytes = vec![0u8; 0x400];
+        let mut mem = Rdram::new(&mut bytes);
+        let next = GuestPc::new(PC + 4);
+        let budget = InstructionBudget::new(8).unwrap();
+
+        mem.store_w(RDRAM_VBASE | 0x184, 1);
+        assert_eq!(
+            post_straight_instruction_exit(BANK, next, 1, budget, true),
+            None
+        );
+        assert_eq!(sites(), [StoreSite::Exact(GuestPc::new(PC))]);
+
+        mem.store_b(RDRAM_VBASE | 0x187, 1);
+        let exit = BlockExit::Transfer(ExecutionKey::new(BANK, next));
+        assert_eq!(finalize_executable_write_exit(BANK, exit), exit);
+        assert_eq!(sites(), [StoreSite::DelaySlotBefore(next)]);
+        set_write_watch(&[], None);
+    }
+
+    #[test]
+    fn external_channels_report_without_a_store_site() {
+        super::super::notify_pi_dma_write(0x180, 8);
+        set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+        super::super::notify_pi_dma_write(0x180, 8);
+        super::super::notify_sp_dma_write(0x200, 8);
+        let seen = SEEN.with(RefCell::take);
+        set_write_watch(&[], None);
+        assert_eq!(
+            seen,
+            [WatchedWrite {
+                channel: WriterChannel::PiDma,
+                physical_offset: 0x180,
+                len: 8,
+                store_site: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_range_above_zero_sees_every_overlapping_write_and_no_other() {
+        set_write_watch(&[(0x1000, 0x1200)], Some(HOOKS_IN_GUEST));
+        let mut bytes = vec![0u8; 0x2000];
+        let mut mem = Rdram::new(&mut bytes);
+        for at in [0xffc, 0x1000, 0x11fc, 0x1200] {
+            mem.store_w(RDRAM_VBASE | at, 1);
+        }
+        // Held stores release the one before them; this boundary the last.
+        crate::runtime::take_post_instruction_boundaries();
+        super::super::notify_pi_dma_write(0, 0x1000);
+        super::super::notify_pi_dma_write(0x800, 0x1000);
+        super::super::notify_sp_dma_write(0x11f8, 0x10);
+        super::super::notify_rdp_renderer_write(0x1200, 0x10);
+        let seen = SEEN.with(RefCell::take);
+        set_write_watch(&[], None);
+        assert_eq!(
+            seen.iter()
+                .map(|write| (write.channel, write.physical_offset, write.len))
+                .collect::<Vec<_>>(),
+            [
+                (WriterChannel::CpuInstructionStore, 0x1000, 4),
+                (WriterChannel::CpuInstructionStore, 0x11fc, 4),
+                (WriterChannel::PiDma, 0x800, 0x1000),
+                (WriterChannel::SpDma, 0x11f8, 0x10),
+            ]
+        );
+    }
+
+    /// The oracle is memory itself: every stored byte differs from what it
+    /// replaces, so the bytes that changed are the bytes written.
+    #[test]
+    fn a_merge_store_reports_exactly_the_bytes_it_writes() {
+        type Store = fn(&mut Rdram<'_>, u64);
+        const VALUE: u64 = 0x1112_1314_1516_1718;
+        let stores: [(Store, u64); 4] = [
+            (|mem, at| mem.store_wl(at, VALUE as u32), 4),
+            (|mem, at| mem.store_wr(at, VALUE as u32), 4),
+            (|mem, at| mem.store_dl(at, VALUE), 8),
+            (|mem, at| mem.store_dr(at, VALUE), 8),
+        ];
+        for (index, (store, width)) in stores.into_iter().enumerate() {
+            for misalign in 0..width {
+                set_write_watch(&[(0x1000, 0x1010)], Some(HOOKS_IN_GUEST));
+                let mut bytes = vec![0u8; 0x2000];
+                let mut mem = Rdram::new(&mut bytes);
+                store(&mut mem, RDRAM_VBASE | (0x1000 + misalign));
+                crate::runtime::take_post_instruction_boundaries();
+                let changed: Vec<u32> = (0x1000..0x1010)
+                    .filter(|&at| mem.load_bu(RDRAM_VBASE | u64::from(at)) != 0)
+                    .collect();
+                let seen: Vec<(u32, u32)> = SEEN.with(|seen| {
+                    let seen = seen.take().into_iter();
+                    seen.map(|write| (write.physical_offset, write.len)).collect()
+                });
+                assert_eq!(
+                    seen,
+                    [(changed[0], changed.len() as u32)],
+                    "store {index} at +{misalign} changed {changed:x?}"
+                );
+
+                // Only the bytes it leaves alone are watched.
+                let untouched = if index % 2 == 0 { 0x1000 } else { 0x1000 + width as u32 - 1 };
+                if changed.len() < width as usize {
+                    set_write_watch(&[(untouched, untouched + 1)], Some(HOOKS_IN_GUEST));
+                    store(&mut mem, RDRAM_VBASE | (0x1000 + misalign));
+                    crate::runtime::take_post_instruction_boundaries();
+                    assert!(sites().is_empty(), "store {index} at +{misalign}");
+                }
+            }
+        }
+        set_write_watch(&[], None);
+    }
+
+    const ALONE: &str = "WRITE_WATCH_TEST_ALONE";
+
+    /// The bit is process-wide, so this needs a process with no other test.
+    #[test]
+    fn the_last_watch_to_go_restores_the_fast_path() {
+        use crate::runtime::host::write_watch_armed;
+        if std::env::var_os(ALONE).is_none() {
+            let name = "runtime::write_watch::tests::the_last_watch_to_go_restores_the_fast_path";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{output:?}");
+            return;
+        }
+        assert!(!write_watch_armed());
+        set_write_watch(&[], None);
+        assert!(!write_watch_armed());
+        // Arming twice counts the thread once.
+        set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+        set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+        std::thread::spawn(|| {
+            set_write_watch(VECTORS, Some(HOOKS_IN_GUEST));
+            set_write_watch(&[], None);
+        })
+        .join()
+        .unwrap();
+        assert!(write_watch_armed(), "this thread still watches");
+        let mut bytes = vec![0u8; 0x200];
+        Rdram::new(&mut bytes).store_w(RDRAM_VBASE | 0x180, 1);
+        crate::runtime::take_post_instruction_boundaries();
+        assert_eq!(sites(), [StoreSite::Unattributed]);
+        set_write_watch(&[], None);
+        assert!(!write_watch_armed());
+    }
+}

@@ -438,6 +438,7 @@ unsafe fn run_segment(
     crate::ai_stages::note_rsp_writes(rdram_slice, &rdram_writes, audio_task);
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter { owner },
+        rdram_slice,
         &rdram_writes,
     );
     #[cfg(feature = "recomp-rs")]
@@ -1141,6 +1142,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         RspWriterCommitSourceV1::Interpreter {
             owner: task_interpreter_owner(task_addr),
         },
+        rdram_slice,
         &rdram_writes,
     );
     #[cfg(feature = "recomp-rs")]

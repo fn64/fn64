@@ -62,16 +62,24 @@ impl RenderEnvironmentEvidenceSnapshot {
 
 /// Publish the RSP core's guest-visible RDRAM effects after direct execution.
 /// The bytes are already in the live allocation; only recompiler bookkeeping
-/// and executable-page invalidation remain.
+/// and executable-page invalidation remain. `rdram` is that allocation.
 #[cfg(feature = "recomp-rs")]
-pub(crate) fn commit_rsp_rdram_writes(source: RspWriterCommitSourceV1, written: &[(usize, usize)]) {
+pub(crate) fn commit_rsp_rdram_writes(
+    source: RspWriterCommitSourceV1,
+    rdram: &[u8],
+    written: &[(usize, usize)],
+) {
     if written.is_empty() {
         return;
     }
     record_rsp_writer_commits_v1(source, written);
-    for &(start, end) in written {
-        fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback(start as u32, (end - start) as u32);
-    }
+    crate::recompiled::exception_forensics::publish_batch(
+        Some(fn64_runtime::RdramView::from_storage(rdram)),
+        written
+            .iter()
+            .map(|&(start, end)| (start as u32, end as u32)),
+        fn64_cpu_runtime::notify_rsp_execution_or_hle_writeback,
+    );
     // Raw SP_STATUS and host-call task starts execute inside
     // BlockProgram::dispatch, which still owns the program borrow. The write
     // observer makes the generated runner leave through ExecutableWrite as
@@ -84,6 +92,7 @@ pub(crate) fn commit_rsp_rdram_writes(source: RspWriterCommitSourceV1, written: 
 #[cfg(not(feature = "recomp-rs"))]
 pub(crate) fn commit_rsp_rdram_writes(
     _source: RspWriterCommitSourceV1,
+    _rdram: &[u8],
     _written: &[(usize, usize)],
 ) {
 }
@@ -727,6 +736,22 @@ pub(crate) fn track_rdp_renderer_mutation<R>(
     operation: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
     super::recompiled::track_rdp_renderer_mutation(rdram, operation)
+}
+
+/// Name the renderer as the writer of whatever watched bytes `commit` changes
+/// in `rdram`, for a copyback the mutation tracker does not cover.
+pub(crate) fn attribute_renderer_write<R>(
+    rdram: &mut [u8],
+    commit: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    #[cfg(feature = "recomp-rs")]
+    return crate::recompiled::exception_forensics::attribute(
+        fn64_cpu_runtime::WriterChannel::RdpRenderer,
+        rdram,
+        commit,
+    );
+    #[cfg(not(feature = "recomp-rs"))]
+    commit(rdram)
 }
 
 #[cfg(feature = "recomp-rs")]

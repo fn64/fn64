@@ -1600,3 +1600,161 @@ fn control_shaped_delay_slot_emits_a_trap_and_compiles() {
     );
     assert!(stdout.contains("trap bank compiled and ran"), "{stdout}");
 }
+
+/// Ahead-of-time code runs the same with the write watch never armed, armed,
+/// and armed then cleared: the same exits, charges, registers, memory and
+/// write epoch at every budget. Armed, it names each store and its bytes.
+#[test]
+fn a_write_watch_changes_nothing_ahead_of_time_code_sees() {
+    let words = [
+        0xac88_0000, // sw    $t0,0($a0)
+        0xa889_0001, // swl   $t1,1($a0)
+        0xb889_0006, // swr   $t1,6($a0)
+        0xb08a_0009, // sdl   $t2,9($a0)
+        0xb48a_0016, // sdr   $t2,0x16($a0)
+        0xa088_001b, // sb    $t0,0x1b($a0)
+        0x1000_0002, // beq   $zero,$zero,+2
+        0xa488_001c, // sh    $t0,0x1c($a0) (delay)
+        0x0000_0000, // nop
+        0xaca8_0000, // sw    $t0,0($a1) -- executable
+        0xfc8a_0020, // sd    $t2,0x20($a0)
+        0xacc8_0010, // sw    $t0,0x10($a2) -- not watched
+        0x8c83_0002, // lw    $v1,2($a0) -- address error
+        0x0000_0000, // nop
+    ];
+    let bank = BankId::new(0xD010);
+    let end = BASE + 4 * words.len() as u32;
+    let emitted = emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name: "run_watched_stores",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: end,
+            artifact_vram_start: BASE,
+            artifact_vram_end: end,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    )
+    .unwrap();
+    let stdout = compile_and_run(
+        &emitted,
+        &format!(
+            r#"
+use fn64_cpu_runtime::{{set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks}};
+use std::cell::RefCell;
+
+thread_local! {{
+    static SEEN: RefCell<Vec<WatchedWrite>> = const {{ RefCell::new(Vec::new()) }};
+}}
+const KSEG0: u64 = 0xffff_ffff_8000_0000;
+const WORDS: [u32; {count}] = {words:?};
+const HOOKS: WriteWatchHooks = WriteWatchHooks {{
+    in_translated_code: || true,
+    stored: |storage, start, len| {{
+        assert!(storage.len() >= (start + len) as usize);
+        true
+    }},
+    observe: |write| SEEN.with(|seen| seen.borrow_mut().push(write)),
+}};
+
+fn executable_boundary(event: GuestWriteEvent) -> GuestWriteBoundary {{
+    let (start, len) = event.range();
+    if start < 0x404 && start + len > 0x400 {{
+        GuestWriteBoundary::ExecutableChanged
+    }} else {{
+        GuestWriteBoundary::Continue
+    }}
+}}
+
+fn arm() {{
+    set_write_watch(&[(0x400, 0x404), (0x800, 0x840)], Some(HOOKS));
+}}
+
+/// Runs to the fault and returns everything the guest and its host can see.
+fn run(prepare: fn(), budget: u32) -> (String, Vec<WatchedWrite>) {{
+    std::thread::spawn(move || {{
+        prepare();
+        let mut storage = vec![0u8; 0x2000];
+        for (index, word) in WORDS.iter().enumerate() {{
+            storage[0x1000 + 4 * index..][..4].copy_from_slice(&word.to_ne_bytes());
+        }}
+        let mut mem = Rdram::new(&mut storage);
+        set_guest_write_boundary_observer(Some(executable_boundary));
+        let mut ctx = RecompContext::new();
+        for (register, value) in [
+            (4, KSEG0 | 0x800),
+            (5, KSEG0 | 0x400),
+            (6, KSEG0 | 0x600),
+            (8, 0x1122_3344),
+            (9, 0x5566_7788),
+            (10, 0x99aa_bbcc_ddee_ff01),
+        ] {{
+            ctx.set_r(register, value);
+        }}
+        let mut log = String::new();
+        let mut key = ExecutionKey::new(BankId::new({bank}), GuestPc::new({BASE:#010x}));
+        for turn in 0.. {{
+            assert!(turn < 64, "no progress: {{log}}");
+            let budget = InstructionBudget::new(budget).unwrap();
+            let run = run_watched_stores(key, budget, &mut ctx, &mut mem);
+            log += &format!("{{run:?}} {{:?}}\n", ctx.evidence_snapshot_v1());
+            key = match run.exit {{
+                BlockExit::Checkpoint(next) | BlockExit::Transfer(next) => next,
+                BlockExit::ExecutableWrite {{ resume, .. }} => resume,
+                BlockExit::Fault(fault) => {{
+                    fault.enter_exception(&mut ctx);
+                    break;
+                }}
+                other => panic!("unexpected exit {{other:?}}"),
+            }};
+        }}
+        log += &format!(
+            "{{:?}} epoch={{:?}} {{:?}}",
+            ctx.evidence_snapshot_v1(),
+            fn64_cpu_runtime::guest_write_epoch(),
+            mem.as_slice(),
+        );
+        (log, SEEN.with(RefCell::take))
+    }})
+    .join()
+    .unwrap()
+}}
+
+for budget in [2, 3, 64] {{
+    let (off, unseen) = run(|| {{}}, budget);
+    assert!(unseen.is_empty());
+    let (cleared, unseen) = run(|| {{ arm(); set_write_watch(&[], None); }}, budget);
+    assert!(unseen.is_empty());
+    let (on, seen) = run(arm, budget);
+    assert_eq!(off, cleared);
+    assert_eq!(off, on);
+    let at = |index: u32| StoreSite::Exact(GuestPc::new({BASE:#010x} + 4 * index));
+    let seen: Vec<_> = seen
+        .iter()
+        .map(|write| (write.physical_offset, write.len, write.store_site.unwrap()))
+        .collect();
+    assert_eq!(seen, [
+        (0x800, 4, at(0)),
+        (0x801, 3, at(1)),
+        (0x804, 3, at(2)),
+        (0x809, 7, at(3)),
+        (0x810, 7, at(4)),
+        (0x81b, 1, at(5)),
+        (0x81c, 2, StoreSite::DelaySlotBefore(GuestPc::new({BASE:#010x} + 4 * 9))),
+        (0x400, 4, at(9)),
+        (0x820, 8, at(10)),
+    ]);
+    println!("{{off}}");
+}}
+"#,
+            count = words.len(),
+            bank = bank.get(),
+        ),
+    );
+    // Three budgets, each to the address error.
+    assert_eq!(stdout.matches("AddressErrorLoad").count(), 3, "{stdout}");
+}
