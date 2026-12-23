@@ -219,10 +219,11 @@ it. A field trace from `native` must also match one from `dynamic` exactly.
 
 **A turn never chains into an image it replaced.** Native turns link to each
 other without returning to the host. A guest store into an image's backing memory
-asks for a lookup, and the dispatcher then returns at the end of that turn. The
-host retires the image before it looks the next entry up. This adds no
-instruction boundary, so the turns stay those of the dynamic build. A renderer,
-RSP or save-state copy retires the image at once.
+asks for a lookup, and so does a renderer, RSP or save-state copy that retires an
+image. The dispatcher then returns at the end of the running turn, and the host
+retires the image before it looks the next entry up. A commit in the middle of the
+turn doesn't cancel the request. This adds no instruction boundary, so the turns
+stay those of the dynamic build.
 
 **Resident code stays resident.** No image holds an address of proven resident
 code, even when an overlay loads over it. That address takes the path it takes
@@ -250,9 +251,10 @@ overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
 is one whose ROM bytes are not the code that runs, because it is compressed or
 relocated as it loads. The `overlays` object in the build receipt counts what
 was compiled and lists each exclusion. The probe prints
-`[aot-overlays] overlay_instructions=N images=[…]` after the run, with one count
-for each image in plan order. Resident gaps count
-toward `generated_instructions` instead.
+`[aot-overlays] gap_instructions=N overlay_instructions=N images=[…]` after the
+run, with one count for each image in plan order. `generated_instructions` holds
+both and the proven resident code. If the install can't use the images, it says so
+on stderr with the reason, and they run in the dynamic runtime.
 
 A native build turns off execution-destination history, because the adopted
 program replaces the one `--sample-wait-pc` configured.

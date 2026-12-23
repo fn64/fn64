@@ -906,16 +906,17 @@ pub fn discard_executable_write_boundary() {
 
 /// Record that native code whose runner checks its own words may have changed.
 ///
-/// Closes the interleaving `a turn of image A overwrites A -> its transfer
-/// chains into A again -> the host retires A`. The dispatcher returns to the
-/// host at the end of the turn, which applies the write and looks the next entry
-/// up again. No instruction boundary and no scheduler step is added.
+/// Closes the interleaving `a turn of image A overwrites A, or a copy during it
+/// retires A -> its direct transfer enters A's runner again`. The dispatcher
+/// returns to the host at the end of the turn, which applies any pending write
+/// and looks the next entry up again. No instruction boundary and no scheduler
+/// step is added.
 pub fn request_native_image_lookup() {
     EXECUTION.with(|execution| execution.native_image_written.set(true));
 }
 
-/// Consume a [`request_native_image_lookup`]. The host does once it has applied
-/// every pending write.
+/// Consume a [`request_native_image_lookup`]. The host does so only while no
+/// translated code runs.
 #[inline]
 pub fn take_native_image_lookup() -> bool {
     EXECUTION.with(|execution| execution.native_image_written.replace(false))

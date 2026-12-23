@@ -13,13 +13,22 @@ mod emitted {
     use fn64_cpu_runtime::RecompContext;
     include!("emitted.rs");
 }
-use emitted::{GAP_WORDS, IMAGE_WORDS, PROVEN_WORDS};
+use crate::recompiled::generated_overlays::SkippedStage;
+use emitted::{GAP_WORDS, IMAGE_WORDS, OTHER_IMAGE_WORDS, PROVEN_WORDS};
 
 /// Stands in for the rest of the program: control returns here.
 const RETURN_WORD: u32 = 0x2402_0001;
 const IMAGE_PC: GuestPc = GuestPc::new(0x8000_9000);
-/// Jumps to the second function and retires the image on the way.
-const CHAIN_PC: GuestPc = GuestPc::new(0x8000_9020);
+/// These jump to the second function: with a store to a page before `sp` in the
+/// delay slot, after a load from `sp`, and after a store to a page before `sp`
+/// with one to `a0` in the delay slot.
+const STORE_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9020);
+const LOAD_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9028);
+const TWO_STORE_CHAIN_PC: GuestPc = GuestPc::new(0x8000_9034);
+/// The image's last word, which no function runs.
+const TAIL: usize = IMAGE_WORDS.len() - 1;
+/// A device register.
+const REGISTER: u32 = 0xa440_0010;
 const GAP_PC: GuestPc = GuestPc::new(0x8000_91f0);
 const PROVEN_PC: GuestPc = GuestPc::new(0x8000_9200);
 const DATA_PC: u32 = 0x8000_a000;
@@ -33,6 +42,7 @@ const OVER_RESIDENT_ROM: u32 = 0x200;
 const UNDER_IMAGE_ROM: u32 = 0x240;
 const RESIDENT_ARTIFACT: ProgramArtifactIdentity = ProgramArtifactIdentity::new([0xe1; 32]);
 const IMAGE_BANK: BankId = BankId::new(0xe2);
+const OTHER_IMAGE_BANK: BankId = BankId::new(0xe4);
 
 const ADDU_T1: u32 = 0x0108_4821;
 const ADDIU_T1_5: u32 = 0x2529_0005;
@@ -42,6 +52,8 @@ thread_local! {
     /// Turns that generated code retired: of the image, the gap and the proven
     /// block.
     static NATIVE_TURNS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    /// The same for the other image.
+    static OTHER_IMAGE_TURNS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// No word equals the resident one at its address.
@@ -83,6 +95,17 @@ fn run_image(
     counted(0, emitted::run_image(entry, budget, ctx, mem))
 }
 
+fn run_other_image(
+    entry: ExecutionKey,
+    budget: InstructionBudget,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> BlockRun {
+    let run = emitted::run_other_image(entry, budget, ctx, mem);
+    OTHER_IMAGE_TURNS.set(OTHER_IMAGE_TURNS.get() + u32::from(run.instructions > 0));
+    run
+}
+
 fn resident_code(gap: bool) -> CodeBank {
     let mut spans = vec![
         fn64_cpu_runtime::CodeSpan::new(INSTALL_BANK, INSTALL_PC, vec![RETURN_WORD]).unwrap(),
@@ -122,19 +145,31 @@ fn no_generations() -> BackedPrecompiledGenerationCatalogV1 {
 }
 
 fn stage() {
-    stage_generated_overlays_v1(GeneratedOverlaysV1 {
+    stage_generated_overlays_v1(overlays());
+}
+
+fn overlays() -> GeneratedOverlaysV1 {
+    GeneratedOverlaysV1 {
         resident: GeneratedBankV1 {
             code: resident_code(true),
             runner: run_resident,
             artifact: RESIDENT_ARTIFACT,
         },
-        images: vec![GeneratedBankV1 {
-            code: CodeBank::new(IMAGE_BANK, IMAGE_PC, IMAGE_WORDS.to_vec()).unwrap(),
-            runner: run_image,
-            artifact: RESIDENT_ARTIFACT,
-        }],
+        images: vec![
+            GeneratedBankV1 {
+                code: CodeBank::new(IMAGE_BANK, IMAGE_PC, IMAGE_WORDS.to_vec()).unwrap(),
+                runner: run_image,
+                artifact: RESIDENT_ARTIFACT,
+            },
+            GeneratedBankV1 {
+                code: CodeBank::new(OTHER_IMAGE_BANK, IMAGE_PC, OTHER_IMAGE_WORDS.to_vec())
+                    .unwrap(),
+                runner: run_other_image,
+                artifact: RESIDENT_ARTIFACT,
+            },
+        ],
         resident_gaps: vec![GAP_PC.get()..PROVEN_PC.get()],
-    });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,6 +215,7 @@ fn boot(build: Build) -> Booted {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
     NATIVE_TURNS.set([0; 3]);
+    OTHER_IMAGE_TURNS.set(0);
     let rom = cartridge();
     crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
     crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
@@ -258,13 +294,14 @@ impl Booted {
     }
 
     fn call(&mut self, pc: GuestPc) -> Call {
-        self.call_with_sp(pc, DATA_PC)
+        self.call_with(pc, DATA_PC, 0)
     }
 
-    fn call_with_sp(&mut self, pc: GuestPc, sp: u32) -> Call {
+    fn call_with(&mut self, pc: GuestPc, sp: u32, a0: u32) -> Call {
         let mut mem = Rdram::new(live_storage());
         let mut ctx = RsContext::new();
         ctx.set_r(29, direct(sp));
+        ctx.set_r(4, direct(a0));
         fn64_cpu_runtime::cpi::reset_icache();
         fn64_cpu_runtime::take_mmio_stall_cycles();
         let target =
@@ -349,31 +386,111 @@ fn an_overlay_loaded_by_pi_dma_runs_native_until_a_run_word_changes() {
 fn a_turn_that_overwrites_its_image_does_not_chain_into_it() {
     let calls = in_both_builds([1, 0, 0], |booted| {
         booted.load_image();
-        vec![booted.call(CHAIN_PC)]
+        vec![booted.call(STORE_CHAIN_PC)]
     });
     // The words that run are intact, so only the owner of the second turn tells.
     assert_eq!((calls[0].v0, calls[0].instructions), (8, 6));
 }
 
-/// A register store that makes the renderer replace an image word no call runs.
-fn store_that_renders(_: u64, _: u32) -> bool {
+/// Make the renderer replace the image's last word, as a device register access
+/// can. No word that runs changes.
+fn render_over_the_tail(word: u32) {
     track_rdp_renderer_mutation(live_storage(), |live| {
-        live[(IMAGE_PC.get() & 0x1fff_ffff) as usize + 4 * 7] ^= 0xff;
+        let tail = (IMAGE_PC.get() & 0x1fff_ffff) as usize + 4 * TAIL;
+        live[tail..tail + 4].copy_from_slice(&word.to_ne_bytes());
     });
-    true
+}
+
+/// Call `pc` with device registers that act as given.
+fn call_with_registers(
+    booted: &mut Booted,
+    pc: GuestPc,
+    [sp, a0]: [u32; 2],
+    read: fn(u64) -> Option<u32>,
+    write: fn(u64, u32) -> bool,
+) -> Call {
+    booted.load_image();
+    let hooks = fn64_cpu_runtime::set_mmio_hooks(Some(read), Some(write));
+    let call = booted.call_with(pc, sp, a0);
+    fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
+    call
 }
 
 #[test]
-fn a_turn_during_which_a_copy_changes_its_image_does_not_chain_into_it() {
-    const REGISTER: u32 = 0xa440_0010;
-    let calls = in_both_builds([1, 0, 0], |booted| {
-        booted.load_image();
-        let hooks = fn64_cpu_runtime::set_mmio_hooks(None, Some(store_that_renders));
-        let call = booted.call_with_sp(CHAIN_PC, REGISTER + 0x1000);
-        fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
-        vec![call]
+fn a_copy_during_a_turn_does_not_let_it_chain_into_the_retired_image() {
+    let stored = in_both_builds([1, 0, 0], |booted| {
+        let copy = |_: u64, _: u32| {
+            render_over_the_tail(0);
+            true
+        };
+        let sp = REGISTER + 0x1000;
+        vec![call_with_registers(
+            booted,
+            STORE_CHAIN_PC,
+            [sp, 0],
+            |_| None,
+            copy,
+        )]
     });
-    assert_eq!((calls[0].v0, calls[0].instructions), (8, 6));
+    assert_eq!((stored[0].v0, stored[0].instructions), (8, 6));
+    let loaded = in_both_builds([1, 0, 0], |booted| {
+        let copy = |_: u64| {
+            render_over_the_tail(0);
+            Some(0)
+        };
+        vec![call_with_registers(
+            booted,
+            LOAD_CHAIN_PC,
+            [REGISTER, 0],
+            copy,
+            |_, _| false,
+        )]
+    });
+    assert_eq!((loaded[0].v0, loaded[0].instructions), (8, 7));
+}
+
+/// The store retires the image only once its write is applied, and a copy that
+/// touches nothing applies it in the middle of the turn.
+#[test]
+fn a_nested_commit_does_not_hide_a_store_into_the_running_image() {
+    let calls = in_both_builds([1, 0, 0], |booted| {
+        let commit = |_: u64, _: u32| {
+            track_rdp_renderer_mutation(live_storage(), |_| ());
+            true
+        };
+        let sp = IMAGE_PC.get() + 4 * TAIL as u32 + 0x1000;
+        vec![call_with_registers(
+            booted,
+            TWO_STORE_CHAIN_PC,
+            [sp, REGISTER],
+            |_| None,
+            commit,
+        )]
+    });
+    assert_eq!((calls[0].v0, calls[0].instructions), (8, 7));
+}
+
+#[test]
+fn the_next_turn_runs_in_the_image_that_a_copy_put_there() {
+    let calls = in_both_builds([1, 0, 0], |booted| {
+        let copy = |_: u64| {
+            render_over_the_tail(OTHER_IMAGE_WORDS[TAIL]);
+            Some(0)
+        };
+        vec![call_with_registers(
+            booted,
+            LOAD_CHAIN_PC,
+            [REGISTER, 0],
+            copy,
+            |_, _| false,
+        )]
+    });
+    assert_eq!((calls[0].v0, calls[0].instructions), (8, 7));
+    assert_eq!(
+        OTHER_IMAGE_TURNS.get(),
+        1,
+        "the second turn has a new owner"
+    );
 }
 
 #[test]
@@ -582,4 +699,25 @@ fn overlays_staged_for_another_program_are_dropped() {
         CatalogGenerationInstallV1::new(resident_resolver(RESIDENT_ARTIFACT), no_generations())
             .unwrap();
     assert!(install.generations.generations().is_empty());
+}
+
+#[test]
+fn an_install_that_skips_the_stage_has_a_reason() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let reason = |resolver, generations: &BackedPrecompiledGenerationCatalogV1| {
+        SkippedStage::of(&overlays(), &resolver, generations)
+    };
+    let matching = || resident_resolver(RESIDENT_ARTIFACT);
+    assert_eq!(reason(matching(), &no_generations()), None);
+    let other = resident_resolver(ProgramArtifactIdentity::new([0xee; 32]));
+    assert_eq!(
+        reason(other, &no_generations()),
+        Some(SkippedStage::OtherResidentArtifact)
+    );
+    stage();
+    let install = CatalogGenerationInstallV1::new(matching(), no_generations()).unwrap();
+    assert_eq!(
+        reason(matching(), &install.generations),
+        Some(SkippedStage::InstallHasGenerations)
+    );
 }

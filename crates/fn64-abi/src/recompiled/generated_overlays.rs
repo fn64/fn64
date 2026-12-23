@@ -145,6 +145,9 @@ impl AdoptedOverlays {
                 )
             })
             .collect();
+        if !changed.is_empty() {
+            fn64_cpu_runtime::request_native_image_lookup();
+        }
         for (start, end) in changed {
             catalog
                 .invalidate_physical_write(start, end)
@@ -233,6 +236,37 @@ impl AdoptedOverlays {
     }
 }
 
+/// Why an install left the staged overlays to the dynamic lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SkippedStage {
+    OtherEntryBank,
+    OtherResidentArtifact,
+    InstallHasGenerations,
+}
+
+impl SkippedStage {
+    pub(super) fn of(
+        staged: &GeneratedOverlaysV1,
+        resolver: &CatalogResolverInstallV1,
+        generations: &BackedPrecompiledGenerationCatalogV1,
+    ) -> Option<Self> {
+        let entry = resolver.entry().bank;
+        let banks = &resolver.program_evidence().banks;
+        let installed = banks.iter().find(|bank| bank.id == entry);
+        if staged.resident.code.id() != entry {
+            Some(Self::OtherEntryBank)
+        } else if installed.map(|bank| bank.runner_artifact_identity)
+            != Some(staged.resident.artifact)
+        {
+            Some(Self::OtherResidentArtifact)
+        } else if !generations.generations().is_empty() {
+            Some(Self::InstallHasGenerations)
+        } else {
+            None
+        }
+    }
+}
+
 /// Stage `overlays` for the next install on this thread, replacing any
 /// earlier stage. The resident artifact identity must cover the overlays too:
 /// it is what binds the two together.
@@ -254,19 +288,15 @@ pub(super) fn adopt_staged(
     let Some(staged) = STAGED.with(|staged| staged.borrow_mut().take()) else {
         return Ok((resolver, generations));
     };
-    let entry = resolver.entry();
-    let installed = resolver
-        .program_evidence()
-        .banks
-        .iter()
-        .find(|bank| bank.id == entry.bank)
-        .map(|bank| bank.runner_artifact_identity);
-    if staged.resident.code.id() != entry.bank
-        || installed != Some(staged.resident.artifact)
-        || !generations.generations().is_empty()
-    {
+    if let Some(reason) = SkippedStage::of(&staged, &resolver, &generations) {
+        eprintln!(
+            "[fn64-abi] {} compiled overlay images and {} resident gaps are not used: {reason:?}",
+            staged.images.len(),
+            staged.resident_gaps.len()
+        );
         return Ok((resolver, generations));
     }
+    let entry = resolver.entry();
 
     let generations = generation_catalog(&staged.images)?;
     let mut program = BlockProgram::new();

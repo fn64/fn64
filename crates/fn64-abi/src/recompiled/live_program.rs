@@ -3271,7 +3271,7 @@ impl CanonicalLiveBlockProgramV1 {
         view: Option<&fn64_runtime::RdramView<'_>>,
         reused_changed: Option<Vec<(u32, u32)>>,
     ) -> Vec<GenerationId> {
-        fn64_cpu_runtime::take_native_image_lookup();
+        super::execution::discard_native_image_lookup_if_external();
         // Close the barrier's recording window once per boundary:
         // - When `(Some(view), None)` and `mutation_state` is present,
         //   `changed_ranges_from_view` -> `guard::with_dirty_spans` performs

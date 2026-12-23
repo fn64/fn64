@@ -499,6 +499,7 @@ impl Drop for TranslatedDispatchGuard {
             depth.set(next);
             if next == 0 {
                 fn64_cpu_runtime::discard_executable_write_boundary();
+                fn64_cpu_runtime::take_native_image_lookup();
             }
         });
     }
@@ -511,6 +512,15 @@ pub(super) fn in_translated_dispatch() -> bool {
 pub(super) fn discard_executable_write_boundary_if_external() {
     if !in_translated_dispatch() {
         fn64_cpu_runtime::discard_executable_write_boundary();
+    }
+}
+
+/// A nested commit applies the write but cannot redirect the runner under it, so
+/// the request must outlive the commit. The dispatcher consumes it at the end of
+/// the turn, or [`TranslatedDispatchGuard`] when dispatch ends some other way.
+pub(super) fn discard_native_image_lookup_if_external() {
+    if !in_translated_dispatch() {
+        fn64_cpu_runtime::take_native_image_lookup();
     }
 }
 

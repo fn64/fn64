@@ -319,6 +319,55 @@ fn resident_bank<'a>(
     }
 }
 
+const MEASURED: &str = r#"
+fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
+    let run = run_rom_bank_0(entry, budget, ctx, mem);
+    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    run
+}
+"#;
+
+/// The resident bank holds proven code and gaps. One call runs one shard, which
+/// lies in only one of them, so the entry tells which. A bit for each word keeps
+/// the test cheap beside builds without it.
+const MEASURED_WITH_GAPS: &str = r#"
+static GAP_CHARGED: AtomicU64 = AtomicU64::new(0);
+static GAP_BITS: std::sync::LazyLock<(u32, Vec<u64>)> = std::sync::LazyLock::new(|| {
+    let start = GAPS.first().map_or(0, |gap| gap.start);
+    let end = GAPS.last().map_or(0, |gap| gap.end);
+    let mut bits = vec![0; ((end - start) as usize / 4).div_ceil(64)];
+    for gap in GAPS {
+        for word in (gap.start - start) / 4..(gap.end - start) / 4 {
+            bits[word as usize / 64] |= 1 << (word % 64);
+        }
+    }
+    (start, bits)
+});
+
+fn in_gap(pc: u32) -> bool {
+    let (start, bits) = &*GAP_BITS;
+    let word = pc.wrapping_sub(*start) / 4;
+    bits.get(word as usize / 64).is_some_and(|bits| bits >> (word % 64) & 1 == 1)
+}
+
+fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
+    let run = run_rom_bank_0(entry, budget, ctx, mem);
+    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    if in_gap(entry.pc.get()) {
+        GAP_CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
+    }
+    run
+}
+"#;
+
+fn gap_ranges(plan: &OverlayPlan) -> Vec<std::ops::Range<u32>> {
+    let extents = plan
+        .gaps
+        .iter()
+        .map(|gap| overlay_banks::block_extent(&gap.block));
+    extents.collect()
+}
+
 fn render_field_driver(
     units: &[CompileUnit],
     shards: &[BankShard],
@@ -334,20 +383,19 @@ fn render_field_driver(
     let overlays = 1..banks.len();
     let native = args.overlays == OverlayPolicy::Native;
     if args.host == Host::Probe {
-        source.push_str(r#"
+        source.push_str(
+            r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 static CHARGED: AtomicU64 = AtomicU64::new(0);
 
-fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
-    let run = run_rom_bank_0(entry, budget, ctx, mem);
-    CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
-    run
-}
-"#);
+"#,
+        );
+        source.push_str(if native { MEASURED_WITH_GAPS } else { MEASURED });
         if native {
+            let gaps = gap_ranges(plan);
             writeln!(
                 source,
-                "static OVERLAY_CHARGED: [AtomicU64; {}] = [const {{ AtomicU64::new(0) }}; {}];",
+                "const GAPS: &[std::ops::Range<u32>] = &{gaps:#010X?};\nstatic OVERLAY_CHARGED: [AtomicU64; {}] = [const {{ AtomicU64::new(0) }}; {}];",
                 overlays.len(),
                 overlays.len()
             )
@@ -380,7 +428,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
             "measured",
             "measured_",
             r#"let images: Vec<u64> = OVERLAY_CHARGED.iter().map(|image| image.load(Ordering::Relaxed)).collect();
-    println!("[aot-overlays] overlay_instructions={} images={images:?}", images.iter().sum::<u64>());"#,
+    println!("[aot-overlays] gap_instructions={} overlay_instructions={} images={images:?}", GAP_CHARGED.load(Ordering::Relaxed), images.iter().sum::<u64>());"#,
         ),
         Host::Shell => ("run_rom_bank_0", "run_rom_bank_", ""),
     };
@@ -471,13 +519,8 @@ fn render_overlay_stage(
         .expect("writing overlay stage");
     }
     source.push_str("        ],\n");
-    let gaps: Vec<_> = plan
-        .gaps
-        .iter()
-        .map(|gap| overlay_banks::block_extent(&gap.block))
-        .collect();
     source.push_str("        resident_gaps: vec![");
-    for range in gaps {
+    for range in gap_ranges(plan) {
         write!(source, "{:#010X}..{:#010X}, ", range.start, range.end)
             .expect("writing overlay stage");
     }
