@@ -1,40 +1,127 @@
 """Project a closed UTC day from first-parent landings and saved Stage D times."""
+from __future__ import annotations
+
 import argparse
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import heapq
 import json
-import statistics
 from pathlib import Path
+import statistics
+import time
 
 import runtime_cache as cache
 import runtime_receipt as receipt
 from runtime_scope import git, runtime_commits
 
-
-def makespan(costs: dict, jobs: list[str], workers: int) -> float:
-    pool = [0.0] * workers
-    for key in sorted(jobs, key=costs.get, reverse=True):
-        heapq.heapreplace(pool, pool[0] + costs[key])
-    return max(pool)
+WORKERS = 6
+BUILD = 4 * 60
+HOUR = 3600
+ORDINARY = 6 * HOUR
 
 
-def project(day: date, ref: str, hours: int) -> dict:
-    keys = receipt.inventory(receipt.INDEX.read_bytes())
+def schedule(costs: dict[str, float], jobs: list[str], *, longest=True) -> tuple[float, dict[str, float]]:
+    pool = [0.0] * WORKERS
+    if longest:
+        jobs = sorted(jobs, key=costs.get, reverse=True)
+    ends = {}
+    spans = []
+    for key in jobs:
+        start = pool[0]
+        ends[key] = start + costs[key]
+        heapq.heapreplace(pool, ends[key])
+        spans.append((start, ends[key]))
+    # A failed pair cancels pending work, but already dispatched jobs drain.
+    drain = {key: max(end for start, end in spans if start <= stop) for key, stop in ends.items()}
+    return max(pool), drain
+
+
+@dataclass(frozen=True)
+class Cold:
+    replay: float
+    builds: int
+    losses: dict[str, float]
+    diagnosis: dict[str, float]
+
+    @property
+    def ordinary(self) -> float:
+        return self.replay + BUILD * self.builds
+
+
+class ReplaySlot:
+    """One fixed 06:00 UTC deadline, including any diagnosis and retries."""
+
+    def __init__(self, now=None):
+        self.start = time.time() if now is None else now
+        self.deadline = (int(self.start) // 86400 + 1) * 86400 + 6 * HOUR
+        self.started = time.monotonic()
+        self.live = now is None
+        self.plan: Cold | None = None
+
+    def fits(self, seconds: float) -> bool:
+        now = self.start + (time.monotonic() - self.started)
+        if self.live:
+            now = max(now, time.time())
+        return self.start % 86400 >= 14 * HOUR and now + seconds < self.deadline
+
+    def admit(self, plan: Cold, *, diagnose: bool) -> bool:
+        reserve = max(ORDINARY, plan.ordinary)
+        if diagnose and self.plan is None:
+            # Replace the modeled survivor cost with its admission minimum.
+            reserve += max(plan.losses.values()) - plan.ordinary
+        self.plan = plan
+        return self.fits(reserve)
+
+    def can_diagnose(self, key: str) -> bool:
+        return self.plan is not None and self.fits(
+            self.plan.diagnosis[key] + max(ORDINARY, self.plan.ordinary))
+
+
+def timings(keys: list[str]) -> tuple[dict, dict, int]:
     costs = cache.estimates(keys, None)
     short = [s for s, _ in costs.values() if s]
     full = [f for _, f in costs.values() if f]
     if not short or not full:
         raise ValueError("missing saved 2026-12-23 timings")
-    short_cost = {k: t[0] or statistics.mean(short) for k, t in costs.items()}
-    full_cost = {k: t[1] or statistics.mean(full) for k, t in costs.items()}
-    spec = json.loads(Path(receipt.GUARD_FILE).read_bytes())
+    mean_short, mean_full = statistics.mean(short), statistics.mean(full)
+    return ({k: t[0] or mean_short for k, t in costs.items()},
+            {k: t[1] or mean_full for k, t in costs.items()}, len(short))
 
-    def needs_short(key):
-        saved = receipt.HOME.parent / "nightly/2026-12-23/stage-d/runs" / key[:12] / "driven/run.json"
-        if not saved.is_file():
-            return True
-        row = json.loads(saved.read_bytes())
-        return row.get("vi_fields", 0) <= receipt.SHORT or row.get("timed_out", False)
+
+def needs_short(key: str) -> bool:
+    saved = receipt.HOME.parent / "nightly/2026-12-23/stage-d/runs" / key[:12] / "driven/run.json"
+    if not saved.is_file():
+        return True
+    row = json.loads(saved.read_bytes())
+    return row.get("vi_fields", 0) <= receipt.SHORT or row.get("timed_out", False)
+
+
+def cold_plan(short: dict, full: dict, panel: list[str], commits: int, *, benchmark=False) -> Cold:
+    if benchmark:
+        # Charge another complete short run for 600 fields, with no derived prefixes.
+        guards, _ = schedule(full, [k for k in panel for _ in range(2)], longest=False)
+        census, _ = schedule(short, [k for k in short for _ in range(2)], longest=False)
+        return Cold(guards + 2 * census, 2, {}, {})
+    rest = [k for k in short if k not in panel or needs_short(k)]
+    guards, full_stop = schedule(full, [k for k in panel for _ in range(2)])
+    census, short_stop = schedule(short, [k for k in rest for _ in range(2)])
+    replay = guards + census
+    midpoints = (commits - 1).bit_length()
+    # One tip repeat, then one pair per midpoint and two boundary confirmations.
+    # The boundary runs use the original binaries, both arms can run together.
+    diagnosis = {k: (midpoints + 3) * (full[k] if k in panel else short[k]) + midpoints * BUILD
+                 for k in short}
+    losses = {}
+    for key in short:
+        first = full_stop[key] if key in panel else guards + short_stop[key]
+        losses[key] = first + diagnosis[key] + replay + 4 * BUILD
+    return Cold(replay, 2, losses, diagnosis)
+
+
+def project(day: date, ref: str, hours: int) -> dict:
+    keys = receipt.inventory(receipt.INDEX.read_bytes())
+    short_cost, full_cost, saved = timings(keys)
+    spec = json.loads(Path(receipt.GUARD_FILE).read_bytes())
 
     def boundary(hour):
         end = datetime.combine(day, datetime.min.time(), timezone.utc) + timedelta(hours=hour)
@@ -53,22 +140,28 @@ def project(day: date, ref: str, hours: int) -> dict:
             panel = guards(base) | guards(head)
             fallback = {k for k in panel if needs_short(k)}
             rest = sorted(set(keys) - (panel - fallback))
-            # Charge the slowest possible base samples and retain the phase barrier.
             sampled = sorted(panel & warm, key=full_cost.get, reverse=True)[:receipt.FULL_SAMPLE]
             samples = sorted(keys, key=short_cost.get, reverse=True)[:receipt.SHORT_SAMPLE]
-            cold_s = makespan(full_cost, sorted(panel) * 2, 6) + makespan(short_cost, rest * 2, 6)
-            warm_s = (makespan(full_cost, sorted(panel) + sorted(panel - warm) + sampled, 6)
-                      + makespan(short_cost, rest + sorted(fallback - warm) + samples, 6))
-            rows.append(dict(base=base, head=head, runtime=count, guards=len(panel),
+            commits = int(git("rev-list", "--count", f"{base}..{head}"))
+            cold = cold_plan(short_cost, full_cost, sorted(panel), commits)
+            warm_s = (schedule(full_cost, sorted(panel) + sorted(panel - warm) + sampled)[0]
+                      + schedule(short_cost, rest + sorted(fallback - warm) + samples)[0])
+            rows.append(dict(base=base, head=head, runtime=count, commits=commits, guards=len(panel),
                              protected_commits=len(receipt.protected_commits(base, head)),
                              misses=len(panel - warm), fallback=len(fallback),
-                             cold_minutes=round(cold_s / 60, 2), warm_minutes=round(warm_s / 60, 2)))
+                             cold_minutes=round(cold.replay / 60, 2), warm_minutes=round(warm_s / 60, 2),
+                             cold_with_builds_minutes=round(cold.ordinary / 60, 2),
+                             unsigned_loss_hours=dict(
+                                 guard_median=round(statistics.median(cold.losses[k] for k in panel) / HOUR, 2),
+                                 short_median=round(statistics.median(cold.losses[k] for k in set(keys) - panel) / HOUR, 2),
+                                 worst=round(max(cold.losses.values()) / HOUR, 2))))
             warm = panel
         base = head
-    return dict(day=day.isoformat(), window_hours=hours, workers=6, inputs=len(keys),
-                saved_driven=len(short), windows=rows,
+    return dict(day=day.isoformat(), window_hours=hours, workers=WORKERS, inputs=len(keys),
+                cold_hours=round(sum(r["cold_minutes"] for r in rows) / 60, 2),
+                cold_with_builds_hours=round(sum(r["cold_with_builds_minutes"] for r in rows) / 60, 2),
                 warm_hours=round(sum(r["warm_minutes"] for r in rows) / 60, 2),
-                cold_hours=round(sum(r["cold_minutes"] for r in rows) / 60, 2))
+                saved_driven=saved, windows=rows)
 
 
 if __name__ == "__main__":

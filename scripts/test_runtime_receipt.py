@@ -147,6 +147,8 @@ class Landing(unittest.TestCase):
     def replay_fixture(self):
         del os.environ["FN64_GATE_RUN"]
         self.enterContext(patch.object(stage_d, "run_slot_prefix", return_value=["fixture"]))
+        self.enterContext(patch.object(screen.budget, "timings", side_effect=lambda keys: (
+            dict.fromkeys(keys, 1), dict.fromkeys(keys, 2), len(keys))))
         self.built = []
         self.drift = None
         self.loss = False
@@ -306,6 +308,23 @@ echo '{"reason":"compiler-artifact","target":{"name":"fn64-stage-d"},"executable
             self.assertIn(str(scratch / "work/stage-d/tools/stage-d"), first.read_text())
             self.assertIn(str(scratch / "target/stage-d"), first.read_text())
             self.assertEqual(len(list(receipt.HOME.glob("abandoned-*/screen-build/old"))), 1)
+
+    def test_window_nightly_deadline(self):
+        self.replay_fixture()
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-12-22T15:00:00Z"):
+            head = self.change("runtime")
+        day = 1797984000
+        for hour in (0, 8, 13, 24, 27):
+            with self.subTest(hour=hour):
+                out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+                self.assertEqual(screen.window(out, self.base, head, 24, now=day + hour * 3600), 2)
+                self.assertFalse(self.built)
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        with patch.object(screen.budget, "timings", side_effect=lambda keys: (
+                dict.fromkeys(keys, 1), dict.fromkeys(keys, 4000), len(keys))):
+            self.assertEqual(screen.window(out, self.base, head, 24, now=day + 23 * 3600), 2)
+            self.assertFalse(self.built)
+        self.assertEqual(screen.window(out, self.base, head, 24, now=day + 14 * 3600 + 1), 0)
 
     def test_rebased_empty_window(self):
         self.replay_fixture()

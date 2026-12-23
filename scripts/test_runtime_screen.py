@@ -27,6 +27,25 @@ class Screen(unittest.TestCase):
         for failure in ({"timed_out": True}, {"crash": {"location": "exit:9"}}):
             self.assertTrue(screen.compare({"driven": failure}, {})["incomplete"])
 
+    def test_cold_reservation(self):
+        budget = screen.budget
+        day = 1797984000
+        with patch.object(budget, "needs_short", return_value=False):
+            plan = budget.cold_plan({"guard": 1, "short": 20}, {"guard": 1800}, ["guard"], 9)
+        self.assertEqual(plan.ordinary, 1800 + 20 + 2 * budget.BUILD)
+        # Four midpoints, a tip repeat and two boundary checks for one witness.
+        self.assertEqual(plan.diagnosis["guard"], 7 * 1800 + 4 * budget.BUILD)
+        with patch.object(budget.time, "monotonic", return_value=0) as clock:
+            slot = budget.ReplaySlot(day + 14 * 3600)
+            self.assertTrue(slot.admit(plan, diagnose=True))
+            clock.return_value = 8 * 3600
+            self.assertFalse(slot.can_diagnose("guard"))
+            self.assertTrue(slot.can_diagnose("short"))
+            clock.return_value = 10 * 3600
+            self.assertFalse(slot.admit(plan, diagnose=False))
+            clock.return_value = 24 * 3600
+            self.assertFalse(slot.fits(1))
+
     def test_short_boundary(self):
         trace = {"frame": ["x"] * 1800, "flags": [2] * 1800, "polls": [1] * 1800,
                  "ai_buffers": [0] * 30, "audio_nonzero": list(range(30)), "si_dma": list(range(30)),

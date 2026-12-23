@@ -16,6 +16,7 @@ import time
 import tomllib
 import traceback
 
+import runtime_budget as budget
 import runtime_cache as cache
 import runtime_receipt as receipt
 from runtime_scope import commit, git
@@ -31,6 +32,7 @@ POLICY = ROOT / receipt.POLICY_FILE
 GUARDS = ROOT / receipt.GUARD_FILE
 SHORT = receipt.SHORT
 LOAD_CEILING = 20.0
+TOO_LATE = "screen deferred: start after 14:00Z with enough time to finish before the 06:00Z nightly"
 
 
 def refuse(reason: str):
@@ -376,7 +378,8 @@ def replay_context() -> dict:
             "workers": paired.MAX_PARALLEL, "load_ceiling": LOAD_CEILING}
 
 
-def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *, windowed=False) -> int:
+def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *, windowed=False,
+           slot: budget.ReplaySlot | None = None) -> int:
     if not benchmark:
         receipt.path_for(base, head).unlink(missing_ok=True)
         receipt.alias(base, head).unlink(missing_ok=True)
@@ -398,7 +401,8 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *
         except ValueError as error:
             print(error, file=sys.stderr)
             return status
-        status = run_screen(out, base, head, guard_path, benchmark, index_bytes, keys)
+        diagnose = windowed and not receipt.protected_commits(base, head) and approved_index == receipt.INDEX_SHA
+        status = run_screen(out, base, head, guard_path, benchmark, index_bytes, keys, slot=slot, diagnose=diagnose)
         return status
     finally:
         if status and not benchmark:
@@ -408,7 +412,8 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *
 
 
 def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool,
-               index_bytes: bytes, keys: list[str]) -> int:
+               index_bytes: bytes, keys: list[str], *, slot: budget.ReplaySlot | None = None,
+               diagnose=False) -> int:
     start = time.monotonic()
     if any(paired.SEALED_ENV.match(k) and k not in paired.ALLOWED_ENV for k in os.environ):
         refuse("unclean replay environment")
@@ -420,12 +425,19 @@ def run_screen(out: Path, base: str, head: str, guard_path: Path, benchmark: boo
         fixed = sorted(set(guards(keys, base, guard_path)) | set(guards(keys, head, guard_path)))
     else:
         fixed = receipt.guard_union(keys, base, head)
-    roms = inputs(index, keys)
-    by_key = dict(zip(keys, roms, strict=True))
     spec = json.loads(guard_path.read_bytes())
     order = dict.fromkeys(spec.get("priority", []) + spec["history"])
     priority = {k: i for i, k in enumerate(order)}
     fixed.sort(key=lambda k: priority.get(k[:12], len(priority)))
+    if slot is not None:
+        short, full, _ = budget.timings(keys)
+        count = int(git("rev-list", "--count", f"{base}..{head}"))
+        plan = budget.cold_plan(short, full, fixed, count, benchmark=benchmark)
+        if not slot.admit(plan, diagnose=diagnose):
+            print(TOO_LATE, file=sys.stderr)
+            return 2
+    roms = inputs(index, keys)
+    by_key = dict(zip(keys, roms, strict=True))
     context = replay_context()
     prior = None if benchmark else cache.previous(base, context)
     control = cache.copy_binary(prior, out) if prior else None
@@ -570,8 +582,9 @@ def bisect_loss(out: Path, base: str, head: str) -> str:
 
 
 def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
+    slot = budget.ReplaySlot(now)
     width = hours * 3600
-    cutoff = int(time.time() if now is None else now) // width * width
+    cutoff = int(slot.start) // width * width
     tip = closed_tip(base, head, cutoff)
     stage_d.write_json(out / "window.json", {"hours": hours, "cutoff": cutoff, "base": base,
                                              "reviewed": head, "tip": tip})
@@ -583,17 +596,23 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
             return 2
         print("no closed runtime window")
         return 0
+    if not slot.fits(budget.ORDINARY):
+        print(TOO_LATE, file=sys.stderr)
+        return 2
     if tip != head:
         git("switch", "-qc", f"screen/{out.name}", tip)
     ejections = []
     while True:
-        rc = screen(out, base, tip, GUARDS, False, windowed=True)
+        rc = screen(out, base, tip, GUARDS, False, windowed=True, slot=slot)
         if rc != 1:
             if not rc:
                 print(f"screened window tip {tip}")
             return rc
         if receipt.protected_commits(base, tip) or receipt.file_hash(receipt.INDEX) != receipt.INDEX_SHA:
             refuse("loss on a signed tip: review the failure and obtain approval for any replacement")
+        if not slot.can_diagnose(json.loads((out / "first.json").read_bytes())["key"]):
+            print(TOO_LATE, file=sys.stderr)
+            return 2
         culprit = bisect_loss(out, base, tip)
         ejections.append({"base": base, "run": out.name, "status": rc,
                           **json.loads((out / "ejection.json").read_bytes())})
@@ -644,7 +663,7 @@ def main() -> int:
         try:
             if args.window_hours:
                 return window(out, base, head, args.window_hours)
-            return screen(out, base, head, GUARDS, args.benchmark)
+            return screen(out, base, head, GUARDS, args.benchmark, slot=budget.ReplaySlot())
         except Exception as exc:
             (out / "error.log").write_text(traceback.format_exc() + getattr(exc, "detail", ""))
             print(f"runtime screen incomplete ({type(exc).__name__}), see private error.log", file=sys.stderr)

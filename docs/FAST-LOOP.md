@@ -1426,8 +1426,10 @@ and no stopped run earns a receipt.
 ### Reviewed windows
 
 Collect reviewed changes on a dedicated linear branch based on fetched
-main. At the daily UTC boundary run `python3 scripts/runtime_screen.py
---window-hours 24` there. Use 12 for two windows a day. This foreground
+main. Start after 14:00Z when the nightly has released the machine.
+Run `python3 scripts/runtime_screen.py --window-hours 24` once a day.
+The daily cutoff remains 00:00Z. The 12-hour option changes the cutoff
+but two cold trains exceed the ordinary daily budget. This foreground
 command includes the backlog through the last closed boundary, stopping
 before the first commit dated at or after it by committer time. A rebase
 can move every runtime commit past the cutoff. An empty window with
@@ -1459,20 +1461,37 @@ a screen of that combination.
 
 ### Replay budget
 
-Prefer one daily window. `python3 scripts/runtime_budget.py 2026-12-22
---ref ef32ff56a` projects the last complete UTC day before that tip.
-There were 31 in-scope commits, split 11 and 20 at noon. With six workers
-and no identical skips, one daily train costs 2.32 replay hours warm or
-4.10 cold. Two trains cost 4.62 warm or 8.22 cold.
+Plan for **4.10 hours of cold replay, 4.24 hours including builds** for
+one ordinary day. The six-hour target includes days with protected edits.
+`python3 scripts/runtime_budget.py 2026-12-22 --ref ef32ff56a` prices
+33 commits, 31 in scope, eight touching protected files. One approved
+tip needs one screen. Two cold windows would cost 8.22 hours of replay.
+The 2.32-hour warm projection assumes an intact preceding cache.
 
-This projection uses December 23 wall seconds, scales short captures by
-the smaller of one and 1,500 divided by observed fields, extrapolates
-timeouts to the full target, and substitutes means for missing timings
-(334 driven records for 341 inputs). It retains the phase barrier, both
-rotations, fallback shorts for early stops, four new full guards and
-the slowest possible resamples. Warm assumes a valid preceding window.
-Builds, queue waits, losses, bisects and retries are outside the estimate.
-Real elapsed time and same-commit stability remain adoption checks.
+The model schedules six workers longest first, preserving the phase
+barrier, guard union, fallback shorts, four new full guards and slowest
+possible resamples. It uses December 23 wall seconds for 334 driven
+records, substituting means for the remaining seven inputs. Scale shorts
+by the smaller of one and 1,500 divided by observed fields. Extrapolate
+timeouts to the full target. Assume four minutes per clean build, no
+identical skips and no slot waits.
+
+A lost game may exceed six hours. For an unsigned train of the same size
+and panel, the model drains dispatched work, repeats one witness at the
+tip, runs up to six midpoints and two boundary confirmations, then runs
+one cold survivor screen. It projects 8.26 hours for a median guard loss,
+8.63 for a median short-only loss and 12.44 for the slowest case, including
+builds. A signed tip stops for review instead of automatically ejecting.
+
+The CLI refuses to start before 14:00Z or if projected completion reaches
+the next 06:00Z nightly. Reserve at least six hours for an ordinary screen.
+For automatic ejection also reserve the slowest projected partial run and
+diagnosis before that survivor allowance. Recheck the remaining time for
+the actual witness before each diagnosis and again before each new screen.
+A benchmark budgets separate 600, 1,500 and full captures. Missing timing
+data for the entire baseline blocks admission. The estimate cannot bound
+unexpected load or waits. Coordinate the reserved slot and measure actual
+elapsed time before adoption.
 
 ### Identical probes
 

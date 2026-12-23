@@ -34,7 +34,7 @@ SCORER_FILES = ("tools/stage-d/paired.py", "tools/stage-d/stage_d.py")
 # actual Stage D build. Runtime dependencies still require a normal receipt.
 PYTHON_RUNNER = {
     *SCORER_FILES, "tools/stage-d/save_manifest.py", "tools/corpus-ledger/nightly.py",
-    "scripts/runtime_cache.py", "scripts/runtime_scope.py", "scripts/runtime_screen.py",
+    "scripts/runtime_budget.py", "scripts/runtime_cache.py", "scripts/runtime_scope.py", "scripts/runtime_screen.py",
     "scripts/runtime_receipt.py", "scripts/runtime_main.py",
 }
 BUILD_RUNNER = {
