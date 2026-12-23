@@ -1045,7 +1045,7 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
-        let run = run_predecoded_basic_block_with_memory_port(
+        let run = match run_predecoded_basic_block_with_memory_port(
             bank,
             attempted_entry.pc,
             block.instrs,
@@ -1054,10 +1054,10 @@ impl DynamicMappedUnitCatalogV1 {
             ctx,
             mem,
             port,
-        )
-        .unwrap_or_else(|unsupported| {
-            BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
-        });
+        ) {
+            Ok(run) => run,
+            Err(unsupported) => BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0),
+        };
         // The block's CPU cycle model, charged at exit for what it retired,
         // as the AOT runners do (`crate::cpi`).
         if let Some(last) = run.instructions.checked_sub(1) {
@@ -1094,11 +1094,11 @@ impl DynamicMappedUnitCatalogV1 {
         stop_before_pc: &mut impl FnMut(GuestVAddr) -> bool,
         reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
     ) -> Result<(UnitIndex, AdmissionDisposition), DynamicMappedErrorV1> {
-        let mut decoded = [DecodedDynamicInstr {
-            pa: PhysicalWordAddr::try_new(primary.physical_address).unwrap(),
-            word: primary.word,
-            instr: primary_instr,
-        }; MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
+        let mut decoded = [DecodedDynamicInstr::new(
+            PhysicalWordAddr::try_new(primary.physical_address).unwrap(),
+            primary.word,
+            primary_instr,
+        ); MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
         let mut key_words =
             [(PhysicalWordAddr::try_new(primary.physical_address).unwrap(), primary.word);
                 MAX_DYNAMIC_BLOCK_INSTRUCTIONS];
@@ -1114,11 +1114,7 @@ impl DynamicMappedUnitCatalogV1 {
             )?;
             let delay_pa = PhysicalWordAddr::try_new(delay.physical_address)
                 .expect("translated delay slot PA is word-aligned");
-            decoded[1] = DecodedDynamicInstr {
-                pa: delay_pa,
-                word: delay.word,
-                instr: crate::decode(delay.word),
-            };
+            decoded[1] = DecodedDynamicInstr::new(delay_pa, delay.word, crate::decode(delay.word));
             key_words[1] = (delay_pa, delay.word);
             len = 2;
             terminator = BlockTerminatorKind::BranchWithDelaySlot;
@@ -1158,27 +1154,19 @@ impl DynamicMappedUnitCatalogV1 {
                     };
                     let delay_pa = PhysicalWordAddr::try_new(delay_live.physical_address)
                         .expect("translated delay slot PA is word-aligned");
-                    decoded[len] = DecodedDynamicInstr {
-                        pa: next_pa,
-                        word: next_live.word,
-                        instr: next_instr,
-                    };
+                    decoded[len] = DecodedDynamicInstr::new(next_pa, next_live.word, next_instr);
                     key_words[len] = (next_pa, next_live.word);
-                    decoded[len + 1] = DecodedDynamicInstr {
-                        pa: delay_pa,
-                        word: delay_live.word,
-                        instr: crate::decode(delay_live.word),
-                    };
+                    decoded[len + 1] = DecodedDynamicInstr::new(
+                        delay_pa,
+                        delay_live.word,
+                        crate::decode(delay_live.word),
+                    );
                     key_words[len + 1] = (delay_pa, delay_live.word);
                     len += 2;
                     terminator = BlockTerminatorKind::BranchWithDelaySlot;
                     break;
                 }
-                decoded[len] = DecodedDynamicInstr {
-                    pa: next_pa,
-                    word: next_live.word,
-                    instr: next_instr,
-                };
+                decoded[len] = DecodedDynamicInstr::new(next_pa, next_live.word, next_instr);
                 key_words[len] = (next_pa, next_live.word);
                 len += 1;
                 if next_instr.terminates_dynamic_basic_block() {

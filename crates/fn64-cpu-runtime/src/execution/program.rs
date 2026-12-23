@@ -938,15 +938,26 @@ pub enum ProgramError {
 
 type RunnerBinding = (GeneratedBankFn, Option<ProgramArtifactIdentity>);
 
-type LinkSlot = std::cell::Cell<Option<(ExecutionKey, RunnerBinding)>>;
+#[derive(Clone, Copy)]
+struct Link {
+    generation: u32,
+    key: ExecutionKey,
+    binding: RunnerBinding,
+}
 
 /// A link proves admission to an immutable bank, never residency of guest
 /// bytes. The live runner must still verify its words on every entry.
+///
+/// Links of an earlier `generation` are dead, so invalidating all of them
+/// does not scale with the table.
 #[derive(Default)]
-struct Successors(std::cell::OnceCell<Box<[LinkSlot]>>);
+struct Successors {
+    slots: std::cell::OnceCell<Box<[std::cell::Cell<Option<Link>>]>>,
+    generation: std::cell::Cell<u32>,
+}
 
 impl Successors {
-    const SLOTS: usize = 256;
+    const SLOTS: usize = 2048;
 
     #[inline]
     fn index(key: ExecutionKey) -> usize {
@@ -955,27 +966,35 @@ impl Successors {
 
     #[inline]
     fn lookup(&self, key: ExecutionKey) -> Option<RunnerBinding> {
-        let (tag, binding) = self.0.get()?[Self::index(key)].get()?;
-        (tag == key).then_some(binding)
+        let link = self.slots.get()?[Self::index(key)].get()?;
+        (link.key == key && link.generation == self.generation.get()).then_some(link.binding)
     }
 
     fn insert(&self, key: ExecutionKey, binding: RunnerBinding) {
         let slots = self
-            .0
-            .get_or_init(|| vec![LinkSlot::new(None); Self::SLOTS].into_boxed_slice());
-        slots[Self::index(key)].set(Some((key, binding)));
+            .slots
+            .get_or_init(|| vec![std::cell::Cell::new(None); Self::SLOTS].into_boxed_slice());
+        slots[Self::index(key)].set(Some(Link {
+            generation: self.generation.get(),
+            key,
+            binding,
+        }));
     }
 
     fn forget(&self, entry: ExecutionKey) {
-        if let Some(slots) = self.0.get() {
+        if let Some(slots) = self.slots.get() {
             slots[Self::index(entry)].set(None);
         }
     }
 
     fn invalidate(&self) {
-        if let Some(slots) = self.0.get() {
-            for slot in slots {
-                slot.set(None);
+        match self.generation.get().checked_add(1) {
+            Some(next) => self.generation.set(next),
+            None => {
+                self.generation.set(0);
+                for slot in self.slots.get().into_iter().flatten() {
+                    slot.set(None);
+                }
             }
         }
     }
@@ -1541,7 +1560,7 @@ impl BlockProgram {
             }
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
-            let run = crate::with_mmio_turn(instructions, || {
+            let mut run = crate::with_mmio_turn(instructions, || {
                 if let Some(binding) = self.links.lookup(entry) {
                     return self.run_generated(entry, turn_budget, ctx, mem, binding);
                 }
@@ -1551,10 +1570,7 @@ impl BlockProgram {
                 }
                 self.run(entry, turn_budget, ctx, mem)
             });
-            let run = BlockRun::new(
-                finalize_executable_write_exit(entry.bank, run.exit),
-                run.instructions,
-            );
+            finalize_executable_write_run(entry.bank, &mut run);
             match run.exit {
                 BlockExit::ExecutableWrite { .. }
                 | BlockExit::ExecutableWriteResolveCall { .. }

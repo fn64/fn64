@@ -678,11 +678,12 @@ pub struct RecompContext {
     pub cop0_page_mask: u32,
     cop0_wired: u32,
     pub cop0_entry_hi: u64,
-    /// Instruction-coupled position within the inclusive Random countdown
-    /// `[31, Wired]`. Zero denotes Random=31, including after reset and every
-    /// Wired write. Keeping the phase rather than a second writable register
-    /// makes the lower bound structural.
-    cop0_random_phase: u32,
+    /// Instruction-coupled position in the inclusive Random countdown
+    /// `[31, Wired]`, not yet reduced to its span: it advances at every guest
+    /// instruction and is read almost never. Zero denotes Random=31, including
+    /// after reset and every Wired write. Keeping the phase rather than a
+    /// second writable register makes the lower bound structural.
+    cop0_random_phase: u64,
     /// COP0 WatchLo/WatchHi (registers 18/19). Stored round-trip state only:
     /// SDK boot code writes 0 to disarm the watchpoint on the way up, and
     /// nothing in this runtime models the watch exception itself (a set
@@ -767,7 +768,7 @@ impl RecompContext {
             cop0_page_mask: self.cop0_page_mask,
             cop0_wired: self.cop0_wired,
             cop0_entry_hi: self.cop0_entry_hi,
-            cop0_random_phase: self.cop0_random_phase,
+            cop0_random_phase: self.reduced_cop0_random_phase(),
             cop0_watch_lo: self.cop0_watch_lo,
             cop0_watch_hi: self.cop0_watch_hi,
             cop0_config: self.cop0_config.raw(),
@@ -801,7 +802,7 @@ impl RecompContext {
         self.cop0_context = cp0[4] as u32;
         self.cop0_page_mask = cp0[5] as u32;
         self.cop0_wired = cp0[6] as u32;
-        self.cop0_random_phase = 31 - cp0[1] as u32;
+        self.cop0_random_phase = 31 - u64::from(cp0[1] as u32);
         self.cop0_badvaddr = cp0[8];
         self.cop0_count = cp0[9] as u32;
         self.cop0_entry_hi = cp0[10];
@@ -988,22 +989,31 @@ impl RecompContext {
             } else {
                 crate::run_evidence::issued(target_pc)
             };
-        if self.indirect_transfers.len() == Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
-            self.indirect_transfers.pop_front();
-        }
-        self.indirect_transfers.push_back(IndirectTransferObservation {
+        let gprs = self.gprs();
+        let observation = IndirectTransferObservation {
             source_bank,
             source_pc,
             source_register,
             target_pc,
             link_pc,
-            gprs: self.gprs(),
+            gprs,
             hi: self.hi,
             lo: self.lo,
             cop0_status: self.cop0_status,
             cop0_cause: self.cop0_cause,
             cop0_epc: self.cop0_epc,
-        });
+        };
+        if self.indirect_transfers.len() < Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
+            self.indirect_transfers.push_back(observation);
+            return;
+        }
+        // Rotating a full ring only moves its head, so the oldest entry is
+        // overwritten where it lies.
+        self.indirect_transfers.rotate_left(1);
+        *self
+            .indirect_transfers
+            .back_mut()
+            .expect("a full history is nonempty") = observation;
     }
 
     /// Exact retained order, oldest to newest.
@@ -1198,16 +1208,13 @@ impl RecompContext {
     /// 31. Wired=31 therefore denotes the stable one-entry range containing 31.
     #[inline]
     pub fn cop0_random(&self) -> u32 {
-        let span = 32u32
-            .checked_sub(self.cop0_wired)
-            .filter(|span| *span != 0)
-            .unwrap_or_else(|| {
-                trap_unsupported(format!(
-                    "COP0 Wired value {} exceeds the 32-entry VR4300 TLB",
-                    self.cop0_wired
-                ))
-            });
-        31 - self.cop0_random_phase % span
+        31 - self.reduced_cop0_random_phase()
+    }
+
+    fn reduced_cop0_random_phase(&self) -> u32 {
+        // Boot validation and the MTC0 Wired trap both bound Wired at 31.
+        let span = u64::from(32 - self.cop0_wired);
+        (self.cop0_random_phase % span) as u32
     }
 
     /// Advance Random by fn64's charged guest-instruction units.
@@ -1222,16 +1229,7 @@ impl RecompContext {
     /// not call it; TLBWR remains loud in that lane.
     #[inline]
     pub fn advance_cop0_random(&mut self, instructions: u32) {
-        let span = 32u32
-            .checked_sub(self.cop0_wired)
-            .filter(|span| *span != 0)
-            .unwrap_or_else(|| {
-                trap_unsupported(format!(
-                    "COP0 Wired value {} exceeds the 32-entry VR4300 TLB",
-                    self.cop0_wired
-                ))
-            });
-        self.cop0_random_phase = (self.cop0_random_phase + instructions % span) % span;
+        self.cop0_random_phase += u64::from(instructions);
     }
 
     /// `tlbwr`: record the staged entry at the current Random index.
@@ -1428,6 +1426,24 @@ impl RecompContext {
     /// boundary in [`Self::translate_instruction_address`].
     #[inline]
     pub fn translate_data_address(
+        &self,
+        vaddr: u64,
+        access: DataAccessKind,
+    ) -> Result<TranslatedDataAddress, DataAccessError> {
+        const STATUS_KSU_MASK: u32 = 0b11 << 3;
+        const STATUS_KX: u32 = 1 << 7;
+        // 32-bit kernel mode through sign-extended KSEG0/KSEG1, where nearly
+        // every access goes. `classify_data_address` gives the same route.
+        if self.cop0_status & (STATUS_KSU_MASK | STATUS_KX) == 0
+            && vaddr.wrapping_sub(RDRAM_VBASE) < 0x4000_0000
+        {
+            return Ok(TranslatedDataAddress::Direct(vaddr));
+        }
+        self.translate_classified_data_address(vaddr, access)
+    }
+
+    #[inline(never)]
+    fn translate_classified_data_address(
         &self,
         vaddr: u64,
         access: DataAccessKind,

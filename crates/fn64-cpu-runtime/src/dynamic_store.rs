@@ -176,6 +176,14 @@ pub struct DecodedDynamicInstr {
     pub pa: PhysicalWordAddr,
     pub word: u32,
     pub instr: Instruction,
+    /// [`crate::semantic::is_register_only`] of `instr`.
+    pub(crate) register_only: bool,
+}
+
+impl DecodedDynamicInstr {
+    pub(crate) fn new(pa: PhysicalWordAddr, word: u32, instr: Instruction) -> Self {
+        Self { pa, word, instr, register_only: crate::semantic::is_register_only(instr) }
+    }
 }
 
 /// Zero-copy view of one admitted basic block in a [`DynamicUnitStore`].

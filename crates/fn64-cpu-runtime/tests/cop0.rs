@@ -1049,3 +1049,25 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
     assert_eq!(Cop0ReadSupport::classify(7), Cop0ReadSupport::Unsupported);
     assert_eq!(Cop0WriteSupport::classify(7), Cop0WriteSupport::Unsupported);
 }
+
+/// Retiring instructions one at a time or together moves Random identically
+/// for every Wired bound, whichever arithmetic path a step takes.
+#[test]
+fn random_advance_is_additive_for_every_wired_bound() {
+    for wired in 0..32 {
+        let mut single = RecompContext::new();
+        single.write_cop0(6, wired);
+        for total in 0..100u32 {
+            let mut together = RecompContext::new();
+            together.write_cop0(6, wired);
+            together.advance_cop0_random(total);
+            assert_eq!(
+                together.cop0_random(),
+                single.cop0_random(),
+                "wired {wired}, {total} instructions"
+            );
+            assert!((wired..32).contains(&together.cop0_random()));
+            single.advance_cop0_random(1);
+        }
+    }
+}

@@ -693,7 +693,21 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 retired,
             ));
         }
-        let item = instrs[i];
+        let item = &instrs[i];
+        if item.register_only {
+            exec_register_only(item.instr, ctx);
+            ctx.advance_cop0_random(1);
+            retired += 1;
+            pc = pc.wrapping_add(4);
+            // A request that predates the block is still owed here.
+            if crate::runtime::retire_straight_instruction(retired) {
+                continue;
+            }
+            if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len()) {
+                return Ok(run);
+            }
+            continue;
+        }
         let write_epoch_before = crate::runtime::guest_write_epoch();
         match interp.straight(
             FaultSite {
@@ -714,23 +728,10 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             }) => {
                 retired = retired.saturating_add(step_retired);
                 pc = next;
-                let pending = crate::runtime::take_post_instruction_boundaries();
-                if pending.executable_write() {
-                    pending.interrupt_window_only().restore();
-                    return Ok(BlockRun::new(
-                        BlockExit::ExecutableWrite {
-                            source_bank: bank,
-                            resume: interp.key(pc),
-                        },
-                        retired,
-                    ));
+                if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len())
+                {
+                    return Ok(run);
                 }
-                if pending.interrupt_window() && i + 1 < instrs.len() {
-                    return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(pc)), retired));
-                }
-                // Past the block's last word the continuation is unproven; the
-                // dispatcher serves the request once it has resolved it.
-                pending.interrupt_window_only().restore();
                 // SMC guard: if this straight instruction wrote guest memory,
                 // revalidate the ENTIRE remaining suffix of this block (including
                 // PC+8 and any trailing delay slot) against live RDRAM before
@@ -844,6 +845,35 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
         },
         retired,
     ))
+}
+
+/// Serve a boundary request after one straight instruction of a block retired,
+/// or `None` to run on to `pc`.
+#[inline]
+fn serve_block_boundary(
+    interp: &Interp<'_>,
+    pc: u32,
+    retired: u32,
+    more_in_block: bool,
+) -> Option<BlockRun> {
+    let pending = crate::runtime::take_post_instruction_boundaries();
+    if pending.executable_write() {
+        pending.interrupt_window_only().restore();
+        return Some(BlockRun::new(
+            BlockExit::ExecutableWrite {
+                source_bank: interp.bank,
+                resume: interp.key(pc),
+            },
+            retired,
+        ));
+    }
+    if pending.interrupt_window() && more_in_block {
+        return Some(BlockRun::new(BlockExit::Checkpoint(interp.key(pc)), retired));
+    }
+    // Past the block's last word the continuation is unproven; the dispatcher
+    // serves the request once it has resolved it.
+    pending.interrupt_window_only().restore();
+    None
 }
 
 /// The interpreter bound to one immutable instruction source.
@@ -1798,50 +1828,54 @@ fn convert_fpu_i64(
     Ok(())
 }
 
-/// Execute one straight-line instruction, driving `ctx`/`mem` through the SAME
-/// typed accessors the AOT emitter open-codes. `mem_fault(addr)` builds the
-/// typed fault for an out-of-bounds effective address; `unsupported()` builds
-/// the typed coverage boundary for an op this slice does not model. Both are
-/// returned as `Err` so no path panics or silently nops.
-///
-/// Every arithmetic/logical/shift/memory arm here is the executable twin of an
-/// `emit_straight` arm; the differential test is the proof they agree.
-///
-/// `retired_before` is this bank-runner turn's retired-instruction count
-/// immediately BEFORE `instr` (never including `instr` itself, and never
-/// including an in-flight, not-yet-committed branch/delay pair — see
-/// `Interp::run`'s `executed` accumulator, which is exactly this value at
-/// every call site). `MFC0 $9` (Count) is the only arm that reads it, to
-/// give a mid-block Count read the interior visibility
-/// `RecompContext::read_cop0_count_interior` documents; every other arm
-/// ignores it, matching the AOT lane exactly (see that method's doc comment
-/// for why this cannot double-count against the block-boundary sync).
-fn exec_straight(
-    instr: Instruction,
-    ctx: &mut RecompContext,
-    mem: &mut Rdram<'_>,
-    mem_fault: &dyn Fn(DataAccessError) -> StepFault,
-    unsupported: &dyn Fn() -> StepFault,
-    fpu_trap: &dyn Fn() -> StepFault,
-    overflow_trap: &dyn Fn() -> StepFault,
-    retired_before: u32,
-) -> Result<(), StepFault> {
+/// Whether `instr` only moves values between GPRs, HI and LO: no trap, memory,
+/// coprocessor or control effect, so it can neither fault nor raise a boundary
+/// request. [`exec_register_only`] executes exactly these.
+pub(crate) const fn is_register_only(instr: Instruction) -> bool {
     use Instruction::*;
+    matches!(
+        instr,
+        Nop
+            | Addiu { .. }
+            | Slti { .. }
+            | Sltiu { .. }
+            | Andi { .. }
+            | Ori { .. }
+            | Xori { .. }
+            | Lui { .. }
+            | Addu { .. }
+            | Subu { .. }
+            | And { .. }
+            | Or { .. }
+            | Xor { .. }
+            | Nor { .. }
+            | Slt { .. }
+            | Sltu { .. }
+            | Sll { .. }
+            | Srl { .. }
+            | Sra { .. }
+            | Sllv { .. }
+            | Srlv { .. }
+            | Srav { .. }
+            | Mult { .. }
+            | Multu { .. }
+            | Div { .. }
+            | Divu { .. }
+            | Mfhi { .. }
+            | Mflo { .. }
+            | Mthi { .. }
+            | Mtlo { .. }
+    )
+}
 
-    // Effective-address helper, identical to `Rdram::eff_addr(r(base), off)`.
-    let eff = |ctx: &RecompContext, base: u8, off: i16| Rdram::eff_addr(ctx.r(base), off);
+#[inline(always)]
+fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
+    use Instruction::*;
 
     match instr {
         Nop => {}
 
         // --- ALU immediate (32-bit result, sign-extended into the GPR) ---
-        Addi { rt, rs, imm } => {
-            let v = ctx
-                .r_s32(rs)
-                .checked_add(imm as i32)
-                .ok_or_else(overflow_trap)?;
-            ctx.set_r32(rt, v);
-        }
         Addiu { rt, rs, imm } => ctx.set_r32(rt, ctx.r_s32(rs).wrapping_add(imm as i32)),
         Slti { rt, rs, imm } => ctx.set_r(rt, u64::from(ctx.r_s64(rs) < imm as i64)),
         Sltiu { rt, rs, imm } => ctx.set_r(rt, u64::from(ctx.r_u64(rs) < imm as i64 as u64)),
@@ -1851,21 +1885,7 @@ fn exec_straight(
         Lui { rt, imm } => ctx.set_r32(rt, ((imm as u32) << 16) as i32),
 
         // --- ALU register ---
-        Add { rd, rs, rt } => {
-            let v = ctx
-                .r_s32(rs)
-                .checked_add(ctx.r_s32(rt))
-                .ok_or_else(overflow_trap)?;
-            ctx.set_r32(rd, v);
-        }
         Addu { rd, rs, rt } => ctx.set_r32(rd, ctx.r_s32(rs).wrapping_add(ctx.r_s32(rt))),
-        Sub { rd, rs, rt } => {
-            let v = ctx
-                .r_s32(rs)
-                .checked_sub(ctx.r_s32(rt))
-                .ok_or_else(overflow_trap)?;
-            ctx.set_r32(rd, v);
-        }
         Subu { rd, rs, rt } => ctx.set_r32(rd, ctx.r_s32(rs).wrapping_sub(ctx.r_s32(rt))),
         And { rd, rs, rt } => ctx.set_r(rd, ctx.r(rs) & ctx.r(rt)),
         Or { rd, rs, rt } => ctx.set_r(rd, ctx.r(rs) | ctx.r(rt)),
@@ -1901,6 +1921,69 @@ fn exec_straight(
         Mflo { rd } => ctx.set_r(rd, ctx.lo),
         Mthi { rs } => ctx.hi = ctx.r(rs),
         Mtlo { rs } => ctx.lo = ctx.r(rs),
+
+        _ => unreachable!("not a register-only instruction: {instr:?}"),
+    }
+}
+
+/// Execute one straight-line instruction, driving `ctx`/`mem` through the SAME
+/// typed accessors the AOT emitter open-codes. `mem_fault(addr)` builds the
+/// typed fault for an out-of-bounds effective address; `unsupported()` builds
+/// the typed coverage boundary for an op this slice does not model. Both are
+/// returned as `Err` so no path panics or silently nops.
+///
+/// Every arithmetic/logical/shift/memory arm here is the executable twin of an
+/// `emit_straight` arm; the differential test is the proof they agree.
+///
+/// `retired_before` is this bank-runner turn's retired-instruction count
+/// immediately BEFORE `instr` (never including `instr` itself, and never
+/// including an in-flight, not-yet-committed branch/delay pair — see
+/// `Interp::run`'s `executed` accumulator, which is exactly this value at
+/// every call site). `MFC0 $9` (Count) is the only arm that reads it, to
+/// give a mid-block Count read the interior visibility
+/// `RecompContext::read_cop0_count_interior` documents; every other arm
+/// ignores it, matching the AOT lane exactly (see that method's doc comment
+/// for why this cannot double-count against the block-boundary sync).
+fn exec_straight(
+    instr: Instruction,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    mem_fault: &dyn Fn(DataAccessError) -> StepFault,
+    unsupported: &dyn Fn() -> StepFault,
+    fpu_trap: &dyn Fn() -> StepFault,
+    overflow_trap: &dyn Fn() -> StepFault,
+    retired_before: u32,
+) -> Result<(), StepFault> {
+    use Instruction::*;
+
+    // Effective-address helper, identical to `Rdram::eff_addr(r(base), off)`.
+    let eff = |ctx: &RecompContext, base: u8, off: i16| Rdram::eff_addr(ctx.r(base), off);
+
+    match instr {
+        _ if is_register_only(instr) => exec_register_only(instr, ctx),
+
+        // --- Trapping 32-bit add/subtract ---
+        Addi { rt, rs, imm } => {
+            let v = ctx
+                .r_s32(rs)
+                .checked_add(imm as i32)
+                .ok_or_else(overflow_trap)?;
+            ctx.set_r32(rt, v);
+        }
+        Add { rd, rs, rt } => {
+            let v = ctx
+                .r_s32(rs)
+                .checked_add(ctx.r_s32(rt))
+                .ok_or_else(overflow_trap)?;
+            ctx.set_r32(rd, v);
+        }
+        Sub { rd, rs, rt } => {
+            let v = ctx
+                .r_s32(rs)
+                .checked_sub(ctx.r_s32(rt))
+                .ok_or_else(overflow_trap)?;
+            ctx.set_r32(rd, v);
+        }
 
         // --- Loads ---
         Lw { rt, base, off } => {

@@ -787,12 +787,14 @@ fn checked_add_unified_work(
     added_instructions: u32,
     added_blocks: u32,
 ) -> Result<(), RunnersDispatchError> {
-    *instructions = instructions
-        .checked_add(added_instructions)
-        .ok_or(RunnersDispatchError::UnifiedInstructionCountOverflow)?;
-    *blocks = blocks
-        .checked_add(added_blocks)
-        .ok_or(RunnersDispatchError::UnifiedBlockCountOverflow)?;
+    let Some(total_instructions) = instructions.checked_add(added_instructions) else {
+        return Err(RunnersDispatchError::UnifiedInstructionCountOverflow);
+    };
+    *instructions = total_instructions;
+    let Some(total_blocks) = blocks.checked_add(added_blocks) else {
+        return Err(RunnersDispatchError::UnifiedBlockCountOverflow);
+    };
+    *blocks = total_blocks;
     Ok(())
 }
 
@@ -835,10 +837,9 @@ pub(super) fn dispatch_unified_catalog_slice(
                 };
             }
         }
-        let remaining = budget
-            .get()
-            .checked_sub(instructions)
-            .ok_or(RunnersDispatchError::UnifiedSliceBudgetExceeded)?;
+        let Some(remaining) = budget.get().checked_sub(instructions) else {
+            return Err(RunnersDispatchError::UnifiedSliceBudgetExceeded);
+        };
         // Device-access stalls this slice incurs spend it like retired
         // instructions.
         let remaining = remaining

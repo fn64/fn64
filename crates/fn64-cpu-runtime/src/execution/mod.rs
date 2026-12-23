@@ -251,6 +251,7 @@ pub fn verify_precompiled_image(
 /// artifact. Neighboring mutable data is deliberately outside this identity:
 /// a replacement is detected at the first changed instruction fetch, before
 /// any stale instruction effect occurs.
+#[inline]
 pub fn verify_precompiled_instruction_word(
     expected_bank: BankId,
     pc: GuestPc,
@@ -263,7 +264,24 @@ pub fn verify_precompiled_instruction_word(
     if actual_word == expected_word {
         return Ok(());
     }
-    Err(AotMiss {
+    Err(precompiled_word_miss(
+        expected_bank,
+        pc,
+        expected_word,
+        actual_word,
+    ))
+}
+
+/// Outlined so the per-instruction check inlines into generated code.
+#[cold]
+#[inline(never)]
+fn precompiled_word_miss(
+    expected_bank: BankId,
+    pc: GuestPc,
+    expected_word: u32,
+    actual_word: u32,
+) -> AotMiss {
+    AotMiss {
         expected_bank,
         va_start: pc,
         byte_len: 4,
@@ -278,7 +296,7 @@ pub fn verify_precompiled_instruction_word(
                 .position(|(expected, actual)| expected != actual)
                 .expect("words differ, so some byte differs") as u32,
         ),
-    })
+    }
 }
 
 /// A guest virtual program counter.
@@ -879,15 +897,29 @@ pub enum BlockExit {
 /// before their own loop advances. Control transfers already return a typed
 /// exit after the indivisible branch/delay pair; this conversion makes direct
 /// runner invocation just as leak-free as dispatcher-driven invocation.
+#[inline]
 pub fn finalize_executable_write_exit(source_bank: BankId, exit: BlockExit) -> BlockExit {
-    let pending = crate::runtime::take_post_instruction_boundaries();
-    if !pending.executable_write() {
-        // A dispatcher serves an interrupt-window request at its next loop
-        // turn, where it can pin the continuation's provenance.
-        pending.restore();
+    // A dispatcher serves an interrupt-window request at its next loop turn,
+    // where it can pin the continuation's provenance, so it stays pending.
+    if !crate::runtime::executable_write_boundary_pending() {
         return exit;
     }
-    pending.interrupt_window_only().restore();
+    exit_for_executable_write(source_bank, exit)
+}
+
+/// [`finalize_executable_write_exit`] in place: a [`BlockRun`] is large, and
+/// this runs after every block.
+#[inline]
+pub(crate) fn finalize_executable_write_run(source_bank: BankId, run: &mut BlockRun) {
+    if crate::runtime::executable_write_boundary_pending() {
+        run.exit = exit_for_executable_write(source_bank, run.exit);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exit_for_executable_write(source_bank: BankId, exit: BlockExit) -> BlockExit {
+    crate::runtime::discard_executable_write_boundary();
     match exit {
         BlockExit::Transfer(next) => BlockExit::ExecutableWrite {
             source_bank,
@@ -999,7 +1031,7 @@ fn record_diagnostic_straight_instruction_checkpoint(resume: ExecutionKey) -> Op
 /// continuation can be selected again. A runner that has reached its local
 /// artifact edge still drains an executable-write request, but leaves its
 /// already-proven cross-artifact transfer to the generated arm.
-#[inline(never)]
+#[inline]
 pub fn post_straight_instruction_exit(
     source_bank: BankId,
     next_pc: GuestPc,
@@ -1007,7 +1039,32 @@ pub fn post_straight_instruction_exit(
     budget: InstructionBudget,
     may_continue_locally: bool,
 ) -> Option<BlockExit> {
-    crate::runtime::set_mmio_turn_retired(executed);
+    let nothing_pending = crate::runtime::retire_straight_instruction(executed);
+    if nothing_pending
+        && !(may_continue_locally && executed >= budget.get())
+        && !cfg!(feature = "diagnostic-targeted-checkpoint")
+    {
+        return None;
+    }
+    requested_straight_instruction_exit(
+        source_bank,
+        next_pc,
+        executed,
+        budget,
+        may_continue_locally,
+    )
+}
+
+/// Outlined so the test above, run after every generated instruction, inlines.
+#[cold]
+#[inline(never)]
+fn requested_straight_instruction_exit(
+    source_bank: BankId,
+    next_pc: GuestPc,
+    executed: u32,
+    budget: InstructionBudget,
+    may_continue_locally: bool,
+) -> Option<BlockExit> {
     let resume = ExecutionKey::new(source_bank, next_pc);
     let pending = crate::runtime::take_post_instruction_boundaries();
     if pending.executable_write() {

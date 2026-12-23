@@ -115,7 +115,7 @@ fn context_from_evidence_for_test(
         cop0_page_mask: snapshot.cop0_page_mask,
         cop0_wired: snapshot.cop0_wired,
         cop0_entry_hi: snapshot.cop0_entry_hi,
-        cop0_random_phase: snapshot.cop0_random_phase,
+        cop0_random_phase: snapshot.cop0_random_phase.into(),
         cop0_watch_lo: snapshot.cop0_watch_lo,
         cop0_watch_hi: snapshot.cop0_watch_hi,
         cop0_config: super::Vr4300ConfigReg::from_raw(snapshot.cop0_config),

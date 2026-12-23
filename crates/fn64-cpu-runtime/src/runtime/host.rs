@@ -317,8 +317,32 @@ pub type FunctionEntryObserver = fn(TranslatedFunctionIdentity);
 
 const RDRAM_PAGES: usize = RDRAM_LEN / 4096;
 
-/// Per-thread guest-write tracking. Every cell is const-initialized, so the
-/// store path pays one thread-local lookup and no lazy-init or borrow check.
+/// What translated code touches at every instruction or store, in one
+/// const-initialized thread-local: a runner pays for one address lookup
+/// however many of these it uses, with no lazy-init or borrow check.
+struct ExecutionState {
+    /// Instructions retired before this turn and within it. The executor
+    /// charges them once, at the checkpoint, together with MMIO stalls.
+    retired_before_turn: std::cell::Cell<u32>,
+    retired_in_turn: std::cell::Cell<u32>,
+    stall_cycles: std::cell::Cell<u32>,
+    /// Pending [`PostInstructionBoundaries`] bits.
+    boundaries: std::cell::Cell<u8>,
+    guest_writes: GuestWriteState,
+}
+
+impl ExecutionState {
+    fn retired(&self) -> (u32, u32) {
+        (self.retired_before_turn.get(), self.retired_in_turn.get())
+    }
+
+    fn set_retired(&self, (before, within): (u32, u32)) {
+        self.retired_before_turn.set(before);
+        self.retired_in_turn.set(within);
+    }
+}
+
+/// Per-thread guest-write tracking.
 ///
 /// `epoch` advances on every declared write and every observer replacement and
 /// is never reset, so an epoch value names one instant of the thread's life.
@@ -398,18 +422,8 @@ thread_local! {
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
-    // Instructions retired before this turn and within it. The executor
-    // charges them once, at the checkpoint, together with MMIO stalls.
-    static MMIO_RETIRED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-    static MMIO_STALL_CYCLES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
         std::cell::Cell::new(None)
-    };
-    /// Pending post-instruction boundary requests, as
-    /// [`PostInstructionBoundaries`] bits: one cell, so the per-instruction
-    /// drain is a single thread-local read that writes only when nonzero.
-    static POST_INSTRUCTION_BOUNDARIES: std::cell::Cell<u8> = const {
-        std::cell::Cell::new(0)
     };
     static RCP_INTERRUPT_LINE: std::cell::Cell<Option<RcpInterruptLine>> = const {
         std::cell::Cell::new(None)
@@ -423,7 +437,15 @@ thread_local! {
     static FUNCTION_ENTRY_OBSERVER: std::cell::Cell<Option<FunctionEntryObserver>> = const {
         std::cell::Cell::new(None)
     };
-    static GUEST_WRITE_STATE: GuestWriteState = const { GuestWriteState::new() };
+    static EXECUTION: ExecutionState = const {
+        ExecutionState {
+            retired_before_turn: std::cell::Cell::new(0),
+            retired_in_turn: std::cell::Cell::new(0),
+            stall_cycles: std::cell::Cell::new(0),
+            boundaries: std::cell::Cell::new(0),
+            guest_writes: GuestWriteState::new(),
+        }
+    };
 }
 
 /// Install (or clear) the current thread's host-function resolver, returning
@@ -527,8 +549,10 @@ pub fn set_mmio_hooks(
     read: Option<MmioRead>,
     write: Option<MmioWrite>,
 ) -> (Option<MmioRead>, Option<MmioWrite>) {
-    MMIO_RETIRED.with(|progress| progress.set((0, 0)));
-    MMIO_STALL_CYCLES.with(|stall| stall.set(0));
+    EXECUTION.with(|execution| {
+        execution.set_retired((0, 0));
+        execution.stall_cycles.set(0);
+    });
     crate::cpi::reset_icache();
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
@@ -542,13 +566,13 @@ pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
     struct Restore((u32, u32));
     impl Drop for Restore {
         fn drop(&mut self) {
-            MMIO_RETIRED.with(|progress| progress.set(self.0));
+            EXECUTION.with(|execution| execution.set_retired(self.0));
         }
     }
-    let _restore = MMIO_RETIRED.with(|progress| {
-        let prior = progress.get();
+    let _restore = EXECUTION.with(|execution| {
+        let prior = execution.retired();
         let base = prior.0.checked_add(retired).expect("nested MMIO offset overflow");
-        progress.set((base, 0));
+        execution.set_retired((base, 0));
         Restore(prior)
     });
     run()
@@ -558,13 +582,33 @@ pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
 /// share the start of their indivisible retirement unit.
 #[inline]
 pub(crate) fn set_mmio_turn_retired(retired: u32) {
-    MMIO_RETIRED.with(|progress| progress.set((progress.get().0, retired)));
+    EXECUTION.with(|execution| execution.retired_in_turn.set(retired));
+}
+
+/// [`set_mmio_turn_retired`], returning whether no boundary request is
+/// pending: all an ordinary instruction owes the host between two others.
+#[inline]
+pub(crate) fn retire_straight_instruction(retired: u32) -> bool {
+    EXECUTION.with(|execution| {
+        execution.retired_in_turn.set(retired);
+        execution.boundaries.get() == 0
+    })
+}
+
+/// Whether an executable-write boundary is pending, left pending.
+#[inline]
+pub(crate) fn executable_write_boundary_pending() -> bool {
+    EXECUTION.with(|execution| {
+        PostInstructionBoundaries(execution.boundaries.get()).executable_write()
+    })
 }
 
 /// Elapsed guest cycles at the current instruction, excluding its own stall.
 pub fn mmio_elapsed_cycles() -> u64 {
-    let (base, retired) = MMIO_RETIRED.with(std::cell::Cell::get);
-    u64::from(base) + u64::from(retired) + u64::from(mmio_stall_cycles())
+    EXECUTION.with(|execution| {
+        let (base, retired) = execution.retired();
+        u64::from(base) + u64::from(retired) + u64::from(execution.stall_cycles.get())
+    })
 }
 
 /// Record CPU cycles a device access stalled the guest. The runner charges
@@ -572,7 +616,8 @@ pub fn mmio_elapsed_cycles() -> u64 {
 /// ([`take_mmio_stall_cycles`]); until then interior Count reads include
 /// them ([`mmio_stall_cycles`]).
 pub fn charge_mmio_stall_cycles(cycles: u32) {
-    MMIO_STALL_CYCLES.with(|stall| {
+    EXECUTION.with(|execution| {
+        let stall = &execution.stall_cycles;
         stall.set(
             stall
                 .get()
@@ -590,13 +635,15 @@ pub fn charge_cpu_stall_cycles(cycles: u32) {
 
 /// Device-access stall cycles not yet charged to the executor.
 pub fn mmio_stall_cycles() -> u32 {
-    MMIO_STALL_CYCLES.with(std::cell::Cell::get)
+    EXECUTION.with(|execution| execution.stall_cycles.get())
 }
 
 /// Drain the device-access stall cycles for the runner's checkpoint.
 pub fn take_mmio_stall_cycles() -> u32 {
-    MMIO_RETIRED.with(|progress| progress.set((0, 0)));
-    MMIO_STALL_CYCLES.with(|stall| stall.replace(0))
+    EXECUTION.with(|execution| {
+        execution.set_retired((0, 0));
+        execution.stall_cycles.replace(0)
+    })
 }
 
 /// Run host-side work that reads guest memory through the MMIO hooks (an
@@ -604,12 +651,12 @@ pub fn take_mmio_stall_cycles() -> u32 {
 pub fn without_mmio_stall_charges<R>(host_work: impl FnOnce() -> R) -> R {
     let owed = mmio_stall_cycles();
     let result = host_work();
-    MMIO_STALL_CYCLES.with(|stall| stall.set(owed));
+    EXECUTION.with(|execution| execution.stall_cycles.set(owed));
     result
 }
 
 pub fn set_write_observer(observer: Option<WriteObserver>) -> Option<WriteObserver> {
-    GUEST_WRITE_STATE.with(|state| state.write_observer.replace(observer))
+    EXECUTION.with(|execution| execution.guest_writes.write_observer.replace(observer))
 }
 
 /// Install (or clear) the current thread's checked arbitrary-PC data-load
@@ -626,7 +673,8 @@ pub fn set_guest_write_boundary_observer(
     observer: Option<GuestWriteBoundaryObserver>,
 ) -> Option<GuestWriteBoundaryObserver> {
     clear_boundary(PostInstructionBoundaries::EXECUTABLE_WRITE);
-    GUEST_WRITE_STATE.with(|state| {
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
         let session_start = state.advance_epoch();
         for slot in &state.page_epochs {
             slot.set(session_start);
@@ -646,7 +694,8 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
         .and_then(|end| end.checked_sub(1))
         .expect("guest-write token range overflow")
         / 4096;
-    GUEST_WRITE_STATE.with(|state| {
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
         assert!(
             end < state.page_epochs.len(),
             "guest-write token range exceeds RDRAM"
@@ -683,7 +732,10 @@ pub(crate) struct CodePageStamp {
 /// observer and leaves [`guest_write_token`] and [`guest_write_epoch`] alone.
 #[inline]
 pub fn note_external_rdram_writer() {
-    GUEST_WRITE_STATE.with(|state| state.external_writers.set(state.external_writers.get() + 1));
+    EXECUTION.with(|execution| {
+        let writers = &execution.guest_writes.external_writers;
+        writers.set(writers.get() + 1);
+    });
 }
 
 /// Global guest-write epoch across all of RDRAM. Advances on every guest write
@@ -691,13 +743,13 @@ pub fn note_external_rdram_writer() {
 /// sample it across a non-unsafe dynamic turn to detect write-free turns in O(1).
 #[inline]
 pub fn guest_write_epoch() -> u64 {
-    GUEST_WRITE_STATE.with(|state| state.epoch.get())
+    EXECUTION.with(|execution| execution.guest_writes.epoch.get())
 }
 
 /// Place this thread's epoch where a long run would have left it.
 #[cfg(test)]
 pub(crate) fn seed_guest_write_epoch(epoch: u64) {
-    GUEST_WRITE_STATE.with(|state| state.epoch.set(epoch));
+    EXECUTION.with(|execution| execution.guest_writes.epoch.set(epoch));
 }
 
 /// Consume one post-store executable invalidation request.
@@ -823,7 +875,7 @@ impl PostInstructionBoundaries {
     /// boundary.
     pub fn restore(self) {
         if self.0 != 0 {
-            POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() | self.0));
+            request_boundary(self.0);
         }
     }
 }
@@ -831,7 +883,8 @@ impl PostInstructionBoundaries {
 /// Drain every pending boundary request with one thread-local read.
 #[inline]
 pub fn take_post_instruction_boundaries() -> PostInstructionBoundaries {
-    POST_INSTRUCTION_BOUNDARIES.with(|pending| {
+    EXECUTION.with(|execution| {
+        let pending = &execution.boundaries;
         let bits = pending.get();
         if bits != 0 {
             pending.set(0);
@@ -842,7 +895,8 @@ pub fn take_post_instruction_boundaries() -> PostInstructionBoundaries {
 
 #[inline]
 fn take_boundary(bit: u8) -> bool {
-    POST_INSTRUCTION_BOUNDARIES.with(|pending| {
+    EXECUTION.with(|execution| {
+        let pending = &execution.boundaries;
         let bits = pending.get();
         if bits & bit == 0 {
             return false;
@@ -854,12 +908,12 @@ fn take_boundary(bit: u8) -> bool {
 
 #[inline]
 fn request_boundary(bit: u8) {
-    POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() | bit));
+    EXECUTION.with(|execution| execution.boundaries.set(execution.boundaries.get() | bit));
 }
 
 #[inline]
 fn clear_boundary(bit: u8) {
-    POST_INSTRUCTION_BOUNDARIES.with(|pending| pending.set(pending.get() & !bit));
+    EXECUTION.with(|execution| execution.boundaries.set(execution.boundaries.get() & !bit));
 }
 
 /// Install the host's unsupported-instruction evidence sink. The translated
@@ -929,7 +983,8 @@ fn dispatch_write_observers(
 /// RDRAM (`offset < RDRAM_LEN`), which cannot span two 4 KiB pages.
 #[inline]
 fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
-    let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+    let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
         state.mark_single_page(offset);
         (state.write_observer.get(), state.boundary_observer.get())
     });
@@ -951,7 +1006,8 @@ fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
 #[inline]
 fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) {
     if len != 0 {
-        let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+        let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
+            let state = &execution.guest_writes;
             state.mark_pages(offset, len);
             (state.write_observer.get(), state.boundary_observer.get())
         });
@@ -1012,7 +1068,8 @@ pub fn notify_bootstrap_or_import_write(offset: u32, len: u32) {
 /// Notify one aligned CPU halfword store after the visible bytes commit.
 #[inline]
 fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
-    let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+    let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
         state.mark_single_page(logical_offset);
         (state.write_observer.get(), state.boundary_observer.get())
     });
@@ -1077,7 +1134,8 @@ impl<'a> Rdram<'a> {
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
     pub(crate) fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
-        GUEST_WRITE_STATE.with(|state| {
+        EXECUTION.with(|execution| {
+            let state = &execution.guest_writes;
             Some(CodePageStamp {
                 view: self.id,
                 page_epoch: state.page_epochs.get(physical as usize >> 12)?.get(),
