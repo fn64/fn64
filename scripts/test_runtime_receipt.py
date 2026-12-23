@@ -103,6 +103,16 @@ class Landing(unittest.TestCase):
         self.git("commit", "-qm", "rename")
         self.land()
 
+    def test_uncovered_front(self):
+        uncovered = self.change("runtime")
+        self.git("switch", "-qc", "docs", self.base)
+        doc = self.change("docs/note.md")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.train([uncovered, doc])
+        self.train_push.assert_called_once_with(doc)
+        self.assertEqual(self.train_resolve.call_args.args[0]["sha"], uncovered)
+        self.assertEqual(self.train_resolve.call_args.args[1], "ejected")
+
     def test_train_rechecks_rewritten_tip_before_push(self):
         train = runpy.run_path(str(screen.ROOT / "scripts/land-train.py"))["Train"](self.root)
         tip = self.change("runtime")
@@ -110,11 +120,13 @@ class Landing(unittest.TestCase):
         train.prepare = Mock()
         train.checkout = Mock()
         train.fetch_main = Mock(return_value=self.base)
-        train.stack = Mock(return_value=[({"holder": "fixture", "key": "e"}, tip)])
+        train.stack = Mock(return_value=[({"holder": "fixture", "key": "e", "sha": tip}, tip)])
         train.gated = Mock(return_value=True)
         train.push = Mock(side_effect=AssertionError("unverified push"))
-        with self.assertRaises(subprocess.CalledProcessError):
-            train.land([{}], [])
+        train.resolve = Mock()
+        ejected = []
+        train.land([{}], ejected)
+        self.assertEqual(ejected, [tip])
         train.push.assert_not_called()
         self.assertFalse(train.inflight.exists())
 
@@ -126,6 +138,7 @@ class Landing(unittest.TestCase):
         train.push = Mock(return_value=True)
         train.record_landed = Mock()
         train.resolve = Mock()
+        self.train_resolve = train.resolve
         self.train_push = train.push
         self.train_gate = train.gated
         train.land([{"key": sha, "sha": sha, "holder": sha[:6]} for sha in heads], [])

@@ -1,7 +1,6 @@
 """Synthetic regression probes for the landing screen and the merge train."""
 import json
 import os
-import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -215,8 +214,8 @@ class Review(fixtures.Landing):
         doc = self.change("docs/notes.md")
         extra = self.change("other")
         self.git("update-ref", "refs/remotes/origin/main", self.base)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.train([rt, doc, extra])
+        self.train([rt, doc, extra])
+        self.assertEqual(self.train_resolve.call_args.args[0]["sha"], extra)
         self.train_push.assert_called_once_with(doc)
         self.assertIn(unittest.mock.call(doc), self.train_gate.call_args_list)
 

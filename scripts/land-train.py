@@ -1425,9 +1425,17 @@ class Train:
                         try:
                             verify = [sys.executable, "-I", "-S", "scripts/runtime_main.py", base, tip]
                             subprocess.run(verify, cwd=self.wt, check=True)
-                        except subprocess.CalledProcessError:
-                            if good == 1:
+                        except subprocess.CalledProcessError as error:
+                            if error.returncode != 1:
                                 raise
+                            if good == 1:
+                                front = tips[0][0]
+                                self.resolve(front, "ejected", reason=(
+                                    f"missing runtime coverage or approval for {base}..{tip}. "
+                                    "Sync main and screen the final tip again."))
+                                ejected_shas.append(front["sha"])
+                                good = 0
+                                break
                         else:
                             if good == initial or self.gated(tip):
                                 break
@@ -1437,6 +1445,9 @@ class Train:
                         if not good:
                             raise RuntimeError("no gated prefix with runtime coverage")
                         tip = tips[good - 1][1]
+                    if not good:
+                        entries = rest
+                        continue
                     self.checkpoint()
                     # Only the final gated prefix spends a one-shot approval.
                     self.checkout(base)

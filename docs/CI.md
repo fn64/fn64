@@ -282,7 +282,9 @@ base and tip before push, including retries. An out-of-scope change can
 retain replay evidence if both scoped trees still match and no in-scope
 commit intervened on main. If only a prefix qualifies, the train checks
 that prefix's own gate before landing it, then retries the remaining
-entries against the new main.
+entries against the new main. If no prefix has runtime coverage, the
+train ejects the first lane and rebuilds the stack. Dependent lanes
+are ejected too. Independent lanes still need their own gate and proof.
 
 ### Runner approvals
 
