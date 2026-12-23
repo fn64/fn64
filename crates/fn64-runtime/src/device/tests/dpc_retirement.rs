@@ -264,7 +264,13 @@ fn pull_in_moves_the_retirement_to_the_next_cycle_only_when_earlier() {
         )
         .unwrap();
     fabric.advance_to(at(100), &mut rdram).unwrap();
+    crate::rcp_trace::start(8, 0..0, 100);
     assert_eq!(fabric.pull_in_dpc_retirement(&mut ticket).unwrap(), at(101));
+    let trace = crate::rcp_trace::finish().unwrap();
+    assert!(matches!(
+        trace.records[0].event,
+        crate::rcp_trace::Event::Pull { token, old: 40_000, new: 101 } if token == ticket.token()
+    ));
     assert_eq!(ticket.deadline(), at(101));
     assert_eq!(retire_events(&mut fabric), vec![(101, ticket.token())]);
     assert_eq!(

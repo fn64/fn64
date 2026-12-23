@@ -57,14 +57,30 @@ More flags on the bin:
   zero-based pump start fields. The optional half-open RDRAM offset range
   enables overlapping write observations. For example, `--rcp-trace 20:22:0:100`
   watches the first 256 bytes during pumps starting at field 20 or 21.
-  The private `rcp-trace.log` must be new. Each pump retains its last 65,536
-  records in order and reports the number discarded. The panic hook attempts
-  to flush the active pump on the emulation thread. A worker crash or a hard
-  kill can leave that pump missing. The default run opens no trace file.
-  Master time follows the fabric. RSP cycles are local observations during
-  synchronous execution and can precede publication. Dispatch PC identifies
-  the latest sampled CPU boundary, which can differ from the writing instruction.
-  Use the trace for diagnosis only. Its overhead counts against the CPU budget.
+  The private `rcp-trace.log` must be new. After boot its header names the
+  active kernel. Each pump retains up to 65,536 branches and 65,536 other
+  events independently. Ordinals restore their order, with separate drop
+  counts. A pump may cross a whole window without starting in it. The log
+  grows across pumps. The panic hook attempts to flush the emulation
+  thread's active pump. A worker crash or hard kill can lose that pump.
+  The default run opens no file. Trace overhead counts against the CPU cap.
+  - Pump starts, ordinals, counts and master times are decimal. Event
+    arguments and dispatch PCs are hexadecimal. RSP pipeline cycles restart
+    per segment. `SignalWrite` is the raw CP0 register 4 command at issue.
+    Publication may follow later. `BeforeWrite` and `AfterWrite` alone do
+    not identify the author. A raw `Kick` can follow interpreted `Break`
+    and shows status before the kick clears HALT and BROKE.
+  - Match `Batch`, deadline changes (`Pull`) and `Retire` by retirement
+    token within one run. A handoff deadline is an emulated schedule.
+  - `Delivery`, `Swap` and `Latch` are host-kernel events. Guest-kernel
+    queue sends, drops, receives and thread switches are invisible. Use
+    `Interrupt`, MI edges, `Mask`, `Pad` and `ViOrigin` for observed order.
+  - Write ranges filter existing callbacks. RDP copyback only reports
+    changes in tracked executable ranges, and many host writes bypass the
+    callback. Missing records cannot exclude an RDP or host writer. RSP
+    writes are merged per segment. Dispatch PC is the last sampled CPU
+    boundary and can differ from the store PC. For writer attribution use
+    the separate exception RAM watch (#1004) on a build containing it.
 - `--device-trace` keeps the full device trace and writes
   `device-cadence.json`: per 60-field bucket, SI DMA starts by direction, SI
   completions, MI SI/VI interrupts and OS notifications. With

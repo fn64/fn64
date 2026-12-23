@@ -1781,3 +1781,6 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
     assert!(dp_pending());
     teardown_gated();
 }
+
+#[cfg(feature = "recomp-rs")]
+mod trace_tests;

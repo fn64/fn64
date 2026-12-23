@@ -1245,9 +1245,16 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
         .max(floor);
     let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
+    let retirement = crate::pi::hand_off_live_dpc_batch(
+        pending.first_dpc_token(),
+        fn64_runtime::Cycles::new(latency),
+        pending.retirement_completion(),
+    )
+    .unwrap_or_else(|error| panic!("handing off raw-DPC task batch: {error}"));
     if fn64_runtime::rcp_trace::active() {
         fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Batch {
-            token: pending.first_dpc_token(),
+            token: retirement.token(),
+            deadline: retirement.deadline().get(),
             estimate: estimate.get(),
             floor,
             cap,
@@ -1255,12 +1262,6 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
             completion: pending.retirement_completion(),
         });
     }
-    let retirement = crate::pi::hand_off_live_dpc_batch(
-        pending.first_dpc_token(),
-        fn64_runtime::Cycles::new(latency),
-        pending.retirement_completion(),
-    )
-    .unwrap_or_else(|error| panic!("handing off raw-DPC task batch: {error}"));
     let scheduled = ScheduledRawDpcTaskBatch {
         pending: Some(pending),
         retirement: Some(retirement),

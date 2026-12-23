@@ -1066,7 +1066,7 @@ pub(super) fn observe_function_entry(function: TranslatedFunctionIdentity) {
     });
 }
 
-pub(super) fn observe_renderer_write(event: GuestWriteEvent) {
+pub(crate) fn observe_renderer_write(event: GuestWriteEvent) {
     if fn64_runtime::rcp_trace::active() {
         let source = match event.channel() {
             WriterChannel::CpuInstructionStore => "cpu",

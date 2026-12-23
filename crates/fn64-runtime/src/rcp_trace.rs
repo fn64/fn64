@@ -118,6 +118,7 @@ pub enum Event {
     },
     Batch {
         token: u64,
+        deadline: u64,
         estimate: u64,
         floor: u64,
         cap: u64,
@@ -147,6 +148,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Record {
+    pub ordinal: u64,
     pub master: u64,
     pub dispatch_pc: Option<u32>,
     pub event: Event,
@@ -156,12 +158,15 @@ pub struct Record {
 pub struct History {
     pub dropped: u64,
     pub records: VecDeque<Record>,
+    pub branches_dropped: u64,
+    pub branches: VecDeque<Record>,
 }
 
 struct Observer {
     limit: usize,
     watch: std::ops::Range<u32>,
     history: History,
+    next: u64,
 }
 
 thread_local! {
@@ -180,6 +185,7 @@ pub fn start(limit: usize, watch: std::ops::Range<u32>, master: u64) {
             limit,
             watch,
             history: History::default(),
+            next: 0,
         });
     });
     MASTER.set(master);
@@ -232,15 +238,23 @@ fn append(event: Event) {
                 return;
             }
         }
-        if o.history.records.len() == o.limit {
-            o.history.records.pop_front();
-            o.history.dropped += 1;
+        // A runaway RSP loop must not evict the DMA and task that preceded it.
+        let (records, dropped) = if matches!(event, Event::Branch { .. }) {
+            (&mut o.history.branches, &mut o.history.branches_dropped)
+        } else {
+            (&mut o.history.records, &mut o.history.dropped)
+        };
+        if records.len() == o.limit {
+            records.pop_front();
+            *dropped += 1;
         }
-        o.history.records.push_back(Record {
+        records.push_back(Record {
+            ordinal: o.next,
             master: MASTER.get(),
             dispatch_pc: PC.get(),
             event,
         });
+        o.next += 1;
     });
 }
 

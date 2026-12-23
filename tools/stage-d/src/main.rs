@@ -675,9 +675,6 @@ fn main() {
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
-    if args.rcp_trace.is_some() {
-        rcp_trace::open(&args.out_dir).expect("open private RCP trace");
-    }
     install_panic_hook();
     if args.diag_census {
         let census = fn64_diag::CensusFile::at_path(&args.out_dir.join("diag-census.json"));
@@ -715,6 +712,10 @@ fn main() {
             diag_ipl3_stage2: false,
         },
     );
+    if args.rcp_trace.is_some() {
+        let kernel = fn64_abi::executor_control_evidence_snapshot().kernel_authority;
+        rcp_trace::open(&args.out_dir, kernel).expect("open private RCP trace");
+    }
     if let Some(binding) = &save_binding {
         binding.assert_booted(&info.rom_sha256_hex, &info.save_type);
     }

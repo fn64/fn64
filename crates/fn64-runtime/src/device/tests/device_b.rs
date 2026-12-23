@@ -989,12 +989,16 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0x100);
         rcp_trace::start(64, 0..0, 0);
+        fabric.write_sp_status(SP_CLR_HALT);
         fabric.start_rcp_task_with_latency(RcpTaskCompletionPlan::SpOnly, Cycles::new(5)).unwrap();
         assert_eq!(fabric.start_rcp_task(RcpTaskCompletionPlan::SpOnly), Err(DeviceFault::SpBusy));
         fabric.advance_to(at(5), &mut rdram).unwrap();
         let history = rcp_trace::finish().unwrap();
+        assert!(matches!(history.records[1].event, Event::Sp {
+            edge: SpEdge::AfterWrite, command: Some(SP_CLR_HALT), status, ..
+        } if status & SP_STATUS_HALT == 0));
         let edges: Vec<_> = history.records.iter().filter_map(|record| match record.event {
-            Event::Sp { edge, token, .. } => Some((edge, token.unwrap(), record.master)),
+            Event::Sp { edge, token: Some(token), .. } => Some((edge, token, record.master)),
             _ => None,
         }).collect();
         let token = edges[0].1;

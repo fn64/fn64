@@ -1396,7 +1396,15 @@ impl<'a> RspMachine<'a> {
                 self.dma_write_length = value;
                 return self.dma_write(value);
             }
-            4 => self.write_sp_status(value),
+            4 => {
+                if fn64_runtime::rcp_trace::active() {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::SignalWrite {
+                        command: value,
+                        cycle: self.pipeline.cycles(),
+                    });
+                }
+                self.write_sp_status(value);
+            }
             5 | 6 | 10 | 12 | 13 | 14 | 15 => {
                 // Architecturally read-only registers ignore writes.
             }
@@ -1576,10 +1584,6 @@ impl<'a> RspMachine<'a> {
     #[inline(never)]
     fn publish_signal(&mut self, end: u64) {
         if let Some(command) = self.pending_signal.take() {
-            fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::SignalWrite {
-                command,
-                cycle: end,
-            });
             // Keep an open pair across interpreter slices. Only a resolved
             // cumulative RSP cycle can be converted to a device deadline.
             let writes = self.signal_writes.as_mut().expect("active signal capture");

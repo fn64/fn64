@@ -2,6 +2,7 @@
 use fn64_runtime::{
     device::DeviceTraceKind,
     rcp_trace::{self, Event, History},
+    KernelAuthorityEvidenceSnapshot,
 };
 use std::{
     cell::Cell,
@@ -52,7 +53,14 @@ thread_local! {
 }
 static OUTPUT: OnceLock<File> = OnceLock::new();
 
-pub fn open(dir: &Path) -> io::Result<()> {
+fn write_header(out: &mut impl Write, kernel: KernelAuthorityEvidenceSnapshot) -> io::Result<()> {
+    writeln!(out, "kernel_authority={kernel:?}")?;
+    writeln!(out, "Guest kernel queues, drops and thread switches are invisible. Delivery, Swap and Latch are host-only.")?;
+    writeln!(out, "RDP and host writes outside executable tracking can be missing. Absence cannot exclude a writer. RSP writes are merged per segment.")?;
+    writeln!(out, "Zero-based pump starts, ordinals, counts and master times are decimal. Event fields and dispatch PCs are hex. RSP cycles restart per segment.")
+}
+
+pub fn open(dir: &Path, kernel: KernelAuthorityEvidenceSnapshot) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -60,7 +68,8 @@ pub fn open(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(dir.join("rcp-trace.log"))?;
+    let mut file = options.open(dir.join("rcp-trace.log"))?;
+    write_header(&mut file, kernel)?;
     OUTPUT.set(file).expect("one trace per run");
     Ok(())
 }
@@ -80,17 +89,25 @@ pub fn flush() -> io::Result<()> {
 fn write_history(out: &mut impl Write, field: u64, history: History) -> io::Result<()> {
     writeln!(
         out,
-        "pump={field} dropped={} retained={}",
+        "pump={field} dropped={} retained={} branches_dropped={} branches_retained={}",
         history.dropped,
-        history.records.len()
+        history.records.len(),
+        history.branches_dropped,
+        history.branches.len()
     )?;
-    for (i, r) in history.records.iter().enumerate() {
+    let mut events = history.records.iter().peekable();
+    let mut branches = history.branches.iter().peekable();
+    loop {
+        let r = match (events.peek(), branches.peek()) {
+            (None, None) => break,
+            (Some(a), Some(b)) if a.ordinal > b.ordinal => branches.next().unwrap(),
+            (None, _) => branches.next().unwrap(),
+            _ => events.next().unwrap(),
+        };
         write!(
             out,
             "{} master={} dispatch_pc={:x?} ",
-            history.dropped + i as u64,
-            r.master,
-            r.dispatch_pc
+            r.ordinal, r.master, r.dispatch_pc
         )?;
         match r.event {
             Event::Device {
@@ -99,7 +116,7 @@ fn write_history(out: &mut impl Write, field: u64, history: History) -> io::Resu
                 mask,
             } => writeln!(
                 out,
-                "admit addr={task_addr:?} type={} flags={:#x} pending={pending:#x} mask={mask:#x}",
+                "admit addr={task_addr:?} type={:x} flags={:#x} pending={pending:#x} mask={mask:#x}",
                 header.task_type, header.flags
             )?,
             event => writeln!(out, "{event:x?}")?,
@@ -144,7 +161,60 @@ mod tests {
         let mut out = Vec::new();
         write_history(&mut out, 9, rcp_trace::finish().unwrap()).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.starts_with("pump=9 dropped=1 retained=1\n1 master=27 "));
+        assert!(text.starts_with(
+            "pump=9 dropped=1 retained=1 branches_dropped=0 branches_retained=0\n1 master=27 "
+        ));
         assert!(text.contains("pc: 2,"));
+    }
+
+    #[test]
+    fn header_names_actual_authority_and_blind_spots() {
+        use KernelAuthorityEvidenceSnapshot::{GuestKernel, HostKernel};
+        for kernel in [GuestKernel, HostKernel] {
+            let mut out = Vec::new();
+            write_header(&mut out, kernel).unwrap();
+            let header = String::from_utf8(out).unwrap();
+            assert!(header.starts_with(&format!("kernel_authority={kernel:?}")));
+            assert!(header.contains("Guest kernel queues"));
+            assert!(header.contains("RDP and host writes"));
+        }
+    }
+
+    #[test]
+    fn branch_flood_keeps_dma_and_global_order() {
+        rcp_trace::start(2, 0..0, 42);
+        rcp_trace::record(Event::Dma {
+            to_rdram: true,
+            dram: 32,
+            sp: 0,
+            descriptor: 7,
+            cycle: 1,
+        });
+        for cycle in 2..102 {
+            rcp_trace::record(Event::Branch {
+                pc: 8,
+                taken: true,
+                resume: 8,
+                cycle,
+            });
+        }
+        rcp_trace::record(Event::SignalRead {
+            status: 0,
+            cycle: 102,
+        });
+        let mut out = Vec::new();
+        write_history(&mut out, 4, rcp_trace::finish().unwrap()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("dropped=0 retained=2 branches_dropped=98 branches_retained=2"));
+        let lines: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 4);
+        for (line, (ordinal, kind)) in lines.iter().zip([
+            (0, "Dma"),
+            (99, "Branch"),
+            (100, "Branch"),
+            (101, "SignalRead"),
+        ]) {
+            assert!(line.starts_with(&format!("{ordinal} master=42 ")) && line.contains(kind));
+        }
     }
 }
