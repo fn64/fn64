@@ -263,3 +263,38 @@ under `timing` in `summary.json`. See [TIMING-FIDELITY.md](TIMING-FIDELITY.md).
   nondeterministic only after input would show up in the late probe, not D1.
 - Sample counts are for the sample. The scoreboard records the sample size
   next to the Stage D numbers (`stage_d_measured`).
+
+## Pausable full retest design (proposed)
+
+Extend the nightly coverage receipt and epoch check in
+`tools/corpus-ledger/nightly.py` and the worker loop in
+`tools/stage-d/stage_d.py`. Today the producer can find a role's
+`run.json` without proof that its game finished. The proposed unit of
+durability is one complete game.
+
+- Freeze a private manifest before dispatch. Pin source commit and tree,
+  executable bytes, producer and scorer hashes, record schemas, policy
+  and seed, criteria, timing invariants, ordered selection and authorized
+  index digest, raw and normalized input hashes, hardware and initial
+  save bindings, instrumentation, role selection and mute rules, windows,
+  CPU and wall limits, clock kind, host, slot configuration and clean
+  environment. Retain the exact files. Recheck on resume and before
+  sealing. Any mismatch invalidates the epoch. Start a separate run.
+- One coordinator holds an exclusive run lock. Under one queue lock,
+  pause stops new assignments, drain waits for active games and resize
+  changes the admission limit. A reduction lets excess workers retire
+  after their current game. Keep the same slot and load ceilings. Log
+  worker count, pause intervals and attempts separately from identity.
+- Each attempt starts from boot with pristine saves in a new directory.
+  Validate bindings, all roles required by paired replay, timing evidence
+  and the verdict. Atomically publish a checksummed completion record
+  only after the files are durable. Keep genuine guest failures. A killed
+  worker, missing role, wrapper abort or ambiguous timeout yields no
+  completion. Quarantine partial directories. Never combine attempts.
+- Resume verifies each completed game's digests and manifest identity,
+  then queues the remainder from scratch. Recompute scores and timing
+  summaries in selection order. Publish only with exactly one valid
+  completion per selected digest. Test by interrupting each role and
+  the publish boundary, draining and resizing, then comparing with an
+  uninterrupted run. Require identical guest traces, outcomes and tier
+  totals. Report host timings and scheduling separately.

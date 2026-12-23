@@ -31,6 +31,62 @@ class Approval(fixtures.Landing):
                         str(path)], check=True)
         return path
 
+    def test_decision_private_request(self):
+        head = self.change("scripts/runtime_screen.py")
+        fresh = self.root / "fresh" / "runtime-screen"
+        with patch.object(receipt, "HOME", fresh):
+            receipt.request(self.base, head, "test")
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o700)
+        receipt.request(self.base, head, "test")
+        self.assertIn("fn64-cos.allowed_signers", self.land())
+
+    def test_decision_expired_front(self):
+        head = self.change("scripts/runtime_screen.py")
+        self.sign(head, issued=int(time.time()) - receipt.APPROVAL_TTL)
+        self.git("switch", "-qc", "docs", self.base)
+        doc = self.change("docs/behind.md")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.train([head, doc])
+        self.train_push.assert_called_once_with(doc)
+        self.assertEqual(self.train_resolve.call_args.args[0]["sha"], head)
+        self.assertFalse(list(receipt.approval_path(self.base, head).parent.glob("*.used")))
+
+    def test_decision_lost_during_gate(self):
+        head = self.change("scripts/runtime_screen.py")
+        decision = self.sign(head)
+        self.git("switch", "-qc", "docs", self.base)
+        doc = self.change("docs/behind.md")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        run = subprocess.run
+
+        def interleave(argv, *args, **kwargs):
+            if argv[-2:] == [head, "--consume"]:
+                decision.unlink()
+            return run(argv, *args, **kwargs)
+
+        with patch.object(subprocess, "run", interleave):
+            self.train([head, doc])
+        self.assertFalse(decision.exists())
+        self.train_push.assert_called_once_with(doc)
+
+    def test_decision_clock_rollback(self):
+        head = self.change("scripts/runtime_screen.py")
+        self.sign(head)
+        with patch.object(time, "time", return_value=time.time() + receipt.APPROVAL_TTL):
+            with self.assertRaisesRegex(ValueError, "stale"):
+                receipt.verify(self.base, head)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            receipt.verify(self.base, head)
+
+    def test_decision_landing_tools_need_receipt(self):
+        self.replay_fixture()
+        self.change("scripts/land.sh", Path("scripts/land.sh").read_text() + "\n")
+        head = self.change("scripts/land-train.py", Path("scripts/land-train.py").read_text() + "\n")
+        with self.assertRaisesRegex(ValueError, "missing receipt"):
+            receipt.verify(self.base, head)
+        self.perform(self.base, head)
+        receipt.verify(self.base, head)
+
     def test_decision_docs_behind_runtime(self):
         self.change("docs/notes.md")
         self.git("switch", "-q", "main")

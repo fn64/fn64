@@ -1422,23 +1422,26 @@ class Train:
                     initial = good
                     while True:
                         self.checkout(base)
-                        try:
-                            verify = [sys.executable, "-I", "-S", "scripts/runtime_main.py", base, tip]
-                            subprocess.run(verify, cwd=self.wt, check=True)
-                        except subprocess.CalledProcessError as error:
-                            if error.returncode != 1:
-                                raise
-                            if good == 1:
-                                front = tips[0][0]
-                                self.resolve(front, "ejected", reason=(
-                                    f"missing runtime coverage or approval for {base}..{tip}. "
-                                    "Sync main and screen the final tip again."))
-                                ejected_shas.append(front["sha"])
-                                good = 0
+                        verify = [sys.executable, "-I", "-S", "scripts/runtime_main.py", base, tip]
+                        check = subprocess.run(verify, cwd=self.wt)
+                        if not check.returncode and (good == initial or self.gated(tip)):
+                            # An approval may expire after preflight while the prefix gates.
+                            # Treat refusal at consumption like any other uncovered prefix.
+                            self.checkpoint()
+                            self.checkout(base)
+                            check = subprocess.run([*verify, "--consume"], cwd=self.wt)
+                            if not check.returncode:
                                 break
-                        else:
-                            if good == initial or self.gated(tip):
-                                break
+                        if check.returncode not in (0, 1):
+                            check.check_returncode()
+                        if check.returncode and good == 1:
+                            front = tips[0][0]
+                            self.resolve(front, "ejected", reason=(
+                                f"missing runtime coverage or approval for {base}..{tip}. "
+                                "Sync main and screen the final tip again."))
+                            ejected_shas.append(front["sha"])
+                            good = 0
+                            break
                         # A prefix needs its own gate. Receipt coverage need not be monotone.
                         rest.insert(0, tips[good - 1][0])
                         good -= 1
@@ -1448,10 +1451,6 @@ class Train:
                     if not good:
                         entries = rest
                         continue
-                    self.checkpoint()
-                    # Only the final gated prefix spends a one-shot approval.
-                    self.checkout(base)
-                    subprocess.run([*verify, "--consume"], cwd=self.wt, check=True)
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
                 self.push_err = ""

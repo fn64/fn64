@@ -295,6 +295,8 @@ A tooling-only change can land with a CoS signature. Any additional
 in-scope change still needs a passing replay receipt. Guard removals
 require approval even if a screen has already measured both panels.
 The 341-input count still applies to a signed index change.
+Edits to `scripts/land.sh` or `scripts/land-train.py` require a runtime
+receipt. Approval alone cannot cover them.
 
 After fetching main, create a request using its verifier. Supply the
 decision reference in `COS_DECISION`. The command prints the private path.
@@ -315,12 +317,48 @@ Keep the adjacent `.sig` and request private. The verifier uses principal
 `~/.config/pm/fn64-cos.allowed_signers`. A missing trust file fails closed.
 
 Preflight and the train read main's verifier and scope rules in isolated
-Python processes. Approval expires 24 hours after the request and cannot
-follow a rebase or docs-only movement. Only the final gated prefix consumes
+Python processes. The request creates the private screen and approval
+directories with mode 700, refusing an unsafe existing directory.
+Approval expires after 24 hours on either the wall or monotonic clock.
+Keep the digest-specific `.expired` record so a clock rollback cannot
+revive an observed expiration. Renew after reboot if the monotonic
+reading went backwards. Approval cannot follow a rebase or docs-only
+movement. A stale approval ejects the uncovered front lane even if it
+expires between preflight and consumption. Only the final gated prefix consumes
 it, immediately before the push attempt. The train exclusively creates a
 `.used` record containing the signed decision. A failed push also spends
 it. For a retry or renewal, archive the request and signature outside the
 active path, retain the spent record and obtain a fresh decision.
+
+### First adoption only
+
+Keep the screen disabled pending independent review and a replay budget
+within six hours per day. Have CoS provision the signer and trust file.
+Verify the private `runtime-screen` directory is owned by the operator
+and mode 700 before the first request. In a reserved Studio window run
+the [historical benchmark](FAST-LOOP.md#guard-selection-and-historical-benchmark)
+and confirm both specified crash witnesses, including 0053. Repeat
+`--benchmark --base HEAD --head HEAD` and require complete panels with
+zero losses and no inconclusive results. Save both private reports.
+
+Rehearse with an isolated origin and a real full gate before adoption.
+Use a clean reviewed branch rebased onto freshly fetched main. The old
+main lacks the verifier that the branch's own launcher requires. A plain
+copy of the old launcher re-executes the branch's launcher. For this
+transition only, after authorization to land, use the old main launcher
+directly from the rebased checkout. The following command can push main.
+
+```sh
+set -e
+launcher=$(mktemp)
+trap 'rm -f "$launcher"' EXIT
+git show origin/main:scripts/land.sh > "$launcher"
+FN64_GATE_RUN=1 bash "$launcher" --full
+```
+
+Check the exit status of the launcher and verify the resulting main tip.
+Resume normal `scripts/land.sh` immediately after adoption. Never use
+the transition procedure to bypass a screen once main has the verifier.
 
 ## Patch receipts: a rebase keeps its full gate
 

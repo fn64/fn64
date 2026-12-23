@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -105,9 +107,13 @@ def request(base: str, head: str, decision: str) -> None:
     if not decision.strip():
         raise ValueError("name the CoS decision")
     doc = {"base": base, "head": head, "index": file_hash(INDEX),
-           "issued": int(time.time()), "decision": decision}
+           "issued": int(time.time()), "monotonic_ns": time.monotonic_ns(), "decision": decision}
     path = approval_path(base, head)
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for directory in (HOME, path.parent):
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError(f"private directory must be owned by this user and mode 700: {directory}")
     with path.open("x") as f:
         print(json.dumps(doc, sort_keys=True), file=f)
     print(path)
@@ -120,13 +126,22 @@ def approval(base: str, head: str, index: str) -> tuple[Path, bytes]:
         raise ValueError("CoS decision required for runner, policy, scorer, criteria, guards or index")
     data = path.read_bytes()
     doc = json.loads(data)
+    expired = path.parent / f"{digest(data)}.expired"
+    if type(doc.get("issued")) is not int or type(doc.get("monotonic_ns")) is not int:
+        raise ValueError("stale or mismatched CoS approval")
+    age = time.time() - doc["issued"]
+    elapsed = time.monotonic_ns() - doc["monotonic_ns"]
+    if age >= APPROVAL_TTL or elapsed >= APPROVAL_TTL * 1_000_000_000:
+        expired.touch()
     if (doc["base"] != base or doc["head"] != head or doc["index"] != index
-            or type(doc["issued"]) is not int or not 0 <= time.time() - doc["issued"] < APPROVAL_TTL
+            or age < 0 or elapsed < 0 or expired.exists()
             or not isinstance(doc["decision"], str) or not doc["decision"].strip()):
         raise ValueError("stale or mismatched CoS approval")
     used = path.parent / f"{digest(data)}.used"
     if used.exists():
         raise ValueError("CoS approval already used")
+    if not signers.is_file():
+        raise ValueError(f"missing CoS trust file: {signers}")
     result = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "cos",
                              "-n", NAMESPACE, "-s", str(path) + ".sig"], input=data, capture_output=True)
     if result.returncode:
