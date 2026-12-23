@@ -80,7 +80,8 @@ The exception is `windows-x64.yml`, which runs only when someone dispatches it o
 Its `package` job builds `fn64.exe` for `x86_64-pc-windows-msvc` with the C runtime linked in, checks
 it and uploads `fn64-<version>-windows-x64.zip` (`scripts/package-windows-portable.py`). Its `test` job runs the
 test suites of the crates the app is made of, then the write-barrier tests against the kernel's
-write tracking. The jobs are independent, so a zip can come from a run whose tests failed. The zip is
+write tracking. It skips one test, `c_caller_links_and_runs_against_fn64_abi_staticlib`, which needs `cc` and a
+`.a` archive: linking generated C is untested on Windows. The jobs are independent, so a zip can come from a run whose tests failed. The zip is
 unsigned and has no third-party license notices yet, so it is for playtesting, not for publishing.
 `aarch64-pc-windows-msvc` is not built: `corosensei` 0.3.4 has no backend for it.
 

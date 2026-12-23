@@ -206,7 +206,8 @@ impl PageAlignedRdram {
             let page = page_size();
             let mapped = len.div_ceil(page) * page;
             let base = write_watch::allocate(mapped);
-            (!base.is_null()).then_some(Self { base, len, mapped })
+            // Lazily: dropping a value built around null would free null.
+            (!base.is_null()).then(|| Self { base, len, mapped })
         }
         #[cfg(target_os = "macos")]
         {

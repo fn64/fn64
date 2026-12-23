@@ -67,7 +67,14 @@ jobs:
           cache-on-failure: true
           prefix-key: v1-windows-x64
           shared-key: test
-      - run: cargo test --locked --no-fail-fast -p fn64-abi -p fn64-runtime -p fn64-session -p fn64-shell -p fn64-ui -p fn64-app -p fn64-audio -p fn64-rom-intake
+      # The skipped test links C callers with `cc` against `libfn64_abi.a`. MSVC has
+      # neither (the archive is `fn64_abi.lib`), and the app built here links no
+      # generated C. Port it with the C lane on Windows (docs/CI.md).
+      - run: >-
+          cargo test --locked --no-fail-fast
+          -p fn64-abi -p fn64-runtime -p fn64-session -p fn64-shell
+          -p fn64-ui -p fn64-app -p fn64-audio -p fn64-rom-intake
+          -- --skip c_caller_links_and_runs_against_fn64_abi_staticlib
       # One thread: the barrier under test is one per process.
       - name: Write barrier over the kernel's write tracking
         if: ${{ !cancelled() }}
