@@ -151,11 +151,16 @@ def approval(base: str, head: str, index: str) -> tuple[Path, bytes]:
     return used, data
 
 
-def screen_index(base: str, head: str) -> str:
+def protected_commits(base: str, head: str) -> list[str]:
+    return git("rev-list", "--full-history", f"{base}..{head}", "--", *sorted(PROTECTED)).decode().splitlines()
+
+
+def screen_index(base: str, head: str, *, window=False) -> str:
     # A guard experiment can measure the union before review. Landing it
     # still requires a decision, including when only the panel changed.
     index = file_hash(INDEX)
-    if changed_files(base, head) & (PROTECTED - {GUARD_FILE}) or index != INDEX_SHA:
+    if (index != INDEX_SHA or changed_files(base, head) & (PROTECTED - {GUARD_FILE})
+            or (window and protected_commits(base, head))):
         approval(base, head, index)
     return index
 
@@ -336,8 +341,8 @@ if __name__ == "__main__":
     try:
         base_ref, head_ref, *args = sys.argv[1:]
         base, head = commit(base_ref), commit(head_ref)
-        if args == ["--screen"]:
-            print(screen_index(base, head))
+        if args in (["--screen"], ["--screen-window"]):
+            print(screen_index(base, head, window=args == ["--screen-window"]))
         elif len(args) == 2 and args[0] == "--request":
             request(base, head, args[1])
         elif args in ([], ["--consume"]):
@@ -346,5 +351,5 @@ if __name__ == "__main__":
             raise ValueError("unknown verifier option")
     except Exception as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-        sys.exit(f"land: no valid runtime screen receipt ({reason}). Split a failed train, "
-                 "sync main and run python3 scripts/runtime_screen.py on the final tip.")
+        sys.exit(f"land: no valid runtime screen receipt ({reason}). "
+                 "Sync main and run python3 scripts/runtime_screen.py on the final tip.")

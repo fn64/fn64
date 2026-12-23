@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -30,6 +31,33 @@ class Approval(fixtures.Landing):
         subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", receipt.NAMESPACE,
                         str(path)], check=True)
         return path
+
+    def test_decision_signed_window(self):
+        self.replay_fixture()
+        self.change("runtime")
+        head = self.change("tools/corpus-ledger/nightly.py")
+        def attempt():
+            out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+            return screen.window(out, self.base, head, 24, now=10**10)
+
+        self.assertEqual(attempt(), 2)
+        self.assertFalse(self.built)
+        self.sign(head)
+        self.assertEqual(attempt(), 0)
+        receipt.verify(self.base, head)
+        self.loss = True
+        with patch.object(screen, "bisect_loss", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "signed tip"):
+                attempt()
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertFalse(receipt.path_for(self.base, head).exists())
+
+    def test_decision_window_guard_requires_signature(self):
+        self.replay_fixture()
+        head = self.change(str(screen.GUARDS), screen.GUARDS.read_text() + " ")
+        out = Path(tempfile.mkdtemp(dir=receipt.HOME))
+        self.assertEqual(screen.window(out, self.base, head, 24, now=10**10), 2)
+        self.assertFalse(self.built)
 
     def test_decision_private_request(self):
         head = self.change("scripts/runtime_screen.py")

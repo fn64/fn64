@@ -1430,8 +1430,10 @@ main. At the daily UTC boundary run `python3 scripts/runtime_screen.py
 --window-hours 24` there. Use 12 for two windows a day. This foreground
 command includes the backlog through the last closed boundary, stopping
 before the first commit dated at or after it by committer time. It switches
-to a new local branch if there is a pending suffix. Runner and policy
-changes need separate review and screening. No scheduler is installed.
+to a new local branch if there is a pending suffix. A window containing
+runner, policy or guard edits requires a CoS signature for the exact
+closed tip. A loss stops that window before ejection. Review the failure,
+assemble a replacement and sign its new tip. No scheduler is installed.
 
 A confirmed loss triggers a repeat of that witness and a binary search of
 the prefixes against the same base, input and failing window. Each midpoint

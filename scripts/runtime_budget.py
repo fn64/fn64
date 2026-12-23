@@ -60,6 +60,7 @@ def project(day: date, ref: str, hours: int) -> dict:
             warm_s = (makespan(full_cost, sorted(panel) + sorted(panel - warm) + sampled, 6)
                       + makespan(short_cost, rest + sorted(fallback - warm) + samples, 6))
             rows.append(dict(base=base, head=head, runtime=count, guards=len(panel),
+                             protected_commits=len(receipt.protected_commits(base, head)),
                              misses=len(panel - warm), fallback=len(fallback),
                              cold_minutes=round(cold_s / 60, 2), warm_minutes=round(warm_s / 60, 2)))
             warm = panel

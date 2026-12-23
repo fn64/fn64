@@ -353,7 +353,7 @@ def replay_context() -> dict:
             "workers": paired.MAX_PARALLEL, "load_ceiling": LOAD_CEILING}
 
 
-def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -> int:
+def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool, *, windowed=False) -> int:
     if not benchmark:
         receipt.path_for(base, head).unlink(missing_ok=True)
         receipt.alias(base, head).unlink(missing_ok=True)
@@ -363,7 +363,8 @@ def screen(out: Path, base: str, head: str, guard_path: Path, benchmark: bool) -
         try:
             approved_index = None
             if not benchmark:
-                check = subprocess.run([sys.executable, "-I", "-S", "-", base, head, "--screen"],
+                mode = "--screen-window" if windowed else "--screen"
+                check = subprocess.run([sys.executable, "-I", "-S", "-", base, head, mode],
                                        input=git("show", f"{base}:scripts/runtime_main.py"),
                                        stdout=subprocess.PIPE)
                 if check.returncode:
@@ -544,17 +545,16 @@ def window(out: Path, base: str, head: str, hours: int, *, now=None) -> int:
     if not receipt.eligible(base, tip):
         print("no closed runtime window")
         return 0
-    # Decisions bind the exact tip. Do not rewrite any runner or policy changes.
-    if git("log", "-1", "--format=%H", f"{base}..{tip}", "--", *sorted(receipt.PROTECTED)):
-        refuse("screen runner and policy edits separately")
     if tip != head:
         git("switch", "-qc", f"screen/{out.name}", tip)
     while True:
-        rc = screen(out, base, tip, GUARDS, False)
+        rc = screen(out, base, tip, GUARDS, False, windowed=True)
         if rc != 1:
             if not rc:
                 print(f"screened window tip {tip}")
             return rc
+        if receipt.protected_commits(base, tip) or receipt.file_hash(receipt.INDEX) != receipt.INDEX_SHA:
+            refuse("loss on a signed tip: review the failure and obtain approval for any replacement")
         culprit = bisect_loss(out, base, tip)
         if commit("HEAD") != tip or git("status", "--porcelain", "--untracked-files=no"):
             refuse("window changed during bisect")
