@@ -953,6 +953,7 @@ impl NetplaySession {
                     | UdpTransportError::HandshakeTimeout
                     | UdpTransportError::Disconnected(_)
                     | UdpTransportError::RetryLimit { .. }
+                    | UdpTransportError::PeerSilent { .. }
                     | UdpTransportError::ConflictingDuplicate { .. }
                     | UdpTransportError::Closed,
                 ) => self.stopped = true,

@@ -1,7 +1,7 @@
 //! UDP driver for [`TwoPartyBridge`]: one connected loopback socket per runner.
 
 use crate::admission::IdentityMismatch;
-use crate::bridge::{BridgeStats, TwoPartyBridge, SEATS};
+use crate::bridge::{BridgeStats, Outbound, TwoPartyBridge, SEATS};
 use fn64_runtime::multiplayer::wire::{DisconnectReason, NetplayPeer};
 use fn64_runtime::{ControllerPollOrdinal, NetplaySessionId};
 use std::io::{self, ErrorKind};
@@ -29,7 +29,8 @@ pub enum BridgeOutcome {
         reason: DisconnectReason,
     },
     RejectedByRunner,
-    /// Neither runner sent anything for the idle limit after admission.
+    /// Neither runner sent anything for the idle limit after admission. Both
+    /// were sent a disconnect.
     Idle,
 }
 
@@ -111,10 +112,10 @@ impl LoopbackBridge {
             BridgeOutcome::Refused(mismatch.clone())
         } else if let Some((by, reason)) = bridge.disconnect() {
             BridgeOutcome::Disconnected { by, reason }
-        } else if bridge.is_closed() {
-            BridgeOutcome::RejectedByRunner
-        } else {
+        } else if bridge.has_expired() {
             BridgeOutcome::Idle
+        } else {
+            BridgeOutcome::RejectedByRunner
         };
         Ok(BridgeReport {
             outcome,
@@ -155,27 +156,34 @@ fn serve(
             if !state.bridge.is_closed() {
                 state.last_datagram = Some(now);
             }
-            // Sent under the lock so relayed datagrams keep their order.
-            for datagram in outbound {
-                match sockets[datagram.to as usize].send(&datagram.bytes) {
-                    Err(error) if !is_transient(&error) => return Err(error),
-                    _ => {}
-                }
-            }
+            send_all(sockets, outbound)?;
+        }
+        let idle = state.admitted_at.is_some()
+            && state
+                .last_datagram
+                .is_some_and(|last| now.saturating_duration_since(last) >= idle_limit);
+        if idle {
+            let notices = state.bridge.expire();
+            send_all(sockets, notices)?;
         }
         if state.bridge.is_closed() {
             let closed_at = *state.closed_at.get_or_insert(now);
             if now.saturating_duration_since(closed_at) >= CLOSE_LINGER {
                 return Ok(());
             }
-        } else if state.admitted_at.is_some()
-            && state
-                .last_datagram
-                .is_some_and(|last| now.saturating_duration_since(last) >= idle_limit)
-        {
-            return Ok(());
         }
     }
+}
+
+/// Call with the bridge locked, so relayed datagrams keep their order.
+fn send_all(sockets: &[UdpSocket; 2], outbound: Vec<Outbound>) -> io::Result<()> {
+    for datagram in outbound {
+        match sockets[datagram.to as usize].send(&datagram.bytes) {
+            Err(error) if !is_transient(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `ConnectionRefused` is a runner that has not bound yet or already left.
@@ -208,6 +216,7 @@ mod tests {
 
     fn connect(
         offers: [HandshakeConfig; 2],
+        idle_limit: Duration,
     ) -> ([Runner; 2], std::thread::JoinHandle<BridgeReport>) {
         let runner_sockets = SEATS.map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
         let [host, guest] = runner_sockets.each_ref().map(|socket| SeatAddresses {
@@ -216,7 +225,7 @@ mod tests {
         });
         let bridge = LoopbackBridge::bind(offers[0].session, host, guest).unwrap();
         let listens = bridge.listen_addresses().unwrap();
-        let worker = std::thread::spawn(move || bridge.run(Duration::from_secs(5)).unwrap());
+        let worker = std::thread::spawn(move || bridge.run(idle_limit).unwrap());
         let mut sockets = runner_sockets.into_iter();
         let runners = SEATS.map(|seat| {
             LoopbackUdpTransport::connect(
@@ -230,6 +239,71 @@ mod tests {
         (runners, worker)
     }
 
+    const IDLE: Duration = Duration::from_secs(5);
+
+    fn establish(runners: &mut [Runner; 2]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !runners.iter().all(|(runner, _)| runner.is_established()) {
+            assert!(Instant::now() < deadline, "handshake never completed");
+            for (runner, _) in runners.iter_mut() {
+                if !runner.is_established() {
+                    runner.tick().unwrap();
+                }
+                while runner.receive().unwrap() != UdpTransportEvent::Idle {}
+            }
+            pause();
+        }
+    }
+
+    /// Receive until the transport ends the session.
+    fn terminal_error(runner: &mut LoopbackUdpTransport, tick: bool) -> UdpTransportError {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the session never ended");
+            if let Err(error) = runner.receive() {
+                return error;
+            }
+            if tick {
+                if let Err(error) = runner.tick() {
+                    return error;
+                }
+            }
+            pause();
+        }
+    }
+
+    #[test]
+    fn a_runner_whose_peer_dies_behind_the_bridge_fails_and_closes_the_bridge() {
+        let (mut runners, bridge) = connect([offer(identity()); 2], IDLE);
+        establish(&mut runners);
+        let [mut survivor, dead] = runners;
+        drop(dead);
+        assert!(matches!(
+            terminal_error(&mut survivor.0, true),
+            UdpTransportError::PeerSilent { .. }
+        ));
+        assert_eq!(
+            bridge.join().unwrap().outcome,
+            BridgeOutcome::Disconnected {
+                by: NetplayPeer::Host,
+                reason: DisconnectReason::RetryLimit
+            }
+        );
+    }
+
+    #[test]
+    fn an_idle_bridge_disconnects_both_runners() {
+        let (mut runners, bridge) = connect([offer(identity()); 2], Duration::from_millis(100));
+        establish(&mut runners);
+        for (runner, _) in &mut runners {
+            assert!(matches!(
+                terminal_error(runner, false),
+                UdpTransportError::Disconnected(DisconnectReason::RetryLimit)
+            ));
+        }
+        assert_eq!(bridge.join().unwrap().outcome, BridgeOutcome::Idle);
+    }
+
     fn pause() {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -238,18 +312,9 @@ mod tests {
     fn two_runtime_transports_play_through_the_bridge() {
         const POLLS: u64 = 40;
         let config = offer(identity());
-        let (mut runners, bridge) = connect([config; 2]);
+        let (mut runners, bridge) = connect([config; 2], IDLE);
+        establish(&mut runners);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !runners.iter().all(|(runner, _)| runner.is_established()) {
-            assert!(Instant::now() < deadline, "handshake never completed");
-            for (runner, _) in &mut runners {
-                if !runner.is_established() {
-                    runner.tick().unwrap();
-                }
-                while runner.receive().unwrap() != UdpTransportEvent::Idle {}
-            }
-            pause();
-        }
         for poll in 0..POLLS {
             let ordinal = ControllerPollOrdinal::new(poll);
             for (seat, (runner, _)) in SEATS.into_iter().zip(&mut runners) {
@@ -323,7 +388,7 @@ mod tests {
             rom_sha256: [9; 32],
             ..identity()
         };
-        let (mut runners, bridge) = connect([offer(identity()), offer(other)]);
+        let (mut runners, bridge) = connect([offer(identity()), offer(other)], IDLE);
         let deadline = Instant::now() + Duration::from_secs(10);
         for (runner, _) in &mut runners {
             runner.tick().unwrap();

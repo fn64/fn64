@@ -11,8 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use fn64_runtime::multiplayer::transport::UdpTransportError;
-use fn64_runtime::multiplayer::wire::{DisconnectReason, HandshakeMismatch};
+use fn64_runtime::multiplayer::transport::{
+    LoopbackUdpTransport, UdpTransportError, UdpTransportEvent,
+};
+use fn64_runtime::multiplayer::wire::{
+    DisconnectReason, HandshakeMismatch, NetplayPeer, SimulationPolicyDigest,
+};
 use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 use fn64_runtime::{ContInput, ControllerPort, Rdram, RdramAddr, TvType};
 use netplay::{AdvanceDisposition, NetplayCliRaw, NetplayError, NetplaySession, NetplayStatus};
@@ -496,6 +500,78 @@ fn two_process_loopback_desync_injection_halts_both_processes_at_exact_ordinal()
         })
         .collect();
     assert_eq!(digests[0], (digests[1].1, digests[1].0));
+}
+
+/// The guest acknowledges the host's whole startup and then never runs again.
+/// Synthetic time makes the bound exact.
+#[test]
+fn a_guest_that_dies_after_acknowledging_ends_the_host_session() {
+    let sockets = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let [bind, peer] = sockets.each_ref().map(|socket| socket.local_addr().unwrap());
+    let raw: NetplayCliRaw = toml::from_str(&format!(
+        "role = \"host\"\nbind = \"{bind}\"\npeer = \"{peer}\"\nsession = {SESSION:?}\n"
+    ))
+    .unwrap();
+    let config = raw.resolve(None).unwrap().unwrap();
+    let handshake = config.handshake(fn64_net::SemanticIdentity {
+        rom_sha256: [0; 32],
+        tv_type: TvType::Ntsc,
+        save_type: fn64_net::SaveTypeMode::None,
+        simulation_settings: SimulationPolicyDigest::from_bytes([0; 32]),
+    });
+    let [host_socket, guest_socket] = sockets;
+    let mut host = NetplaySession::install_with_socket(host_socket, config, handshake).unwrap();
+    let (mut guest, _source) =
+        LoopbackUdpTransport::connect(guest_socket, bind, NetplayPeer::Guest, handshake).unwrap();
+
+    let retry = Duration::from_millis(25);
+    let mut now = Instant::now();
+    let mut quiet = 0;
+    // Once established, the guest only answers; the host has nothing pending
+    // when several rounds pass with no new traffic from it.
+    while quiet < 5 {
+        if !guest.is_established() {
+            guest.tick().unwrap();
+        }
+        let sent = host.stats().sent;
+        host.poll_network(now, |_| ContInput::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        while guest.receive().unwrap() != UdpTransportEvent::Idle {}
+        std::thread::sleep(Duration::from_millis(1));
+        let settled = host.is_established() && guest.is_established();
+        quiet = if settled && host.stats().sent == sent { quiet + 1 } else { 0 };
+        now += retry;
+    }
+
+    let silent_from = now;
+    let error = loop {
+        assert!(now - silent_from <= Duration::from_secs(6), "the host hung");
+        match host.poll_network(now, |_| ContInput::default()) {
+            Ok(_) => now += retry,
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(
+            error,
+            NetplayError::Transport(UdpTransportError::PeerSilent { .. })
+        ),
+        "{error}"
+    );
+    assert!(now - silent_from >= Duration::from_secs(4));
+    assert!(matches!(
+        host.poll_network(now, |_| ContInput::default()),
+        Err(NetplayError::Stopped)
+    ));
+    let farewell = loop {
+        if let Err(error) = guest.receive() {
+            break error;
+        }
+    };
+    assert!(matches!(
+        farewell,
+        UdpTransportError::Disconnected(DisconnectReason::RetryLimit)
+    ));
 }
 
 fn shell(args: &[&str]) -> Output {

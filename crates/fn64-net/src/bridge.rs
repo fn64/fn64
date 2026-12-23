@@ -88,6 +88,7 @@ enum Phase {
     },
     /// A runner rejected a peer the bridge had admitted.
     RejectedByRunner,
+    Expired,
 }
 
 /// Holds both handshakes until the peers' identities agree, then relays each
@@ -228,6 +229,29 @@ impl TwoPartyBridge {
             }
         }
         vec![relay(from, datagram)]
+    }
+
+    /// Close a session whose runners both went silent, telling each of them.
+    pub fn expire(&mut self) -> Vec<Outbound> {
+        if self.is_closed() {
+            return Vec::new();
+        }
+        self.phase = Phase::Expired;
+        let bytes = WireDatagram::Disconnect {
+            session: self.session,
+            reason: DisconnectReason::RetryLimit,
+        }
+        .encode();
+        SEATS
+            .map(|to| Outbound {
+                to,
+                bytes: bytes.clone(),
+            })
+            .into()
+    }
+
+    pub fn has_expired(&self) -> bool {
+        self.phase == Phase::Expired
     }
 
     fn discard(&mut self) -> Vec<Outbound> {

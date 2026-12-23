@@ -98,6 +98,8 @@ pub enum UdpTransportError {
         kind: ReliableDatagramKind,
         ordinal: ControllerPollOrdinal,
     },
+    #[error("peer stopped responding: {ticks} retry intervals without a datagram")]
+    PeerSilent { ticks: u16 },
     #[error("conflicting {kind:?} datagrams for poll {}", ordinal.get())]
     ConflictingDuplicate {
         kind: ReliableDatagramKind,
@@ -166,6 +168,8 @@ pub struct LoopbackUdpTransport {
     digest_receipts: Vec<SimulationStateDigest>,
     reordered_digests: BTreeMap<ControllerPollOrdinal, SimulationStateDigest>,
     next_poll: ControllerPollOrdinal,
+    /// Ticks since the established peer was last heard from.
+    silent_ticks: u16,
     stats: UdpTransportStats,
 }
 
@@ -222,6 +226,7 @@ impl LoopbackUdpTransport {
                 digest_receipts: Vec::new(),
                 reordered_digests: BTreeMap::new(),
                 next_poll: first,
+                silent_ticks: 0,
                 stats: UdpTransportStats::default(),
             },
             source,
@@ -288,7 +293,8 @@ impl LoopbackUdpTransport {
         )?;
         let remote_owns_ports = !self.config.ownership.ports(self.peer.other()).is_empty();
         if remote_owns_ports {
-            let remote = remote.expect("submitted poll must hold remote input when remote owns ports");
+            let remote =
+                remote.expect("submitted poll must hold remote input when remote owns ports");
             assert_eq!(
                 self.input_receipts.len() as u64,
                 ordinal.get(),
@@ -347,6 +353,26 @@ impl LoopbackUdpTransport {
                 DisconnectReason::RetryLimit,
             );
         }
+        // Exact interleaving closed here: the peer acknowledges everything
+        // outstanding, then dies before sending its own input. Nothing is left
+        // to retransmit, so no retry limit can fire while the guest waits. A
+        // live peer may also have nothing to send, so silence alone proves
+        // nothing: repeat the offer, which an established peer must answer.
+        if self.silent_ticks >= max_data {
+            return self.close(
+                UdpTransportError::PeerSilent {
+                    ticks: self.silent_ticks,
+                },
+                DisconnectReason::RetryLimit,
+            );
+        }
+        self.silent_ticks += 1;
+        if self.silent_ticks > max_data / 4 {
+            self.send(WireDatagram::HandshakeOffer {
+                peer: self.peer,
+                config: self.config,
+            })?;
+        }
         self.flush_inputs()?;
         for pending in self.pending.values_mut() {
             send_datagram(&self.socket, &mut self.stats, pending.datagram, false)?;
@@ -382,6 +408,7 @@ impl LoopbackUdpTransport {
                 found: datagram.session(),
             }));
         }
+        self.silent_ticks = 0;
         match datagram {
             WireDatagram::HandshakeOffer { peer, config } => {
                 self.receive_handshake(peer, config, true)
@@ -804,6 +831,19 @@ mod tests {
                 .iter()
                 .map(|node| node.transport.stats().sent)
                 .sum()
+        }
+
+        /// Take every datagram the nodes have sent off the relay undelivered,
+        /// waiting for the exact count. Returns the last one.
+        fn drop_undelivered(&mut self) -> Option<WireDatagram> {
+            let mut last = None;
+            for _ in self.captures..self.sent() {
+                let mut bytes = [0; MAX_NETPLAY_DATAGRAM_SIZE];
+                let (size, _) = self.relay.recv_from(&mut bytes).unwrap();
+                last = Some(WireDatagram::decode(&bytes[..size]).unwrap());
+                self.captures += 1;
+            }
+            last
         }
 
         fn round(&mut self) {
@@ -1352,10 +1392,8 @@ mod tests {
         let host_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer_addr = peer_socket.local_addr().unwrap();
-        let policy = UdpRetryPolicy::new(
-            NonZeroU16::new(20).unwrap(),
-            NonZeroU16::new(15).unwrap(),
-        );
+        let policy =
+            UdpRetryPolicy::new(NonZeroU16::new(20).unwrap(), NonZeroU16::new(15).unwrap());
         let (mut transport, _source) = LoopbackUdpTransport::connect_with_retry_policy(
             host_socket,
             peer_addr,
@@ -1423,8 +1461,12 @@ mod tests {
             host.is_established() && guest.is_established(),
             "loopback handshake did not complete within three offer rounds"
         );
-        host.queue_input(contribution(config(), NetplayPeer::Host, ControllerPollOrdinal::ZERO))
-            .unwrap();
+        host.queue_input(contribution(
+            config(),
+            NetplayPeer::Host,
+            ControllerPollOrdinal::ZERO,
+        ))
+        .unwrap();
         // Drop peer ACKs by not calling guest.receive(); 15 ticks succeed, 16th fails.
         for _ in 0..15 {
             host.tick().unwrap();
@@ -1436,5 +1478,90 @@ mod tests {
                 ordinal: ControllerPollOrdinal::ZERO,
             })
         ));
+    }
+
+    /// Both peers hold every acknowledgment; only the guest's next input is
+    /// missing, and the relay is empty.
+    fn fully_acknowledged_pair() -> (LoopbackLab, InputPollRequest) {
+        let config = config();
+        let mut lab = LoopbackLab::new(config);
+        lab.start();
+        lab.until(|lab| {
+            lab.nodes
+                .iter()
+                .all(|node| node.transport.pending.is_empty())
+        });
+        for poll in 0..config.input_delay.polls() {
+            let ordinal = ControllerPollOrdinal::new(poll);
+            let request = InputPollRequest::new(config.session, ordinal, config.ports);
+            for node in &mut lab.nodes {
+                node.source.take_for_poll(request).unwrap();
+            }
+        }
+        let next = ControllerPollOrdinal::new(config.input_delay.polls());
+        lab.drop_undelivered();
+        let request = InputPollRequest::new(config.session, next, config.ports);
+        (lab, request)
+    }
+
+    #[test]
+    fn a_peer_that_dies_after_acknowledging_everything_times_out_the_survivor() {
+        let (mut lab, request) = fully_acknowledged_pair();
+        // The guest is dead: nothing takes the host's datagrams off the relay.
+        let survivor = &mut lab.nodes[0];
+        survivor.transport.socket.set_nonblocking(true).unwrap();
+        assert!(survivor.transport.pending.is_empty());
+        assert!(matches!(
+            survivor.source.take_for_poll(request),
+            Err(InputSourceError::Missing { .. })
+        ));
+        survivor.transport.silent_ticks = 0;
+        for _ in 0..DEFAULT_MAX_TRANSMISSIONS {
+            survivor.transport.tick().unwrap();
+            assert_eq!(
+                survivor.transport.receive().unwrap(),
+                UdpTransportEvent::Idle
+            );
+        }
+        assert!(matches!(
+            survivor.transport.tick(),
+            Err(UdpTransportError::PeerSilent {
+                ticks: DEFAULT_MAX_TRANSMISSIONS
+            })
+        ));
+        assert!(matches!(
+            survivor.transport.tick(),
+            Err(UdpTransportError::Closed)
+        ));
+
+        assert_eq!(
+            lab.drop_undelivered(),
+            Some(WireDatagram::Disconnect {
+                session: request.session,
+                reason: DisconnectReason::RetryLimit,
+            })
+        );
+    }
+
+    #[test]
+    fn a_live_peer_with_nothing_to_send_never_times_out() {
+        let (mut lab, _) = fully_acknowledged_pair();
+        for _ in 0..4 * DEFAULT_MAX_TRANSMISSIONS {
+            // Only the host ticks, so the guest speaks only when probed.
+            let before = lab.nodes.each_ref().map(|node| node.transport.stats().sent);
+            lab.nodes[0].transport.tick().unwrap();
+            let mut bytes = [0; MAX_NETPLAY_DATAGRAM_SIZE];
+            if lab.nodes[0].transport.stats().sent != before[0] {
+                let (size, _) = lab.relay.recv_from(&mut bytes).unwrap();
+                lab.inject(1, &bytes[..size]).unwrap();
+                assert_eq!(lab.nodes[1].transport.stats().sent, before[1] + 1);
+                let (size, _) = lab.relay.recv_from(&mut bytes).unwrap();
+                assert_eq!(
+                    lab.inject(0, &bytes[..size]).unwrap(),
+                    UdpTransportEvent::Progress
+                );
+            }
+            assert!(lab.nodes[0].transport.silent_ticks <= DEFAULT_MAX_TRANSMISSIONS / 4 + 1);
+        }
     }
 }

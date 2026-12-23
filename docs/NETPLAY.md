@@ -321,6 +321,13 @@ host drives `tick` once per retry interval, including during input waits. Each
 unacknowledged send gets up to 12 attempts. An input acknowledgment confirms
 retention in the adapter, and a digest acknowledgment confirms acceptance for
 host delivery. The oldest unacknowledged ordinal pins its send window.
+A peer can also die after acknowledging everything, which leaves nothing to
+retransmit. After a quarter of the data retry budget passes without a datagram,
+an established endpoint therefore repeats its offer on each tick. A live peer
+always answers with an accept, even when its game is loading and it has nothing
+else to send. If the whole budget passes in silence, the endpoint sends a
+disconnect and fails with `PeerSilent`; with the shell's defaults that takes
+about 5 seconds.
 Identical repeats are acknowledged again without reaching the broker or tracker.
 The adapter retains the remote pad values and digest needed for exact duplicate
 checks after releasing completed assembly slots. As an explicit Stage 4
@@ -447,7 +454,8 @@ television standard, simulation protocol, save type, settings digest and
 fingerprint, so no runner can accept early. On a mismatch it rejects both
 runners and prints the field with both values. It then relays datagrams
 unchanged, drops input for ports its sender does not own, and compares both
-digest streams itself. It binds loopback only and routes exactly two peers. The
+digest streams itself. If both runners go silent for `--idle-timeout-ms`, it
+sends each a disconnect and exits. It binds loopback only and routes exactly two peers. The
 admission gate takes any number of peers; merging the inputs of three or four is
 a later slice.
 
