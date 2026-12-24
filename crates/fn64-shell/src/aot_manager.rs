@@ -1824,10 +1824,31 @@ pub(crate) mod tests {
         })
     }
 
+    /// How many times this process has `file` open.
+    fn times_open(file: &Path) -> usize {
+        let Ok(file) = std::fs::metadata(file) else {
+            return 0;
+        };
+        // SAFETY: an all-zero stat is valid, and fstat(2) only writes to it.
+        let open = |fd| unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut stat) == 0
+                && (stat.st_dev as u64, stat.st_ino as u64) == (file.dev(), file.ino())
+        };
+        (0..1024).filter(|fd| open(*fd)).count()
+    }
+
+    /// Has no deadline, which a busy disk could miss. What never happens is
+    /// ended by the test runner (`.config/nextest.toml`), after this said what
+    /// it was waiting for.
     pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let start = Instant::now();
+        let mut said = false;
         while !done() {
-            assert!(Instant::now() < deadline, "timed out: {what}");
+            if !said && start.elapsed() > Duration::from_secs(20) {
+                eprintln!("still waiting: {what}");
+                said = true;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2444,13 +2465,12 @@ pub(crate) mod tests {
                 drop(game);
                 closed.shared.advance(&mut state);
             }
-            std::thread::sleep(2 * PLAY_POLL);
-            let ended = finish.is_finished();
+            let came_back = || bench.count("started") > 2;
+            until("over", || finish.is_finished() || came_back());
             bench.touch("go");
             finish.join().unwrap();
-            assert!(ended);
         });
-        assert!(all_gone(&bench.pids()));
+        until("gone", || all_gone(&bench.pids()));
         assert_eq!(bench.count("started"), 2);
     }
 
@@ -2465,7 +2485,12 @@ pub(crate) mod tests {
         // Would otherwise take over.
         let other = bench.automatic(REVISION);
         other.shelve(games.clone());
-        until("waits", || other.phase(&rom) == Some(Phase::Discovering));
+        let sha = rom_sha256(&rom).unwrap();
+        let lock = bench.cache(REVISION).dir(&sha).join(BUILD_LOCK);
+        until("both at the lock", || {
+            other.phase(&rom) == Some(Phase::Discovering) && times_open(&lock) == 2
+        });
+        // Between opening it and waiting for it, nothing touches the disk.
         std::thread::sleep(PLAY_POLL);
         manager.stop(&rom);
         until("gone", || all_gone(&bench.pids()));
@@ -2728,7 +2753,8 @@ pub(crate) mod tests {
         for output in ["", ">/dev/null"] {
             for end in ["kill -9 $$", &format!("echo native > $OUT\n{BUILT}")] {
                 let bench = Bench::new(&format!(
-                    "sleep 600 {output} 2>&1 &\necho $! >> $B/started\n{end}"
+                    "(while [ ! -e $B/over ]; do sleep 0.01; done; echo x > $B/survived) \
+                     {output} 2>&1 &\necho $! >> $B/started\n{end}"
                 ));
                 let rom = bench.rom("a.z64", 1);
                 let manager = bench.manager();
@@ -2736,7 +2762,10 @@ pub(crate) mod tests {
                 until("over", || {
                     matches!(manager.phase(&rom), Some(Phase::Failed(_) | Phase::Ready))
                 });
-                assert!(all_gone(&bench.pids()), "{output:?} {end}");
+                bench.touch("over");
+                // A killed process can take a while to go, but does nothing.
+                until("gone", || all_gone(&bench.pids()));
+                assert_eq!(bench.count("survived"), 0, "{output:?} {end}");
             }
         }
     }
