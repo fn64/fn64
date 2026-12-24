@@ -783,6 +783,50 @@
         assert_eq!(run.instructions, 0);
     }
 
+    /// Generated code raises the same exceptions (`emit_bank_address_exception`).
+    #[test]
+    fn a_misaligned_cop1_transfer_raises_an_address_error() {
+        use CpuException::{AddressErrorLoad, AddressErrorStore, CoprocessorUnusable};
+        const COP1: u32 = 1 << 29;
+        let transfers = [
+            (0xc502_0000_u32, 4_u64, AddressErrorLoad), // lwc1 $f2,0($t0)
+            (0xe502_0000, 4, AddressErrorStore),        // swc1 $f2,0($t0)
+            (0xd502_0000, 8, AddressErrorLoad),         // ldc1 $f2,0($t0)
+            (0xf502_0000, 8, AddressErrorStore),        // sdc1 $f2,0($t0)
+        ];
+        for (word, width, address_error) in transfers {
+            for offset in 0..8 {
+                let addr = 0xffff_ffff_8000_0010 + offset;
+                let raised = |status| {
+                    let mut storage = vec![0x5a_u8; 64];
+                    let mut ctx = RecompContext::new();
+                    ctx.cop0_status = status;
+                    ctx.set_d_bits(2, 7);
+                    ctx.set_r(8, addr);
+                    let mut mem = Rdram::new(&mut storage);
+                    let ran = execute_straight_word(BANK, VA, word, 0, &mut ctx, &mut mem);
+                    let Err(StepFault::Cpu { fault, .. }) = ran else {
+                        return None;
+                    };
+                    let CpuFaultKind::Exception {
+                        exception,
+                        bad_vaddr,
+                        ..
+                    } = fault.kind
+                    else {
+                        panic!("{word:#010x}: {fault:?}");
+                    };
+                    assert_eq!(ctx.d_bits(2), 7, "{word:#010x} at {addr:#x}");
+                    assert!(storage.iter().all(|byte| *byte == 0x5a));
+                    Some((exception, bad_vaddr))
+                };
+                let expected = (offset % width != 0).then_some((address_error, Some(addr)));
+                assert_eq!(raised(COP1), expected, "{word:#010x} at {addr:#x}");
+                assert_eq!(raised(0), Some((CoprocessorUnusable, None)));
+            }
+        }
+    }
+
     /// Odd-indexed COP1 doubleword transfers: FR=0 ignores the index's low bit
     /// (n64-systemtest `SDC1InHalfMode`, `LDC1InHalfMode`, `HalfMode`); FR=1
     /// names the register itself.

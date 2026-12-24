@@ -1878,17 +1878,18 @@ fn aligned_memory_access(instr: Instruction) -> Option<(u8, i16, u64, CpuExcepti
         Lh { base, off, .. } | Lhu { base, off, .. } => {
             (base, off, 2, CpuException::AddressErrorLoad)
         }
-        Lw { base, off, .. } | Lwu { base, off, .. } | Ll { base, off, .. } => {
-            (base, off, 4, CpuException::AddressErrorLoad)
-        }
-        Ld { base, off, .. } | Lld { base, off, .. } => {
+        Lw { base, off, .. }
+        | Lwu { base, off, .. }
+        | Ll { base, off, .. }
+        | Lwc1 { base, off, .. } => (base, off, 4, CpuException::AddressErrorLoad),
+        Ld { base, off, .. } | Lld { base, off, .. } | Ldc1 { base, off, .. } => {
             (base, off, 8, CpuException::AddressErrorLoad)
         }
         Sh { base, off, .. } => (base, off, 2, CpuException::AddressErrorStore),
-        Sw { base, off, .. } | Sc { base, off, .. } => {
+        Sw { base, off, .. } | Sc { base, off, .. } | Swc1 { base, off, .. } => {
             (base, off, 4, CpuException::AddressErrorStore)
         }
-        Sd { base, off, .. } | Scd { base, off, .. } => {
+        Sd { base, off, .. } | Scd { base, off, .. } | Sdc1 { base, off, .. } => {
             (base, off, 8, CpuException::AddressErrorStore)
         }
         _ => return None,
