@@ -1130,6 +1130,7 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | b106a54b6 | Derived cold boots estimate entry CP0 Count from IPL3 work and PI timing (#959). Explicit diagnostic overrides still take precedence. | Boot timeouts, graphics, polling and Stage D tiers on measured IPL3 builds |
 | 9e6cb7da0 | FR=0 floating-point loads and stores use the physical even registers and preserve odd FR=1 registers across thread switches (#980). | Boots with mixed FR modes, including graphics and polling after interrupts |
 | 7d79fb142 | FR=0 single arithmetic reads the hardware operand view (#980). | Guest floating-point results, exceptions and dependent Stage D traces |
+| 768a39c3f | `DIV` by zero leaves -1 or +1 in LO, not 7FFFFFFF or 80000001; simulation protocol 5 (#1139). | Any row whose game divides by zero, and every script stamped with protocol 4 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
