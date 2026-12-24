@@ -1183,15 +1183,26 @@ fn retire_inert_idle_spin(
     let Some(spin) = InertIdleSpin::classify(dispatched.exit, ctx, mem) else {
         return;
     };
+    let stalls = if fn64_cpu_runtime::cpi::issue_timing() {
+        let Some(stalls) = spin.repeated_fetch_stalls() else {
+            return;
+        };
+        stalls
+    } else {
+        0
+    };
     let Some(iterations) = further_spin_iterations(
         dispatched,
         budget,
         ctx,
         spin.at().pc,
-        IDLE_SPIN_ITERATION_INSTRUCTIONS,
+        IDLE_SPIN_ITERATION_INSTRUCTIONS + stalls,
     ) else {
         return;
     };
+    if stalls != 0 {
+        fn64_cpu_runtime::charge_cpu_stall_cycles(iterations.get() * stalls);
+    }
     let extra = iterations.get() * IDLE_SPIN_ITERATION_INSTRUCTIONS;
     dispatched.instructions += extra;
     ctx.advance_cop0_random(extra);

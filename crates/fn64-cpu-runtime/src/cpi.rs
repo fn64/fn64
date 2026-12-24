@@ -85,7 +85,17 @@ pub fn fetch_is_uncached(va: u32) -> bool {
 }
 
 thread_local! {
+    static ISSUE_TIMING: Cell<bool> = const { Cell::new(false) };
     static ICACHE: [Cell<u32>; ICACHE_LINES] = const { [const { Cell::new(0) }; ICACHE_LINES] };
+}
+
+/// Installed beside the CPU's tags when a block program is selected.
+pub fn set_issue_timing(enabled: bool) {
+    ISSUE_TIMING.set(enabled);
+}
+
+pub fn issue_timing() -> bool {
+    ISSUE_TIMING.get()
 }
 
 fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
@@ -105,7 +115,6 @@ pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
 
 /// Whether every one of `lines` would hit, so that [`fetch_lines`] would
 /// charge nothing and change no tag.
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
     ICACHE.with(|tags| {
         lines

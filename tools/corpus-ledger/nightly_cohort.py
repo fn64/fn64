@@ -56,7 +56,6 @@ DHASH_FAR = 12
 SILENCE_GAP_S = 5
 AI_STARVED_S = 2
 SPEED_TIMEOUT_S = 1800
-NEAR_MISS = 0.95
 CHECKS = ("boots", "in_game", "play_10min", "full_speed", "audio_correct", "saves_persist")
 TITLE_ONLY = "cohort:in_game:title-menu-only"
 SILENCE_GAP = "cohort:audio:silence-gap"
@@ -244,11 +243,6 @@ def idle_window(frame_hashes: list | None, from_field: int) -> str | None:
     if distinct < len(window) // FPS:
         return f"{distinct} distinct frame(s) over {len(window)} fields after the menu phase, an idle or frozen screen"
     return None
-
-
-def near_miss(ok: bool | None, p95: float | None, hz: int | None) -> bool:
-    """A passing full_speed whose p95 is within 5% of the VI period: watched, not blocking."""
-    return ok is True and p95 is not None and hz is not None and p95 >= NEAR_MISS * 1000 / hz
 
 
 def hamming(a: int, b: int) -> int:

@@ -403,6 +403,20 @@ impl ExecutionLane {
         }
     }
 
+    #[cfg(any(fn64_game_linked, test))]
+    pub fn replay_stamp(
+        self,
+        file: &str,
+        policy: [u8; 32],
+    ) -> fn64_boot_harness::field_replay::TimingStamp {
+        fn64_boot_harness::field_replay::TimingStamp::current(
+            file,
+            policy,
+            self.clock(fn64_runtime::TimingRevision::PLAY),
+        )
+        .expect("computed file digest")
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::LinkedC => "linked-c",
@@ -1225,6 +1239,14 @@ mod tests {
         };
         use fn64_runtime::TimingRevision::{Block, Issue};
         assert_eq!(settings.digest_for(Block), settings.digest_for(Issue));
+        let file = "a".repeat(64);
+        let stamp = settings
+            .lane
+            .replay_stamp(&file, *settings.digest().as_bytes());
+        assert_eq!(
+            serde_json::to_value(stamp).unwrap()["timing_revision"],
+            "linked-c"
+        );
         for lane in [
             ExecutionLane::Dynamic,
             ExecutionLane::NativeResident,

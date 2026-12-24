@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn select_clock(revision: fn64_runtime::TimingRevision) {
+    fn64_cpu_runtime::cpi::set_issue_timing(revision == fn64_runtime::TimingRevision::Issue);
+}
+
 /// Return the static link-time vram for a callback pointer relocated into a
 /// currently loaded overlay, if any.
 pub fn canonical_vram(vram: u32) -> Option<u32> {
@@ -50,6 +54,7 @@ fn set_entry_lookup_config(
     rdram_len: usize,
     identity: Option<ProgramArtifactIdentity>,
 ) {
+    select_clock(fn64_runtime::TimingRevision::PLAY);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -75,6 +80,7 @@ fn set_entry_lookup_config(
 }
 
 pub(super) fn set_block_program(program: LiveBlockProgram, rdram_len: usize) {
+    select_clock(fn64_runtime::TimingRevision::PLAY);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -121,6 +127,7 @@ fn set_catalog_program_parts(
     rdram_len: usize,
     bootstrap: Option<&ValidatedBootstrapRdramV1>,
 ) -> CanonicalLiveBlockProgramV1 {
+    select_clock(fn64_runtime::TimingRevision::PLAY);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     let ranges = executable_physical_ranges_for_parts(&install, generations.as_ref());
     let watched_ranges = ranges

@@ -332,9 +332,10 @@ mod tests {
     #[test]
     fn timing_stamp_guards_scripts_and_preserves_diagnostic_arrays() {
         let file = "a".repeat(64);
-        let stamp = TimingStamp::current(&file, [1; 32]).unwrap();
+        let clock = ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY);
+        let stamp = TimingStamp::current(&file, [1; 32], clock).unwrap();
         for invalid in ["abc", &"G".repeat(64), &"a".repeat(65)] {
-            assert!(TimingStamp::current(invalid, [1; 32]).is_err());
+            assert!(TimingStamp::current(invalid, [1; 32], clock).is_err());
         }
         let input = b" [[1,2,3]]";
         let diagnostic = FieldScript::decode(input, &stamp).unwrap();

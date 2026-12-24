@@ -12,7 +12,8 @@ pub mod turn_check;
 pub use boot::GeneratedProgram;
 
 use fn64_boot_harness::field_replay::{
-    delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript, HeadlessPolicy, TimingStamp,
+    delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript, HeadlessPolicy, ReplayClock,
+    TimingStamp,
 };
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -590,8 +591,12 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
         sha2::digest::Output::<Sha256>::from(policy.digest())
     );
     policy.native_artifact = native_artifact;
-    let timing_stamp =
-        TimingStamp::current(&file_sha256_hex, policy.digest()).expect("computed file digest");
+    let timing_stamp = TimingStamp::current(
+        &file_sha256_hex,
+        policy.digest(),
+        ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY),
+    )
+    .expect("computed file digest");
     let script = field_replay_path.as_deref().map(|path| {
         let script = FieldScript::load(path, &timing_stamp).expect("invalid --field-replay");
         assert_eq!(

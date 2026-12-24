@@ -42,6 +42,7 @@ pub fn is_self_pause(instr: &Instruction, pc: u32) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InertIdleSpin {
     at: ExecutionKey,
+    physical: [u32; 2],
 }
 
 impl InertIdleSpin {
@@ -56,13 +57,35 @@ impl InertIdleSpin {
             return None;
         };
         let word = |vaddr: u32| {
-            let physical = ctx.translate_instruction_address_diagnostic_v1(vaddr).ok()?;
-            mem.physical_rdram_word(physical.get())
+            let physical = ctx
+                .translate_instruction_address_diagnostic_v1(vaddr)
+                .ok()?;
+            Some((
+                physical.get(),
+                decode(mem.physical_rdram_word(physical.get())?),
+            ))
         };
         let pc = at.pc.get();
-        let branch = decode(word(pc)?);
-        let delay = decode(word(pc.wrapping_add(4))?);
-        (is_self_pause(&branch, pc) && delay == Instruction::Nop).then_some(Self { at })
+        let (first, branch) = word(pc)?;
+        let (second, delay) = word(pc.wrapping_add(4))?;
+        (is_self_pause(&branch, pc) && delay == Instruction::Nop).then_some(Self {
+            at,
+            physical: [first, second],
+        })
+    }
+
+    /// A repeated pair may skip fetching only when each repetition would
+    /// charge the same cost and leave both tags unchanged.
+    pub fn repeated_fetch_stalls(self) -> Option<u32> {
+        use crate::cpi::{
+            fetch_is_uncached, lines_resident, ICacheLine, UNCACHED_FETCH_EXTRA_CYCLES,
+        };
+        let pc = self.at.pc.get();
+        match (fetch_is_uncached(pc), fetch_is_uncached(pc.wrapping_add(4))) {
+            (true, true) => Some(IDLE_SPIN_ITERATION_INSTRUCTIONS * UNCACHED_FETCH_EXTRA_CYCLES),
+            (false, false) => lines_resident(&self.physical.map(ICacheLine::new)).then_some(0),
+            _ => None,
+        }
     }
 
     pub fn at(self) -> ExecutionKey {
@@ -200,6 +223,27 @@ mod tests {
         let key = ExecutionKey::new(BankId::new(1), GuestPc::new(PC));
         InertIdleSpin::classify(exit(key), &RecompContext::new(), &mem)
             .is_some_and(|spin| spin.at() == key)
+    }
+
+    #[test]
+    fn a_cached_spin_needs_both_lines_resident_without_refilling_them() {
+        use crate::cpi::{block_fetch_cost, icache_tags, reset_icache};
+        let mut storage = vec![0u8; 0x1000];
+        let mut mem = Rdram::new(&mut storage);
+        let pc = PC + 28;
+        mem.store_w(0xffff_ffff_0000_0000 | u64::from(pc), B_SELF);
+        let key = ExecutionKey::new(BankId::new(1), GuestPc::new(pc));
+        let spin =
+            InertIdleSpin::classify(BlockExit::Yield(key), &RecompContext::new(), &mem).unwrap();
+        for offset in [0, 4] {
+            reset_icache();
+            block_fetch_cost(pc + offset, 0x41c + offset, 1);
+            let before = icache_tags();
+            assert_eq!(spin.repeated_fetch_stalls(), None);
+            assert_eq!(icache_tags(), before);
+            block_fetch_cost(pc, 0x41c, 2);
+            assert_eq!(spin.repeated_fetch_stalls(), Some(0));
+        }
     }
 
     #[test]

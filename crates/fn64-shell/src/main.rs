@@ -2257,12 +2257,7 @@ mod game {
                 let ports = fn64_runtime::ControllerPortSet::from_ports([
                     fn64_runtime::ControllerPort::PORT_1,
                 ]);
-                let stamp = fn64_boot_harness::field_replay::TimingStamp::for_clock(
-                    &file,
-                    *simulation_digest(ports).as_bytes(),
-                    lane.clock(fn64_runtime::TimingRevision::PLAY),
-                )
-                .expect("computed file digest");
+                let stamp = lane.replay_stamp(&file, *simulation_digest(ports).as_bytes());
                 (file, stamp)
             });
             let netplay = knobs.netplay.map(|config| {

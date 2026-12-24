@@ -74,7 +74,7 @@ impl Guest {
         entry: u32,
         t0: u64,
         budget: u32,
-        extra_bank: Option<BankId>,
+        extra_bank: Option<(BankId, GuestPc, Vec<u32>, fn64_cpu_runtime::GeneratedBankFn)>,
     ) -> Self {
         with_executor(|executor| *executor = fn64_runtime::Executor::new());
         with_host(|host| *host = crate::HostState::default());
@@ -88,15 +88,20 @@ impl Guest {
             guest.put(pc, word);
         }
         let mut program = BlockProgram::new();
-        for (bank, pc) in std::iter::once((STUB_BANK, STUB_PC))
-            .chain(extra_bank.map(|b| (b, GuestPc::new(0x8000_7000))))
+        for (bank, pc, words, run) in std::iter::once((
+            STUB_BANK,
+            STUB_PC,
+            vec![0],
+            stub_runner as fn64_cpu_runtime::GeneratedBankFn,
+        ))
+        .chain(extra_bank)
         {
             program
                 .register(
-                    CodeBank::new(bank, pc, vec![0]).unwrap(),
+                    CodeBank::new(bank, pc, words).unwrap(),
                     GeneratedBankRunner::new_with_artifact_identity(
                         bank,
-                        stub_runner,
+                        run,
                         ProgramArtifactIdentity::new([0x33; 32]),
                     ),
                 )
@@ -469,7 +474,7 @@ fn a_reserved_bank_invents_no_increment() {
         LOOP_PC - 4,
         0,
         4096,
-        Some(pair_bank),
+        Some((pair_bank, INSTALL_PC, vec![0], stub_runner)),
     );
     let (last, message) = run_to_trap(&guest);
     assert!(message.contains("reserved_static=true"), "{message}");
@@ -595,5 +600,82 @@ fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
         // Known block-clock counterexample. Two cycles precede this
         // instruction in either case, so the issue clock must read one.
         assert_eq!(end.cpu.gprs[T0], if budget == 2 { 1 } else { 0 });
+    }
+}
+
+#[test]
+fn clock_oracle_uncached_inert_spin_charges_each_repeated_fetch() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    let run = |revision, budget| {
+        let guest = Guest::boot(&pair(LOOP_PC, 0), LOOP_PC | UNCACHED, 0, budget);
+        super::super::execution::select_clock(revision);
+        let steps = guest.trace_until(321);
+        assert_eq!(steps.last().unwrap().at, 321);
+        steps
+    };
+    // One synthetic stub instruction, then four pairs at 40 cycles per word.
+    let single = run(Issue, SINGLY);
+    assert_eq!(single.last().unwrap().cpu.cop0_random_phase, 8);
+    let legacy = run(Block, 321);
+    assert_eq!(legacy.len(), 1);
+    // After the first real pair, legacy spends the remaining 240 cycles
+    // on 120 more pairs. Random exposes the over-retirement.
+    assert_eq!(legacy[0].cpu.cop0_random_phase, 242 % 32);
+    let batched = run(Issue, 400);
+    assert_eq!(batched.len(), 1);
+    assert_eq!(batched[0].cpu.cop0_random_phase, 8);
+    assert_eq!(batched[0], *single.last().unwrap());
+}
+
+#[test]
+fn clock_oracle_requested_store_boundary_suspends_before_count() {
+    use fn64_clock_fixtures as code;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    const PC: u32 = 0x8000_2000;
+    fn executable(event: GuestWriteEvent) -> GuestWriteBoundary {
+        assert_eq!(event.range(), (0x2000, 4));
+        GuestWriteBoundary::ExecutableChanged
+    }
+    let words = code::STORE
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| (PC + 4 * i as u32, w))
+        .collect::<Vec<_>>();
+    for revision in [Block, Issue] {
+        for runner in [
+            None,
+            Some(code::store as fn64_cpu_runtime::GeneratedBankFn),
+            Some(code::store_fixed),
+        ] {
+            for boundary in [false, true] {
+                let guest = Guest::boot_with_static(
+                    &words,
+                    PC,
+                    u64::from(PC),
+                    4,
+                    runner.map(|run| (INSTALL_BANK, GuestPc::new(PC), code::STORE.to_vec(), run)),
+                );
+                super::super::execution::select_clock(revision);
+                warm_icache(&[GuestPc::new(PC)]);
+                // The completed store replaces itself. Request a boundary
+                // on its executable page without changing the allowance.
+                let old = fn64_cpu_runtime::set_guest_write_boundary_observer(
+                    boundary.then_some(executable),
+                );
+                let first = guest.step();
+                fn64_cpu_runtime::set_guest_write_boundary_observer(old);
+                assert_eq!(first.at, if boundary { 2 } else { 4 });
+                assert_eq!(first.cpu.gprs[9], 0);
+                let end = if boundary { guest.step() } else { first };
+                assert_eq!(end.cpu.gprs[9], u64::from(boundary));
+                assert_eq!(end.at, if boundary { 6 } else { 4 });
+                assert_eq!(
+                    copy_dynamic_mapped_execution_telemetry_v1()
+                        .aggregates
+                        .is_empty(),
+                    runner.is_some()
+                );
+            }
+        }
     }
 }

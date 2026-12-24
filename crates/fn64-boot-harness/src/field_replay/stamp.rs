@@ -31,15 +31,7 @@ pub struct TimingStamp {
 }
 
 impl TimingStamp {
-    pub fn current(file_sha256: &str, policy_digest: [u8; 32]) -> io::Result<Self> {
-        Self::for_clock(
-            file_sha256,
-            policy_digest,
-            ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY),
-        )
-    }
-
-    pub fn for_clock(
+    pub fn current(
         file_sha256: &str,
         policy_digest: [u8; 32],
         clock: ReplayClock,

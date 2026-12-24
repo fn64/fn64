@@ -3793,6 +3793,12 @@ exact event instead (`Executor::idle_spin_horizon`,
 `recompilation.cpp:489-496` for the idle boundary; the stopping rule is this
 scheduler's own contract.
 
+Under the experimental issue clock (#1096), each repeated inert pair in
+KSEG1 costs 80 cycles (two base cycles and two uncached fetches at 39 cycles
+each). A cached pair batches only when both translated lines are already
+resident. A pair crossing between cache policies runs singly. Play retains
+the block clock's two-cycle repetitions until the timing switch.
+
 The dynamic catalog runner also batches a self-branch whose delay slot is
 `ADDIU r,r,1` or `DADDIU r,r,1` (`r` not `$zero`), under the same stopping
 rule. The count is guest-visible, so the bytes alone are not enough: a longer

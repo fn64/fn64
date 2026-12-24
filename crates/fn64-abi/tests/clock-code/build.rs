@@ -74,6 +74,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut out = String::new();
     emit(&mut out, "slip", &slip());
+    // sw t0,0(t0) / mfc0 t1,Count / padding / guard pair
+    emit(
+        &mut out,
+        "store",
+        &[0xad08_0000, 0x4009_4800, 0, 0, 0, 0x1000_0001, 0],
+    );
     // Each Count destination survives to the end, including across arbitrary
     // checkpoints. The EPC write forces a dynamic turn end without a deadline.
     let mut probes = vec![0x4080_7000];
