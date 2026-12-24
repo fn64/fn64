@@ -64,9 +64,15 @@ def rows(run: dict) -> list[list[int]]:
     need(isinstance(trace, dict) and isinstance(trace.get("frame"), list) and isinstance(trace.get("holds"), list),
          "it has no trace")
     need(whole(run.get("vi_fields"), fields, fields) and len(trace["frame"]) == fields, "it did not reach its last field")
+    return pads_from_holds(trace["holds"], fields)
+
+
+def pads_from_holds(holds: list, fields: int) -> list[list[int]]:
+    """Expand verified-length replay input independently of the run schema."""
+    need(isinstance(holds, list), "missing pad holds")
     pads = [NEUTRAL] * fields
     free = 0
-    for hold in trace["holds"]:
+    for hold in holds:
         need(isinstance(hold, dict), "a hold is malformed")
         start, end, buttons, stick = (hold.get(k) for k in ("from", "to", "buttons", "stick"))
         need(whole(start, free, fields - 1) and whole(end, start + 1, sys.maxsize), "a hold is empty or out of order")

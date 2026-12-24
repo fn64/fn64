@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,9 @@ import field_scripts
 import script_from_flight as flight
 
 ROM = "a" * 64
-STAMP = dict(protocol=4, timing_revision="block", policy_digest="b"*64, raw_file_key=ROM[:12])
+WIRE = Path(__file__).resolve().parents[2]/"crates/fn64-runtime/src/multiplayer/wire.rs"
+PROTOCOL, = re.findall(r"^pub const SIMULATION_PROTOCOL_VERSION: u16 = ([0-9]+);$", WIRE.read_text(), re.M)
+STAMP = dict(protocol=int(PROTOCOL), timing_revision="block", policy_digest="b"*64, raw_file_key=ROM[:12])
 HEADER = dict(schema="fn64.play.v1", engine_revision="c"*40, engine="dynamic",
               rom_sha256=ROM, timing_stamp=STAMP, field_clock="stage-d", vi_edge_blanking=False,
               power_on=dict(save_type="SramBanked", accessory="rumble", save="blank"))

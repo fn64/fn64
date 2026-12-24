@@ -137,11 +137,16 @@ def binding(data, table):
 
 def compare(data, table, run):
     stage_d.known_run(run, "replay")
+    compare_fields(data, table, run, data.header["timing_stamp"])
+
+
+def compare_fields(data, table, run, expected_stamp):
     n = len(data.pads)
     need(run.get("field_script") == binding(data, table) and run.get("target_fields") == run.get("vi_fields") == n
          and all(run.get(k) is None for k in ("crash","mute_from","stopped_by","stopped_at_divergence","harness_failure"))
          and run.get("timed_out") is False, "replay did not finish the same script")
-    for key in ("rom_sha256", "timing_stamp", "power_on"):
+    need(run.get("timing_stamp") == expected_stamp, "replay started differently")
+    for key in ("rom_sha256", "power_on"):
         need(run.get(key) == data.header[key], "replay started differently")
     trace = run["trace"]
     need(isinstance(trace, dict) and all(isinstance(trace.get(k), list) and len(trace[k]) == n

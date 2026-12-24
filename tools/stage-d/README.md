@@ -677,7 +677,7 @@ picture, poll count, boundary, simulated time and RAM digest. Only a match
 produces a `matched` receipt bound to the raw trace, probe and table. A
 comparison refusal records `unmatched` with the reason. To
 reconstruct pictures use the same probe's `--snap-every-s` and `--ffmpeg`.
-Do not re-stamp a recording after an engine change. A visually reviewed
+Never edit a recording's timing stamp. A visually reviewed
 route through menus may inform a new screen-based recipe. Such a route is
 menu-only and supplies no exact replay evidence.
 
@@ -686,6 +686,30 @@ The ignored `synthetic::desktop_pump_matches_the_script_probe` test needs
 shell test executable. It runs the desktop pump without a window or audio
 output, simulates a controller disconnect and reconnect, converts the trace
 and checks two replays.
+
+### Carrying a protocol 4 recording to protocol 5
+
+Use a trusted protocol 5 Stage D binary built with `play-checks`. Pass the
+original complete recording, its local input file and a new private path.
+
+```sh
+python3 tools/stage-d/replay_protocol.py "$RAW" --rom "$ROM_FILE" --probe "$PROBE" --out "$NEW_RAW"
+```
+
+The tool runs two full replays. First it supplies the original table and
+stamp to a fresh `--diag-unchecked-stamp` process. This diagnostic has no
+score. Its measured stamp must match the source except for protocol 4
+advancing to 5. Every held pad, read count, native picture hash, VI boundary,
+simulated time and RAM hash must agree, including the final state. Each read
+in the source must equal the pad held for that pump. A truncated prefix
+cannot qualify.
+
+The same binary then checks a new table with ordinary stamp enforcement.
+Only two matches publish a new `fn64.play.v1` file. The header carries the
+new engine revision and measured stamp, `source_recording_sha256` for the
+original bytes and `replay_probe_sha256` for the binary. Pump rows are
+unchanged. The footer omits the original session's host timing. The source
+and any existing destination stay untouched.
 
 ## Paired replays (`paired.py`)
 
