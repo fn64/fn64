@@ -456,7 +456,9 @@ The protocol number shared
 with recording tools lives in `fn64-runtime` and is re-exported by
 `fn64-net`. Adding a compatibility check leaves the number as it is. A change
 to play timing or to a guest-visible result requires a protocol bump and fresh
-scripts. Protocol 5 changed what `DIV` by zero returns (#1139).
+scripts. Protocol 5 changed what `DIV` by zero returns (#1139). Protocol 6
+changed what the RDP does with a command list that ends inside a command or is
+released from FREEZE (#1026).
 
 ### Bridge
 

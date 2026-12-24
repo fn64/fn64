@@ -247,7 +247,7 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
     {"schema": "fn64.field-scripts.v2", "scripts": {
       "<sha256 of the normalized ROM>": {
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
-        "timing_stamp": {"protocol": 5, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
+        "timing_stamp": {"protocol": 6, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
         "start": {"save_type": "neutral", "save": "blank", "accessory": "none"}
     }}}
 
@@ -687,9 +687,9 @@ shell test executable. It runs the desktop pump without a window or audio
 output, simulates a controller disconnect and reconnect, converts the trace
 and checks two replays.
 
-### Carrying a protocol 4 recording to protocol 5
+### Carrying a recording to a newer protocol
 
-Use a trusted protocol 5 Stage D binary built with `play-checks`. Pass the
+Use a trusted Stage D binary built from this checkout with `play-checks`. Pass the
 original complete recording, its local input file and a new private path.
 
 ```sh
@@ -698,11 +698,11 @@ python3 tools/stage-d/replay_protocol.py "$RAW" --rom "$ROM_FILE" --probe "$PROB
 
 The tool runs two full replays. First it supplies the original table and
 stamp to a fresh `--diag-unchecked-stamp` process. This diagnostic has no
-score. Its measured stamp must match the source except for protocol 4
-advancing to 5. Every held pad, read count, native picture hash, VI boundary,
-simulated time and RAM hash must agree, including the final state. Each read
-in the source must equal the pad held for that pump. A truncated prefix
-cannot qualify.
+score. Its measured stamp must match the source except for the protocol,
+which must be this checkout's. The source must come from an earlier one.
+Every held pad, read count, native picture hash, VI boundary, simulated time
+and RAM hash must agree, including the final state. Each read in the source
+must equal the pad held for that pump. A truncated prefix cannot qualify.
 
 The same binary then checks a new table with ordinary stamp enforcement.
 Only two matches publish a new `fn64.play.v1` file. The header carries the
