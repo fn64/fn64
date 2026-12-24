@@ -86,6 +86,16 @@ impl ProfilePaths {
         std::fs::create_dir_all(&self.saves_dir)
     }
 
+    /// Whether a game that starts now may use the saves folder, which it creates
+    /// only if it was started by hand: see [`Self::create_saves_dir`].
+    pub fn has_saves_dir(&self, knobs: &crate::cli::Knobs) -> std::io::Result<()> {
+        if knobs.players_game && !self.saves_dir.is_dir() {
+            let missing = std::io::ErrorKind::NotFound;
+            return Err(std::io::Error::new(missing, "the saves folder is missing"));
+        }
+        Ok(())
+    }
+
     /// The saves folder for a game that starts now. A game the app starts has
     /// its profile already, see [`Self::create_saves_dir`]. One started by hand
     /// may be the first. `keeps_nothing`: a capture or a flight replay.

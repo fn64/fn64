@@ -42,18 +42,30 @@ use crate::profile_paths::ProfilePaths;
 use crate::rom_shelf::ShelfRom;
 use crate::room_games::{KnownGames, ShellGames};
 use crate::room_ui::{RoomScreen, room_command};
+use crate::save_file::save_path_for_sha;
+use crate::save_lock::{in_use, IN_USE};
 
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(32);
 
 /// Check that `path` holds a ROM this build can boot, and return the absolute
-/// path to relaunch with.
-pub fn vet_rom(path: &Path) -> Result<PathBuf, String> {
+/// path to relaunch with and the game's SHA-256.
+pub fn vet_rom(path: &Path) -> Result<(PathBuf, String), String> {
     let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
     let image = fn64_rom_intake::ingest_rom_file(path).map_err(|error| describe(&error))?;
     fn64_session::PreparedRom::discover(&image.bytes, Default::default())
         .map_err(|error| describe(&error))?;
-    std::path::absolute(path).map_err(|error| describe(&error))
+    let path = std::path::absolute(path).map_err(|error| describe(&error))?;
+    Ok((path, image.sha256))
+}
+
+/// The ROM to start, unless another window plays it.
+fn free_to_play(game: (PathBuf, String), saves: &Path) -> Result<PathBuf, String> {
+    let (rom, sha256) = game;
+    if in_use(&save_path_for_sha(saves, &sha256)) {
+        return Err(IN_USE.to_owned());
+    }
+    Ok(rom)
 }
 
 enum Outcome {
@@ -175,14 +187,15 @@ impl RomDropApp {
         self.error = None;
         self.status = None;
         self.vetting = Some(format!("Checking {}…", path.display()));
-        let proxy = self.proxy.clone();
+        let (proxy, saves) = (self.proxy.clone(), self.paths.saves_dir().to_owned());
         let spawned = std::thread::Builder::new()
             .name("fn64-rom-vet".into())
             .spawn(move || {
                 // Discovery must not strand the window in "Checking…" if an
                 // unusual image trips one of its invariants.
                 let result = std::panic::catch_unwind(|| vet_rom(&path))
-                    .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())));
+                    .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())))
+                    .and_then(|game| free_to_play(game, &saves));
                 // A closed loop has nobody left to tell.
                 let _ = proxy.send_event(Wake::Vetted(result));
             });
@@ -352,7 +365,7 @@ impl RomDropApp {
         self.spawn("fn64-rom-identify", move || {
             let game = std::panic::catch_unwind(|| vet_rom(&rom))
                 .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", rom.display())))
-                .and_then(|rom| {
+                .and_then(|(rom, _)| {
                     crate::room_games::identify(&rom, &title, &known)
                         .map_err(|error| format!("{}: {error}", rom.display()))
                 });
@@ -862,6 +875,20 @@ mod tests {
         let rom = || PathBuf::from("game.z64");
         assert!(matches!(vetted(rom(), false), Ok(Outcome::Boot(path)) if path == rom()));
         assert_eq!(vetted(rom(), true).err(), Some(LEAVE_THE_ROOM));
+    }
+
+    #[test]
+    fn a_game_that_another_window_plays_does_not_start_from_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        let [played, another] = ["a", "b"].map(|digit| digit.repeat(64));
+        let start = |game: &String| free_to_play(("game.z64".into(), game.clone()), &saves);
+        assert_eq!(start(&played), Ok("game.z64".into()));
+        assert!(!saves.exists(), "asking makes no folder");
+        let save = save_path_for_sha(&saves, &played);
+        let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
+        assert_eq!(start(&played), Err(IN_USE.to_owned()));
+        assert_eq!(start(&another), Ok("game.z64".into()));
     }
 
     #[test]

@@ -20,7 +20,9 @@ use fn64_cpu_runtime::{BankId, BlockExit, BlockRun, CodeBank, GuestPc, ProgramAr
 use fn64_runtime::{InMemorySaveStorage, SaveStorage, SaveType};
 use fn64_session::{DiscoverOptions, GeneratedProgram, PreparedRom, SessionError};
 use sha2::Digest as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -195,11 +197,16 @@ impl Game {
     }
 
     fn play_in(self, dir: &tempfile::TempDir, scene: &str) -> std::process::Output {
+        let _forks = crate::hold_test_forks();
+        self.command(dir, scene).output().unwrap()
+    }
+
+    fn command(self, dir: &tempfile::TempDir, scene: &str) -> Command {
         std::fs::write(dir.path().join("game.z64"), self.rom()).unwrap();
         let chip = self.saves.unwrap_or("sram");
         std::fs::write(dir.path().join("save-type"), chip).unwrap();
-        let _forks = crate::hold_test_forks();
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--exact",
                 "game::test_game::child",
@@ -207,9 +214,42 @@ impl Game {
                 "--nocapture",
             ])
             .env(SCENE, scene)
-            .env(FOLDER, dir.path())
-            .output()
-            .unwrap()
+            .env(FOLDER, dir.path());
+        child
+    }
+
+    /// Another window that plays until it is killed, or told to restart. It has
+    /// saved already.
+    fn open_window(self, dir: &tempfile::TempDir) -> Window {
+        let _forks = crate::hold_test_forks();
+        let mut command = self.command(dir, "play until told");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let mut said = BufReader::new(process.stdout.take().unwrap());
+        let mut line = String::new();
+        while line != "SAVED\n" {
+            line.clear();
+            assert_ne!(said.read_line(&mut line).unwrap(), 0, "the game ended");
+        }
+        Window { process, said }
+    }
+}
+
+struct Window {
+    process: Child,
+    said: BufReader<ChildStdout>,
+}
+
+impl Window {
+    fn is_open(&mut self) -> bool {
+        self.process.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -240,7 +280,7 @@ fn child() {
         return;
     };
     let dir = std::path::PathBuf::from(std::env::var_os(FOLDER).unwrap());
-    let knobs = knobs(&dir);
+    let mut knobs = knobs(&dir);
     match scene.as_str() {
         "trial" => trial::play(&knobs, 20),
         "native trial" => {
@@ -259,6 +299,19 @@ fn child() {
         "play, locked folder" => play_with_a_locked_folder(knobs),
         #[cfg(unix)]
         "leave, full disk" => leave_a_full_disk(knobs),
+        "play until told" => play_until_told(knobs),
+        "leave, native" => {
+            let game = dir.join("build");
+            std::fs::create_dir_all(&game).unwrap();
+            let marker = game.join(format!("starting-build-{}", std::process::id()));
+            std::fs::write(marker, "").unwrap();
+            assert!(native_start::begin(&game));
+            leave(knobs, Disk::Works);
+        }
+        "leave, picked in the app" => {
+            knobs.players_game = true;
+            leave(knobs, Disk::Works);
+        }
         "leave, no window" => leave_unseen(knobs),
         "leave, covered window" => leave_a_covered_window(knobs),
         other => panic!("no scene {other}"),
@@ -536,6 +589,19 @@ fn leave(knobs: Knobs, disk: Disk) {
     println!("LEFT AFTER {answers}");
 }
 
+/// Restarts as the drawer does when the test says so, and then leaves.
+fn play_until_told(knobs: Knobs) {
+    let (session, events, board) = saved_game(knobs, Disk::Works);
+    println!("\nSAVED");
+    std::io::stdin().read_exact(&mut [0]).unwrap();
+    ask_to_leave(&session, Read::all_of(&board));
+    assert_eq!(answer(&events), SessionEvent::Exited);
+    assert!(session.join().is_ok());
+    println!("RESTARTS");
+    std::env::set_var(SCENE, "leave");
+    panic!("{}", crate::relaunch::relaunch_process(None));
+}
+
 /// Nothing ever shows what the game answers.
 fn leave_unseen(knobs: Knobs) {
     let (session, events, _) = saved_game(knobs, Disk::Works);
@@ -697,7 +763,84 @@ fn a_warning_has_to_be_up_for_long_enough_since_the_window_was_covered() {
     assert!(said.contains("LEFT ONCE READ"), "{output:?}");
 }
 
-/// The folder can be read, so the game starts with a save that has a file.
+const IN_USE: &str = "This game is already open in another window";
+
+#[test]
+fn a_game_whose_save_another_window_has_does_not_start() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let mut window = game.open_window(&dir);
+    let refused = |dir: &tempfile::TempDir| {
+        let output = game.play_in(dir, "leave, native");
+        let (said, why) = (output.stdout, String::from_utf8_lossy(&output.stderr));
+        let said = String::from_utf8_lossy(&said);
+        assert!(!said.contains("LEFT"), "two windows play: {said}");
+        assert!(why.contains(IN_USE), "{why}");
+        assert_eq!(output.status.code(), Some(1));
+        let build = std::fs::read_dir(dir.path().join("build")).unwrap();
+        assert_eq!(build.count(), 0, "it reads as a crash of the native game");
+    };
+    refused(&dir);
+    #[cfg(unix)]
+    for link_the_folder in [true, false] {
+        // Another profile, whose save is the same file.
+        let other = tempfile::tempdir().unwrap();
+        let [real, link] = [&dir, &other].map(|dir| game.save_file(dir));
+        let [real, link] = match link_the_folder {
+            true => [&real, &link].map(|file| file.parent().unwrap().to_owned()),
+            false => [real, link],
+        };
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(real, link).unwrap();
+        refused(&other);
+    }
+    assert!(window.is_open());
+
+    // Another profile with a save of its own.
+    let output = game.play_in(&tempfile::tempdir().unwrap(), "leave");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("LEFT AFTER 1\n"), "{output:?}");
+}
+
+#[test]
+fn a_killed_window_leaves_the_save_to_the_next_one() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let mut window = game.open_window(&dir);
+    window.process.kill().unwrap();
+    window.process.wait().unwrap();
+    let output = game.play_in(&dir, "leave");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("LEFT AFTER 1\n"), "{output:?}");
+}
+
+#[test]
+fn a_game_that_restarts_gets_its_save_again() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let mut window = game.open_window(&dir);
+    window
+        .process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"!")
+        .unwrap();
+    let mut said = String::new();
+    window.said.read_to_string(&mut said).unwrap();
+    assert!(said.contains("RESTARTS\n"), "{said}");
+    assert!(said.contains("LEFT AFTER 1\n"), "{said}");
+}
+
+/// It is on a disk that went away.
+#[test]
+fn a_game_picked_in_the_app_does_not_make_a_new_saves_folder() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let output = game.play_in(&dir, "leave, picked in the app");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("LEFT AFTER 2\n"), "{output:?}");
+    assert!(!game.save_file(&dir).parent().unwrap().exists());
+}
+
+/// Without a lock file the save cannot be locked, and the game plays with one in
+/// memory. With one, only creating the save fails.
 #[cfg(unix)]
 #[test]
 fn a_first_save_whose_file_cannot_be_created_keeps_the_player() {
@@ -707,18 +850,26 @@ fn a_first_save_whose_file_cannot_be_created_keeps_the_player() {
         ("sram", "play, locked folder", "WARNED WHILE PLAYING\n"),
         ("sram", "leave, locked folder", "LEFT AFTER 2\n"),
     ] {
-        let (dir, game) = (tempfile::tempdir().unwrap(), saving(chip));
-        let file = game.save_file(&dir);
-        let folder = file.parent().unwrap();
-        std::fs::create_dir_all(folder).unwrap();
-        let allow =
-            |mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
-        allow(0o500);
-        let output = game.play_in(&dir, scene);
-        allow(0o700);
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(said.contains(end), "{chip}, {scene}: {output:?}");
-        assert!(!file.exists());
+        for lockable in [true, false] {
+            let (dir, game) = (tempfile::tempdir().unwrap(), saving(chip));
+            let file = game.save_file(&dir);
+            let folder = file.parent().unwrap();
+            std::fs::create_dir_all(folder).unwrap();
+            if lockable {
+                std::fs::write(file.with_extension("sav.lock"), "").unwrap();
+            }
+            let allow = |mode| {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o500);
+            let output = game.play_in(&dir, scene);
+            allow(0o700);
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains(end), "{chip}, {scene}: {output:?}");
+            let has_a_file = said.contains("[fn64-shell] save file (");
+            assert_eq!(has_a_file, lockable, "{output:?}");
+            assert!(!file.exists());
+        }
     }
 }
 

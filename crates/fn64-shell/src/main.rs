@@ -179,6 +179,8 @@ mod netplay;
 mod leave;
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod cartridge_file;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+mod save_lock;
 /// Native code for one ROM, linked in by a generated driver.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_program;
@@ -823,6 +825,7 @@ mod game {
     use crate::input_map::{InputConfig, PadState};
     use crate::netplay::{AdvanceDisposition, NetplayError, NetplaySession, NetplayStatus, SoakStatus};
     use crate::pump_census::CallbackPhase;
+    use crate::save_lock::{SaveLock, SaveLockError};
     #[cfg(fn64_game_linked)]
     use crate::timing::subfield_device_deadline;
     use crate::timing::{
@@ -849,23 +852,50 @@ mod game {
     // config file, and the variable, and whose failure message names all
     // three.
 
-    /// Cartridge save for a ROM supplied at runtime. Its device is a guess
-    /// unless `fn64.toml` names one, so see [`CartridgeFile`]. `None` if
-    /// the save file cannot be used.
-    ///
-    /// [`CartridgeFile`]: crate::cartridge_file::CartridgeFile
-    #[cfg(not(fn64_game_linked))]
-    fn save_storage_for_rom(
-        saves_dir: &std::path::Path,
+    /// The right to write this game's save, or `None` if there is no way to lock
+    /// it. Ends the process if another window has it.
+    fn lock_save(
+        paths: &crate::profile_paths::ProfilePaths,
+        knobs: &crate::cli::Knobs,
         rom_sha256: &str,
-        _rom_path: &std::path::Path,
-        save_chip: fn64_boot_harness::CartridgeSaveChip,
+    ) -> Option<SaveLock> {
+        let path = crate::save_file::save_path_for_sha(paths.saves_dir(), rom_sha256);
+        let lock = paths
+            .has_saves_dir(knobs)
+            .map_err(Into::into)
+            .and_then(|()| SaveLock::acquire(&path));
+        match lock {
+            Ok(lock) => Some(lock),
+            Err(error @ SaveLockError::InUse) => {
+                eprintln!("[fn64-shell] {error}");
+                std::process::exit(1);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[fn64-shell] WARNING: {}: {error} -- falling back to an IN-MEMORY save \
+                     store (progress will NOT persist across exit)",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// The save file that `lock` is for. `None` if it cannot be used.
+    fn save_storage_for_rom(
+        lock: &SaveLock,
+        save_type: fn64_runtime::SaveType,
     ) -> Option<crate::cartridge_file::CartridgeFile> {
-        let save_type = save_chip
-            .save_type()
-            .expect("save_storage_for_rom requires a chip with backing storage");
-        let path = crate::save_file::save_path_for_sha(saves_dir, rom_sha256);
-        match crate::cartridge_file::CartridgeFile::open(&path, save_type) {
+        let path = lock.save();
+        let open = || {
+            // A linked game declares its device, so a shorter file is filled up.
+            #[cfg(fn64_game_linked)]
+            if path.exists() {
+                fn64_runtime::FileSaveStorage::open_for_device(path, save_type)?;
+            }
+            crate::cartridge_file::CartridgeFile::open(path, save_type)
+        };
+        match open() {
             Ok(storage) => {
                 println!("[fn64-shell] save file ({save_type:?}): {}", path.display());
                 Some(storage)
@@ -881,71 +911,27 @@ mod game {
         }
     }
 
-    /// Open the real, file-backed SHA-keyed save store (`<saves_dir>/<sha256>.sav`),
-    /// running one-time auto-migration from legacy `<saves_dir>/<stem>.sav` when
-    /// the title declares 32 KiB banked SRAM. `None` on I/O error.
+    /// One-time migration of `<saves_dir>/<stem>.sav` to the SHA-keyed file, if
+    /// the title declares 32 KiB banked SRAM.
     #[cfg(fn64_game_linked)]
-    fn save_storage_for_rom(
+    fn migrate_legacy_save(
         saves_dir: &std::path::Path,
         rom_sha256: &str,
         rom_path: &std::path::Path,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) -> Option<crate::cartridge_file::CartridgeFile> {
-        let save_type = save_chip
-            .save_type()
-            .expect("save_storage_for_rom requires a chip with backing storage");
-        let save_path = match crate::save_file::prepare_save_path(
-            saves_dir,
-            rom_sha256,
-            Some(rom_path),
-            save_chip,
-        ) {
-            Ok(crate::save_file::SavePathOutcome::Migrated { from, to }) => {
-                println!(
-                    "[fn64-shell] migrated legacy save {} -> {}",
-                    from.display(),
-                    to.display()
-                );
-                to
-            }
-            Ok(outcome) => outcome.path().to_path_buf(),
-            Err(e) => {
-                let fallback = crate::save_file::save_path_for_sha(saves_dir, rom_sha256);
-                eprintln!(
-                    "[fn64-shell] WARNING: save migration check for {} failed ({e}) -- \
-                     attempting direct open",
-                    fallback.display()
-                );
-                fallback
-            }
-        };
-        let open_result = save_path
-            .parent()
-            .map(std::fs::create_dir_all)
-            .unwrap_or(Ok(()))
-            // Fills up a shorter file. `CartridgeFile` makes one that is missing.
-            .and_then(|()| {
-                if save_path.exists() {
-                    fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type)?;
-                }
-                crate::cartridge_file::CartridgeFile::open(&save_path, save_type)
-            });
-        match open_result {
-            Ok(storage) => {
-                println!(
-                    "[fn64-shell] save file ({save_type:?}): {}",
-                    save_path.display()
-                );
-                Some(storage)
-            }
-            Err(e) => {
-                eprintln!(
-                    "[fn64-shell] WARNING: could not open save file {} ({e}) -- falling back to \
-                     an IN-MEMORY save store (progress will NOT persist across exit)",
-                    save_path.display()
-                );
-                None
-            }
+    ) {
+        use crate::save_file::{prepare_save_path, SavePathOutcome};
+        match prepare_save_path(saves_dir, rom_sha256, Some(rom_path), save_chip) {
+            Ok(SavePathOutcome::Migrated { from, to }) => println!(
+                "[fn64-shell] migrated legacy save {} -> {}",
+                from.display(),
+                to.display()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "[fn64-shell] WARNING: save migration check for {rom_sha256} failed ({error}) -- \
+                 attempting direct open"
+            ),
         }
     }
 
@@ -1000,6 +986,8 @@ mod game {
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush: crate::controller_pak::FlushWatch,
         cartridge_flush: crate::save_file::CartridgeWatch,
+        /// Held until the process ends: see [`BootedShell`].
+        _save_lock: Option<SaveLock>,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
@@ -1619,6 +1607,7 @@ mod game {
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
             let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
             let mut volatile_save = None;
+            let mut save_lock = None;
             if offline_flight.is_none() {
                 match save_chip.save_type() {
                     None => {
@@ -1633,12 +1622,15 @@ mod game {
                         );
                     }
                     Some(save_type) => {
-                        let file = save_storage_for_rom(
-                            profile_paths.saves_dir(),
-                            identity.id(),
-                            &rom_path,
-                            save_chip,
-                        );
+                        save_lock = lock_save(&profile_paths, knobs, identity.id());
+                        #[cfg(fn64_game_linked)]
+                        if save_lock.is_some() {
+                            let saves_dir = profile_paths.saves_dir();
+                            migrate_legacy_save(saves_dir, identity.id(), &rom_path, save_chip);
+                        }
+                        let file = save_lock
+                            .as_ref()
+                            .and_then(|lock| save_storage_for_rom(lock, save_type));
                         let storage: Box<dyn fn64_runtime::SaveStorage> = match file {
                             Some(file) => {
                                 cartridge_flush.has_file(file.behind());
@@ -2101,14 +2093,13 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             let states_lock = if knobs.netplay.is_some() {
                 Err("Save states are disabled during netplay.".to_owned())
-            } else if knobs.players_game && !saves_dir.is_dir() {
-                let missing = std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "the saves folder is missing",
-                );
-                Err(crate::save_states::locked_out(&missing.into()))
             } else {
-                fn64_session::save_states::StatesLock::acquire(&profile_paths.states_dir())
+                profile_paths
+                    .has_saves_dir(knobs)
+                    .map_err(Into::into)
+                    .and_then(|()| {
+                        fn64_session::save_states::StatesLock::acquire(&profile_paths.states_dir())
+                    })
                     .map_err(|error| crate::save_states::locked_out(&error))
             };
 
@@ -2434,6 +2425,7 @@ mod game {
                     .unwrap_or_default(),
                 controller_pak_flush: Default::default(),
                 cartridge_flush,
+                _save_lock: save_lock,
                 #[cfg(fn64_game_linked)]
                 rdram: GuestRdram::shell_owned(rdram),
                 #[cfg(not(fn64_game_linked))]

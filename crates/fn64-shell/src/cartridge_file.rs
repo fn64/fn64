@@ -6,6 +6,9 @@
 //! flush stores it. So a full disk or a locked folder costs the player nothing
 //! while the game runs, and the flush before the game ends says whether
 //! anything would be lost: see [`crate::save_file::CartridgeWatch`].
+//!
+//! [`crate::save_lock`] keeps other windows of fn64 out. Against another program
+//! that changes the save during play, `expected` is only a best effort.
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -54,12 +57,13 @@ struct SaveFile {
 /// Where a save at `path` really is, or would be made. Only its own folder is
 /// created. A link to a folder that is not there is an error: the disk that
 /// holds the player's save may not be connected.
-fn destination(path: &Path) -> io::Result<PathBuf> {
+pub fn destination(path: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(folder(path))?;
     follow(path)
 }
 
-fn follow(path: &Path) -> io::Result<PathBuf> {
+/// [`destination`], but nothing is created.
+pub fn follow(path: &Path) -> io::Result<PathBuf> {
     match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         found => return found,

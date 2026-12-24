@@ -17,6 +17,10 @@ use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
+#[cfg(not(fn64_game_linked))]
+use crate::save_file::save_path_for_sha;
+#[cfg(not(fn64_game_linked))]
+use crate::save_lock::{in_use, IN_USE};
 use crate::save_states::SaveStateBoard;
 use crate::video_config::RenderResolution;
 use fn64_ui::couch::{
@@ -114,6 +118,12 @@ struct NativeBuild {
 
 #[cfg(not(fn64_game_linked))]
 impl NativeBuild {
+    /// Whether another window plays that game. This one plays its own.
+    fn is_open_elsewhere(&self, rom_sha256: &str) -> bool {
+        in_use(&save_path_for_sha(self.paths.saves_dir(), rom_sha256))
+            && crate::aot_manager::rom_sha256(&self.rom).as_deref() != Ok(rom_sha256)
+    }
+
     /// Whether an automatic build could still help the next launch.
     fn is_unfinished(&self) -> bool {
         use crate::aot_manager::Phase;
@@ -492,7 +502,13 @@ impl WindowApp {
             return;
         }
         match crate::rom_drop::vet_rom(&path) {
-            Ok(path) => {
+            Ok((_, sha256))
+                if (self.native.as_ref()).is_some_and(|own| own.is_open_elsewhere(&sha256)) =>
+            {
+                self.couch_note(IN_USE);
+                self.request_redraw_if_visible();
+            }
+            Ok((path, _)) => {
                 println!("[fn64-shell] switching to dropped ROM {}", path.display());
                 self.restart("dropped-rom", Some(path));
             }
@@ -1926,6 +1942,29 @@ mod tests {
         let choice = native.choose(EngineMode::LocalNativeAot);
         assert!(matches!(choice, EngineChoice::Note(_)), "{choice:?}");
         assert!(matches!(native.builds.phase(&rom), Some(Phase::Failed(_))));
+    }
+
+    #[test]
+    fn a_dropped_game_is_open_elsewhere_unless_it_is_this_one() {
+        let bench = Bench::new("");
+        let [played, other] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+        let native = NativeBuild {
+            builds: bench.sharing_with_a_game(|| {}),
+            changed: Arc::new(AtomicBool::new(true)),
+            rom: played.clone(),
+            running: false,
+            in_match: false,
+            paths: crate::profile_paths::ProfilePaths::resolve(played.parent()),
+        };
+        let [played, other] =
+            [played, other].map(|rom| crate::aot_manager::rom_sha256(&rom).unwrap());
+        assert!(!native.is_open_elsewhere(&other), "nobody plays it");
+        let _locks = [&played, &other].map(|sha256| {
+            let save = super::save_path_for_sha(native.paths.saves_dir(), sha256);
+            crate::save_lock::SaveLock::acquire(&save).unwrap()
+        });
+        assert!(native.is_open_elsewhere(&other));
+        assert!(!native.is_open_elsewhere(&played), "its own lock");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use fn64_net::room::{
 use crate::cli::ConfigLocation;
 use crate::profile_paths::ProfilePaths;
 use crate::save_file::{legacy_save_path_for_rom, save_path_for_sha};
+use crate::save_lock::{in_use, IN_USE};
 
 /// Where the games this app has identified live, by normalized SHA-256.
 #[derive(Clone, Default)]
@@ -217,6 +218,10 @@ impl GameHost for ShellGames {
         let rom = self.known.get(&spec.plan.rom_sha256.0)?;
         // The host plays from its own profile, so its progress is kept.
         let match_dir = if spec.me == MemberId::HOST {
+            let save = save_file(&self.paths, &spec.plan.rom_sha256.0, SaveKind::Cartridge);
+            if in_use(&save) {
+                return Err(io::Error::other(IN_USE));
+            }
             None
         } else {
             Some(self.prepare_match_dir(spec)?)
@@ -386,6 +391,18 @@ mod tests {
         let cartridge = save_file(&paths, &[7; 32], SaveKind::Cartridge);
         std::fs::write(cartridge, [5; 100]).unwrap();
         assert!(games.boot_saves([7; 32]).is_err());
+    }
+
+    #[test]
+    fn the_host_starts_no_match_while_another_window_plays_the_game() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(home.path()));
+        let known = KnownGames::default();
+        known.insert([7; 32], home.path().join("game.z64"));
+        let save = save_file(&paths, &[7; 32], SaveKind::Cartridge);
+        let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
+        let refused = shell_games(paths, known).launch(&spec(0, vec![], [7; 32]));
+        assert_eq!(refused.unwrap_err().to_string(), IN_USE);
     }
 
     /// The command line a runner gets must resolve to its half of the match.
