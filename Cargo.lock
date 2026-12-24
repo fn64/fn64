@@ -1023,6 +1023,7 @@ version = "0.0.0"
 dependencies = [
  "corosensei",
  "fn64-audio",
+ "fn64-clock-fixtures",
  "fn64-cpu-runtime",
  "fn64-diag",
  "fn64-render",
@@ -1084,6 +1085,14 @@ dependencies = [
  "fn64-runtime",
  "sha2",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "fn64-clock-fixtures"
+version = "0.0.0"
+dependencies = [
+ "fn64-cpu-runtime",
+ "fn64-cpu-runtime-codegen",
 ]
 
 [[package]]

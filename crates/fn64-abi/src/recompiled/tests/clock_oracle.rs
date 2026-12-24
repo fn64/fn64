@@ -1,0 +1,337 @@
+//! #1096. An extra slice end with nothing due must change no guest-visible
+//! state. Compare issue observations at the same instruction, never by slice.
+use super::*;
+use fn64_clock_fixtures as code;
+use fn64_cpu_runtime::{cpi, take_mmio_stall_cycles, GeneratedBankFn};
+
+const PC: u32 = 0x8000_2000;
+const SIZE: usize = 0x10000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lane {
+    Dynamic,
+    Resident,
+    Fixed,
+}
+
+const LANES: [Lane; 3] = [Lane::Dynamic, Lane::Resident, Lane::Fixed];
+
+struct Machine {
+    lane: Lane,
+    live: CanonicalLiveBlockProgramV1,
+    cpu: RsContext,
+    ram: Vec<u8>,
+    index: u32,
+    cycles: u32,
+    start: u32,
+}
+
+impl Machine {
+    fn new(lane: Lane, words: &[u32], resident: GeneratedBankFn, fixed: GeneratedBankFn) -> Self {
+        with_host(|host| *host = crate::HostState::default());
+        with_executor(|e| {
+            *e = fn64_runtime::Executor::new();
+            e.restore_cp0_clock(0, 0x1000, false);
+        });
+        cpi::reset_icache();
+        take_mmio_stall_cycles();
+        let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC));
+        let program = if lane == Lane::Dynamic {
+            install_test_program(INSTALL_BANK, 0xd1)
+        } else {
+            let mut p = BlockProgram::new();
+            let runner = if lane == Lane::Resident {
+                resident
+            } else {
+                fixed
+            };
+            p.register(
+                CodeBank::new(INSTALL_BANK, entry.pc, words.to_vec()).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    INSTALL_BANK,
+                    runner,
+                    ProgramArtifactIdentity::new([0xd1; 32]),
+                ),
+            )
+            .unwrap();
+            CatalogBlockProgramV1::new(p, entry, InstructionBudget::new(128).unwrap()).unwrap()
+        };
+        let live = set_catalog_block_program(
+            CatalogResolverInstallV1::new(
+                program,
+                HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+                ProgramArtifactIdentity::new([0xd2; 32]),
+            ),
+            SIZE,
+        );
+        live.enable_dynamic_mapped_execution();
+        let mut ram = vec![0; SIZE];
+        for (i, &word) in words.iter().enumerate() {
+            put_physical_word(&mut ram, 0x2000 + 4 * i as u32, word);
+        }
+        let mut cpu = RsContext::new();
+        cpu.set_r(29, 0xffff_ffff_8000_4000);
+        Self {
+            lane,
+            live,
+            cpu,
+            ram,
+            index: 0,
+            cycles: 0,
+            start: 0,
+        }
+    }
+
+    fn warm(&self, len: u32) {
+        warm_icache(
+            &(0..len)
+                .map(|i| GuestPc::new(PC + 4 * i))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn slice(&mut self, allowance: u32) -> (u32, u32, u32) {
+        let mut mem = Rdram::new(&mut self.ram);
+        let pc = GuestPc::new(PC + 4 * self.index);
+        with_executor(|e| {
+            self.cpu
+                .synchronize_cop0_timing(e.cp0_count(), e.cp0_count_phase(), e.cp0_compare())
+        });
+        let target =
+            resolve_unified_catalog_target(&self.live, INSTALL_BANK, pc, &mut self.cpu, &mut mem)
+                .unwrap();
+        assert_eq!(
+            matches!(target, UnifiedCatalogTargetV1::Dynamic { .. }),
+            self.lane == Lane::Dynamic
+        );
+        let run = dispatch_unified_catalog_slice(
+            &self.live,
+            target,
+            InstructionBudget::new(allowance).unwrap(),
+            &mut self.cpu,
+            &mut mem,
+        )
+        .unwrap();
+        assert_ne!(run.instructions, 0);
+        self.index += run.instructions;
+        assert!(
+            matches!(run.exit, BlockExit::Checkpoint(at) if at.pc.get() == PC + 4 * self.index),
+            "{run:?}"
+        );
+        let stalls = take_mmio_stall_cycles();
+        let elapsed = run.instructions + stalls;
+        self.cycles += elapsed;
+        with_executor(|e| {
+            e.advance_clock_to(e.sim_time() + u64::from(elapsed));
+            assert!(!e.cp0_timer_pending());
+        });
+        assert_eq!(self.cpu.cop0_random(), 31 - (self.index - self.start) % 32);
+        (run.instructions, stalls, run.blocks)
+    }
+}
+
+// Scalar oracle for the synthetic instruction subset. Keep a delayed load
+// across checkpoints. The negative control drops it at the recorded cuts.
+fn slip_cycles(cuts: &[u32], carry: bool) -> u32 {
+    let mut elapsed = 0;
+    let mut load = None;
+    for (index, &word) in code::SLIP[..55].iter().enumerate() {
+        if !carry && cuts.contains(&(index as u32)) {
+            load = None;
+        }
+        let rs = (word >> 21) & 31;
+        let rt = (word >> 16) & 31;
+        if load == Some(rs) || load == Some(rt) {
+            elapsed += 1;
+        }
+        elapsed += 1;
+        load = match word >> 26 {
+            35 | 55 => Some(rt),
+            0 | 4 | 16 => None,
+            op => panic!("unknown synthetic opcode {op}"),
+        };
+    }
+    elapsed
+}
+
+#[test]
+fn m5_status_cut_moves_a_checkpoint_into_ld_mthi_or_lw_mtc0_epc() {
+    // 49 and 51 reproduce the two observed partitions. The intervening
+    // allowances reverse the error. Earlier neutral cuts are controls.
+    for budget in [49, 51, 50, 52, 19, 25, 32, 35] {
+        for lane in LANES {
+            let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+            m.warm(55);
+            let first = m.slice(budget);
+            // Enough cycles to finish. A one-cycle surplus cannot admit the
+            // guard pair. Neither lane gets told where to stop within a turn.
+            let second = m.slice(60 - m.cycles);
+            assert_eq!(m.index, 55);
+            let expected = slip_cycles(&[first.0], true);
+            assert_eq!(expected, 60);
+            let resident = lane == Lane::Resident;
+            let prefix = budget - u32::from(!resident);
+            let lost = matches!(prefix, 49 | 51);
+            let stalls = match prefix {
+                ..=47 => 1,
+                48 | 49 => 2,
+                50 | 51 => 3,
+                _ => 4,
+            };
+            assert_eq!(
+                first,
+                (prefix, stalls, if resident { 1 } else { 2 }),
+                "{lane:?}"
+            );
+            assert_eq!(
+                second,
+                (
+                    55 - prefix,
+                    5 - stalls - u32::from(lost),
+                    if resident { 1 } else { 2 }
+                ),
+                "{lane:?}"
+            );
+            assert_eq!(m.cycles, slip_cycles(&[prefix], false));
+            assert_eq!(m.cycles, if lost { 59 } else { expected });
+            assert_eq!(with_executor(|e| e.cp0_count()), if lost { 29 } else { 30 });
+        }
+    }
+}
+
+#[test]
+fn m5_without_the_pre_status_stall_all_three_lanes_split_the_same_dependency() {
+    for prefix in [49, 51] {
+        for lane in LANES {
+            let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+            m.warm(55);
+            // Start immediately after the first producer and consumer.
+            m.start = 4;
+            m.index = 4;
+            let first = m.slice(prefix - 4);
+            assert_eq!(m.index, prefix, "{lane:?}");
+            assert_eq!(first.2, if lane == Lane::Resident { 1 } else { 2 });
+            m.slice(55 - m.cycles);
+            assert_eq!((m.index, m.cycles), (55, 54));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Issue {
+    pc: u32,
+    count: u32,
+}
+
+fn observations(lane: Lane, split: bool) -> Vec<Issue> {
+    let mut m = Machine::new(lane, code::PROBES, code::probes, code::probes_fixed);
+    with_executor(|e| e.advance_clock_to(1));
+    m.warm(25);
+    if split {
+        m.slice(1);
+    }
+    m.slice(25 - m.index);
+    assert_eq!(m.cycles, 25);
+    (1..=24)
+        .map(|i| Issue {
+            pc: PC + i * 4,
+            count: m.cpu.r_u32(i as u8),
+        })
+        .collect()
+}
+
+#[test]
+fn m1_extra_slice_exposes_missing_interior_offset() {
+    let expected: Vec<_> = (1..=24)
+        .map(|i| Issue {
+            pc: PC + i * 4,
+            count: (1 + i) / 2,
+        })
+        .collect();
+    for lane in LANES {
+        for split in [true, false] {
+            let mut legacy = expected.clone();
+            if !split && lane != Lane::Resident {
+                // The EPC turn retired one word that the next block omits.
+                for (i, issue) in legacy.iter_mut().enumerate() {
+                    issue.count = (i as u32 + 1) / 2;
+                }
+                assert_eq!(legacy[0].count, 0);
+                assert_eq!(expected[0].count, 1);
+            }
+            assert_eq!(observations(lane, split), legacy, "{lane:?} split={split}");
+        }
+    }
+}
+
+#[test]
+fn index_63_misses_all_eight_refills_at_issue() {
+    let mut words = [0; 64];
+    words[63] = 0x4008_4800;
+    for hot in [true, false] {
+        let mut m = Machine::new(Lane::Dynamic, &words, code::slip, code::slip_fixed);
+        if hot {
+            m.warm(64);
+        }
+        m.slice(64);
+        assert_eq!(m.cycles, if hot { 64 } else { 456 });
+        let ideal = if hot { 31 } else { 227 };
+        assert_eq!(m.cpu.r_u32(8), 31);
+        assert_eq!(ideal - m.cpu.r_u32(8), if hot { 0 } else { 196 });
+    }
+}
+
+// Each word in a generated subprogram reads Count to a fresh register.
+// Observing the entire stream at the end adds no instrumentation cuts.
+#[test]
+fn hot_count_streams_are_invariant_under_independent_allowances_and_extra_ends() {
+    fn draw(seed: &mut u32, range: u32) -> u32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) % range
+    }
+    let mut seed = 1096;
+    for case in 0..64 {
+        let start = 1 + draw(&mut seed, 12);
+        let end = start + 1 + draw(&mut seed, 25 - start);
+        let phase = draw(&mut seed, 2);
+        let base = u32::MAX - draw(&mut seed, 16);
+        let oracle: Vec<_> = (start..end)
+            .map(|i| Issue {
+                pc: PC + i * 4,
+                count: base.wrapping_add((phase + i - start) / 2),
+            })
+            .collect();
+        for lane in LANES {
+            let mut m = Machine::new(lane, code::PROBES, code::probes, code::probes_fixed);
+            m.start = start;
+            m.index = start;
+            m.warm(end);
+            let tags = cpi::icache_tags();
+            with_executor(|e| {
+                e.set_cp0_count(base);
+                e.advance_clock_to(u64::from(phase));
+            });
+            let mut schedule = Vec::new();
+            while m.index < end {
+                let allowance = 1 + draw(&mut seed, 11);
+                let cut = if draw(&mut seed, 3) == 0 {
+                    1 + draw(&mut seed, allowance)
+                } else {
+                    allowance
+                };
+                let limit = cut.min(end - m.index);
+                schedule.push(limit);
+                m.slice(limit);
+            }
+            let observed: Vec<_> = (start..end)
+                .map(|i| Issue {
+                    pc: PC + i * 4,
+                    count: m.cpu.r_u32(i as u8),
+                })
+                .collect();
+            assert_eq!(observed, oracle, "case {case} {lane:?} cuts {schedule:?}");
+            assert_eq!(m.cycles, end - start);
+            assert_eq!(cpi::icache_tags(), tags);
+        }
+    }
+}

@@ -1,0 +1,88 @@
+use fn64_cpu_runtime::BankId;
+use fn64_cpu_runtime_codegen::{
+    emit_dense_bank_shard_runner_function, DenseBankShardInput, LinkCallLowering, TurnBank,
+    TurnBlock,
+};
+use std::{env, fmt::Write, fs, path::PathBuf};
+
+const START: u32 = 0x8000_2000;
+const BANK: BankId = BankId::new(0xb007);
+
+// Synthetic dependency positions. No captured instructions or memory.
+fn slip() -> Vec<u32> {
+    let mut words = vec![0; 55];
+    words[2] = 0x8fa8_0000; // lw t0,0(sp)
+    words[3] = 0x0108_4821; // addu t1,t0,t0
+    words[16] = 0x4080_6000; // mtc0 zero,Status
+    words[46..].copy_from_slice(&[
+        0xdfaa_0000,
+        0x0140_0013, // ld t2,0(sp) / mtlo t2
+        0xdfab_0008,
+        0x0160_0011, // ld t3,8(sp) / mthi t3
+        0x8fac_0000,
+        0x408c_7000, // lw t4,0(sp) / mtc0 t4,EPC
+        0x8fad_0008,
+        0x11a0_0001,
+        0, // lw t5,8(sp) / beq t5,zero,+1 / nop
+    ]);
+    words.extend([0x1000_0001, 0]); // guard pair beyond the observation window
+    words
+}
+
+fn emit(out: &mut String, name: &str, words: &[u32]) {
+    writeln!(
+        out,
+        "pub const {}: &[u32] = &{words:?};",
+        name.to_uppercase()
+    )
+    .unwrap();
+    let end = START + words.len() as u32 * 4;
+    let calls = LinkCallLowering::RuntimeResolved;
+    *out += &emit_dense_bank_shard_runner_function(
+        &DenseBankShardInput {
+            name,
+            bank: BANK,
+            image_vram_start: START,
+            image_vram_end: end,
+            artifact_vram_start: START,
+            artifact_vram_end: end,
+            shard_vram_start: START,
+            words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        calls,
+    )
+    .unwrap();
+    let block = TurnBlock {
+        start_va: START,
+        words,
+        next_word: None,
+        code_follows: false,
+    };
+    let bank = TurnBank {
+        bank: BANK,
+        extent: START..end,
+        calls,
+    };
+    let shards = block.emit(&bank, 128, |_| format!("{name}_fixed")).unwrap();
+    assert_eq!(shards.len(), 1);
+    *out += &shards[0].source;
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut out = String::new();
+    emit(&mut out, "slip", &slip());
+    // Each Count destination survives to the end, including across arbitrary
+    // checkpoints. The EPC write forces a dynamic turn end without a deadline.
+    let mut probes = vec![0x4080_7000];
+    probes.extend((1..=24).map(|rt| 0x4000_4800 | rt << 16));
+    probes.extend([0x1000_0001, 0]);
+    emit(&mut out, "probes", &probes);
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
+        out,
+    )
+    .unwrap();
+}

@@ -546,3 +546,30 @@ fn dynamic_compare_deadline_bounds_ip7_delivery() {
         assert_ne!(delivered.cpu.cop0_cause & 0x8000, 0);
     }
 }
+
+#[test]
+fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
+    // The entry stub and EPC write retire before the Count read. A budget
+    // of two suspends the guest between the write and read, four does not.
+    for budget in [2, 4] {
+        let guest = Guest::boot(
+            &[
+                (LOOP_PC, 0x4080_7000),
+                (LOOP_PC + 4, 0x4008_4800),
+                (LOOP_PC + 8, 0),
+            ],
+            LOOP_PC,
+            0,
+            budget,
+        );
+        warm_icache(&[GuestPc::new(LOOP_PC)]);
+        let mut end = guest.step();
+        if budget == 2 {
+            end = guest.step();
+        }
+        assert_eq!((end.at, end.count), (4, 2));
+        // Known block-clock counterexample. Two cycles precede this
+        // instruction in either case, so the issue clock must read one.
+        assert_eq!(end.cpu.gprs[T0], if budget == 2 { 1 } else { 0 });
+    }
+}

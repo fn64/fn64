@@ -2718,6 +2718,21 @@ Play still uses `block`. Its native program, shard and driver hashes keep
 their original inputs. App receipts without a timing field imply `block`
 only. The `issue` revision reserves separate keys. No save layout changes.
 
+The target clock invariant for #1096 is that an extra slice end with
+nothing due changes no guest-visible state. The ABI clock oracle compares
+instruction observations under independent schedules. It also pins the
+known exceptions under block timing so unrelated failures cannot satisfy
+a generic expected failure. A Status or Cause write requests an interrupt
+window only if an interrupt or held switch becomes deliverable.
+
+The oracle's synthetic Status write ends a dynamic block. A preceding
+load interlock then spends one unit of the remaining allowance before
+the next block. A resident turn can reach the same limit one instruction
+later, splitting a load from its consumer. The missing stall at that
+split explains the single-cycle difference even when no timer is written.
+The test fixture crate emits both resident and fixed-turn code at build
+time, using only synthetic words. It is a test dependency of the ABI.
+
 Headless field recordings use `{"timing_stamp": {...}, "pads": [...]}`.
 The live reader checks all four stamp fields before installing input. They
 are the simulation protocol, timing revision, simulation policy digest and

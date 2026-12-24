@@ -1,0 +1,18 @@
+[package]
+name = "fn64-clock-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+fn64-cpu-runtime = { path = "../../../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
+
+[build-dependencies]
+fn64-cpu-runtime = { path = "../../../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
+fn64-cpu-runtime-codegen = { path = "../../../fn64-cpu-runtime-codegen" }
