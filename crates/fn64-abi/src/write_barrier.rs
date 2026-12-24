@@ -473,9 +473,10 @@ impl DirtyPageSpan {
     }
 }
 
-/// A borrowed dirty span list whose every span was checked to be a valid
-/// [`DirtyPageSpan`]. Construction guarantees only that; ascending, disjoint
-/// order comes from the guard normalizing its buffer before lending it.
+/// A borrowed dirty span list, checked to hold valid [`DirtyPageSpan`]s in
+/// ascending order without overlap, which the search for watched ranges relies
+/// on. The guard normalizes its buffer before lending it. A list that is not in
+/// order makes the caller scan everything.
 ///
 /// Dispatch boundaries average under one dirty page, so this borrows rather
 /// than copying into a `MAX_DIRTY_PAGES` array, which wrote 4 KiB per
@@ -485,8 +486,13 @@ pub struct DirtySpanSet<'a>(&'a [(u32, u32)]);
 
 impl<'a> DirtySpanSet<'a> {
     pub fn try_new(raw: &'a [(u32, u32)]) -> Option<Self> {
+        let mut previous_end = 0;
         raw.iter()
-            .all(|&(start, end)| DirtyPageSpan::try_new(start, end).is_some())
+            .all(|&(start, end)| {
+                let ascending = previous_end <= start;
+                previous_end = end;
+                ascending && DirtyPageSpan::try_new(start, end).is_some()
+            })
             .then_some(Self(raw))
     }
 
@@ -2680,6 +2686,15 @@ mod tests {
         assert!(DirtySpanSet::try_new(&[]).is_some_and(DirtySpanSet::is_empty));
         assert_eq!(DirtySpanSet::try_new(&[(0x1000, 0x2000), (0x3000, 0x3000)]), None);
         assert_eq!(DirtySpanSet::try_new(&[(0x2000, 0x1000)]), None);
+        // Touching is in order, overlapping or going back is not.
+        assert!(DirtySpanSet::try_new(&[(0x1000, 0x2000), (0x2000, 0x3000)]).is_some());
+        for disordered in [
+            [(0x3000, 0x4000), (0x1000, 0x2000)],
+            [(0x1000, 0x2001), (0x2000, 0x3000)],
+            [(0x1000, 0x2000), (0x1000, 0x2000)],
+        ] {
+            assert_eq!(DirtySpanSet::try_new(&disordered), None);
+        }
     }
 
     #[test]

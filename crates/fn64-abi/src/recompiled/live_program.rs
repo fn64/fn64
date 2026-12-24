@@ -329,6 +329,19 @@ pub(super) mod mirror_reconcile_census {
     }
 }
 
+/// How many of the ascending, disjoint `ranges` end at or before `address`.
+/// Looks at the first ones first.
+fn count_ending_by(ranges: &[(u32, u32)], address: u32) -> usize {
+    let ends_by = |range: &(u32, u32)| range.1 <= address;
+    let (mut passed, mut step) = (0, 1);
+    while ranges.get(passed + step - 1).is_some_and(ends_by) {
+        passed += step;
+        step *= 2;
+    }
+    let near = &ranges[passed..ranges.len().min(passed + step)];
+    passed + near.partition_point(ends_by)
+}
+
 impl CanonicalExecutableMutationStateV1 {
     pub(super) fn new(ranges: &[(u32, u32)]) -> Self {
         assert!(
@@ -787,8 +800,8 @@ impl CanonicalExecutableMutationStateV1 {
             let mut changed = Vec::new();
             match outcome {
                 DirtyCheckOutcome::DirtySpans(spans) => {
-                    for range in self.dirty_candidates(spans) {
-                        if !range.changed_ranges_within(view, spans.as_tuples(), &mut changed) {
+                    for (range, touching) in self.dirty_candidates(spans) {
+                        if !range.changed_ranges_within(view, touching, &mut changed) {
                             return None;
                         }
                     }
@@ -805,27 +818,39 @@ impl CanonicalExecutableMutationStateV1 {
         })
     }
 
-    /// The canonical watch list is sorted and disjoint. DirtySpanSet only
-    /// guarantees valid spans, so take their envelope even for unsorted input.
-    /// The inner comparison still clips each watched range to the exact spans.
-    pub(super) fn dirty_candidates(
-        &self,
-        spans: crate::write_barrier::DirtySpanSet<'_>,
-    ) -> &[WatchedExecutableBytesV1] {
-        let spans = spans.as_tuples();
-        if spans.is_empty() {
-            return &[];
-        }
-        let (lo, hi) = spans.iter().fold((u32::MAX, 0), |(lo, hi), &(start, end)| {
-            (lo.min(start), hi.max(end))
-        });
-        let first = self
-            .watched
-            .partition_point(|range| range.physical_end <= lo);
-        let limit = self
-            .watched
-            .partition_point(|range| range.physical_start < hi);
-        &self.watched[first..limit]
+    /// The watched ranges that a span touches, each once, in ascending order and
+    /// with the spans that touch it.
+    ///
+    /// Both lists are ascending and disjoint, so this walks them side by side.
+    /// Dirty pages can lie far apart with many ranges between them, so the step
+    /// to the next range doubles until it is far enough.
+    pub(super) fn dirty_candidates<'a>(
+        &'a self,
+        spans: crate::write_barrier::DirtySpanSet<'a>,
+    ) -> impl Iterator<Item = (&'a WatchedExecutableBytesV1, &'a [(u32, u32)])> {
+        // The bounds of `watched` side by side, without the bytes between them.
+        let ranges = &*self.watched_ranges;
+        let mut spans = spans.as_tuples();
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            loop {
+                let &(start, _) = spans.first()?;
+                next += count_ending_by(&ranges[next..], start);
+                let &(low, high) = ranges.get(next)?;
+                // Spans in the gap before this range touch none.
+                let gap = spans.iter().take_while(|span| span.1 <= low).count();
+                spans = &spans[gap..];
+                let touching = spans.iter().take_while(|span| span.0 < high).count();
+                let Some(last) = touching.checked_sub(1) else {
+                    continue;
+                };
+                let found = (&self.watched[next], &spans[..touching]);
+                next += 1;
+                // Only the last of them can reach the next range as well.
+                spans = &spans[last + usize::from(spans[last].1 <= high)..];
+                return Some(found);
+            }
+        })
     }
 
     pub(super) fn read_snapshot(

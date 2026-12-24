@@ -1604,9 +1604,9 @@ fn barrier_restricted_changed_ranges_match_the_full_scan() {
                 let mut restricted = Vec::new();
                 let mut ok = true;
                 let dirty = crate::write_barrier::DirtySpanSet::try_new(spans).unwrap();
-                for range in state.dirty_candidates(dirty) {
+                for (range, touching) in state.dirty_candidates(dirty) {
                     let clipped = crate::write_barrier::guard::clip(
-                        spans,
+                        touching,
                         range.physical_start,
                         range.physical_end,
                     );
@@ -2838,18 +2838,128 @@ fn host_flush_with_an_unanswering_view_still_advances_the_baseline() {
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
 }
 
+/// Each range that a span touches with the spans that do.
+type Touched = Vec<(u32, Vec<(u32, u32)>)>;
+
+/// The ranges that `spans` lead to and the changes found in them, once by the
+/// search and once by asking every watched range about every span.
+fn searched_and_asked(
+    state: &CanonicalExecutableMutationStateV1,
+    view: &fn64_runtime::RdramView<'_>,
+    spans: &[(u32, u32)],
+) -> [(Touched, Vec<(u32, u32)>); 2] {
+    let set = crate::write_barrier::DirtySpanSet::try_new(spans).unwrap();
+    let mut found = Vec::new();
+    let mut starts = Vec::new();
+    for (range, touching) in state.dirty_candidates(set) {
+        starts.push((range.physical_start, touching.to_vec()));
+        assert!(range.changed_ranges_within(view, touching, &mut found));
+    }
+    let ranges = state.watched_ranges_slice().iter().map(|&(start, end)| {
+        let touching = spans.iter().filter(|&&(lo, hi)| lo < end && start < hi);
+        (start, touching.copied().collect::<Vec<_>>())
+    });
+    let asked = ranges.filter(|(_, touching)| !touching.is_empty()).collect();
+    let all = state.changed_ranges_in_spans(view, spans).unwrap();
+    [(starts, found), (asked, all)]
+}
+
+fn sealed_state(watched: &[(u32, u32)], storage: &[u8]) -> CanonicalExecutableMutationStateV1 {
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    let view = fn64_runtime::RdramView::from_storage(storage);
+    let mut state = CanonicalExecutableMutationStateV1::new(watched);
+    state.seal_with(|physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)));
+    state
+}
+
+/// Every way to watch six bytes against every list of spans over them, with
+/// every byte changed: none, touching, equal, inside, across, at both ends.
 #[test]
-fn dirty_bounds_include_unsorted_and_crossing_spans_but_exclude_touching_ranges() {
-    let state = CanonicalExecutableMutationStateV1::new(&[(1, 4), (8, 10), (20, 22), (26, 30)]);
-    let candidates = |spans: &[(u32, u32)]| {
-        state
-            .dirty_candidates(crate::write_barrier::DirtySpanSet::try_new(spans).unwrap())
-            .iter()
-            .map(|range| range.physical_start)
-            .collect::<Vec<_>>()
+fn the_search_finds_what_asking_every_range_finds_for_every_small_layout() {
+    const BYTES: u32 = 6;
+    /// Off a word boundary, so that spans share words with their neighbours.
+    const BASE: u32 = 0x101;
+    let baseline = vec![0u8; 0x200];
+    let changed = vec![0xffu8; 0x200];
+    let view = fn64_runtime::RdramView::from_storage(&changed);
+    // Each byte is outside, starts a piece or continues the one before it.
+    let layouts: Vec<Vec<(u32, u32)>> = (0..3u32.pow(BYTES))
+        .filter_map(|code| {
+            let mut pieces: Vec<(u32, u32)> = Vec::new();
+            for byte in 0..BYTES {
+                let at = BASE + byte;
+                match code / 3u32.pow(byte) % 3 {
+                    0 => {}
+                    1 => pieces.push((at, at + 1)),
+                    _ => pieces.last_mut().filter(|piece| piece.1 == at)?.1 += 1,
+                }
+            }
+            Some(pieces)
+        })
+        .collect();
+    let apart = |pieces: &&Vec<(u32, u32)>| {
+        !pieces.is_empty() && pieces.windows(2).all(|pair| pair[0].1 < pair[1].0)
     };
-    assert!(candidates(&[]).is_empty());
-    assert!(candidates(&[(10, 20)]).is_empty());
-    assert_eq!(candidates(&[(21, 26), (4, 9)]), [8, 20]);
-    assert_eq!(candidates(&[(0, 2), (21, 27)]), [1, 8, 20, 26]);
+    assert_eq!(layouts.len(), 233);
+    assert_eq!(layouts.iter().filter(apart).count(), 63);
+    for watched in layouts.iter().filter(apart) {
+        let state = sealed_state(watched, &baseline);
+        for spans in &layouts {
+            let [searched, asked] = searched_and_asked(&state, &view, spans);
+            assert_eq!(searched, asked, "watched {watched:x?}, spans {spans:x?}");
+        }
+    }
+}
+
+/// Many ranges and spans of all sizes, and bytes that mostly did not change.
+#[test]
+fn the_search_finds_what_asking_every_range_finds_in_random_layouts() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |below: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 33) as u32 % below
+    };
+    let mut pieces = |gap: u32| {
+        let (mut at, mut pieces) = (next(64), Vec::new());
+        while at < 0xf00 {
+            let end = at + 1 + next(90);
+            pieces.push((at, end));
+            at = end + gap + next(120);
+        }
+        pieces
+    };
+    let baseline = vec![0u8; 0x1000];
+    for round in 0..300u32 {
+        let (watched, spans) = (pieces(1), pieces(0));
+        let mut live = baseline.clone();
+        for byte in live.iter_mut().skip(round as usize % 7).step_by(7) {
+            *byte = 1;
+        }
+        let view = fn64_runtime::RdramView::from_storage(&live);
+        let state = sealed_state(&watched, &baseline);
+        for spans in [&spans[..], &spans[..1], &spans[spans.len() - 1..], &[]] {
+            let [searched, asked] = searched_and_asked(&state, &view, spans);
+            assert_eq!(searched, asked, "watched {watched:x?}, spans {spans:x?}");
+        }
+    }
+}
+
+/// The ranges between two spans far apart are what the search is there to skip.
+#[test]
+fn ranges_that_no_span_touches_are_not_visited() {
+    let watched: Vec<_> = (0..200).map(|index| (index * 16, index * 16 + 8)).collect();
+    let state = CanonicalExecutableMutationStateV1::new(&watched);
+    let visited = |spans: &[(u32, u32)]| {
+        let set = crate::write_barrier::DirtySpanSet::try_new(spans).unwrap();
+        let ranges = state.dirty_candidates(set);
+        ranges.map(|(range, _)| range.physical_start).collect::<Vec<_>>()
+    };
+    assert_eq!(visited(&[(4, 6), (3190, 3200)]), [0, 3184]);
+    // In the gap behind a range, up to the next one, and across both.
+    assert!(visited(&[(8, 16)]).is_empty());
+    assert_eq!(visited(&[(7, 16), (16, 17)]), [0, 16]);
+    // Two spans in one range name it once.
+    assert_eq!(visited(&[(16, 18), (20, 22)]), [16]);
 }
