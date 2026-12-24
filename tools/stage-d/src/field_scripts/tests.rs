@@ -1,4 +1,6 @@
 use super::*;
+use fn64_boot_harness::field_replay::ReplayClock;
+use fn64_runtime::TimingRevision;
 use serde_json::{json, Value};
 
 /// Part of every path in these tests. No refusal may repeat it.
@@ -36,10 +38,15 @@ fn image(tag: u8) -> Vec<u8> {
     rom
 }
 
+fn stamp(revision: TimingRevision) -> TimingStamp {
+    TimingStamp::for_clock(&"a".repeat(64), [1; 32], ReplayClock::Rust(revision)).unwrap()
+}
+
 /// A valid table for `image(1)` with one part of it replaced.
 fn table(script: &Path, change: impl FnOnce(&mut Value)) -> Value {
     let mut doc = json!({"schema": SCHEMA, "scripts": {sha256_hex(&image(1)): {
         "field_clock": "stage-d", "path": script, "sha256": sha256_hex(SCRIPT), "fields": ROWS,
+        "timing_stamp": stamp(TimingRevision::PLAY),
     }}});
     change(&mut doc);
     doc
@@ -97,7 +104,8 @@ fn binding_names_the_table_the_script_and_the_game() {
     assert_eq!(
         serde_json::to_value(&binding).unwrap(),
         json!({"table_sha256": sha256_hex(text.as_bytes()), "script_sha256": sha256_hex(SCRIPT),
-               "input_digest": rom, "field_clock": "stage-d", "fields": ROWS})
+               "input_digest": rom, "field_clock": "stage-d", "fields": ROWS,
+               "timing_stamp": stamp(TimingRevision::PLAY)})
     );
     assert!(binding.is_for(&rom) && !binding.is_for(&sha256_hex(&image(2))));
     // The key is the normalized image, so byte order does not matter.
@@ -119,7 +127,7 @@ fn another_game_is_refused() {
 fn unknown_versions_clocks_and_fields_are_refused() {
     let case = Case::new("version");
     // A newer version is named as such even when it also brings new fields.
-    let newer = |doc: &mut Value| (doc["schema"], doc["extra"]) = ("fn64.field-scripts.v2".into(), 1.into());
+    let newer = |doc: &mut Value| (doc["schema"], doc["extra"]) = ("fn64.field-scripts.v3".into(), 1.into());
     assert_eq!(case.refused(newer), Rejection::UnknownSchema);
     for clock in ["k10", "shell", "Stage-D", ""] {
         let got = case.refused(|doc| entry(doc)["field_clock"] = clock.into());
@@ -135,6 +143,83 @@ fn unknown_versions_clocks_and_fields_are_refused() {
         assert!(matches!(got, Rejection::Malformed(Source::Table, _)), "{key}: {got:?}");
     }
     assert!(matches!(case.refused(|doc| doc["extra"] = 1.into()), Rejection::Malformed(Source::Table, _)));
+}
+
+#[test]
+fn a_table_from_before_timing_stamps_is_refused_by_name() {
+    let case = Case::new("unstamped-table");
+    let got = case.refused(|doc| {
+        doc["schema"] = "fn64.field-scripts.v1".into();
+        entry(doc).as_object_mut().unwrap().remove("timing_stamp");
+    });
+    assert_eq!(got, Rejection::UnstampedSchema);
+    assert_eq!(
+        got.to_string(),
+        "table: fn64.field-scripts.v1 has no timing stamps; make fn64.field-scripts.v2 from a run of this build"
+    );
+}
+
+#[test]
+fn a_script_plays_only_under_the_stamp_it_was_made_with() {
+    let case = Case::new("stamp");
+    let run = stamp(TimingRevision::PLAY);
+    let check = |change: &dyn Fn(&mut Value)| {
+        let (binding, _) = case.bind(|doc| change(&mut entry(doc)["timing_stamp"])).unwrap();
+        named(binding.check_stamp(&run)).map_err(|why| why.to_string())
+    };
+    assert_eq!(check(&|_| {}), Ok(()));
+    let again = "make it again from a run of this build";
+    let name = script();
+    for missing in [Ok(()), Err(())] {
+        let (binding, _) = case
+            .bind(|doc| match missing {
+                Ok(()) => drop(entry(doc).as_object_mut().unwrap().remove("timing_stamp")),
+                Err(()) => entry(doc)["timing_stamp"] = Value::Null,
+            })
+            .unwrap();
+        let why = named(binding.check_stamp(&run)).unwrap_err();
+        assert_eq!((&why, why.to_string()), (&Rejection::NoStamp(name.clone()), format!("{name} has no timing stamp; {again}")));
+    }
+    let other = stamp(if TimingRevision::PLAY == TimingRevision::Block { TimingRevision::Issue } else { TimingRevision::Block });
+    let other = serde_json::to_value(other).unwrap()["timing_revision"].clone();
+    let ours = TimingRevision::PLAY.name();
+    assert_eq!(
+        check(&|stamp| stamp["timing_revision"] = other.clone()),
+        Err(format!(
+            "{name} was made under another timing stamp: timing_revision {}, not {ours}; {again}",
+            other.as_str().unwrap()
+        ))
+    );
+    for (part, value) in [
+        ("protocol", json!(u16::MAX)), ("policy_digest", json!("2".repeat(64))), ("raw_file_key", json!("b".repeat(12))),
+    ] {
+        let why = check(&|stamp| stamp[part] = value.clone()).unwrap_err();
+        assert!(why.contains(&format!("stamp: {part} ")), "{why}");
+    }
+}
+
+#[test]
+fn a_malformed_stamp_is_refused() {
+    let case = Case::new("stamp-form");
+    let refused = |change: &dyn Fn(&mut Value)| case.refused(|doc| change(&mut entry(doc)["timing_stamp"]));
+    for (part, value) in [
+        ("timing_revision", ""), ("timing_revision", "Block"), ("timing_revision", "a/b"), ("policy_digest", "11"),
+        ("raw_file_key", "aaaaaaaaaaaaa"), ("raw_file_key", "AAAAAAAAAAAA"),
+    ] {
+        assert_eq!(refused(&|stamp| stamp[part] = value.into()), Rejection::StampForm(script()), "{part} {value}");
+    }
+    assert_eq!(refused(&|stamp| stamp["timing_revision"] = "a".repeat(33).into()), Rejection::StampForm(script()));
+    let malformed: [&dyn Fn(&mut Value); 5] = [
+        &|stamp| stamp["protocol"] = json!(65536),
+        &|stamp| stamp["protocol"] = json!("1"),
+        &|stamp| stamp["extra"] = json!(1),
+        &|stamp| drop(stamp.as_object_mut().unwrap().remove("protocol")),
+        &|stamp| *stamp = json!([1, "block", "1".repeat(64), "a".repeat(12)]),
+    ];
+    for (index, change) in malformed.into_iter().enumerate() {
+        let got = refused(change);
+        assert!(matches!(got, Rejection::Malformed(Source::Table, _)), "{index}: {got:?}");
+    }
 }
 
 #[test]
@@ -236,8 +321,11 @@ fn a_private_name_in_the_wrong_place_is_not_repeated() {
         doc["scripts"] = json!({ planted.clone(): value });
     });
     case.refused(|doc| *entry(doc) = json!(planted));
-    for key in ["field_clock", "path", "sha256", "fields", planted.as_str()] {
+    for key in ["field_clock", "path", "sha256", "fields", "timing_stamp", planted.as_str()] {
         case.refused(|doc| entry(doc)[key] = json!(planted));
+    }
+    for part in ["protocol", "timing_revision", "policy_digest", "raw_file_key", planted.as_str()] {
+        case.refused(|doc| entry(doc)["timing_stamp"][part] = json!(planted));
     }
     let rows = json!([[planted, 0, 0]]).to_string();
     std::fs::write(&case.script, &rows).unwrap();

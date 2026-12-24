@@ -586,6 +586,7 @@ class SaveManifest(unittest.TestCase):
 
 
 class FieldScripts(unittest.TestCase):
+    STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
     # Part of every path here. No refusal, record or result may repeat it.
     PRIVATE = "private-name"
     IMAGE = b"\x80\x37\x12\x40".ljust(0x1000, b"\1")
@@ -614,7 +615,8 @@ class FieldScripts(unittest.TestCase):
         return stage_d.bind_scripts(self.out, table, self.sel, CRIT)
 
     def entry(self, **change):
-        return {"field_clock": "stage-d", "path": str(self.script), "sha256": self.script_id, "fields": N} | change
+        return {"field_clock": "stage-d", "path": str(self.script), "sha256": self.script_id, "fields": N,
+                "timing_stamp": self.STAMP} | change
 
     def write_table(self, name, **change):
         return self.write_doc(name, {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(**change)}})
@@ -626,10 +628,10 @@ class FieldScripts(unittest.TestCase):
 
     def binding(self, **change):
         return {"table_sha256": self.table_id, "script_sha256": self.script_id, "input_digest": self.ROM,
-                "field_clock": "stage-d", "fields": N} | change
+                "field_clock": "stage-d", "fields": N, "timing_stamp": self.STAMP} | change
 
     def scripted(self, record, **change):
-        return record | {"rom_sha256": self.ROM, "field_script": self.binding(**change)}
+        return record | {"rom_sha256": self.ROM, "timing_stamp": self.STAMP, "field_script": self.binding(**change)}
 
     def put(self, *records):
         for role, record in zip(stage_d.ROLES, records):
@@ -765,7 +767,7 @@ class FieldScripts(unittest.TestCase):
         self.assertEqual(generic, {"schema": stage_d.RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True})
 
     def test_a_record_from_a_probe_that_was_then_stopped_keeps_only_its_crash(self):
-        done = self.scripted(run(animated(FPS), polls=[0] * FPS)) | {"power_on": {"save": "blank"}, "timing_stamp": {"protocol": 1}}
+        done = self.scripted(run(animated(FPS), polls=[0] * FPS)) | {"power_on": {"save": "blank"}}
         crashed = done | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
         source = self.tmp / "record.json"
         # The probe's --out-dir follows its flag in the arguments `sh` gets.
@@ -864,6 +866,30 @@ class FieldScripts(unittest.TestCase):
             self.assertIn("replaces the generic player", self.refuse_run("--field-scripts", table, *extra))
         self.assertIn("given twice", self.refuse_run("--field-scripts", table, "--field-scripts", table))
         self.assertEqual(self.files(), set())
+
+    def test_a_script_without_a_timing_stamp_is_refused_before_a_capture(self):
+        unstamped = {k: v for k, v in self.entry().items() if k != "timing_stamp"}
+        for entry in (unstamped, self.entry(timing_stamp=None)):
+            table = self.write_doc("t.json", {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: entry}})
+            why = self.refuse_run("--field-scripts", str(table))
+            self.assertIn(f"{self.ROM[:12]}: the script has no timing stamp; make it again from a run of this build", why)
+        old = self.write_doc("v1.json", {"schema": "fn64.field-scripts.v1", "scripts": {self.ROM: unstamped}})
+        self.assertIn("fn64.field-scripts.v1 has no timing stamps", self.refuse_run("--field-scripts", str(old)))
+        self.assertEqual(self.files(), set())
+
+    def test_a_record_under_another_stamp_than_its_script_is_never_scored(self):
+        self.bind(self.table)
+        roles = [self.scripted(r) for r in Verdicts().full_play()]
+        for index in range(3):
+            for stamp in (self.STAMP | {"timing_revision": "issue"}, None):
+                records = list(roles)
+                records[index] = records[index] | {"timing_stamp": stamp}
+                with self.subTest(index=index, stamp=stamp):
+                    self.put(*records)
+                    with self.assertRaisesRegex(SystemExit, "other input"):
+                        self.main("analyze")
+        self.put(*roles)
+        self.main("analyze")
 
     def test_a_wrong_game_script_or_length_is_refused_before_a_capture(self):
         for fields in (N - FPS, N - 1, N + 1):
@@ -1035,7 +1061,8 @@ class FieldScripts(unittest.TestCase):
             for role, record in zip(stage_d.ROLES, Verdicts().full_play(fields)):
                 root = self.out / "runs" / key[:12] / role
                 root.mkdir(parents=True)
-                (root / "run.json").write_text(json.dumps(record | {"rom_sha256": key, "field_script": expected[key]}))
+                (root / "run.json").write_text(json.dumps(record | {"rom_sha256": key, "field_script": expected[key],
+                                                                   "timing_stamp": self.STAMP}))
         self.main("analyze")
         summary = self.result("script-summary.json")
         self.assertEqual({s: c["d2_sustained_play"] for s, c in summary["script_assisted_by_seconds"].items()},
@@ -1074,21 +1101,23 @@ class FieldScripts(unittest.TestCase):
 
     # As the probe writes them, with and without a trace, and with the shift's own field taken out.
     SHIFTED = "fn64.stage-d.clock-shifted-run.v1"
+    UNCHECKED = "fn64.stage-d.unchecked-stamp-run.v1"
 
-    def shifted(self, record):
+    def diagnostic(self, record):
         marked = record | {"schema": self.SHIFTED, "policy_sha256": "clock-shift-7:" + "a" * 64}
         bare = {"schema": self.SHIFTED, "crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": None}}
         failed = {"schema": self.SHIFTED, "rom_sha256": self.ROM, "crash": None, "harness_failure": "why"}
-        return [marked | {"diag_clock_shift": {"ticks": 7, "entry_count": 7}}, marked, bare, failed]
+        unchecked = record | {"schema": self.UNCHECKED, "policy_sha256": "unchecked-stamp:" + "a" * 64}
+        return [marked | {"diag_clock_shift": {"ticks": 7, "entry_count": 7}}, marked, bare, failed, unchecked]
 
-    def test_a_record_with_a_shifted_clock_is_never_scored(self):
+    def test_a_record_with_a_shifted_clock_or_an_unchecked_stamp_is_never_scored(self):
         generic = [r | {"rom_sha256": self.ROM} for r in Verdicts().full_play()]
         scripted = [self.scripted(r) for r in generic]
         for roles in (generic, scripted):
             if roles is scripted:
                 (self.out / stage_d.FIELD_SCRIPTS_PIN).write_bytes(self.table.read_bytes())
             for index, role in enumerate(stage_d.ROLES):
-                for record in self.shifted(roles[index]):
+                for record in self.diagnostic(roles[index]):
                     records = [*roles[:index], record, *roles[index + 1:]]
                     with self.subTest(role=role, keys=sorted(record), scripted=roles is scripted):
                         with self.assertRaises(stage_d.UnknownRun):
@@ -1097,12 +1126,12 @@ class FieldScripts(unittest.TestCase):
                         with self.assertRaisesRegex(SystemExit, f"{self.ROM[:12]}/{role}/run.json is not a "):
                             self.main("analyze")
         self.assertEqual(self.files(), {stage_d.FIELD_SCRIPTS_PIN})
-        # The same records without a shift are ordinary results.
+        # The same records as ordinary runs are ordinary results.
         self.put(*scripted)
         self.main("analyze")
         self.assertTrue(stage_d.verdict(*generic, CRIT)["d2"])
 
-    def test_a_shifted_record_stops_a_resume_before_any_capture(self):
+    def test_a_diagnostic_record_stops_a_resume_before_any_capture(self):
         driven = run(animated(N), holds=press_schedule(300, N, 120)) | {"rom_sha256": self.ROM}
         manifest = self.tmp / "m.json"
         manifest.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": "a" * 64, "rows": []}))
@@ -1111,7 +1140,7 @@ class FieldScripts(unittest.TestCase):
             if pin is not None:
                 (self.out / pin).write_bytes(source.read_bytes())
                 flags = [*flags, str(source)]
-            for record in self.shifted(driven):
+            for record in self.diagnostic(driven):
                 with self.subTest(flags=flags[:1], keys=sorted(record)):
                     self.put(record)
                     self.assertIn("never resumed or scored", self.refuse_run(*flags))
@@ -1125,10 +1154,14 @@ class FieldScripts(unittest.TestCase):
         entries = [self.entry(**change) for change in (
             {"field_clock": "k10"}, {"field_clock": "shell"}, {"path": "a.json"}, {"path": "/a\0"}, {"path": "/\ud800"}, {"path": 1}, {"sha256": "A" * 64},
             {"sha256": None}, {"fields": 0}, {"fields": field_scripts.MAX_FIELDS + 1}, {"fields": True},
-            {"fields": float(N)}, {"extra": 1})]
-        entries += [{k: v for k, v in self.entry().items() if k != missing} for missing in self.entry()]
+            {"fields": float(N)}, {"extra": 1}, {"timing_stamp": []}, {"timing_stamp": {}})]
+        entries += [self.entry(timing_stamp=self.STAMP | change) for change in (
+            {"protocol": "5"}, {"protocol": True}, {"protocol": -1}, {"protocol": 0x10000}, {"timing_revision": "a/b"},
+            {"timing_revision": ""}, {"timing_revision": "a" * 33}, {"policy_digest": "1" * 63},
+            {"raw_file_key": "A" * 12}, {"raw_file_key": None}, {"extra": 1})]
+        entries += [{k: v for k, v in self.entry().items() if k != missing} for missing in field_scripts.ENTRY_FIELDS]
         bad = [good | {"scripts": {self.ROM: entry}} for entry in [*entries, [], None]]
-        bad += [good | change for change in ({"schema": "fn64.field-scripts.v2"}, {"extra": 1}, {"scripts": []},
+        bad += [good | change for change in ({"schema": "fn64.field-scripts.v3"}, {"extra": 1}, {"scripts": []},
                                              {"scripts": {self.ROM.upper(): self.entry()}})]
         texts = [json.dumps(doc).encode() for doc in bad]
         row = f'"{self.ROM}": {json.dumps(self.entry())}'

@@ -4,7 +4,7 @@
     python3 tools/stage-d/script_from_run.py --out PRIVATE/scripts RUNS/<key>/driven/run.json ...
 
 Row N of a script is the pad the player held during field N of that run, so the same build should
-play the same run again. Records and scripts of real games are private; keep `--out` out of git.
+play the same run again. Another build refuses it: the table carries the run's timing stamp. Records and scripts of real games are private; keep `--out` out of git.
 """
 
 from __future__ import annotations
@@ -76,13 +76,16 @@ def rows(run: dict) -> list[list[int]]:
     return pads
 
 
-def script_of(run: dict) -> tuple[str, bytes]:
-    """The normalized ROM digest and the script file."""
+def script_of(run: dict) -> tuple[str, bytes, dict]:
+    """The normalized ROM digest, the script file and the run's timing stamp."""
     data = json.dumps(rows(run), separators=(",", ":")).encode()
     rom = run.get("rom_sha256")
     need(isinstance(rom, str) and field_scripts.HEX64.fullmatch(rom) is not None, "it does not name its ROM")
     need(len(data) <= field_scripts.MAX_FILE_BYTES, f"its script is over {field_scripts.MAX_FILE_BYTES} bytes")
-    return rom, data
+    stamp = run.get("timing_stamp")
+    need(stamp is not None, "it has no timing stamp; record it again with this build")
+    need(field_scripts.is_stamp(stamp), "its timing stamp is malformed")
+    return rom, data, stamp
 
 
 def write_new(path: Path, data: bytes) -> None:
@@ -96,9 +99,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("records", type=Path, nargs="+", metavar="run.json")
     args = ap.parse_args(argv)
     scripts: dict[str, bytes] = {}
+    stamps: dict[str, dict] = {}
     for number, path in enumerate(args.records, 1):
         try:
-            rom, data = script_of(json.loads(path.read_bytes(), object_pairs_hook=field_scripts.unique))
+            rom, data, stamp = script_of(json.loads(path.read_bytes(), object_pairs_hook=field_scripts.unique))
             need(rom not in scripts, "its ROM was already given")
             need(all(rom[:12] != other[:12] for other in scripts), "its ROM's short key is another's too")
         except (Refused, stage_d.UnknownRun, field_scripts.TableError) as e:
@@ -107,11 +111,12 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"script_from_run: record {number} is unreadable: {e.strerror}") from None
         except ValueError:
             raise SystemExit(f"script_from_run: record {number} is not JSON") from None
-        scripts[rom] = data
+        scripts[rom], stamps[rom] = data, stamp
     out = args.out.expanduser().absolute()
     table = {"schema": field_scripts.SCHEMA, "scripts": {
         rom: {"field_clock": field_scripts.FIELD_CLOCK, "path": str(out / f"{rom[:12]}.json"),
-              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data))}
+              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data)),
+              "timing_stamp": stamps[rom]}
         for rom, data in scripts.items()}}
     encoded = json.dumps(table, indent=1).encode()
     field_scripts.Table(encoded)

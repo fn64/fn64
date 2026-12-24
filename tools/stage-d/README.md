@@ -230,9 +230,10 @@ scripted result means is in `docs/STAGE-D.md`.
 A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
 `[buttons, stick_x, stick_y]` row per field. The table says which ROM plays it:
 
-    {"schema": "fn64.field-scripts.v1", "scripts": {
+    {"schema": "fn64.field-scripts.v2", "scripts": {
       "<sha256 of the normalized ROM>": {
-        "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800
+        "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
+        "timing_stamp": {"protocol": 5, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"}
     }}}
 
 `fields` is the row count. The driven run is as long as the script, which must be
@@ -244,13 +245,27 @@ does: with them, 54,000 rows can pass the 1 MiB limit.
 `stage-d` is the only field clock. A script recorded by K10 or the shell counts
 fields differently and must be converted first.
 
+`timing_stamp` is the one in the `run.json` the script was made from. The probe
+compares it with the run's own once the game has booted, before the first field,
+and refuses a script with another stamp or none, naming the parts that differ.
+Make such a script again from a run of the new build. A
+`fn64.field-scripts.v1` table has no stamps and is refused.
+
+To play one anyway, as a diagnostic, give the probe `--diag-unchecked-stamp`;
+`stage_d.py run` has no such option. Every record of such a run has the schema
+`fn64.stage-d.unchecked-stamp-run.v1`, which nothing scores or converts, even if
+the stamps were equal. `field_script.timing_stamp` is the script's, or null, and
+`timing_stamp` is the run's.
+
 Refused: an unknown version, clock or field, a repeated or missing ROM, a
 relative path, a digest or row count that does not match, a value outside its
 type, a table or script that is a symlink, not a regular file or over 1 MiB, more
 than 54,000 fields (15 minutes), and a mute at or past the last field. ROM paths may be
-symlinks. The probe checks all of it before it creates the output directory, and
-parses the same bytes it digests. `stage_d.py` checks everything but the rows
-before it binds the `--out`, so a refused table leaves nothing behind.
+symlinks. The probe checks all of this before it creates the output directory,
+and parses the same bytes it digests. `stage_d.py` checks everything but the rows
+before it binds the `--out`, so a refused table leaves nothing behind. A stamp
+from another build is refused by the probe only, and recorded as a
+`harness_failure`.
 
 Refusals say `table`, `script` or `ROM` with the first 12 digits of the ROM's key,
 never a path or file name.
@@ -275,18 +290,17 @@ ROM files, to check each record against the table.
 Writes one script per record and a `table.json` that names them, in a new
 directory. The rows are the record's holds with a neutral pad between them, so
 the same build should repeat the run in every traced value; compare the two to
-be sure. Records from before `save_type_override` do not say whether
-`--save-type` was used: convert an old one only if you know how it was launched,
-as for the nightly's. A record that was muted, cut short, crashed or
+be sure. The table carries the record's timing stamp, and a record without one is
+refused. So is one that was muted, cut short, crashed or
 clock-shifted, or that used a save, a forced save type, declared hardware or an
-accessory, is refused. If one pump of the run covered several fields and a hold
+accessory. If one pump of the run covered several fields and a hold
 ended among them, the replay stops as a harness failure.
 
 ### A shifted clock (`--diag-clock-shift`)
 
 The probe option `--diag-clock-shift TICKS` starts CP0 Count that many ticks
 after its default, to see whether a script or the generic player still gets
-where it did. It is a diagnostic: `stage_d.py run` has no such option, and every
+where it did. A script's stamp is compared as if there were no shift. It is a diagnostic: `stage_d.py run` has no such option, and every
 record of such a run has the schema `fn64.stage-d.clock-shifted-run.v1`. A resume,
 an analysis, a paired replay, the nightly's reuse and `script_from_run.py` accept
 only `fn64.stage-d.run.v1`.

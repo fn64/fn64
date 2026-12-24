@@ -13,12 +13,16 @@ import re
 import stat
 from pathlib import Path
 
-SCHEMA = "fn64.field-scripts.v1"
+SCHEMA = "fn64.field-scripts.v2"
+UNSTAMPED_SCHEMA = "fn64.field-scripts.v1"
 FIELD_CLOCK = "stage-d"
 MAX_FILE_BYTES = 1 << 20
 MAX_FIELDS = 54_000
 FPS = 60
 ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields"}
+# The parts of a timing stamp that are text; its fourth, `protocol`, is a 16-bit number.
+STAMP_TEXT = {"timing_revision": re.compile(r"[a-z0-9-]{1,32}"), "policy_digest": re.compile(r"[0-9a-f]{64}"),
+              "raw_file_key": re.compile(r"[0-9a-f]{12}")}
 # What a `start` may name, with the exact size of a file for it. "neutral" is the boot's own choice.
 SAVE_BYTES = {"neutral": None, "sram": 32 << 10, "eeprom4k": 512, "eeprom16k": 2 << 10, "flash": 128 << 10}
 PAK_BYTES = 32 << 10
@@ -62,6 +66,12 @@ def unique(pairs):
     return dict(pairs)
 
 
+def is_stamp(stamp) -> bool:
+    return (isinstance(stamp, dict) and set(stamp) == {"protocol", *STAMP_TEXT}
+            and type(stamp["protocol"]) is int and 0 <= stamp["protocol"] <= 0xffff
+            and all(isinstance(stamp[part], str) and form.fullmatch(stamp[part]) for part, form in STAMP_TEXT.items()))
+
+
 class Table:
     def __init__(self, data: bytes):
         need(len(data) <= MAX_FILE_BYTES, f"over {MAX_FILE_BYTES} bytes")
@@ -70,17 +80,22 @@ class Table:
             doc = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
         except (ValueError, RecursionError) as e:
             raise TableError(str(e)) from None
-        need(isinstance(doc, dict) and doc.get("schema") == SCHEMA, f"schema is not {SCHEMA}")
+        need(isinstance(doc, dict), f"schema is not {SCHEMA}")
+        need(doc.get("schema") != UNSTAMPED_SCHEMA,
+             f"{UNSTAMPED_SCHEMA} has no timing stamps; make {SCHEMA} from a run of this build")
+        need(doc.get("schema") == SCHEMA, f"schema is not {SCHEMA}")
         need(set(doc) == {"schema", "scripts"} and isinstance(doc["scripts"], dict), "unknown or missing field")
         for rom, entry in doc["scripts"].items():
             need(HEX64.fullmatch(rom) is not None, "a key is not a lowercase SHA-256")
             key = rom[:12]
-            need(isinstance(entry, dict) and set(entry) == ENTRY_FIELDS, f"{key}: unknown or missing field")
+            need(isinstance(entry, dict) and set(entry) - {"timing_stamp"} == ENTRY_FIELDS,
+                 f"{key}: unknown or missing field")
             need(entry["field_clock"] == FIELD_CLOCK, f"{key}: field_clock is not {FIELD_CLOCK}")
             need(usable(entry["path"]), f"{key}: the path is not absolute or cannot name a file")
             need(isinstance(entry["sha256"], str) and HEX64.fullmatch(entry["sha256"]) is not None,
                  f"{key}: sha256 is not a lowercase SHA-256")
             need(type(entry["fields"]) is int and 1 <= entry["fields"] <= MAX_FIELDS, f"{key}: fields")
+            need(entry.get("timing_stamp") is None or is_stamp(entry["timing_stamp"]), f"{key}: the timing stamp is malformed")
         self.digest = hashlib.sha256(data).hexdigest()
         self.scripts: dict[str, dict] = doc["scripts"]
 
@@ -91,8 +106,11 @@ class Table:
         need(entry is not None, f"no script for ROM {rom[:12]}")
         need(entry["fields"] >= least_fields and entry["fields"] % FPS == 0,
              f"{rom[:12]}: a script of {entry['fields']} fields; a run needs at least {least_fields}, in whole seconds")
+        # Only the probe knows its build's stamp, so only it can refuse another one.
+        need(entry.get("timing_stamp") is not None,
+             f"{rom[:12]}: the script has no timing stamp; make it again from a run of this build")
         return {"table_sha256": self.digest, "script_sha256": entry["sha256"], "input_digest": rom,
-                "field_clock": FIELD_CLOCK, "fields": entry["fields"]}
+                "field_clock": FIELD_CLOCK, "fields": entry["fields"], "timing_stamp": entry["timing_stamp"]}
 
     def check_script(self, rom: str) -> None:
         """The script file is the one the table names. The probe checks this again on what it plays."""

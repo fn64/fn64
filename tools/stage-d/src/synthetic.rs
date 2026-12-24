@@ -230,14 +230,25 @@ impl Lab {
         (output.status.code().unwrap_or(-1), record.map(|r| serde_json::from_slice(&r).unwrap()), stderr)
     }
 
+    /// The stamp of a plain run of the synthetic cartridge.
+    fn stamp(&self) -> Value {
+        let power_on = PowerOn { save_type: "SramBanked".into(), save: Held::Blank, controller_pak: Held::None };
+        json!(power_on.stamp(&save_manifest::sha256_hex(&self.rom), false, None))
+    }
+
     /// Bind `rows` to the synthetic cartridge; returns the table's path.
     fn table(&self, name: &str, rows: &[Row]) -> String {
+        self.stamped_table(name, rows, self.stamp())
+    }
+
+    fn stamped_table(&self, name: &str, rows: &[Row], stamp: Value) -> String {
         let script = serde_json::to_vec(rows).unwrap();
         std::fs::write(self.at(&format!("{name}-rows.json")), &script).unwrap();
         let rom = save_manifest::sha256_hex(&self.rom);
         let table = json!({"schema": field_scripts::SCHEMA, "scripts": {rom: {
             "field_clock": field_scripts::FIELD_CLOCK, "path": self.at(&format!("{name}-rows.json")),
             "sha256": save_manifest::sha256_hex(&script), "fields": rows.len(),
+            "timing_stamp": stamp,
         }}});
         std::fs::write(self.at(&format!("{name}.json")), table.to_string()).unwrap();
         self.at(&format!("{name}.json"))
@@ -379,6 +390,46 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
 }
 
 #[test]
+fn a_script_with_another_stamp_plays_only_when_asked_and_is_never_a_result() {
+    let lab = Lab::new("stamps");
+    let ours = lab.stamp();
+    let with = |part: &str, value: Value| {
+        let mut stamp = ours.clone();
+        stamp[part] = value;
+        stamp
+    };
+    let other_revision = if ours["timing_revision"] == "block" { "issue" } else { "block" };
+    for (name, stamp, why) in [
+        ("revision", with("timing_revision", other_revision.into()), "timing_revision"),
+        ("protocol", with("protocol", 0.into()), "protocol"),
+        ("policy", with("policy_digest", "0".repeat(64).into()), "policy_digest"),
+        ("file", with("raw_file_key", "0".repeat(12).into()), "raw_file_key"),
+        ("none", Value::Null, "has no timing stamp"),
+        ("same", ours.clone(), ""),
+    ] {
+        let table = lab.stamped_table(name, &rows(2, &[]), stamp.clone());
+        let given = ["--field-scripts", table.as_str()];
+        let (code, record, stderr) = lab.probe(&format!("{name}-run"), 2, &[&given[..], &["--rcp-trace", "0:1"]].concat());
+        if name == "same" {
+            assert_eq!((code, &record.unwrap()["schema"]), (0, &json!(SCHEMA)), "{stderr}");
+        } else {
+            assert_eq!((code, record), (field_scripts::HARNESS_FAILURE_EXIT, None), "{name}: {stderr}");
+            assert!(stderr.contains("field-scripts refused: script ") && stderr.contains(why), "{name}: {stderr}");
+            assert!(!lab.dir.join(format!("{name}-run/rcp-trace.log")).exists());
+        }
+        // Asked for, every one plays, and even a script that would have been accepted is no result.
+        let asked = [&given[..], &["--diag-unchecked-stamp"]].concat();
+        let (code, record, stderr) = lab.probe(&format!("{name}-asked"), 2, &asked);
+        assert_eq!(code, 0, "{stderr}");
+        let record = record.unwrap();
+        assert_eq!(record["schema"], UNCHECKED_SCHEMA);
+        assert_eq!((&record["field_script"]["timing_stamp"], &record["timing_stamp"]), (&stamp, &ours));
+        assert_eq!(record["policy"], "field-script+unchecked-stamp");
+        assert!(record["policy_sha256"].as_str().unwrap().starts_with("unchecked-stamp:"));
+    }
+}
+
+#[test]
 fn row_n_reaches_the_guest_at_field_n() {
     let lab = Lab::new("order");
     let neutral = lab.scripted("neutral", &rows(120, &[]));
@@ -424,7 +475,11 @@ fn a_generic_run_replayed_as_a_script_is_the_same_run() {
             *row = (int(&hold["buttons"]) as u16, int(&hold["stick"][0]) as i8, int(&hold["stick"][1]) as i8);
         }
     }
-    let mut scripted = lab.scripted("scripted", &script);
+    // The stamp comes from the run itself, as `script_from_run.py` takes it.
+    let table = lab.stamped_table("scripted", &script, generic["timing_stamp"].clone());
+    let (code, scripted, stderr) = lab.probe("scripted", 480, &["--field-scripts", &table]);
+    assert_eq!(code, 0, "{stderr}");
+    let mut scripted = scripted.unwrap();
     for run in [&mut generic, &mut scripted] {
         let holds = run["trace"]["holds"].as_array_mut().unwrap();
         assert!(holds.len() > 4, "{}", holds.len());

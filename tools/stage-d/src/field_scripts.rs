@@ -6,7 +6,7 @@
 
 use crate::driver::{Hold, PadState, Reason};
 use crate::save_manifest::{sha256_hex, Object};
-use fn64_boot_harness::field_replay::FieldScript;
+use fn64_boot_harness::field_replay::{FieldScript, TimingStamp};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
 pub mod start;
 
-pub const SCHEMA: &str = "fn64.field-scripts.v1";
+pub const SCHEMA: &str = "fn64.field-scripts.v2";
+/// It had no timing stamps.
+const UNSTAMPED_SCHEMA: &str = "fn64.field-scripts.v1";
 /// Row N is held during field N as Stage D counts them, which is not how K10 and shell field
 /// replay count: those fold the pumps before the guest starts VI into field 0.
 pub const FIELD_CLOCK: &str = "stage-d";
@@ -77,11 +79,16 @@ pub enum Rejection {
     TooLarge(Source),
     Malformed(Source, String),
     UnknownSchema,
+    UnstampedSchema,
     RomKey,
     ScriptDigestForm(Source),
     FieldClock(Source),
     ScriptPath(Source),
     Length(Source, u64),
+    StampForm(Source),
+    NoStamp(Source),
+    /// The parts of the stamp that differ, with the script's value and this build's.
+    Stamp(Source, Vec<(String, String, String)>),
     Rom(String),
     NoScript { rom: String },
     ScriptDigest { found: String },
@@ -100,11 +107,23 @@ impl fmt::Display for Rejection {
             Self::TooLarge(source) => write!(f, "{source} is over {MAX_FILE_BYTES} bytes"),
             Self::Malformed(source, e) => write!(f, "{source} is malformed: {e}"),
             Self::UnknownSchema => write!(f, "table: the schema is not {SCHEMA}"),
+            Self::UnstampedSchema => {
+                write!(f, "table: {UNSTAMPED_SCHEMA} has no timing stamps; make {SCHEMA} from a run of this build")
+            }
             Self::RomKey => write!(f, "table: a key is not a lowercase SHA-256"),
             Self::ScriptDigestForm(source) => write!(f, "{source}: sha256 is not a lowercase SHA-256"),
             Self::FieldClock(source) => write!(f, "{source}: the field clock is not {FIELD_CLOCK}"),
             Self::ScriptPath(source) => write!(f, "{source}: the path is not absolute or has a NUL"),
             Self::Length(source, n) => write!(f, "{source}: {n} fields is outside 1..={MAX_FIELDS}"),
+            Self::StampForm(source) => write!(f, "{source}: the timing stamp is malformed"),
+            Self::NoStamp(source) => write!(f, "{source} has no timing stamp; make it again from a run of this build"),
+            Self::Stamp(source, parts) => {
+                write!(f, "{source} was made under another timing stamp:")?;
+                for (part, script, build) in parts {
+                    write!(f, " {part} {script:.12}, not {build:.12};")?;
+                }
+                f.write_str(" make it again from a run of this build")
+            }
             Self::Rom(e) => write!(f, "ROM: {e}"),
             Self::NoScript { rom } => write!(f, "the table has no script for ROM {}", &rom[..12]),
             Self::ScriptDigest { found } => write!(f, "the script's SHA-256 is {found}, not the table's"),
@@ -142,6 +161,33 @@ struct Entry {
     path: PathBuf,
     sha256: String,
     fields: u64,
+    /// Of the run the script was made from. Without one it plays only when asked for.
+    timing_stamp: Option<Object<TimingStamp>>,
+}
+
+/// The stamp's parts, once each is known to be a number, a digest or a plain word: they are quoted
+/// in refusals and records.
+fn stamp_parts(stamp: &TimingStamp) -> Option<BTreeMap<String, String>> {
+    let serde_json::Value::Object(parts) = serde_json::to_value(stamp).expect("a stamp is plain JSON") else {
+        return None;
+    };
+    parts
+        .into_iter()
+        .map(|(part, value)| {
+            let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+            let hex = |digits| text.len() == digits && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let plain = match part.as_str() {
+                "protocol" => value.is_u64(),
+                "timing_revision" => {
+                    (1..=32).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                }
+                "policy_digest" => hex(64),
+                "raw_file_key" => hex(12),
+                _ => false,
+            };
+            plain.then_some((part, text))
+        })
+        .collect()
 }
 
 /// A derived map keeps the last of two equal keys, which would pick one of two scripts silently.
@@ -179,8 +225,10 @@ impl Table {
         let malformed = |e: serde_json::Error| Rejection::Malformed(Source::Table, position(&e));
         // The version decides which fields are known, so it is read first.
         let probe: SchemaProbe = serde_json::from_slice(bytes).map_err(malformed)?;
-        if probe.schema != SCHEMA {
-            return Err(Rejection::UnknownSchema);
+        match probe.schema.as_str() {
+            SCHEMA => {}
+            UNSTAMPED_SCHEMA => return Err(Rejection::UnstampedSchema),
+            _ => return Err(Rejection::UnknownSchema),
         }
         let document: Document = serde_json::from_slice(bytes).map_err(malformed)?;
         for (rom, Object(entry)) in &document.scripts {
@@ -199,6 +247,9 @@ impl Table {
             }
             if !(1..=MAX_FIELDS).contains(&entry.fields) {
                 return Err(Rejection::Length(script, entry.fields));
+            }
+            if entry.timing_stamp.as_ref().is_some_and(|Object(stamp)| stamp_parts(stamp).is_none()) {
+                return Err(Rejection::StampForm(script));
             }
         }
         Ok(Self { sha256: sha256_hex(bytes), scripts: document.scripts })
@@ -235,6 +286,8 @@ pub struct Binding {
     input_digest: String,
     field_clock: &'static str,
     fields: u64,
+    /// The script's, which is the run's own unless `--diag-unchecked-stamp` let it differ.
+    timing_stamp: Option<TimingStamp>,
 }
 
 impl Binding {
@@ -244,6 +297,19 @@ impl Binding {
 
     pub fn is_for(&self, rom_sha256: &str) -> bool {
         self.input_digest == rom_sha256
+    }
+
+    /// The same rows are other input under another guest clock, protocol, boot policy or ROM file.
+    pub fn check_stamp(&self, run: &TimingStamp) -> Result<(), Rejection> {
+        let source = Source::script(&self.input_digest);
+        let Some(script) = &self.timing_stamp else { return Err(Rejection::NoStamp(source)) };
+        if script == run {
+            return Ok(());
+        }
+        let parts = |stamp| stamp_parts(stamp).expect("checked with the table");
+        let differing = parts(script).into_iter().zip(parts(run).into_values());
+        let differing = differing.filter(|((_, script), build)| script != build);
+        Err(Rejection::Stamp(source, differing.map(|((part, script), build)| (part, script, build)).collect()))
     }
 }
 
@@ -284,6 +350,7 @@ pub fn bind(
         input_digest: rom,
         field_clock: FIELD_CLOCK,
         fields: entry.fields,
+        timing_stamp: entry.timing_stamp.as_ref().map(|Object(stamp)| stamp.clone()),
     };
     Ok((binding, Player { script, mute_from, held_until: 0 }))
 }

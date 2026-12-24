@@ -19,6 +19,7 @@ import stage_d  # noqa: E402
 
 ROM = "ab" * 32
 FIELDS = 120
+STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
 
 
 def hold(start, end, buttons=0x8000, stick=(0, 0)):
@@ -29,7 +30,7 @@ def record(holds=(), fields=FIELDS, **change):
     return {
         "schema": stage_d.RUN_SCHEMA, "rom_sha256": ROM, "target_fields": fields, "vi_fields": fields,
         "mute_from": None, "timed_out": False, "stopped_at_divergence": None, "crash": None, "save": None,
-        "trace": {"frame": ["0"] * fields, "holds": list(holds)},
+        "trace": {"frame": ["0"] * fields, "holds": list(holds)}, "timing_stamp": STAMP,
     } | change
 
 
@@ -74,12 +75,14 @@ class ScriptFromRun(unittest.TestCase):
     def test_the_runner_accepts_what_it_writes(self):
         other = "cd" * 32
         said = self.convert(self.save("a.json", record([hold(5, 9)])),
-                            self.save("b.json", record(rom_sha256=other, fields=60)))
+                            self.save("b.json", record(rom_sha256=other, fields=60, timing_stamp=STAMP | {"protocol": 6})))
         table = field_scripts.Table((self.out / "table.json").read_bytes())
         self.assertEqual(set(table.scripts), {ROM, other})
         for rom, fields in ((ROM, FIELDS), (other, 60)):
             self.assertEqual(table.expect(rom, fields)["fields"], fields)
             table.check_script(rom)
+        # Each script keeps the stamp of its own run.
+        self.assertEqual([table.scripts[rom]["timing_stamp"]["protocol"] for rom in (ROM, other)], [5, 6])
         script = self.out / f"{ROM[:12]}.json"
         self.assertEqual(json.loads(script.read_text()), script_from_run.rows(record([hold(5, 9)])))
         self.assertIn(hashlib.sha256(script.read_bytes()).hexdigest()[:12], said)
@@ -101,6 +104,8 @@ class ScriptFromRun(unittest.TestCase):
             ({"target_fields": FIELDS + 1}, "last field"), ({"target_fields": 0, "vi_fields": 0}, "length"),
             ({"target_fields": field_scripts.MAX_FIELDS + 1}, "length"), ({"target_fields": True}, "length"),
             ({"trace": None}, "no trace"), ({"schema": None}, "not a fn64.stage-d.run.v1 record"),
+            ({"timing_stamp": None}, "no timing stamp"), ({"timing_stamp": STAMP | {"protocol": "5"}}, "stamp is malformed"),
+            ({"schema": "fn64.stage-d.unchecked-stamp-run.v1"}, "not a fn64.stage-d.run.v1 record"),
             ({"rom_sha256": None}, "name its ROM"), ({"rom_sha256": ROM.upper()}, "name its ROM"),
         ]:
             with self.subTest(change):

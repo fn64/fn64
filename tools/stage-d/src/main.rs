@@ -42,6 +42,8 @@ const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const SCHEMA: &str = "fn64.stage-d.run.v1";
 /// A run with `--diag-clock-shift`. No scorer knows it, so none can take such a record for a result.
 const SHIFTED_SCHEMA: &str = "fn64.stage-d.clock-shifted-run.v1";
+/// A run with `--diag-unchecked-stamp`. No scorer knows it either.
+const UNCHECKED_SCHEMA: &str = "fn64.stage-d.unchecked-stamp-run.v1";
 
 #[cfg(unix)]
 fn thread_cpu_secs() -> Option<f64> {
@@ -108,17 +110,23 @@ struct Args {
     save_chips: Option<PathBuf>,
     /// Diagnostic: start CP0 Count this many ticks late. Such a run is never scored.
     diag_clock_shift: Option<u32>,
+    /// Diagnostic: play a script whose timing stamp is missing or another build's. Never scored.
+    diag_unchecked_stamp: bool,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> (--policy <policy.toml> | --field-scripts <table.json>) \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
-[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS]";
+[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS] [--diag-unchecked-stamp]";
 
 impl Args {
     /// The schema of every record this process writes, whatever ends the run.
     fn schema(&self) -> &'static str {
-        if self.diag_clock_shift.is_some() { SHIFTED_SCHEMA } else { SCHEMA }
+        match (self.diag_unchecked_stamp, self.diag_clock_shift) {
+            (true, _) => UNCHECKED_SCHEMA,
+            (false, Some(_)) => SHIFTED_SCHEMA,
+            (false, None) => SCHEMA,
+        }
     }
 }
 
@@ -143,6 +151,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut controller_pak = false;
     let mut save_chips = None;
     let mut diag_clock_shift = None;
+    let mut diag_unchecked_stamp = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -177,6 +186,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
                 assert!(ticks != 0, "--diag-clock-shift 0 is an ordinary run; leave it out");
                 assert!(diag_clock_shift.replace(ticks).is_none(), "--diag-clock-shift given twice");
             }
+            "--diag-unchecked-stamp" => diag_unchecked_stamp = true,
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -228,6 +238,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         );
     } else {
         assert!(policy.is_some(), "{USAGE}");
+        assert!(!diag_unchecked_stamp, "--diag-unchecked-stamp needs --field-scripts");
     }
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
@@ -250,6 +261,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         controller_pak,
         save_chips,
         diag_clock_shift,
+        diag_unchecked_stamp,
     }
 }
 
@@ -271,12 +283,11 @@ impl ClockShift {
     fn after(default: u32, ticks: u32) -> Self {
         Self { ticks, entry_count: default.wrapping_add(ticks) }
     }
+}
 
-    /// Neither part is what a scorer pins, so none that checks the policy takes the record.
-    fn mark(self, (policy, sha256): (String, String)) -> (String, String) {
-        let mark = format!("clock-shift-{}", self.ticks);
-        (format!("{policy}+{mark}"), format!("{mark}:{sha256}"))
-    }
+/// Neither part is what a scorer pins, so none that checks the policy takes the record.
+fn mark((policy, sha256): (String, String), mark: String) -> (String, String) {
+    (format!("{policy}+{mark}"), format!("{mark}:{sha256}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -815,16 +826,19 @@ fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) 
     std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
 }
 
+/// Before anything was played: there is no record to write.
+fn refuse_script(why: &dyn std::fmt::Display) -> ! {
+    eprintln!("[stage-d] field-scripts refused: {why}");
+    std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
+}
+
 fn main() {
     run(parse_args(std::env::args().skip(1)), |args, options| boot::boot_with(&args.rom, options));
 }
 
 fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo) {
     let script = args.field_scripts.as_deref().map(|table| {
-        field_scripts::bind(table, &args.rom, args.fields, args.mute_from).unwrap_or_else(|rejection| {
-            eprintln!("[stage-d] field-scripts refused: {rejection}");
-            std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
-        })
+        field_scripts::bind(table, &args.rom, args.fields, args.mute_from).unwrap_or_else(|rejection| refuse_script(&rejection))
     });
     let bound = args.save_manifest.as_deref().map(|manifest| {
         save_manifest::bind(manifest, &args.rom, args.save_dir.as_deref()).unwrap_or_else(|rejection| {
@@ -852,10 +866,11 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         (None, Some((binding, _))) => ("field-script".to_string(), binding.script_sha256().to_string()),
         _ => unreachable!("parse_args admits exactly one input source"),
     };
-    let policy_id = match clock_shift {
-        Some(shift) => shift.mark(policy_id),
-        None => policy_id,
-    };
+    let marks = [
+        clock_shift.map(|shift| format!("clock-shift-{}", shift.ticks)),
+        args.diag_unchecked_stamp.then(|| "unchecked-stamp".to_string()),
+    ];
+    let policy_id = marks.into_iter().flatten().fold(policy_id, mark);
     POLICY_ID.set(policy_id).expect("policy id once");
     let (field_script, player) = script.unzip();
     *RUN.lock().unwrap() = Some(Run {
@@ -923,17 +938,11 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
     }
     if let Some(binding) = &field_script {
         if !binding.is_for(&info.rom_sha256_hex) {
-            eprintln!("[stage-d] field-scripts refused: the ROM changed after its script was bound");
-            std::process::exit(field_scripts::HARNESS_FAILURE_EXIT);
+            refuse_script(&"the ROM changed after its script was bound");
         }
     }
     let mut power_on =
         PowerOn { save_type: info.save_type.clone(), save: Held::Blank, controller_pak: Held::None };
-    // Created only for an accepted boot, so a refused one can be retried in the same directory.
-    if args.rcp_trace.is_some() {
-        let kernel = fn64_abi::executor_control_evidence_snapshot().kernel_authority;
-        rcp_trace::open(&args.out_dir, kernel).expect("open private RCP trace");
-    }
     if let Some(table) = chips {
         let binding = table.bind(&info.rom_sha256_hex, policy.as_ref().expect("checked in parse_args"));
         if binding.controller_pak {
@@ -956,7 +965,19 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         power_on.save = held;
         path
     });
-    let timing_stamp = power_on.stamp(&rom_file_sha256, info.host_kernel, entry_count);
+    let stamp = |entry_count| power_on.stamp(&rom_file_sha256, info.host_kernel, entry_count);
+    let timing_stamp = stamp(entry_count);
+    if let Some(binding) = field_script.as_ref().filter(|_| !args.diag_unchecked_stamp) {
+        // A clock shift is asked for on top of the script and has a schema of its own.
+        if let Err(rejection) = binding.check_stamp(&stamp(None)) {
+            refuse_script(&rejection);
+        }
+    }
+    // Created only for an accepted boot, so a refused one can be retried in the same directory.
+    if args.rcp_trace.is_some() {
+        let kernel = fn64_abi::executor_control_evidence_snapshot().kernel_authority;
+        rcp_trace::open(&args.out_dir, kernel).expect("open private RCP trace");
+    }
     with_run(|run| {
         run.cart_id = Some(info.cart_id.clone());
         run.rom_sha256 = Some(info.rom_sha256_hex.clone());
@@ -1323,6 +1344,21 @@ mod tests {
         for extra in [&["0"][..], &["-7"], &["7", "--diag-clock-shift", "8"]] {
             assert!(parsed(&[&["--diag-clock-shift"], extra].concat()).is_err(), "{extra:?}");
         }
+    }
+
+    #[test]
+    fn an_unchecked_stamp_is_opt_in_needs_a_script_and_has_a_schema_no_scorer_knows() {
+        let parse = |player: [&str; 2], extra: &[&str]| {
+            let args: Vec<String> =
+                ["--rom", "r", "--out-dir", "o"].iter().chain(&player).chain(extra).map(|s| s.to_string()).collect();
+            std::panic::catch_unwind(|| parse_args(args)).ok()
+        };
+        let script = ["--field-scripts", "t"];
+        let schema = |extra: &[&str]| parse(script, extra).unwrap().schema();
+        assert_eq!(schema(&[]), "fn64.stage-d.run.v1");
+        assert_eq!(schema(&["--diag-unchecked-stamp"]), "fn64.stage-d.unchecked-stamp-run.v1");
+        assert_eq!(schema(&["--diag-unchecked-stamp", "--diag-clock-shift", "7"]), "fn64.stage-d.unchecked-stamp-run.v1");
+        assert!(parse(["--policy", "p"], &["--diag-unchecked-stamp"]).is_none());
     }
 
     #[test]

@@ -301,10 +301,14 @@ def field_script_matches(run: dict, expected: dict | None) -> bool:
         return "field_script" not in run and HARNESS_FAILURE not in run
     if "trace" not in run and "field_script" not in run:
         return True
-    rom = run.get("rom_sha256")
-    # As text, because in Python True == 1 == 1.0. A crash during boot precedes the ROM digest.
-    return (json.dumps(run.get("field_script"), sort_keys=True) == json.dumps(expected, sort_keys=True)
-            and (rom == expected["input_digest"] or (rom is None and bool(run.get("crash")))))
+    # As text, because in Python True == 1 == 1.0.
+    same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # noqa: E731
+    if not same(run.get("field_script"), expected):
+        return False
+    # A crash during boot precedes the ROM digest and the stamp, which are written together.
+    if run.get("rom_sha256") is None:
+        return bool(run.get("crash"))
+    return run["rom_sha256"] == expected["input_digest"] and same(run.get("timing_stamp"), expected["timing_stamp"])
 
 
 def harness_failure(records) -> str | None:

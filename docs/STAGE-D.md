@@ -242,13 +242,17 @@ See the Stage D tool README for the observation-only comparison.
 Opt-in. `--field-scripts TABLE` replaces the generic player with one fixed
 script per ROM. The script is the field replay that K10 and the shell already
 read ([FAST-LOOP.md](FAST-LOOP.md#field-indexed-replay)). That form has no
-game, version or field numbers, so a private `fn64.field-scripts.v1` table,
+game, version or field numbers, so a private `fn64.field-scripts.v2` table,
 keyed by normalized ROM SHA-256, supplies them. The README has the format.
 
 - **Clock.** Row N is held during field N as Stage D counts fields. A pump
   without a VI edge counts as a field here. K10 and shell replay fold the ones
   before the guest starts VI into field 0, so their rows would play early. Each
   entry must declare `field_clock: "stage-d"`, and nothing else is accepted.
+- **One build's timing.** Each script carries the timing stamp of the run it was
+  made from, and plays only under the same guest clock, protocol, boot policy and
+  ROM file. Another stamp, or none, is refused before field 0. The probe's
+  `--diag-unchecked-stamp` plays it as a diagnostic that nothing scores.
 - **Every row or nothing.** The driven run is exactly as long as the script: at
   least `driven_s`, at most 15 minutes. D0 is then surviving all of it, the late
   checks still cover the last `late_window_s`, and the late probe still mutes at
@@ -277,7 +281,8 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   rows, with reason `script`.
 
 A script fits one build and one starting clock. A change in guest timing can
-send the same input down another path. The probe's `--diag-clock-shift TICKS`
+send the same input down another path. The stamp catches one only if it changes
+the timing revision or the protocol; other runtime changes keep the stamp. The probe's `--diag-clock-shift TICKS`
 tests that by starting CP0 Count late; its records have a schema of their own,
 so no scorer takes them. `script_from_run.py` makes a script from a saved
 driven run.
