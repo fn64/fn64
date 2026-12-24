@@ -466,6 +466,26 @@ buttons. gilrs drops the sign, so these need a digital SDL override.
 Two Android Admiral mappings lack D-pad entries, four combined Raphnet
 mappings lack L and one Windows Mayflash mapping lacks R.
 
+**Controller calibration.** On macOS the NSO N64 mapping with SDL GUID
+`030000007e0500001920000001000000` uses a fixed stick calibration. A
+12-second rest and full-travel check on one Bluetooth controller gave
+the following HID readings against a declared range of 0–65535. The
+center is the median during the first half-second at rest.
+
+| Axis | Negative direction | Center | Positive direction |
+| --- | ---: | ---: | ---: |
+| X (right positive) | 10608 | 32288 | 53536 |
+| Y (up positive) | 54719 | 31471 | 8655 |
+
+The shell centers and scales each direction before gilrs and game dead
+zones. A push to 95% of the measured distance from rest reaches full
+scale. Gain is limited to 2×. Another unit with the same center can
+fall 5% short of the measured travel and still reach full scale. Shorter
+travel undershoots. Longer travel saturates earlier, always within the
+configured gate. A different center shifts those thresholds. This seed
+stays fixed throughout play, recording and netplay. Other mappings keep
+their usual input range.
+
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
 `p3` / `p4`), `stick_sensitivity` (`0.5..=2.0`, default `1.0`), and

@@ -27,6 +27,7 @@ use crate::input_map::{
 /// are digital, 0.5 is the conventional half-travel threshold.
 const C_STICK_THRESHOLD: f32 = 0.5;
 
+mod calibration;
 #[cfg(test)]
 mod database;
 
@@ -320,7 +321,11 @@ pub struct Gamepads {
 impl Gamepads {
     pub fn new() -> Self {
         let mut ports = PortSlots::default();
-        let gilrs = match Gilrs::new() {
+        let gilrs = match gilrs::GilrsBuilder::new()
+            .with_default_filters(false)
+            .set_update_state(false)
+            .build()
+        {
             Ok(g) => {
                 let mut names = Vec::new();
                 for (id, pad) in g.gamepads() {
@@ -374,7 +379,7 @@ impl Gamepads {
         let Some(gilrs) = self.gilrs.as_mut() else {
             return;
         };
-        while let Some(Event { id, event, .. }) = gilrs.next_event() {
+        while let Some(Event { id, event, .. }) = calibration::next_event(gilrs) {
             match event {
                 EventType::ButtonPressed(button, _) => {
                     let (_, swapped_from) = self.ports.note_input(id);
