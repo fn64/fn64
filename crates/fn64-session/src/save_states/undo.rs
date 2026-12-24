@@ -785,23 +785,37 @@ impl UndoRing {
             }
         }
         all.sort_by_key(|file| file.seq);
-        let mut moves = Vec::new();
-        let mut free = 1;
-        for old in all {
-            while free < old.seq && self.is_taken(free) {
-                free += 1;
+        // An entry whose new name another program spoiled keeps its old number,
+        // and the newer ones are numbered again, above it.
+        let mut stuck = Vec::new();
+        loop {
+            let mut moves = Vec::new();
+            let mut free = 1;
+            for file in &mut all {
+                let old = *file;
+                while free < old.seq && self.is_taken(free) {
+                    free += 1;
+                }
+                let new = SeenFile { seq: free, ..old };
+                if free < old.seq && !stuck.contains(&old) && self.link(&old, &new) {
+                    self.renumber(&old, &new);
+                    moves.push((old, new));
+                    *file = new;
+                    free += 1;
+                } else {
+                    free = old.seq + 1;
+                }
             }
-            let new = SeenFile { seq: free, ..old };
-            if free < old.seq && self.link(&old, &new) {
-                self.renumber(&old, &new);
-                moves.push((old, new));
-                free += 1;
-            } else {
-                free = old.seq + 1;
+            let undone = self.finish_renumbering(moves);
+            for (old, new) in &undone {
+                self.renumber(new, old);
+                let moved = all.iter_mut().find(|file| *file == new);
+                moved.expect("every move is in the list").seq = old.seq;
             }
-        }
-        for (old, new) in self.finish_moves(moves) {
-            self.renumber(&new, &old);
+            let Some((failed, _)) = undone.first() else {
+                break;
+            };
+            stuck.push(*failed);
         }
         self.next_seq = self.highest_seq() + 1;
         dropped
@@ -833,6 +847,28 @@ impl UndoRing {
             .into_iter()
             .filter(|(old, new)| !self.retire(old, new) && !self.holds(new) && self.holds(old))
             .collect();
+        files::sync_dir(&self.directory);
+        undone
+    }
+
+    /// [`Self::finish_moves`] for `moves` ordered from the oldest entry to the
+    /// newest. The next run orders entries by number, so once one goes back to
+    /// its old number, every newer one does too.
+    fn finish_renumbering(&self, moves: Vec<(SeenFile, SeenFile)>) -> Vec<(SeenFile, SeenFile)> {
+        if moves.is_empty() {
+            return moves;
+        }
+        files::sync_dir(&self.directory);
+        let mut undone = Vec::new();
+        for (old, new) in moves {
+            if undone.is_empty() && self.retire(&old, &new) {
+                continue;
+            }
+            if self.holds(&old) && (!undone.is_empty() || !self.holds(&new)) {
+                self.retire(&new, &old);
+                undone.push((old, new));
+            }
+        }
         files::sync_dir(&self.directory);
         undone
     }

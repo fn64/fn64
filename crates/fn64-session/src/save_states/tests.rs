@@ -2004,6 +2004,40 @@ fn a_step_after_a_renumbering_that_half_failed_hides_no_entry() {
     });
 }
 
+/// Another program damages the new file of the older or the newer entry while
+/// they are renumbered. The next run still offers the newest entry first.
+#[test]
+fn a_renumbering_that_half_failed_keeps_the_order_for_the_next_run() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let [first, second, loaded] = [1, 2, 3].map(|n| next_state_with_save([n; 8]));
+        let file = |state: &[u8]| encode_file_with_meta(ROM, &SlotMeta::default(), state);
+        for damaged in [1, 2] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let dir = root.path().join("undo");
+            let names = UndoRing::new(dir.clone(), ROM);
+            write_atomically(&names.path_for(5), &file(&first)).expect("older entry");
+            write_atomically(&names.path_for(u64::MAX / 2), &file(&second)).expect("newer entry");
+            let mut ring = UndoRing::open(dir.clone(), ROM);
+            replace_before_removal(names.path_for(damaged), b"not a state".to_vec());
+            let next = LoadableState::decode(&loaded).expect("decode");
+            let done = ring.load_with_undo(next, SlotMeta::default(), |_: &LoadableState| {
+                Ok::<(), io::Error>(())
+            });
+            assert_removal_was_reached();
+            // The newer entry stays at the highest number, with no room above.
+            assert_eq!(done.is_ok(), damaged == 1);
+            let live = offered_saves(&ring)[0].clone();
+            assert_eq!(live[..2], [[1; 8], [2; 8]], "file {damaged}");
+            assert_eq!(live.len(), 2 + usize::from(done.is_ok()));
+            let reopened = offered_saves(&UndoRing::open(dir, ROM));
+            assert_eq!(reopened[0], live, "file {damaged}");
+            let bytes = std::fs::read(names.path_for(damaged)).expect("foreign file");
+            assert_eq!(bytes, b"not a state");
+        }
+    });
+}
+
 /// An older entry stays if the copy that made it redundant changes after the
 /// two were compared, and a file that takes the older one's name stays too.
 #[test]
