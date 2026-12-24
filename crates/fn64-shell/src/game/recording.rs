@@ -399,10 +399,12 @@ fn stop_reason(command: &EmuCommand) -> Option<End> {
         // The drawer changes presentation after the recorded native post-VI image.
         EmuCommand::Video(_) => return None,
         EmuCommand::Presented(r) if r.overlay_open_before || r.overlay_open_after => End::Settings,
-        EmuCommand::Shutdown {
-            path: "dropped-rom" | "restart-native" | "user-restart-now",
-            ..
-        } => End::Restart,
+        // No recorded game holds a player back: its save is in memory by choice.
+        EmuCommand::Leave { path } | EmuCommand::Shutdown { path, .. }
+            if matches!(*path, "dropped-rom" | "restart-engine" | "user-restart-now") =>
+        {
+            End::Restart
+        }
         _ => return None,
     })
 }
@@ -769,6 +771,11 @@ mod tests {
             assert_eq!(stop_reason(&cmd), Some(end));
             assert!(end.warning().unwrap().starts_with("Recording stopped."));
         }
+        let leave = |path| Leave { path };
+        for path in ["dropped-rom", "restart-engine", "user-restart-now"] {
+            assert_eq!(stop_reason(&leave(path)), Some(End::Restart));
+        }
+        assert_eq!(stop_reason(&leave("window-close")), None);
         assert_eq!(
             stop_reason(&Shutdown {
                 path: "close",

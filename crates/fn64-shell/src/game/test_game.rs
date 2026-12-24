@@ -4,13 +4,20 @@
 //! test binary: a test calls [`Game::play`], which starts [`child`] again with
 //! the scene to run there.
 
-use super::{trial, ControllerPortMask, EmuSession, PadLatch, RumbleLatch, Shell};
-use crate::emulation_session::PacedEmulator as _;
+use super::{
+    trial, BootedShell, ControllerPortMask, EmuCommand, EmuSession, Endpoint, ExitReport,
+    FramePayload, PadLatch, ReadyInfo, RumbleLatch, Shell,
+};
+use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
+use crate::controller_pak::tests::unsaved_pak;
 use crate::native_start::{self, EarlyPlay};
 use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
 use fn64_session::{DiscoverOptions, PreparedRom, SessionError};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ENTRY: u32 = 0x8000_0400;
@@ -157,10 +164,123 @@ fn child() {
     match scene.as_str() {
         "trial" => trial::play(&knobs, 20),
         "early play" => early_play(&knobs),
+        "pak" => leave_during_a_pak_write(knobs),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
     std::process::exit(0);
+}
+
+fn boot(knobs: &Knobs) -> (BootedShell, super::AbiTeardown) {
+    let (mut shell, abi) = Shell::boot(
+        knobs,
+        false,
+        PadLatch::default(),
+        ControllerPortMask::default(),
+        RumbleLatch::default(),
+    );
+    shell.started = true;
+    (shell, abi)
+}
+
+/// A shell that calls `before` with the number of each pump that is to follow.
+struct Observed<F> {
+    shell: BootedShell,
+    pumps: u32,
+    before: F,
+}
+
+impl<F: FnMut(u32)> PacedEmulator<ReadyInfo, FramePayload, EmuCommand> for Observed<F> {
+    fn schedule(&mut self) -> Schedule {
+        self.shell.schedule()
+    }
+
+    fn pump(&mut self, endpoint: &Endpoint) -> Flow {
+        self.pumps += 1;
+        (self.before)(self.pumps);
+        self.shell.pump(endpoint)
+    }
+
+    fn command(&mut self, endpoint: &Endpoint, command: EmuCommand) -> Flow {
+        self.shell.command(endpoint, command)
+    }
+}
+
+/// What the window hears after it asked a running game to end.
+fn answer(events: &Receiver<SessionEvent>) -> SessionEvent {
+    loop {
+        let event = events.recv_timeout(Duration::from_secs(20));
+        match event.expect("an answer") {
+            SessionEvent::Ready | SessionEvent::FrameReady => {}
+            event => return event,
+        }
+    }
+}
+
+const LEAVE: EmuCommand = EmuCommand::Leave {
+    path: "restart-engine",
+};
+
+/// The window asks for a restart while a field runs that writes to the pak,
+/// and the disk refuses that write after the field.
+fn leave_during_a_pak_write(knobs: Knobs) {
+    let saves = knobs.profile_paths().saves_dir().to_path_buf();
+    std::fs::create_dir_all(&saves).unwrap();
+    let recovered = saves.with_file_name("recovered");
+    let (event, events) = channel();
+    let event = std::sync::Mutex::new(event);
+    let waker = move |said| drop(event.lock().unwrap().send(said));
+    let (in_field, field_runs) = channel();
+    let (asked, was_asked) = channel();
+    let pumps = Arc::new(AtomicU32::new(0));
+    let seen = pumps.clone();
+    let session = EmuSession::spawn(Arc::new(waker), move |endpoint| {
+        let (mut shell, _abi) = boot(&knobs);
+        let sha = "b".repeat(64);
+        let (file, pak) = crate::controller_pak::tests::open_released(&saves, &sha).unwrap();
+        fn64_abi::attach_controller_pak(0, pak);
+        let file = std::rc::Rc::new(file);
+        shell.controller_pak_file = std::rc::Rc::downgrade(&file);
+        let path = file.path().to_path_buf();
+        let mut game = Observed {
+            shell,
+            pumps: 0,
+            before: move |pump| {
+                seen.store(pump, Ordering::SeqCst);
+                if pump == 3 {
+                    in_field.send(()).unwrap();
+                    was_asked.recv().unwrap();
+                    // Another program's file: the next flush leaves it alone.
+                    std::fs::write(&path, "in the way").unwrap();
+                    fn64_abi::attach_controller_pak(0, unsaved_pak(7));
+                }
+            },
+        };
+        run_paced(&mut game, &endpoint);
+        ExitReport { exit_code: None }
+    })
+    .unwrap();
+
+    field_runs.recv().unwrap();
+    assert!(session.send(LEAVE).is_ok());
+    asked.send(()).unwrap();
+    assert_eq!(answer(&events), SessionEvent::Stays);
+    let copies: Vec<_> = std::fs::read_dir(recovered)
+        .unwrap()
+        .map(|copy| std::fs::read(copy.unwrap().path()).unwrap()[0x4000])
+        .collect();
+    assert_eq!(copies, [7], "the player reads where this copy is");
+    let before = pumps.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pumps.load(Ordering::SeqCst) < before + 3 {
+        assert!(Instant::now() < deadline, "the game does not go on");
+        std::thread::yield_now();
+    }
+
+    assert!(session.send(LEAVE).is_ok());
+    assert_eq!(answer(&events), SessionEvent::Exited, "asked again");
+    assert!(session.join().is_ok());
+    println!("STAYED, THEN LEFT");
 }
 
 /// Plays until this start counts as a good one, which is after three fields.
@@ -172,15 +292,8 @@ fn early_play(knobs: &Knobs) {
     assert!(native_start::begin(&game));
 
     let knobs = knobs.clone();
-    let session = EmuSession::spawn(std::sync::Arc::new(|_| {}), move |endpoint| {
-        let (mut shell, _abi) = Shell::boot(
-            &knobs,
-            false,
-            PadLatch::default(),
-            ControllerPortMask::default(),
-            RumbleLatch::default(),
-        );
-        shell.started = true;
+    let session = EmuSession::spawn(Arc::new(|_| {}), move |endpoint| {
+        let (mut shell, _abi) = boot(&knobs);
         shell.early_play = EarlyPlay::of(3);
         let fields = || fn64_abi::device_trace_summary().vi_interrupts;
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -205,6 +318,17 @@ fn only_a_game_that_outlives_early_play_had_a_good_start() {
     let output = game.play("early play");
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("GOOD START AFTER 3\n"), "{output:?}");
+}
+
+#[test]
+fn a_restart_asked_for_during_a_pak_write_that_fails_waits_for_the_player() {
+    let game = Game {
+        colour: 0xf801,
+        spot: None,
+    };
+    let output = game.play("pak");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("STAYED, THEN LEFT"), "{output:?}");
 }
 
 #[test]

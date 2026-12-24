@@ -67,6 +67,8 @@ const SAVING_AGAIN: &str = "This game's Controller Pak is saved to disk again.";
 #[derive(Default)]
 pub struct FlushWatch {
     failing: bool,
+    /// The player asked to leave and was told where the unsaved pak is.
+    told: bool,
 }
 
 impl FlushWatch {
@@ -81,21 +83,22 @@ impl FlushWatch {
                 board.clear_warning(Warning::PakNotSaving);
                 board.clear_warning(Warning::PakRescued);
                 board.post(SAVING_AGAIN.to_owned(), false);
-                self.failing = false;
+                (self.failing, self.told) = (false, false);
             }
             _ => {}
         }
     }
 
-    /// The player asked to quit while the pak file refuses its changes. Try the
-    /// file again, or else put them somewhere the player can find them.
-    pub fn before_quit(&mut self, file: &ControllerPakFile, board: &SaveStateBoard) {
+    /// The player wants to leave. Store the pak, or else put its changes
+    /// somewhere the player can find them. Returns whether the game may end:
+    /// not before the player could read where that is.
+    pub fn before_quit(&mut self, file: &ControllerPakFile, board: &SaveStateBoard) -> bool {
         let flush = file.flush_port_one();
         // Before anything is logged: a log that blocks must not cost the copy.
         let rescued = flush.is_err().then(|| file.rescue());
         self.note(flush, board);
         let Some(rescued) = rescued else {
-            return;
+            return true;
         };
         let text = match rescued {
             Ok(path) => format!(
@@ -112,6 +115,7 @@ impl FlushWatch {
         };
         board.clear_warning(Warning::PakNotSaving);
         board.warn(Warning::PakRescued, text);
+        std::mem::replace(&mut self.told, true)
     }
 }
 

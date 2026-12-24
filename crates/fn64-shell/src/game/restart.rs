@@ -1,5 +1,5 @@
-//! Whether the player may leave this game now, and whether the app starts again
-//! once it has ended.
+//! What the player who leaves this game asked for, and whether the app starts
+//! again once it has ended.
 
 use std::path::{Path, PathBuf};
 
@@ -10,8 +10,8 @@ pub(super) struct Restart {
     requested: bool,
     /// A vetted ROM dropped on the running game; the restart boots it.
     next_rom: Option<PathBuf>,
-    /// The player asked to leave and was kept to read where the unsaved pak is.
-    pak_rescue_asked: bool,
+    /// Why the game was last asked to end. Unanswered so far.
+    leaving: Option<&'static str>,
 }
 
 impl Restart {
@@ -20,7 +20,7 @@ impl Restart {
             in_match,
             requested: false,
             next_rom: None,
-            pak_rescue_asked: false,
+            leaving: None,
         }
     }
 
@@ -32,29 +32,33 @@ impl Restart {
         Ok(())
     }
 
-    /// Start again, with `next_rom` or the same game. If that is not
-    /// [`Self::allowed`], nothing changes.
-    pub(super) fn request(&mut self, next_rom: Option<PathBuf>) -> Result<(), &'static str> {
+    /// Leave to start again, with `next_rom` or the same game. If that is not
+    /// [`Self::allowed`], nothing changes. Returns whether to ask the game: it
+    /// may have been asked already.
+    pub(super) fn request(
+        &mut self,
+        why: &'static str,
+        next_rom: Option<PathBuf>,
+    ) -> Result<bool, &'static str> {
         self.allowed()?;
         (self.requested, self.next_rom) = (true, next_rom);
-        Ok(())
+        Ok(self.leaving.replace(why).is_none())
     }
 
-    /// The player wants to leave, to restart or for good. Returns whether the
-    /// game ends now. While the Controller Pak cannot be saved, it goes on the
-    /// first time, and a requested restart is forgotten.
-    pub(super) fn leave(&mut self, pak_unsaved: bool) -> bool {
-        if pak_unsaved && !self.pak_rescue_asked {
-            self.pak_rescue_asked = true;
-            (self.requested, self.next_rom) = (false, None);
-            return false;
-        }
-        true
+    /// Leave for good, even if a restart was asked for just before. Returns
+    /// whether to ask the game.
+    pub(super) fn close(&mut self, why: &'static str) -> bool {
+        (self.requested, self.next_rom) = (false, None);
+        self.leaving.replace(why).is_none()
     }
 
-    /// The Controller Pak saves again: the next trouble keeps the player anew.
-    pub(super) fn pak_is_saved(&mut self) {
-        self.pak_rescue_asked = false;
+    /// The game goes on: what the player asked for does not happen later.
+    pub(super) fn stays(&mut self) {
+        *self = Self::new(self.in_match);
+    }
+
+    pub(super) fn leaving(&self) -> Option<&'static str> {
+        self.leaving
     }
 
     pub(super) fn requested(&self) -> bool {
@@ -75,39 +79,42 @@ mod tests {
         for next_rom in [None, Some(PathBuf::from("dropped.z64"))] {
             let mut restart = Restart::new(true);
             assert!(restart.allowed().is_err());
-            assert!(restart.request(next_rom.clone()).is_err());
+            assert!(restart.request("restart", next_rom.clone()).is_err());
             assert!(!restart.requested());
-            assert_eq!(restart.next_rom(), None);
+            assert_eq!((restart.next_rom(), restart.leaving()), (None, None));
 
             let mut restart = Restart::new(false);
-            assert_eq!(restart.request(next_rom.clone()), Ok(()));
+            assert_eq!(restart.request("restart", next_rom.clone()), Ok(true));
             assert!(restart.requested());
             assert_eq!(restart.next_rom(), next_rom.as_deref());
         }
     }
 
     #[test]
-    fn a_restart_kept_back_for_an_unsaved_pak_does_not_happen_later() {
+    fn a_restart_the_game_refused_does_not_happen_later() {
         let rom = || Some(PathBuf::from("dropped.z64"));
         let mut restart = Restart::new(false);
-        restart.request(rom()).unwrap();
-        assert!(!restart.leave(true), "the player reads where the pak is");
+        assert_eq!(restart.request("restart", rom()), Ok(true));
+        restart.stays();
         assert!(!restart.requested());
-        assert_eq!(restart.next_rom(), None);
+        assert_eq!((restart.next_rom(), restart.leaving()), (None, None));
         // Closing the window then only closes it.
-        assert!(restart.leave(true));
+        assert!(restart.close("close"), "the game is asked anew");
         assert!(!restart.requested());
+        restart.stays();
+        assert_eq!(restart.request("restart", rom()), Ok(true));
+        assert!(restart.requested());
+    }
 
-        // Asking for the restart again does restart.
-        restart.request(rom()).unwrap();
-        assert!(restart.leave(true));
-        assert_eq!(
-            (restart.requested(), restart.next_rom()),
-            (true, rom().as_deref())
-        );
-
-        restart.pak_is_saved();
-        assert!(!restart.leave(true), "new trouble");
-        assert!(restart.leave(false));
+    #[test]
+    fn the_game_is_asked_once_and_the_last_wish_counts() {
+        let mut restart = Restart::new(false);
+        assert_eq!(restart.request("restart", None), Ok(true));
+        assert!(!restart.close("close"), "it has not answered yet");
+        assert!(!restart.requested());
+        assert_eq!(restart.leaving(), Some("close"));
+        assert_eq!(restart.request("restart", None), Ok(false));
+        assert!(restart.requested());
+        assert_eq!(restart.leaving(), Some("restart"));
     }
 }

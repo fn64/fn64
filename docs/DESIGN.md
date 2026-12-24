@@ -1206,8 +1206,9 @@ the same choice for a game that leaves no time to open its drawer. As long as th
 two agree every launch of that game is dynamic; Restart in Native removes the
 file, and another build ends the choice. Both restarts are refused in a match
 by the check that also guards a dropped ROM (`game/restart.rs`), before anything
-is written. While a Controller Pak cannot be saved, the first request only says
-where the copy is. The choice is kept, the restart is not.
+is written. The emulation thread then ends the game between two fields, after
+storing its saves once more. If a Controller Pak cannot be stored, the first
+request only says where the copy is. The choice is kept, the restart is not.
 
 [Switching to a finished build during play](plans/switch-to-native-now.md) is
 only proposed.

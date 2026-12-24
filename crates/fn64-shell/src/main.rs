@@ -988,6 +988,7 @@ mod game {
         interp_capture_error_logged: bool,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush: crate::controller_pak::FlushWatch,
+        cartridge_flush: crate::save_file::CartridgeWatch,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
@@ -2415,7 +2416,8 @@ mod game {
                     .as_ref()
                     .map(std::rc::Rc::downgrade)
                     .unwrap_or_default(),
-                controller_pak_flush: crate::controller_pak::FlushWatch::default(),
+                controller_pak_flush: Default::default(),
+                cartridge_flush: Default::default(),
                 #[cfg(fn64_game_linked)]
                 rdram: GuestRdram::shell_owned(rdram),
                 #[cfg(not(fn64_game_linked))]
@@ -4533,6 +4535,27 @@ mod game {
             })
         }
 
+        /// Whether the game may end because the player leaves it. Every save is
+        /// on disk by then, or the player has read which one is not.
+        ///
+        /// The interleaving closed here: the window asks for a restart while a
+        /// field runs that writes to the pak, and the flush after that field
+        /// fails. The window cannot know, so it must not decide. This runs on
+        /// `fn64-emu` between two fields, and if it returns `true` no other
+        /// field follows, so nothing is written after this last flush.
+        fn may_leave(&mut self) -> bool {
+            let board = &self.save_state_board;
+            // Both, so that the player reads everything at once.
+            let pak = self
+                .controller_pak_file
+                .upgrade()
+                .is_none_or(|file| self.controller_pak_flush.before_quit(&file, board));
+            let cartridge = self
+                .cartridge_flush
+                .before_quit(fn64_abi::flush_save(), board);
+            pak && cartridge
+        }
+
         fn ready_info(&mut self, knobs: &crate::cli::Knobs) -> ReadyInfo {
             let profile_paths = knobs.profile_paths();
             ReadyInfo {
@@ -4646,7 +4669,7 @@ mod game {
             flow
         }
 
-        fn command(&mut self, _endpoint: &Endpoint, command: EmuCommand) -> Flow {
+        fn command(&mut self, endpoint: &Endpoint, command: EmuCommand) -> Flow {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if self.recording.is_some() {
                 self.play_command(&command);
@@ -4665,11 +4688,12 @@ mod game {
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
-                EmuCommand::RescuePak => {
-                    if let Some(file) = self.controller_pak_file.upgrade() {
-                        self.controller_pak_flush
-                            .before_quit(&file, &self.save_state_board);
+                EmuCommand::Leave { path } => {
+                    if self.may_leave() {
+                        self.exit_path = path;
+                        return Flow::Exit;
                     }
+                    endpoint.stay();
                 }
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
@@ -4864,7 +4888,7 @@ mod game {
                     | EmuCommand::LoadState { .. }
                     | EmuCommand::UndoLoad { .. }
                     | EmuCommand::RedoLoad { .. }
-                    | EmuCommand::RescuePak
+                    | EmuCommand::Leave { .. }
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );

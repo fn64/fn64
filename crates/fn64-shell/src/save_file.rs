@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fn64_boot_harness::CartridgeSaveChip;
+
+use crate::save_states::{SaveStateBoard, Warning};
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub use crate::controller_pak::ControllerPakFile;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
@@ -130,6 +132,32 @@ impl fn64_runtime::SaveStorage for DeferredSaveStorage {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.as_mut().map_or(Ok(()), |file| file.flush())
+    }
+}
+
+/// Tells a player who wants to leave that the cartridge save would be lost.
+#[derive(Default)]
+pub struct CartridgeWatch {
+    told: bool,
+}
+
+impl CartridgeWatch {
+    /// `flush` is what storing the save just came to. Returns whether the game
+    /// may end: not before the player could read that it is not stored.
+    pub fn before_quit(&mut self, flush: io::Result<()>, board: &SaveStateBoard) -> bool {
+        let Err(error) = flush else {
+            if std::mem::take(&mut self.told) {
+                board.clear_warning(Warning::CartridgeNotSaving);
+            }
+            return true;
+        };
+        eprintln!("[fn64-shell] ERROR: cartridge save flush failed: {error}");
+        board.warn(
+            Warning::CartridgeNotSaving,
+            "fn64 can't write this game's save file to disk. Close again to quit without the \
+             new saves.",
+        );
+        std::mem::replace(&mut self.told, true)
     }
 }
 

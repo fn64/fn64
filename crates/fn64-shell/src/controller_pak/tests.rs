@@ -506,7 +506,7 @@ fn a_recovery_copy_goes_to_the_first_folder_that_takes_it() {
 }
 
 /// A pak whose last change no file has.
-fn unsaved_pak(value: u8) -> fn64_runtime::ControllerPak {
+pub(crate) fn unsaved_pak(value: u8) -> fn64_runtime::ControllerPak {
     let mut pak = fn64_runtime::ControllerPak::from_raw_image(image(1).into()).unwrap();
     pak.raw_write_block(0x4000, &[value; fn64_runtime::pfs::PFS_BLOCK_SIZE])
         .unwrap();
@@ -528,9 +528,10 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
 
     let board = SaveStateBoard::default();
     let mut watch = FlushWatch::default();
-    watch.note(file.flush_port_one(), &board);
-    assert!(board.has_warning(Warning::PakNotSaving));
-    watch.before_quit(&file, &board);
+    assert!(
+        !watch.before_quit(&file, &board),
+        "nobody was told before, not even that it does not save"
+    );
     assert!(!board.has_warning(Warning::PakNotSaving));
     let copies: Vec<PathBuf> = fs::read_dir(dir.path().join("recovered"))
         .unwrap()
@@ -555,13 +556,19 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
     assert_eq!(fs::read(copy).unwrap()[0x4000], 3);
     assert_eq!(fs::read(&moved).unwrap()[0x4000], 2);
 
+    assert!(watch.before_quit(&file, &board), "the player knows");
+
     // The file is back when the player quits, and is tried once more.
     fs::rename(&aside, file.path()).unwrap();
-    watch.before_quit(&file, &board);
+    assert!(watch.before_quit(&file, &board));
     assert!(board.snapshot().warnings.is_empty());
     assert_eq!(board.take_notice().expect("notice").text, SAVING_AGAIN);
     assert_eq!(fs::read(file.path()).unwrap()[0x4000], 3);
     file.flush_or_rescue().unwrap();
+
+    fn64_abi::attach_controller_pak(0, unsaved_pak(4));
+    fs::write(file.path(), image(9)).unwrap();
+    assert!(!watch.before_quit(&file, &board), "new trouble");
 }
 
 /// Nothing at the path of the last copy can hold up the player who quits.

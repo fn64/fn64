@@ -17,7 +17,7 @@ use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
-use crate::save_states::{SaveStateBoard, Warning};
+use crate::save_states::SaveStateBoard;
 use crate::video_config::RenderResolution;
 use fn64_ui::couch::{
     CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus, StateSlot,
@@ -321,7 +321,7 @@ impl WindowApp {
     }
 
     #[cfg(not(fn64_game_linked))]
-    fn choose_engine(&mut self, event_loop: &ActiveEventLoop, mode: EngineMode) {
+    fn choose_engine(&mut self, mode: EngineMode) {
         let Some(native) = &self.native else {
             return;
         };
@@ -336,7 +336,7 @@ impl WindowApp {
                 self.couch_note("This measured run ends at its pump budget.");
             }
             EngineChoice::Restart => match native.prefer(mode, &self.restart) {
-                Ok(()) => self.restart(event_loop, "restart-engine", None),
+                Ok(()) => self.restart("restart-engine", None),
                 Err(why) => self.couch_note(&why),
             },
         }
@@ -370,17 +370,12 @@ impl WindowApp {
         event_loop.exit();
     }
 
-    /// [`Self::shutdown`], asked for by the player. While the pak file refuses
-    /// the game's changes, the first time only puts a copy of them somewhere
-    /// else and says where: nobody can read that in a closed window.
-    fn quit(&mut self, event_loop: &ActiveEventLoop, path: &'static str, code: Option<i32>) {
-        let pak_unsaved = self.save_states.has_warning(Warning::PakNotSaving);
-        if !self.restart.leave(pak_unsaved) {
-            println!("[fn64-shell] {path}: waiting, the Controller Pak has unsaved changes");
-            self.send(EmuCommand::RescuePak);
-            return;
+    /// The player closes the game. `fn64-emu` decides whether that loses
+    /// anything they have not read about: see `Shell::may_leave`.
+    fn close(&mut self, path: &'static str) {
+        if self.restart.close(path) {
+            self.send(EmuCommand::Leave { path });
         }
-        self.shutdown(event_loop, path, code);
     }
 
     fn fail_presentation(
@@ -458,14 +453,10 @@ impl WindowApp {
     }
 
     /// Save and close this game, then start `next_rom` or the same one.
-    fn restart(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        why: &'static str,
-        next_rom: Option<std::path::PathBuf>,
-    ) {
-        match self.restart.request(next_rom) {
-            Ok(()) => self.quit(event_loop, why, Some(0)),
+    fn restart(&mut self, why: &'static str, next_rom: Option<std::path::PathBuf>) {
+        match self.restart.request(why, next_rom) {
+            Ok(true) => self.send(EmuCommand::Leave { path: why }),
+            Ok(false) => {}
             Err(refusal) => {
                 self.couch_note(refusal);
                 self.request_redraw_if_visible();
@@ -477,7 +468,7 @@ impl WindowApp {
     /// running game's saves are flushed first. A file that cannot boot leaves
     /// the running game alone.
     #[cfg(not(fn64_game_linked))]
-    fn switch_rom(&mut self, event_loop: &ActiveEventLoop, path: std::path::PathBuf) {
+    fn switch_rom(&mut self, path: std::path::PathBuf) {
         if self.census_armed {
             println!(
                 "[fn64-shell] dropped ROM IGNORED: FN64_PUMP_CENSUS is armed and this run ends \
@@ -488,7 +479,7 @@ impl WindowApp {
         match crate::rom_drop::vet_rom(&path) {
             Ok(path) => {
                 println!("[fn64-shell] switching to dropped ROM {}", path.display());
-                self.restart(event_loop, "dropped-rom", Some(path));
+                self.restart("dropped-rom", Some(path));
             }
             Err(error) => {
                 #[cfg(windows)]
@@ -718,10 +709,7 @@ impl WindowApp {
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.sample_live_preview(seq);
         }
-        self.run_dock(event_loop);
-        if event_loop.exiting() {
-            return;
-        }
+        self.run_dock();
         let input_visualizer = self
             .video
             .input_overlay_visible()
@@ -798,7 +786,7 @@ impl WindowApp {
                 self.send(EmuCommand::Debug(cmd));
             }
             if self.overlay.take_restart_requested() {
-                self.restart(event_loop, "user-restart-now", None);
+                self.restart("user-restart-now", None);
             }
             res
         } else {
@@ -868,7 +856,7 @@ impl WindowApp {
     }
 
     /// Run the Couch Drawer for this presentation and act on what it reports.
-    fn run_dock(&mut self, event_loop: &ActiveEventLoop) {
+    fn run_dock(&mut self) {
         let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
             return;
         };
@@ -922,7 +910,7 @@ impl WindowApp {
         for command in commands {
             let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
             if !dock.is_some_and(|dock| dock.send_to_room(&command)) {
-                self.apply_couch_command(event_loop, command);
+                self.apply_couch_command(command);
             }
         }
     }
@@ -967,7 +955,7 @@ impl WindowApp {
         self.send(EmuCommand::RedoLoad { thumbnail });
     }
 
-    fn apply_couch_command(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
+    fn apply_couch_command(&mut self, command: CouchCommand) {
         match command {
             CouchCommand::RomDropped(path) => {
                 let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -977,9 +965,9 @@ impl WindowApp {
                     return;
                 }
                 #[cfg(not(fn64_game_linked))]
-                self.switch_rom(event_loop, path);
+                self.switch_rom(path);
                 #[cfg(fn64_game_linked)]
-                let _ = (event_loop, path);
+                let _ = path;
                 return;
             }
             CouchCommand::SetDrawerOpen(_) => self.invalidate_present_cache(),
@@ -1037,7 +1025,7 @@ impl WindowApp {
                 self.couch_note("Texture packs are not available from the drawer yet.");
             }
             #[cfg(not(fn64_game_linked))]
-            CouchCommand::SetEngineMode(mode) => self.choose_engine(event_loop, mode),
+            CouchCommand::SetEngineMode(mode) => self.choose_engine(mode),
             #[cfg(fn64_game_linked)]
             CouchCommand::SetEngineMode(_) => {
                 self.couch_note("This build is linked to one engine.");
@@ -1299,7 +1287,7 @@ impl WindowApp {
                     return;
                 }
                 println!("[fn64-shell] window close requested -- exiting");
-                self.quit(event_loop, "window-close", None);
+                self.close("window-close");
             }
             WindowEvent::Resized(new_size) => {
                 self.invalidate_present_cache();
@@ -1311,7 +1299,7 @@ impl WindowApp {
                 self.invalidate_present_cache();
             }
             #[cfg(not(fn64_game_linked))]
-            WindowEvent::DroppedFile(path) => self.switch_rom(event_loop, path),
+            WindowEvent::DroppedFile(path) => self.switch_rom(path),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if let Some(controls) = self.audio_controls.as_ref() {
@@ -1341,7 +1329,7 @@ impl WindowApp {
                 if let Some(code) =
                     crate::overlay::resolve_shell_key(event.physical_key, &event.logical_key)
                 {
-                    self.handle_key(event_loop, code, event.state == ElementState::Pressed);
+                    self.handle_key(code, event.state == ElementState::Pressed);
                 }
             }
             WindowEvent::RedrawRequested if self.surface_occluded => {}
@@ -1379,7 +1367,7 @@ impl WindowApp {
                             self.send(EmuCommand::Debug(cmd));
                         }
                         if self.overlay.take_restart_requested() {
-                            self.restart(event_loop, "user-restart-now", None);
+                            self.restart("user-restart-now", None);
                         }
                     }
                 }
@@ -1393,7 +1381,7 @@ impl WindowApp {
         }
     }
 
-    fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, pressed: bool) {
+    fn handle_key(&mut self, code: KeyCode, pressed: bool) {
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if self.recording.strong_count() != 0 && super::recording::blocked_key(code) {
             return;
@@ -1533,7 +1521,7 @@ impl WindowApp {
                 return;
             }
             println!("[fn64-shell] Esc pressed -- exiting");
-            self.quit(event_loop, "escape-key", None);
+            self.close("escape-key");
             return;
         }
         if self.pad.apply(&self.config, code, pressed) {
@@ -1560,9 +1548,6 @@ impl WindowApp {
         #[cfg(not(fn64_game_linked))]
         if let Some(building) = self.native.as_ref().and_then(NativeBuild::take_building) {
             crate::perf::set_build_running(building);
-        }
-        if !self.save_states.has_warning(Warning::PakNotSaving) {
-            self.restart.pak_is_saved();
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -1690,9 +1675,18 @@ impl WindowApp {
                     }
                 }
             }
+            SessionEvent::Stays => {
+                println!("[fn64-shell] the game goes on: leaving would lose unsaved progress");
+                self.restart.stays();
+                self.request_redraw_if_visible();
+            }
             SessionEvent::Exited => {
-                // fn64-emu ended on its own (bounded run, frame trip, failure);
-                // its teardown already ran. Join after the loop returns.
+                // The player left, or fn64-emu ended on its own (bounded run,
+                // frame trip, failure); its teardown already ran. Join after
+                // the loop returns.
+                if let Some(path) = self.restart.leaving() {
+                    self.exit_path = path;
+                }
                 self.shutdown_sent = true;
                 event_loop.exit();
             }

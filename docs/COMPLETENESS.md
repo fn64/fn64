@@ -188,6 +188,12 @@ file and is memory-only, the game plays without its pak, or a load, Undo or Redo
 put a save in the game that the save files do not hold yet. When a file takes
 the changes again, the warning goes and one message says so.
 
+Closing the window, a restart and a dropped ROM are decided by the emulation
+thread between two fields. It stores the pak and the cartridge save once more,
+and the game ends only if that worked or the player has read that it did not. So
+a write that fails in the very last field is not missed. A restart that has to
+wait does not happen later by itself.
+
 If the pak still cannot be saved when the player closes the window, fn64 writes
 it, with the unsaved changes, to
 `<sha256>.p1.unsaved-<unix-seconds>.mpk` in `<profile>/recovered`, or else in
@@ -198,12 +204,11 @@ something other than a plain save file is there, fn64 leaves that alone and make
 another copy. To use the copy, quit fn64 and copy it over the pak file.
 
 Known gaps in telling the player, all tracked in #1112: quitting from the macOS
-menu makes the same copy but can only name it in the log; the first failure can
-come with the last write of a session, when the window is closing; the message is
-part of the drawer, so it is not on screen before the game's first picture, may
-be behind the settings, and is missing in a window without the drawer; and a copy
-made as the session ends can be at another path than the one that was shown,
-which only the log says.
+menu makes the same copy but can only name it in the log; the message is part of
+the drawer, so it is not on screen before the game's first picture, may be behind
+the settings, and is missing in a window without the drawer; and a copy made as
+the session ends can be at another path than the one that was shown, which only
+the log says.
 
 Accepted as rare: another program replaces a file in the middle of a save with a
 different file of exactly the same bytes, which fn64 then replaces, though no

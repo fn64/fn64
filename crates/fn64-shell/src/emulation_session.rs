@@ -32,6 +32,8 @@ const COMMAND_CAPACITY: usize = 256;
 pub enum SessionEvent {
     Ready,
     FrameReady,
+    /// The consumer asked the session to end, and it goes on instead.
+    Stays,
     Exited,
 }
 
@@ -286,6 +288,10 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
             (self.waker)(SessionEvent::FrameReady);
         }
         replaced
+    }
+
+    pub fn stay(&self) {
+        (self.waker)(SessionEvent::Stays);
     }
 
     pub fn pad(&self) -> PadLatch {

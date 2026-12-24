@@ -145,8 +145,9 @@ pub(super) enum EmuCommand {
     RedoLoad {
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },
-    /// The player asked to quit while the pak file refuses the game's changes.
-    RescuePak,
+    /// The player wants to leave. The game ends if that loses nothing the
+    /// player has not read about, or answers `SessionEvent::Stays`.
+    Leave { path: &'static str },
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {

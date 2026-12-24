@@ -72,7 +72,7 @@ pub enum Warning {
     PakNotSaving,
     /// As above, and the player asked to quit and reads where a copy is.
     PakRescued,
-    /// The cartridge save has no file.
+    /// The cartridge save has no file, or the file refuses it.
     CartridgeNotSaving,
     /// The game runs without the pak it should have.
     PakUnused,
