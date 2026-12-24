@@ -1145,6 +1145,7 @@ dependencies = [
  "fn64-app",
  "fn64-audio",
  "fn64-boot-harness",
+ "fn64-cpu-runtime",
  "fn64-net",
  "fn64-render",
  "fn64-render-reference",

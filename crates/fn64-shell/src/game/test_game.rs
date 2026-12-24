@@ -12,8 +12,11 @@ use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
 use crate::controller_pak::tests::unsaved_pak;
 use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
+use crate::native_program::{self, NativeCode};
 use crate::native_start::{self, EarlyPlay};
-use fn64_session::{DiscoverOptions, PreparedRom, SessionError};
+use fn64_cpu_runtime::{BankId, BlockExit, BlockRun, CodeBank, GuestPc, ProgramArtifactIdentity};
+use fn64_session::{DiscoverOptions, GeneratedProgram, PreparedRom, SessionError};
+use sha2::Digest as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -38,7 +41,7 @@ pub(super) fn discover(rom: &[u8], options: DiscoverOptions) -> Result<PreparedR
 }
 
 /// A game that paints the screen once and then waits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Game {
     /// RGBA 5551.
     colour: u16,
@@ -76,6 +79,34 @@ mod asm {
         i(5, rs, rt, words as u32)
     }
     pub const NOP: u32 = 0;
+}
+
+/// A native build of [`GAME`] with one compiled instruction, its first. The
+/// dynamic engine does the rest.
+fn native_build() -> GeneratedProgram {
+    let rom = GAME.rom();
+    let first = &rom[ROM_START as usize..][..4];
+    let word = u32::from_be_bytes(first.try_into().unwrap());
+    GeneratedProgram {
+        rom_digest: sha2::Sha256::digest(&rom).into(),
+        code: CodeBank::new(BankId::new(1), GuestPc::new(ENTRY), vec![word]).unwrap(),
+        runner: |entry, _, ctx, _| {
+            assert_eq!(entry.pc.get(), ENTRY);
+            let high = FRAMEBUFFER & 0xffff_0000;
+            ctx.set_r(asm::T0 as u8, i64::from(high as i32) as u64);
+            let next = BlockExit::ResolveTransfer {
+                source_bank: entry.bank,
+                target_pc: GuestPc::new(ENTRY + 4),
+            };
+            BlockRun::new(next, 1)
+        },
+        artifact: ProgramArtifactIdentity::new([1; 32]),
+    }
+}
+
+/// Makes this process a native build of the game with the digest `rom`.
+fn install_native(rom: [u8; 32]) {
+    native_program::install(rom, NativeCode::Resident, native_build);
 }
 
 impl Game {
@@ -145,7 +176,6 @@ impl Game {
 
     /// Where a player with the folder `dir` has the cartridge save.
     fn save_file(self, dir: &tempfile::TempDir) -> std::path::PathBuf {
-        use sha2::Digest as _;
         let sha = format!("{:x}", sha2::Sha256::digest(self.rom()));
         let saves = knobs(dir.path()).profile_paths().saves_dir().to_path_buf();
         crate::save_file::save_path_for_sha(&saves, &sha)
@@ -193,6 +223,14 @@ fn child() {
     let knobs = knobs(&dir);
     match scene.as_str() {
         "trial" => trial::play(&knobs, 20),
+        "native trial" => {
+            install_native(native_build().rom_digest);
+            trial::play(&knobs, 20);
+        }
+        "trial of another game's build" => {
+            install_native([0; 32]);
+            trial::play(&knobs, 20);
+        }
         "early play" => early_play(&knobs),
         "pak" => leave_during_a_pak_write(knobs),
         "leave" => leave(knobs),
@@ -428,23 +466,44 @@ fn leaving_takes_a_second_ask_only_if_it_loses_the_cartridge_save() {
     }
 }
 
+/// The last report of a trial that ended well.
+fn trial_of(game: Game, scene: &str) -> Progress {
+    let output = game.play(scene);
+    let said = String::from_utf8_lossy(&output.stdout);
+    let last = said.lines().filter_map(Progress::parse).last();
+    assert!(output.status.success(), "{game:?} {scene}: {output:?}");
+    last.expect("a report")
+}
+
 #[test]
 fn a_trial_sees_whether_the_picture_has_more_than_one_colour() {
     const BLACK: u16 = 0x0001;
-    let game = |colour, spot| Game {
-        colour,
-        spot,
-        saves: false,
-    };
-    for (what, game, flat) in [
-        ("black", game(BLACK, None), true),
-        ("red", game(RED, None), true),
-        ("black with one red pixel", game(BLACK, Some(RED)), false),
+    for (colour, spot, flat) in [
+        (BLACK, None, true),
+        (RED, None, true),
+        (BLACK, Some(RED), false),
     ] {
-        let output = game.play("trial");
-        let said = String::from_utf8_lossy(&output.stdout);
-        let last = said.lines().filter_map(Progress::parse).last();
-        assert!(output.status.success(), "{what}: {output:?}");
-        assert_eq!(last, Some(Progress { fields: 20, flat }), "{what}");
+        let game = Game {
+            colour,
+            spot,
+            saves: false,
+        };
+        let seen = Progress {
+            fields: 20,
+            flat,
+            compiled: 0,
+        };
+        assert_eq!(trial_of(game, "trial"), seen, "{game:?}");
+    }
+}
+
+#[test]
+fn a_trial_counts_the_compiled_code_that_ran() {
+    for (scene, compiled) in [
+        ("trial", 0),
+        ("native trial", 1),
+        ("trial of another game's build", 0),
+    ] {
+        assert_eq!(trial_of(GAME, scene).compiled, compiled, "{scene}");
     }
 }

@@ -26,6 +26,8 @@ pub struct Progress {
     pub fields: u32,
     /// Every picture so far was one flat colour, or there was none.
     pub flat: bool,
+    /// How often the game entered code compiled for it.
+    pub compiled: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +35,7 @@ struct Line {
     schema: String,
     fields: u32,
     flat: bool,
+    compiled: u64,
 }
 
 impl Progress {
@@ -41,6 +44,7 @@ impl Progress {
             schema: SCHEMA.to_owned(),
             fields: self.fields,
             flat: self.flat,
+            compiled: self.compiled,
         };
         serde_json::to_string(&line).expect("a struct of plain values")
     }
@@ -51,6 +55,7 @@ impl Progress {
         (line.schema == SCHEMA).then_some(Self {
             fields: line.fields,
             flat: line.flat,
+            compiled: line.compiled,
         })
     }
 }
@@ -58,8 +63,9 @@ impl Progress {
 /// How one engine's trial ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// It played all [`FIELDS`] and exited.
-    Reached { flat: bool },
+    /// It played all [`FIELDS`] and exited. `native` is whether any compiled
+    /// code ran: a build for another ROM plays on the dynamic engine.
+    Reached { flat: bool, native: bool },
     /// It ended by itself before that, or badly after it.
     Crashed { fields: u32 },
     /// It was silent for too long: the game hangs, or the computer is slow.
@@ -83,7 +89,10 @@ impl Outcome {
     pub fn new(last: Option<Progress>, end: End) -> Self {
         let fields = last.map_or(0, |last| last.fields);
         match (end, last) {
-            (End::Success, Some(last)) if fields >= FIELDS => Self::Reached { flat: last.flat },
+            (End::Success, Some(last)) if fields >= FIELDS => Self::Reached {
+                flat: last.flat,
+                native: last.compiled > 0,
+            },
             (End::Success | End::Failure, _) => Self::Crashed { fields },
             (End::Killed, _) => Self::Killed,
             (End::Stalled, _) => Self::Stalled { fields },
@@ -111,14 +120,23 @@ pub fn judge<E>(
     use Outcome::{Crashed, Killed, Reached, Stalled};
     let undecided = |why: &str| Ok(Verdict::Undecided(why.to_owned()));
     match native {
-        Reached { flat: false } => Ok(Verdict::Passed { flat: false }),
-        Reached { flat: true } => match dynamic()? {
-            Reached { flat: true } => Ok(Verdict::Passed { flat: true }),
-            Reached { flat: false } => undecided("it shows no picture where Instant Play does"),
+        Reached { native: false, .. } => Ok(Verdict::Refused(
+            "it played without any of its compiled code".to_owned(),
+        )),
+        Reached { flat: false, .. } => Ok(Verdict::Passed { flat: false }),
+        Reached { flat: true, .. } => match dynamic()? {
+            Reached {
+                flat: true,
+                native: false,
+            } => Ok(Verdict::Passed { flat: true }),
+            Reached {
+                flat: false,
+                native: false,
+            } => undecided("it shows no picture where Instant Play does"),
             _ => undecided("it shows no picture, and Instant Play could not be compared"),
         },
         Crashed { fields } => match dynamic()? {
-            Reached { .. } => Ok(Verdict::Refused(format!(
+            Reached { native: false, .. } => Ok(Verdict::Refused(format!(
                 "it crashed after {fields} fields, and Instant Play did not"
             ))),
             _ => undecided("it crashed, and Instant Play did not get far enough either"),
@@ -139,14 +157,16 @@ mod tests {
         let progress = Progress {
             fields: 40,
             flat: true,
+            compiled: 7,
         };
         assert_eq!(Progress::parse(&progress.line()), Some(progress));
         for other in [
             "[fn64-shell] booting thread 0",
             "",
             "{}",
-            r#"{"schema":"fn64.trial-start.v2","fields":600,"flat":false}"#,
-            r#"{"schema":"fn64.trial-start.v1","fields":600}"#,
+            r#"{"schema":"fn64.trial-start.v2","fields":600,"flat":false,"compiled":7}"#,
+            r#"{"schema":"fn64.trial-start.v1","fields":600,"compiled":7}"#,
+            r#"{"schema":"fn64.trial-start.v1","fields":600,"flat":false}"#,
         ] {
             assert_eq!(Progress::parse(other), None, "{other}");
         }
@@ -154,28 +174,36 @@ mod tests {
 
     #[test]
     fn only_a_whole_trial_that_ended_well_is_a_full_one() {
-        let at = |fields, flat| Some(Progress { fields, flat });
+        let at = |fields, flat, compiled| {
+            Some(Progress {
+                fields,
+                flat,
+                compiled,
+            })
+        };
+        let reached = |flat, native| Outcome::Reached { flat, native };
         for (last, end, outcome) in [
+            (at(600, false, 1), End::Success, reached(false, true)),
+            (at(600, true, 1), End::Success, reached(true, true)),
+            (at(600, false, 0), End::Success, reached(false, false)),
             (
-                at(600, false),
-                End::Success,
-                Outcome::Reached { flat: false },
-            ),
-            (at(600, true), End::Success, Outcome::Reached { flat: true }),
-            (
-                at(590, false),
+                at(590, false, 1),
                 End::Success,
                 Outcome::Crashed { fields: 590 },
             ),
             (
-                at(600, false),
+                at(600, false, 1),
                 End::Failure,
                 Outcome::Crashed { fields: 600 },
             ),
             (None, End::Success, Outcome::Crashed { fields: 0 }),
             (None, End::Failure, Outcome::Crashed { fields: 0 }),
-            (at(600, false), End::Killed, Outcome::Killed),
-            (at(30, false), End::Stalled, Outcome::Stalled { fields: 30 }),
+            (at(600, false, 1), End::Killed, Outcome::Killed),
+            (
+                at(30, false, 1),
+                End::Stalled,
+                Outcome::Stalled { fields: 30 },
+            ),
         ] {
             assert_eq!(Outcome::new(last, end), outcome, "{last:?} {end:?}");
         }
@@ -184,20 +212,30 @@ mod tests {
     #[test]
     fn a_build_passes_or_fails_only_on_evidence() {
         use Outcome::{Crashed, Killed, Reached, Stalled};
-        const PICTURE: Outcome = Reached { flat: false };
-        const FLAT: Outcome = Reached { flat: true };
+        const fn reached(flat: bool, native: bool) -> Outcome {
+            Reached { flat, native }
+        }
+        const NATIVE: Outcome = reached(false, true);
+        const NATIVE_FLAT: Outcome = reached(true, true);
+        const PICTURE: Outcome = reached(false, false);
+        const FLAT: Outcome = reached(true, false);
         const CRASH: Outcome = Crashed { fields: 0 };
         const HANG: Outcome = Stalled { fields: 0 };
         for (native, dynamic, expected) in [
             // `None`: the dynamic engine is not asked.
-            (PICTURE, None, "passed"),
+            (NATIVE, None, "passed"),
+            (PICTURE, None, "refused"),
+            (FLAT, None, "refused"),
             (HANG, None, "undecided"),
             (Killed, None, "undecided"),
-            (FLAT, Some(FLAT), "passed flat"),
-            (FLAT, Some(PICTURE), "undecided"),
-            (FLAT, Some(CRASH), "undecided"),
-            (FLAT, Some(HANG), "undecided"),
-            (FLAT, Some(Killed), "undecided"),
+            (NATIVE_FLAT, Some(FLAT), "passed flat"),
+            (NATIVE_FLAT, Some(PICTURE), "undecided"),
+            (NATIVE_FLAT, Some(CRASH), "undecided"),
+            (NATIVE_FLAT, Some(HANG), "undecided"),
+            (NATIVE_FLAT, Some(Killed), "undecided"),
+            // A comparison that ran the native code as well is none.
+            (NATIVE_FLAT, Some(NATIVE_FLAT), "undecided"),
+            (CRASH, Some(NATIVE), "undecided"),
             (CRASH, Some(PICTURE), "refused"),
             (CRASH, Some(FLAT), "refused"),
             (CRASH, Some(CRASH), "undecided"),
@@ -218,6 +256,9 @@ mod tests {
             assert_eq!(verdict, expected, "{native:?} {dynamic:?}");
             assert_eq!(asked, dynamic.is_some(), "{native:?} {dynamic:?}");
         }
-        assert_eq!(judge(FLAT, || Err("interrupted")), Err("interrupted"));
+        assert_eq!(
+            judge(NATIVE_FLAT, || Err("interrupted")),
+            Err("interrupted")
+        );
     }
 }

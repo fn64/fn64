@@ -15,16 +15,25 @@ pub(super) fn play(knobs: &crate::cli::Knobs, fields: u32) {
         ControllerPortMask::default(),
         RumbleLatch::default(),
     );
-    let mut flat = true;
-    for fields in 1..=fields {
-        shell.pump_one_frame();
-        // As for the window, so a crash in the picture path counts too.
-        if shell.prepare_frame().is_some() {
-            flat &= shell.picture_is_flat();
-        }
-        if fields % REPORT_EVERY == 0 {
-            println!("{}", Progress { fields, flat }.line());
-        }
+    let (mut flat, mut compiled) = (true, 0);
+    for fields in (REPORT_EVERY..=fields).step_by(REPORT_EVERY as usize) {
+        // What ran, not what is installed.
+        let ((), ran) = fn64_cpu_runtime::measure_cpu_run(|| {
+            for _ in 0..REPORT_EVERY {
+                shell.pump_one_frame();
+                // As for the window, so a crash in the picture path counts too.
+                if shell.prepare_frame().is_some() {
+                    flat &= shell.picture_is_flat();
+                }
+            }
+        });
+        compiled += ran.counts().verified_aot_entries;
+        let progress = Progress {
+            fields,
+            flat,
+            compiled,
+        };
+        println!("{}", progress.line());
     }
     prepare_clean_exit(&mut shell, "trial-start", &mut abi);
 }

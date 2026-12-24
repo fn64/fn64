@@ -1177,26 +1177,29 @@ the start and the picture path, not play. In 57 games with a record of their
 first 600 fields, the first picture that is not one flat colour came by field
 178, so 600 is about three times the slowest.
 
-- **What decides.** All fields played and a picture seen: passed. A crash is
-  held against the same executable with `--no-native`: if that plays, the build
-  is refused and recorded like a compiler's failure; if not, nothing is decided.
-  So is a trial that only ever showed one flat colour, black included, unless
-  the dynamic engine shows no more by then, which passes. No report for 60 seconds, or an end by
-  SIGKILL, SIGTERM, SIGINT or SIGHUP, is undecided too: that can be the
-  computer. Each report, one per ten fields, starts the 60 seconds anew, so a
+- **What decides.** Its compiled code has to run: the trial counts the compiled
+  blocks the game entered (`measure_cpu_run`), and a build that plays without
+  any, for example one of another ROM, is refused. All fields played and a
+  picture seen: passed. A crash is held against the same executable with
+  `--no-native`: if that plays, the build is refused and recorded like a
+  compiler's failure; if not, nothing is decided. So is a trial that only ever
+  showed one flat colour, black included, unless the dynamic engine shows no
+  more by then, which passes. No report for 60 seconds, or an end by SIGKILL,
+  SIGTERM, SIGINT or SIGHUP, is undecided too: that can be the computer. Each report, one per ten fields, starts the 60 seconds anew, so a
   slow computer is not a hang.
 - **Undecided is not a pass.** The game stays on the dynamic engine and a later
   fn64 process tries again. The attempt is counted before it runs, so one that
-  takes the computer down counts. The third undecided one refuses the build. An
-  attempt that fn64 itself interrupts does not count. Compile Native after a
-  refusal gives the build that is there new attempts, without building it again.
+  takes the computer down counts. The third undecided one refuses the build, and
+  so do three that nobody saw the end of. An attempt that fn64 itself interrupts
+  does not count. Compile Native after a refusal gives the build that is there new attempts, without building it again.
 - **When.** Only while no window of the profile runs a game or a match, even if
   the player asked for the build. A game that starts ends the trial, which then
   waits. While a game runs the drawer says that the test comes after it.
 - **What it can touch.** It gets a copy of the ROM and an empty profile in a
-  folder of its own, which is removed afterwards. `FN64_*` and `ROM` are taken
-  out of its environment. It has the same guard process as a compiler, so
-  nothing is left if fn64 ends.
+  folder of its own, which is removed afterwards. `TMPDIR` is in there too, so a
+  Controller Pak it cannot store is rescued to nowhere else. `FN64_*` and `ROM`
+  are taken out of its environment. It has the same guard process as a compiler,
+  so nothing is left if fn64 ends.
 - **Whose result it is.** `trial.json` names the executable by digest. A build
   from before trials existed has none and is tried like a new one.
 

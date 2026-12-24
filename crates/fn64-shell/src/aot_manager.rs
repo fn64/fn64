@@ -285,7 +285,11 @@ impl Cache {
             };
         };
         let executable = &build.executable_sha256;
-        if self.trials(sha, executable).passed.is_none() {
+        let trials = self.trials(sha, executable);
+        if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
+            // Nobody recorded a failure if fn64 itself ended every time.
+            Standing::Failed(format!("{} tests of it did not finish", trials.attempts))
+        } else if trials.passed.is_none() {
             Standing::Untried
         } else if std::fs::read_to_string(self.declined(sha)).is_ok_and(|text| text == *executable)
         {
@@ -1541,6 +1545,9 @@ impl Shared {
         std::fs::write(&copy, &image.bytes).map_err(io(WHAT))?;
         let profile = ProfilePaths::resolve(Some(&staging.0));
         profile.create_saves_dir().map_err(io(WHAT))?;
+        // Where a Controller Pak is rescued to if the profile cannot take it.
+        let temporary = staging.0.join("tmp");
+        std::fs::create_dir(&temporary).map_err(io(WHAT))?;
         let log = log.try_clone().map_err(io(WHAT))?;
         let mut command = Command::new("/usr/bin/nice");
         command
@@ -1561,6 +1568,7 @@ impl Shared {
                 command.env_remove(name);
             }
         }
+        command.env("TMPDIR", temporary);
         let mut last = None;
         let patience = Some(engine.trial_patience);
         let (status, stalled) = self.supervise(rom, &command, log, patience, |line| {
@@ -2163,9 +2171,15 @@ pub(crate) mod tests {
             let game = format!(
                 "#!/bin/sh\nB={}\nNATIVE=yes\n\
                  for a; do [ \"$a\" = --no-native ] && NATIVE=no; done\n\
-                 echo '[fn64-shell] not a report'\n[ -e $B/plays ] && . $B/plays\necho '{}'\n",
+                 echo '[fn64-shell] not a report'\n[ -e $B/plays ] && . $B/plays\n\
+                 [ $NATIVE = yes ] && echo '{}' || echo '{}'\n",
                 bench.dir.path().display(),
-                PICTURE.line()
+                PICTURE.line(),
+                Progress {
+                    compiled: 0,
+                    ..PICTURE
+                }
+                .line()
             );
             std::fs::write(bench.dir.path().join("game.sh"), game).unwrap();
             bench
@@ -2268,6 +2282,7 @@ pub(crate) mod tests {
     const PICTURE: Progress = Progress {
         fields: aot_trial::FIELDS,
         flat: false,
+        compiled: 1,
     };
 
     impl Cache {
@@ -4115,8 +4130,15 @@ pub(crate) mod tests {
     /// The two known games that crash as native builds, among others.
     #[test]
     fn only_a_build_that_plays_is_offered() {
-        const FLAT: &str =
-            r#"echo '{"schema":"fn64.trial-start.v1","fields":600,"flat":true}'; exit"#;
+        let says = |flat, compiled| {
+            let progress = Progress {
+                flat,
+                compiled,
+                ..PICTURE
+            };
+            format!("echo '{}'; exit", progress.line())
+        };
+        let (native_flat, flat) = (says(true, 1), says(true, 0));
         const CRASHED: &str = "Instant Play did not";
         for (plays, end) in [
             ("", Ok(false)),
@@ -4129,11 +4151,16 @@ pub(crate) mod tests {
                 "[ $NATIVE = yes ] && kill -KILL $$",
                 Err(("the system", false)),
             ),
-            (FLAT, Ok(true)),
             (
-                &format!("[ $NATIVE = yes ] && {{ {FLAT}; }}"),
+                &format!("[ $NATIVE = yes ] && {{ {native_flat}; }}\n{flat}"),
+                Ok(true),
+            ),
+            (
+                &format!("[ $NATIVE = yes ] && {{ {native_flat}; }}"),
                 Err(("no picture", false)),
             ),
+            // The executable of another game, say.
+            (&says(false, 0), Err(("compiled code", true))),
         ] {
             let bench = Bench::new("");
             bench.plays(&format!("echo x >> $B/tries\n{plays}"));
@@ -4238,13 +4265,44 @@ pub(crate) mod tests {
         assert_eq!(bench.count("runs"), 0);
     }
 
+    #[test]
+    fn a_trial_that_ends_fn64_three_times_is_not_started_a_fourth_time() {
+        let bench = Bench::new("echo x >> $B/runs");
+        bench.plays("echo $$ >> $B/started\n[ -e $B/go ] || exec sleep 600");
+        let rom = bench.rom("a.z64", 1);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        for attempt in 1..=aot_trial::ATTEMPTS {
+            assert_eq!(cache.standing(&sha), Standing::Untried);
+            let host = Host::start(&bench, false);
+            until("started", || bench.count("started") == attempt as usize);
+            drop(host);
+            until("gone", || all_gone(&bench.pids()));
+        }
+        assert!(!cache.failure(&sha).exists(), "nobody was left to say so");
+        bench.touch("go");
+        let phase = try_once(&bench, &rom);
+        assert!(matches!(phase, Phase::Failed(_)), "{phase:?}");
+        assert_eq!(bench.count("started"), aot_trial::ATTEMPTS as usize);
+        assert!(cache.launch(&rom, None, Some(bench.dir.path())).is_none());
+
+        let manager = bench.manager();
+        manager.request([rom.clone()]);
+        until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+        assert_eq!(
+            bench.count("runs"),
+            0,
+            "the player's request builds nothing"
+        );
+    }
+
     /// The limit is on silence, so no speed is too slow.
     #[test]
     fn a_slow_trial_gets_new_time_with_every_report() {
         let bench = Bench::new("");
         bench.plays(
             "for n in 10 20 30; do while [ ! -e $B/$n ]; do sleep 0.01; done\n\
-             echo \"{\\\"schema\\\":\\\"fn64.trial-start.v1\\\",\\\"fields\\\":$n,\\\"flat\\\":true}\"; done",
+             echo \"{\\\"schema\\\":\\\"fn64.trial-start.v1\\\",\\\"fields\\\":$n,\\\"flat\\\":true,\\\"compiled\\\":1}\"; done",
         );
         let rom = bench.rom("a.z64", 1);
         bench.untried(&rom);
@@ -4335,7 +4393,7 @@ pub(crate) mod tests {
     #[test]
     fn a_trial_sees_nothing_of_the_player_and_leaves_nothing_behind() {
         let bench = Bench::new("");
-        bench.plays("pwd > $B/cwd; env > $B/env; for a; do echo \"$a\" >> $B/args; done");
+        bench.plays("touch $TMPDIR/rescued; pwd > $B/cwd; env > $B/env; for a; do echo \"$a\" >> $B/args; done");
         let rom = bench.rom("a.z64", 1);
         let sha = bench.untried(&rom);
         let mut host = Host::command(&bench);
@@ -4365,6 +4423,9 @@ pub(crate) mod tests {
         let env = read("env");
         let leaked = |line: &&str| line.starts_with("FN64_") || line.starts_with("ROM=");
         assert_eq!(env.lines().find(leaked), None);
+        let mut temporary = env.lines().filter_map(|line| line.strip_prefix("TMPDIR="));
+        let temporary = Path::new(temporary.next().unwrap());
+        assert_eq!(temporary.parent(), Some(profile.as_path()));
         assert!(!cache.dir(&sha).join("trial.log").exists());
     }
 

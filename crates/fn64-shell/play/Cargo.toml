@@ -43,6 +43,7 @@ fn64-abi = { path = "../../fn64-abi" }
 fn64-boot-harness = { path = "../../fn64-boot-harness", default-features = false }
 fn64-rom-intake = { path = "../../fn64-rom-intake" }
 fn64-session = { path = "../../fn64-session" }
+fn64-cpu-runtime = { path = "../../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
 fn64-app = { path = "../../fn64-app" }
 fn64-ui = { path = "../../fn64-ui" }
 fn64-net = { path = "../../fn64-net" }

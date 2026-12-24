@@ -17,7 +17,7 @@ default = ["runtime-rom"]
 # Boot any dropped-in ROM through `fn64-session` when no title is linked. A
 # linked build never calls it; `--no-default-features` also keeps
 # `fn64-session` (and the `fn64-abi` features it needs) out of that build.
-runtime-rom = ["dep:fn64-session"]
+runtime-rom = ["dep:fn64-session", "dep:fn64-cpu-runtime"]
 # RT64 static backend passthrough (FN64_RENDER=rt64 at runtime needs the
 # backend compiled in). Same shape as oot-boot's feature.
 rt64 = ["fn64-render-rt64/rt64"]
@@ -44,6 +44,8 @@ fn64-abi = { path = "../fn64-abi" }
 fn64-boot-harness = { path = "../fn64-boot-harness", default-features = false }
 fn64-rom-intake = { path = "../fn64-rom-intake" }
 fn64-session = { path = "../fn64-session", optional = true }
+# Counts the compiled blocks a trial start entered (src/game/trial.rs).
+fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"], optional = true }
 # Platform-agnostic multi-title app core: title registry, standalone-vs-library
 # launch policy, and the AppFlow switch state machine (Stage 8b).
 fn64-app = { path = "../fn64-app" }
@@ -112,8 +114,6 @@ objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
 
 [dev-dependencies]
 tempfile = "3"
-# A synthetic native program for the two-process netplay test.
-fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
 # Validate the frame-presentation WGSL against the same Naga line wgpu 30
 # ships, before a Metal window reaches shader-module creation.
 naga = { version = "30", features = ["wgsl-in"] }
