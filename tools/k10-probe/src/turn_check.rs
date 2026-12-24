@@ -220,19 +220,19 @@ fn dynamic_leave(
     ctx: &RecompContext,
     mem: &Rdram<'_>,
 ) {
-    let run = match end {
-        Ok(end) => Some(end.run),
+    let attempted = DYNAMIC.take().expect("a dynamic turn ends that started");
+    let ran = match end {
+        Ok(end) => Some((end.entry, end.run)),
         Err(&DynamicMappedErrorV1::Fetch {
             fault,
             attempted_instructions,
-        }) => Some(BlockRun::new(
-            BlockExit::Fault(fault),
-            attempted_instructions,
+        }) => Some((
+            attempted,
+            BlockRun::new(BlockExit::Fault(fault), attempted_instructions),
         )),
         Err(_) => None,
     };
-    let entry = DYNAMIC.take().expect("a dynamic turn ends that started");
-    compare::dynamic_leave(entry, run, ctx, mem);
+    compare::dynamic_leave(attempted, ran, ctx, mem);
     SEEN.with_borrow_mut(|seen| seen.dynamic(end));
 }
 

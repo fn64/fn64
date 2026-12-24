@@ -1,5 +1,6 @@
 //! The comparison finds each kind of wrong turn by name (#1122).
 
+use super::super::{DynamicTurnEnd, DynamicTurnStart};
 use super::*;
 
 const DATA: u32 = 0x8000_6000;
@@ -481,7 +482,7 @@ fn dynamic_turns_are_the_cases_without_generated_banks() {
             |_| false,
         );
         let run = block.unwrap().run;
-        dynamic_leave(entry, Some(run), &ctx, &mem);
+        dynamic_leave(entry, Some((entry, run)), &ctx, &mem);
         assert_eq!(run.instructions, COUNT);
         take_mmio_stall_cycles();
     }
@@ -489,6 +490,95 @@ fn dynamic_turns_are_the_cases_without_generated_banks() {
     assert_eq!(compared, [0, 3]);
     let ended = finish();
     assert_eq!((ended.error, ended.end), (None, None));
+}
+
+/// The verdict on one dynamic turn `at` words behind the entry of `RESIDENT`, taken
+/// through the taps. `says` changes what the lane reports.
+fn dynamic_verdict(at: u32, budget: u32, says: impl Fn(&mut DynamicTurnEnd)) -> Report {
+    let (mut ctx, mut storage) = (RecompContext::new(), vec![0; 0x8000]);
+    game(&mut ctx, &mut storage);
+    let tables = vec![BankTable::of_memory()].leak();
+    start_with(tables, "100".parse().unwrap(), Options::default(), || 1);
+    let mut catalog = DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap();
+    let mut mem = memory_with(&mut storage, RESIDENT, |at| {
+        WORDS.get(at as usize).copied().unwrap_or(0)
+    });
+    let pc = GuestPc::new(RESIDENT.pc.get() + 4 * at);
+    let attempted = ExecutionKey::new(RESIDENT.bank, pc);
+    let budget = InstructionBudget::new(budget).unwrap();
+    let start = DynamicTurnStart {
+        attempted,
+        budget,
+        retired: 0,
+    };
+    super::super::dynamic_enter(start, &ctx, &mem);
+    let block = catalog.activate_and_run_basic_block_view(
+        attempted,
+        budget,
+        &mut ctx,
+        &mut mem,
+        |_| false,
+        |_| false,
+    );
+    let block = block.unwrap();
+    let mut end = DynamicTurnEnd {
+        entry: block.entry,
+        run: block.run,
+        admitted: block.unit_index.is_some(),
+    };
+    assert_ne!(end.entry.bank, attempted.bank, "a block has its own bank");
+    says(&mut end);
+    super::super::dynamic_leave(Ok(end), &ctx, &mem);
+    take_mmio_stall_cycles();
+    let report = GAME.with_borrow_mut(|game| std::mem::take(&mut game.as_mut().unwrap().report));
+    finish();
+    report
+}
+
+/// The dynamic lane stops at the entry in the bank of its block, and not in the
+/// bank that the turn was started in.
+#[test]
+fn a_dynamic_turn_stops_at_a_branch_that_has_no_room_for_its_slot() {
+    const BRANCH: u32 = 3;
+    let nothing = |_: &mut DynamicTurnEnd| ();
+    let counts = |report: Report| (report.compared[1], report.refused, report.findings.len());
+    assert_eq!(counts(dynamic_verdict(BRANCH, 1, nothing)), (0, 1, 0));
+    assert_eq!(counts(dynamic_verdict(BRANCH, 2, nothing)), (1, 0, 0));
+    assert_eq!(
+        counts(dynamic_verdict(0, 1, nothing)),
+        (1, 0, 0),
+        "no branch"
+    );
+
+    let stop = |end: &mut DynamicTurnEnd, at| end.run = BlockRun::new(BlockExit::Checkpoint(at), 0);
+    let beside = |key: ExecutionKey| ExecutionKey::new(key.bank, GuestPc::new(key.pc.get() + 4));
+    let found = |says: &dyn Fn(&mut DynamicTurnEnd)| {
+        let report = dynamic_verdict(BRANCH, 1, says);
+        assert_eq!((report.compared[1], report.refused), (0, 0));
+        assert!(
+            report.findings[0].contains("no reason to refuse"),
+            "{report:?}"
+        );
+    };
+    found(&|end| stop(end, ExecutionKey::new(RESIDENT.bank, end.entry.pc)));
+    found(&|end| stop(end, beside(end.entry)));
+    found(&|end| {
+        end.entry = beside(end.entry);
+        stop(end, end.entry);
+    });
+}
+
+/// With room for the first instruction there is no reason to stop.
+#[test]
+fn a_dynamic_turn_that_has_room_must_not_stop() {
+    let report = dynamic_verdict(0, 1, |end| {
+        end.run = BlockRun::new(BlockExit::Checkpoint(end.entry), 0);
+    });
+    assert_eq!((report.compared[1], report.refused), (0, 0));
+    assert!(
+        report.findings[0].contains("no reason to refuse"),
+        "{report:?}"
+    );
 }
 
 #[test]

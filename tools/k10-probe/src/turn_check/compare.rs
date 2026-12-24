@@ -245,6 +245,8 @@ struct LiveTurn {
     at: String,
     bank: usize,
     entry: ExecutionKey,
+    /// The entry in the bank that ran.
+    ran: ExecutionKey,
     budget: u32,
     before: Machine,
     /// What the native lane left behind. The worker gives it back as it was.
@@ -257,6 +259,9 @@ struct LiveTurn {
 struct OpenTurn {
     bank: usize,
     entry: ExecutionKey,
+    /// The entry in the bank that ran. A native turn runs in the bank that it was
+    /// started in, a dynamic one in the bank of its block.
+    ran: ExecutionKey,
     budget: u32,
     started: std::time::Instant,
     before: Machine,
@@ -521,6 +526,7 @@ fn begin(
     Some(OpenTurn {
         bank,
         entry,
+        ran: entry,
         budget: budget.get(),
         started,
         before,
@@ -574,6 +580,7 @@ fn live_turn(open: OpenTurn, run: BlockRun, ctx: &RecompContext, mem: &Rdram<'_>
         at: String::new(),
         bank: open.bank,
         entry: open.entry,
+        ran: open.ran,
         budget: open.budget,
         before: Machine {
             log: Some(log),
@@ -628,20 +635,23 @@ pub(super) fn dynamic_enter(
     }
 }
 
-/// `run` is `None` if the catalog admits no block there.
+/// `ran` is the entry in the bank that ran, and what it did. It is `None` if the
+/// catalog admits no block there.
 pub(super) fn dynamic_leave(
     entry: ExecutionKey,
-    run: Option<BlockRun>,
+    ran: Option<(ExecutionKey, BlockRun)>,
     ctx: &RecompContext,
     mem: &Rdram<'_>,
 ) {
     if !compares_dynamic_turns() {
         return;
     }
-    if let Some(open) = OPEN.take() {
-        end(open, run.expect("the catalog admits the block"), ctx, mem);
+    if let Some(mut open) = OPEN.take() {
+        let (key, run) = ran.expect("the catalog admits the block");
+        open.ran = key;
+        end(open, run, ctx, mem);
     }
-    if let Some(run) = run {
+    if let Some((_, run)) = ran {
         note_end(entry, run);
     }
 }
@@ -1066,7 +1076,10 @@ impl DynamicLane {
         };
         let (at, catalog) = (&turn.at, &mut self.catalog);
         let result = if table.is_memory() {
-            compare_fixed(&start, &shard, &turn.native, at, catalog, |_| false).and_then(|ran| {
+            let one = compare_fixed(&start, &shard, turn.ran, &turn.native, at, catalog, |_| {
+                false
+            });
+            one.and_then(|ran| {
                 if let Ran::Same = ran {
                     compare_joined(&start, &turn.native, at, catalog)?;
                 }
@@ -1077,7 +1090,7 @@ impl DynamicLane {
         } else if table.is_fixed(pc) {
             let resident = &self.tables[0];
             let ends = |va: u32| resident.word(va).is_some() && !resident.is_fixed(va);
-            compare_fixed(&start, &shard, &turn.native, at, catalog, ends)
+            compare_fixed(&start, &shard, turn.ran, &turn.native, at, catalog, ends)
         } else {
             // The live turn left its interrupt window to the game.
             let (window, requests) = (turn.native.window, turn.native.requests);
@@ -1140,8 +1153,9 @@ fn compare_outside(start: &Start, native: &Left, at: &str) -> Result<Ran, Found>
 
 /// Whether code of fixed length may refuse `start` with this exit. It compares all
 /// words of the turn with memory before it runs the first one, so any of them can
-/// be the changed one. The first of these is what it names.
-fn refusal(start: &Start, native: &Left) -> Option<Ran> {
+/// be the changed one. The first of these is what it names. Without room for its
+/// first instruction, a turn stops at its entry in the bank that ran.
+fn refusal(start: &Start, ran: ExecutionKey, native: &Left) -> Option<Ran> {
     let entry = start.key(start.pc);
     match native.raw {
         Ok(BlockExit::Fault(CpuFault {
@@ -1172,7 +1186,8 @@ fn refusal(start: &Start, native: &Left) -> Option<Ran> {
             (at == entry && first == Some(miss)).then_some(Ran::Refused)
         }
         Ok(BlockExit::Checkpoint(at)) => {
-            (at == entry && !start.room(0, start.budget)).then_some(Ran::Refused)
+            let here = at == ran && at.pc == entry.pc;
+            (here && !start.room(0, start.budget)).then_some(Ran::Refused)
         }
         _ => None,
     }
@@ -1205,6 +1220,7 @@ fn compare_joined(
 fn compare_fixed(
     start: &Start,
     shard: &Shard,
+    ran: ExecutionKey,
     native: &Left,
     at: &str,
     catalog: &mut DynamicMappedUnitCatalogV1,
@@ -1218,7 +1234,7 @@ fn compare_fixed(
         })
     );
     if native.retired == 0 && (native.fault().is_none() || declined) {
-        let ran = refusal(start, native)
+        let ran = refusal(start, ran, native)
             .ok_or_else(|| stop(at, format!("no reason to refuse: {}", native.brief())))?;
         left_alone(start, native, at)?;
         return Ok(ran);
