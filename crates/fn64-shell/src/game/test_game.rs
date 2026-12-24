@@ -6,16 +6,16 @@
 
 use super::{
     trial, BootedShell, ControllerPortMask, EmuCommand, EmuSession, Endpoint, ExitReport,
-    FramePayload, PadLatch, ReadyInfo, RumbleLatch, Shell,
+    FramePayload, PadLatch, ReadyInfo, RumbleLatch, Shell, WindowApp,
 };
 use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
 use crate::controller_pak::tests::unsaved_pak;
 use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
-use crate::leave::Read;
+use crate::leave::{Read, READING_TIME};
 use crate::native_program::{self, NativeCode};
 use crate::native_start::{self, EarlyPlay};
-use crate::save_states::SaveStateBoard;
+use crate::save_states::{SaveStateBoard, Warning};
 use fn64_cpu_runtime::{BankId, BlockExit, BlockRun, CodeBank, GuestPc, ProgramArtifactIdentity};
 use fn64_runtime::{InMemorySaveStorage, SaveStorage, SaveType};
 use fn64_session::{DiscoverOptions, GeneratedProgram, PreparedRom, SessionError};
@@ -253,9 +253,14 @@ fn child() {
         }
         "early play" => early_play(&knobs),
         "pak" => leave_during_a_pak_write(knobs),
-        "leave" => leave(knobs, None),
-        "leave, no disk" => leave(knobs, Some(SaveType::FlashRam)),
+        "leave" => leave(knobs, Disk::Works),
+        "leave, no disk" => leave(knobs, Disk::Fake(SaveType::FlashRam)),
+        "leave, locked folder" => leave(knobs, Disk::Refuses),
+        "play, locked folder" => play_with_a_locked_folder(knobs),
+        #[cfg(unix)]
+        "leave, full disk" => leave_a_full_disk(knobs),
         "leave, no window" => leave_unseen(knobs),
+        "leave, covered window" => leave_a_covered_window(knobs),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -411,10 +416,114 @@ fn leave_during_a_pak_write(knobs: Knobs) {
     println!("STAYED, THEN LEFT");
 }
 
+/// What a finished FlashRAM page finds when the game is to end.
+#[derive(Clone, Copy, PartialEq)]
+enum Disk {
+    Works,
+    /// As the test has set the folder up.
+    Refuses,
+    /// No file can grow, nor be written, past [`FULL_AT`] any more.
+    #[cfg(unix)]
+    Fills,
+    /// [`NoDisk`], for a chip of this type.
+    Fake(SaveType),
+}
+
+/// In the middle of the page that the game has written.
+#[cfg(unix)]
+const FULL_AT: libc::rlim_t = 64;
+
+#[cfg(unix)]
+fn limit_files(to: libc::rlim_t) {
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        let mut limit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+        limit.rlim_cur = to.min(limit.rlim_max);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+}
+
+/// Nobody asks to leave: the player reads it while they play.
+fn play_with_a_locked_folder(knobs: Knobs) {
+    let (session, _events, board) = saved_game(knobs, Disk::Refuses);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !board.has_warning(Warning::CartridgeNotSaving) {
+        assert!(Instant::now() < deadline, "no warning");
+        assert!(!session.is_finished(), "the game ended");
+        std::thread::yield_now();
+    }
+    println!("WARNED WHILE PLAYING");
+}
+
+/// The disk is full when the player leaves, and has room again when they ask a
+/// second time without having read anything.
+#[cfg(unix)]
+fn leave_a_full_disk(knobs: Knobs) {
+    let saves = knobs.profile_paths().saves_dir().to_path_buf();
+    let stored = || -> Vec<Vec<u8>> {
+        let files = std::fs::read_dir(&saves).unwrap();
+        files
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.is_file() && path.extension().is_none_or(|kind| kind != "lock"))
+            .map(|path| std::fs::read(path).unwrap())
+            .collect()
+    };
+    let before = stored();
+    let (session, events, _) = saved_game(knobs.clone(), Disk::Fills);
+    ask_to_leave(&session, Read::default());
+    assert_eq!(answer(&events), SessionEvent::Stays, "the page is lost");
+    assert_eq!(stored(), before, "the save from before is still good");
+    limit_files(libc::RLIM_INFINITY);
+    ask_to_leave(&session, Read::default());
+    assert_eq!(answer(&events), SessionEvent::Exited);
+    assert!(session.join().is_ok());
+    println!("STAYED, THEN STORED");
+}
+
+/// The player asks through the window, which has shown the warning for long
+/// enough, but not since it was covered.
+fn leave_a_covered_window(knobs: Knobs) {
+    let (session, events, _) = saved_game(knobs, Disk::Works);
+    let ready = session.wait_ready().unwrap();
+    let mut window = WindowApp::new(
+        session,
+        ready,
+        false,
+        None,
+        #[cfg(feature = "play-recording")]
+        None,
+    );
+    let look = || std::thread::sleep(READING_TIME + Duration::from_millis(50));
+    let close = |window: &mut WindowApp| {
+        window.close("window-close");
+        answer(&events)
+    };
+    assert_eq!(close(&mut window), SessionEvent::Stays, "never warned");
+    window.show_why_the_game_stays();
+    window.note_occlusion(true);
+    look();
+    window.note_occlusion(false);
+    assert_eq!(close(&mut window), SessionEvent::Stays, "it was covered");
+    window.note_occlusion(true);
+    window.show_why_the_game_stays();
+    look();
+    window.note_occlusion(false);
+    assert_eq!(
+        close(&mut window),
+        SessionEvent::Stays,
+        "drawn while covered"
+    );
+    window.show_why_the_game_stays();
+    look();
+    assert_eq!(close(&mut window), SessionEvent::Exited, "it was read");
+    println!("LEFT ONCE READ");
+}
+
 /// The window asks a game that has played a few fields to end, and asks again
 /// if it does not.
-fn leave(knobs: Knobs, no_disk_for: Option<SaveType>) {
-    let (session, events, board) = saved_game(knobs, no_disk_for);
+fn leave(knobs: Knobs, disk: Disk) {
+    let (session, events, board) = saved_game(knobs, disk);
     let mut answers = 0;
     loop {
         ask_to_leave(&session, Read::all_of(&board));
@@ -429,7 +538,7 @@ fn leave(knobs: Knobs, no_disk_for: Option<SaveType>) {
 
 /// Nothing ever shows what the game answers.
 fn leave_unseen(knobs: Knobs) {
-    let (session, events, _) = saved_game(knobs, None);
+    let (session, events, _) = saved_game(knobs, Disk::Works);
     for ask in 1..=3 {
         ask_to_leave(&session, Read::default());
         assert_eq!(answer(&events), SessionEvent::Stays, "ask {ask}");
@@ -438,19 +547,17 @@ fn leave_unseen(knobs: Knobs) {
 }
 
 /// A game that has played a few fields, and what it says.
-fn saved_game(
-    knobs: Knobs,
-    no_disk_for: Option<SaveType>,
-) -> (EmuSession, Receiver<SessionEvent>, SaveStateBoard) {
+fn saved_game(knobs: Knobs, disk: Disk) -> (EmuSession, Receiver<SessionEvent>, SaveStateBoard) {
     let (event, events) = channel();
     let event = std::sync::Mutex::new(event);
     let waker = move |said| {
         let _ = event.lock().unwrap().send(said);
     };
     let (played, has_played) = channel();
-    let session = EmuSession::spawn(Arc::new(waker), move |endpoint| {
-        let (shell, _abi) = boot(&knobs);
-        if let Some(chip) = no_disk_for {
+    let session = EmuSession::spawn(Arc::new(waker), move |mut endpoint| {
+        let (mut shell, _abi) = boot(&knobs);
+        endpoint.announce_ready(shell.ready_info(&knobs));
+        if let Disk::Fake(chip) = disk {
             let disk = NoDisk(InMemorySaveStorage::for_device(chip), false);
             crate::title::install_save_for_chip(shell.save_chip, Some(Box::new(disk)));
         }
@@ -459,6 +566,10 @@ fn saved_game(
         let before = move |_| {
             if fn64_abi::device_trace_summary().vi_interrupts >= 3 {
                 if let Some((played, board)) = waiting.take() {
+                    #[cfg(unix)]
+                    if disk == Disk::Fills {
+                        limit_files(FULL_AT);
+                    }
                     played.send(board).unwrap();
                 }
             }
@@ -467,7 +578,7 @@ fn saved_game(
             shell,
             pumps: 0,
             before,
-            disk_fails: no_disk_for.is_some(),
+            disk_fails: disk != Disk::Works,
         };
         run_paced(&mut game, &endpoint);
         ExitReport { exit_code: None }
@@ -573,6 +684,58 @@ fn leaving_takes_a_second_ask_only_if_it_loses_the_cartridge_save() {
             None => assert_eq!(held, None, "{what}"),
         }
     }
+}
+
+#[test]
+fn a_warning_has_to_be_up_for_long_enough_since_the_window_was_covered() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("sram"));
+    let file = game.save_file(&dir);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "of another device").unwrap();
+    let output = game.play_in(&dir, "leave, covered window");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("LEFT ONCE READ"), "{output:?}");
+}
+
+/// The folder can be read, so the game starts with a save that has a file.
+#[cfg(unix)]
+#[test]
+fn a_first_save_whose_file_cannot_be_created_keeps_the_player() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for (chip, scene, end) in [
+        ("flash", "leave, locked folder", "LEFT AFTER 2\n"),
+        ("sram", "play, locked folder", "WARNED WHILE PLAYING\n"),
+        ("sram", "leave, locked folder", "LEFT AFTER 2\n"),
+    ] {
+        let (dir, game) = (tempfile::tempdir().unwrap(), saving(chip));
+        let file = game.save_file(&dir);
+        let folder = file.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let allow =
+            |mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o500);
+        let output = game.play_in(&dir, scene);
+        allow(0o700);
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains(end), "{chip}, {scene}: {output:?}");
+        assert!(!file.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_disk_that_is_full_when_the_player_leaves_harms_neither_save() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let file = game.save_file(&dir);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut chip = vec![0xff; SaveType::FlashRam.byte_len()];
+    chip[0x4000..].fill(0x5a);
+    std::fs::write(&file, &chip).unwrap();
+    let output = game.play_in(&dir, "leave, full disk");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("STAYED, THEN STORED"), "{output:?}");
+    chip[..4].copy_from_slice(&RED.to_be_bytes().repeat(2));
+    assert!(std::fs::read(&file).unwrap() == chip);
 }
 
 /// The last report of a trial that ended well.

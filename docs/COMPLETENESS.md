@@ -183,10 +183,11 @@ the same pak. The first one notices before its next write to the pak or a copy,
 except in that same instant.
 
 A warning stays in the window, above the passing messages, for as long as its
-cause does: the pak file refuses the game's changes, the cartridge save has no
-file and is memory-only, the game plays without its pak, or a load, Undo or Redo
-put a save in the game that the save files do not hold yet. When a file takes
-the changes again, the warning goes and one message says so.
+cause does: the pak file or the cartridge save file refuses the game's changes,
+the cartridge save has no file and is memory-only, the game plays without its
+pak, or a load, Undo or Redo put a save in the game that the save files do not
+hold yet. When a file takes the changes again, the warning goes and one message
+says so.
 
 Closing the window, a restart and a dropped ROM are decided by the emulation
 thread between two fields. It stores the pak and the cartridge save once more,
@@ -197,12 +198,22 @@ the player in the same way, as soon as the game has stored something in it;
 there is no copy of it. A restart that has to wait does not happen later by
 itself.
 
+A cartridge save file that cannot be created, written or synced does not end the
+game (`cartridge_file.rs`). What it refuses stays in memory, the game goes on
+with it, and every later save, and every request to leave, tries again with a
+complete new file that takes the old one's place. The usual write goes straight
+into the file, as before; if it fails half way, fn64 puts the old bytes back,
+which works unless the disk refuses that too. A file of another size, which
+something else put there, is never replaced.
+
 "Has read" means that exactly this message was on screen for a second when the
-player asked (`leave.rs`). So a double click is one request, and one made before
-the message could be drawn does not count. If something else is at stake by then,
-for example because no copy of the pak can be made any more, the player is asked
-again. To show the message, the window closes the settings, opens if it was
-minimized, and draws the drawer over black if the game has no picture yet.
+player asked (`leave.rs`). Time while the window is minimized or covered does not
+count, and the second starts again after it. So a double click is one request,
+and one made before the message could be drawn does not count. If something else
+is at stake by then, for example because no copy of the pak can be made any
+more, the player is asked again. To show the message, the window closes the
+settings, opens if it was minimized, and draws the drawer over black if the game
+has no picture yet.
 
 If the pak still cannot be saved when the player closes the window, fn64 writes
 it, with the unsaved changes, to
@@ -219,6 +230,11 @@ the drawer, so it may be behind the settings until the player leaves, and in a
 window without the drawer it is only in the log; and a copy made as
 the session ends can be at another path than the one that was shown, which only
 the log says.
+
+One gap loses a save, though two rare things have to come together: if the
+display is lost for good, or the graphics driver reports an error, while such a
+warning is up, the game ends at once and nobody is asked. What is only in memory
+by then is gone, except for the copy of the pak.
 
 Accepted as rare: another program replaces a file in the middle of a save with a
 different file of exactly the same bytes, which fn64 then replaces, though no

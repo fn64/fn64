@@ -52,92 +52,6 @@ pub fn legacy_save_path_for_rom(saves_dir: &Path, rom_path: &Path) -> PathBuf {
     saves_dir.join(format!("{stem}.sav"))
 }
 
-/// A cartridge save whose device type is only a guess, for a ROM supplied at
-/// runtime. The file appears on the first guest write, so a wrong guess the
-/// game never writes through leaves nothing behind to conflict with the right
-/// device later. An existing file of another device's size is refused.
-#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
-pub struct DeferredSaveStorage {
-    path: PathBuf,
-    save_type: fn64_runtime::SaveType,
-    file: Option<fn64_runtime::FileSaveStorage>,
-}
-
-#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
-impl DeferredSaveStorage {
-    pub fn open(path: PathBuf, save_type: fn64_runtime::SaveType) -> io::Result<Self> {
-        let file = match fs::metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-            Ok(metadata) if metadata.len() == save_type.byte_len() as u64 => Some(
-                fn64_runtime::FileSaveStorage::open_for_device(&path, save_type)?,
-            ),
-            Ok(metadata) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "it holds {} bytes, but {save_type:?} has {}; set `save-type` for this \
-                         ROM in fn64.toml",
-                        metadata.len(),
-                        save_type.byte_len()
-                    ),
-                ))
-            }
-        };
-        Ok(Self {
-            path,
-            save_type,
-            file,
-        })
-    }
-}
-
-#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
-impl fn64_runtime::SaveStorage for DeferredSaveStorage {
-    fn len(&self) -> usize {
-        self.save_type.byte_len()
-    }
-
-    fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
-        match &mut self.file {
-            Some(file) => file.read_into(offset, buf),
-            None => {
-                assert!(
-                    offset + buf.len() <= self.len(),
-                    "DeferredSaveStorage::read_into: range {offset:#x}..{:#x} exceeds {:?}",
-                    offset + buf.len(),
-                    self.save_type
-                );
-                buf.fill(0xFF);
-            }
-        }
-    }
-
-    fn write_from(&mut self, offset: usize, data: &[u8]) {
-        if self.file.is_none() {
-            let created = self
-                .path
-                .parent()
-                .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|()| {
-                    fn64_runtime::FileSaveStorage::open_for_device(&self.path, self.save_type)
-                })
-                .unwrap_or_else(|error| {
-                    panic!("cannot create save file {}: {error}", self.path.display())
-                });
-            self.file = Some(created);
-        }
-        self.file
-            .as_mut()
-            .expect("created above")
-            .write_from(offset, data);
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.as_mut().map_or(Ok(()), |file| file.flush())
-    }
-}
-
 /// A cartridge save without a file. It is gone when the game ends.
 pub struct VolatileSave {
     memory: fn64_runtime::InMemorySaveStorage,
@@ -177,6 +91,11 @@ impl fn64_runtime::SaveStorage for VolatileSave {
 pub struct CartridgeWatch {
     /// Whether a [`VolatileSave`] holds anything.
     volatile: Option<Rc<Cell<bool>>>,
+    /// Whether the save file lacks something: see
+    /// [`crate::cartridge_file::CartridgeFile::behind`].
+    behind: Option<Rc<Cell<bool>>>,
+    /// The player has been told that it does.
+    told: bool,
 }
 
 impl CartridgeWatch {
@@ -187,6 +106,35 @@ impl CartridgeWatch {
             Warning::CartridgeNotSaving,
             "fn64 can't use this game's save file. What you save is lost when you quit.",
         );
+    }
+
+    pub fn has_file(&mut self, behind: Rc<Cell<bool>>) {
+        self.behind = Some(behind);
+    }
+
+    /// Between two fields: say it when the file stops taking the game's saves,
+    /// and when it has them all again.
+    pub fn note(&mut self, board: &SaveStateBoard) {
+        let Some(behind) = self.behind.as_ref().map(|behind| behind.get()) else {
+            return;
+        };
+        if behind == self.told {
+            return;
+        }
+        self.told = behind;
+        if behind {
+            board.warn(
+                Warning::CartridgeNotSaving,
+                "fn64 can't write this game's save file to disk. If you quit now, new saves are \
+                 lost.",
+            );
+        } else {
+            board.clear_warning(Warning::CartridgeNotSaving);
+            board.post(
+                "This game's save file is written to disk again.".to_owned(),
+                false,
+            );
+        }
     }
 
     /// The game has written something that its storage does not hold yet.
@@ -207,6 +155,7 @@ impl CartridgeWatch {
         let text = match (flush, &self.volatile) {
             (Err(error), _) => {
                 eprintln!("[fn64-shell] ERROR: cartridge save flush failed: {error}");
+                self.told = true;
                 "fn64 can't write this game's save file to disk. Close again to quit without the \
                  new saves."
             }
@@ -217,6 +166,7 @@ impl CartridgeWatch {
             }
             (Ok(()), Some(_)) => return true,
             (Ok(()), None) => {
+                self.told = false;
                 board.clear_warning(Warning::CartridgeNotSaving);
                 return true;
             }
@@ -488,34 +438,42 @@ mod tests {
         assert!(!watch.before_quit(refused(), &board, unread), "new trouble");
     }
 
+    #[test]
+    fn the_player_hears_when_the_save_file_falls_behind_and_catches_up() {
+        let board = SaveStateBoard::default();
+        let mut watch = CartridgeWatch::default();
+        watch.note(&board);
+        let behind = Rc::new(Cell::new(false));
+        watch.has_file(behind.clone());
+        watch.note(&board);
+        assert!(!board.has_warning(Warning::CartridgeNotSaving));
+        behind.set(true);
+        watch.note(&board);
+        assert!(board.has_warning(Warning::CartridgeNotSaving));
+
+        // The answer to a player who leaves stays up for them to read.
+        let refused = || Err(io::Error::other("disk full"));
+        assert!(!watch.before_quit(refused(), &board, &Read::default()));
+        watch.note(&board);
+        let read = Read::all_of(&board);
+        assert!(watch.before_quit(refused(), &board, &read));
+
+        assert!(board.take_notice().is_none());
+        behind.set(false);
+        watch.note(&board);
+        assert!(!board.has_warning(Warning::CartridgeNotSaving));
+        assert!(board.take_notice().unwrap().text.contains("again"));
+
+        // The page that is settled as the game ends can be the first to fail.
+        behind.set(true);
+        assert!(!watch.before_quit(refused(), &board, &Read::default()));
+        watch.note(&board);
+        let read = Read::all_of(&board);
+        assert!(watch.before_quit(refused(), &board, &read));
+    }
+
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    #[test]
-    fn a_guessed_save_device_creates_its_file_only_when_the_guest_writes() {
-        use fn64_runtime::{SaveStorage as _, SaveType};
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("saves").join("game.sav");
-        let open = |ty| DeferredSaveStorage::open(path.clone(), ty);
-
-        let mut sram = open(SaveType::SramBanked).unwrap();
-        let mut bytes = [0; 4];
-        sram.read_into(0, &mut bytes);
-        assert_eq!(bytes, [0xFF; 4]);
-        sram.flush().unwrap();
-        assert!(!path.exists());
-
-        let mut eeprom = open(SaveType::Eeprom4k).unwrap();
-        eeprom.write_from(8, &[1, 2, 3, 4]);
-        eeprom.flush().unwrap();
-        let mut reopened = open(SaveType::Eeprom4k).unwrap();
-        reopened.read_into(8, &mut bytes);
-        assert_eq!(bytes, [1, 2, 3, 4]);
-
-        let before = fs::read(&path).unwrap();
-        assert!(open(SaveType::SramBanked).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before, "a refused open must not resize");
-    }
 
     #[test]
     fn controller_pak_round_trips_across_profiles_and_releases_writer() {

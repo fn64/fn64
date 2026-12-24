@@ -177,6 +177,8 @@ mod netplay;
 /// What a player who leaves has read about saves that would be lost.
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod leave;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+mod cartridge_file;
 /// Native code for one ROM, linked in by a generated driver.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_program;
@@ -848,25 +850,25 @@ mod game {
     // three.
 
     /// Cartridge save for a ROM supplied at runtime. Its device is a guess
-    /// unless `fn64.toml` names one, so see [`DeferredSaveStorage`]. `None` if
+    /// unless `fn64.toml` names one, so see [`CartridgeFile`]. `None` if
     /// the save file cannot be used.
     ///
-    /// [`DeferredSaveStorage`]: crate::save_file::DeferredSaveStorage
+    /// [`CartridgeFile`]: crate::cartridge_file::CartridgeFile
     #[cfg(not(fn64_game_linked))]
     fn save_storage_for_rom(
         saves_dir: &std::path::Path,
         rom_sha256: &str,
         _rom_path: &std::path::Path,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) -> Option<Box<dyn fn64_runtime::SaveStorage>> {
+    ) -> Option<crate::cartridge_file::CartridgeFile> {
         let save_type = save_chip
             .save_type()
             .expect("save_storage_for_rom requires a chip with backing storage");
         let path = crate::save_file::save_path_for_sha(saves_dir, rom_sha256);
-        match crate::save_file::DeferredSaveStorage::open(path.clone(), save_type) {
+        match crate::cartridge_file::CartridgeFile::open(&path, save_type) {
             Ok(storage) => {
                 println!("[fn64-shell] save file ({save_type:?}): {}", path.display());
-                Some(Box::new(storage))
+                Some(storage)
             }
             Err(error) => {
                 eprintln!(
@@ -888,7 +890,7 @@ mod game {
         rom_sha256: &str,
         rom_path: &std::path::Path,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) -> Option<Box<dyn fn64_runtime::SaveStorage>> {
+    ) -> Option<crate::cartridge_file::CartridgeFile> {
         let save_type = save_chip
             .save_type()
             .expect("save_storage_for_rom requires a chip with backing storage");
@@ -921,14 +923,16 @@ mod game {
             .parent()
             .map(std::fs::create_dir_all)
             .unwrap_or(Ok(()))
-            .and_then(|()| fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type));
+            // Creates it, and fills up a shorter one.
+            .and_then(|()| fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type))
+            .and_then(|_| crate::cartridge_file::CartridgeFile::open(&save_path, save_type));
         match open_result {
             Ok(storage) => {
                 println!(
                     "[fn64-shell] save file ({save_type:?}): {}",
                     save_path.display()
                 );
-                Some(Box::new(storage))
+                Some(storage)
             }
             Err(e) => {
                 eprintln!(
@@ -1609,6 +1613,7 @@ mod game {
             // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
+            let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
             let mut volatile_save = None;
             if offline_flight.is_none() {
                 match save_chip.save_type() {
@@ -1624,17 +1629,23 @@ mod game {
                         );
                     }
                     Some(save_type) => {
-                        let storage = save_storage_for_rom(
+                        let file = save_storage_for_rom(
                             profile_paths.saves_dir(),
                             identity.id(),
                             &rom_path,
                             save_chip,
-                        )
-                        .unwrap_or_else(|| {
-                            let (save, used) = crate::save_file::VolatileSave::new(save_type);
-                            volatile_save = Some(used);
-                            Box::new(save)
-                        });
+                        );
+                        let storage: Box<dyn fn64_runtime::SaveStorage> = match file {
+                            Some(file) => {
+                                cartridge_flush.has_file(file.behind());
+                                Box::new(file)
+                            }
+                            None => {
+                                let (save, used) = crate::save_file::VolatileSave::new(save_type);
+                                volatile_save = Some(used);
+                                Box::new(save)
+                            }
+                        };
                         crate::title::install_save_for_chip(save_chip, Some(storage));
                     }
                 }
@@ -2169,7 +2180,6 @@ mod game {
             if let Some(warning) = no_controller_pak {
                 save_state_board.warn(crate::save_states::Warning::PakUnused, warning);
             }
-            let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
             if let Some(used) = volatile_save {
                 cartridge_flush.is_volatile(used, &save_state_board);
             }
@@ -4683,6 +4693,7 @@ mod game {
                 self.controller_pak_flush
                     .note(file.flush_port_one(), &self.save_state_board);
             }
+            self.cartridge_flush.note(&self.save_state_board);
             flow
         }
 

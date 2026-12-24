@@ -387,7 +387,7 @@ impl WindowApp {
 
     /// The player closes the game. `fn64-emu` decides whether that loses
     /// anything they have not read about: see `Shell::may_leave`.
-    fn close(&mut self, path: &'static str) {
+    pub(super) fn close(&mut self, path: &'static str) {
         if self.restart.close(path) {
             self.leave(path);
         }
@@ -561,6 +561,23 @@ impl WindowApp {
             }
             self.send(EmuCommand::Video(Box::new(self.video.clone())));
         }
+    }
+
+    pub(super) fn note_occlusion(&mut self, occluded: bool) {
+        if self.surface_occluded != occluded {
+            self.occlusion_epoch += 1;
+        }
+        self.surface_occluded = occluded;
+        if let Some(presenter) = &mut self.presenter {
+            presenter.set_occluded(occluded);
+        }
+        self.cover_warnings(occluded);
+        self.invalidate_present_cache();
+    }
+
+    fn cover_warnings(&mut self, covered: bool) {
+        let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+        self.owes_a_warning |= self.on_screen.cover(covered) && dock.is_some();
     }
 
     fn invalidate_present_cache(&self) {
@@ -906,7 +923,7 @@ impl WindowApp {
 
     /// The game goes on because leaving would lose something. Put the window
     /// where the player reads what: the settings would cover it.
-    fn show_why_the_game_stays(&mut self) {
+    pub(super) fn show_why_the_game_stays(&mut self) {
         println!("[fn64-shell] the game goes on: leaving would lose unsaved progress");
         self.restart.stays();
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -923,7 +940,10 @@ impl WindowApp {
             self.overlay.close();
             self.gamepads.suppress_p1_until_nav_release();
         }
-        if let Some(window) = self.window.as_ref().filter(|_| self.surface_occluded) {
+        // Windows does not report a minimized window as occluded.
+        let out_of_sight =
+            |window: &&Arc<Window>| self.surface_occluded || window.is_minimized() == Some(true);
+        if let Some(window) = self.window.as_ref().filter(out_of_sight) {
             window.set_minimized(false);
             window.focus_window();
         }
@@ -1252,6 +1272,7 @@ impl WindowApp {
             self.audio.apply_to(controls, self.window_focused);
         }
         self.surface_occluded = initially_occluded(&window);
+        self.cover_warnings(self.surface_occluded);
         let win_size = window.inner_size();
         match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
             Ok(mut px) => {
@@ -1378,6 +1399,9 @@ impl WindowApp {
                 if let Some(px) = self.presenter.as_mut() {
                     px.resize_surface(new_size.width.max(1), new_size.height.max(1));
                 }
+                // How Windows reports a minimized window.
+                let gone = new_size.width == 0 || new_size.height == 0;
+                self.cover_warnings(gone || self.surface_occluded);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.invalidate_present_cache();
@@ -1391,14 +1415,7 @@ impl WindowApp {
                 }
             }
             WindowEvent::Occluded(occluded) => {
-                if self.surface_occluded != occluded {
-                    self.occlusion_epoch += 1;
-                }
-                self.surface_occluded = occluded;
-                if let Some(presenter) = &mut self.presenter {
-                    presenter.set_occluded(occluded);
-                }
-                self.invalidate_present_cache();
+                self.note_occlusion(occluded);
                 if !occluded {
                     self.start_game_surface(event_loop);
                     if let Some(window) = &self.window {

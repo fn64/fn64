@@ -1039,7 +1039,7 @@ launch on this lane, so nothing covers the game until F3. Chat is a local echo, 
 says so for online play, texture packs, standalone export and V-Sync, none of
 which it drives. The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write
-and a file of another device's size is refused.
+and a file of another device's size is refused (`cartridge_file.rs`).
 
 **Local native builds.** On this lane `crates/fn64-shell/src/aot_manager.rs`
 compiles a ROM on the user's machine and `--rom` prefers the result, whether it
