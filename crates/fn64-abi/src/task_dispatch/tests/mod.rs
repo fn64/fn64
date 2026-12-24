@@ -637,6 +637,8 @@ fn scheduled_raw_dpc_transaction() -> ScheduledRawDpcTransaction {
     )
 }
 
+#[cfg(feature = "recomp-rs")]
+mod clock_exact;
 mod dispatch_a;
 mod dispatch_b;
 mod dispatch_c;

@@ -92,3 +92,47 @@ fn s3_a_host_step_with_nothing_due_does_not_move_an_rsp_completion() {
 fn control_a_slice_cut_with_nothing_due_does_not_move_an_rsp_completion() {
     verify(DYNAMIC, rsp_wait_ignores_slice_cuts);
 }
+
+/// Three PI transfers queue at cycle 0, each complete in the cycle it starts.
+/// The PI manager starts the next one after the device queue has run, so it is
+/// new work in a cycle whose queue pass is over. The host asks only for the
+/// time it already has.
+#[test]
+#[ignore = "#1087 step 3: work inserted after the queue pass waits for a later request"]
+fn s3_work_inserted_after_the_queue_pass_runs_in_the_same_cycle() {
+    use fn64_runtime::{DeviceTraceKind, DmaDirection, PiDeviceAddress, RdramAddr};
+    let _clock = super::super::clock_oracle::ClockGuard::capture();
+    let mut ram = vec![0u8; RAM];
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    crate::load_rom(vec![0; 0x100]);
+    with_host(|host| {
+        host.device_fabric = fn64_runtime::DeviceFabric::new(
+            fn64_runtime::PiDma::new(fn64_runtime::InMemoryRom::new(vec![0; 0x100])),
+            crate::LivePiTiming::Fixed(fn64_runtime::FixedPiTiming(fn64_runtime::Cycles::ZERO)),
+        );
+    });
+    select_clock(TimingRevision::Issue);
+    for transfer in 0..3 {
+        assert!(crate::pi::start_raw_pi_dma(
+            ram.as_mut_ptr(),
+            DmaDirection::ToRdram,
+            RdramAddr::from_offset(0x1000 + 8 * transfer),
+            PiDeviceAddress::RomOffset(0),
+            8,
+            "queue-pass test",
+        ));
+    }
+    let left = |target| {
+        crate::advance_virtual_time(target);
+        with_host(|host| host.pending_pi_completions.len())
+    };
+    assert_eq!(left(0), 0, "transfers still due at the target");
+    let completed = with_host(|host| {
+        let trace = host.device_fabric.trace().iter();
+        trace
+            .filter(|event| event.kind == DeviceTraceKind::PiBusyCleared)
+            .map(|event| event.at.get())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(completed, [0, 0, 0]);
+}

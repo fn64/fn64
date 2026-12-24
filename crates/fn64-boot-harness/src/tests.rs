@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(feature = "recomp-rs")]
+mod clock_exact;
+
 thread_local! {
     static BOUNDARY_RDRAM: std::cell::RefCell<&'static mut [u8]> =
         std::cell::RefCell::new(vec![0; rdram_len()].leak());

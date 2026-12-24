@@ -754,6 +754,27 @@ mod tests {
         );
     }
 
+    /// Quiescence lets the pump jump to the next device event. A Compare due on
+    /// the way would then be seen at that event.
+    #[cfg(feature = "runtime-rom")]
+    #[test]
+    #[ignore = "#1087 step 4: the pump jumps over a runnable idle thread"]
+    fn s4_a_runnable_idle_thread_keeps_the_cpu_on_the_issue_clock() {
+        fn64_abi::select_issue_clock_for_tests();
+        let mut drain = RetraceDrain::new(0);
+        for (priority, started) in [(0, true), (fn64_runtime::BOOTSTRAP_THREAD_PRIORITY, true)] {
+            for turn in 0..3 {
+                assert_eq!(
+                    drain.before_step(Some(priority), started),
+                    DrainDecision::Step,
+                    "priority {priority}, turn {turn}"
+                );
+                drain.record_step(priority, started);
+            }
+        }
+        assert_eq!(drain.before_step(None, true), DrainDecision::Quiescent);
+    }
+
     /// The live raw-DPC path schedules FullSync completion one cycle after
     /// synchronous renderer publication. Rounding that deadline up to the next
     /// VI pump inserts an entire field between DP completion and the scheduler

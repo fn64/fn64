@@ -1,5 +1,13 @@
 use super::*;
 
+/// Put this thread on the issue clock, which no host selects yet (#1087).
+/// Hosts' own tests use it; a boot selects the play clock again.
+#[doc(hidden)]
+#[cfg(feature = "recomp-rs")]
+pub fn select_issue_clock_for_tests() {
+    fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
+}
+
 pub(crate) fn require_no_mmio_write_effect(
     result: Result<fn64_runtime::DeviceMmioWriteEffect, DeviceFault>,
     context: &'static str,
