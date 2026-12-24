@@ -58,9 +58,7 @@ const BUILD_LOCK: &str = "build.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
 /// The builder's `--overlays` and `--profile`. Changing one makes every
 /// earlier build another engine's.
-///
-/// `native` waits until #1041 may reach players.
-const OVERLAYS: &str = "dynamic";
+const OVERLAYS: &str = "native";
 const PROFILE: &str = "play-native";
 /// The builder's folder of finished shards inside its `TMPDIR`. A shard is
 /// renamed into it whole and checked on every use, so it survives a kill.
@@ -1955,7 +1953,7 @@ pub(crate) mod tests {
             "REV=",
             "DIRTY=true",
             "PROFILE=play-o2",
-            "OVERLAYS=refuse",
+            "OVERLAYS=dynamic",
             "OVERLAYS=",
         ] {
             std::fs::write(bench.dir.path().join("claims"), claim).unwrap();
@@ -1974,7 +1972,7 @@ pub(crate) mod tests {
         let text = std::fs::read(cache.receipt(&sha)).unwrap();
         let mut receipt: serde_json::Value = serde_json::from_slice(&text).unwrap();
         assert_eq!(receipt["profile"], "play-native");
-        assert_eq!(receipt["overlays"], "dynamic", "until #1041 goes on");
+        assert_eq!(receipt["overlays"], "native");
         receipt["timing_revision"] = "issue".into();
         std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
         assert_eq!(cache.standing(&sha), Standing::Stale);
@@ -2025,6 +2023,65 @@ pub(crate) mod tests {
             assert!(matches!(made.standing(&sha), Standing::Failed(_)));
             assert_eq!(wanted.standing(&sha), Standing::Current);
         }
+    }
+
+    /// Apps before #1041 built with `--overlays dynamic`.
+    #[test]
+    fn a_game_built_without_overlays_plays_dynamically_until_it_is_built_again() {
+        let bench = Bench::new(&format!(
+            "echo $AS_OVERLAYS >> $B/runs\n\
+             if [ $AS_OVERLAYS = native ]; then\n{WAIT}[ -e $B/fail ] && exit 3\nfi\n\
+             echo $AS_OVERLAYS > $OUT\n{BUILT}"
+        ));
+        let rom = bench.rom("a.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let app = bench.dir.path().join("fn64");
+        let games = shelf(&[(&rom, Source::Played)]);
+        let earlier = Cache {
+            overlays: "dynamic",
+            ..bench.cache(REVISION)
+        };
+        let manager = {
+            let (cache, play) = (earlier.clone(), Play::Nothing);
+            manager_with(bench.dir.path(), cache, BesideGame::Hold, play, || {})
+        };
+        manager.shelve(games.clone());
+        until("the earlier build", || {
+            manager.phase(&rom) == Some(Phase::Ready)
+        });
+        drop(manager);
+
+        let cache = bench.cache(REVISION);
+        // What a launch would start; `None` is the dynamic engine.
+        let picked = || {
+            let launch = cache.launch(&rom, None, Some(&app))?;
+            launch.give_up();
+            Some(std::fs::read_to_string(&launch.game).unwrap())
+        };
+        assert!(earlier.lookup(&sha).is_some(), "still there");
+        assert_eq!(cache.standing(&sha), Standing::Stale);
+        assert_eq!(picked(), None);
+
+        bench.touch("fail");
+        let manager = bench.automatic(REVISION);
+        manager.shelve(games);
+        until("building", || bench.count("started") == 2);
+        assert_eq!(picked(), None, "while it builds");
+        bench.touch("go");
+        until("failed", || {
+            matches!(manager.phase(&rom), Some(Phase::Failed(_)))
+        });
+        assert_eq!(picked(), None, "after its build failed");
+        assert!(earlier.lookup(&sha).is_some(), "still there");
+
+        std::fs::remove_file(bench.dir.path().join("fail")).unwrap();
+        manager.request([rom.clone()]);
+        until("built", || manager.phase(&rom) == Some(Phase::Ready));
+        assert_eq!(picked().as_deref(), Some("native\n"));
+        assert_eq!(cache.read_receipt(&sha).unwrap().identity.overlays, "native");
+        assert_eq!(earlier.lookup(&sha), None);
+        let runs = std::fs::read_to_string(bench.dir.path().join("runs")).unwrap();
+        assert_eq!(runs, "dynamic\nnative\nnative\n");
     }
 
     /// fn64-discover checks that its builder writes this file's lines.

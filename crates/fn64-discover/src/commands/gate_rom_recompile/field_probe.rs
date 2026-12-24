@@ -807,7 +807,7 @@ mod tests {
             "--host=shell",
             "--progress",
             "--profile=play-native",
-            "--overlays=dynamic",
+            "--overlays=native",
         ]);
         // The synthetic image that the shell's tests build.
         let mut image = vec![1; 0x2000];

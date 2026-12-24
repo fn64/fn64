@@ -1048,10 +1048,15 @@ skips it once). The builder is the field builder, `fn64-discover
 build-aot-probe --host shell` ([FAST-LOOP](FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)):
 the driver it links calls `run_native` in the shell itself, built as a library
 by `crates/fn64-shell/play/Cargo.toml`, so a native game is the ordinary shell
-plus one ROM's generated bank. `--overlays dynamic` compiles the resident bank
-only and leaves every overlay to the dynamic-mapped runtime. That needs no
-generation activation: the shards check each live instruction word, so code
-replaced under the bank exits as `ImageChanged` instead of running stale.
+plus one ROM's generated banks. `--overlays native` compiles the resident bank
+and the overlays discovery can bound
+([FAST-LOOP](FAST-LOOP.md#native-overlays)). The shards check each live
+instruction word, so code replaced under the resident bank exits as
+`ImageChanged` instead of running stale. An overlay runs natively only while
+live memory matches it, and the dynamic runtime covers everything else. Apps
+before #1041 built with `--overlays dynamic`, the resident bank alone. Their
+builds count as another engine's: they are never started, the game plays on the
+dynamic engine, and a game that was played or added is built again.
 `scripts/install-desktop-app.sh` builds the app and its engine (generator,
 shell library, toolchain path) from one clean revision into
 `<data>/fn64/aot-engine/<revision>`. Each build compiles a private copy of the
