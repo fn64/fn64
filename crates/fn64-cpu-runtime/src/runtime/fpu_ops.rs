@@ -145,13 +145,13 @@ impl RecompContext {
     /// values representable as a signed 56-bit integer; other sources raise
     /// the always-enabled Unimplemented Operation cause.
     pub fn try_cvt_s_l_bits(&mut self, fs: u8) -> Result<u32, FpuException> {
-        self.try_fixed_to_float_raw(self.d_bits(fs) as i64, FixedFloatFormat::Single, true)
+        self.try_fixed_to_float_raw(self.fs_d_bits(fs) as i64, FixedFloatFormat::Single, true)
             .map(|bits| bits as u32)
     }
 
     /// Exact typed CVT.D.L result with the same signed-56 admission rule.
     pub fn try_cvt_d_l_bits(&mut self, fs: u8) -> Result<u64, FpuException> {
-        self.try_fixed_to_float_raw(self.d_bits(fs) as i64, FixedFloatFormat::Double, true)
+        self.try_fixed_to_float_raw(self.fs_d_bits(fs) as i64, FixedFloatFormat::Double, true)
     }
 
     fn whole_function_fixed_to_float<T>(result: Result<T, FpuException>) -> T {
@@ -232,7 +232,7 @@ impl RecompContext {
         const S_MAX: u32 = 0x7F7F_FFFF;
         const S_INFINITY: u32 = 0x7F80_0000;
         const S_MIN_NORMAL: u32 = 0x0080_0000;
-        let bits = self.d_bits(fs);
+        let bits = self.fs_d_bits(fs);
         let negative = bits >> 63 != 0;
         let sign = (bits >> 32) as u32 & 0x8000_0000;
         let exponent = ((bits >> 52) & 0x7FF) as u32;
@@ -407,7 +407,7 @@ impl RecompContext {
         fs: u8,
         fixed_mode: Option<u8>,
     ) -> Result<i32, FpuException> {
-        let bits = self.d_bits(fs);
+        let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i32_raw(
             f64::from_bits(bits),
             is_snan64(bits),
@@ -437,7 +437,7 @@ impl RecompContext {
         fs: u8,
         fixed_mode: Option<u8>,
     ) -> Result<i64, FpuException> {
-        let bits = self.d_bits(fs);
+        let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i64_raw(
             f64::from_bits(bits),
             is_snan64(bits),
@@ -827,7 +827,7 @@ impl RecompContext {
         admit_fast: bool,
         _selector_enabled: bool,
     ) -> bool {
-        let a = self.d_bits(fs);
+        let a = self.fs_d_bits(fs);
         let b = self.d_bits(ft);
         let fast = admit_fast
             .then(|| crate::fpu::try_add_d_rn_finite(a, b))
@@ -865,7 +865,7 @@ impl RecompContext {
         admit_fast: bool,
         _selector_enabled: bool,
     ) -> bool {
-        let a = self.d_bits(fs);
+        let a = self.fs_d_bits(fs);
         let b = self.d_bits(ft);
         let fast = admit_fast
             .then(|| crate::fpu::try_sub_d_rn_finite(a, b))
@@ -903,7 +903,7 @@ impl RecompContext {
         admit_fast: bool,
         _selector_enabled: bool,
     ) -> bool {
-        let a = self.d_bits(fs);
+        let a = self.fs_d_bits(fs);
         let b = self.d_bits(ft);
         let fast = admit_fast
             .then(|| crate::fpu::try_mul_d_rn_finite(a, b))
@@ -918,7 +918,7 @@ impl RecompContext {
     #[inline]
     #[must_use]
     pub fn fpu_div_d(&mut self, fd: u8, fs: u8, ft: u8) -> bool {
-        let (bits, flags) = crate::fpu::div_d(self.d_bits(fs), self.d_bits(ft), self.fcsr_rm());
+        let (bits, flags) = crate::fpu::div_d(self.fs_d_bits(fs), self.d_bits(ft), self.fcsr_rm());
         self.commit_binary_d(fd, bits, flags)
     }
 
@@ -926,7 +926,7 @@ impl RecompContext {
     #[inline]
     #[must_use]
     pub fn fpu_sqrt_d(&mut self, fd: u8, fs: u8) -> bool {
-        let (bits, flags) = crate::fpu::sqrt_d(self.d_bits(fs), self.fcsr_rm());
+        let (bits, flags) = crate::fpu::sqrt_d(self.fs_d_bits(fs), self.fcsr_rm());
         if self.apply_fpu_flags(flags) {
             return true;
         }
@@ -938,7 +938,7 @@ impl RecompContext {
     #[inline]
     #[must_use]
     pub fn fpu_abs_d(&mut self, fd: u8, fs: u8) -> bool {
-        let (bits, flags) = crate::fpu::abs_d(self.d_bits(fs));
+        let (bits, flags) = crate::fpu::abs_d(self.fs_d_bits(fs));
         if self.apply_fpu_flags(flags) {
             return true;
         }
@@ -950,7 +950,7 @@ impl RecompContext {
     #[inline]
     #[must_use]
     pub fn fpu_neg_d(&mut self, fd: u8, fs: u8) -> bool {
-        let (bits, flags) = crate::fpu::neg_d(self.d_bits(fs));
+        let (bits, flags) = crate::fpu::neg_d(self.fs_d_bits(fs));
         if self.apply_fpu_flags(flags) {
             return true;
         }
@@ -980,7 +980,7 @@ impl RecompContext {
     #[inline]
     pub fn fpu_movcf_d(&mut self, fd: u8, fs: u8, tf: bool) {
         if self.fpu_cond == tf {
-            self.set_d_bits(fd, self.d_bits(fs));
+            self.set_d_bits(fd, self.fs_d_bits(fs));
         }
     }
 
@@ -1004,7 +1004,7 @@ impl RecompContext {
     #[inline]
     pub fn fpu_movz_d(&mut self, fd: u8, fs: u8, rt: u8) {
         if self.r(rt) == 0 {
-            self.set_d_bits(fd, self.d_bits(fs));
+            self.set_d_bits(fd, self.fs_d_bits(fs));
         }
     }
 
@@ -1012,7 +1012,7 @@ impl RecompContext {
     #[inline]
     pub fn fpu_movn_d(&mut self, fd: u8, fs: u8, rt: u8) {
         if self.r(rt) != 0 {
-            self.set_d_bits(fd, self.d_bits(fs));
+            self.set_d_bits(fd, self.fs_d_bits(fs));
         }
     }
 
@@ -1055,7 +1055,7 @@ impl RecompContext {
 
     #[inline]
     pub fn try_fpu_compare_d(&mut self, fs: u8, ft: u8, cond: u8) -> Result<(), FpuException> {
-        let a = self.d_bits(fs);
+        let a = self.fs_d_bits(fs);
         let b = self.d_bits(ft);
         self.try_fpu_compare(
             f64::from_bits(a),
@@ -1152,28 +1152,37 @@ impl RecompContext {
         self.set_f_bits(idx, val.to_bits());
     }
 
-    /// Read a doubleword FPR: one complete FGR. FR=0 admits even indices only.
+    /// The whole physical FGR `idx`, in either FR mode, as double arithmetic
+    /// names `ft`.
     #[inline]
     pub fn d_bits(&self, idx: u8) -> u64 {
-        self.fpr.doubleword(idx, self.fpu_fr())
+        self.fpr.doubleword(idx)
     }
 
-    /// Write a doubleword FPR: one complete FGR. An FR=0 write leaves the odd
-    /// FGR untouched, so FR=1 state held there survives.
+    /// Write the whole physical FGR `idx`, in either FR mode, as double/L
+    /// arithmetic names `fd`.
     #[inline]
     pub fn set_d_bits(&mut self, idx: u8, bits: u64) {
-        let fr = self.fpu_fr();
-        self.fpr.set_doubleword(idx, bits, fr);
+        self.fpr.set_doubleword(idx, bits);
+    }
+
+    /// Read double/L arithmetic operand `fs`. Under FR=0 it ignores the low bit
+    /// of the register index, while `ft` and `fd` name the physical register.
+    /// The manual (7.5.3) allows only even registers there;
+    /// `docs/HARDWARE-AMBIGUITY.md`, entry 35.
+    #[inline]
+    pub fn fs_d_bits(&self, fs: u8) -> u64 {
+        self.d_bits(self.even_under_fr0(fs))
     }
 
     /// Doubleword named by a COP1 transfer (SDC1, DMFC1). Under FR=0 the
     /// VR4300 ignores the low bit of a transfer's register index, so an odd
     /// index reads its even pair. The manual leaves odd FR=0 doublewords
     /// undefined; n64-systemtest (MIT) `SDC1InHalfMode` and `HalfMode` record
-    /// the hardware result. Arithmetic operands keep the strict [`Self::d_bits`].
+    /// the hardware result.
     #[inline]
     pub fn d_transfer_bits(&self, idx: u8) -> u64 {
-        self.d_bits(self.transfer_index(idx))
+        self.d_bits(self.even_under_fr0(idx))
     }
 
     /// Doubleword write for a COP1 transfer (LDC1, DMTC1); see
@@ -1181,11 +1190,11 @@ impl RecompContext {
     /// `DMTC1InHalfMode` record an odd FR=0 index writing its even pair.
     #[inline]
     pub fn set_d_transfer_bits(&mut self, idx: u8, bits: u64) {
-        self.set_d_bits(self.transfer_index(idx), bits);
+        self.set_d_bits(self.even_under_fr0(idx), bits);
     }
 
     #[inline]
-    fn transfer_index(&self, idx: u8) -> u8 {
+    fn even_under_fr0(&self, idx: u8) -> u8 {
         if self.fpu_fr() {
             idx
         } else {

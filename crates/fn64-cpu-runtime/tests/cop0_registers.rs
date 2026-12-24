@@ -480,6 +480,109 @@ fn cop1_alignment_cases() -> Vec<Case> {
     cases
 }
 
+/// FR=0 doubles in odd registers: `fs` means the even register below, `ft` and
+/// `fd` the odd one itself. FR=1 then reads f3 and f2 as they are.
+fn odd_double_cases() -> Vec<Case> {
+    const FR: u32 = 1 << 26;
+    const DMTC1: u32 = 0x44a0_0000;
+    const DMFC1: u32 = 0x4420_0000;
+    let op = |fmt: u32, funct: u32, fd: u32, fs: u32, ft: u32| {
+        0x4400_0000 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct
+    };
+    let (s, d, w, l) = (16, 17, 20, 21);
+    let (one, two) = (1f64.to_bits(), 2f64.to_bits());
+    let nine = 9f64.to_bits();
+    let mov = op(d, 6, 3, 4, 0);
+    // f2 and f4 before, then f3 and f2 after.
+    let rows: [(&str, Vec<u32>, [u64; 2], [u64; 2]); 15] = [
+        ("mov.d", vec![op(d, 6, 3, 5, 0)], [one, two], [two, one]),
+        (
+            "abs.d",
+            vec![op(d, 5, 3, 5, 0)],
+            [one, two | 1 << 63],
+            [two, one],
+        ),
+        (
+            "neg.d",
+            vec![op(d, 7, 3, 5, 0)],
+            [one, two],
+            [two | 1 << 63, one],
+        ),
+        (
+            "sqrt.d",
+            vec![op(d, 4, 3, 5, 0)],
+            [one, nine],
+            [3f64.to_bits(), one],
+        ),
+        (
+            "add.d",
+            vec![mov, op(d, 0, 2, 3, 3)],
+            [one, two],
+            [two, 3f64.to_bits()],
+        ),
+        (
+            "sub.d",
+            vec![mov, op(d, 1, 2, 3, 3)],
+            [one, nine],
+            [nine, (-8f64).to_bits()],
+        ),
+        (
+            "mul.d",
+            vec![mov, op(d, 2, 2, 3, 3)],
+            [two, nine],
+            [nine, 18f64.to_bits()],
+        ),
+        (
+            "div.d",
+            vec![mov, op(d, 3, 2, 3, 3)],
+            [nine, two],
+            [two, 4.5f64.to_bits()],
+        ),
+        (
+            "cvt.d.s",
+            vec![op(s, 33, 3, 5, 0)],
+            [one, 2f32.to_bits() as u64],
+            [two, one],
+        ),
+        ("cvt.d.w", vec![op(w, 33, 3, 5, 0)], [one, 2], [two, one]),
+        ("cvt.d.l", vec![op(l, 33, 3, 5, 0)], [one, 2], [two, one]),
+        ("cvt.l.d", vec![op(d, 37, 3, 5, 0)], [one, two], [2, one]),
+        ("trunc.l.d", vec![op(d, 9, 3, 5, 0)], [one, two], [2, one]),
+        (
+            "c.lt.d",
+            vec![
+                mov,
+                op(d, 60, 0, 3, 3),
+                0x4445_f800,
+                DMTC1 | A1 << 16 | 2 << 11,
+            ],
+            [one, two],
+            [two, 1 << 23],
+        ),
+        ("ldc1", vec![mov, 0xd4e3_0000], [one, two], [two, 0]),
+    ];
+    rows.map(|(name, ops, [f2, f4], [f3_after, f2_after])| {
+        let mut words = vec![DMTC1 | A0 << 16 | 2 << 11, DMTC1 | A1 << 16 | 4 << 11];
+        words.extend(ops);
+        words.extend([
+            mtc0(A2, 12),
+            NOP,
+            DMFC1 | V0 << 16 | 3 << 11,
+            DMFC1 | V1 << 16 | 2 << 11,
+            JR_RA,
+            NOP,
+        ]);
+        Case {
+            name: format!("{name} of odd doubles under FR=0"),
+            words,
+            status: CU1,
+            args: [f2, f4, (CU1 | FR).into(), 0xffff_ffff_8000_2000],
+            want: returns(f3_after, f2_after),
+        }
+    })
+    .into()
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -517,6 +620,7 @@ fn cases() -> Vec<Case> {
     cases.extend(cause_cases());
     cases.extend(compare_cases());
     cases.extend(cop1_alignment_cases());
+    cases.extend(odd_double_cases());
     cases
 }
 

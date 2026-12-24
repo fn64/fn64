@@ -1305,13 +1305,6 @@ fn cop1_doubleword_transfers_emit_the_transfer_view() {
 }
 
 #[test]
-#[should_panic(expected = "FR=0 doubleword read from odd FPR f3")]
-fn fr0_odd_double_is_loudly_invalid() {
-    let ctx = RecompContext::new();
-    let _ = ctx.d_bits(3);
-}
-
-#[test]
 fn all_integer_branch_likely_delay_slots_are_inside_taken_arm() {
     for word in [0x5085_0002, 0x5485_0002, 0x5880_0002, 0x5C80_0002] {
         let words = [word, 0x2463_0001, 0x2402_0002, 0x03E0_0008, 0];

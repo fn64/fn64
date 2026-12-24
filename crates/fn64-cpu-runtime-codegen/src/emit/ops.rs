@@ -1310,7 +1310,7 @@ pub(super) fn emit_straight(
         AbsD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_abs_d({fd}, {fs})"))),
         NegD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_neg_d({fd}, {fs})"))),
         SqrtD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_d({fd}, {fs})"))),
-        MovD { fd, fs } => line(out, format!("ctx.set_d_bits({}, ctx.d_bits({}));", fd, fs)),
+        MovD { fd, fs } => line(out, format!("ctx.set_d_bits({}, ctx.fs_d_bits({}));", fd, fs)),
         MovcfD { fd, fs, tf } => line(out, format!("ctx.fpu_movcf_d({fd}, {fs}, {tf});")),
         MovzD { fd, fs, rt } => line(out, format!("ctx.fpu_movz_d({fd}, {fs}, {rt});")),
         MovnD { fd, fs, rt } => line(out, format!("ctx.fpu_movn_d({fd}, {fs}, {rt});")),

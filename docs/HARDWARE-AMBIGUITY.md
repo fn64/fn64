@@ -1400,3 +1400,21 @@ that path.
 - **Not modelled.** The suite finds that a fault in 32-bit User mode drops bits
   from BadVAddr. fn64 keeps the whole address.
 - **Capture.** Run the suite's address-error tests on a console.
+
+## 35. Doubles in odd registers under FR=0
+
+- **Decision** (`RecompContext::fs_d_bits`, `d_bits` and `set_d_bits` in
+  `crates/fn64-cpu-runtime/src/runtime/fpu_ops.rs`). In arithmetic, MOV,
+  conversions and compares, `fs` ignores the low bit of its register number.
+  `ft` and `fd` name the physical 64-bit register, an odd one included. Singles
+  already did so.
+- **Sources.** The *VR4300 User's Manual* (7.5.3, p. 227) allows only even
+  numbers when FR is 0 and gives no result for an odd one. MIT nemu64-test 3.0.0
+  ([full_vs_half_mode.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop1/full_vs_half_mode.rs),
+  `HalfMode64BitOperationsWithOddIndex`, `HalfMode64BitConversionsWithOddIndex`)
+  expects this result. ISC `ares` (`n64/cpu/interpreter-fpu.cpp`, `fgr_s`,
+  `fgr_t`, `fgr_d`, read 2026-12-24) has it too.
+- **Alternatives.** Raise an exception, or stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. A compiler does not
+  emit such an instruction.
+- **Capture.** Run the suite's half-mode tests on a console.

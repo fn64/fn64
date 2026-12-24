@@ -467,7 +467,6 @@ fn compare_in(
     let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run(program, &mut lanes.native, script, program.shards, seen)
     }));
-    // Neither lane models a double in an odd FPR under FR=0.
     let ((dynamic, _), (native, native_turns)) = match (dynamic, native) {
         (Ok(dynamic), Ok(native)) => (dynamic, native),
         (Err(_), Err(_)) => return Err(BOTH_PANICKED.into()),

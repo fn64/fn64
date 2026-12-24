@@ -375,11 +375,12 @@ impl PhysicalFgrState {
 /// sections 5.2 and 5.3 do not say where FR=0 state lands after a mode switch;
 /// n64-systemtest (MIT) `MixedMode` records it, and ares (ISC) `fgr_t` agrees.
 ///
-/// That is the view of moves, loads and stores. FR=0 single/W arithmetic,
-/// MOV.S, conversions and compares never use a high word: `fs` ignores its low
-/// index bit, while `ft` and `fd` name the physical register, odd ones included
-/// (n64-systemtest `UpperBitsOf32BitOperationHalf`,
-/// `ComparisonInHalfModeWithOddRegisters`; ares `fgr_s`, `fgr_d`).
+/// That is the view of moves, loads and stores. FR=0 arithmetic, MOV,
+/// conversions and compares never use a high word on its own: `fs` ignores its
+/// low index bit, while `ft` and `fd` name the physical register, odd ones
+/// included (n64-systemtest `UpperBitsOf32BitOperationHalf`,
+/// `HalfMode64BitOperationsWithOddIndex`, `ComparisonInHalfModeWithOddRegisters`;
+/// ares `fgr_s`, `fgr_d`).
 #[derive(Clone, Debug, Default)]
 struct FprFile {
     fgr: [u64; 32],
@@ -425,14 +426,12 @@ impl FprFile {
     }
 
     #[inline]
-    fn doubleword(&self, idx: u8, fr: bool) -> u64 {
-        assert!(fr || idx & 1 == 0, "FR=0 doubleword read from odd FPR f{idx}");
+    fn doubleword(&self, idx: u8) -> u64 {
         self.fgr[idx as usize]
     }
 
     #[inline]
-    fn set_doubleword(&mut self, idx: u8, bits: u64, fr: bool) {
-        assert!(fr || idx & 1 == 0, "FR=0 doubleword write to odd FPR f{idx}");
+    fn set_doubleword(&mut self, idx: u8, bits: u64) {
         self.fgr[idx as usize] = bits;
     }
 

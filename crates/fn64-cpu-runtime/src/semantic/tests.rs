@@ -820,13 +820,9 @@
         for shape in 0..(1u32 << 17) {
             // Every opcode with every rs and function field.
             let fields = (random() as u32) & 0x001f_ffc0;
-            let mut word = (shape >> 11) << 26 | (shape >> 6 & 31) << 21 | fields | (shape & 63);
+            let word = (shape >> 11) << 26 | (shape >> 6 & 31) << 21 | fields | (shape & 63);
             // Kernel or user mode, with any coprocessors and either FR.
             let status = (random() as u32) & 0x7400_0010;
-            // fn64 traps on odd registers in FR=0 doubleword arithmetic.
-            if word >> 25 == 0x23 && status & (1 << 26) == 0 {
-                word &= !(1 << 16 | 1 << 11 | 1 << 6);
-            }
             let reserved_register =
                 matches!(decode(word), Cfc1 { fs, .. } | Ctc1 { fs, .. } if fs != 31);
             if decode(word).has_delay_slot() || reserved_register {

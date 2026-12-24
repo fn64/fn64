@@ -280,13 +280,12 @@ only the view, and those FR=0 writes leave the odd registers intact
 (n64-systemtest `MixedMode`). Under FR=0,
 LDC1, SDC1, DMTC1 and DMFC1 ignore the register index's low bit, so an odd
 index names its even pair (n64-systemtest `LDC1InHalfMode`, `SDC1InHalfMode`,
-`HalfMode`). Any other FR=0 doubleword operand with an odd index is a host
-panic, not a guest trap.
+`HalfMode`).
 `PhysicalFgrState` is the view-independent import/export currency for ABI
 bridges, coroutine ownership, and deterministic state snapshots.
 
-FR=0 single/W arithmetic, MOV.S, conditional moves, conversions and compares
-select registers differently from LWC1, SWC1, MTC1 and MFC1. `fs` ignores its
+FR=0 arithmetic, MOV, conditional moves, conversions and compares
+select registers differently from COP1 loads, stores and moves. `fs` ignores its
 low index bit, while `ft` and `fd` name the physical register, odd ones
 included, and no operand uses a high word. ADD.S f4,f0,f3 therefore reads the
 low word of physical f3, and LDC1 f26 leaves physical f27 untouched

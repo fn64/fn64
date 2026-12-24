@@ -1743,20 +1743,6 @@ fn fr0_single_pair_is_the_two_halves_of_the_even_double() {
     assert_eq!(ctx.d_bits(4), 0x1122_3344_5566_7788);
 }
 
-#[test]
-#[should_panic(expected = "FR=0 doubleword read from odd FPR f3")]
-fn fr0_odd_double_read_is_loudly_invalid() {
-    let ctx = RecompContext::new();
-    let _ = ctx.d_bits(3);
-}
-
-#[test]
-#[should_panic(expected = "FR=0 doubleword write to odd FPR f3")]
-fn fr0_odd_double_write_is_loudly_invalid() {
-    let mut ctx = RecompContext::new();
-    ctx.set_d_bits(3, 0x0102_0304_0506_0708);
-}
-
 // ============================================================================
 // FP conditional moves (sub-step 3, item 2).
 // ============================================================================

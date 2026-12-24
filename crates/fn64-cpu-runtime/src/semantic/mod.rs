@@ -2640,7 +2640,7 @@ fn exec_straight(
         NegD { .. } => {}
         SqrtD { fd, fs } if ctx.fpu_sqrt_d(fd, fs) => return Err(fpu_trap()),
         SqrtD { .. } => {}
-        MovD { fd, fs } => ctx.set_d_bits(fd, ctx.d_bits(fs)),
+        MovD { fd, fs } => ctx.set_d_bits(fd, ctx.fs_d_bits(fs)),
         MovcfD { fd, fs, tf } => ctx.fpu_movcf_d(fd, fs, tf),
         MovzD { fd, fs, rt } => ctx.fpu_movz_d(fd, fs, rt),
         MovnD { fd, fs, rt } => ctx.fpu_movn_d(fd, fs, rt),
