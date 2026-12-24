@@ -685,7 +685,7 @@ const LONG_RUN: [u32; 102] = {
     (code[100], code[101]) = (JR_RA, NOP);
     code
 };
-const RESIDENT_CASES: [ResidentCase; 35] = {
+const RESIDENT_CASES: [ResidentCase; 38] = {
     const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
         ResidentCase {
             name,
@@ -894,6 +894,27 @@ const RESIDENT_CASES: [ResidentCase; 35] = {
             &[NOP, JAL_NOWHERE, NOP],
             OLD_T1,
         ),
+        // mtc0 t0, Count; bnel zero, zero, +2; mtc0 zero, Count
+        case(
+            "a write to Count, then one in an annulled slot",
+            &[NOP, 0x4088_4800, 0x5400_0002, 0x4080_4800],
+            OLD_T1,
+        ),
+        // mtc0 s1, EPC; addiu s1, s1, 2; jr s1; mtc0 t0, Count
+        case(
+            "a write to Count in front of a fetch that faults",
+            &[NOP, 0x4091_7000, 0x2631_0002, 0x0220_0008, 0x4088_4800, NOP],
+            OLD_T1,
+        ),
+        // addiu s1, s1, 2; jalr s1
+        ResidentCase {
+            instructions: 3,
+            ..case(
+                "a call whose budget ends in front of an unaligned address",
+                &[0x2631_0002, 0x0220_F809, NOP, JR_RA, NOP],
+                OLD_T1,
+            )
+        },
         case("a run past the dynamic limit", &LONG_RUN, OLD_T1 + 5 * 100),
         // bnel zero, zero, +2; teq zero, t0
         case(
@@ -1000,6 +1021,79 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
     .map(|(case, cause)| format!("({case:?}, Known::{cause})"));
     let main = format!("    run_resident_cases({cases}, &[{}]);", known.join(", "));
     harness("fn64_resident_turns", Form::Resident, &programs, 128, &main);
+}
+
+/// Writes to Count, or something else in the same place.
+const COUNT_OPS: [u32; 6] = [
+    0x4088_4800, // mtc0 t0, Count
+    0x4080_4800, // mtc0 zero, Count
+    0x4089_4800, // mtc0 t1, Count
+    MFC0_T2_COUNT,
+    ADDIU_T1,
+    NOP,
+];
+const MFC0_T2_COUNT: u32 = 0x400A_4800;
+
+/// Straight code and pairs that go on behind their slot, then one of the ends:
+/// a return, or a fault behind a slot, in one, or on the fetch of the target. The
+/// first instruction and the end go through all combinations of `COUNT_OPS` and
+/// places as `index` grows; what lies between is drawn.
+fn counting(index: usize) -> Program {
+    const START: u32 = 0x8000_2000;
+    const MISALIGNED_LW: u32 = 0x8FA8_0001;
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1) << 24);
+    let mut code = Vec::new();
+    for element in 0..4 + index % 5 {
+        let (place, op) = if element == 0 {
+            (index % 6, index / 6 % 6)
+        } else {
+            (rng.below(6) as usize, rng.below(6) as usize)
+        };
+        // The lanes are known to disagree on a read in a slot, and the rest of the
+        // program is then not compared.
+        let read = place > 0 && COUNT_OPS[op] == MFC0_T2_COUNT;
+        let op = if read && element > 0 { 0 } else { op };
+        // Each branch goes to the word behind its slot, taken or not.
+        let next = START + 4 * code.len() as u32 + 8;
+        code.extend(match place {
+            0 => None,
+            1 => Some(0x1000_0001), // beq zero, zero
+            2 => Some(0x1400_0001), // bne zero, zero
+            3 => Some(0x5000_0001), // beql zero, zero
+            4 => Some(0x5400_0001), // bnel zero, zero
+            _ => Some(0x0C00_0000 | next >> 2 & 0x03ff_ffff), // jal
+        });
+        code.push(COUNT_OPS[op]);
+    }
+    // `Known` has no read in a slot in front of a fetch that faults.
+    let op = match (index % 5, COUNT_OPS[index / 5 % 6]) {
+        (1 | 2, MFC0_T2_COUNT) => ADDIU_T1,
+        (_, op) => op,
+    };
+    code.extend(match index % 5 {
+        0 => [JR_RA, op, NOP],
+        1 => [0x0160_0008, op, NOP], // jr t3, which is unaligned
+        2 => [0x0160_F809, op, NOP], // jalr t3
+        3 => [0x1000_0001, op, MISALIGNED_LW],
+        _ => [op, 0x1000_0001, MISALIGNED_LW],
+    });
+    code.push(NOP);
+    let len = code.len();
+    Program::new(&format!("counting_{index}"), START, &code, 0..len)
+}
+
+/// Hand-written cases missed two wrong alarms here, and a wrong Count (#1122).
+#[test]
+fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
+    let programs: Vec<_> = (0..240).map(counting).collect();
+    let stdout = harness(
+        "fn64_resident_turns_counting",
+        Form::Resident,
+        &programs,
+        7,
+        "    run_resident_cuts();",
+    );
+    print!("{stdout}");
 }
 
 struct Rng(u64);

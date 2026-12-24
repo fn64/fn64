@@ -26,7 +26,7 @@ struct Machine {
 }
 
 /// What one lane left behind. Nothing is applied to it or taken away before it
-/// is compared, except the move of Count that `Start::dynamic` made itself.
+/// is compared.
 struct Left {
     /// In front of the exception that the turn raised, if any. Entering it would
     /// overwrite what a lane did to EPC, Cause and BadVAddr.
@@ -267,26 +267,20 @@ impl Start<'_> {
     }
 
     /// Dynamic blocks as long as the code runs straight on, within the budget of
-    /// the turn or up to `until`. Only the instructions before a block have
-    /// passed for its Count reads, not their stalls: a native turn books those at
-    /// its end. What a cut does to time is the subject of the ABI clock oracle
+    /// the turn or up to `until`. A Count read adds the open stalls, so the
+    /// instructions before a block are put there while it runs, and Count itself
+    /// is never touched. Their own stalls are left out: a native turn books those
+    /// at its end. What a cut does to time is the subject of the ABI clock oracle
     /// (#1096).
     fn dynamic(&self, catalog: &mut DynamicMappedUnitCatalogV1, until: Option<u32>) -> Left {
         let limit = until.unwrap_or(self.budget);
-        // How Count was moved for the block that runs: steps, and half a step.
-        let moved = std::cell::Cell::new((0, false));
+        let passed = std::cell::Cell::new(0);
         let window = std::cell::Cell::new(false);
-        // Takes away that move and nothing else.
-        let undo = |ctx: &mut RecompContext, wrote_count: bool| {
-            let (steps, half) = moved.take();
-            let steps = if wrote_count { 0 } else { steps };
-            let phase = u8::from(half_count(ctx) ^ half);
-            let count = ctx.cop0_count.wrapping_sub(steps);
-            ctx.synchronize_cop0_timing(count, phase, ctx.cop0_compare);
-        };
         let mut left = self.machine.clone().lane(|ctx, mem| {
             let (mut pc, mut done, mut stall, mut blocks) = (self.pc, 0, 0, 0);
             loop {
+                passed.set(done);
+                fn64_cpu_runtime::charge_cpu_stall_cycles(done);
                 let block = catalog.activate_and_run_basic_block_view(
                     self.key(pc),
                     InstructionBudget::new(limit - done).unwrap(),
@@ -304,16 +298,11 @@ impl Start<'_> {
                     Err(error) => panic!("the dynamic lane admits the block: {error:?}"),
                 };
                 done += run.instructions;
-                stall += take_mmio_stall_cycles();
+                stall += take_mmio_stall_cycles() - passed.take();
                 // Not a block: a pair that does not fit.
                 let stayed = run.instructions == 0 && matches!(run.exit, BlockExit::Checkpoint(_));
                 blocks += u32::from(!stayed);
                 window.set(fn64_cpu_runtime::take_interrupt_window_boundary());
-                let last = self.word(self.pc + 4 * done.max(1) - 4);
-                let ran = run.instructions > 0 && !matches!(run.exit, BlockExit::Fault(_));
-                // In a slot that was skipped it wrote nothing.
-                let written = ctx.evidence_snapshot_v1().cop0_count_write.is_some();
-                undo(ctx, ran && written && last & 0xffe0_f800 == 0x4080_4800);
                 let straight_on = matches!(
                     run.exit,
                     BlockExit::Transfer(_)
@@ -326,16 +315,11 @@ impl Start<'_> {
                     return (run.exit, done, stall, blocks);
                 }
                 pc = self.pc + 4 * done;
-                let elapsed = u32::from(half_count(ctx)) + done;
-                moved.set((elapsed / 2, done % 2 == 1));
-                let count = ctx.cop0_count.wrapping_add(elapsed / 2);
-                ctx.synchronize_cop0_timing(count, (elapsed % 2) as u8, ctx.cop0_compare);
             }
         });
-        // Left over if the last block panicked.
-        undo(&mut left.machine.ctx, false);
-        left.half_count = half_count(&left.machine.ctx);
-        left.window = Some(window.get());
+        // Both are left over only if the last block panicked.
+        left.stall -= passed.get();
+        left.window = Some(window.get() || left.window == Some(true));
         left
     }
 
@@ -392,10 +376,11 @@ impl Start<'_> {
         let next = self.pc + 4 * left.retired;
         let straight = left.retired == 0 || !self.ends_in_transfer(left.retired);
         // A target inside the program is proven. ERET proves none.
-        let proven = |pc: GuestPc| {
-            let eret = left.retired > 0 && self.word(next - 4) == ERET;
-            pc.is_instruction_aligned() && self.compiled(pc.get()) && !eret
-        };
+        let eret = left.retired > 0 && self.word(next - 4) == ERET;
+        let proven = |pc: GuestPc| pc.is_instruction_aligned() && self.compiled(pc.get()) && !eret;
+        // Where the target is no instruction address, JR and JALR have to fetch
+        // it. ERET leaves that to the next turn.
+        let resolvable = |pc: GuestPc| pc.is_instruction_aligned() || eret;
         let shard_ends = straight && left.retired > 0 && next == shard.end;
         let (holds, until) = match *exit {
             BlockExit::ImageChanged { at, miss } => {
@@ -411,13 +396,13 @@ impl Start<'_> {
                 let holds = straight && at == self.key(next) && found == Some(miss);
                 (holds, Some(left.retired))
             }
-            // The budget is spent, or a request is served. Where the target of JR
-            // is no instruction address, the budget has no room to fetch it.
+            // The budget is spent, or a request is served.
             BlockExit::Checkpoint(at) if straight => {
                 let served = left.window == Some(true) && left.retired > 0;
                 let spent = !self.room(left.retired, self.budget);
                 (at == self.key(next) && (served || spent), None)
             }
+            // There is no room to fetch the target of JR or JALR.
             BlockExit::Checkpoint(at) => {
                 let jumps = matches!(self.word(next - 8) & 0xfc00_003f, 8 | 9);
                 let spent = left.retired == self.budget;
@@ -434,17 +419,20 @@ impl Start<'_> {
                 source_bank,
                 target_pc,
             } => {
-                let holds = source_bank == BANK && !proven(target_pc) && (!straight || shard_ends);
+                let holds = source_bank == BANK
+                    && !proven(target_pc)
+                    && resolvable(target_pc)
+                    && (!straight || shard_ends);
                 (holds, shard_ends.then_some(left.retired))
             }
             BlockExit::ResolveCall {
                 source_bank,
+                target_pc,
                 resume,
-                ..
-            } => (
-                source_bank == BANK && resume.bank == BANK && !straight,
-                None,
-            ),
+            } => {
+                let banks = source_bank == BANK && resume.bank == BANK;
+                (banks && resolvable(target_pc) && !straight, None)
+            }
             BlockExit::Yield(at) => (at.bank == BANK && !straight, None),
             BlockExit::Fault(fault) => (fault.at.bank == BANK, None),
             _ => (false, None),
@@ -794,13 +782,12 @@ fn link_register(word: u32) -> Option<u8> {
 }
 
 /// The native lane panicked. Until then it did what the dynamic lane did, which
-/// has a typed fault for the same instruction. A turn books its time at its end.
+/// has a typed fault for the same instruction.
 fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Option<Known> {
     let fault = dynamic.fault()?;
     let pc = fault.at.pc.get();
     let word = start.word(pc);
-    let unbooked = native.stall == 0 && native.machine.icache == start.machine.icache;
-    if !unbooked || !state_that_differs(native, dynamic).is_empty() {
+    if !state_that_differs(native, dynamic).is_empty() {
         return None;
     }
     let before = start.retired_before(pc);
@@ -1020,13 +1007,15 @@ fn compare_resident(
         machine.ctx.take_cop0_timing_writes();
         let tight = budgets
             .as_mut()
-            .and_then(|rng| (rng.below(4) == 0).then(|| 1 + rng.below(90)));
+            .and_then(|rng| (rng.below(4) == 0).then(|| (1 + rng.below(90)).max(2)));
         let limit = script.instructions - done;
+        let first = program.code[(pc - program.code_va) as usize / 4];
+        let pair = fn64_cpu_runtime::decode(first).has_delay_slot();
         let start = Start {
             program,
             machine: &machine,
             pc,
-            budget: tight.unwrap_or(4096).min(limit).max(2),
+            budget: tight.unwrap_or(4096).min(limit).max(1 + u32::from(pair)),
         };
         let at = format!("turn {turn} at {pc:#x} budget {}", start.budget);
         let stop = |reason: String| {
@@ -1060,10 +1049,19 @@ fn compare_resident(
                 let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
                 let mut found = compare_turn(&native, &dynamic, cache_op);
                 let mut own = TurnDifference::default();
-                if native.raw.is_ok() {
-                    own.compare_time(&native, &start.timed(&native));
-                }
+                // A turn books its time at its end, which a panic never reaches.
+                let timed = match native.raw {
+                    Ok(_) => start.timed(&native),
+                    Err(_) => start.untouched(),
+                };
+                own.compare_time(&native, &timed);
                 for left in [&native, &dynamic] {
+                    if left.raw.is_err() && left.stall != 0 {
+                        own.time.insert("stall".to_owned());
+                    }
+                    if left.raw.is_err() && left.window == Some(true) {
+                        own.machine.insert("open window".to_owned());
+                    }
                     let mut faults = left.fault().into_iter();
                     if faults.any(|fault| !enters_rightly(&left.machine.ctx, fault)) {
                         own.machine.insert("exception entry".to_owned());
@@ -1208,6 +1206,45 @@ fn run_resident_generated(rounds: u64) {
         seen.turns, seen.native, seen.longer
     );
     println!("known {known:?}");
+    differences.finish();
+}
+
+/// Every program, cut behind each of its instructions: `instructions` is the
+/// budget of the first turn, and what is left of it that of each later one.
+fn run_resident_cuts() {
+    let mut differences = Differences::default();
+    let mut known = std::collections::BTreeMap::new();
+    let mut seen = Seen::default();
+    for program in PROGRAMS {
+        let mut catalog = cold_catalog();
+        for instructions in 1..=2 * program.code.len() as u32 {
+            for phase in 0..2 {
+                let script = Script {
+                    entry: program.code_va,
+                    instructions,
+                    patches: Vec::new(),
+                    later: Vec::new(),
+                    budgets: None,
+                    status: program.status,
+                    registers: None,
+                    backed: STORAGE,
+                };
+                let result = compare_resident(program, &mut catalog, &script, phase, &mut seen);
+                let label = || format!("{} cut at {instructions} phase {phase}", program.name);
+                sort_out(result, label, &mut differences, &mut known);
+            }
+        }
+    }
+    println!(
+        "turns {} native {} known {known:?}",
+        seen.turns, seen.native
+    );
+    let count_in_slot = known.keys().all(|&cause| cause == Known::CountInDelaySlot);
+    if !count_in_slot {
+        differences
+            .0
+            .push("a known difference that no program has".to_owned());
+    }
     differences.finish();
 }
 
