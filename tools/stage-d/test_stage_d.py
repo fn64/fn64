@@ -765,7 +765,7 @@ class FieldScripts(unittest.TestCase):
         self.assertEqual(generic, {"schema": stage_d.RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True})
 
     def test_a_record_from_a_probe_that_was_then_stopped_keeps_only_its_crash(self):
-        done = self.scripted(run(animated(FPS), polls=[0] * FPS))
+        done = self.scripted(run(animated(FPS), polls=[0] * FPS)) | {"power_on": {"save": "blank"}, "timing_stamp": {"protocol": 1}}
         crashed = done | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
         source = self.tmp / "record.json"
         # The probe's --out-dir follows its flag in the arguments `sh` gets.
@@ -777,7 +777,8 @@ class FieldScripts(unittest.TestCase):
                 if kept:
                     self.assertEqual(got, record)
                 else:
-                    self.assertEqual(set(got), {"schema", "crash", "harness_failure", "rom_sha256", "field_script"})
+                    self.assertEqual(set(got), {"schema", "crash", "harness_failure", "rom_sha256", "field_script",
+                                                "power_on", "timing_stamp"})
                     self.assertTrue(stage_d.field_script_matches(got, self.binding()))
         source.write_text(json.dumps(done))
         with mock.patch.object(stage_d, "RUN_SLOT_WAIT_SECS", 0):

@@ -207,6 +207,18 @@ only that manifest. Results go to `hardware-verdicts.json` and
 hardware never enters the neutral score. A refused cartridge has the blocker
 `save_manifest_rejected`.
 
+## What a run began with
+
+Every `run.json` whose boot finished has two fields for this:
+
+- `power_on`: the save device the boot opened, and what the cartridge save and
+  the Controller Pak held. Each is `"blank"` or `{"sha256": ...}` of its
+  contents; no pak is `"none"`.
+- `timing_stamp`: the simulation protocol, the guest clock's timing revision, a
+  digest of the boot policy and the first 12 digits of the ROM file's SHA-256, as
+  K10 and the shell write it ([DESIGN.md](../../docs/DESIGN.md)). The policy
+  digest covers `power_on`, the kernel and the starting Count.
+
 ## Fixed input scripts (`--field-scripts`)
 
 Plays exactly the given pad at exactly the given fields instead of the generic

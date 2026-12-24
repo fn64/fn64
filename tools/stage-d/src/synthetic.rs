@@ -342,6 +342,43 @@ fn every_record_of_a_shifted_run_has_the_schema_no_scorer_knows() {
 }
 
 #[test]
+fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
+    let lab = Lab::new("stamped");
+    let policy = lab.at("policy.toml");
+    std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
+    let run = |out: &str, extra: &[&str]| {
+        let (code, record, stderr) = lab.probe(out, 2, &[&["--policy", policy.as_str()], extra].concat());
+        assert_eq!(code, 0, "{stderr}");
+        let record = record.unwrap();
+        (record["power_on"].clone(), record["timing_stamp"].clone())
+    };
+    let began = |save_type: &str, save: Value, pak: Value| json!({"save_type": save_type, "save": save, "controller_pak": pak});
+    let (plain, stamp) = run("plain", &[]);
+    assert_eq!(plain, began("SramBanked", json!("blank"), json!("none")));
+    let rom = save_manifest::sha256_hex(&lab.rom);
+    assert_eq!(stamp["raw_file_key"], json!(rom[..12]));
+    assert_eq!(stamp["timing_revision"], fn64_boot_harness::field_replay::TIMING_REVISION);
+    assert_eq!(run("again", &[]).1, stamp);
+
+    let saves = lab.at("saves");
+    let kept = ["--save-dir", saves.as_str(), "--controller-pak"];
+    // The files hold the same as no files do, so only the pak being there is new.
+    let (blank, with_pak) = run("blank", &kept);
+    assert_eq!(blank, began("SramBanked", json!("blank"), json!("blank")));
+    let save = vec![1; fn64_runtime::SaveType::SramBanked.byte_len()];
+    let path = save_file::save_path_for_sha(std::path::Path::new(&saves), &rom);
+    std::fs::write(&path, &save).unwrap();
+    let (written, from_save) = run("written", &kept);
+    assert_eq!(written, began("SramBanked", json!({"sha256": save_manifest::sha256_hex(&save)}), json!("blank")));
+    let (forced, eeprom) = run("forced", &["--save-type", "eeprom4k"]);
+    assert_eq!(forced["save_type"], "Eeprom4k");
+    let (_, shifted) = run("shifted", &["--diag-clock-shift", "7"]);
+
+    let stamps = [stamp, with_pak, from_save, eeprom, shifted].map(|stamp| stamp["policy_digest"].to_string());
+    assert_eq!(stamps.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "{stamps:?}");
+}
+
+#[test]
 fn row_n_reaches_the_guest_at_field_n() {
     let lab = Lab::new("order");
     let neutral = lab.scripted("neutral", &rows(120, &[]));
@@ -473,7 +510,12 @@ fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
     assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
     let record = record.expect("run.json");
     let keys: Vec<&String> = record.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["crash", "field_script", "harness_failure", "rom_sha256", "schema"], "no trace to score");
+    assert_eq!(
+        keys,
+        ["crash", "field_script", "harness_failure", "power_on", "rom_sha256", "schema", "timing_stamp"],
+        "no trace to score"
+    );
+    assert!(record["timing_stamp"].is_object() && record["power_on"].is_object(), "{record}");
     assert_eq!(record["crash"], Value::Null);
     let failure = record["harness_failure"].as_str().unwrap();
     assert!(failure.contains("whose scripted pad differs"), "{record}");

@@ -1,6 +1,8 @@
 //! `--save-dir`: the shell's save files through `fn64_boot_harness::save_file`, with each
 //! cartridge device access counted and both files checked for saved data.
 
+use crate::power_on::Held;
+use crate::save_manifest::sha256_hex;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -48,22 +50,23 @@ pub fn open_cart(path: &Path, ty: fn64_runtime::SaveType, counts: Arc<SaveCounts
     Ok(CountedFile { inner, counts })
 }
 
-/// Does the cartridge save hold anything but the erased fill (`0xFF`)? A missing file holds nothing.
-pub fn cart_written(path: &Path) -> io::Result<bool> {
+fn held(path: &Path, blank: impl FnOnce(&[u8]) -> bool) -> io::Result<Held> {
     match fs::read(path) {
-        Ok(bytes) => Ok(bytes.iter().any(|&b| b != 0xFF)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(bytes) if blank(&bytes) => Ok(Held::Blank),
+        Ok(bytes) => Ok(Held::Sha256(sha256_hex(&bytes))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Held::Blank),
         Err(err) => Err(err),
     }
 }
 
-/// Does the Controller Pak image differ from a freshly formatted pak? A missing file does not.
-pub fn pak_written(path: &Path) -> io::Result<bool> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes[..] != *fn64_runtime::ControllerPak::new().raw_image()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    }
+/// The cartridge save. A missing file is blank, and so is nothing but the erased fill (`0xFF`).
+pub fn cart_held(path: &Path) -> io::Result<Held> {
+    held(path, |bytes| bytes.iter().all(|&b| b == 0xFF))
+}
+
+/// The Controller Pak image. A missing file is blank, and so is a freshly formatted pak.
+pub fn pak_held(path: &Path) -> io::Result<Held> {
+    held(path, |bytes| bytes == fn64_runtime::ControllerPak::new().raw_image())
 }
 
 #[cfg(test)]
@@ -85,14 +88,15 @@ mod tests {
     fn a_cartridge_save_written_in_one_run_reloads_in_the_next() {
         let dir = scratch("cart");
         let path = save_path_for_sha(&dir, SHA);
-        assert!(!cart_written(&path).unwrap(), "no file yet");
+        assert_eq!(cart_held(&path).unwrap(), Held::Blank, "no file yet");
         let counts = Arc::new(SaveCounts::default());
         let mut first = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
         assert_eq!(first.len(), 512);
-        assert!(!cart_written(&path).unwrap(), "a fresh store is the erased fill");
+        assert_eq!(cart_held(&path).unwrap(), Held::Blank, "a fresh store is the erased fill");
         first.write_from(8, &[1, 2, 3]);
         drop(first);
-        assert!(cart_written(&path).unwrap(), "written through before any flush");
+        let on_disk = sha256_hex(&fs::read(&path).unwrap());
+        assert_eq!(cart_held(&path).unwrap(), Held::Sha256(on_disk), "written through before any flush");
         assert_eq!(counts.writes.load(Ordering::Relaxed), 1);
 
         let again = Arc::new(SaveCounts::default());
@@ -121,12 +125,12 @@ mod tests {
         let dir = scratch("pak");
         fs::create_dir_all(&dir).unwrap();
         let (file, mut pak) = ControllerPakFile::open(&dir, SHA).unwrap();
-        assert!(!pak_written(file.path()).unwrap(), "no image yet");
+        assert_eq!(pak_held(file.path()).unwrap(), Held::Blank, "no image yet");
         pak.persist(|image| write_atomic(file.path(), image)).unwrap();
-        assert!(!pak_written(file.path()).unwrap(), "a formatted, unused pak");
+        assert_eq!(pak_held(file.path()).unwrap(), Held::Blank, "a formatted, unused pak");
         pak.raw_write_block(0x40, &[0x5A; 32]).unwrap();
         pak.persist(|image| write_atomic(file.path(), image)).unwrap();
-        assert!(pak_written(file.path()).unwrap());
+        assert_eq!(pak_held(file.path()).unwrap(), Held::Sha256(sha256_hex(pak.raw_image())));
         drop(file);
         let (_file, reloaded) = ControllerPakFile::open(&dir, SHA).unwrap();
         assert_eq!(reloaded.raw_image(), pak.raw_image());

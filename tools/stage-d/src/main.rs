@@ -18,6 +18,7 @@ mod capture;
 mod accessory;
 mod driver;
 mod field_scripts;
+mod power_on;
 mod rcp_trace;
 mod save_manifest;
 mod saves;
@@ -26,6 +27,8 @@ mod synthetic;
 
 use fn64_boot_harness::save_file;
 use driver::{Driver, FieldObservation, PadState, Policy, Reason};
+use fn64_boot_harness::field_replay::TimingStamp;
+use power_on::{Held, PowerOn};
 use serde::Serialize;
 use std::cell::Cell;
 use std::io::Write as _;
@@ -372,19 +375,23 @@ struct PakRecord {
     flush_error: Option<String>,
 }
 
+fn written(held: std::io::Result<Held>) -> Option<bool> {
+    held.ok().map(|held| held != Held::Blank)
+}
+
 impl SaveState {
     fn record(&self, crashed: bool) -> SaveRecord {
         SaveRecord {
             save_type: self.save_type.clone(),
             written_at_start: self.cart_written_at_start,
-            written_at_end: saves::cart_written(&self.cart).ok(),
+            written_at_end: written(saves::cart_held(&self.cart)),
             reads: self.counts.reads.load(Ordering::Relaxed),
             writes: self.counts.writes.load(Ordering::Relaxed),
             exit_flush: if crashed { Some("skipped: the run panicked".to_string()) } else { self.exit_flush.clone() },
             pak: self.pak.as_ref().map(|p| PakRecord {
                 existed_at_start: p.existed_at_start,
                 written_at_start: p.written_at_start,
-                written_at_end: saves::pak_written(&p.path).ok(),
+                written_at_end: written(saves::pak_held(&p.path)),
                 flush_error: p.flush_error.clone(),
             }),
         }
@@ -408,6 +415,8 @@ struct Run {
     field_script: Option<field_scripts::Binding>,
     final_state: Option<FinalState>,
     clock_shift: Option<ClockShift>,
+    power_on: Option<PowerOn>,
+    timing_stamp: Option<TimingStamp>,
     /// `--audio-stages`: one cumulative row per completed 60-field bucket.
     audio_stages: Option<Vec<Vec<u64>>>,
 }
@@ -470,6 +479,11 @@ struct Record<'a> {
     /// With `--diag-clock-shift` only, like the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     diag_clock_shift: Option<ClockShift>,
+    /// Like `timing_stamp`, absent only when the boot did not finish.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    power_on: &'a Option<PowerOn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing_stamp: &'a Option<TimingStamp>,
     trace: &'a Trace,
 }
 
@@ -504,6 +518,8 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         field_script: &run.field_script,
         final_state: &run.final_state,
         diag_clock_shift: run.clock_shift,
+        power_on: &run.power_on,
+        timing_stamp: &run.timing_stamp,
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
@@ -785,6 +801,8 @@ fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) 
             "crash": null,
             "harness_failure": failure.to_string(),
             "field_script": run.field_script,
+            "power_on": run.power_on,
+            "timing_stamp": run.timing_stamp,
         })
     });
     let tmp = args.out_dir.join("run.json.tmp");
@@ -856,6 +874,8 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         field_script: field_script.clone(),
         final_state: None,
         clock_shift,
+        power_on: None,
+        timing_stamp: None,
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
@@ -876,13 +896,15 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         let (counts, cart_at_start) = (counts.clone(), cart_at_start.clone());
         Box::new(move |ty: fn64_runtime::SaveType, sha: &str| {
             let path = save_file::save_path_for_sha(&dir, sha);
-            let written = saves::cart_written(&path).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
+            let held = saves::cart_held(&path).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
             let cart = saves::open_cart(&path, ty, counts)
                 .unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
-            cart_at_start.set(Some((path, written)));
+            cart_at_start.set(Some((path, held)));
             Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
         }) as boot::SaveOpener
     });
+    let rom_file_sha256 = save_manifest::sha256_hex(&std::fs::read(&args.rom).expect("read rom"));
+    let entry_count = clock_shift.map(|shift| shift.entry_count);
     let info = boot(
         &args,
         boot::BootOptions {
@@ -892,7 +914,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
             wait_pc_telemetry: false,
             host_kernel: false,
             save_storage,
-            diag_entry_count: clock_shift.map(|shift| shift.entry_count),
+            diag_entry_count: entry_count,
             diag_ipl3_stage2: false,
         },
     );
@@ -905,6 +927,8 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
             std::process::exit(field_scripts::HARNESS_FAILURE_EXIT);
         }
     }
+    let mut power_on =
+        PowerOn { save_type: info.save_type.clone(), save: Held::Blank, controller_pak: Held::None };
     // Created only for an accepted boot, so a refused one can be retried in the same directory.
     if args.rcp_trace.is_some() {
         let kernel = fn64_abi::executor_control_evidence_snapshot().kernel_authority;
@@ -914,6 +938,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         let binding = table.bind(&info.rom_sha256_hex, policy.as_ref().expect("checked in parse_args"));
         if binding.controller_pak {
             fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
+            power_on.controller_pak = Held::Blank;
         }
         with_run(|run| run.accessory = Some(binding));
     }
@@ -923,29 +948,35 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
             .unwrap_or_else(|e| panic!("--controller-pak: {e}"));
         let existed = file.path().exists();
-        let written = saves::pak_written(file.path()).expect("read the Controller Pak image");
+        power_on.controller_pak = saves::pak_held(file.path()).expect("read the Controller Pak image");
         fn64_abi::attach_controller_pak(0, pak);
-        (file, existed, written)
+        (file, existed)
     });
+    let cart = cart_at_start.take().map(|(path, held)| {
+        power_on.save = held;
+        path
+    });
+    let timing_stamp = power_on.stamp(&rom_file_sha256, info.host_kernel, entry_count);
     with_run(|run| {
         run.cart_id = Some(info.cart_id.clone());
         run.rom_sha256 = Some(info.rom_sha256_hex.clone());
         if args.save_dir.is_some() {
-            let (cart, cart_written_at_start) = cart_at_start.take().expect("boot opened the cartridge save");
             run.save = Some(SaveState {
                 save_type: info.save_type.clone(),
-                cart,
-                cart_written_at_start,
+                cart: cart.expect("boot opened the cartridge save"),
+                cart_written_at_start: power_on.save != Held::Blank,
                 counts: counts.clone(),
-                pak: pak_file.as_ref().map(|(file, existed, written)| PakState {
+                pak: pak_file.as_ref().map(|(file, existed)| PakState {
                     path: file.path().to_path_buf(),
                     existed_at_start: *existed,
-                    written_at_start: *written,
+                    written_at_start: power_on.controller_pak != Held::Blank,
                     flush_error: None,
                 }),
                 exit_flush: None,
             });
         }
+        run.power_on = Some(power_on);
+        run.timing_stamp = Some(timing_stamp);
     });
     // Dirty pak bytes reach the file once per emulated second, never after a guest crash.
 
@@ -1158,7 +1189,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         }
         let second_ended = (field / driver::FIELDS_PER_SECOND) != ((field + delta) / driver::FIELDS_PER_SECOND);
         field += delta;
-        if let Some((file, ..)) = pak_file.as_ref().filter(|_| second_ended && fn64_abi::session_crash().is_none()) {
+        if let Some((file, _)) = pak_file.as_ref().filter(|_| second_ended && fn64_abi::session_crash().is_none()) {
             if let Err(e) = file.flush_port_one() {
                 with_run(|run| {
                     run.save.as_mut().and_then(|s| s.pak.as_mut()).expect("pak state").flush_error = Some(e.to_string())
@@ -1199,7 +1230,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         }
         let not_persisted = save_file::flush_save_storage_at_exit(crash, || {
             let cartridge = fn64_abi::flush_save().map_err(|e| e.to_string());
-            let pak = pak_file.as_ref().map_or(Ok(()), |(file, ..)| file.flush_port_one().map_err(|e| e.to_string()));
+            let pak = pak_file.as_ref().map_or(Ok(()), |(file, _)| file.flush_port_one().map_err(|e| e.to_string()));
             (cartridge, pak)
         });
         let failed = !crashed && not_persisted.is_some();
@@ -1271,6 +1302,8 @@ mod tests {
             field_script: None,
             final_state: None,
             clock_shift: None,
+            power_on: None,
+            timing_stamp: None,
             audio_stages: None,
         }
     }

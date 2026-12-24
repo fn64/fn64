@@ -608,7 +608,7 @@ def settle_scripted(run: dict | None, rc, stderr: Path) -> dict:
         why = "the probe panicked before it could record anything; see stderr.log"
     else:
         why = f"the probe left no record (exit {rc}); see stderr.log"
-    kept = {k: run[k] for k in ("rom_sha256", "field_script") if k in run} if run else {}
+    kept = {k: run[k] for k in ("rom_sha256", "field_script", "power_on", "timing_stamp") if k in run} if run else {}
     return {"schema": RUN_SCHEMA, "crash": None, HARNESS_FAILURE: why} | kept
 
 
