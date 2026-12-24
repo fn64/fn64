@@ -2,15 +2,17 @@
 //! drives the dispatch path with the shadow on and off.
 
 use super::*;
+use crate::task_dispatch::rdp_work::{set_test_policy, TaskWork};
+use fn64_render::RdpRetirementPolicyId;
 
 const FIELD: u64 = 1_567_042;
 
 /// Work that costs exactly `clocks` RDP clocks: that many command words.
-fn work(clocks: u64) -> TaskWork {
-    TaskWork(RdpWork {
+fn work(clocks: u64) -> RdpWork {
+    RdpWork {
         command_words: clocks,
         ..RdpWork::default()
-    })
+    }
 }
 
 fn live(estimate: u64, floor: u64) -> LiveDeadline {
@@ -65,6 +67,7 @@ fn column(rows: &[Fields], name: &str) -> Vec<String> {
 
 #[test]
 fn a_run_without_the_knob_is_off_and_every_call_is_inert() {
+    set_test_policy(RdpRetirementPolicyId::CompatibilityV2);
     assert!(!armed());
     assert!(TaskWork::begin().is_none());
     join_at_deadline(1);
@@ -76,13 +79,13 @@ fn a_run_without_the_knob_is_off_and_every_call_is_inert() {
 fn a_row_puts_the_live_charge_beside_the_proposed_one() {
     let kept = arm_in_memory();
     // 1,000 RDP clocks are 1,500 CPU cycles.
-    work(1_000).hand_off(10, live(9_000, 401));
+    handed_off(work(1_000), 10, live(9_000, 401));
     join_at_deadline(77);
     // The RSP takes longer than the drawing.
-    work(1_000).hand_off(1_000_000, live(9_000, 2_001));
+    handed_off(work(1_000), 1_000_000, live(9_000, 2_001));
     join_at_deadline(88);
     // Both costs pass the field, which caps both charges.
-    work(2_000_000).hand_off(2_000_000, live(4_000_000, 401));
+    handed_off(work(2_000_000), 2_000_000, live(4_000_000, 401));
     joined(
         crate::RenderBatchJoinCause::LaterGraphics,
         Duration::from_nanos(99),
@@ -130,7 +133,7 @@ fn a_cost_equal_to_its_limit_is_neither_over_nor_rsp_bound() {
         field: Some(1_500),
         ..live(1_500, 1_500)
     };
-    work(1_000).hand_off(0, exact);
+    handed_off(work(1_000), 0, exact);
     join_at_deadline(0);
     end_session();
     let (_, summary) = parse(&kept.borrow());
@@ -148,15 +151,15 @@ fn a_cost_equal_to_its_limit_is_neither_over_nor_rsp_bound() {
 fn tasks_queue_behind_the_whole_work_of_earlier_ones() {
     let kept = arm_in_memory();
     // Drawn from 0 to 3,000,000, past its field.
-    work(2_000_000).hand_off(0, live(1, 1));
+    handed_off(work(2_000_000), 0, live(1, 1));
     join_at_deadline(0);
     // Waits 1,000,000, then draws for 1,500: free at 3,001,500.
-    work(1_000).hand_off(2_000_000, live(1, 1));
+    handed_off(work(1_000), 2_000_000, live(1, 1));
     join_at_deadline(0);
     // A CPU list waits too.
-    work(1_000).finish(Source::Cpu, 3_001_400);
+    finished(work(1_000), Source::Cpu, 3_001_400);
     // Free at 3,003,000, so a task then waits for nothing.
-    work(1_000).finish(Source::RspSync, 3_003_000);
+    finished(work(1_000), Source::RspSync, 3_003_000);
     end_session();
     let (rows, summary) = parse(&kept.borrow());
     assert_eq!(column(&rows, "queue_wait"), ["0", "1000000", "100", "0"]);
@@ -174,9 +177,9 @@ fn tasks_queue_behind_the_whole_work_of_earlier_ones() {
 #[test]
 fn a_slow_rsp_holds_the_queue_until_it_is_done() {
     let kept = arm_in_memory();
-    work(1_000).hand_off(0, live(1, 5_000));
+    handed_off(work(1_000), 0, live(1, 5_000));
     join_at_deadline(0);
-    work(1_000).hand_off(4_000, live(1, 1));
+    handed_off(work(1_000), 4_000, live(1, 1));
     join_at_deadline(0);
     let (rows, _) = parse(&kept.borrow());
     assert_eq!(column(&rows, "queue_wait"), ["0", "1000"]);
@@ -191,11 +194,11 @@ fn a_session_ends_with_its_own_summary_and_leaves_nothing_behind() {
     let rectangle = [0x3600_0000 | 40 << 12 | 32, 0];
     first.count(&modes);
     first.count(&rectangle);
-    first.hand_off(0, live(1, 1));
-    end_session();
+    handed_off(first.total(), 0, live(1, 1));
+    crate::task_dispatch::reset_task_dispatch_for_session();
     let mut second = TaskWork::begin().unwrap();
     second.count(&rectangle);
-    second.finish(Source::Cpu, 0);
+    finished(second.total(), Source::Cpu, 0);
     end_session();
     // A session without a task writes nothing.
     end_session();
@@ -221,26 +224,41 @@ fn a_session_ends_with_its_own_summary_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_path_that_cannot_be_a_new_file_leaves_the_shadow_off() {
+    assert!(new_file("").unwrap().is_none());
+    assert!(new_file("  ").unwrap().is_none());
+    let folder = std::env::temp_dir();
+    assert!(new_file(folder.to_str().unwrap()).is_err());
+    let path = folder.join(format!("fn64-cost-shadow-{}", std::process::id()));
+    let path = path.to_str().unwrap();
+    assert!(new_file(path).unwrap().is_some());
+    assert!(
+        new_file(path).is_err(),
+        "an earlier capture is never replaced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{COLUMNS}\n")
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_task_whose_commands_never_reached_the_rdp_has_no_row() {
     let kept = arm_in_memory();
-    TaskWork::begin().unwrap().finish(Source::RspSync, 0);
+    finished(TaskWork::begin().unwrap().total(), Source::RspSync, 0);
     end_session();
     assert_eq!(*kept.borrow(), "");
 }
 
 #[cfg(feature = "recomp-rs")]
 #[test]
-fn a_loaded_state_forgets_the_drawing_state_and_the_queue() {
+fn a_loaded_state_forgets_the_queue() {
     let kept = arm_in_memory();
-    let mut task = TaskWork::begin().unwrap();
-    task.count(&[0x2f00_0000, 0, 0x2d00_0000, 1280 << 12 | 960]);
-    task.hand_off(5_000_000, live(1, 1));
+    handed_off(work(1_000), 5_000_000, live(1, 1));
     join_at_deadline(0);
     save_state_loaded();
-    let mut task = TaskWork::begin().unwrap();
-    task.count(&[0x3600_0000 | 40 << 12 | 32, 0]);
-    task.finish(Source::Cpu, 0);
+    finished(work(1_000), Source::Cpu, 0);
     let (rows, _) = parse(&kept.borrow());
     assert_eq!(column(&rows, "queue_wait"), ["0", "0"]);
-    assert_eq!(column(&rows, "unsized_commands"), ["0", "1"]);
 }

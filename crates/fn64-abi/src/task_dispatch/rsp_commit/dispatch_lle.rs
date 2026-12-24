@@ -1,5 +1,6 @@
 use super::*;
-use crate::task_dispatch::rdp_cost_shadow::{Source, TaskWork};
+use crate::task_dispatch::rdp_cost_shadow::{self, Source};
+use crate::task_dispatch::rdp_work::TaskWork;
 
 thread_local! {
     /// Per-thread bounded cache of pre-decoded 4 KiB RSP IMEM images, eliminating
@@ -852,7 +853,7 @@ unsafe fn settle_rsp_dp_submissions(
         "RSP task completed with {} DP runs while DPC_STATUS.FREEZE is set; the RSP stall this implies on hardware is not modeled",
         coalesced_dp_runs.len()
     );
-    let mut shadow_work = None;
+    let mut task_work = None;
     let task_batch = !coalesced_dp_runs.is_empty()
         && !dp_frozen
         && raw_dpc_task_batch_enabled()
@@ -914,7 +915,7 @@ unsafe fn settle_rsp_dp_submissions(
     } else if RAW_DPC_SESSION.with(|cell| cell.borrow().is_some()) {
         let closed_streams = assemble_closed_dp_streams(coalesced_dp_runs)
             .unwrap_or_else(|incomplete| panic!("{incomplete}"));
-        shadow_work = TaskWork::begin();
+        task_work = TaskWork::begin();
         for stream in closed_streams {
             if let Some(limit) = trace_limit {
                 for segment in &stream.segments {
@@ -948,7 +949,7 @@ unsafe fn settle_rsp_dp_submissions(
                 continue;
             };
             let rdp_started = gfx_started.map(|_| std::time::Instant::now());
-            if let Some(work) = shadow_work.as_mut() {
+            if let Some(work) = task_work.as_mut() {
                 let words: Vec<u32> = stream
                     .segments
                     .iter()
@@ -973,7 +974,7 @@ unsafe fn settle_rsp_dp_submissions(
             }
         }
     } else {
-        shadow_work = TaskWork::begin();
+        task_work = TaskWork::begin();
         for CoalescedDpRun {
             start,
             end,
@@ -1003,7 +1004,7 @@ unsafe fn settle_rsp_dp_submissions(
             };
             let rdp_started = gfx_started.map(|_| std::time::Instant::now());
 
-            if let Some(work) = shadow_work.as_mut() {
+            if let Some(work) = task_work.as_mut() {
                 work.count(&words);
             }
             let (mut transaction, ack) = LiveDpcTransaction::new(submission);
@@ -1047,8 +1048,9 @@ unsafe fn settle_rsp_dp_submissions(
             }
         }
     }
-    if let Some(work) = shadow_work {
-        work.finish(
+    if let Some(work) = task_work {
+        rdp_cost_shadow::finished(
+            work.total(),
             Source::RspSync,
             with_host(|host| host.device_fabric.now().get()),
         );

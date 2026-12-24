@@ -439,6 +439,7 @@ pub struct SimulationSettings<'a> {
     pub lane: ExecutionLane,
     pub renderer: &'a str,
     pub boot_policy: &'a [u8],
+    pub rdp_retirement: fn64_render::RdpRetirementPolicyId,
 }
 
 impl SimulationSettings<'_> {
@@ -447,19 +448,20 @@ impl SimulationSettings<'_> {
     }
 
     fn digest_for(&self, revision: fn64_runtime::TimingRevision) -> SimulationPolicyDigest {
-        SimulationPolicyDigest::from_bytes(hash_fields(
-            b"fn64-shell-netplay-policy-v3",
-            &[
-                self.lane.clock(revision).name().as_bytes(),
-                self.title_digest
-                    .as_ref()
-                    .map_or(&[][..], |digest| &digest[..]),
-                &[self.ports.bits(), u8::from(self.controller_pak)],
-                self.lane.name().as_bytes(),
-                self.renderer.as_bytes(),
-                self.boot_policy,
-            ],
-        ))
+        let clock = self.lane.clock(revision);
+        let ports = [self.ports.bits(), u8::from(self.controller_pak)];
+        let mut fields = vec![
+            clock.name().as_bytes(),
+            self.title_digest
+                .as_ref()
+                .map_or(&[][..], |digest| &digest[..]),
+            &ports,
+            self.lane.name().as_bytes(),
+            self.renderer.as_bytes(),
+            self.boot_policy,
+        ];
+        fields.extend(self.rdp_retirement.stamp().map(str::as_bytes));
+        SimulationPolicyDigest::from_bytes(hash_fields(b"fn64-shell-netplay-policy-v3", &fields))
     }
 }
 
@@ -1236,6 +1238,7 @@ mod tests {
             lane: ExecutionLane::LinkedC,
             renderer: "wgpu",
             boot_policy: &[],
+            rdp_retirement: fn64_render::RdpRetirementPolicyId::CompatibilityV2,
         };
         use fn64_runtime::TimingRevision::{Block, Issue};
         assert_eq!(settings.digest_for(Block), settings.digest_for(Issue));
@@ -1276,6 +1279,7 @@ mod tests {
             lane: ExecutionLane::Dynamic,
             renderer: "wgpu",
             boot_policy: &[],
+            rdp_retirement: fn64_render::RdpRetirementPolicyId::CompatibilityV2,
         };
         assert_eq!(base().digest(), base().digest());
         for distinct in [
@@ -1301,6 +1305,10 @@ mod tests {
             },
             SimulationSettings {
                 boot_policy: &[1],
+                ..base()
+            },
+            SimulationSettings {
+                rdp_retirement: fn64_render::RdpRetirementPolicyId::WorkV3,
                 ..base()
             },
         ] {

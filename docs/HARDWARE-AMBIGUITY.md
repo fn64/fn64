@@ -1191,16 +1191,25 @@ that path.
 
 ## 29. Work-based RDP cost
 
-- **Decision.** `RdpWorkModel::PROPOSED` (`crates/fn64-render/src/rdp_work_estimate.rs`)
-  prices RDP work in RDP clocks. No deadline uses it. `FN64_RDP_COST_SHADOW`
-  only records it beside the live `RdpCostModel::COMPATIBILITY_V2`, which
-  charges 5,000 clocks for each triangle and is a policy too.
+- **Decision.** `RdpWorkModel::WORK_V3` (`crates/fn64-render/src/rdp_work_estimate.rs`)
+  prices RDP work in RDP clocks. The policy `fn64.rdp-retirement.work.v3`
+  charges it, and `FN64_RDP_RETIREMENT_POLICY` selects that policy. The default
+  is still `RdpCostModel::COMPATIBILITY_V2`, which charges 5,000 clocks for
+  each triangle and is a policy too. `FN64_RDP_COST_SHADOW` records the work
+  cost beside the live charge.
+- **Scope.** The cost sets the DP completion of an RSP graphics task whose
+  commands go to the render worker, between one cycle past the RSP's own time
+  and one video field. A task over one field is still cut to one. A later
+  graphics task still pulls the completion in. A list the CPU starts, and a
+  task drawn during its dispatch, complete as before. Both only move the
+  drawing state that sizes later tasks. After a session starts, a primitive
+  drawn before the game sets its modes and scissor costs its command words.
 - **Documented.** Pro64 Programming Manual chapter 12, Overview, Table 1, gives
   peak rates: 1 or 2 clocks for a one- or two-cycle pixel, 4 pixels a clock in
   copy cycle and 64 bits a clock in fill cycle. "Span Buffer Coherency" in the
   same chapter gives 30 to 40 idle clocks for a primitive in 1PRIMITIVE mode.
 - **Assumed.** No allowed source gives these. The range is the sweep to try
-  before the cost may set a deadline.
+  when a game's rate depends on one of them.
 
   | Work | RDP clocks | Range |
   |---|---|---|
@@ -1222,7 +1231,7 @@ that path.
 - **Alternatives.** The flat triangle charge. Costs fitted to games, which a
   new game can break. Counting only the pixels that pass their tests, which
   needs the renderer's answer and ties guest time to it.
-- **Affected ROMs.** None while the cost is only recorded. `fc561fce4430` is
+- **Affected ROMs.** None under the default policy. `fc561fce4430` is
   known to follow the RDP cost: today's charge meets the one-field limit in
   1,555 of 5,680 and 2,612 of 6,593 tasks of its two recordings.
 - **Capture.** `docs/RDP-SILICON-VECTORS.md` describes the method. Vary one

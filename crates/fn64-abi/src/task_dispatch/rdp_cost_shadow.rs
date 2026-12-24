@@ -1,33 +1,33 @@
-//! Records the proposed work-based RDP cost beside the live one (#1142 step 0).
+//! Records the work-based RDP cost beside the live charge (#1142).
 //!
 //! **Nothing here can change guest timing.** The module is told what the
 //! dispatch path has already decided. It returns nothing that path uses, takes
 //! no device reservation and never touches RDRAM or the renderer.
 //!
 //! `FN64_RDP_COST_SHADOW=PATH` arms it. PATH must be a new file, readable by
-//! its owner only. It gets one tab-separated row for each RDP task and, when
-//! the session ends, a `#` summary. A run that crashes keeps its rows. Unset,
-//! each call site costs one thread-local read, and no command word is copied.
+//! its owner only; any other PATH leaves it off, with a message. It gets one tab-separated row for each RDP task and, when
+//! the session ends, a `#` summary. A run that crashes keeps its rows.
 //!
 //! # What a row compares
 //!
-//! - `live_charge` is the delay the guest saw: today's estimate, raised to one
-//!   cycle past the RSP and capped at one video field.
-//! - `work` is the proposed cost ([`fn64_render::RdpWorkModel::PROPOSED`]),
-//!   and `step1_charge` is that cost under today's floor and cap.
+//! - `live_charge` is the delay the guest saw: the live policy's estimate, raised
+//!   to one cycle past the RSP and capped at one video field.
+//! - `work` is the work-based cost ([`fn64_render::RdpWorkModel::WORK_V3`]),
+//!   and `step1_charge` is that cost under the same floor and cap. Under the
+//!   work policy it equals `live_charge`.
 //! - `queue_wait` is how long the task would wait for earlier ones if each
 //!   ran for its whole `work`, in order and without a cap.
 //!
-//! Hand-off times are the live run's. Under the proposed cost a game would
-//! submit at other times, so waits and overruns here are exposure on today's
-//! timeline and not a forecast. A replay under the new cost settles that.
+//! Hand-off times are the live run's. Under another policy a game submits at
+//! other times, so waits and overruns here are not a forecast for it. A replay
+//! under that policy settles it.
 //!
 //! # Where the commands come from
 //!
 //! - `rsp`: an RSP task whose batch went to the render worker with a deadline.
 //! - `rsp_sync`: an RSP task drawn before its dispatch returned. It has no
 //!   deadline, floor or charge to compare.
-//! - `cpu`: a list the CPU started through the DPC registers. Today its DP
+//! - `cpu`: a list the CPU started through the DPC registers. Its DP
 //!   interrupt follows one cycle later, whatever it drew.
 //!
 //! A task the renderer runs from its display list (the HLE lane) produces no
@@ -43,7 +43,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use fn64_render::{RawRdpScan, RdpWork, RdpWorkModel, RdpWorkWalker};
+use fn64_render::{RdpWork, RdpWorkModel};
 
 /// How a task's commands reached the RDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ impl Totals {
         line("unjoined", &self.unjoined);
         line("host_wait_ns", &self.host_wait.as_nanos());
         line("longest_host_wait_ns", &self.longest_host_wait.as_nanos());
-        let terms = RdpWorkModel::PROPOSED.terms(&self.work);
+        let terms = RdpWorkModel::WORK_V3.terms(&self.work);
         let whole = terms.half_clocks();
         for (name, half_clocks) in terms.named() {
             line(&format!("half_clocks_{name}"), &half_clocks);
@@ -275,30 +275,39 @@ impl Sink {
     }
 }
 
-/// The file FN64_RDP_COST_SHADOW names, or `None` when it is unset.
+/// The file FN64_RDP_COST_SHADOW names. `None` when it is unset or empty, or
+/// when the file cannot be made: a diagnostic must not end the game.
 fn requested_file() -> Option<&'static Mutex<File>> {
     static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
     FILE.get_or_init(|| {
         let path = crate::diag_env::diag_env("FN64_RDP_COST_SHADOW")?;
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options
-            .open(&path)
-            .unwrap_or_else(|error| panic!("FN64_RDP_COST_SHADOW needs a new file: {error}"));
-        writeln!(file, "{COLUMNS}")
-            .unwrap_or_else(|error| panic!("writing FN64_RDP_COST_SHADOW: {error}"));
-        Some(Mutex::new(file))
+        new_file(&path)
+            .unwrap_or_else(|error| {
+                eprintln!("[fn64-abi] FN64_RDP_COST_SHADOW is off, it needs a new file: {error}");
+                None
+            })
+            .map(Mutex::new)
     })
     .as_ref()
+}
+
+fn new_file(path: &str) -> std::io::Result<Option<File>> {
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    writeln!(file, "{COLUMNS}")?;
+    Ok(Some(file))
 }
 
 struct Shadow {
     sink: Sink,
     /// Numbered once the session has a row to write.
     session: Option<u32>,
-    walker: RdpWorkWalker,
     /// When the RDP would be free if every task ran for its whole `work`.
     free_at: u64,
     /// The batch on the render worker. Dispatch allows one at a time.
@@ -312,7 +321,6 @@ impl Shadow {
         Self {
             sink,
             session: None,
-            walker: RdpWorkWalker::default(),
             free_at: 0,
             on_worker: None,
             written: 0,
@@ -327,7 +335,7 @@ impl Shadow {
         now: u64,
         live: Option<LiveDeadline>,
     ) -> Task {
-        let cycles = RdpWorkModel::PROPOSED.terms(&work).cpu_cycles().get();
+        let cycles = RdpWorkModel::WORK_V3.terms(&work).cpu_cycles().get();
         let queue_wait = self.free_at.saturating_sub(now);
         let drawn_at = now.saturating_add(queue_wait).saturating_add(cycles);
         let after_rsp = live.map_or(0, |live| now.saturating_add(live.floor));
@@ -359,7 +367,6 @@ impl Shadow {
         if let Some(session) = self.session.take() {
             self.sink.write(&self.totals.summary(session));
         }
-        self.walker = RdpWorkWalker::default();
         self.free_at = 0;
         self.written = 0;
         self.totals = Totals::default();
@@ -396,52 +403,28 @@ pub(crate) fn armed() -> bool {
     with_shadow(|_| ()).is_some()
 }
 
-/// The work of one RDP task while its commands are being dispatched.
-pub(crate) struct TaskWork(RdpWork);
+/// The render worker has a task of this `work` until [`joined`].
+pub(crate) fn handed_off(work: RdpWork, now: u64, live: LiveDeadline) {
+    with_shadow(|shadow| {
+        let task = shadow.price(Source::Rsp, work, now, Some(live));
+        let earlier = shadow.on_worker.replace(task);
+        assert!(
+            earlier.is_none(),
+            "RDP cost shadow: two batches on the worker"
+        );
+    });
+}
 
-impl TaskWork {
-    /// `None` when the shadow is off, so callers copy no commands for it.
-    pub(crate) fn begin() -> Option<Self> {
-        armed().then(|| Self(RdpWork::default()))
+/// A task of this `work` was drawn during its own dispatch and has no deadline.
+pub(crate) fn finished(work: RdpWork, source: Source, now: u64) {
+    // A run latched under FREEZE reaches the RDP later, from the CPU.
+    if work.command_words == 0 {
+        return;
     }
-
-    /// Count the next commands the RDP gets. They must be whole: a cut command
-    /// is parked before dispatch and arrives here once, with its last bytes.
-    pub(crate) fn count(&mut self, words: &[u32]) {
-        let scan = with_shadow(|shadow| shadow.walker.walk(words))
-            .expect("the RDP cost shadow cannot turn off inside a task")
-            .unwrap_or_else(|error| panic!("RDP cost shadow: {error}"));
-        match scan {
-            RawRdpScan::Complete(work) => self.0 = self.0.merge(work),
-            RawRdpScan::Incomplete { command_start, .. } => panic!(
-                "RDP cost shadow: a dispatched stream ends inside the command at byte {command_start:#x}"
-            ),
-        }
-    }
-
-    /// The render worker has this task until [`joined`].
-    pub(crate) fn hand_off(self, now: u64, live: LiveDeadline) {
-        with_shadow(|shadow| {
-            let task = shadow.price(Source::Rsp, self.0, now, Some(live));
-            let earlier = shadow.on_worker.replace(task);
-            assert!(
-                earlier.is_none(),
-                "RDP cost shadow: two batches on the worker"
-            );
-        });
-    }
-
-    /// This task was drawn during its own dispatch and has no deadline.
-    pub(crate) fn finish(self, source: Source, now: u64) {
-        // A run latched under FREEZE reaches the RDP later, from the CPU.
-        if self.0.command_words == 0 {
-            return;
-        }
-        with_shadow(|shadow| {
-            let task = shadow.price(source, self.0, now, None);
-            shadow.write_task(&task, None);
-        });
-    }
+    with_shadow(|shadow| {
+        let task = shadow.price(source, work, now, None);
+        shadow.write_task(&task, None);
+    });
 }
 
 /// The emulation thread has the worker's batch back after `host_wait`.
@@ -455,12 +438,10 @@ pub(crate) fn joined(cause: crate::RenderBatchJoinCause, host_wait: Duration) {
     });
 }
 
-/// A loaded save state replaced the RDP's drawing state and the clock. Draws
-/// before the game sets its modes again are reported as unsized.
+/// A loaded save state replaced the clock that the queue runs on.
 #[cfg(feature = "recomp-rs")]
 pub(crate) fn save_state_loaded() {
     with_shadow(|shadow| {
-        shadow.walker = RdpWorkWalker::default();
         shadow.free_at = 0;
     });
 }

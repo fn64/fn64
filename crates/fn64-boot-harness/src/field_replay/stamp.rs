@@ -83,6 +83,9 @@ pub struct HeadlessPolicy<'a> {
     pub initial_save_digest: Option<[u8; 32]>,
     pub initial_pak_digest: Option<[u8; 32]>,
     pub native_artifact: Option<[u8; 32]>,
+    /// `None` for the policy that stamps from before this field meant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_retirement: Option<&'static str>,
 }
 
 impl<'a> HeadlessPolicy<'a> {
@@ -97,6 +100,7 @@ impl<'a> HeadlessPolicy<'a> {
             initial_save_digest: None,
             initial_pak_digest: None,
             native_artifact: None,
+            rdp_retirement: fn64_abi::rdp_retirement_policy().stamp(),
         }
     }
 
@@ -118,7 +122,7 @@ mod tests {
     fn each_simulation_choice_binds_the_stamp() {
         let mut policy = HeadlessPolicy::dynamic("None");
         let base = policy.digest();
-        let changes: [fn(&mut HeadlessPolicy<'_>); 8] = [
+        let changes: [fn(&mut HeadlessPolicy<'_>); 9] = [
             |p: &mut HeadlessPolicy<'_>| p.host_kernel = true,
             |p| p.controller_pak = true,
             |p| p.rumble_pak = true,
@@ -127,6 +131,7 @@ mod tests {
             |p| p.initial_save_digest = Some([0; 32]),
             |p| p.initial_pak_digest = Some([0; 32]),
             |p| p.native_artifact = Some([0; 32]),
+            |p| p.rdp_retirement = Some("another policy"),
         ];
         for change in changes {
             change(&mut policy);
@@ -137,12 +142,16 @@ mod tests {
     }
 
     #[test]
-    fn a_stamp_without_a_rumble_pak_is_the_same_bytes_as_before_there_was_one() {
+    fn a_stamp_without_later_choices_is_the_same_bytes_as_before_there_were_any() {
         use sha2::{Digest, Sha256};
         let zeros = ["0"; 32].join(",");
         let ones = ["1"; 32].join(",");
         let twos = ["2"; 32].join(",");
-        let mut full = HeadlessPolicy::dynamic("SramBanked");
+        let old = |save_type| HeadlessPolicy {
+            rdp_retirement: None,
+            ..HeadlessPolicy::dynamic(save_type)
+        };
+        let mut full = old("SramBanked");
         full.host_kernel = true;
         full.controller_pak = true;
         full.diag_entry_count = Some(7);
@@ -152,7 +161,7 @@ mod tests {
         full.native_artifact = Some([2; 32]);
         let before = [
             (
-                HeadlessPolicy::dynamic("None"),
+                old("None"),
                 r#"{"save_type":"None","host_kernel":false,"controller_pak":false,"diag_entry_count":null,"diag_ipl3_stage2":false,"initial_save_digest":null,"initial_pak_digest":null,"native_artifact":null}"#.to_owned(),
             ),
             (

@@ -1,4 +1,5 @@
-//! The RDP cost shadow (#1142 step 0) must not change what a guest can see.
+//! What each RDP retirement policy charges on the production dispatch path,
+//! and that the cost shadow changes nothing a guest can see (#1142).
 //!
 //! Each case runs twice on the production dispatch path, first with the
 //! shadow off and then with it on, and compares every step: the netplay
@@ -12,6 +13,8 @@ use super::audio_priority_join::{
 };
 use super::*;
 use crate::task_dispatch::rdp_cost_shadow::{arm_in_memory, end_session, tests::parse};
+use crate::task_dispatch::rdp_work::{set_test_policy, TaskWork};
+use fn64_render::RdpRetirementPolicyId::{self, CompatibilityV2, WorkV3};
 use fn64_runtime::{
     bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
     NetplaySessionId,
@@ -46,8 +49,9 @@ type Fields = HashMap<String, String>;
 
 /// ABI state is thread-local, and only a fresh thread starts the executor and
 /// device clocks together.
-fn run(case: Case, shadowed: bool) -> (Vec<Step>, String) {
+fn run(policy: RdpRetirementPolicyId, case: Case, shadowed: bool) -> (Vec<Step>, String) {
     std::thread::spawn(move || {
+        set_test_policy(policy);
         let kept = shadowed.then(arm_in_memory);
         crate::load_rom(Vec::new());
         let mut rdram = rdram_with_texture_source();
@@ -82,9 +86,12 @@ fn run(case: Case, shadowed: bool) -> (Vec<Step>, String) {
 }
 
 /// The one task's row and the summary, once both runs have matched.
-fn unchanged_by_the_shadow(case: Case) -> (Vec<Step>, Fields, Fields) {
-    let (plain, silent) = run(case, false);
-    let (shadowed, text) = run(case, true);
+fn unchanged_by_the_shadow(
+    policy: RdpRetirementPolicyId,
+    case: Case,
+) -> (Vec<Step>, Fields, Fields) {
+    let (plain, silent) = run(policy, case, false);
+    let (shadowed, text) = run(policy, case, true);
     assert_eq!(silent, "");
     assert_eq!(plain.len(), shadowed.len());
     for (index, (plain, shadowed)) in plain.iter().zip(&shadowed).enumerate() {
@@ -124,6 +131,30 @@ fn batch_until_its_deadline(rdram: &mut Vec<u8>, sp_rsp_cycles: u64) -> Vec<Step
     steps
 }
 
+/// Shorter than both costs of the batch.
+const FIELD: u64 = 100;
+
+fn batch_with_a_short_field(rdram: &mut Vec<u8>) -> Vec<Step> {
+    with_host(|host| host.device_fabric.arm_vi(fn64_runtime::Cycles::new(FIELD))).unwrap();
+    batch_until_its_deadline(rdram, 1)
+}
+
+/// Another graphics task collects the batch 1,000 cycles in.
+fn batch_joined_early(rdram: &mut Vec<u8>) -> Vec<Step> {
+    let gate = register_gated_threaded_backend(rdram.len());
+    let mut steps = vec![step(rdram)];
+    let parked = start_gated_batch(rdram, &gate, SP_RSP_CYCLES);
+    crate::advance_virtual_time(parked.handoff_at + 1_000);
+    steps.push(step(rdram));
+    let release = gate.release.clone();
+    crate::task_dispatch::set_before_blocking_render_join_hook(move || release.send(()).unwrap());
+    crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    steps.push(step(rdram));
+    crate::advance_virtual_time(parked.handoff_at + 1_001);
+    steps.push(step(rdram));
+    steps
+}
+
 fn charge(steps: &[Step]) -> u64 {
     steps.last().unwrap().now - steps[0].now
 }
@@ -147,8 +178,9 @@ fn a_batch_the_rsp_outlasts_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
-    let (steps, row, summary) =
-        unchanged_by_the_shadow(|rdram| batch_until_its_deadline(rdram, SP_RSP_CYCLES));
+    let (steps, row, summary) = unchanged_by_the_shadow(CompatibilityV2, |rdram| {
+        batch_until_its_deadline(rdram, SP_RSP_CYCLES)
+    });
     assert_eq!(charge(&steps), SP_MASTER_CYCLES + 1);
     assert_eq!(row["source"], "rsp");
     assert_eq!((&*row["join"], &*row["field"]), ("RdpDeadline", "-"));
@@ -169,7 +201,8 @@ fn a_batch_charged_by_its_estimate_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
-    let (steps, row, summary) = unchanged_by_the_shadow(|rdram| batch_until_its_deadline(rdram, 1));
+    let (steps, row, summary) =
+        unchanged_by_the_shadow(CompatibilityV2, |rdram| batch_until_its_deadline(rdram, 1));
     let charge = charge(&steps);
     assert_fields(&row, &BATCH_COUNTS);
     assert_fields(
@@ -185,14 +218,10 @@ fn a_batch_charged_by_its_estimate_is_unchanged() {
 
 #[test]
 fn a_batch_capped_at_a_field_is_unchanged() {
-    const FIELD: u64 = 100;
     if !xbus_batch_requested() {
         return;
     }
-    let (steps, row, summary) = unchanged_by_the_shadow(|rdram| {
-        with_host(|host| host.device_fabric.arm_vi(fn64_runtime::Cycles::new(FIELD))).unwrap();
-        batch_until_its_deadline(rdram, 1)
-    });
+    let (steps, row, summary) = unchanged_by_the_shadow(CompatibilityV2, batch_with_a_short_field);
     assert_eq!(charge(&steps), FIELD);
     assert_fields(&row, &BATCH_COUNTS);
     assert_fields(
@@ -214,24 +243,7 @@ fn a_batch_joined_by_later_graphics_is_unchanged() {
     if !xbus_batch_requested() {
         return;
     }
-    let (steps, row, summary) = unchanged_by_the_shadow(|rdram| {
-        let gate = register_gated_threaded_backend(rdram.len());
-        let mut steps = vec![step(rdram)];
-        let parked = start_gated_batch(rdram, &gate, SP_RSP_CYCLES);
-        crate::advance_virtual_time(parked.handoff_at + 1_000);
-        steps.push(step(rdram));
-        let release = gate.release.clone();
-        crate::task_dispatch::set_before_blocking_render_join_hook(move || {
-            release.send(()).unwrap()
-        });
-        crate::task_dispatch::join_async_lle_render_task(
-            crate::RenderBatchJoinCause::LaterGraphics,
-        );
-        steps.push(step(rdram));
-        crate::advance_virtual_time(parked.handoff_at + 1_001);
-        steps.push(step(rdram));
-        steps
-    });
+    let (steps, row, summary) = unchanged_by_the_shadow(CompatibilityV2, batch_joined_early);
     assert_eq!(charge(&steps), 1_001);
     assert_eq!(row["join"], "LaterGraphics");
     assert_fields(&row, &BATCH_COUNTS);
@@ -244,7 +256,7 @@ fn a_batch_joined_by_later_graphics_is_unchanged() {
 /// batch or, with `FN64_RAW_DPC_TASK_BATCH=0`, stream by stream.
 #[test]
 fn a_task_drawn_during_its_dispatch_is_unchanged() {
-    let (_, row, summary) = unchanged_by_the_shadow(|rdram| {
+    let (_, row, summary) = unchanged_by_the_shadow(CompatibilityV2, |rdram| {
         register_session_backend(rdram.len());
         let mut steps = vec![step(rdram)];
         let members = [
@@ -316,7 +328,7 @@ fn a_task_drawn_during_its_dispatch_is_unchanged() {
 /// follows one cycle later whatever the shadow makes of the fill.
 #[test]
 fn a_list_started_by_the_cpu_is_unchanged() {
-    let (steps, row, summary) = unchanged_by_the_shadow(|rdram| {
+    let (steps, row, summary) = unchanged_by_the_shadow(CompatibilityV2, |rdram| {
         register_session_backend_for_fills(rdram.len());
         poison_fill_target(rdram);
         // The walker sizes nothing before the list sets its scissor.
@@ -355,4 +367,50 @@ fn a_list_started_by_the_cpu_is_unchanged() {
         ],
     );
     assert_fields(&summary, &[("tasks_cpu", 1)]);
+}
+
+#[test]
+fn the_work_policy_charges_the_work_between_the_rsp_and_one_field() {
+    if !xbus_batch_requested() {
+        return;
+    }
+    let cases: [(Case, u64); 4] = [
+        (|rdram| batch_until_its_deadline(rdram, 1), 122),
+        (
+            |rdram| batch_until_its_deadline(rdram, SP_RSP_CYCLES),
+            SP_MASTER_CYCLES + 1,
+        ),
+        (batch_with_a_short_field, FIELD),
+        (batch_joined_early, 1_001),
+    ];
+    for (case, expected) in cases {
+        let (steps, row, _) = unchanged_by_the_shadow(WorkV3, case);
+        assert_eq!(charge(&steps), expected);
+        assert_fields(&row, &BATCH_COUNTS);
+        assert_fields(&row, &[("live_estimate", 122)]);
+        assert_eq!(row["live_charge"], row["step1_charge"]);
+    }
+}
+
+/// A peer that would price the next list differently must not look the same.
+#[test]
+fn the_digest_binds_the_drawing_state_only_where_it_is_charged() {
+    for policy in [CompatibilityV2, WorkV3] {
+        let (steps, _) = run(
+            policy,
+            |rdram| {
+                let before = step(rdram);
+                if let Some(mut task) = TaskWork::begin() {
+                    task.count(&[word(0x2d, 0), 1280 << 12 | 960]);
+                }
+                vec![before, step(rdram)]
+            },
+            true,
+        );
+        assert_eq!(steps[0].devices, steps[1].devices);
+        assert_eq!(
+            steps[0].simulation == steps[1].simulation,
+            policy == CompatibilityV2
+        );
+    }
 }

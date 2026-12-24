@@ -360,6 +360,11 @@ fn resume_key(exit: BlockExit) -> Option<ExecutionKey> {
 ///
 /// Call between scheduling steps, on the emulation thread.
 pub fn blocker() -> Option<SaveBlocker> {
+    if task_dispatch::rdp_work::charged_drawing_state().is_some() {
+        return Some(SaveBlocker::Unsupported(
+            "the save format does not hold what FN64_RDP_RETIREMENT_POLICY needs",
+        ));
+    }
     if let Some(blocker) = with_executor(|executor| executor.save_blocker()) {
         return Some(blocker);
     }
@@ -451,6 +456,8 @@ impl LoadableState {
         }
         self.check_accessories()?;
         apply(self.0)?;
+        task_dispatch::rdp_work::forget_drawing_state();
+        task_dispatch::rdp_cost_shadow::save_state_loaded();
         drop(vi::take_presented_source_field());
         drop(vi::take_presented_post_vi_field());
         restart_audio();
@@ -571,7 +578,6 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     })?;
 
     task_dispatch::clear_gpu_resident_ranges();
-    task_dispatch::rdp_cost_shadow::save_state_loaded();
     // SAFETY: no guest runs until this returns; see `live_rdram`.
     track_save_state_load(unsafe { live_rdram() }, &rdram.0);
     with_executor(|live| live.load_state(executor));

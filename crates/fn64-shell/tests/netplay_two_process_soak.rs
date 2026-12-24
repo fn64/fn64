@@ -403,6 +403,7 @@ fn netplay_soak_child_worker() {
         lane: build.lane(),
         renderer: "none",
         boot_policy: &[],
+        rdp_retirement: fn64_abi::rdp_retirement_policy(),
     };
     let handshake = config.handshake(fn64_net::SemanticIdentity {
         rom_sha256: [0; 32],

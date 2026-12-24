@@ -1245,10 +1245,15 @@ impl Drop for ScheduledRawDpcTaskBatch {
 /// period to bound, so the estimate stands. The handoff also completes
 /// command fetch, so a following RSP boot never waits on this batch.
 pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
-    let estimate = fn64_render::estimate_rdp_retirement_cycles(
-        fn64_render::RdpRetirementPolicyId::DEFAULT.model(),
-        &pending.retirement_workload(),
-    );
+    let work = pending.work.take().map(|work| work.total());
+    let estimate = match rdp_retirement_policy().model() {
+        fn64_render::RdpRetirementModel::Structural(model) => {
+            fn64_render::estimate_rdp_retirement_cycles(model, &pending.retirement_workload())
+        }
+        fn64_render::RdpRetirementModel::Work(model) => model
+            .terms(&work.expect("a policy that charges for work counts every batch"))
+            .cpu_cycles(),
+    };
     let floor = fn64_audio::rsp::rsp_cycles_to_master(sp_rsp_cycles)
         .checked_add(1)
         .expect("raw-DPC retirement floor overflow");
@@ -1274,8 +1279,9 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
             completion: pending.retirement_completion(),
         });
     }
-    if let Some(work) = pending.shadow_work.take() {
-        work.hand_off(
+    if let Some(work) = work {
+        rdp_cost_shadow::handed_off(
+            work,
             scheduled_at.get(),
             rdp_cost_shadow::LiveDeadline {
                 estimate: estimate.get(),
@@ -2661,6 +2667,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
     super::reset_rsp_commit_diagnostics_for_session();
     super::reset_xbus_dump_index_for_session();
     rdp_cost_shadow::end_session();
+    rdp_work::forget_drawing_state();
 
     if let Err(payload) = drop_result {
         std::panic::resume_unwind(payload);

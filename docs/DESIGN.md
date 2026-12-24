@@ -1665,7 +1665,9 @@ to the next slice is in an owner the host can already reach. A load therefore
 overwrites the state in place. It never saves or rebuilds a coroutine stack.
 
 - **Refused, with a message:** host-kernel sessions, linked-C and whole-function
-  builds, netplay, an attached Transfer Pak or Voice unit, and a crashed guest.
+  builds, netplay, an attached Transfer Pak or Voice unit, a crashed guest, and
+  a run with `FN64_RDP_RETIREMENT_POLICY` set to a work-based policy, whose
+  drawing state the format does not hold.
   Those keep guest progress in native stacks or in a peer. Lanes without
   save-state support display the reason in the drawer's Saves tab. The next
   section still applies to them.

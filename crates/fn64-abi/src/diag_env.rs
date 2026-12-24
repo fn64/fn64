@@ -8,7 +8,8 @@
 //! What remains are the `diagnostic`-class sinks: census counters, task and
 //! stream dumps, timing probes, trace switches. They are set by a gate
 //! harness or by hand for one investigation and are read nowhere in a shipped
-//! configuration.
+//! configuration. One of them, `FN64_RDP_RETIREMENT_POLICY`, moves guest time;
+//! replay stamps and netplay peers bind it.
 //!
 //! Those are not migrated one-by-one -- there are ~150 of them across five
 //! crates, and a flag for each is exactly the speculative surface the cleanup

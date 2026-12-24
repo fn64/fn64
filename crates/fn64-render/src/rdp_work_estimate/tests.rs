@@ -121,7 +121,7 @@ fn a_full_screen_clear_costs_what_1132_worked_out() {
             ..RdpWork::default()
         }
     );
-    let terms = RdpWorkModel::PROPOSED.terms(&work);
+    let terms = RdpWorkModel::WORK_V3.terms(&work);
     assert_eq!(terms.half_clocks(), 2 * 21_206);
     assert_eq!(terms.cpu_cycles(), RdpCpuCycles::new(31_809));
 }
@@ -152,7 +152,7 @@ fn each_term_has_its_own_price() {
         full_syncs: 10,
         unsized_commands: 7,
     };
-    let terms = RdpWorkModel::PROPOSED.terms(&work);
+    let terms = RdpWorkModel::WORK_V3.terms(&work);
     // In RDP clocks: 1 and 2 a pixel, 1 a copy or fill clock, half for each of
     // the three memory flags, 8 a row, 16 a triangle, 35 for 1PRIMITIVE, 1 a
     // command word, 8 a load, 8 a sync and 32 a full sync.
@@ -203,7 +203,7 @@ fn half_clocks_round_up_once_and_stop_at_the_end_of_the_range() {
         ..RdpWork::default()
     };
     assert_eq!(
-        RdpWorkModel::PROPOSED.terms(&most).cpu_cycles().get(),
+        RdpWorkModel::WORK_V3.terms(&most).cpu_cycles().get(),
         u64::MAX
     );
     assert_eq!(most.merge(most), most);

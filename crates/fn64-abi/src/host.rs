@@ -2323,6 +2323,11 @@ mod simulation_digest {
         state.field(&executor);
         state.field(&host_evidence_snapshot());
         state.field(&crate::system::current_fpc_csr());
+        // The field exists only under a policy that charges for drawing work;
+        // every other digest keeps its encoding.
+        if let Some(drawing) = crate::task_dispatch::rdp_work::charged_drawing_state() {
+            state.field(&drawing.registers());
+        }
 
         let mut sha = Sha256::new();
         hash_field(&mut sha, b"fn64-sim-state-digest-v1");

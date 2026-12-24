@@ -15,11 +15,10 @@
 //!    an RSP boot -- audio included -- never waits on graphics; a fence still
 //!    set at `osSpTaskStartGo_recomp` is a loud trap. The fabric schedules a
 //!    `DpcRetire` event at `now + clamp(estimate, sp + 1, vi_field)`, where
-//!    the estimate is `fn64_render::RdpRetirementPolicyId::DEFAULT`
-//!    (currently `RdpCostModel::COMPATIBILITY_V2`; compatibility policy, not
-//!    silicon timing), and returns a move-only
-//!    `DpcRetirementTicket`. [`rdp_cost_shadow`] can record what the proposed
-//!    work-based cost would have charged; it never sets a deadline.
+//!    the estimate is the cost under [`rdp_retirement_policy`]
+//!    (compatibility policy, not silicon timing), and returns a move-only
+//!    `DpcRetirementTicket`. [`rdp_cost_shadow`] can record the work-based
+//!    cost beside the live one; it never sets a deadline.
 //! 2. The batch is joined (blocking) and its ticket redeemed only when
 //!    that deadline is the next scheduler boundary (`RdpDeadline`), or when a
 //!    later graphics task starts (`LaterGraphics`, which first pulls the
@@ -44,6 +43,8 @@ use std::num::NonZeroU64;
 
 mod lifecycle;
 pub(crate) mod rdp_cost_shadow;
+pub(crate) mod rdp_work;
+pub use rdp_work::rdp_retirement_policy;
 pub mod render_join_census;
 mod rsp_commit;
 mod rsp_lineage;

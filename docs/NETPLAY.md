@@ -443,7 +443,8 @@ change that moves guest-visible state or timing must bump
 `SIMULATION_PROTOCOL_VERSION`. If the bump is missed, the peers connect and the
 per-poll digest stops them at the first difference.
 
-The shell policy digest v3 uses the clock of the active lane. Linked C
+The shell policy digest v3 uses the clock of the active lane, and names the
+RDP retirement policy when it is not `fn64.rdp-retirement.compatibility.v2`. Linked C
 always uses `linked-c`. Linked Rust, dynamic and native use the CPU timing
 revision. The same rule labels replay stamps. A v2 peer cannot join v3.
 

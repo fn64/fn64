@@ -1,9 +1,8 @@
-//! Counts the drawing work in a raw RDP command stream, and what the proposed
-//! work-based retirement policy would charge for it.
+//! Counts the drawing work in a raw RDP command stream, and what the
+//! work-based retirement policy charges for it.
 //!
-//! **Nothing charges this cost.** The live deadline is still
-//! [`crate::estimate_rdp_retirement_cycles`]. `fn64-abi` records both side by
-//! side when `FN64_RDP_COST_SHADOW` is set (#1142 step 0).
+//! [`crate::RdpRetirementPolicyId::WorkV3`] charges it. `fn64-abi` can also
+//! record it beside the live charge: `FN64_RDP_COST_SHADOW`.
 //!
 //! [`RdpWorkWalker`] keeps the RDP state that decides how much a primitive
 //! draws, so one walker must see every command stream of a session in order.
@@ -143,9 +142,9 @@ pub struct RdpWorkModel {
 }
 
 impl RdpWorkModel {
-    /// The defaults proposed for #1142. A candidate, so it has no
-    /// [`crate::RdpRetirementPolicyId`]: replays and peers cannot name it yet.
-    pub const PROPOSED: Self = Self {
+    /// The #1142 costs. Frozen: a retune is a new constant and a new
+    /// [`crate::RdpRetirementPolicyId`].
+    pub const WORK_V3: Self = Self {
         one_cycle_pixel: 2,
         two_cycle_pixel: 4,
         memory_access: 1,
@@ -241,7 +240,7 @@ struct Modes {
 }
 
 impl Modes {
-    fn decode(w0: u32, w1: u32) -> Self {
+    fn decode([w0, w1]: [u32; 2]) -> Self {
         Self {
             cycle: match (w0 >> 20) & 3 {
                 0 => CycleType::One,
@@ -269,7 +268,7 @@ struct Scissor {
 }
 
 impl Scissor {
-    fn decode(w0: u32, w1: u32) -> Self {
+    fn decode([w0, w1]: [u32; 2]) -> Self {
         Self {
             left: (w0 >> 12) & 0xfff,
             top: w0 & 0xfff,
@@ -299,21 +298,44 @@ impl Scissor {
 struct TexelBits(u64);
 
 impl TexelBits {
-    fn decode(w0: u32) -> Self {
+    fn decode([w0, _]: [u32; 2]) -> Self {
         Self(4 << ((w0 >> 19) & 3))
     }
 }
 
 /// Walks command streams in order and carries drawing state between them.
-#[derive(Clone, Debug, Default)]
+///
+/// The state is the last command of each kind that sets some, as raw words, so
+/// a save state or a peer digest can hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RdpWorkWalker {
-    modes: Option<Modes>,
-    scissor: Option<Scissor>,
-    color_image: Option<TexelBits>,
-    texture_image: Option<TexelBits>,
+    pub other_modes: Option<[u32; 2]>,
+    pub scissor: Option<[u32; 2]>,
+    pub color_image: Option<[u32; 2]>,
+    pub texture_image: Option<[u32; 2]>,
 }
 
 impl RdpWorkWalker {
+    /// The state in a fixed order: modes, scissor, color image, texture image.
+    pub const fn registers(&self) -> [Option<[u32; 2]>; 4] {
+        [
+            self.other_modes,
+            self.scissor,
+            self.color_image,
+            self.texture_image,
+        ]
+    }
+
+    /// A walker that has seen no command.
+    pub const fn new() -> Self {
+        Self {
+            other_modes: None,
+            scissor: None,
+            color_image: None,
+            texture_image: None,
+        }
+    }
+
     /// Count the whole commands in `words`.
     ///
     /// A cut last command is reported and not counted, and it changes no
@@ -367,10 +389,10 @@ impl RdpWorkWalker {
             }
             SYNC_LOAD..=SYNC_TILE => work.syncs += 1,
             SYNC_FULL => work.full_syncs += 1,
-            SET_SCISSOR => self.scissor = Some(Scissor::decode(w0, w1)),
-            SET_OTHER_MODES => self.modes = Some(Modes::decode(w0, w1)),
-            SET_TEXTURE_IMAGE => self.texture_image = Some(TexelBits::decode(w0)),
-            SET_COLOR_IMAGE => self.color_image = Some(TexelBits::decode(w0)),
+            SET_SCISSOR => self.scissor = Some([w0, w1]),
+            SET_OTHER_MODES => self.other_modes = Some([w0, w1]),
+            SET_TEXTURE_IMAGE => self.texture_image = Some([w0, w1]),
+            SET_COLOR_IMAGE => self.color_image = Some([w0, w1]),
             LOAD_TLUT => self.load(work, |_| palette_bytes(w0, w1)),
             LOAD_BLOCK => self.load(work, |texel| {
                 span_bytes(TmemLoadSpan::from_block_words(w0, w1), texel)
@@ -390,7 +412,9 @@ impl RdpWorkWalker {
         count: impl FnOnce(&Self, Modes, Scissor, &mut RdpWork) -> Option<()>,
     ) {
         let rows_before = work.rows;
-        let counted = match (self.modes, self.scissor) {
+        let modes = self.other_modes.map(Modes::decode);
+        let scissor = self.scissor.map(Scissor::decode);
+        let counted = match (modes, scissor) {
             (Some(modes), Some(scissor)) => count(self, modes, scissor, work).map(|()| modes),
             _ => None,
         };
@@ -410,7 +434,7 @@ impl RdpWorkWalker {
         let pixels = width * rows;
         match modes.cycle {
             CycleType::Fill => {
-                let TexelBits(bits) = self.color_image?;
+                let TexelBits(bits) = self.color_image.map(TexelBits::decode)?;
                 work.fill_pixels += pixels;
                 work.fill_clocks += (width * bits).div_ceil(FILL_BITS_PER_CLOCK) * rows;
             }
@@ -462,7 +486,7 @@ impl RdpWorkWalker {
 
     fn load(&self, work: &mut RdpWork, bytes: impl FnOnce(TexelBits) -> u64) {
         work.loads += 1;
-        let Some(texel) = self.texture_image else {
+        let Some(texel) = self.texture_image.map(TexelBits::decode) else {
             work.unsized_commands += 1;
             return;
         };

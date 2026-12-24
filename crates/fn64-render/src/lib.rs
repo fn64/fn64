@@ -89,7 +89,7 @@ pub use rdp_completion::{
 };
 pub use rdp_retirement_estimate::{
     estimate_rdp_retirement_cycles, RawDpcWorkloadInputs, RdpCostModel, RdpCpuCycles,
-    RdpRetirementPolicyId,
+    RdpRetirementModel, RdpRetirementPolicyId,
 };
 pub use rdp_work_estimate::{RdpWork, RdpWorkModel, RdpWorkTerms, RdpWorkWalker};
 pub use render_ir::{

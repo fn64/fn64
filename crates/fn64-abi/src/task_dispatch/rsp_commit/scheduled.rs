@@ -1,5 +1,6 @@
 use super::*;
-use crate::task_dispatch::rdp_cost_shadow::{Source, TaskWork};
+use crate::task_dispatch::rdp_cost_shadow::{self, Source};
+use crate::task_dispatch::rdp_work::TaskWork;
 
 /// Own the ABI side of an explicitly scheduled raw-DPC renderer transaction.
 ///
@@ -397,7 +398,8 @@ unsafe fn dispatch_whole_dpc_submission(
     let end = submission.end;
     if let Some(mut work) = TaskWork::begin() {
         work.count(&words);
-        work.finish(
+        rdp_cost_shadow::finished(
+            work.total(),
             Source::Cpu,
             with_host(|host| host.device_fabric.now().get()),
         );

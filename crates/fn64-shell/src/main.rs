@@ -2253,6 +2253,7 @@ mod game {
                     lane,
                     renderer: &renderer,
                     boot_policy: &netplay_boot_policy,
+                    rdp_retirement: fn64_abi::rdp_retirement_policy(),
                 };
                 settings.digest()
             };
@@ -2350,7 +2351,7 @@ mod game {
                     .to_owned(),
                 };
                 let policies = crate::flight_recorder::FlightPolicyIds {
-                    rdp_retirement_policy: "raw-dpc-deterministic-v1".to_owned(),
+                    rdp_retirement_policy: fn64_abi::rdp_retirement_policy().as_str().to_owned(),
                     audio_policy: if knobs.audio.enabled {
                         "lle-deterministic-v1".to_owned()
                     } else {

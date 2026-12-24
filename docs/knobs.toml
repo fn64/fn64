@@ -283,7 +283,11 @@ note = "Batches raw-DPC tasks for the dump/measurement path."
 
 [FN64_RDP_COST_SHADOW]
 class = "diagnostic"
-note = "Path of a new owner-only file. Records the proposed work-based RDP cost of every RDP task beside the live retirement charge, one tab-separated row per task and a `#` summary per session (#1142 step 0). Never changes a deadline. Costs: docs/HARDWARE-AMBIGUITY.md section 29."
+note = "Path of a new owner-only file; empty, or a path that cannot be one, leaves it off. Records the proposed work-based RDP cost of every RDP task beside the live retirement charge, one tab-separated row per task and a `#` summary per session (#1142 step 0). Never changes a deadline. Costs: docs/HARDWARE-AMBIGUITY.md section 29."
+
+[FN64_RDP_RETIREMENT_POLICY]
+class = "diagnostic"
+note = "Which cost sets when a graphics task's DP completion comes, by stable name: `fn64.rdp-retirement.compatibility.v1`, `fn64.rdp-retirement.compatibility.v2` (default) or `fn64.rdp-retirement.work.v3` (#1142). Changes guest timing, so replay stamps and netplay peers bind it, and save states are refused under v3. Any other name stops the run. Costs: docs/HARDWARE-AMBIGUITY.md section 29."
 
 [FN64_RDRAM_DUMP_AT_STEP]
 class = "diagnostic"

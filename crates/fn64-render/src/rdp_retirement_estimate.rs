@@ -12,8 +12,10 @@
 //! Units: the policy accumulates RDP clocks and converts them to R4300 master
 //! clocks (the device fabric's `Cycles`) by the public 62.5 MHz RDP /
 //! 93.75 MHz CPU clock ratio, 3:2.
+//!
+//! The work policy is priced in [`RdpWorkModel`] under the same rules.
 
-use crate::RawRdpStructuralWorkload;
+use crate::{RawRdpStructuralWorkload, RdpWorkModel};
 
 /// Emulated R4300 master clocks, the device fabric's time unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,25 +92,55 @@ pub enum RdpRetirementPolicyId {
     CompatibilityV1,
     /// Triangle retune (`RdpCostModel::COMPATIBILITY_V2`).
     CompatibilityV2,
+    /// Drawing work instead of a flat triangle charge (`RdpWorkModel::WORK_V3`).
+    WorkV3,
+}
+
+/// The frozen costs behind a policy, and so what a batch must be measured by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdpRetirementModel {
+    /// Priced from [`RawDpcWorkloadInputs`].
+    Structural(&'static RdpCostModel),
+    /// Priced from [`crate::RdpWork`], counted over the whole command history.
+    Work(&'static RdpWorkModel),
 }
 
 impl RdpRetirementPolicyId {
     /// Active default policy used by the runtime.
     pub const DEFAULT: Self = Self::CompatibilityV2;
 
+    pub const ALL: [Self; 3] = [Self::CompatibilityV1, Self::CompatibilityV2, Self::WorkV3];
+
     /// Stable wire/receipt identifier for handshake and replay headers.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CompatibilityV1 => "fn64.rdp-retirement.compatibility.v1",
             Self::CompatibilityV2 => "fn64.rdp-retirement.compatibility.v2",
+            Self::WorkV3 => "fn64.rdp-retirement.work.v3",
         }
     }
 
+    /// The policy with this [`Self::as_str`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|policy| policy.as_str() == name)
+    }
+
+    /// The name replay stamps and peers must bind. `None` for the policy that
+    /// was in force before they named one, so their old bytes keep meaning it.
+    pub fn stamp(self) -> Option<&'static str> {
+        (self != Self::CompatibilityV2).then(|| self.as_str())
+    }
+
     /// Frozen cost model bound to this policy identity.
-    pub const fn model(self) -> &'static RdpCostModel {
+    pub const fn model(self) -> RdpRetirementModel {
         match self {
-            Self::CompatibilityV1 => &RdpCostModel::COMPATIBILITY_V1,
-            Self::CompatibilityV2 => &RdpCostModel::COMPATIBILITY_V2,
+            Self::CompatibilityV1 => {
+                RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V1)
+            }
+            Self::CompatibilityV2 => {
+                RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V2)
+            }
+            Self::WorkV3 => RdpRetirementModel::Work(&RdpWorkModel::WORK_V3),
         }
     }
 }
@@ -280,16 +312,41 @@ mod tests {
         );
         assert_eq!(
             RdpRetirementPolicyId::DEFAULT.model(),
-            &RdpCostModel::COMPATIBILITY_V2
+            RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V2)
         );
         assert_eq!(
             RdpRetirementPolicyId::CompatibilityV1.model(),
-            &RdpCostModel::COMPATIBILITY_V1
+            RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V1)
         );
-        assert_ne!(
-            RdpRetirementPolicyId::CompatibilityV1.as_str(),
-            RdpRetirementPolicyId::CompatibilityV2.as_str()
+        assert_eq!(
+            RdpRetirementPolicyId::WorkV3.model(),
+            RdpRetirementModel::Work(&RdpWorkModel::WORK_V3)
         );
+        assert_eq!(
+            RdpRetirementPolicyId::ALL.map(RdpRetirementPolicyId::as_str),
+            [
+                "fn64.rdp-retirement.compatibility.v1",
+                "fn64.rdp-retirement.compatibility.v2",
+                "fn64.rdp-retirement.work.v3",
+            ]
+        );
+        for policy in RdpRetirementPolicyId::ALL {
+            assert_eq!(
+                RdpRetirementPolicyId::from_name(policy.as_str()),
+                Some(policy)
+            );
+        }
+        assert_eq!(RdpRetirementPolicyId::from_name("work.v3"), None);
+    }
+
+    /// Records made before a policy was bound all ran under V2.
+    #[test]
+    fn only_v2_leaves_a_record_as_it_was() {
+        for policy in RdpRetirementPolicyId::ALL {
+            let expected =
+                (policy != RdpRetirementPolicyId::CompatibilityV2).then_some(policy.as_str());
+            assert_eq!(policy.stamp(), expected);
+        }
     }
 
     /// A 150-triangle batch stays well inside one 60 Hz VI field

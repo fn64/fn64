@@ -34,7 +34,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-302 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+303 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -95,7 +95,8 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_RAW_DPC_STREAM_DUMP_RDRAM` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | unknown | diagnostic | Includes rdram context in the raw-DPC stream dump. |
 | fn64-abi | `FN64_RAW_DPC_STREAM_DUMP_SKIP` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | unknown | diagnostic | Skip count before the raw-DPC stream dump starts. |
 | fn64-abi | `FN64_RAW_DPC_TASK_BATCH` | `crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs` | 1 | runtime | diagnostic | Batches raw-DPC tasks for the dump/measurement path. |
-| fn64-abi | `FN64_RDP_COST_SHADOW` | `crates/fn64-abi/src/task_dispatch/rdp_cost_shadow.rs` | 8 | runtime | diagnostic | Path of a new owner-only file. Records the proposed work-based RDP cost of every RDP task beside the live retirement charge, one tab-separated row per task and a `#` summary per session (#1142 step 0). Never changes a deadline. Costs: docs/HARDWARE-AMBIGUITY.md section 29. |
+| fn64-abi | `FN64_RDP_COST_SHADOW` | `crates/fn64-abi/src/task_dispatch/rdp_cost_shadow.rs` | 7 | runtime | diagnostic | Path of a new owner-only file; empty, or a path that cannot be one, leaves it off. Records the proposed work-based RDP cost of every RDP task beside the live retirement charge, one tab-separated row per task and a `#` summary per session (#1142 step 0). Never changes a deadline. Costs: docs/HARDWARE-AMBIGUITY.md section 29. |
+| fn64-abi | `FN64_RDP_RETIREMENT_POLICY` | `crates/fn64-abi/src/diag_env.rs` | 6 | runtime | diagnostic | Which cost sets when a graphics task's DP completion comes, by stable name: `fn64.rdp-retirement.compatibility.v1`, `fn64.rdp-retirement.compatibility.v2` (default) or `fn64.rdp-retirement.work.v3` (#1142). Changes guest timing, so replay stamps and netplay peers bind it, and save states are refused under v3. Any other name stops the run. Costs: docs/HARDWARE-AMBIGUITY.md section 29. |
 | fn64-abi | `FN64_RDRAM_DUMP_AT_STEP` | `crates/fn64-abi/src/host.rs` | 4 | runtime | diagnostic | Dumps rdram contents at a named execution step. |
 | fn64-abi | `FN64_RDRAM_DUMP_DIR` | `crates/fn64-abi/src/host.rs` | 3 | runtime | diagnostic | Output directory for the rdram-at-step dump. |
 | fn64-abi | `FN64_RECOMP_RS_SHIM_TRACE` | `crates/fn64-abi/src/recompiled/runners.rs` | 1 | runtime | diagnostic | Traces the Rust recompiled-shim call path. |
