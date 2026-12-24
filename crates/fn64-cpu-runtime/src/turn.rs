@@ -6,7 +6,10 @@
 //! word by word would retire a prefix first, and the pipeline interlock
 //! between the prefix and the changed word would be lost.
 
-use crate::execution::{AotMiss, ExecutionKey, GuestPc, verify_precompiled_instruction_word};
+use crate::execution::{
+    AotMiss, BlockExit, CpuFault, CpuFaultKind, ExecutionKey, GuestPc,
+    verify_precompiled_instruction_word,
+};
 use crate::runtime::{GuestWriteMark, Rdram};
 
 /// A turn whose words matched live memory when it began.
@@ -16,14 +19,14 @@ pub struct VerifiedTurn {
 
 impl VerifiedTurn {
     /// Compare `words`, compiled for the direct-mapped code at `entry`, with
-    /// live memory.
+    /// live memory. The error is the exit that refuses the turn.
     #[inline]
-    pub fn begin(entry: ExecutionKey, words: &[u32], mem: &Rdram<'_>) -> Result<Self, AotMiss> {
+    pub fn begin(entry: ExecutionKey, words: &[u32], mem: &Rdram<'_>) -> Result<Self, BlockExit> {
         let writes = GuestWriteMark::now();
         if mem.holds_words(physical(entry.pc), words) {
             Ok(Self { writes })
         } else {
-            Err(first_miss(entry, words, mem))
+            Err(refusal(entry, words, mem))
         }
     }
 
@@ -61,8 +64,24 @@ fn physical(pc: GuestPc) -> u32 {
     pc.get() & 0x1fff_ffff
 }
 
+/// A word without memory behind it can't be compared. The dynamic lane decides
+/// where its block ends in front of such a word.
 #[cold]
 #[inline(never)]
+fn refusal(entry: ExecutionKey, words: &[u32], mem: &Rdram<'_>) -> BlockExit {
+    let last = physical(entry.pc) + 4 * (words.len() as u32 - 1);
+    if mem.physical_rdram_word(last).is_none() {
+        return BlockExit::Fault(CpuFault {
+            at: entry,
+            kind: CpuFaultKind::MissingAotEntry,
+        });
+    }
+    BlockExit::ImageChanged {
+        at: entry,
+        miss: first_miss(entry, words, mem),
+    }
+}
+
 fn first_miss(entry: ExecutionKey, words: &[u32], mem: &Rdram<'_>) -> AotMiss {
     (0u32..)
         .zip(words)

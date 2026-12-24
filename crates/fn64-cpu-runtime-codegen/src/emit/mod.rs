@@ -829,7 +829,7 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "        Ok(code) => code,");
         let _ = writeln!(
             out,
-            "        Err(miss) => finish!(BlockExit::ImageChanged {{ at: entry, miss }}),"
+            "        Err(refusal) => finish!(refusal),"
         );
         let _ = writeln!(out, "    }};");
     }

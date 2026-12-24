@@ -189,6 +189,9 @@ fn a_turn_is_never_split_between_the_lanes() {
     let mut long = vec![ADDIU_T1; 63];
     long.extend([JR_RA, NOP]);
     let long = Program::new("long", 0x8000_0900, &long, 0..65);
+    let mut straight = vec![ADDIU_T1; 64];
+    straight.extend([JR_RA, NOP]);
+    let straight = Program::new("straight", 0x8000_0900, &straight, 0..66);
     let spin = Program::new("spin", 0x8000_0B00, &[LW_T0, B_SELF, ADDIU_T1, NOP], 0..3);
     // Whether a block here ends after 63 or 64 instructions depends on the last
     // of the 64 words, which may be a branch or not.
@@ -248,7 +251,7 @@ fn a_turn_is_never_split_between_the_lanes() {
         format!(
             "Case {{ program: {program}, name: {name:?}, entry: {entry:#X}, instructions: {instructions}, \
              patches: &{patches:?}, later: &{later:?}, status: {status:#X}, stall: {stall}, t1: {t1}, \
-             native_turns: {native_turns} }}"
+             native_turns: {native_turns}, backed: STORAGE }}"
         )
     };
     let case = |program, name, entry, instructions, patches: &[(u32, u32)], expected| {
@@ -262,6 +265,10 @@ fn a_turn_is_never_split_between_the_lanes() {
             CU1,
             expected,
         )
+    };
+    // RDRAM ends in front of word 64 of a program at 0x80000900.
+    let cut_short = |program, name, expected| {
+        case(program, name, 0x8000_0900, 64, &[], expected).replace("STORAGE", "0x9FC")
     };
     let old_t1 = 9 * 0x0101;
     let cases = [
@@ -473,6 +480,16 @@ fn a_turn_is_never_split_between_the_lanes() {
             &[],
             (8 * LINE_MISS, old_t1 + 5 * 63, 1),
         ),
+        cut_short(
+            4,
+            "a branch at the limit that is not in memory",
+            (8 * LINE_MISS, old_t1 + 5 * 63, 0),
+        ),
+        cut_short(
+            19,
+            "a run through the limit that is not in memory",
+            (8 * LINE_MISS, old_t1 + 5 * 63, 0),
+        ),
         full(
             8,
             "a COP1 branch without COP1",
@@ -571,6 +588,7 @@ fn a_turn_is_never_split_between_the_lanes() {
             page_edge,
             image_edge,
             nowhere_next,
+            straight,
         ],
         128,
         &main,

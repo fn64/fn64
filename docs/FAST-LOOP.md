@@ -212,6 +212,7 @@ certain:
   delay slot would be the 65th. Where the word is compiled, a turn of 63 ends
   before the branch and compares the branch too, at entry only.
 - The block would run past the compiled words.
+- RDRAM ends before the last word to compare.
 - The block ends in a COP1 branch while Status.CU1 is clear, or the CPU is not in
   kernel mode. The runner tests both when it is entered.
 

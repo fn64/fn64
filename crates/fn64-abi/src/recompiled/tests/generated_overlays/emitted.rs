@@ -36,7 +36,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
     let turn_end = entry.pc.get() + 4 * turn_words as u32;
     let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, turn, mem) {
         Ok(code) => code,
-        Err(miss) => finish!(BlockExit::ImageChanged { at: entry, miss }),
+        Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
     'run: loop {
@@ -290,7 +290,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
     let turn_end = entry.pc.get() + 4 * turn_words as u32;
     let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, turn, mem) {
         Ok(code) => code,
-        Err(miss) => finish!(BlockExit::ImageChanged { at: entry, miss }),
+        Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
     'run: loop {
@@ -544,7 +544,7 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
     let turn_end = entry.pc.get() + 4 * turn_words as u32;
     let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, turn, mem) {
         Ok(code) => code,
-        Err(miss) => finish!(BlockExit::ImageChanged { at: entry, miss }),
+        Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
     'run: loop {

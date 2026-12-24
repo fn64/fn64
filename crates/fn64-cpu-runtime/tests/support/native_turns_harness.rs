@@ -44,6 +44,8 @@ struct Case {
     status: u32,
     /// `(turn, address, word)`: another writer, between two turns.
     later: &'static [(usize, u32, u32)],
+    /// Bytes of RDRAM that exist.
+    backed: usize,
 }
 
 const DATA_VA: u32 = 0x8000_6000;
@@ -126,6 +128,8 @@ struct Script {
     status: u32,
     /// Seeds unusual register values. `None` keeps the plain ones.
     registers: Option<u64>,
+    /// Bytes of RDRAM that exist.
+    backed: usize,
 }
 
 fn direct(va: u32) -> u64 {
@@ -254,6 +258,7 @@ fn memory(program: &Program, script: &Script) -> Vec<u8> {
     for &(at, word) in &script.patches {
         mem.store_w(direct(at), word);
     }
+    storage.truncate(script.backed);
     storage
 }
 
@@ -656,6 +661,7 @@ fn run_cases(cases: &[Case]) {
             budgets: None,
             status: case.status,
             registers: None,
+            backed: case.backed,
         };
         let result = compare(program, &mut Lanes::cold(), &script, case.name, None);
         let Some((dynamic, native_turns)) = differences.check(result) else {
@@ -750,6 +756,7 @@ fn run_generated(rounds: u64) {
                 budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
                 status: status(&mut rng, program.status),
                 registers: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+                backed: STORAGE,
             };
             if rng.below(2) == 0 {
                 lanes = Lanes::cold();
@@ -802,6 +809,7 @@ fn run_forms(rounds: u64) {
                         _ => status(&mut rng, program.status),
                     },
                     registers: (round > 0).then(|| u64::from(rng.next()) | 1),
+                    backed: STORAGE,
                 };
                 let label = format!("snippet {} round {round}", entry / SNIPPET_WORDS);
                 differences.check(compare(
