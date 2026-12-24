@@ -466,6 +466,10 @@ Two choices whose words are nearly alike ("enable", "unable") can still be mista
 for each other; name another line that only one screen has. Words under `not` have
 slack at any length, because a slip there only costs a press.
 
+**What keeps a press safe** is that the recipe presses only on a screen it names and
+has seen twice. The check for dangerous words is the second line, for what the author
+did not foresee.
+
 **The run stops**, with no further press, for one of these reasons:
 
 - `screen not seen`: the step's screen did not appear within `wait`.
@@ -475,11 +479,12 @@ slack at any length, because a slip there only costs a press.
   `within`, or a `whenever` screen came first. Or it left before the last press of
   a list, or between two tries.
 - `screen kept returning`: a `whenever` screen came more often than its `limit`.
-- `dangerous words`: a word that begins with quit, erase, delete, overwrite,
-  format, restart or reset, also when a cursor in front of it was read as one or
-  two more letters ("DQUIT"), its first letter was read wrongly ("OUIT") or it was
-  split in two. This stops too often rather than too rarely ("Information" holds
-  "format"), but a word misread in several places still gets through. A screen that is meant to show one lists it in
+- `dangerous words`: quit, erase, delete, overwrite, format, restart or reset, with
+  any ending ("deleted") and up to one letter wrong, missing or extra. Spaces do not
+  count, and one more letter may stand in front, because a cursor is often read as
+  one ("DOUIT"). This stops too often rather than too rarely: "Quick", "Information",
+  "Reserved" and "Press to" count too. A word with two letters misread still gets
+  through. A screen that is meant to show one lists it in
   `allow`. While the generic player has the pad, this holds only for the
   `whenever` screens.
 

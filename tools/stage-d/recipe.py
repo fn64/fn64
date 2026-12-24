@@ -11,6 +11,7 @@ import collections
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 import difflib
+import itertools
 import re
 import sys
 import tomllib
@@ -28,9 +29,8 @@ LOOK, AGAIN, TAP, GAP = 60, 30, 6, 30
 MAX_FIELDS = 54_000
 # Words that can cost a save or the run. A screen that shows one must say it expects to.
 DANGER = ("quit", "erase", "delete", "overwrite", "format", "restart", "reset")
-# Too short for `alike`: how the reader was seen to write it, also after a cursor.
-QUIT = re.compile(r".{0,2}(?:qu[il1t]t|[o0cw]uit|qui$)|uit")
-LOOKALIKES = str.maketrans("\u0430\u0432\u0435\u043a\u043c\u043d\u043e\u0440\u0441\u0442\u0443\u0445", "abekmhopctyx")
+# Letters and signs the reader puts for a latin letter: Cyrillic ones, then others.
+LOOKALIKES = str.maketrans("\u0430\u0432\u0435\u043a\u043c\u043d\u043e\u0440\u0441\u0442\u0443\u0445" "01!|7", "abekmhopctyx" "oiiit")
 STICK = 80
 PADS = {name: [bits, 0, 0] for name, bits in {
     "A": 0x8000, "B": 0x4000, "Z": 0x2000, "START": 0x1000, "UP": 0x0800, "DOWN": 0x0400, "LEFT": 0x0200,
@@ -75,9 +75,11 @@ def whole(value, low: int, high: int) -> bool:
 
 
 def words_of(text: str) -> list[str]:
-    """Its words. A C button is one word however it is written: "C-RIGHT" is not "RIGHT"."""
-    text = re.sub(r"\bc[\W_]+(?=(?:up|down|left|right)\b)", "c-", re.sub("['\u2019]", "", text.lower()))
-    return re.findall(r"\b[^\W_]-(?:up|down|left|right)\b|[^\W_]+", text)
+    """Its words. A C button is one word however it is written, and so is a name joined to a direction:
+    "C-RIGHT" and "STICK-RIGHT" are not "RIGHT"."""
+    text = re.sub("[\u2010-\u2015]", "-", re.sub("['\u2019]", "", text.lower()))
+    text = re.sub(r"\bc[\W_]+(?=(?:up|down|left|right)\b)", "c-", text)
+    return re.findall(r"[^\W_]+-(?:up|down|left|right)\b|[^\W_]+", text)
 
 
 def exact(word: str) -> bool:
@@ -130,29 +132,30 @@ def on_lines(phrases: list[str], lines: list[str]) -> list[int] | None:
     return sorted(owner, key=owner.__getitem__)
 
 
-def plain(text: str) -> str:
-    """In small latin letters without accents; the reader mixes in others that look the same."""
-    text = unicodedata.normalize("NFKD", text.lower().translate(LOOKALIKES))
-    return "".join(c for c in text if not unicodedata.combining(c))
+def letters(line: str) -> tuple[str, set[int]]:
+    """Its latin letters without the spaces, and where one of its words begins or has its second letter."""
+    plain = unicodedata.normalize("NFKD", line.lower().translate(LOOKALIKES))
+    words = re.findall(r"[a-z]+", plain)
+    starts = {0, *itertools.accumulate(map(len, words))}
+    return "".join(words), starts | {at + 1 for at in starts}
+
+
+def slips(stem: str, text: str, starts: set[int]) -> int:
+    """The fewest wrong, missing or extra letters that make `stem` of a piece of `text`."""
+    row = list(itertools.accumulate((0 if at in starts else len(stem) for at in range(len(text) + 1)), lambda a, b: min(a + 1, b)))
+    for done, letter in enumerate(stem, 1):
+        above, row = row, [done + row[0]]
+        for at, read in enumerate(text, 1):
+            row.append(min(above[at - 1] + (letter != read), above[at] + 1, row[-1] + 1))
+    return min(row)
 
 
 def dangers(lines: list[str]) -> set[str]:
-    """The `DANGER` words that begin a word of `lines`, also as the reader was seen to miswrite them. A stop
-    too many is cheap here, a missed word is not."""
-    def begins(word: str, stem: str) -> bool:
-        # A cursor in front of a choice is read as up to two more letters of its first word.
-        if any(word.startswith(stem, at) for at in range(3)) or (stem == "quit" and QUIT.match(word)):
-            return True
-        # Not the ending, which can be another: "overwritten".
-        stem = stem[:8]
-        return len(word) >= len(stem) and alike(stem, word[:len(stem)]) >= FUZZY_MIN
-
-    found = set()
-    for line in lines:
-        words = re.findall(r"[a-z0-9]+", plain(line))
-        joined = {a + b for a, b in zip(words, words[1:])}
-        found |= {stem for stem in DANGER if stem in joined or any(begins(word, stem) for word in words)}
-    return found
+    """The `DANGER` words in `lines`, with up to one letter wrong, missing or extra. They begin at a word's
+    first or second letter, for a cursor in front is often read as a letter; spaces do not count."""
+    read = [letters(line) for line in lines]
+    # Eight letters are enough: "overwritten" is dangerous too.
+    return {stem for stem in DANGER if any(slips(stem[:8], *line) <= 1 for line in read)}
 
 
 @dataclass(frozen=True)
