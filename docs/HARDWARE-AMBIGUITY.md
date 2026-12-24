@@ -1316,7 +1316,7 @@ that path.
 
 ## 33. When the CPU sees an event under the exact issue clock
 
-- **Decision (#1087).** Seven choices, each made once in
+- **Decision (#1087).** Nine choices, each made once in
   `crates/fn64-abi/src/recompiled/runners/stepper.rs` (functions named below)
   or `SteppedWord::issue` in `crates/fn64-cpu-runtime/src/step.rs`. Only the
   experimental issue clock uses them; play stays on the block clock.
@@ -1332,18 +1332,25 @@ that path.
   6. A store reaches its device in its base cycle (`SteppedWord::execute`).
   7. A write to Status, and an ERET, opens interrupts for the next word
      (`step`).
+  8. The slot of a branch-likely that is not taken passes without a decision:
+     an interrupt due there is taken at the next word, with BD clear (`annul`).
+  9. That slot still pays its cache refill, and a fault of its fetch is
+     dropped (`PendingSlot::annulled_refill`).
 - **Evidence.** NEC VR4300 User's Manual (U10504EJ7V0UM00). Section 4.7.1 lets
   an interrupt in only after a run cycle, and Figures 4-15 and 4-16 show it in
   front of a stall and after one. They leave choice 2's mapping onto fn64's
   cycles as an inference. Section 4.7.3 says some stalls overlap, without
   costs. Section 4.9 describes a store buffer without its latency. Table 19-2
-  gives one example for a Status write. No allowed source times the RCP's
+  gives one example for a Status write. Section 6.4.18 gives EPC and BD for a
+  slot and does not mention an annulled one. No allowed source times the RCP's
   interrupt line or orders an event against an access in the same cycle.
 - **Alternatives.** A fixed delay from the RCP; an access before a coincident
   event; the longest stall instead of the sum; a store that leaves the buffer
-  later; a Status write that takes effect a few words later.
+  later; a Status write that takes effect a few words later; an interrupt at an
+  annulled slot that returns to the branch.
 - **Affected ROMs.** None yet. Once play uses this clock, any ROM can see an
   interrupt a few cycles earlier or later.
 - **Capture.** The hardware test of #1118: start a PI transfer or arm Compare,
   sweep its due cycle over plain words, a load and its use, a multiply, a cold
-  line and a device access, and record EPC, Cause and Count in the handler.
+  line, a device access and the slots of taken and annulled branches, and
+  record EPC, Cause and Count in the handler.

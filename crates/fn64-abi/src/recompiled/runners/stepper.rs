@@ -1,13 +1,14 @@
-//! The exact issue clock's stepper (#1087): one instruction per turn of the
-//! catalog loop, with every event committed on its own cycle. Only tests
-//! select it until the lanes hand it their boundaries.
+//! The exact issue clock's stepper (#1087): one word at a time, with every
+//! event committed on its own cycle. Only tests select it until the lanes
+//! hand it their boundaries.
 //!
-//! A step pays the word's stalls, then runs it in its base cycle, then pays
-//! the bus stall it caused. In the base cycle the order is fixed: due events,
+//! A word pays its stalls, then runs in its base cycle, then pays the bus
+//! stall it caused. In the base cycle the order is fixed: due events,
 //! interrupt lines, one decision, the word. An event the word causes can
 //! interrupt the next word, never this one.
 use super::*;
-use fn64_cpu_runtime::step::SteppedWord;
+use fn64_cpu_runtime::step::{PendingSlot, Stepped, SteppedWord};
+use fn64_cpu_runtime::BlockRun;
 use fn64_runtime::{CheckpointPreemption, Yield};
 
 thread_local! {
@@ -34,100 +35,187 @@ enum Decision {
     Served,
 }
 
-/// Run the instruction at `target` and return the next one, or `None` once the
-/// thread has returned. The caller has reconciled guest memory.
+/// A base cycle that is not paid yet, and what follows it.
+struct Ran {
+    /// 0 if something else took the word's place.
+    instructions: u32,
+    preemption: CheckpointPreemption,
+    then: Then,
+}
+
+enum Then {
+    /// The slot of the branch that ran.
+    Slot(PendingSlot),
+    /// [`BlockExit::Checkpoint`], or [`BlockExit::ThreadReturn`].
+    Exit(BlockExit),
+    /// The word again, or the branch of its slot, with nothing to pay.
+    Again,
+}
+
+/// Run the instruction at `target`, with its slot if it is a branch, and
+/// return the next one, or `None` once the thread has returned. The caller
+/// has reconciled guest memory.
+///
+/// A branch and its slot are two words with their own cycles and decisions.
+/// But the CPU is not left between them, so no save falls there.
 pub(super) fn step(
     live: &CanonicalLiveBlockProgramV1,
     target: UnifiedCatalogTargetV1,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Option<ExecutionKey> {
-    let at = target.key();
     load_shared_tlb(ctx);
-    let fetched = SteppedWord::fetch(ctx, mem, at);
-    // A branch and its slot still run as one slice, which pays for both.
-    let word = fetched.map(|word| (!word.has_delay_slot()).then_some(word));
-    if let Ok(Some(word)) = &word {
+    let mut at = target.key();
+    let mut slot = None;
+    loop {
+        let ran = match slot {
+            Some(slot) if PendingSlot::annulled(&slot) => annul(live, slot, ctx, mem),
+            _ => run_word(live, at, slot, ctx, mem),
+        };
+        match ran.then {
+            Then::Slot(pending) => slot = Some(pending),
+            Then::Again => {
+                slot = None;
+                reenter(live, ctx, mem);
+                continue;
+            }
+            // No image holds this address. Its fetch faults as the next word.
+            Then::Exit(BlockExit::Checkpoint(next)) if !next.pc.is_instruction_aligned() => {
+                (at, slot) = (next, None);
+            }
+            Then::Exit(exit) => return leave(live, ran.instructions, ran.preemption, exit, ctx),
+        }
+        elapse(live, cost(ran.instructions, ran.preemption), ctx, mem);
+    }
+}
+
+/// Run the word at `at`, or the slot of the branch there.
+fn run_word(
+    live: &CanonicalLiveBlockProgramV1,
+    at: ExecutionKey,
+    slot: Option<PendingSlot>,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> Ran {
+    let word = match slot {
+        Some(slot) => SteppedWord::fetch_slot(ctx, mem, slot),
+        None => SteppedWord::fetch(ctx, mem, at),
+    };
+    if let Ok(word) = &word {
         wait(live, word.issue(), ctx, mem);
     }
-    match decide(ctx, at.pc) {
+    let replaced = |next, preemption| Ran {
+        instructions: 0,
+        preemption,
+        then: Then::Exit(BlockExit::Checkpoint(next)),
+    };
+    match decide(ctx, at.pc, slot.is_some()) {
         Decision::Run => (),
         Decision::Vector(vector) => {
             let next = ExecutionKey::new(at.bank, vector);
-            return finish(live, next, 0, CheckpointPreemption::Held, ctx);
+            return replaced(next, CheckpointPreemption::Held);
         }
-        Decision::GiveWay => {
-            return finish(live, at, 0, CheckpointPreemption::Interruptible, ctx);
-        }
+        Decision::GiveWay => return replaced(at, CheckpointPreemption::Interruptible),
         Decision::Served => {
-            // The caller translates the address again.
-            load_shared_tlb(ctx);
-            return Some(at);
+            return Ran {
+                instructions: 0,
+                preemption: CheckpointPreemption::Held,
+                then: Then::Again,
+            }
         }
     }
 
     clean_handoff::clear_proven_clean_for_next_reconcile();
     let tlb_at_start = load_shared_tlb(ctx);
-    let (exit, instructions) = match word {
-        Ok(Some(word)) => {
+    let ran = match word {
+        Ok(word) => {
             let _dispatch = super::super::execution::TranslatedDispatchGuard::enter();
-            let run = fn64_cpu_runtime::with_mmio_turn(0, || word.execute(ctx, mem));
-            (run.exit, run.instructions)
+            fn64_cpu_runtime::with_mmio_turn(0, || word.execute(ctx, mem))
         }
-        Ok(None) => {
-            let pair = InstructionBudget::new(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
-                .expect("a pair is a valid budget");
-            let run = dispatch_unified_catalog_slice(live, target, pair, ctx, mem)
-                .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
-            (run.exit, run.instructions)
-        }
-        Err(fault) => (BlockExit::Fault(fault), 1),
+        Err(fault) => Stepped::Done(BlockRun::new(BlockExit::Fault(fault), 1)),
     };
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
     live.invalidate_pending_physical_writes(mem);
-    let next = match exit {
-        BlockExit::Checkpoint(next) | BlockExit::Yield(next) => next,
+    let (then, instructions) = match ran {
+        Stepped::Branch(pending) => (Then::Slot(pending), 1),
+        Stepped::Done(run) => {
+            let exit = destination(live, run.exit, ctx, mem);
+            (Then::Exit(exit), run.instructions)
+        }
+    };
+    defer_timing_write(ctx, instructions);
+    live.charge_canonical_instructions(instructions);
+    Ran {
+        instructions,
+        preemption: CheckpointPreemption::Held,
+        then,
+    }
+}
+
+/// Let the slot of a branch-likely that was not taken pass. It accepts no
+/// interrupt: that waits for the next word.
+fn annul(
+    live: &CanonicalLiveBlockProgramV1,
+    slot: PendingSlot,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> Ran {
+    wait(live, slot.annulled_refill(ctx, mem), ctx, mem);
+    let run = slot.annul(ctx);
+    live.charge_canonical_instructions(run.instructions);
+    Ran {
+        instructions: run.instructions,
+        preemption: CheckpointPreemption::Held,
+        then: Then::Exit(run.exit),
+    }
+}
+
+/// Where a word leaves the CPU: at the next one, unless the thread returned.
+fn destination(
+    live: &CanonicalLiveBlockProgramV1,
+    exit: BlockExit,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> BlockExit {
+    BlockExit::Checkpoint(match exit {
+        BlockExit::ThreadReturn => return exit,
+        BlockExit::Checkpoint(next) => next,
         BlockExit::ExecutableWrite {
             source_bank,
             resume,
         } => ExecutionKey::new(source_bank, resume.pc),
-        BlockExit::ImageChanged { at, .. } => at,
-        BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => {
+        BlockExit::ResolveCall {
+            source_bank,
+            target_pc,
+            ..
+        } => match resolve_unified_catalog_call(live, source_bank, target_pc, ctx, mem) {
+            Ok(UnifiedCatalogCallV1::Guest(next)) => next.key(),
+            // Host calls come with the lanes.
+            Ok(UnifiedCatalogCallV1::Host) => {
+                recompiled_gap_panic(format!("the stepper cannot call the host at {target_pc}"))
+            }
+            Err(error) => recompiled_gap_panic(error.to_string()),
+        },
+        BlockExit::Fault(fault) => {
             let vector = super::super::enter_guest_exception(fault, ctx, mem)
                 .unwrap_or_else(|| recompiled_gap_panic(format!("stepped into {fault:?}")));
             ExecutionKey::new(fault.at.bank, vector)
         }
-        // Calls and returns come with the lanes.
-        other => recompiled_gap_panic(format!("the stepper cannot leave {at} by {other:?}")),
-    };
-    defer_timing_write(ctx, instructions);
-    live.charge_canonical_instructions(instructions);
-    finish(live, next, instructions, CheckpointPreemption::Held, ctx)
+        other => unreachable!("one word does not end in {other:?}"),
+    })
 }
 
-/// Let `cycles` pass inside the step, visiting each event on its own cycle.
-/// Neither the scheduler nor a save can come in between.
-fn wait(live: &CanonicalLiveBlockProgramV1, cycles: u32, ctx: &mut RsContext, mem: &mut Rdram<'_>) {
-    if cycles == 0 {
-        return;
-    }
-    crate::suspend_active_coroutine(Yield::InstructionCheckpoint {
-        instructions: 0,
-        stall_cycles: cycles,
-        preemption: CheckpointPreemption::Held,
-    });
-    load_shared_tlb(ctx);
-    live.reconcile_before_dispatch(mem);
-    live.install_mapped_running_thread_global(ctx, mem.as_slice().len());
-    live.publish_retargeted_running_thread(mem);
-}
-
-/// The one decision of a base cycle. Everything due by now is committed.
-fn decide(ctx: &mut RsContext, pc: GuestPc) -> Decision {
+/// The one decision of a base cycle. Everything due by now is committed. An
+/// interrupt in a slot returns to `pc`, its branch.
+fn decide(ctx: &mut RsContext, pc: GuestPc, in_slot: bool) -> Decision {
+    const CAUSE_BD: u32 = 1 << 31;
     let guest_owns_rcp = latch_authorized_interrupt_lines(ctx);
     let host_accepts = !guest_owns_rcp && host_interrupt_acceptable(ctx).is_some();
     if let Some(vector) = sample_authorized_pending_interrupt(ctx, pc) {
+        if in_slot {
+            ctx.cop0_cause |= CAUSE_BD;
+        }
         return Decision::Vector(vector);
     }
     if host_accepts {
@@ -139,30 +227,65 @@ fn decide(ctx: &mut RsContext, pc: GuestPc) -> Decision {
     Decision::Run
 }
 
-/// Pay the base cycle and the bus stall, and leave the CPU at `next`, where a
-/// save can be taken. A word that did not run still paid its base cycle.
-fn finish(
+/// A base cycle with the bus stall it caused. A word that did not run still
+/// paid its base cycle.
+fn cost(instructions: u32, preemption: CheckpointPreemption) -> Yield {
+    Yield::InstructionCheckpoint {
+        instructions,
+        stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles() + u32::from(instructions == 0),
+        preemption,
+    }
+}
+
+/// Let `cycles` pass before a word, visiting each event on its own cycle.
+fn wait(live: &CanonicalLiveBlockProgramV1, cycles: u32, ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+    if cycles != 0 {
+        let stall = Yield::InstructionCheckpoint {
+            instructions: 0,
+            stall_cycles: cycles,
+            preemption: CheckpointPreemption::Held,
+        };
+        elapse(live, stall, ctx, mem);
+    }
+}
+
+/// Let time pass inside the step, where no save can come in between.
+fn elapse(
     live: &CanonicalLiveBlockProgramV1,
-    next: ExecutionKey,
+    time: Yield,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) {
+    crate::suspend_active_coroutine(time);
+    reenter(live, ctx, mem);
+}
+
+/// Take guest memory over again after the coroutine was suspended.
+fn reenter(live: &CanonicalLiveBlockProgramV1, ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+    load_shared_tlb(ctx);
+    live.reconcile_before_dispatch(mem);
+    live.install_mapped_running_thread_global(ctx, mem.as_slice().len());
+    live.publish_retargeted_running_thread(mem);
+}
+
+/// Pay the last base cycle and leave the CPU, where a save can be taken.
+fn leave(
+    live: &CanonicalLiveBlockProgramV1,
     instructions: u32,
     preemption: CheckpointPreemption,
+    mut exit: BlockExit,
     ctx: &mut RsContext,
 ) -> Option<ExecutionKey> {
-    let mut exit = BlockExit::Checkpoint(next);
     live.publish_checkpoint(instructions, exit, None, ctx);
-    let bus_stall = fn64_cpu_runtime::take_mmio_stall_cycles();
-    let checkpoint = Yield::InstructionCheckpoint {
-        instructions,
-        stall_cycles: bus_stall + u32::from(instructions == 0),
-        preemption,
-    };
+    let checkpoint = cost(instructions, preemption);
     crate::save_state::park(ctx, &mut exit, || {
         crate::suspend_active_coroutine(checkpoint);
     });
     // The caller translates the next address.
     load_shared_tlb(ctx);
-    let BlockExit::Checkpoint(next) = exit else {
-        unreachable!("a load resumes at a block boundary, not {exit:?}")
-    };
-    Some(next)
+    match exit {
+        BlockExit::Checkpoint(next) => Some(next),
+        BlockExit::ThreadReturn => None,
+        _ => unreachable!("a load resumes at a block boundary, not {exit:?}"),
+    }
 }

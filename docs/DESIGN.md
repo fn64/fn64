@@ -3859,7 +3859,7 @@ clock: builds of two revisions can differ, so keep no issue artifact or
 recording across revisions. The block clock's names and keys stay as they were.
 
 The exact issue clock runs an uncertain boundary through a stepper (#1087):
-one instruction per turn, in `fn64-abi/src/recompiled/runners/stepper.rs`
+one word at a time, in `fn64-abi/src/recompiled/runners/stepper.rs`
 over `fn64-cpu-runtime/src/step.rs`. A step pays the word's stalls first, so
 an event due in them is visited on its own cycle. In the base cycle that
 follows, due events commit, the interrupt lines are sampled, one decision is
@@ -3869,11 +3869,13 @@ another thread only at that decision, where an interrupt would be taken. An
 interrupted word has paid its base cycle and starts again later. An interrupt
 HostKernel serves costs only its service time, which covers that cycle. A save
 waits for the end of a step. MTC0 to Count or Compare lands at the end of its own
-base cycle.
-Only tests select the stepper so far, and no lane uses it. A branch and its
-slot still run as one slice with the decision before it, and a fault enters
-its handler without entry cycles. The peer digest does not cover an open
-step. All of that has to be settled before a lane steps.
+base cycle. A branch and its slot are two words, each with its own cycles and
+decision. The branch retires first, so its link survives a fault or interrupt
+in the slot, which names the branch in EPC with BD set. A save waits for both.
+Only tests select the stepper so far, and no lane uses it. It cannot call the
+host yet, and an exception enters its handler without entry cycles. The peer
+digest does not cover an open step. All of that has to be settled before a lane
+steps.
 The choices no source settles are in
 [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
 

@@ -496,9 +496,10 @@ fn sweep(program: Program, source: Source, budgets: &'static [u32]) -> impl Fn(L
         let entries: &[u32] = if matches!(source, Source::Compare) { &[0, 1] } else { &[0] };
         for &entry in entries {
             let path = walk(&program, entry);
-            // The closing loop's own slot is step 5b's.
             let spin = program.at + 4 * (program.words.len() as u32 - 2);
-            let end = path.iter().find(|w| w.taken.epc == spin).unwrap().run;
+            let spinning = path.iter().find(|w| w.taken.epc == spin).unwrap().run;
+            // Only the stepper sees the closing loop's own slot so far.
+            let end = spinning + if STEPPED.contains(&lane) { 4 } else { 0 };
             for &budget in budgets {
                 for due in 1..=end {
                     let (status, delay) = match source {

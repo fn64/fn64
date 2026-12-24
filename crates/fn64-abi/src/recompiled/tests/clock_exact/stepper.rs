@@ -423,12 +423,12 @@ stepped!(
 );
 
 thread_local! {
-    static WOKEN_AT: Cell<Option<u64>> = const { Cell::new(None) };
+    pub(super) static WOKEN_AT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// A thread of higher priority that notes when a timer due at `due` gave it
 /// the CPU, and then stops.
-fn wake_a_waiter_at(due: u64) {
+pub(super) fn wake_a_waiter_at(due: u64) {
     WOKEN_AT.set(None);
     let queue = fn64_runtime::RdramAddr::from_offset(0x3000);
     with_executor(|e| {
@@ -494,42 +494,54 @@ stepped!(
 );
 
 /// A save falls between steps, never inside one, and changes nothing.
-fn save_between_steps(lane: Lane, report: &mut Report) {
-    use crate::save_state::{blocker, capture, LoadableState};
-    let program = program!(XCOLD_MI, xcold_mi, xcold_mi_sparse, xcold_mi_fixed);
-    let boot = || {
-        let setup = Setup {
-            warm: 8,
-            pi_latency: 9 + REFILL + 1,
-            ..Setup::default()
+/// `inside` of the first twelve scheduling turns end inside a step.
+pub(super) fn save_between_steps(
+    program: Program,
+    warm: u32,
+    due: u64,
+    inside: u32,
+) -> impl Fn(Lane, &mut Report) {
+    use crate::save_state::{blocker, capture, LoadableState, SaveBlocker};
+    move |lane, report| {
+        let boot = || {
+            let setup = Setup {
+                warm,
+                pi_latency: due,
+                ..Setup::default()
+            };
+            let guest = Guest::boot(lane, &program, &setup).unwrap();
+            guest.arm_pi();
+            guest
         };
-        let guest = Guest::boot(lane, &program, &setup).unwrap();
-        guest.arm_pi();
-        guest
-    };
-    let want = boot().taken();
-    let mut inside = 0;
-    for steps in 1..=12 {
-        let guest = boot();
-        for _ in 0..steps {
-            assert!(crate::run_one_step());
+        let want = boot().taken();
+        let mut refused = 0;
+        for steps in 1..=12 {
+            let guest = boot();
+            for _ in 0..steps {
+                assert!(crate::run_one_step());
+            }
+            if let Some(blocker) = blocker() {
+                assert!(matches!(blocker, SaveBlocker::Busy(_)), "{blocker:?}");
+                refused += 1;
+                continue;
+            }
+            let state = capture().unwrap();
+            guest.taken();
+            LoadableState::decode(&state).unwrap().restore().unwrap();
+            report.check(format_args!("saved after {steps}"), guest.taken(), want);
         }
-        if let Some(blocker) = blocker() {
-            assert!(
-                matches!(blocker, crate::save_state::SaveBlocker::Busy(_)),
-                "{blocker:?}"
-            );
-            inside += 1;
-            continue;
-        }
-        let state = capture().unwrap();
-        guest.taken();
-        LoadableState::decode(&state).unwrap().restore().unwrap();
-        report.check(format_args!("saved after {steps}"), guest.taken(), want);
+        report.check("saves refused", refused, inside);
     }
-    report.check("steps that end inside a refill", inside, 1);
 }
-stepped!(s5a_a_save_never_splits_a_step, save_between_steps);
+stepped!(
+    s5a_a_save_never_splits_a_step,
+    save_between_steps(
+        program!(XCOLD_MI, xcold_mi, xcold_mi_sparse, xcold_mi_fixed),
+        8,
+        9 + REFILL + 1,
+        1
+    )
+);
 
 /// When the input of a poll that falls due inside a step arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -649,7 +661,16 @@ stepped!(
 
 /// Under HostKernel the interrupted word's base cycle lies inside the service.
 /// Nothing is left to pay when a thread readied meanwhile gets the CPU first.
-fn host_service_covers_the_interrupted_word(lane: Lane, report: &mut Report) {
+/// The interrupt comes at cycle 3, and `words` add to t1 `ends` cycles after it
+/// was served.
+pub(super) fn host_service_covers_the_interrupted_word(
+    words: &'static [u32],
+    ends: u64,
+) -> impl Fn(Lane, &mut Report) {
+    move |lane, report| host_service(lane, report, words, ends)
+}
+
+fn host_service(lane: Lane, report: &mut Report, words: &[u32], ends: u64) {
     const PIF_CONTROL: u64 = 0xffff_ffff_bfc0_07fc;
     for waiter in [false, true] {
         let setup = Setup {
@@ -657,8 +678,7 @@ fn host_service_covers_the_interrupted_word(lane: Lane, report: &mut Report) {
             host_kernel: true,
             ..Setup::default()
         };
-        let words = [0, 0, ADDIU_T1, 0];
-        let Some(guest) = Guest::boot(lane, &stepped_words(&words), &setup) else {
+        let Some(guest) = Guest::boot(lane, &stepped_words(words), &setup) else {
             return;
         };
         WOKEN_AT.set(None);
@@ -681,7 +701,7 @@ fn host_service_covers_the_interrupted_word(lane: Lane, report: &mut Report) {
         report.check(
             format_args!("waiter {waiter}: the word ends"),
             (t1_of_parked_guest(), crate::sim_time()),
-            (1, done + 1),
+            (1, done + ends),
         );
         let woken = waiter.then_some(done);
         report.check("the waiter runs", WOKEN_AT.get(), woken);
@@ -689,7 +709,7 @@ fn host_service_covers_the_interrupted_word(lane: Lane, report: &mut Report) {
 }
 stepped_alone!(
     s5a_host_service_covers_the_interrupted_word,
-    host_service_covers_the_interrupted_word
+    host_service_covers_the_interrupted_word(&[0, 0, ADDIU_T1], 1)
 );
 
 /// Random steps once for a trap that is not taken, so TLBWR picks the same

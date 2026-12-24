@@ -315,6 +315,14 @@ impl FaultSite {
             branch_delay: false,
         }
     }
+
+    pub(crate) const fn delay_slot(branch: u32) -> Self {
+        Self {
+            pc: branch.wrapping_add(4),
+            epc: branch,
+            branch_delay: true,
+        }
+    }
 }
 
 /// Execute one ordinary instruction through the shared architectural semantic
@@ -330,6 +338,26 @@ pub(crate) fn execute_straight_word(
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
 ) -> Result<Step, StepFault> {
+    execute_word_at(
+        bank,
+        FaultSite::straight(pc),
+        word,
+        retired_before,
+        ctx,
+        mem,
+    )
+}
+
+/// [`execute_straight_word`] for a word that may sit in a delay slot.
+pub(crate) fn execute_word_at(
+    bank: BankId,
+    site: FaultSite,
+    word: u32,
+    retired_before: u32,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+) -> Result<Step, StepFault> {
+    let pc = site.pc;
     let instruction = decode(word);
     assert!(
         !instruction.has_delay_slot(),
@@ -346,7 +374,7 @@ pub(crate) fn execute_straight_word(
         bank,
     }
     .straight(
-        FaultSite::straight(pc),
+        site,
         word,
         instruction,
         ctx,
@@ -834,7 +862,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         // overwrite either operand. The target can equal the fallthrough.
         let slot_offset = if let Some(clock) = timing.as_deref_mut() {
             fetch.begin(&mut clock.extra, pc, branch.pa.get());
-            if !branch.instr.requires_cop0() || ctx.cop0_usable() {
+            if unusable_branch_coprocessor(branch.instr, ctx).is_none() {
                 fetch.slot(&mut clock.extra, delay_pc, delay.pa.get());
             }
             offset(clock, retired + 1, straight_count + 1)
@@ -1300,19 +1328,9 @@ impl Interp<'_> {
     ) -> Result<Step, StepFault> {
         use Instruction::*;
 
-        if instr.requires_cop0() && !ctx.cop0_usable() {
+        if let Some(unit) = unusable_branch_coprocessor(instr, ctx) {
             return Err(StepFault::Cpu {
-                fault: CpuFault {
-                    at: self.key(pc),
-                    kind: CpuFaultKind::Exception {
-                        exception: CpuException::CoprocessorUnusable,
-                        epc: GuestPc::new(pc),
-                        branch_delay: false,
-                        instruction_code: 0,
-                        bad_vaddr: None,
-                        coprocessor: Some(0),
-                    },
-                },
+                fault: coprocessor_unusable(self.key(pc), unit),
                 attempted: 1,
             });
         }
@@ -1792,9 +1810,40 @@ impl Interp<'_> {
     }
 }
 
+/// The coprocessor `instr` needs and Status has disabled (UM 6.4.12).
+pub(crate) fn unusable_coprocessor(instr: Instruction, ctx: &RecompContext) -> Option<u8> {
+    if instr.requires_cop0() {
+        return (!ctx.cop0_usable()).then_some(0);
+    }
+    instr
+        .optional_coprocessor()
+        .filter(|unit| ctx.cop0_status & (1 << (28 + unit)) == 0)
+}
+
+/// [`unusable_coprocessor`] for a block's branch. On the block clock this lane
+/// runs BC1 with COP1 disabled, and existing recordings depend on it.
+fn unusable_branch_coprocessor(instr: Instruction, ctx: &RecompContext) -> Option<u8> {
+    unusable_coprocessor(instr, ctx).filter(|unit| *unit == 0 || crate::cpi::issue_timing())
+}
+
+/// The fault of a branch that needs a disabled coprocessor.
+pub(crate) fn coprocessor_unusable(at: ExecutionKey, unit: u8) -> CpuFault {
+    CpuFault {
+        at,
+        kind: CpuFaultKind::Exception {
+            exception: CpuException::CoprocessorUnusable,
+            epc: at.pc,
+            branch_delay: false,
+            instruction_code: 0,
+            bad_vaddr: None,
+            coprocessor: Some(unit),
+        },
+    }
+}
+
 /// The static (in-bank) branch/jump target, if one exists. Byte-identical to
 /// the AOT emitter's `branch_target`: `jr`/`jalr` return `None` (computed).
-fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
+pub(crate) fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
     use Instruction::*;
     let rel = |off: i16| vram.wrapping_add(4).wrapping_add((off as i32 as u32) << 2);
     match *instr {
@@ -1820,7 +1869,7 @@ fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
 /// 64-bit register (`r_s64`), and the equality branches compare full registers.
 /// Returns `None` for instructions that carry no condition (the unconditional
 /// jumps handled separately by the caller).
-fn branch_condition(instr: &Instruction, ctx: &RecompContext) -> Option<bool> {
+pub(crate) fn branch_condition(instr: &Instruction, ctx: &RecompContext) -> Option<bool> {
     use Instruction::*;
     Some(match *instr {
         Beq { rs, rt, .. } | Beql { rs, rt, .. } => ctx.r(rs) == ctx.r(rt),
