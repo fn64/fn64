@@ -78,7 +78,7 @@ class ForensicsReplay(unittest.TestCase):
         out, saved = Path(tmp) / "out" / replay.key, Path(tmp) / "saved" / "rom-0001" / "driven"
         fr.private_dir(fr.private_dir(out.parent) / out.name)
         saved.mkdir(parents=True)
-        run = {"vi_fields": len(frames), "crash": None, "rom_sha256": sha, "trace": {"frame": frames}}
+        run = {"schema": fr.stage_d.RUN_SCHEMA, "vi_fields": len(frames), "crash": None, "rom_sha256": sha, "trace": {"frame": frames}}
         if forensics is ...:
             forensics = {"ram_writes": {"total": 7}, "storm": None}
         census = {"entries": [{"id": SAMPLE}, {"id": "exc:2"}], "exception_forensics": forensics}

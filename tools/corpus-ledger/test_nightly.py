@@ -1674,14 +1674,17 @@ class NightlyTests(NightlyCase):
         bad_docs = [
             None,
             {},
-            {"trace": {}},
-            {"trace": {"holds": []}},
-            {"trace": {"holds": ["not-a-dict"]}},
-            {"trace": {"holds": [{"from": True, "to": 200, "buttons": 1, "stick": [0, 0]}]}},
-            {"trace": {"holds": [{"from": 200, "to": 100, "buttons": 1, "stick": [0, 0]}]}},
-            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": "A", "stick": [0, 0]}]}},
-            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0]}]}},
-            {"trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0, False]}]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": []}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": ["not-a-dict"]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": True, "to": 200, "buttons": 1, "stick": [0, 0]}]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": 200, "to": 100, "buttons": 1, "stick": [0, 0]}]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": 100, "to": 200, "buttons": "A", "stick": [0, 0]}]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0]}]}},
+            {"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": 100, "to": 200, "buttons": 1, "stick": [0, False]}]}},
+            {"trace": {"holds": [{"from": 60, "to": 600, "buttons": 4096, "stick": [3, -2]}]}},
+            {"schema": "fn64.stage-d.clock-shifted-run.v1",
+             "trace": {"holds": [{"from": 60, "to": 600, "buttons": 4096, "stick": [3, -2]}]}},
         ]
         for idx, doc in enumerate(bad_docs):
             p = root / f"holds-bad-{idx}.json"
@@ -1691,7 +1694,7 @@ class NightlyTests(NightlyCase):
             self.assertIsNone(nightly.load_stage_d_driven_holds(p), doc)
             self.assertIsNone(nightly_aot_parity._load_driven_holds(p), doc)
         good_p = root / "holds-good.json"
-        good_p.write_text(json.dumps({"trace": {"holds": [{"from": 60, "to": 600, "buttons": 4096, "stick": [3, -2]}]}}))
+        good_p.write_text(json.dumps({"schema": "fn64.stage-d.run.v1", "trace": {"holds": [{"from": 60, "to": 600, "buttons": 4096, "stick": [3, -2]}]}}))
         self.assertTrue(nightly._is_valid_stage_d_driven(good_p))
         self.assertEqual(nightly.load_stage_d_driven_holds(good_p), nightly_aot_parity._load_driven_holds(good_p))
 

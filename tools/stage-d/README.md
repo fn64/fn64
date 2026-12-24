@@ -28,6 +28,7 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
   "Declared save hardware").
 - `src/field_scripts.rs` binds and plays a fixed input script, and
   `field_scripts.py` checks its table (see "Fixed input scripts").
+- `script_from_run.py` turns saved driven records into scripts and their table.
 
 ## Run
 
@@ -249,6 +250,29 @@ failure, delete that ROM's directory under `runs/` first.
 `field-scripts.json`, and from then on that directory accepts only that table.
 Script files are not copied; an edited one fails its digest. Analysis needs the
 ROM files, to check each record against the table.
+
+### A script from a saved run
+
+    python3 tools/stage-d/script_from_run.py --out PRIVATE/scripts RUNS/<key>/driven/run.json ...
+
+Writes one script per record and a `table.json` that names them, in a new
+directory. The rows are the record's holds with a neutral pad between them, so
+the same build should repeat the run in every traced value; compare the two to
+be sure. Records from before `save_type_override` do not say whether
+`--save-type` was used: convert an old one only if you know how it was launched,
+as for the nightly's. A record that was muted, cut short, crashed or
+clock-shifted, or that used a save, a forced save type, declared hardware or an
+accessory, is refused. If one pump of the run covered several fields and a hold
+ended among them, the replay stops as a harness failure.
+
+### A shifted clock (`--diag-clock-shift`)
+
+The probe option `--diag-clock-shift TICKS` starts CP0 Count that many ticks
+after its default, to see whether a script or the generic player still gets
+where it did. It is a diagnostic: `stage_d.py run` has no such option, and every
+record of such a run has the schema `fn64.stage-d.clock-shifted-run.v1`. A resume,
+an analysis, a paired replay, the nightly's reuse and `script_from_run.py` accept
+only `fn64.stage-d.run.v1`.
 
 ## Paired replays (`paired.py`)
 

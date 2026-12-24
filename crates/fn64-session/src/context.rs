@@ -20,6 +20,12 @@ pub(crate) fn tv_type_of(rom: &[u8]) -> TvType {
     }
 }
 
+/// CP0 Count at game entry when no diagnostic replaces it. `rom` is normalized.
+pub fn default_entry_count(rom: &[u8]) -> u32 {
+    let header = rom[..4].try_into().expect("normalized ROM header");
+    boot_clock::entry_count(fn64_runtime::Ipl3Build::identify(rom), header, None)
+}
+
 pub(crate) fn derive_cic_boot_context(
     rom: &[u8],
     entry_pc: u32,
@@ -99,6 +105,18 @@ mod tests {
             assert_eq!(context.region.tv_standard, standard);
             assert_eq!(context.gprs[20], s4);
         }
+    }
+
+    #[test]
+    fn the_default_entry_count_is_the_one_a_boot_uses() {
+        let rom = [0; fn64_runtime::IPL3_ROM_END];
+        let count = |diagnostic| {
+            derive_cic_boot_context(&rom, 0x8000_0400, diagnostic, TvType::Ntsc)
+                .cp0
+                .registers[9]
+        };
+        assert_eq!(count(None), u64::from(default_entry_count(&rom)));
+        assert_eq!(count(Some(7)), 7);
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod start;
 #[cfg(test)]
 mod synthetic_kernel;
 
+pub use context::default_entry_count;
 pub use discover::{DiscoverOptions, PreparedRom, SessionError};
 pub use start::{configure_interactive_observation, GeneratedProgram, InstalledRom, StartOptions};
 

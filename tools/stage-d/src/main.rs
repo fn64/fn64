@@ -37,6 +37,8 @@ use std::time::Instant;
 
 const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const SCHEMA: &str = "fn64.stage-d.run.v1";
+/// A run with `--diag-clock-shift`. No scorer knows it, so none can take such a record for a result.
+const SHIFTED_SCHEMA: &str = "fn64.stage-d.clock-shifted-run.v1";
 
 #[cfg(unix)]
 fn thread_cpu_secs() -> Option<f64> {
@@ -101,12 +103,21 @@ struct Args {
     save_dir: Option<PathBuf>,
     controller_pak: bool,
     save_chips: Option<PathBuf>,
+    /// Diagnostic: start CP0 Count this many ticks late. Such a run is never scored.
+    diag_clock_shift: Option<u32>,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> (--policy <policy.toml> | --field-scripts <table.json>) \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
-[--save-dir <dir> [--controller-pak] | --save-chips <table.json>]";
+[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS]";
+
+impl Args {
+    /// The schema of every record this process writes, whatever ends the run.
+    fn schema(&self) -> &'static str {
+        if self.diag_clock_shift.is_some() { SHIFTED_SCHEMA } else { SCHEMA }
+    }
+}
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut rom = None;
@@ -128,6 +139,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut save_dir = None;
     let mut controller_pak = false;
     let mut save_chips = None;
+    let mut diag_clock_shift = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -156,6 +168,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--save-chips" => {
                 let path = PathBuf::from(value("--save-chips"));
                 assert!(save_chips.replace(path).is_none(), "--save-chips given twice");
+            }
+            "--diag-clock-shift" => {
+                let ticks: u32 = value("--diag-clock-shift").parse().expect("--diag-clock-shift integer");
+                assert!(ticks != 0, "--diag-clock-shift 0 is an ordinary run; leave it out");
+                assert!(diag_clock_shift.replace(ticks).is_none(), "--diag-clock-shift given twice");
             }
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
@@ -229,6 +246,33 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         save_dir,
         controller_pak,
         save_chips,
+        diag_clock_shift,
+    }
+}
+
+/// `--diag-clock-shift` as this ROM gets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct ClockShift {
+    ticks: u32,
+    /// CP0 Count at game entry, in place of the default.
+    entry_count: u32,
+}
+
+impl ClockShift {
+    fn of(rom: &std::path::Path, ticks: u32) -> Self {
+        let raw = std::fs::read(rom).expect("read rom");
+        let rom = fn64_discover_core::rom::normalize(&raw).expect("--diag-clock-shift: not a ROM");
+        Self::after(fn64_session::default_entry_count(&rom.bytes), ticks)
+    }
+
+    fn after(default: u32, ticks: u32) -> Self {
+        Self { ticks, entry_count: default.wrapping_add(ticks) }
+    }
+
+    /// Neither part is what a scorer pins, so none that checks the policy takes the record.
+    fn mark(self, (policy, sha256): (String, String)) -> (String, String) {
+        let mark = format!("clock-shift-{}", self.ticks);
+        (format!("{policy}+{mark}"), format!("{mark}:{sha256}"))
     }
 }
 
@@ -363,6 +407,7 @@ struct Run {
     accessory: Option<accessory::Binding>,
     field_script: Option<field_scripts::Binding>,
     final_state: Option<FinalState>,
+    clock_shift: Option<ClockShift>,
     /// `--audio-stages`: one cumulative row per completed 60-field bucket.
     audio_stages: Option<Vec<Vec<u64>>>,
 }
@@ -409,6 +454,9 @@ struct Record<'a> {
     ai_rate_hz: Option<u32>,
     /// Present with `--save-dir`.
     save: Option<SaveRecord>,
+    /// With `--save-type` only: the cartridge save forced on the ROM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_type_override: Option<String>,
     /// With `--save-manifest` only; without it the record has no such key.
     #[serde(skip_serializing_if = "Option::is_none")]
     save_binding: &'a Option<save_manifest::SaveBinding>,
@@ -419,6 +467,9 @@ struct Record<'a> {
     field_script: &'a Option<field_scripts::Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     final_state: &'a Option<FinalState>,
+    /// With `--diag-clock-shift` only, like the schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diag_clock_shift: Option<ClockShift>,
     trace: &'a Trace,
 }
 
@@ -431,7 +482,7 @@ static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
 fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash: Option<CrashInfo>) -> Record<'a> {
     let (policy, policy_sha256) = policy_id;
     Record {
-        schema: SCHEMA,
+        schema: args.schema(),
         cart_id: &run.cart_id,
         rom_sha256: &run.rom_sha256,
         policy,
@@ -447,10 +498,12 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         emulation_secs: run.emulation_secs,
         wall_secs: run.started.elapsed().as_secs_f64(),
         save: run.save.as_ref().map(|s| s.record(crash.is_some())),
+        save_type_override: args.save_type.map(|save_type| format!("{save_type:?}")),
         save_binding: &run.save_binding,
         accessory: &run.accessory,
         field_script: &run.field_script,
         final_state: &run.final_state,
+        diag_clock_shift: run.clock_shift,
         crash,
         ai_rate_hz: run.trace.ai_rate_changes.last().map(|&(_, hz)| hz).filter(|&hz| hz != 0),
         trace: &run.trace,
@@ -561,7 +614,7 @@ fn install_panic_hook() {
             }
             None => {
                 let minimal = serde_json::json!({
-                    "schema": SCHEMA,
+                    "schema": args.schema(),
                     "crash": {"location": location, "message": message, "field": null},
                 });
                 let tmp = args.out_dir.join("run.json.tmp");
@@ -727,7 +780,7 @@ fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) 
     eprintln!("[stage-d] harness failure: {failure}");
     let record = with_run(|run| {
         serde_json::json!({
-            "schema": SCHEMA,
+            "schema": args.schema(),
             "rom_sha256": run.rom_sha256,
             "crash": null,
             "harness_failure": failure.to_string(),
@@ -765,6 +818,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         Some((binding, declared)) => (Some(binding), declared),
         None => (None, args.save_type),
     };
+    let clock_shift = args.diag_clock_shift.map(|ticks| ClockShift::of(&args.rom, ticks));
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
     let policy = args.policy.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).expect("read policy");
@@ -779,6 +833,10 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         (Some(policy), None) => (policy.name.clone(), policy.sha256_hex.clone()),
         (None, Some((binding, _))) => ("field-script".to_string(), binding.script_sha256().to_string()),
         _ => unreachable!("parse_args admits exactly one input source"),
+    };
+    let policy_id = match clock_shift {
+        Some(shift) => shift.mark(policy_id),
+        None => policy_id,
     };
     POLICY_ID.set(policy_id).expect("policy id once");
     let (field_script, player) = script.unzip();
@@ -797,6 +855,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         accessory: None,
         field_script: field_script.clone(),
         final_state: None,
+        clock_shift,
         audio_stages: args.audio_stages.then(Vec::new),
     });
     ARGS.set(args.clone()).ok().expect("args set once");
@@ -833,7 +892,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
             wait_pc_telemetry: false,
             host_kernel: false,
             save_storage,
-            diag_entry_count: None,
+            diag_entry_count: clock_shift.map(|shift| shift.entry_count),
             diag_ipl3_stage2: false,
         },
     );
@@ -1195,12 +1254,61 @@ mod tests {
         })
     }
 
+    fn empty_run() -> Run {
+        Run {
+            started: Instant::now(),
+            cart_id: None,
+            rom_sha256: None,
+            trace: Trace::default(),
+            timed_out: false,
+            stopped_at_divergence: None,
+            exception_storm: false,
+            cap_kind: "thread_cpu",
+            emulation_secs: 0.5,
+            save: None,
+            save_binding: None,
+            accessory: None,
+            field_script: None,
+            final_state: None,
+            clock_shift: None,
+            audio_stages: None,
+        }
+    }
+
     #[test]
     fn rcp_history_is_opt_in_and_rejects_ambiguous_windows() {
         assert!(parsed(&[]).unwrap().rcp_trace.is_none());
         assert!(parsed(&["--rcp-trace", "5:9:0:100"]).unwrap().rcp_trace.is_some());
         assert!(parsed(&["--rcp-trace", "0:0"]).is_err());
         assert!(parsed(&["--rcp-trace", "1:2", "--rcp-trace", "2:3"]).is_err());
+    }
+
+    #[test]
+    fn a_clock_shift_is_opt_in_and_given_once() {
+        assert!(parsed(&[]).unwrap().diag_clock_shift.is_none());
+        assert_eq!(parsed(&["--diag-clock-shift", "7"]).unwrap().diag_clock_shift, Some(7));
+        for extra in [&["0"][..], &["-7"], &["7", "--diag-clock-shift", "8"]] {
+            assert!(parsed(&[&["--diag-clock-shift"], extra].concat()).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn a_clock_shift_is_added_to_the_default_count_and_wraps() {
+        let count = |default, ticks| ClockShift::after(default, ticks).entry_count;
+        assert_eq!(count(22_602_297, 7), 22_602_304);
+        assert_eq!((count(u32::MAX - 2, 7), count(u32::MAX, 1)), (4, 0));
+    }
+
+    #[test]
+    fn a_forced_save_type_is_recorded_only_when_given() {
+        let recorded = |extra: &[&str]| {
+            let args = parsed(extra).unwrap();
+            let id = (String::new(), String::new());
+            let record = serde_json::to_value(record(&empty_run(), &args, &id, None)).unwrap();
+            record.get("save_type_override").cloned()
+        };
+        assert_eq!(recorded(&[]), None);
+        assert_eq!(recorded(&["--save-type", "eeprom4k"]), Some("Eeprom4k".into()));
     }
 
     #[test]
@@ -1258,23 +1366,7 @@ mod tests {
     #[test]
     fn run_record_without_a_manifest_is_byte_for_byte_the_v1_record() {
         let args = parsed(&[]).unwrap();
-        let run = Run {
-            started: Instant::now(),
-            cart_id: None,
-            rom_sha256: None,
-            trace: Trace::default(),
-            timed_out: false,
-            stopped_at_divergence: None,
-            exception_storm: false,
-            cap_kind: "thread_cpu",
-            emulation_secs: 0.5,
-            save: None,
-            save_binding: None,
-            accessory: None,
-            field_script: None,
-            final_state: None,
-            audio_stages: None,
-        };
+        let run = empty_run();
         let id = ("policy".to_string(), "sha".to_string());
         let mut record = record(&run, &args, &id, None);
         record.wall_secs = 1.5;

@@ -18,6 +18,8 @@ const FRAMEBUFFER: u32 = 0x0020_0000;
 const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
 /// Set, the child boots another image than the one its script was bound to.
 const CHILD_SWAPS_ROM: &str = "STAGE_D_SYNTHETIC_CHILD_SWAPS_ROM";
+/// Set, the child panics at boot; "locked" does it where the panic hook cannot read the run.
+const CHILD_PANICS: &str = "STAGE_D_SYNTHETIC_CHILD_PANICS";
 
 const ZERO: u32 = 0;
 const T0: u32 = 8;
@@ -48,6 +50,7 @@ fn addu(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 33 
 fn or(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 37 }
 fn sll(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 }
 fn srl(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 | 2 }
+fn mfc0(rt: u32, rd: u32) -> u32 { 16 << 26 | rt << 16 | rd << 11 }
 fn mtc0(rt: u32, rd: u32) -> u32 { 16 << 26 | 4 << 21 | rt << 16 | rd << 11 }
 fn jump(target: u32) -> u32 { 2 << 26 | (target >> 2 & 0x03ff_ffff) }
 
@@ -71,7 +74,7 @@ fn si_dma(code: &mut Vec<u32>, offset: u32, start_register: u32) {
 
 /// `burst_at` shrinks each field to a few hundred cycles once that many have passed, so that one
 /// slice of guest instructions, and so one pump, covers several.
-fn boot_code(burst_at: Option<i32>) -> Vec<u32> {
+fn boot_code(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u32> {
     let mut code = Vec::new();
     store(&mut code, 0x8000_0180, jump(HANDLER));
     store(&mut code, 0x8000_0184, NOP);
@@ -90,6 +93,9 @@ fn boot_code(burst_at: Option<i32>) -> Vec<u32> {
     store(&mut code, 0xa000_0000 + PIF_BLOCK + 60, 1);
     store(&mut code, 0xa430_000c, 0x80); // unmask VI
     code.extend([lui(S0, VI_COUNT >> 16), ori(S1, ZERO, 1), ori(T1, ZERO, 0x0401), mtc0(T1, 12)]);
+    if seeded_by_count {
+        code.push(mfc0(S1, 9)); // as games seed their random numbers
+    }
     let top = code.len();
     code.extend([lw(T2, 0, S0), lw(T1, 0, S0), beq(T1, T2, -2), NOP]);
     si_dma(&mut code, 0, 0x10);
@@ -124,7 +130,7 @@ fn boot_code(burst_at: Option<i32>) -> Vec<u32> {
     code
 }
 
-fn cartridge(burst_at: Option<i32>) -> Vec<u8> {
+fn cartridge(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u8> {
     let mut rom = vec![0; (ROM_START + BANK_LEN) as usize];
     rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
     rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
@@ -134,7 +140,7 @@ fn cartridge(burst_at: Option<i32>) -> Vec<u8> {
         lui(K0, VI_COUNT >> 16), lw(K1, 0, K0), addiu(K1, K1, 1), sw(K1, 0, K0),
         lui(K0, 0xa440), sw(ZERO, 0x10, K0), ERET, NOP,
     ];
-    for (address, code) in [(ENTRY, boot_code(burst_at)), (HANDLER, handler)] {
+    for (address, code) in [(ENTRY, boot_code(burst_at, seeded_by_count)), (HANDLER, handler)] {
         for (index, word) in code.into_iter().enumerate() {
             let at = (address - ENTRY + ROM_START) as usize + index * 4;
             rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
@@ -152,6 +158,11 @@ fn synthetic_child() {
         let mut rom = std::fs::read(&args.rom).unwrap();
         if std::env::var_os(CHILD_SWAPS_ROM).is_some() {
             rom[0x3f] ^= 1;
+        }
+        match std::env::var(CHILD_PANICS).as_deref() {
+            Ok("locked") => with_run(|_| panic!("synthetic panic")),
+            Ok(_) => panic!("synthetic panic"),
+            Err(_) => {}
         }
         let prepared = fn64_session::PreparedRom::from_boot_bank_for_test(
             rom, ROM_START, ROM_START + BANK_LEN, ENTRY, fn64_session::DiscoverOptions::default(),
@@ -176,7 +187,7 @@ type Row = (u16, i8, i8);
 
 impl Lab {
     fn new(name: &str) -> Self {
-        Self::with(name, cartridge(None))
+        Self::with(name, cartridge(None, false))
     }
 
     fn with(name: &str, rom: Vec<u8>) -> Self {
@@ -279,6 +290,55 @@ fn one_script_played_twice_gives_the_same_fields_and_final_state() {
     let other = lab.scripted("c", &script);
     assert!(divergence(&a, &other).is_some_and(|field| field >= 230));
     assert_ne!(a["final_state"], other["final_state"]);
+}
+
+#[test]
+fn a_clock_shift_starts_the_guest_later_and_marks_the_record() {
+    let lab = Lab::with("shift", cartridge(None, true));
+    let table = lab.table("t", &rows(60, &[]));
+    let run = |out: &str, shift: &[&str]| {
+        let (code, record, stderr) = lab.probe(out, 60, &[&["--field-scripts", &table], shift].concat());
+        assert_eq!(code, 0, "{stderr}");
+        record.unwrap()
+    };
+    let plain = run("plain", &[]);
+    assert!(plain.get("diag_clock_shift").is_none());
+    let [seven, again, eight] =
+        [("a", "7"), ("b", "7"), ("c", "8")].map(|(out, ticks)| run(out, &["--diag-clock-shift", ticks]));
+    assert_eq!((&seven["trace"], &seven["final_state"]), (&again["trace"], &again["final_state"]));
+    assert!(divergence(&plain, &seven).is_some() && divergence(&seven, &eight).is_some());
+    // The synthetic boot code is not a measured build, so its default Count is 0.
+    assert_eq!(seven["diag_clock_shift"], json!({"ticks": 7, "entry_count": 7}));
+    assert_eq!(seven["policy"], "field-script+clock-shift-7");
+    let digest = plain["policy_sha256"].as_str().unwrap();
+    assert_eq!(seven["policy_sha256"], json!(format!("clock-shift-7:{digest}")));
+}
+
+#[test]
+fn every_record_of_a_shifted_run_has_the_schema_no_scorer_knows() {
+    let lab = Lab::with("shift-ends", cartridge(Some(30), false));
+    let changing: Vec<Row> = (0..120).map(|field| (field, 0, 0)).collect();
+    let table = lab.table("changing", &changing);
+    let policy = lab.at("policy.toml");
+    std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
+    let ends = [
+        ("generic", ["--policy", &policy], None, 0),
+        ("skipped", ["--field-scripts", &table], None, field_scripts::HARNESS_FAILURE_EXIT),
+        ("panic", ["--policy", &policy], Some((CHILD_PANICS, "free")), 3),
+        ("locked", ["--policy", &policy], Some((CHILD_PANICS, "locked")), 3),
+    ];
+    for (name, player, env, exit) in ends {
+        for (shift, schema) in [(&[][..], SCHEMA), (&["--diag-clock-shift", "7"], SHIFTED_SCHEMA)] {
+            let out = format!("{name}-{}", shift.len());
+            let (code, record, stderr) = lab.probe_with(&out, 120, &[&player, shift].concat(), env.as_slice());
+            assert_eq!(code, exit, "{out}: {stderr}");
+            let record = record.expect("run.json");
+            assert_eq!(record["schema"], schema, "{out}");
+            // Only the writer that could not read the run leaves its ROM and trace out.
+            assert_eq!(record.get("trace").is_some(), ["generic", "panic"].contains(&name), "{out}");
+            assert_eq!(record["crash"].is_object(), exit == 3, "{out}");
+        }
+    }
 }
 
 #[test]
@@ -402,7 +462,7 @@ fn a_run_cut_off_by_its_time_limit_has_no_final_state() {
 
 #[test]
 fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
-    let lab = Lab::with("skip", cartridge(Some(30)));
+    let lab = Lab::with("skip", cartridge(Some(30), false));
     // Without a change to miss, the same pumps are fine.
     assert_eq!(lab.scripted("held", &[(0x0100, 5, 5); 120])["vi_fields"], 120);
 

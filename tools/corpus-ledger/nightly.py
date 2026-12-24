@@ -1209,6 +1209,10 @@ def census_identity(sha: str, job: dict) -> dict:
             "env": dict(PROBE_ENV), "schema": CENSUS_ROW_SCHEMA}
 
 
+# The only kind of Stage D record that is reused; one with a shifted clock has another.
+STAGE_D_RUN_SCHEMA = "fn64.stage-d.run.v1"
+
+
 def stage_d_identity(sha: str, crit: dict, policy_path: Path, crit_path: Path | None = None) -> dict:
     """Everything besides the build a Stage D result depends on (store.parse_identity)."""
     crit_path = crit_path or (policy_path.parent.parent / "criteria.toml")
@@ -1219,7 +1223,7 @@ def stage_d_identity(sha: str, crit: dict, policy_path: Path, crit_path: Path | 
         "knobs": [f"policy_sha256={file_sha256(policy_path)}", f"criteria_sha256={file_sha256(crit_path)}"],
         "instrumentation": ["diag-census"],
         "env": {},
-        "schema": "fn64.stage-d.run.v1",
+        "schema": STAGE_D_RUN_SCHEMA,
     }
 
 
@@ -1285,7 +1289,7 @@ def load_stage_d_driven_holds(path: Path) -> list[dict] | None:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(doc, dict):
+    if not isinstance(doc, dict) or doc.get("schema") != STAGE_D_RUN_SCHEMA:
         return None
     trace = doc.get("trace")
     if not isinstance(trace, dict):

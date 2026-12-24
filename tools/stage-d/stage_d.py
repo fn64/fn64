@@ -321,6 +321,9 @@ def save_resolution(driven: dict | None) -> str | None:
 
 def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit: dict) -> dict:
     """D0/D1/D2 plus the first blocking reason, per docs/STAGE-D.md."""
+    for role, record in zip(ROLES, (driven, control, probe)):
+        if record is not None:
+            known_run(record, f"the {role} run")
     out: dict = {"d0": False, "d1": False, "d2": False}
     if driven is None or "trace" not in driven:
         if driven and SAVE_REJECTED in driven:
@@ -442,11 +445,26 @@ def summarize(verdicts: dict[str, dict]) -> dict:
 # ---------------------------------------------------------------- running
 
 
-def load_run(path: Path) -> dict | None:
+class UnknownRun(ValueError):
+    """A record of another kind, such as one with `--diag-clock-shift`."""
+
+
+def known_run(run: dict, what: str) -> dict:
+    if not isinstance(run, dict) or run.get("schema") != RUN_SCHEMA:
+        raise UnknownRun(f"{what} is not a {RUN_SCHEMA} record, so it is never resumed or scored")
+    return run
+
+
+def load_json(path: Path):
     try:
         return json.loads(path.read_text())
     except FileNotFoundError:
         return None
+
+
+def load_run(path: Path) -> dict | None:
+    run = load_json(path)
+    return None if run is None else known_run(run, "/".join(path.parts[-3:]))
 
 
 class Gate:
@@ -782,7 +800,8 @@ def cmd_run(args) -> None:
     else:
         bind_out(args.out, None)
         args.field_scripts = bind_scripts(args.out, args.field_scripts, sel, crit)
-        check_field_scripts(args.out, sel, crit)
+    # Before any capture, which could take an old record as its reference.
+    check_field_scripts(args.out, sel, crit)
     if args.save_manifest is not None:
         check_save_bindings(args.out, sel)
     gate = Gate(args.max_parallel, args.load_ceiling)
@@ -960,8 +979,12 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--summary-json", required=True)
     args = ap.parse_args(argv)
     args.out = args.out.expanduser()
-    {"build": cmd_build, "select": cmd_select, "run": cmd_run, "analyze": cmd_analyze,
-     "scoreboard": cmd_scoreboard}[args.cmd](args)
+    command = {"build": cmd_build, "select": cmd_select, "run": cmd_run, "analyze": cmd_analyze,
+               "scoreboard": cmd_scoreboard}[args.cmd]
+    try:
+        command(args)
+    except UnknownRun as e:
+        raise SystemExit(f"stage_d: {e}") from None
 
 
 if __name__ == "__main__":

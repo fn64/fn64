@@ -459,7 +459,7 @@ class Captures:
         """Dropping or regrouping ROMs after seeing their results would choose
         the answer, so a run ID keeps the panel it first dispatched."""
         try:
-            bound = stage_d.load_run(self.run_dir / "panel.json")
+            bound = stage_d.load_json(self.run_dir / "panel.json")
         except ValueError as e:
             raise Reject(Code.PANEL_MISMATCH, str(e)) from None
         if bound is None:
@@ -524,7 +524,7 @@ class Captures:
         where = self.root(arm, rom) / role
         try:
             run = stage_d.load_run(where / "run.json")
-            binding = stage_d.load_run(where / "binding.json")
+            binding = stage_d.load_json(where / "binding.json")
         except ValueError as e:
             raise Reject(Code.CAPTURE_MALFORMED, f"{where}: {e}") from None
         expected = self.binding(arm, rom, role, seconds, mute_from_s)

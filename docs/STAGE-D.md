@@ -272,6 +272,12 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   `policy_sha256` is the script's digest. Holds are the script's runs of equal
   rows, with reason `script`.
 
+A script fits one build and one starting clock. A change in guest timing can
+send the same input down another path. The probe's `--diag-clock-shift TICKS`
+tests that by starting CP0 Count late; its records have a schema of their own,
+so no scorer takes them. `script_from_run.py` makes a script from a saved
+driven run.
+
 A script holds controller input only. Tables and scripts for real games stay
 in the private root, never in git.
 

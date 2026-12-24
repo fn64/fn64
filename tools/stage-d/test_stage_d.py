@@ -164,7 +164,7 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(stage_d.verdict(driven, short, None, CRIT)["blocker"], "timeout")
 
     def test_wall_timeout_record_is_timeout(self):
-        v = stage_d.verdict({"timed_out": True, "crash": None, "wall_timeout": True}, None, None, CRIT)
+        v = stage_d.verdict({"schema": stage_d.RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True}, None, None, CRIT)
         self.assertEqual(v["blocker"], "timeout")
 
     def test_short_clean_run_is_not_d2(self):
@@ -177,7 +177,8 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v["blocker"], "short_run")
 
     def test_aborted_record_reports_crash(self):
-        v = stage_d.verdict({"crash": {"location": "exit:-10", "message": "", "field": None}}, None, None, CRIT)
+        v = stage_d.verdict({"schema": stage_d.RUN_SCHEMA, "crash": {"location": "exit:-10", "message": "", "field": None}},
+                            None, None, CRIT)
         self.assertEqual(v["blocker"], "crash:exit:-10")
 
     def test_late_probe_post_response_window_passes_mid_window_press(self):
@@ -961,6 +962,53 @@ class FieldScripts(unittest.TestCase):
             self.put(record)
             with self.subTest(binding=record.get("field_script")), self.assertRaises(SystemExit):
                 self.main("analyze")
+
+    # As the probe writes them, with and without a trace, and with the shift's own field taken out.
+    SHIFTED = "fn64.stage-d.clock-shifted-run.v1"
+
+    def shifted(self, record):
+        marked = record | {"schema": self.SHIFTED, "policy_sha256": "clock-shift-7:" + "a" * 64}
+        bare = {"schema": self.SHIFTED, "crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": None}}
+        failed = {"schema": self.SHIFTED, "rom_sha256": self.ROM, "crash": None, "harness_failure": "why"}
+        return [marked | {"diag_clock_shift": {"ticks": 7, "entry_count": 7}}, marked, bare, failed]
+
+    def test_a_record_with_a_shifted_clock_is_never_scored(self):
+        generic = [r | {"rom_sha256": self.ROM} for r in Verdicts().full_play()]
+        scripted = [self.scripted(r) for r in generic]
+        for roles in (generic, scripted):
+            if roles is scripted:
+                (self.out / stage_d.FIELD_SCRIPTS_PIN).write_bytes(self.table.read_bytes())
+            for index, role in enumerate(stage_d.ROLES):
+                for record in self.shifted(roles[index]):
+                    records = [*roles[:index], record, *roles[index + 1:]]
+                    with self.subTest(role=role, keys=sorted(record), scripted=roles is scripted):
+                        with self.assertRaises(stage_d.UnknownRun):
+                            stage_d.verdict(*records, CRIT)
+                        self.put(*records)
+                        with self.assertRaisesRegex(SystemExit, f"{self.ROM[:12]}/{role}/run.json is not a "):
+                            self.main("analyze")
+        self.assertEqual(self.files(), {stage_d.FIELD_SCRIPTS_PIN})
+        # The same records without a shift are ordinary results.
+        self.put(*scripted)
+        self.main("analyze")
+        self.assertTrue(stage_d.verdict(*generic, CRIT)["d2"])
+
+    def test_a_shifted_record_stops_a_resume_before_any_capture(self):
+        driven = run(animated(N), holds=press_schedule(300, N, 120)) | {"rom_sha256": self.ROM}
+        manifest = self.tmp / "m.json"
+        manifest.write_text(json.dumps({"schema": save_manifest.SCHEMA, "source_digest": "a" * 64, "rows": []}))
+        for flags, pin, source in (([], None, None), (["--field-scripts"], stage_d.FIELD_SCRIPTS_PIN, self.table),
+                                   (["--save-manifest"], stage_d.SAVE_MANIFEST_PIN, manifest)):
+            if pin is not None:
+                (self.out / pin).write_bytes(source.read_bytes())
+                flags = [*flags, str(source)]
+            for record in self.shifted(driven):
+                with self.subTest(flags=flags[:1], keys=sorted(record)):
+                    self.put(record)
+                    self.assertIn("never resumed or scored", self.refuse_run(*flags))
+                    self.assertEqual([p.name for p in (self.out / "runs" / self.ROM[:12]).iterdir()], ["driven"])
+            if pin is not None:
+                (self.out / pin).unlink()
 
     def test_the_table_is_read_as_strictly_as_the_probe_reads_it(self):
         good = json.loads(self.table.read_text())
