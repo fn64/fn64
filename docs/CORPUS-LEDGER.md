@@ -1138,6 +1138,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 0060ad188 | A FREEZE release that also changes XBUS finishes a cut command from its own bus instead of aborting (#1026, HARDWARE-AMBIGUITY 24). | None known. Rows signed `invalid stalled DPC continuation` |
 | d221d6fa0 | 58 unassigned COP0 functions (`0x42000000` to `0x43FFFFFF`) run as no-ops. They used to raise a reserved-instruction exception (#1008, HARDWARE-AMBIGUITY 25); simulation protocol 7. | None known; the corpus was not searched for these words. Every script stamped with protocol 6 |
 | 545915e29 | A ROM with an unknown IPL3 that holds an ELF executable boots from that ELF. It used to be refused (#1008, HARDWARE-AMBIGUITY 26). | Rows refused for an unknown IPL3 whose ROM holds an ELF. None known; the corpus was not searched |
+| 773ec0019 | `DMFC0` and `DMTC0` reach every COP0 register; most used to stop fn64. `MTC0` and `DMTC0` leave read-only bits alone, unassigned registers read the last COP0 value written, and `LL` and `LLD` set LLAddr (#1145, HARDWARE-AMBIGUITY 27). Simulation protocol 8; save states are format 6. | None known; the corpus was not run. Rows whose game reads back a COP0 register it wrote, every script stamped with protocol 7 and every older save state |
+| 14584a64a | `TLBWI` and `TLBWR` store an entry as the VR4300 keeps it: PageMask bits in pairs, one Global bit and no VPN bits under the mask (#1145, HARDWARE-AMBIGUITY 28). | None known; the corpus was not run. Rows whose game writes only one Global bit or reads entries back with `TLBR` |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
