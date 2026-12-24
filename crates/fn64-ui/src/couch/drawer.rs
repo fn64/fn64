@@ -4,7 +4,7 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, NativeStatus, PortOccupant, RoomPhase, ViewFilter,
+    InternalResolution, PortOccupant, RoomPhase, ViewFilter,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_saves_tab, SaveCardsState};
@@ -314,7 +314,7 @@ fn draw_visuals_tab(
 
 fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
     section(ui, "ENGINE MODE");
-    let match_first = snapshot.in_match && snapshot.native == NativeStatus::Ready;
+    let match_first = snapshot.in_match && snapshot.native.is_ready();
     ui.add_enabled_ui(!match_first, |ui| {
         if let Some(value) = segmented(
             ui,
@@ -335,7 +335,7 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
         let action = if match_first {
             ui.label(RichText::new("Leave the match to restart in native.").color(TEXT_MUTED));
             None
-        } else if snapshot.native == NativeStatus::Ready {
+        } else if snapshot.native.is_ready() {
             Some("Restart in Native")
         } else {
             snapshot.native.can_compile().then_some(COMPILE_NATIVE)

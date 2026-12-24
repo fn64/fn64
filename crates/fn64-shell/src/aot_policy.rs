@@ -2,6 +2,7 @@
 //!
 //! Pure: no processes, files or clocks. [`crate::aot_manager`] describes the
 //! library and the running builds, and carries out the [`Step`]s it is given.
+//! Each finished build is tried before it is offered; a trial is a [`Job`] too.
 //! A new cause for a build is a [`Reason`] and a rule in [`reason_to_build`].
 
 /// How a game got on the player's shelf.
@@ -20,9 +21,32 @@ pub enum Standing {
     Missing,
     /// Built, but by another engine revision.
     Stale,
+    /// Built and never tried, so not offered: see [`crate::aot_trial`].
+    Untried,
     Current,
+    /// As good as [`Self::Current`], but the player went back to Instant Play.
+    Declined,
     /// This engine already tried and could not.
     Failed(String),
+}
+
+/// What a game needs next on its way to native code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Build,
+    /// Play the first fields of a finished build out of sight.
+    Trial,
+}
+
+impl Work {
+    /// What `standing` leaves to do. A failure is final unless asked for.
+    pub fn after(standing: &Standing) -> Option<Self> {
+        match standing {
+            Standing::Missing | Standing::Stale => Some(Self::Build),
+            Standing::Untried => Some(Self::Trial),
+            Standing::Current | Standing::Declined | Standing::Failed(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +56,8 @@ pub enum Reason {
     Played,
     Added,
     EngineChanged,
+    /// There is a build that nobody has tried yet.
+    Built,
 }
 
 impl Reason {
@@ -40,10 +66,11 @@ impl Reason {
     }
 }
 
-/// Why `source` deserves a native build nobody asked for, if it does.
+/// Why `source` deserves work on a native build nobody asked for, if it does.
 pub fn reason_to_build(source: Source, standing: &Standing) -> Option<Reason> {
     match (standing, source) {
-        (Standing::Current | Standing::Failed(_), _) => None,
+        (Standing::Current | Standing::Declined | Standing::Failed(_), _) => None,
+        (Standing::Untried, _) => Some(Reason::Built),
         (Standing::Stale, _) => Some(Reason::EngineChanged),
         (Standing::Missing, Source::Played) => Some(Reason::Played),
         (Standing::Missing, Source::Added) => Some(Reason::Added),
@@ -103,6 +130,7 @@ pub enum Pace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job<K> {
     pub key: K,
+    pub work: Work,
     pub reason: Reason,
     /// Earlier first, among requests and among automatic builds separately.
     pub order: u64,
@@ -162,7 +190,10 @@ pub fn decide<K: Clone>(
             steps.push(Step::Cancel(job.key.clone()));
             continue;
         }
-        let held = automatic && !automatic_may_run(rules, play);
+        // A trial never shares the machine with a game, whoever asked for it:
+        // the player would notice, and it would run too slowly to tell much.
+        let held = (automatic && !automatic_may_run(rules, play))
+            || (job.work == Work::Trial && play != Play::Nothing);
         let too_fast = play != Play::Nothing
             && matches!(&item, Item::Running(build) if build.pace == Pace::Full);
         let runs = free > 0 && !held && !too_fast;
@@ -192,7 +223,12 @@ mod tests {
     };
 
     fn job(key: &'static str, reason: Reason, order: u64) -> Job<&'static str> {
-        Job { key, reason, order }
+        Job {
+            key,
+            work: Work::Build,
+            reason,
+            order,
+        }
     }
 
     fn build(job: Job<&'static str>, pace: Pace) -> Build<&'static str> {
@@ -210,7 +246,10 @@ mod tests {
             (Played, Standing::Stale, Some(Reason::EngineChanged)),
             (Found, Standing::Stale, Some(Reason::EngineChanged)),
             (Played, Standing::Current, None),
+            (Played, Standing::Declined, None),
             (Played, failed, None),
+            // Built before apps tried their builds, perhaps.
+            (Found, Standing::Untried, Some(Reason::Built)),
         ] {
             assert_eq!(
                 reason_to_build(source, &standing),
@@ -315,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn a_trial_waits_for_every_game_to_end_even_if_it_was_asked_for() {
+        for reason in [Reason::Requested, Reason::Built] {
+            let trial = Job {
+                work: Work::Trial,
+                ..job("trial", reason, 0)
+            };
+            let other = job("build", Reason::Requested, 1);
+            for play in [Play::Solo, Play::Match] {
+                for pace in [Pace::Full, Pace::Background] {
+                    let running = build(trial.clone(), pace);
+                    assert_eq!(
+                        decide(BESIDE, play, &[], from_ref(&running)),
+                        [Step::PutBack("trial")]
+                    );
+                }
+                assert_eq!(decide(BESIDE, play, from_ref(&trial), &[]), []);
+            }
+            assert_eq!(
+                decide(BESIDE, Play::Solo, &[trial.clone(), other], &[]),
+                [Step::Start("build", Pace::Background)],
+                "it does not take the one place either"
+            );
+            assert_eq!(
+                decide(RULES, Play::Nothing, from_ref(&trial), &[]),
+                [Step::Start("trial", Pace::Full)]
+            );
+        }
+    }
+
+    #[test]
     fn nothing_runs_during_a_match() {
         for rules in [RULES, BESIDE] {
             let running = [
@@ -356,7 +425,8 @@ mod tests {
     #[test]
     fn decisions_settle_within_two_rounds() {
         let reasons = [Reason::Requested, Reason::Played];
-        for case in 0..(1u32 << 9) {
+        let work = [Work::Build, Work::Trial];
+        for case in 0..(1u32 << 11) {
             let bit = |at: u32| case >> at & 1 == 1;
             let rules = Rules {
                 automatic: bit(0),
@@ -366,6 +436,7 @@ mod tests {
             let mut waiting: Vec<_> = (0..3u8)
                 .map(|n| Job {
                     key: n,
+                    work: work[usize::from(n == 0 && bit(9))],
                     reason: reasons[usize::from(bit(2 + u32::from(n)))],
                     order: u64::from(n),
                 })
@@ -374,6 +445,7 @@ mod tests {
                 .map(|n| Build {
                     job: Job {
                         key: 10 + n,
+                        work: work[usize::from(n == 0 && bit(10))],
                         reason: reasons[usize::from(bit(5 + 2 * u32::from(n)))],
                         order: u64::from(n),
                     },

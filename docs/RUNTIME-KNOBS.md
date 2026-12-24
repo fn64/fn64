@@ -318,7 +318,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Enables device-timing trace output. |
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the device-timing trace to one identifier. |
 | fn64-shell | `FN64_DEVICE_TRACE_SCOPE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Scopes the device-timing trace to a named subsystem. |
-| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Dumps rendered frames to disk. |
+| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/aot_manager.rs` | 4 | unknown | diagnostic | Dumps rendered frames to disk. |
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
 | fn64-shell | `FN64_FXAA_SAMPLES` | `crates/fn64-shell/src/zoom_fill.rs` | 4 | runtime | test-only | Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing. |

@@ -28,7 +28,14 @@ pub enum NativeStatus<'a> {
     Queued,
     Discovering,
     Compiling,
+    /// Built, and to be tested before it is offered. Nothing is about to.
+    Untried,
+    /// The same, and it is tested as soon as no game runs.
+    TrialQueued,
+    Trying,
     Ready,
+    /// Ready, but the player went back to Instant Play.
+    Declined,
     Failed {
         reason: &'a str,
     },
@@ -42,18 +49,33 @@ impl NativeStatus<'_> {
             Self::Queued => Some("Waiting to build"),
             Self::Discovering => Some("Reading the game…"),
             Self::Compiling => Some("Building native version…"),
+            Self::Untried => Some("Native Not Tested"),
+            Self::TrialQueued => Some("Waiting to test"),
+            Self::Trying => Some("Testing native version…"),
             Self::Ready => Some("Native Ready"),
+            Self::Declined => Some("Instant Play Chosen"),
             Self::Failed { .. } => Some("Native Failed"),
         }
     }
 
-    /// Whether asking for a build now makes sense.
+    /// Whether asking for a build, or for what it still lacks, makes sense now.
     pub const fn can_compile(self) -> bool {
-        matches!(self, Self::InstantReady | Self::Failed { .. })
+        matches!(
+            self,
+            Self::InstantReady | Self::Untried | Self::Failed { .. }
+        )
     }
 
     pub const fn in_progress(self) -> bool {
-        matches!(self, Self::Queued | Self::Discovering | Self::Compiling)
+        matches!(
+            self,
+            Self::Queued | Self::Discovering | Self::Compiling | Self::TrialQueued | Self::Trying
+        )
+    }
+
+    /// Whether the native version can be played after a restart.
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready | Self::Declined)
     }
 }
 

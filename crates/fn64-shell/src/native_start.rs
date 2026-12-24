@@ -90,12 +90,16 @@ impl Marker {
     }
 }
 
-/// This process was launched as the native game in the cache folder `game`.
-pub fn begin(game: &Path) {
+/// This process is the native game in the cache folder `game`. Returns whether
+/// a launch chose it, which leaves a marker with this process's id.
+pub fn begin(game: &Path) -> bool {
     #[cfg(unix)]
-    unix::begin(game);
+    return unix::begin(game);
     #[cfg(not(unix))]
-    let _ = game;
+    {
+        let _ = game;
+        false
+    }
 }
 
 /// The game started. Costs nothing once called.
@@ -144,7 +148,7 @@ mod unix {
         set_descriptor_flags(held.as_raw_fd(), 0)
     }
 
-    pub fn begin(game: &Path) {
+    pub fn begin(game: &Path) -> bool {
         // Becoming the game kept the launcher's process id.
         let own = format!("-{}", std::process::id());
         let marker = std::fs::read_dir(game).into_iter().flatten().flatten();
@@ -153,7 +157,7 @@ mod unix {
             name.starts_with(super::STARTING) && name.ends_with(&own)
         });
         let Some(marker) = marker.map(|name| game.join(name)) else {
-            return;
+            return false;
         };
         // What the game starts must not go on holding the lock after it.
         let fd = std::fs::read_to_string(&marker).ok();
@@ -184,6 +188,7 @@ mod unix {
                 }
             }
         }
+        true
     }
 
     /// Remove this start's marker and return where it was. Async-signal-safe.

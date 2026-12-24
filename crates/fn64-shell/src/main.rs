@@ -92,6 +92,9 @@ mod finishing;
 /// What native compilation to do when; data only.
 #[allow(dead_code)]
 mod aot_policy;
+/// Whether a finished native build may be offered; data only.
+#[allow(dead_code)]
+mod aot_trial;
 /// What the windows of one profile must agree on before compiling.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod profile_state;
@@ -376,15 +379,19 @@ pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> Gener
 /// a game goes through here: the command line, and the relaunches behind the
 /// shelf, a dropped ROM and a restart.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-fn enter_native_build(knobs: &cli::Knobs) {
+fn enter_native_build(knobs: &mut cli::Knobs) {
     let Some(rom) = knobs.rom.as_deref().filter(|_| !knobs.no_native) else {
         return;
     };
-    if let Some(launch) = aot_manager::native_executable(&knobs.profile_paths(), rom) {
-        println!("[fn64-shell] starting native build {}", launch.game.display());
-        let error = relaunch::exec(&launch.game, None);
-        launch.give_up();
-        eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
+    match aot_manager::choose_start(&knobs.profile_paths(), rom) {
+        aot_manager::Start::AsIs => {}
+        aot_manager::Start::Dynamic => knobs.no_native = true,
+        aot_manager::Start::Become(launch) => {
+            println!("[fn64-shell] starting native build {}", launch.game.display());
+            let error = relaunch::exec(&launch.game, None);
+            launch.give_up();
+            eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
+        }
     }
 }
 
@@ -406,7 +413,8 @@ fn run_unlinked() {
     // and `--help` must answer without a stack line in front of them, and the
     // banner itself now reads the resolved renderer rather than the raw
     // environment.
-    let Some(knobs) = launch_knobs() else {
+    #[cfg_attr(not(fn64_runtime_rom), allow(unused_mut))]
+    let Some(mut knobs) = launch_knobs() else {
         return;
     };
     #[cfg(fn64_runtime_rom)]
@@ -414,7 +422,12 @@ fn run_unlinked() {
         return finishing::run(&knobs);
     }
     #[cfg(fn64_runtime_rom)]
-    enter_native_build(&knobs);
+    if knobs.trial_start {
+        fn64_abi::install_crash_panic_hook();
+        return game::try_start(&knobs);
+    }
+    #[cfg(fn64_runtime_rom)]
+    enter_native_build(&mut knobs);
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
     println!("{}", stack::banner(&knobs, None));
@@ -786,6 +799,8 @@ mod game {
     mod guest_rdram;
     mod protocol;
     mod restart;
+    #[cfg(not(fn64_game_linked))]
+    mod trial;
     mod window;
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;
@@ -4961,6 +4976,12 @@ mod game {
         prepare_clean_exit(&mut shell, "offline-video-export", &mut abi);
         let timeline = timeline_result?;
         crate::flight_recorder::video::encode_timeline_with_ffmpeg(&timeline, &config)
+    }
+
+    /// Play the first fields of `--rom` without a window, sound or input.
+    #[cfg(not(fn64_game_linked))]
+    pub fn try_start(knobs: &crate::cli::Knobs) {
+        trial::run(knobs);
     }
 
     pub fn run(knobs: &crate::cli::Knobs) {

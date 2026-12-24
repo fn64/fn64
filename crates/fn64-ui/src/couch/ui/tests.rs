@@ -448,7 +448,9 @@ fn the_export_tab_compiles_then_restarts_into_native() {
     ui.select_drawer_tab(DrawerTab::Export);
     for (native, button) in [
         (NativeStatus::InstantReady, "Compile Native"),
+        (NativeStatus::Untried, "Compile Native"),
         (NativeStatus::Ready, "Restart in Native"),
+        (NativeStatus::Declined, "Restart in Native"),
     ] {
         let snapshot = GameSnapshot { native, ..game() };
         let frame = game_frame(&mut ui, &snapshot);

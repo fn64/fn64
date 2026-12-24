@@ -85,8 +85,6 @@ pub(super) struct WindowApp {
     exit_path: &'static str,
     exit_code: Option<i32>,
     shutdown_sent: bool,
-    /// The player asked to quit and was kept to read where the unsaved pak is.
-    pak_rescue_asked: bool,
     restart: Restart,
     #[cfg(not(fn64_game_linked))]
     native: Option<NativeBuild>,
@@ -118,7 +116,7 @@ impl NativeBuild {
         use crate::aot_manager::Phase;
         let settled = matches!(
             self.builds.phase(&self.rom),
-            Some(Phase::Ready | Phase::Failed(_))
+            Some(Phase::Ready | Phase::Declined | Phase::Failed(_))
         );
         !settled && !self.running && !self.in_match && self.builds.automatic() == Some(true)
     }
@@ -137,24 +135,33 @@ impl NativeBuild {
         use crate::aot_manager::Phase;
         use EngineChoice::{Build, Note, Restart};
         match (mode, self.running) {
-            (EngineMode::InstantPlay, true) => {
-                Note("Start with --no-native to run this game without native code.".to_owned())
-            }
+            (EngineMode::InstantPlay, true) => Restart,
             (EngineMode::LocalNativeAot, false) => {
                 if let Some(reason) = self.builds.unavailable() {
-                    Note(format!("Cannot compile natively: {reason}."))
-                } else if self.builds.phase(&self.rom) != Some(Phase::Ready) {
-                    Build(if self.in_match {
-                        "The native version will be built after this match."
-                    } else {
-                        "Building in the background; keep playing."
-                    })
-                } else {
-                    Restart
+                    return Note(format!("Cannot compile natively: {reason}."));
+                }
+                match self.builds.phase(&self.rom) {
+                    Some(phase) if phase.is_ready() => Restart,
+                    Some(Phase::Untried | Phase::TrialQueued) => {
+                        Build("The native version is built. fn64 tests it when you stop playing.")
+                    }
+                    _ if self.in_match => {
+                        Build("The native version will be built after this match.")
+                    }
+                    _ => Build("Building in the background; keep playing."),
                 }
             }
             _ => EngineChoice::Nothing,
         }
+    }
+
+    /// Remember `mode` for the restart that is to follow, and for every later
+    /// launch. A refused restart changes nothing.
+    fn prefer(&self, mode: EngineMode, restart: &Restart) -> Result<(), String> {
+        restart.allowed()?;
+        let decline = mode == EngineMode::InstantPlay;
+        let saved = self.builds.decline(&self.rom, decline);
+        saved.map_err(|error| format!("Cannot save this choice: {error}"))
     }
 }
 
@@ -245,7 +252,6 @@ impl WindowApp {
             exit_path: "platform-loop-exiting",
             exit_code: None,
             shutdown_sent: false,
-            pak_rescue_asked: false,
             restart: Restart::new(ready.netplay_active),
             #[cfg(not(fn64_game_linked))]
             native: None,
@@ -329,7 +335,10 @@ impl WindowApp {
             EngineChoice::Restart if self.census_armed => {
                 self.couch_note("This measured run ends at its pump budget.");
             }
-            EngineChoice::Restart => self.restart(event_loop, "restart-native", None),
+            EngineChoice::Restart => match native.prefer(mode, &self.restart) {
+                Ok(()) => self.restart(event_loop, "restart-engine", None),
+                Err(why) => self.couch_note(&why),
+            },
         }
     }
 
@@ -365,10 +374,9 @@ impl WindowApp {
     /// the game's changes, the first time only puts a copy of them somewhere
     /// else and says where: nobody can read that in a closed window.
     fn quit(&mut self, event_loop: &ActiveEventLoop, path: &'static str, code: Option<i32>) {
-        if !self.pak_rescue_asked && self.save_states.has_warning(Warning::PakNotSaving) {
+        let pak_unsaved = self.save_states.has_warning(Warning::PakNotSaving);
+        if !self.restart.leave(pak_unsaved) {
             println!("[fn64-shell] {path}: waiting, the Controller Pak has unsaved changes");
-            self.pak_rescue_asked = true;
-            self.restart.cancel();
             self.send(EmuCommand::RescuePak);
             return;
         }
@@ -1553,7 +1561,7 @@ impl WindowApp {
             crate::perf::set_build_running(building);
         }
         if !self.save_states.has_warning(Warning::PakNotSaving) {
-            self.pak_rescue_asked = false;
+            self.restart.pak_is_saved();
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -1746,18 +1754,25 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
 
 #[cfg(all(test, unix, not(fn64_game_linked)))]
 mod tests {
-    use super::{EngineChoice, EngineMode, NativeBuild};
+    use super::{EngineChoice, EngineMode, NativeBuild, Restart};
     use crate::aot_manager::tests::{until, Bench, BUILT};
     use crate::aot_manager::{Phase, Shelved};
     use crate::aot_policy::{Play, Source};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    fn shelved(rom: &std::path::Path) -> Vec<Shelved> {
+        vec![Shelved {
+            path: rom.to_path_buf(),
+            source: Source::Played,
+        }]
+    }
+
     #[test]
-    fn a_ready_native_build_is_restarted_into_and_any_other_is_built() {
-        let bench = Bench::new(&format!("echo native > $OUT\n{BUILT}"));
+    fn the_drawer_builds_then_restarts_into_either_engine_and_a_match_refuses() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
         let rom = bench.rom("a", 1);
-        let native = NativeBuild {
+        let mut native = NativeBuild {
             builds: bench.sharing_with_a_game(|| {}),
             changed: Arc::new(AtomicBool::new(true)),
             rom: rom.clone(),
@@ -1767,17 +1782,40 @@ mod tests {
         };
         let choice = native.choose(EngineMode::LocalNativeAot);
         assert!(matches!(choice, EngineChoice::Build(_)), "{choice:?}");
-        native.builds.shelve(vec![Shelved {
-            path: rom.clone(),
-            source: Source::Played,
-        }]);
-        until("ready", || native.builds.phase(&rom) == Some(Phase::Ready));
+        native.builds.shelve(shelved(&rom));
+        until("built", || {
+            native.builds.phase(&rom) == Some(Phase::TrialQueued)
+        });
+        let choice = native.choose(EngineMode::LocalNativeAot);
+        assert!(matches!(choice, EngineChoice::Build(_)), "{choice:?}");
 
-        assert_eq!(
-            native.choose(EngineMode::LocalNativeAot),
-            EngineChoice::Restart,
-            "which `Restart` refuses in a match"
-        );
+        let quiet = bench.without_a_game();
+        let phase = |wanted| {
+            // Each window reads where the game stands once.
+            let window = bench.sharing_with_a_game(|| {});
+            window.shelve(shelved(&rom));
+            until("scan", || window.phase(&rom).is_some());
+            assert_eq!(window.phase(&rom), Some(wanted));
+        };
+        quiet.shelve(shelved(&rom));
+        until("tried", || quiet.phase(&rom) == Some(Phase::Ready));
+        native.builds = quiet;
+        for (running, other) in [
+            (true, EngineMode::InstantPlay),
+            (false, EngineMode::LocalNativeAot),
+        ] {
+            native.running = running;
+            let before = native.builds.phase(&rom).unwrap();
+            assert_eq!(native.choose(other), EngineChoice::Restart);
+            assert!(native.prefer(other, &Restart::new(true)).is_err());
+            phase(before);
+            native.prefer(other, &Restart::new(false)).unwrap();
+            phase(if running {
+                Phase::Declined
+            } else {
+                Phase::Ready
+            });
+        }
     }
 
     #[test]
@@ -1794,7 +1832,7 @@ mod tests {
             let bench = Bench::new(&format!(
                 "echo '{{\"schema\":\"fn64.aot-probe.stage.v1\",\"stage\":\"compiling\"}}'\n\
                  while [ -e $B/hold ] && [ ! -e $B/go ]; do sleep 0.01; done\n\
-                 [ -e $B/fail ] && exit 3\necho native > $OUT\n{BUILT}"
+                 [ -e $B/fail ] && exit 3\ngame native\n{BUILT}"
             ));
             let [played, other] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
             let changed = Arc::new(AtomicBool::new(true));
@@ -1823,8 +1861,8 @@ mod tests {
                 });
             };
             shelve(&[&played]);
-            until("ready", || {
-                native.builds.phase(&played) == Some(Phase::Ready)
+            until("built", || {
+                native.builds.phase(&played) == Some(Phase::TrialQueued)
             });
             until_building(false);
 
@@ -1833,7 +1871,7 @@ mod tests {
             until("compiling", || {
                 native.builds.phase(&other) == Some(Phase::Compiling)
             });
-            assert_eq!(native.builds.phase(&played), Some(Phase::Ready));
+            assert_eq!(native.builds.phase(&played), Some(Phase::TrialQueued));
             until_building(true);
 
             let peer = bench.sharing_with_a_game(|| {});

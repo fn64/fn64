@@ -346,6 +346,11 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub finish_native_build: bool,
 
+    /// How fn64 tries a game it just built: play the first fields of `--rom`
+    /// without a window and say how far it got. Never with the player's files.
+    #[arg(long, hide = true, requires_all = ["rom", "profile_dir"])]
+    pub trial_start: bool,
+
     /// The app adds this when the player picks a game on the shelf or drops
     /// one on a window. Offline, such a game starts with the accessory its
     /// cartridge uses.
@@ -888,6 +893,7 @@ pub struct Knobs {
     /// Ignore a cached native build of `rom`.
     pub no_native: bool,
     pub finish_native_build: bool,
+    pub trial_start: bool,
     /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
     pub players_game: bool,
     pub settings: bool,
@@ -936,6 +942,7 @@ impl PartialEq for Knobs {
             && self.native == other.native
             && self.no_native == other.no_native
             && self.finish_native_build == other.finish_native_build
+            && self.trial_start == other.trial_start
             && self.players_game == other.players_game
             && self.settings == other.settings
             && self.demo == other.demo
@@ -1236,6 +1243,7 @@ impl Default for Knobs {
             native: NativeKnobs::default(),
             no_native: false,
             finish_native_build: false,
+            trial_start: false,
             players_game: false,
             settings: false,
             demo: false,
@@ -1792,6 +1800,7 @@ impl Knobs {
             },
             no_native: cli.no_native,
             finish_native_build: cli.finish_native_build,
+            trial_start: cli.trial_start,
             players_game: cli.players_game,
             settings: cli.settings,
             demo: cli.demo,

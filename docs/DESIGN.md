@@ -1075,7 +1075,9 @@ hung until it was killed. The launch after it uses the dynamic engine, and the
 one after that tries the native game once more. If that crashes too, with no
 good start of this build in between, the build is recorded as failed and the
 game stays on the dynamic engine until the player asks for another build or the
-engine changes. A native game never starts itself again: if its cache entry
+engine changes. A native game that its own settings restart was launched by
+nobody, so it leaves a marker for itself and the same rules hold: at most two
+crashes. A native game never becomes itself again: if its cache entry
 turns out to hold another ROM's code, it drops the entry and boots dynamically.
 A native build is faster, not a 60 fps
 guarantee. On an M5 Pro, ROM cbd44033868d's first 1,800 fields run in the paced
@@ -1162,6 +1164,46 @@ write, lasts only until the process that saw it ends.
   is ever cleaned; old engines are the installer's. A cache folder that turns
   out to be a link, the root included, is refused by name: nothing is built,
   cleaned or started through it. Files are replaced, never written through.
+
+**Trying a native build before it is offered.** Discovery and compilation can
+succeed for a game that then panics or aborts at the start, so a finished build
+is offered only after a trial (`aot_trial.rs` judges, `aot_manager.rs` runs it,
+`game/trial.rs` is it). The trial is the finished executable with
+`--trial-start`: 600 fields, no window, no sound, no input. It exercises
+the start and the picture path, not play. In 57 games with a record of their
+first 600 fields, the first picture that is not one flat colour came by field
+178, so 600 is about three times the slowest.
+
+- **What decides.** All fields played and a picture seen: passed. A crash is
+  held against the same executable with `--no-native`: if that plays, the build
+  is refused and recorded like a compiler's failure; if not, nothing is decided.
+  So is a trial that only ever showed one flat colour, unless the dynamic engine
+  shows no more by then, which passes. No report for 60 seconds, or an end by
+  SIGKILL, SIGTERM, SIGINT or SIGHUP, is undecided too: that can be the
+  computer. Each report, one per ten fields, starts the 60 seconds anew, so a
+  slow computer is not a hang.
+- **Undecided is not a pass.** The game stays on the dynamic engine and a later
+  fn64 process tries again. The attempt is counted before it runs, so one that
+  takes the computer down counts. The third undecided one refuses the build. An
+  attempt that fn64 itself interrupts does not count. Compile Native after a
+  refusal gives the build that is there new attempts, without building it again.
+- **When.** Only while no window of the profile runs a game or a match, even if
+  the player asked for the build. A game that starts ends the trial, which then
+  waits. While a game runs the drawer says that the test comes after it.
+- **What it can touch.** It gets a copy of the ROM and an empty profile in a
+  folder of its own, which is removed afterwards. `FN64_*` and `ROM` are taken
+  out of its environment. It has the same guard process as a compiler, so
+  nothing is left if fn64 ends.
+- **Whose result it is.** `trial.json` names the executable by digest. A build
+  from before trials existed has none and is tried like a new one.
+
+**The way back.** Instant Play in the drawer of a native game restarts it on the
+dynamic engine and writes the executable's digest to `declined`. As long as the
+two agree every launch of that game is dynamic; Restart in Native removes the
+file, and another build ends the choice. Both restarts are refused in a match
+by the check that also guards a dropped ROM (`game/restart.rs`), before anything
+is written. While a Controller Pak cannot be saved, the first request only says
+where the copy is. The choice is kept, the restart is not.
 
 [Switching to a finished build during play](plans/switch-to-native-now.md) is
 only proposed.
