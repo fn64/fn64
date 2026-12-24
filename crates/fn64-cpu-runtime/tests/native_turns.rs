@@ -154,7 +154,7 @@ impl Program {
         let proven = self.code_follows.then(|| self.va(self.compiled.end));
         write!(
             table,
-            "    Program {{ name: {:?}, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[",
+            "    Program {{ name: {:?}, bank: BANK, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[",
             self.name, self.code_va, self.code, self.status
         )
         .unwrap();
@@ -1490,23 +1490,57 @@ fn generated_programs_take_the_same_turns_in_both_lanes() {
 
 #[test]
 fn generated_resident_turns_match_the_dynamic_lane() {
-    let programs: Vec<_> = (0..24).map(generated).collect();
-    let stdout = harness(
-        "fn64_resident_turns_generated",
-        Form::Resident,
-        &programs,
-        32,
-        "    run_resident_generated(200);",
-    );
+    let stdout = generated_resident("fn64_resident_turns_generated", false);
+    print!("{stdout}");
+}
+
+/// The other lane gets no device here, only the log of what the native turn did.
+/// Stalls are open when a turn starts, and devices cost time. So this is how the
+/// field probe compares turns of a running game.
+#[test]
+fn generated_resident_turns_match_as_in_a_running_game() {
+    let stdout = generated_resident("fn64_resident_turns_live", true);
+    print!("{stdout}");
+    let words: Vec<_> = stdout.split_whitespace().collect();
+    let at = words.iter().position(|word| *word == "accesses").unwrap();
+    assert!(words[at + 1].parse::<u32>().unwrap() > 1_000);
+}
+
+/// `program` with devices behind some of its loads and stores, and reads of Count
+/// in place of others.
+fn with_devices(mut program: Program) -> Program {
+    for at in 1..program.code.len() {
+        let word = program.code[at];
+        let slot = fn64_cpu_runtime::decode(program.code[at - 1]).has_delay_slot();
+        if matches!(word >> 16 & !31, 0x8FA0 | 0xAFA0) && !slot {
+            program.code[at] = match at % 3 {
+                0 => word ^ (29 ^ 28) << 21,
+                1 => MFC0_T2_COUNT,
+                _ => word,
+            };
+        }
+    }
+    program
+}
+
+fn generated_resident(name: &str, live: bool) -> String {
+    let programs = (0..24).map(generated);
+    let programs: Vec<_> = if live {
+        programs.map(with_devices).collect()
+    } else {
+        programs.collect()
+    };
+    let main = format!("    run_resident_generated(200, {live});");
+    let stdout = harness(name, Form::Resident, &programs, 32, &main);
     let count = |name: &str| -> u32 {
         let mut words = stdout.split_whitespace();
         words.find(|word| *word == name);
         words.next().unwrap().parse().unwrap()
     };
-    print!("{stdout}");
     // Both lanes must have had real work, and turns that dynamic blocks cut.
     assert!(count("native") > count("turns") / 3 && count("native") < count("turns"));
     assert!(count("longer") > 1_000);
+    stdout
 }
 
 /// Of the programs in [`every_native_form_runs_natively_and_matches`].

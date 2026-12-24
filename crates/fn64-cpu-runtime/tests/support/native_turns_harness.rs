@@ -21,6 +21,7 @@ struct Shard {
 
 struct Program {
     name: &'static str,
+    bank: BankId,
     /// Live code from `code_va` on. The shards cover part of it.
     code_va: u32,
     code: &'static [u32],
@@ -59,6 +60,7 @@ impl Case {
             later: self.later.to_vec(),
             first_budget: self.first_budget,
             budgets: None,
+            live: None,
             status: self.status,
             registers: Registers::Plain,
             backed: self.backed,
@@ -70,6 +72,7 @@ const DATA_VA: u32 = 0x8000_6000;
 /// Of the programs `run_forms` runs. Matches `native_turns.rs`.
 const SNIPPET_WORDS: usize = 6;
 const STORAGE: usize = 0x8000;
+const DEVICE: std::ops::Range<u64> = 0xffff_ffff_a400_0000..0xffff_ffff_a500_0000;
 const BANK: BankId = BankId::new(1);
 
 struct Rng(u64);
@@ -157,6 +160,9 @@ struct Script {
     first_budget: Option<u32>,
     /// Seeds the budget of each turn. `None` offers plenty.
     budgets: Option<u64>,
+    /// Seeds what each turn finds in a running game: stalls that are still open,
+    /// and devices that cost time and answer only once. Resident turns only.
+    live: Option<u64>,
     status: u32,
     registers: Registers,
     /// Bytes of RDRAM that exist.
@@ -221,6 +227,9 @@ fn context(program: &Program, script: &Script) -> RecompContext {
         direct(program.code_va + 4 * (program.code.len() as u32 / 2)),
     );
     ctx.set_r(31, direct(program.code_va + 8));
+    if script.live.is_some() {
+        ctx.set_r(28, DEVICE.start);
+    }
     // Instructions to store: `addiu t1, t1, 5` and `lw t0, 0(sp)`.
     ctx.set_r(18, 0x2529_0005);
     ctx.set_r(19, 0xffff_ffff_8fa8_0000);
@@ -341,7 +350,7 @@ fn run(
         let offered = tight.unwrap_or(4096);
         // A pair needs room for two, as the live runner guarantees.
         let budget = InstructionBudget::new(offered.min(limit).max(2)).unwrap();
-        let key = ExecutionKey::new(BANK, GuestPc::new(pc));
+        let key = ExecutionKey::new(program.bank, GuestPc::new(pc));
         let shard = shards
             .iter()
             .find(|shard| (shard.start..shard.end).contains(&pc));
@@ -790,6 +799,7 @@ fn generated_script(program: &Program, rng: &mut Rng) -> Script {
         later,
         first_budget: None,
         budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+        live: None,
         status: status(rng, program.status),
         registers: match rng.below(2) {
             0 => Registers::Unusual(u64::from(rng.next()) | 1),
@@ -846,6 +856,7 @@ fn form_script(program: &Program, index: usize, entry: usize, round: u64) -> Scr
         later: Vec::new(),
         first_budget: None,
         budgets: None,
+        live: None,
         status: match round {
             0 => program.status,
             // The other FR mode.

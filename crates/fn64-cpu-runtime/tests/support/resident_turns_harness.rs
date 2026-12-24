@@ -23,6 +23,10 @@ struct Machine {
     storage: Vec<u8>,
     icache: Vec<u32>,
     count_phase: u8,
+    /// Stalls that the machine still owes from earlier turns.
+    open: u32,
+    /// What the devices answer. `None` is the made-up device.
+    log: Option<Vec<Access>>,
 }
 
 /// What one lane left behind. Nothing is applied to it or taken away before it
@@ -33,6 +37,8 @@ struct Left {
     machine: Machine,
     retired: u32,
     stall: u32,
+    /// The part of `stall` that devices charged.
+    device_stall: u32,
     blocks: u32,
     /// What the first dynamic block retired, if others follow it.
     first_block: Option<u32>,
@@ -41,6 +47,8 @@ struct Left {
     exit: String,
     next: Option<u32>,
     devices: Vec<(char, u64, u32)>,
+    /// The same with their cost, for another lane.
+    accesses: Vec<Access>,
     /// Every store into memory: channel, offset and length. A store that is undone
     /// leaves the bytes as they were.
     writes: Vec<GuestWriteEvent>,
@@ -94,23 +102,100 @@ thread_local! {
 use fn64_cpu_runtime::{execution::UnbackedFetchRegion, run_bank, CodeCatalog, GuestWriteEvent};
 
 const ERET: u32 = 0x4200_0018;
-const DEVICE: std::ops::Range<u64> = 0xffff_ffff_a400_0000..0xffff_ffff_a500_0000;
 
 /// Every read has a side effect: the next one returns something else.
+/// One access of a live turn to a device, for the other lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Access {
+    write: bool,
+    address: u64,
+    /// `None` if there is no device.
+    value: Option<u32>,
+    /// What the access cost.
+    stall: u32,
+}
+
+thread_local! {
+    static ACCESSES: std::cell::RefCell<Vec<Access>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// What the made-up device charges.
+    static DEVICE_COST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The accesses to replay, instead of the made-up device.
+    static REPLAY: std::cell::RefCell<Option<std::collections::VecDeque<Access>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What the accesses of this lane cost so far.
+    static DEVICE_STALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The next access of the log. Any other access gets no device, and is missing in
+/// the comparison of `DEVICES`.
+fn replayed(write: bool, address: u64, value: Option<u32>) -> Option<Access> {
+    REPLAY.with_borrow_mut(|log| {
+        let log = log.as_mut()?;
+        let access = log.pop_front().filter(|access| {
+            (access.write, access.address) == (write, address)
+                && (!write || access.value.is_none() || access.value == value)
+        });
+        let Some(access) = access else {
+            log.clear();
+            DEVICES.with_borrow_mut(|seen| seen.push(('?', address, value.unwrap_or(0))));
+            let value = None;
+            return Some(Access {
+                write,
+                address,
+                value,
+                stall: 0,
+            });
+        };
+        note_access(access);
+        Some(access)
+    })
+}
+
+fn note_access(access: Access) {
+    fn64_cpu_runtime::charge_mmio_stall_cycles(access.stall);
+    DEVICE_STALL.set(DEVICE_STALL.get() + access.stall);
+    ACCESSES.with_borrow_mut(|log| log.push(access));
+}
+
+fn note_made_up(write: bool, address: u64, value: u32) {
+    let value = Some(value);
+    let stall = DEVICE_COST.get();
+    note_access(Access {
+        write,
+        address,
+        value,
+        stall,
+    });
+}
+
 fn device_read(address: u64) -> Option<u32> {
+    if let Some(access) = replayed(false, address, None) {
+        let value = access.value?;
+        DEVICES.with_borrow_mut(|log| log.push(('r', address, value)));
+        return Some(value);
+    }
     DEVICE.contains(&address).then(|| {
         DEVICES.with_borrow_mut(|log| {
             let value = 0x8000_1000 + address as u32 % 0x1000 + log.len() as u32;
             log.push(('r', address, value));
+            note_made_up(false, address, value);
             value
         })
     })
 }
 
 fn device_write(address: u64, value: u32) -> bool {
+    if let Some(access) = replayed(true, address, Some(value)) {
+        if access.value.is_some() {
+            DEVICES.with_borrow_mut(|log| log.push(('w', address, value)));
+        }
+        return access.value.is_some();
+    }
     let device = DEVICE.contains(&address);
     if device {
         DEVICES.with_borrow_mut(|log| log.push(('w', address, value)));
+        note_made_up(true, address, value);
     }
     device
 }
@@ -156,6 +241,9 @@ impl Machine {
         fn64_cpu_runtime::take_interrupt_window_boundary();
         fn64_cpu_runtime::take_native_image_lookup();
         DEVICES.with_borrow_mut(Vec::clear);
+        DEVICE_STALL.set(0);
+        ACCESSES.with_borrow_mut(Vec::clear);
+        REPLAY.set(self.log.clone().map(Into::into));
         WRITES.with_borrow_mut(Vec::clear);
         let (count, compare) = (self.ctx.cop0_count, self.ctx.cop0_compare);
         self.ctx
@@ -185,12 +273,14 @@ impl Machine {
         Left {
             retired,
             stall,
+            device_stall: DEVICE_STALL.get(),
             blocks,
             first_block: None,
             exit: (raw.as_ref()).map_or_else(|panic| format!("panic: {panic}"), left_through),
             next: raw.as_ref().ok().and_then(goes_on_at),
             raw,
             devices: DEVICES.take(),
+            accesses: ACCESSES.take(),
             writes: WRITES.take(),
             epoch,
             half_count: half_count(&self.ctx),
@@ -216,7 +306,7 @@ struct Start<'a> {
 
 impl Start<'_> {
     fn key(&self, pc: u32) -> ExecutionKey {
-        ExecutionKey::new(BANK, GuestPc::new(pc))
+        ExecutionKey::new(self.program.bank, GuestPc::new(pc))
     }
 
     /// The word that was compiled, or would be.
@@ -260,10 +350,17 @@ impl Start<'_> {
     fn native(&self, shard: &Shard) -> Left {
         let left = self.machine.clone().lane(|ctx, mem| {
             let budget = InstructionBudget::new(self.budget).unwrap();
+            fn64_cpu_runtime::charge_cpu_stall_cycles(self.machine.open);
             let run = (shard.run)(self.key(self.pc), budget, ctx, mem);
             (run.exit, run.instructions, take_mmio_stall_cycles(), 1)
         });
-        self.served(left, self.budget)
+        self.served(self.unopened(left), self.budget)
+    }
+
+    /// `left` without the stalls that were open before the turn.
+    fn unopened(&self, mut left: Left) -> Left {
+        left.stall -= self.machine.open;
+        left
     }
 
     /// `left` with the request that its checkpoint served, given `limit`.
@@ -295,8 +392,8 @@ impl Start<'_> {
         let mut left = self.machine.clone().lane(|ctx, mem| {
             let (mut pc, mut done, mut stall, mut blocks) = (self.pc, 0, 0, 0);
             loop {
-                passed.set(done);
-                fn64_cpu_runtime::charge_cpu_stall_cycles(done);
+                passed.set(self.machine.open + DEVICE_STALL.get() + done);
+                fn64_cpu_runtime::charge_cpu_stall_cycles(passed.get());
                 let block = catalog.activate_and_run_basic_block_view(
                     self.key(pc),
                     InstructionBudget::new(limit - done).unwrap(),
@@ -346,19 +443,27 @@ impl Start<'_> {
     fn unfetched(&self, until: Option<u32>) -> Left {
         let (start, words) = (GuestPc::new(self.program.code_va), self.program.code);
         let mut code = CodeCatalog::new();
-        code.register(CodeBank::new(BANK, start, words.to_vec()).unwrap())
+        code.register(CodeBank::new(self.program.bank, start, words.to_vec()).unwrap())
             .unwrap();
         let limit = until.unwrap_or(self.budget);
         let left = self.machine.clone().lane(|ctx, mem| {
             let budget = InstructionBudget::new(limit).unwrap();
-            let run = run_bank(&code, BANK, self.key(self.pc), budget, ctx, mem);
+            fn64_cpu_runtime::charge_cpu_stall_cycles(self.machine.open);
+            let run = run_bank(
+                &code,
+                self.program.bank,
+                self.key(self.pc),
+                budget,
+                ctx,
+                mem,
+            );
             let run = run.unwrap_or_else(|op| {
                 let before = self.retired_before(op.at.pc.get());
                 BlockRun::new(BlockExit::Fault(op.into_cpu_fault()), before)
             });
             (run.exit, run.instructions, take_mmio_stall_cycles(), 1)
         });
-        self.served(left, limit)
+        self.served(self.unopened(left), limit)
     }
 
     /// The state after the first `retired` instructions, which run straight on.
@@ -391,6 +496,7 @@ impl Start<'_> {
         let Ok(exit) = &left.raw else {
             return Ok(None);
         };
+        let bank = self.program.bank;
         let next = self.pc + 4 * left.retired;
         let straight = left.retired == 0 || !self.ends_in_transfer(left.retired);
         // A target inside the program is proven. ERET proves none.
@@ -406,7 +512,7 @@ impl Start<'_> {
                 let mem = Rdram::new(&mut storage);
                 let changed = |pc: u32| {
                     let (at, word) = (GuestPc::new(pc), self.word(pc));
-                    fn64_cpu_runtime::verify_precompiled_instruction_word(BANK, at, word, &mem)
+                    fn64_cpu_runtime::verify_precompiled_instruction_word(bank, at, word, &mem)
                         .err()
                 };
                 let runs_slot = self.has_slot(next) && !self.annuls_slot(next, &left.machine.ctx);
@@ -425,7 +531,7 @@ impl Start<'_> {
                 let jumps = matches!(self.word(next - 8) & 0xfc00_003f, 8 | 9);
                 let spent = left.retired == self.budget;
                 (
-                    at.bank == BANK && !at.pc.is_instruction_aligned() && jumps && spent,
+                    at.bank == bank && !at.pc.is_instruction_aligned() && jumps && spent,
                     None,
                 )
             }
@@ -434,14 +540,14 @@ impl Start<'_> {
                 // live program looks up the target of either exit in the same way.
                 let own = self.ends_in_chain(left) && to == self.key(next - 4);
                 let holds =
-                    to.bank == BANK && (own || proven(to.pc)) && (!straight || shard_ends);
+                    to.bank == bank && (own || proven(to.pc)) && (!straight || shard_ends);
                 (holds, shard_ends.then_some(left.retired))
             }
             BlockExit::ResolveTransfer {
                 source_bank,
                 target_pc,
             } => {
-                let holds = source_bank == BANK
+                let holds = source_bank == bank
                     && (self.ends_in_chain(left) || !proven(target_pc))
                     && resolvable(target_pc)
                     && (!straight || shard_ends);
@@ -452,12 +558,12 @@ impl Start<'_> {
                 target_pc,
                 resume,
             } => {
-                let banks = source_bank == BANK && resume.bank == BANK;
+                let banks = source_bank == bank && resume.bank == bank;
                 (banks && resolvable(target_pc) && !straight, None)
             }
-            BlockExit::Yield(at) => (at.bank == BANK && !straight, None),
-            BlockExit::WideTransfer { source_bank } => (source_bank == BANK && !straight, None),
-            BlockExit::Fault(fault) => (fault.at.bank == BANK, None),
+            BlockExit::Yield(at) => (at.bank == bank && !straight, None),
+            BlockExit::WideTransfer { source_bank } => (source_bank == bank && !straight, None),
+            BlockExit::Fault(fault) => (fault.at.bank == bank, None),
             _ => (false, None),
         };
         if holds && left.retired <= self.budget {
@@ -690,7 +796,8 @@ fn known_instruction(
         let ctx = &before.machine.ctx;
         // Both values follow from the state in front of the pair.
         let count = |retired: u32| {
-            let elapsed = u32::from(before.half_count) + retired;
+            let open = start.machine.open + before.device_stall;
+            let elapsed = u32::from(before.half_count) + open + retired;
             let count = ctx.cop0_count.wrapping_add(elapsed / 2);
             if slot >> 21 & 1 == 1 {
                 count.into()
@@ -900,10 +1007,114 @@ struct Seen {
     native: u32,
     /// Turns that the dynamic lane needed more than one block for.
     longer: u32,
+    /// Device accesses of native turns.
+    accesses: u32,
     words: Vec<bool>,
     /// For each word how far into its turn it retired at most, where the dynamic
     /// lane ran it in a later block than the first.
     later_block: Vec<Option<u32>>,
+}
+
+/// What a report calls the turn, and that it stopped for no valid reason.
+fn stop(at: &str, reason: String) -> (String, TurnDifference) {
+    let mut found = TurnDifference::default();
+    found.machine.insert("stop".to_owned());
+    (format!("{at}: {reason}"), found)
+}
+
+/// Compare what a native turn of `shard` left behind with the dynamic lane, which
+/// runs here from the same state. `None` if the native lane refused the entry and
+/// left everything as it was.
+fn compare_native(
+    start: &Start,
+    shard: &Shard,
+    native: Left,
+    at: &str,
+    catalog: &mut DynamicMappedUnitCatalogV1,
+    seen: &mut Seen,
+) -> Result<Option<Left>, (String, TurnDifference)> {
+    let program = start.program;
+    let until = start
+        .native_end(&native, shard)
+        .map_err(|reason| stop(at, reason))?;
+    if until == Some(0) {
+        let touched = compare_turn(&native, &start.after(catalog, 0), false);
+        if !touched.is_empty() {
+            let (machine, time) = (&touched.machine, &touched.time);
+            let report = format!("{at}: refused, but left machine {machine:?} time {time:?}");
+            return Err((report, touched));
+        }
+        return Ok(None);
+    }
+    let dynamic = start.dynamic(catalog, until);
+    let first = (start.pc - program.code_va) as usize / 4;
+    let end = (first + native.retired as usize).min(program.code.len());
+    // Resident code leaves the I-cache model alone at CACHE (#1096).
+    let words = &program.code[first..end];
+    let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
+    let mut found = compare_turn(&native, &dynamic, cache_op);
+    let mut own = TurnDifference::default();
+    // A turn books its time at its end, which a panic never reaches. Where
+    // only the native lane panics, the other one may owe the time of what
+    // it retired.
+    let mut timed = match native.raw {
+        Ok(_) => start.timed(&native),
+        Err(_) => start.untouched(),
+    };
+    timed.stall += native.device_stall;
+    if !start.ends_in_chain(&native) {
+        own.compare_time(&native, &timed);
+    }
+    for left in [&native, &dynamic] {
+        if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
+            if left.stall != left.device_stall {
+                own.time.insert("stall".to_owned());
+            }
+            // Blocks in front of a panic have fetched.
+            if left.first_block.is_none() && left.machine.icache != start.machine.icache {
+                own.time.insert("icache".to_owned());
+            }
+        }
+        if (native.raw.is_err() || dynamic.raw.is_err()) && left.window == Some(true) {
+            own.machine.insert("open window".to_owned());
+        }
+        if start.undeclared(left).is_some() {
+            own.machine.insert("undeclared write".to_owned());
+        }
+        let mut faults = left.fault().into_iter();
+        if faults.any(|fault| !enters_rightly(&left.machine.ctx, fault)) {
+            own.machine.insert("exception entry".to_owned());
+        }
+    }
+    if !own.is_empty() {
+        let (machine, time) = (&own.machine, &own.time);
+        let report = format!("{at}: by itself machine {machine:?} time {time:?}");
+        return Err((report, own));
+    }
+    if !found.is_empty() {
+        found.known = known(start, catalog, &native, &dynamic, &found, until);
+        let report = format!(
+            "{at}\n  dynamic {}\n  native  {}\n  machine {:?} time {:?}",
+            dynamic.brief(),
+            native.brief(),
+            found.machine,
+            found.time
+        );
+        return Err((report, found));
+    }
+    if native.raw.is_ok() {
+        seen.native += 1;
+        seen.longer += u32::from(dynamic.blocks > 1);
+        for word in first..end.min(seen.words.len()) {
+            seen.words[word] = true;
+        }
+        let later = dynamic.first_block.map_or(end, |ran| first + ran as usize);
+        for word in later..end.min(seen.later_block.len()) {
+            let at = Some((word - first) as u32);
+            seen.later_block[word] = seen.later_block[word].max(at);
+        }
+    }
+    Ok(Some(native))
 }
 
 /// Run `script`, each native turn in both lanes from one state. The first turn
@@ -920,7 +1131,10 @@ fn compare_resident(
         storage: memory(program, script),
         icache: cpi::icache_tags().to_vec(),
         count_phase,
+        open: 0,
+        log: None,
     };
+    let mut live = script.live.map(Rng);
     let code_end = program.code_va + 4 * program.code.len() as u32;
     let mut budgets = script.budgets.map(Rng);
     let (mut turn, mut done, mut pc) = (0, 0, script.entry);
@@ -930,6 +1144,10 @@ fn compare_resident(
         }
         // As the live clock does before each slice.
         machine.ctx.take_cop0_timing_writes();
+        if let Some(rng) = &mut live {
+            machine.open = rng.below(50);
+            DEVICE_COST.set(1 + rng.below(40));
+        }
         let tight = budgets
             .as_mut()
             .and_then(|rng| (rng.below(4) == 0).then(|| (1 + rng.below(90)).max(2)));
@@ -945,103 +1163,30 @@ fn compare_resident(
                 .max(1 + u32::from(pair)),
         };
         let at = format!("turn {turn} at {pc:#x} budget {}", start.budget);
-        let stop = |reason: String| {
-            let mut found = TurnDifference::default();
-            found.machine.insert("stop".to_owned());
-            (format!("{at}: {reason}"), found)
-        };
         let shard = (program.shards.iter()).find(|shard| (shard.start..shard.end).contains(&pc));
-        let mut native = shard.map(|shard| start.native(shard));
-        let mut until = None;
-        if let (Some(shard), Some(left)) = (shard, &native) {
-            until = start.native_end(left, shard).map_err(&stop)?;
-        }
-        if until == Some(0) {
-            // The dynamic lane takes the entry, from the same state.
-            let left = native.take().unwrap();
-            let touched = compare_turn(&left, &start.after(catalog, 0), false);
-            if !touched.is_empty() {
-                let (machine, time) = (&touched.machine, &touched.time);
-                let report = format!("{at}: refused, but left machine {machine:?} time {time:?}");
-                return Err((report, touched));
-            }
-        }
-        let left = match native {
-            Some(native) => {
-                let dynamic = start.dynamic(catalog, until);
-                let first = (pc - program.code_va) as usize / 4;
-                let end = (first + native.retired as usize).min(program.code.len());
-                // Resident code leaves the I-cache model alone at CACHE (#1096).
-                let words = &program.code[first..end];
-                let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
-                let mut found = compare_turn(&native, &dynamic, cache_op);
-                let mut own = TurnDifference::default();
-                // A turn books its time at its end, which a panic never reaches. Where
-                // only the native lane panics, the other one may owe the time of what
-                // it retired.
-                let timed = match native.raw {
-                    Ok(_) => start.timed(&native),
-                    Err(_) => start.untouched(),
+        let native = match shard {
+            Some(shard) => {
+                let left = start.native(shard);
+                let logged = live.is_some().then(|| Machine {
+                    log: Some(left.accesses.clone()),
+                    ..machine.clone()
+                });
+                let start = Start {
+                    machine: logged.as_ref().unwrap_or(&machine),
+                    ..start
                 };
-                if !start.ends_in_chain(&native) {
-                    own.compare_time(&native, &timed);
-                }
-                for left in [&native, &dynamic] {
-                    if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
-                        if left.stall != 0 {
-                            own.time.insert("stall".to_owned());
-                        }
-                        // Blocks in front of a panic have fetched.
-                        if left.first_block.is_none() && left.machine.icache != start.machine.icache
-                        {
-                            own.time.insert("icache".to_owned());
-                        }
-                    }
-                    if (native.raw.is_err() || dynamic.raw.is_err()) && left.window == Some(true) {
-                        own.machine.insert("open window".to_owned());
-                    }
-                    if start.undeclared(left).is_some() {
-                        own.machine.insert("undeclared write".to_owned());
-                    }
-                    let mut faults = left.fault().into_iter();
-                    if faults.any(|fault| !enters_rightly(&left.machine.ctx, fault)) {
-                        own.machine.insert("exception entry".to_owned());
-                    }
-                }
-                if !own.is_empty() {
-                    let (machine, time) = (&own.machine, &own.time);
-                    let report = format!("{at}: by itself machine {machine:?} time {time:?}");
-                    return Err((report, own));
-                }
-                if !found.is_empty() {
-                    found.known = known(&start, catalog, &native, &dynamic, &found, until);
-                    let report = format!(
-                        "{at}\n  dynamic {}\n  native  {}\n  machine {:?} time {:?}",
-                        dynamic.brief(),
-                        native.brief(),
-                        found.machine,
-                        found.time
-                    );
-                    return Err((report, found));
-                }
-                if native.raw.is_ok() {
-                    seen.native += 1;
-                    seen.longer += u32::from(dynamic.blocks > 1);
-                    for word in first..end.min(seen.words.len()) {
-                        seen.words[word] = true;
-                    }
-                    let later = dynamic.first_block.map_or(end, |ran| first + ran as usize);
-                    for word in later..end.min(seen.later_block.len()) {
-                        let at = Some((word - first) as u32);
-                        seen.later_block[word] = seen.later_block[word].max(at);
-                    }
-                }
-                native
+                seen.accesses += left.accesses.len() as u32;
+                compare_native(&start, shard, left, &at, catalog, seen)?
             }
+            None => None,
+        };
+        let left = match native {
+            Some(native) => native,
+            // The dynamic lane takes the entry, from the same state.
             None => {
                 let dynamic = start.dynamic(catalog, None);
                 if let Some(byte) = start.undeclared(&dynamic) {
-                    return Err(stop(format!("undeclared write at {byte:#x}")));
+                    return Err(stop(&at, format!("undeclared write at {byte:#x}")));
                 }
                 dynamic
             }
@@ -1050,12 +1195,15 @@ fn compare_resident(
             if neither_lane_models(panic) {
                 break;
             }
-            return Err(stop(left.exit));
+            return Err(stop(&at, left.exit));
         }
         seen.turns += 1;
         turn += 1;
         done += left.retired;
-        machine = left.machine;
+        machine = Machine {
+            log: None,
+            ..left.machine
+        };
         if let Ok(BlockExit::Fault(fault)) = left.raw {
             fault.enter_exception(&mut machine.ctx);
         }
@@ -1134,8 +1282,9 @@ fn sort_out(
     }
 }
 
-/// The programs and scripts of `run_generated`.
-fn run_resident_generated(rounds: u64) {
+/// The programs and scripts of `run_generated`. `live` gives each turn what it
+/// would find in a running game, and the other lane only the log of its devices.
+fn run_resident_generated(rounds: u64, live: bool) {
     let mut differences = Differences::default();
     let mut known = std::collections::BTreeMap::new();
     let mut seen = Seen::default();
@@ -1143,7 +1292,8 @@ fn run_resident_generated(rounds: u64) {
         let mut catalog = cold_catalog();
         for round in 0..rounds {
             let mut rng = generated_rng(index, round);
-            let script = generated_script(program, &mut rng);
+            let mut script = generated_script(program, &mut rng);
+            script.live = live.then(|| u64::from(rng.next()) | 1);
             if rng.below(2) == 0 {
                 catalog = cold_catalog();
             }
@@ -1157,6 +1307,9 @@ fn run_resident_generated(rounds: u64) {
         "turns {} native {} longer {}",
         seen.turns, seen.native, seen.longer
     );
+    if live {
+        println!("accesses {}", seen.accesses);
+    }
     println!("known {known:?}");
     differences.finish();
 }
@@ -1209,6 +1362,7 @@ fn run_resident_cuts(registers: Registers, expected: &[Known], reaches: Reaches)
                     later: Vec::new(),
                     first_budget: None,
                     budgets: None,
+                    live: None,
                     status: program.status,
                     registers,
                     backed: STORAGE,
@@ -1238,8 +1392,9 @@ fn run_resident_cuts(registers: Registers, expected: &[Known], reaches: Reaches)
                     return Some(format!("{name} has no memory to compare"));
                 };
                 let changed = changed_bytes(before, after);
-                let changed: Vec<_> = changed.map(|byte| byte - (DATA_VA & 0x1fff_ffff)).collect();
-                (changed != bytes.clone().collect::<Vec<_>>())
+                let data = i64::from(DATA_VA & 0x1fff_ffff);
+                let changed: Vec<_> = changed.map(|byte| i64::from(byte) - data).collect();
+                (changed != bytes.clone().map(i64::from).collect::<Vec<_>>())
                     .then(|| format!("{name} changed bytes {changed:?}, not {bytes:?}"))
             }),
         };
