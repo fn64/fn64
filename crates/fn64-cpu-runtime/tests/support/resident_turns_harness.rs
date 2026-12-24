@@ -34,6 +34,8 @@ struct Left {
     retired: u32,
     stall: u32,
     blocks: u32,
+    /// What the first dynamic block retired, if others follow it.
+    first_block: Option<u32>,
     /// Or what the lane panicked with, which is where its machine stands.
     raw: Result<BlockExit, String>,
     exit: String,
@@ -183,6 +185,7 @@ impl Machine {
             retired,
             stall,
             blocks,
+            first_block: None,
             exit: (raw.as_ref()).map_or_else(|panic| format!("panic: {panic}"), left_through),
             next: raw.as_ref().ok().and_then(goes_on_at),
             raw,
@@ -276,6 +279,7 @@ impl Start<'_> {
         let limit = until.unwrap_or(self.budget);
         let passed = std::cell::Cell::new(0);
         let window = std::cell::Cell::new(false);
+        let first_block = std::cell::Cell::new(None);
         let mut left = self.machine.clone().lane(|ctx, mem| {
             let (mut pc, mut done, mut stall, mut blocks) = (self.pc, 0, 0, 0);
             loop {
@@ -315,8 +319,10 @@ impl Start<'_> {
                     return (run.exit, done, stall, blocks);
                 }
                 pc = self.pc + 4 * done;
+                first_block.set(first_block.get().or(Some(done)));
             }
         });
+        left.first_block = first_block.get();
         // Both are left over only if the last block panicked.
         left.stall -= passed.get();
         left.window = Some(window.get() || left.window == Some(true));
@@ -448,23 +454,12 @@ impl Start<'_> {
     /// program keeps native code by those declarations, and both lanes share the
     /// functions that make them.
     fn undeclared(&self, left: &Left) -> Option<u32> {
-        const CHUNK: usize = 256;
-        let pairs = (self.machine.storage.chunks(CHUNK)).zip(left.machine.storage.chunks(CHUNK));
-        let changed = pairs
-            .enumerate()
-            .filter(|(_, (before, after))| before != after);
-        changed
-            .flat_map(|(chunk, (before, after))| {
-                let bytes = (0..before.len()).filter(|&at| before[at] != after[at]);
-                // Each guest word is stored in the byte order of the host.
-                bytes.map(move |at| (chunk * CHUNK + at) as u32 ^ 3)
+        changed_bytes(&self.machine.storage, &left.machine.storage).find(|&byte| {
+            !left.writes.iter().any(|write| {
+                let (start, len) = write.range();
+                (start..start + len).contains(&byte)
             })
-            .find(|&byte| {
-                !left.writes.iter().any(|write| {
-                    let (start, len) = write.range();
-                    (start..start + len).contains(&byte)
-                })
-            })
+        })
     }
 
     /// The time of the instructions that `left` ran, booked at once from the cost
@@ -1002,6 +997,9 @@ struct Seen {
     /// Turns that the dynamic lane needed more than one block for.
     longer: u32,
     words: Vec<bool>,
+    /// For each word how far into its turn it retired at most, where the dynamic
+    /// lane ran it in a later block than the first.
+    later_block: Vec<Option<u32>>,
 }
 
 /// Run `script`, each native turn in both lanes from one state. The first turn
@@ -1038,7 +1036,9 @@ fn compare_resident(
             program,
             machine: &machine,
             pc,
-            budget: tight.unwrap_or(4096).min(limit).max(1 + u32::from(pair)),
+            budget: (tight.unwrap_or(4096).min(limit))
+                .min(script.first_budget.filter(|_| turn == 0).unwrap_or(limit))
+                .max(1 + u32::from(pair)),
         };
         let at = format!("turn {turn} at {pc:#x} budget {}", start.budget);
         let stop = |reason: String| {
@@ -1081,10 +1081,15 @@ fn compare_resident(
                 };
                 own.compare_time(&native, &timed);
                 for left in [&native, &dynamic] {
-                    if (left.raw.is_err() || (native.raw.is_err() && left.retired == 0))
-                        && left.stall != 0
-                    {
-                        own.time.insert("stall".to_owned());
+                    if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
+                        if left.stall != 0 {
+                            own.time.insert("stall".to_owned());
+                        }
+                        // Blocks in front of a panic have fetched.
+                        if left.first_block.is_none() && left.machine.icache != start.machine.icache
+                        {
+                            own.time.insert("icache".to_owned());
+                        }
                     }
                     if (native.raw.is_err() || dynamic.raw.is_err()) && left.window == Some(true) {
                         own.machine.insert("open window".to_owned());
@@ -1118,6 +1123,11 @@ fn compare_resident(
                     seen.longer += u32::from(dynamic.blocks > 1);
                     for word in first..end.min(seen.words.len()) {
                         seen.words[word] = true;
+                    }
+                    let later = dynamic.first_block.map_or(end, |ran| first + ran as usize);
+                    for word in later..end.min(seen.later_block.len()) {
+                        let at = Some((word - first) as u32);
+                        seen.later_block[word] = seen.later_block[word].max(at);
                     }
                 }
                 native
@@ -1245,17 +1255,45 @@ fn run_resident_generated(rounds: u64) {
     differences.finish();
 }
 
+/// The guest offsets of all bytes that differ, in ascending order.
+fn changed_bytes<'a>(before: &'a [u8], after: &'a [u8]) -> impl Iterator<Item = u32> + 'a {
+    const CHUNK: usize = 256;
+    let chunks = before.chunks(CHUNK).zip(after.chunks(CHUNK)).enumerate();
+    chunks
+        .filter(|(_, (before, after))| before != after)
+        .flat_map(|(chunk, (before, after))| {
+            // Each guest word is stored in the byte order of the host.
+            let differs = move |at: &usize| before.get(at ^ 3) != after.get(at ^ 3);
+            let bytes = (0..before.len()).filter(differs);
+            bytes.map(move |at| (chunk * CHUNK + at) as u32)
+        })
+}
+
+/// What every program of a sweep has to reach, for a test that names it.
+enum Reaches {
+    Anything,
+    /// This word retires natively in a turn from the start of the program, and the
+    /// dynamic lane runs it in a later block than the first.
+    InLaterBlock(&'static [usize]),
+    /// Two stores: name, words, and the bytes of data that it has to change.
+    Stores(&'static [[(&'static str, std::ops::Range<u32>, std::ops::Range<u32>); 2]]),
+}
+
 /// Sweeps the requested budget of every program from one to twice its length:
 /// `instructions` is the budget of the first turn, and what is left of it that of
 /// each later one. A pair cannot be cut inside, so a turn that starts with one
 /// gets at least two.
-/// Only `expected` may differ. `unusual` seeds the registers.
-fn run_resident_cuts(unusual: bool, expected: &[Known]) {
+/// Only `expected` may differ, and each program has to reach what `reaches` names.
+fn run_resident_cuts(registers: Registers, expected: &[Known], reaches: Reaches) {
     let mut differences = Differences::default();
     let mut known = std::collections::BTreeMap::new();
     let mut seen = Seen::default();
+    let mut reached = 0;
     for (index, program) in PROGRAMS.iter().enumerate() {
         let mut catalog = cold_catalog();
+        seen.later_block = vec![None; program.code.len()];
+        // The memory behind each number of instructions.
+        let mut memories = std::collections::BTreeMap::new();
         for instructions in 1..=2 * program.code.len() as u32 {
             for phase in 0..2 {
                 let script = Script {
@@ -1263,21 +1301,55 @@ fn run_resident_cuts(unusual: bool, expected: &[Known]) {
                     instructions,
                     patches: Vec::new(),
                     later: Vec::new(),
+                    first_budget: None,
                     budgets: None,
                     status: program.status,
-                    registers: unusual.then(|| 0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1) << 24),
+                    registers,
                     backed: STORAGE,
                 };
                 let result = compare_resident(program, &mut catalog, &script, phase, &mut seen);
+                if let (Reaches::Stores(_), Ok(machine)) = (&reaches, &result) {
+                    memories
+                        .entry(0)
+                        .or_insert_with(|| memory(program, &script));
+                    memories.insert(instructions, machine.storage.clone());
+                }
                 let label = || format!("{} cut at {instructions} phase {phase}", program.name);
                 sort_out(result, label, &mut differences, &mut known);
             }
+        }
+        let missed = match &reaches {
+            Reaches::Anything => None,
+            Reaches::InLaterBlock(words) => {
+                let word = words[index];
+                (seen.later_block[word] != Some(word as u32)).then(|| {
+                    format!("word {word} was not {word} instructions into a turn, in a later block")
+                })
+            }
+            Reaches::Stores(pairs) => pairs[index].iter().find_map(|(name, words, bytes)| {
+                let [before, after] = [words.start, words.end].map(|at| memories.get(&at));
+                let (Some(before), Some(after)) = (before, after) else {
+                    return Some(format!("{name} has no memory to compare"));
+                };
+                let changed = changed_bytes(before, after);
+                let changed: Vec<_> = changed.map(|byte| byte - (DATA_VA & 0x1fff_ffff)).collect();
+                (changed != bytes.clone().collect::<Vec<_>>())
+                    .then(|| format!("{name} changed bytes {changed:?}, not {bytes:?}"))
+            }),
+        };
+        if let Some(missed) = missed {
+            differences.0.push(format!("{}: {missed}", program.name));
+        } else {
+            reached += 1;
         }
     }
     println!(
         "turns {} native {} known {known:?}",
         seen.turns, seen.native
     );
+    if !matches!(reaches, Reaches::Anything) {
+        println!("reached {reached} of {}", PROGRAMS.len());
+    }
     if !known.keys().all(|cause| expected.contains(cause)) {
         differences
             .0

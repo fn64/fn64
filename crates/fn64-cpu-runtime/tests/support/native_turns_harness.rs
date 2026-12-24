@@ -44,6 +44,8 @@ struct Case {
     status: u32,
     /// `(turn, address, word)`: another writer, between two turns.
     later: &'static [(usize, u32, u32)],
+    /// The most that the first turn is offered. Resident turns only.
+    first_budget: Option<u32>,
     /// Bytes of RDRAM that exist.
     backed: usize,
 }
@@ -55,9 +57,10 @@ impl Case {
             instructions: self.instructions,
             patches: self.patches.to_vec(),
             later: self.later.to_vec(),
+            first_budget: self.first_budget,
             budgets: None,
             status: self.status,
-            registers: None,
+            registers: Registers::Plain,
             backed: self.backed,
         }
     }
@@ -132,6 +135,17 @@ impl Lanes {
     }
 }
 
+/// What the registers hold at the start.
+#[derive(Clone, Copy)]
+enum Registers {
+    Plain,
+    /// Unusual values, drawn from this seed.
+    Unusual(u64),
+    /// No byte of t0 to t7, or of eight neighbouring FPRs, occurs twice among them
+    /// or in the first words of data.
+    DistinctBytes,
+}
+
 /// Everything outside the machine that shapes one run.
 struct Script {
     entry: u32,
@@ -139,11 +153,12 @@ struct Script {
     patches: Vec<(u32, u32)>,
     /// `(turn, address, word)`: another writer, between two turns.
     later: Vec<(usize, u32, u32)>,
+    /// The most that the first turn is offered. Resident turns only.
+    first_budget: Option<u32>,
     /// Seeds the budget of each turn. `None` offers plenty.
     budgets: Option<u64>,
     status: u32,
-    /// Seeds unusual register values. `None` keeps the plain ones.
-    registers: Option<u64>,
+    registers: Registers,
     /// Bytes of RDRAM that exist.
     backed: usize,
 }
@@ -182,7 +197,17 @@ fn context(program: &Program, script: &Script) -> RecompContext {
     for reg in 1..32 {
         ctx.set_r(reg, u64::from(reg as u32 * 0x0101));
     }
-    let mut unusual = script.registers.map(Rng);
+    let distinct = matches!(script.registers, Registers::DistinctBytes);
+    let bytes_from = |first: u8| u64::from_be_bytes(std::array::from_fn(|at| first + at as u8));
+    let mut unusual = match script.registers {
+        Registers::Unusual(seed) => Some(Rng(seed)),
+        Registers::Plain | Registers::DistinctBytes => None,
+    };
+    if distinct {
+        for reg in 0..8 {
+            ctx.set_r(8 + reg, bytes_from(0x40 + 8 * reg as u8));
+        }
+    }
     if let Some(rng) = &mut unusual {
         for reg in 1..16 {
             ctx.set_r(reg, VALUES[rng.below(20) as usize]);
@@ -204,6 +229,9 @@ fn context(program: &Program, script: &Script) -> RecompContext {
         // A different float in each half of each physical register.
         let low = 0x3f80_0000 + ((reg as u64) << 20);
         *fgr = (low + 0x0008_0000) << 32 | low;
+        if distinct {
+            *fgr = bytes_from(0xC0 + 8 * (reg % 8) as u8);
+        }
     }
     if let Some(rng) = &mut unusual {
         for fgr in &mut snapshot.physical_fgrs {
@@ -759,9 +787,13 @@ fn generated_script(program: &Program, rng: &mut Rng) -> Script {
         instructions: 300,
         patches,
         later,
+        first_budget: None,
         budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
         status: status(rng, program.status),
-        registers: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+        registers: match rng.below(2) {
+            0 => Registers::Unusual(u64::from(rng.next()) | 1),
+            _ => Registers::Plain,
+        },
         backed: STORAGE,
     }
 }
@@ -811,6 +843,7 @@ fn form_script(program: &Program, index: usize, entry: usize, round: u64) -> Scr
         instructions: 6,
         patches: Vec::new(),
         later: Vec::new(),
+        first_budget: None,
         budgets: None,
         status: match round {
             0 => program.status,
@@ -818,7 +851,10 @@ fn form_script(program: &Program, index: usize, entry: usize, round: u64) -> Scr
             1..=4 => program.status ^ 1 << 26,
             _ => status(&mut rng, program.status),
         },
-        registers: (round > 0).then(|| u64::from(rng.next()) | 1),
+        registers: match round {
+            0 => Registers::Plain,
+            _ => Registers::Unusual(u64::from(rng.next()) | 1),
+        },
         backed: STORAGE,
     }
 }

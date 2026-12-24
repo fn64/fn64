@@ -321,7 +321,7 @@ fn scenarios() -> (Vec<Program>, String) {
         format!(
             "Case {{ program: {program}, name: {name:?}, entry: {entry:#X}, instructions: {instructions}, \
              patches: &{patches:?}, later: &{later:?}, status: {status:#X}, stall: {stall}, t1: {t1}, \
-             native_turns: {native_turns}, backed: STORAGE }}"
+             native_turns: {native_turns}, first_budget: None, backed: STORAGE }}"
         )
     };
     let case = |program, name, entry, instructions, patches: &[(u32, u32)], expected| {
@@ -675,6 +675,7 @@ struct ResidentCase {
     compiled: usize,
     patch: Option<(usize, u32)>,
     instructions: u32,
+    first_budget: Option<u32>,
     status: u32,
     t1: u32,
 }
@@ -693,6 +694,7 @@ const RESIDENT_CASES: [ResidentCase; 43] = {
             compiled: code.len(),
             patch: None,
             instructions: code.len() as u32,
+            first_budget: None,
             status: CU1,
             t1,
         }
@@ -927,13 +929,14 @@ const RESIDENT_CASES: [ResidentCase; 43] = {
                 OLD_T1,
             )
         },
-        // The budget ends between the two stores.
+        // The first turn ends between the two stores.
         ResidentCase {
-            instructions: 1,
+            first_budget: Some(1),
             ..case(
                 "a store that the next one overwrites",
-                &[0xAFA8_0000, 0xAFA9_0000, JR_RA, NOP], // sw t0 and t1, 0(sp)
-                OLD_T1,
+                // sw t0 and t2, 0(sp); lw t1, 0(sp)
+                &[0xAFA8_0000, 0xAFAA_0000, 0x8FA9_0000, JR_RA, NOP],
+                10 * 0x0101,
             )
         },
         case(
@@ -1011,8 +1014,8 @@ fn resident_scenarios(programs: &mut Vec<Program>, cases: String) -> String {
         write!(
             cases,
             "Case {{ program: {index}, name: {:?}, entry: 0x80002000, instructions: {}, patches: &{patches:?}, \
-             later: &[], status: {:#X}, stall: 0, t1: {}, native_turns: 0, backed: STORAGE }}, ",
-            case.name, case.instructions, case.status, case.t1
+             later: &[], status: {:#X}, stall: 0, t1: {}, native_turns: 0, first_budget: {:?}, backed: STORAGE }}, ",
+            case.name, case.instructions, case.status, case.t1, case.first_budget
         )
         .unwrap();
     }
@@ -1121,79 +1124,156 @@ fn put_in_place(code: &mut Vec<u32>, place: usize, word: u32) {
     code.push(word);
 }
 
-/// Every form of store, into the same two words of data.
-const STORES: [u32; 15] = [
-    0xAFA8_0000, // sw t0, 0(sp)
-    0xAFA9_0004, // sw t1, 4(sp)
-    0xA7AA_0000, // sh t2, 0(sp)
-    0xA7AB_0002, // sh t3, 2(sp)
-    0xA3A8_0001, // sb t0, 1(sp)
-    0xA3A9_0003, // sb t1, 3(sp)
-    0xABAA_0001, // swl t2, 1(sp)
-    0xBBAB_0002, // swr t3, 2(sp)
-    0xFFA8_0000, // sd t0, 0(sp)
-    0xB3A9_0003, // sdl t1, 3(sp)
-    0xB7AA_0004, // sdr t2, 4(sp)
-    0xE7A3_0000, // swc1 f3, 0(sp)
-    0xF7A4_0000, // sdc1 f4, 0(sp)
-    0xE3AB_0000, // sc t3, 0(sp)
-    0xF3A8_0000, // scd t0, 0(sp)
-];
+/// A form of store, and the bytes behind `sp` that it writes.
+struct Store {
+    name: &'static str,
+    word: u32,
+    bytes: std::ops::Range<u32>,
+}
 
-/// Two stores after an LL, each pair of `STORES` once as `index` grows, and a few
-/// more. The second often overwrites the first.
-fn storing(index: usize) -> Program {
+/// Every form of store, into the same two words of data.
+const STORES: [Store; 15] = {
+    const fn store(name: &'static str, word: u32, bytes: std::ops::Range<u32>) -> Store {
+        Store { name, word, bytes }
+    }
+    [
+        store("sw t0, 0(sp)", 0xAFA8_0000, 0..4),
+        store("sw t1, 4(sp)", 0xAFA9_0004, 4..8),
+        store("sh t2, 0(sp)", 0xA7AA_0000, 0..2),
+        store("sh t3, 2(sp)", 0xA7AB_0002, 2..4),
+        store("sb t0, 1(sp)", 0xA3A8_0001, 1..2),
+        store("sb t1, 3(sp)", 0xA3A9_0003, 3..4),
+        store("swl t2, 1(sp)", 0xABAA_0001, 1..4),
+        store("swr t3, 2(sp)", 0xBBAB_0002, 0..3),
+        store("sd t0, 0(sp)", 0xFFA8_0000, 0..8),
+        store("sdl t1, 3(sp)", 0xB3A9_0003, 3..8),
+        store("sdr t2, 4(sp)", 0xB7AA_0004, 0..5),
+        store("swc1 f3, 0(sp)", 0xE7A3_0000, 0..4),
+        store("sdc1 f4, 0(sp)", 0xF7A4_0000, 0..8),
+        store("sc t3, 0(sp)", 0xE3AB_0000, 0..4),
+        store("scd t0, 0(sp)", 0xF3A8_0000, 0..8),
+    ]
+};
+/// Turns t0 to t3 into t4 to t7, and f3 and f4 into f7 and f0.
+const OTHER_REGISTER: u32 = 4 << 16;
+
+/// The pair of `STORES` that `storing(index)` holds.
+fn stored_pair(index: usize) -> [&'static Store; 2] {
+    [&STORES[index % 15], &STORES[index / 15]]
+}
+
+/// Two stores, each pair of `STORES` once as `index` grows, and a few more. Returns
+/// the words of the two as well. With registers of distinct bytes each of the two
+/// changes every byte that it writes.
+fn storing(index: usize) -> (Program, [std::ops::Range<usize>; 2]) {
+    // Not in the slot of `bnel`, which would be skipped.
+    const PLACES: [usize; 5] = [0, 1, 2, 3, 5];
+    let (first, second) = (index % 15, index / 15);
     let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ (index as u64 + 1) << 24);
-    let mut code = vec![0xC3AC_0000]; // ll t4, 0(sp)
-    for op in [index % 15, index / 15 % 15] {
-        put_in_place(&mut code, rng.below(6) as usize, STORES[op]);
+    let mut code = Vec::new();
+    let mut words = [0..0, 0..0];
+    let chosen = [
+        (first, PLACES[(first + second) % 5], 0),
+        (second, PLACES[(first + 2 * second) % 5], OTHER_REGISTER),
+    ];
+    for (at, (op, place, register)) in chosen.into_iter().enumerate() {
+        let start = code.len();
+        code.extend(match STORES[op].word >> 26 {
+            0x38 => Some(0xC3A2_0000), // ll v0, 0(sp)
+            0x3C => Some(0xD3A2_0000), // lld v0, 0(sp)
+            _ => None,
+        });
+        put_in_place(&mut code, place, STORES[op].word ^ register);
+        words[at] = start..code.len();
     }
+    let extra = |rng: &mut Rng| STORES[rng.below(15) as usize].word;
     for _ in 0..2 {
-        put_in_place(&mut code, rng.below(6) as usize, rng.pick(&STORES));
+        put_in_place(&mut code, rng.below(6) as usize, extra(&mut rng));
     }
-    code.extend([JR_RA, rng.pick(&STORES), NOP]);
+    code.extend([JR_RA, extra(&mut rng), NOP]);
     let len = code.len();
-    Program::new(&format!("storing_{index}"), PLACES_VA, &code, 0..len)
+    let program = Program::new(&format!("storing_{index}"), PLACES_VA, &code, 0..len);
+    (program, words)
 }
 
 /// At the end of a turn only the last value of each byte is left to compare. So
 /// the budget ends behind each store once.
 #[test]
 fn stores_match_wherever_the_budget_ends() {
-    let programs: Vec<_> = (0..225).map(storing).collect();
+    let mut programs = Vec::new();
+    let (mut reaches, mut apart) = (String::new(), Vec::new());
+    for index in 0..225 {
+        let (program, words) = storing(index);
+        programs.push(program);
+        let pair = stored_pair(index);
+        let [first, second] = [0, 1].map(|at| (pair[at].name, &words[at], &pair[at].bytes));
+        write!(reaches, "[{first:?}, {second:?}], ").unwrap();
+        let [a, b] = pair.map(|store| &store.bytes);
+        if a.end.min(b.end) <= a.start.max(b.start) {
+            apart.push(format!("{} and {}", pair[0].name, pair[1].name));
+        }
+    }
     let stdout = harness(
         "fn64_resident_turns_storing",
         Form::Resident,
         &programs,
         7,
-        "    run_resident_cuts(true, &[]);",
+        &format!(
+            "    run_resident_cuts(Registers::DistinctBytes, &[], Reaches::Stores(&[{reaches}]));"
+        ),
     );
     print!("{stdout}");
+    println!(
+        "{} pairs overwrite, {} cannot: {}",
+        programs.len() - apart.len(),
+        apart.len(),
+        apart.join("; ")
+    );
 }
 
 /// A straight read of Count in a later dynamic block, one to nine instructions
 /// into the turn. The block in front of it ends in a write to Count or Compare.
-fn reading(index: usize) -> Program {
+/// Returns the word of the read as well.
+fn reading(index: usize) -> (Program, usize) {
     let (before, between) = (index % 6, index / 6 % 4);
     let end = [0x4088_4800, 0x4080_5800][index / 24]; // mtc0 t0, Count; mtc0 zero, Compare
     let mut code = vec![NOP; before];
     code.push(end);
     code.extend(vec![ADDIU_T1; between]);
+    let read = code.len();
     code.extend([MFC0_T2_COUNT, JR_RA, NOP]);
     let len = code.len();
-    Program::new(&format!("reading_{index}"), 0x8000_2000, &code, 0..len)
+    let program = Program::new(&format!("reading_{index}"), 0x8000_2000, &code, 0..len);
+    (program, read)
+}
+
+/// Each program fits into one shard. A shard that ends in front of the read would
+/// put it into the first block of the next turn.
+#[test]
+fn reads_of_count_match_in_a_later_block() {
+    let (programs, reads): (Vec<_>, Vec<_>) = (0..48).map(reading).unzip();
+    let stdout = harness(
+        "fn64_resident_turns_reading",
+        Form::Resident,
+        &programs,
+        16,
+        &format!(
+            "    run_resident_cuts(Registers::Plain, &[], Reaches::InLaterBlock(&{reads:?}));"
+        ),
+    );
+    print!("{stdout}");
 }
 
 /// Hand-written cases missed two wrong alarms here, and a wrong Count (#1122).
 #[test]
 fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
-    let programs: Vec<_> = (0..240).map(counting).chain((0..48).map(reading)).collect();
+    let programs: Vec<_> = (0..240).map(counting).collect();
     let stdout = harness(
         "fn64_resident_turns_counting",
         Form::Resident,
         &programs,
         7,
-        "    run_resident_cuts(false, &[Known::CountInDelaySlot]);",
+        "    run_resident_cuts(Registers::Plain, &[Known::CountInDelaySlot], Reaches::Anything);",
     );
     print!("{stdout}");
 }
