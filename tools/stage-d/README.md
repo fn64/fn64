@@ -29,6 +29,8 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
 - `src/field_scripts.rs` binds and plays a fixed input script, and
   `field_scripts.py` checks its table (see "Fixed input scripts").
 - `script_from_run.py` turns saved driven records into scripts and their table.
+- `recipe.py` plays a recipe from one look at the screen to the next, and
+  `recipe_lab.py` checks recipes and runs them (see "Recipes").
 - `src/live.rs` lets another process look at the picture and say what the pad
   does (see "A pad from another process").
 
@@ -379,6 +381,94 @@ Any other answer, none within 60 seconds, or a lost connection is a
 `harness_failure` with no trace. Every record of such a run has the schema
 `fn64.stage-d.recipe-run.v1`, also with `--diag-clock-shift`, so nothing scores
 it. `script_from_run.py` takes one that ran to its end without a clock shift.
+
+## Recipes (`recipe.py`, `recipe_lab.py`)
+
+A recipe says which screens of words a game shows and what to press on each. The
+lab reads the picture (`tools/corpus-reel/ocr.swift`, Apple's on-device text
+recognition), presses only on a screen the recipe names, and otherwise stops and
+says why. It never chooses a press: the recipe's author does. One program plays
+every recipe, and a recipe is one private TOML file per ROM:
+
+```toml
+schema = "fn64.stage-d.recipe.v1"
+rom = "<normalized ROM SHA-256>"
+
+[[step]]                     # in this order, each once
+name = "lamp"
+words = ["The lamp is out", "Go on without light"]
+not = ["Blue door"]          # words that rule the screen out
+press = "B"                  # or a list, e.g. ["DOWN", "A"]
+then = "doors"               # the next step's name, or "gone"
+within = 180                 # fields after the press for that
+wait = 3600                  # fields for this screen to appear
+tries = 1                    # up to 3, while the screen is still there
+
+[[step]]
+name = "doors"
+words = ["Pick a door", "Red door"]
+press = "A"
+then = "gone"
+within = 180
+wait = 3600
+
+[[whenever]]                 # may appear at any time
+name = "nap"
+words = ["The guard naps", "Wake him?"]
+press = "START"
+then = "gone"
+within = 180
+limit = 10                   # how often
+
+[last]
+policy = "explore-v3"        # the generic player goes on; or watch = true
+```
+
+Buttons are `A B Z START L R UP DOWN LEFT RIGHT C-UP C-DOWN C-LEFT C-RIGHT` and
+`STICK-UP` and so on. `moving`, `sound` and `reading` (`true` or `false`) can also
+be asked of a screen: whether the picture changed, sound was heard, or the game
+read the controller between the two looks.
+
+**A screen is recognised** when every phrase of `words` is on a line of its own,
+no `not` words are there, and a second look 30 fields later says the same. A
+phrase may differ from the line by about a fifth of its letters; spaces and
+punctuation do not count. While a step waits, there is a look every 60 fields.
+
+**The run stops**, with no further press, for one of these reasons:
+
+- `screen not seen`: the step's screen did not appear within `wait`.
+- `two screens match`: the author must tell them apart.
+- `press had no effect`: the screen was still there after the last try.
+- `unexpected screen`: it left, and the one named by `then` did not appear, or it
+  left before the last press of a list.
+- `screen kept returning`: a `whenever` screen came more often than its `limit`.
+- `dangerous words`: a word that begins with quit, erase, delete, overwrite,
+  format, restart or reset. A screen that is meant to show one lists it in
+  `allow`. After the last step this holds only for the `whenever` screens.
+- `reader failed`, or `another game`: the ROM is not the recipe's.
+
+After the last step the looks go on, once a second, so `looks.jsonl` holds the
+whole run. A recipe with only `last` presses nothing itself; use it to see a
+game's screens before writing one.
+
+A stop says something about the recipe, never about the game. `finished` means
+that every step was done, not that the game is being played: look at the
+pictures. `run ended first` means the run was too short.
+
+    python3 tools/stage-d/recipe_lab.py read --ocr OCR --out PRIVATE/rows.jsonl RUNS/<key>/driven/snap-01800.png ...
+    python3 tools/stage-d/recipe_lab.py check --recipe PRIVATE/game.toml --intended PRIVATE/labels.json PRIVATE/rows.jsonl
+    python3 tools/stage-d/recipe_lab.py run --recipe PRIVATE/game.toml --start PRIVATE/start.json --rom ROM \
+        --ocr OCR --out PRIVATE/run-1 --seconds 180
+
+`check` comes before any run. It lists where each screen was found, missed or
+found without being meant, and every picture of another game that it matches.
+Choose the phrases on one night's pictures and check them on another's.
+
+`run` holds one Studio `run` slot. It leaves `result.json` (the outcome, with the
+digests of the recipe and the reader and the macOS version), `looks.jsonl` (every
+look: the lines read, the screens they match, the reply), the pictures and the
+probe's record in `run/`. A macOS update can change the reading, so check again
+after one. Recipes, words and pictures of real games stay out of git.
 
 ## Paired replays (`paired.py`)
 
