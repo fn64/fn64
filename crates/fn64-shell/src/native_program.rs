@@ -1,7 +1,7 @@
 //! The native code this process was built with, if any.
 //!
 //! A game compiled by [`crate::aot_manager`] is this same shell plus one ROM's
-//! generated resident bank, installed here before `main` runs. The rest of the
+//! generated code, installed here before `main` runs. The rest of the
 //! shell is identical, so a native build handed another ROM still boots it
 //! through the dynamic runtime.
 
@@ -10,8 +10,27 @@ use std::sync::OnceLock;
 
 use fn64_session::GeneratedProgram;
 
+use crate::netplay::ExecutionLane;
+
+/// What the generator compiled. The rest of the game runs dynamically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeCode {
+    Resident,
+    ResidentAndOverlays,
+}
+
+impl NativeCode {
+    pub const fn lane(self) -> ExecutionLane {
+        match self {
+            Self::Resident => ExecutionLane::Native,
+            Self::ResidentAndOverlays => ExecutionLane::NativeOverlays,
+        }
+    }
+}
+
 struct NativeProgram {
     rom_digest: [u8; 32],
+    code: NativeCode,
     build: fn() -> GeneratedProgram,
 }
 
@@ -21,8 +40,13 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Names the ROM and defers building its program: the code bank is large and
 /// belongs to the emulation thread.
 #[allow(dead_code)] // Called by the generated driver through `play/Cargo.toml`.
-pub fn install(rom_digest: [u8; 32], build: fn() -> GeneratedProgram) {
-    if INSTALLED.set(NativeProgram { rom_digest, build }).is_err() {
+pub fn install(rom_digest: [u8; 32], code: NativeCode, build: fn() -> GeneratedProgram) {
+    let program = NativeProgram {
+        rom_digest,
+        code,
+        build,
+    };
+    if INSTALLED.set(program).is_err() {
         panic!("a process runs one native program");
     }
 }
@@ -39,10 +63,10 @@ pub fn covers(rom_sha256: &str) -> bool {
 }
 
 /// The program to boot this ROM with; `None` boots it dynamically.
-pub fn take_for(rom_sha256: &str) -> Option<GeneratedProgram> {
+pub fn take_for(rom_sha256: &str) -> Option<(NativeCode, GeneratedProgram)> {
     let native = INSTALLED.get().filter(|_| covers(rom_sha256))?;
     RUNNING.store(true, Ordering::Relaxed);
-    Some((native.build)())
+    Some((native.code, (native.build)()))
 }
 
 /// Whether the booted game runs its native code.

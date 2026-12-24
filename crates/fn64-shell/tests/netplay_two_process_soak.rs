@@ -56,6 +56,8 @@ enum Scenario {
     Match,
     ZeroDelay,
     HandshakeMismatch,
+    /// The guest's native build has overlays, the host's does not.
+    OtherNativeCode,
     Desync,
 }
 
@@ -65,6 +67,7 @@ impl Scenario {
             Self::Match => "match",
             Self::ZeroDelay => "zero-delay",
             Self::HandshakeMismatch => "mismatch",
+            Self::OtherNativeCode => "other-native-code",
             Self::Desync => "desync",
         }
     }
@@ -90,6 +93,7 @@ impl Scenario {
             "match" => Self::Match,
             "zero-delay" => Self::ZeroDelay,
             "mismatch" => Self::HandshakeMismatch,
+            "other-native-code" => Self::OtherNativeCode,
             "desync" => Self::Desync,
             _ => panic!("unknown soak scenario {raw}"),
         }
@@ -304,7 +308,11 @@ fn netplay_soak_child_worker() {
         ),
         ports: config.ports(),
         controller_pak: false,
-        lane: netplay::ExecutionLane::Dynamic,
+        lane: match (scenario, guest) {
+            (Scenario::OtherNativeCode, false) => netplay::ExecutionLane::Native,
+            (Scenario::OtherNativeCode, true) => netplay::ExecutionLane::NativeOverlays,
+            _ => netplay::ExecutionLane::Dynamic,
+        },
         renderer: "none",
         boot_policy: &[],
     };
@@ -473,10 +481,12 @@ fn two_process_zero_delay_with_a_peer_that_owns_no_ports() {
 
 #[test]
 fn two_process_loopback_handshake_mismatch_fails_loudly() {
-    for (status, log) in run_pair(Scenario::HandshakeMismatch) {
-        assert_eq!(status.code(), Some(1), "{log}");
-        assert!(log.contains("HandshakeRejected SimulationPolicy"), "{log}");
-        assert!(log.contains("COMMITTED 0"), "{log}");
+    for scenario in [Scenario::HandshakeMismatch, Scenario::OtherNativeCode] {
+        for (status, log) in run_pair(scenario) {
+            assert_eq!(status.code(), Some(1), "{log}");
+            assert!(log.contains("HandshakeRejected SimulationPolicy"), "{log}");
+            assert!(log.contains("COMMITTED 0"), "{log}");
+        }
     }
 }
 

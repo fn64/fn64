@@ -383,7 +383,10 @@ pub enum ExecutionLane {
     LinkedC,
     LinkedRust,
     Dynamic,
+    /// Compiled resident code; overlays run dynamically.
     Native,
+    /// Compiled resident code and overlays.
+    NativeOverlays,
 }
 
 impl ExecutionLane {
@@ -394,7 +397,9 @@ impl ExecutionLane {
         use fn64_boot_harness::field_replay::ReplayClock;
         match self {
             Self::LinkedC => ReplayClock::LinkedC,
-            Self::LinkedRust | Self::Dynamic | Self::Native => ReplayClock::Rust(revision),
+            Self::LinkedRust | Self::Dynamic | Self::Native | Self::NativeOverlays => {
+                ReplayClock::Rust(revision)
+            }
         }
     }
 
@@ -404,6 +409,7 @@ impl ExecutionLane {
             Self::LinkedRust => "linked-rs",
             Self::Dynamic => "dynamic",
             Self::Native => "native",
+            Self::NativeOverlays => "native-overlays",
         }
     }
 }
@@ -1221,6 +1227,7 @@ mod tests {
         for lane in [
             ExecutionLane::Dynamic,
             ExecutionLane::Native,
+            ExecutionLane::NativeOverlays,
             ExecutionLane::LinkedRust,
         ] {
             let other = SimulationSettings { lane, ..settings };
@@ -1275,6 +1282,12 @@ mod tests {
             },
         ] {
             assert_ne!(base().digest(), distinct.digest());
+        }
+        use ExecutionLane::{Dynamic, LinkedC, LinkedRust, Native, NativeOverlays};
+        let lanes = [LinkedC, LinkedRust, Dynamic, Native, NativeOverlays];
+        let digests = lanes.map(|lane| SimulationSettings { lane, ..base() }.digest());
+        for (at, digest) in digests.iter().enumerate() {
+            assert!(!digests[..at].contains(digest), "{:?}", lanes[at]);
         }
     }
 

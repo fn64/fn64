@@ -545,9 +545,14 @@ fn main() {{
     {report}
 }}"#
         ),
-        Host::Shell => writeln!(
-            source,
-            r#"
+        Host::Shell => {
+            let code = match args.overlays {
+                OverlayPolicy::Refuse | OverlayPolicy::Dynamic => "Resident",
+                OverlayPolicy::Native => "ResidentAndOverlays",
+            };
+            writeln!(
+                source,
+                r#"
 const _: () = assert!(matches!(fn64_shell_play::ENGINE_REVISION, b"{revision}"), "generator and shell revisions differ");
 
 fn program() -> fn64_shell_play::GeneratedProgram {{
@@ -561,9 +566,10 @@ fn program() -> fn64_shell_play::GeneratedProgram {{
 }}
 
 fn main() {{
-    fn64_shell_play::run_native({rom_digest:?}, program);
+    fn64_shell_play::run_native({rom_digest:?}, fn64_shell_play::NativeCode::{code}, program);
 }}"#
-        ),
+            )
+        }
     }
     .expect("writing field probe entry");
     source
@@ -790,6 +796,38 @@ mod tests {
             read["overlays"]["called"],
             json!({"functions": 2, "words": 6, "refused": 0, "over_limit": 1})
         );
+    }
+
+    /// Online play refuses a player whose build compiled something else.
+    #[test]
+    fn a_shell_driver_says_what_was_compiled() {
+        use clap::Parser;
+        let bank = MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: Vec::new(),
+        };
+        let plan = OverlayPlan::resident_only(&bank);
+        for (policy, code) in [
+            ("refuse", "Resident"),
+            ("dynamic", "Resident"),
+            ("native", "ResidentAndOverlays"),
+        ] {
+            let args = Args::parse_from([
+                "build-aot-probe",
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--host=shell",
+                "--overlays",
+                policy,
+            ]);
+            let banks = std::slice::from_ref(&bank);
+            let driver =
+                render_field_driver(&[], &[], banks, &plan, [7; 32], &args, "0123abcd", "false");
+            let call = format!(", fn64_shell_play::NativeCode::{code}, program);");
+            assert!(driver.contains(&call), "{policy}: {driver}");
+        }
     }
 
     /// fn64-shell's `the_builders_own_report_is_understood` reads the same

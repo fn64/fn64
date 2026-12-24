@@ -359,12 +359,16 @@ pub const ENGINE_REVISION: &[u8] = match option_env!("FN64_AOT_CACHE_REVISION") 
 #[allow(unused_imports)] // For the generated driver; see `play/Cargo.toml`.
 pub use fn64_session::GeneratedProgram;
 
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+#[allow(unused_imports)] // For the generated driver too.
+pub use native_program::NativeCode;
+
 /// Entry point of a natively compiled game: this shell, plus `program` for the
 /// ROM with SHA-256 `rom_digest`.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 #[allow(dead_code)]
-pub fn run_native(rom_digest: [u8; 32], program: fn() -> GeneratedProgram) {
-    native_program::install(rom_digest, program);
+pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> GeneratedProgram) {
+    native_program::install(rom_digest, code, program);
     run_unlinked();
 }
 
@@ -2163,18 +2167,22 @@ mod game {
                 .then(|| crate::native_program::take_for(identity.id()))
                 .flatten();
             #[cfg(not(fn64_game_linked))]
-            if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
+            if let (Some(_), Some((_, program))) = (&knobs.netplay, &generated) {
                 netplay_boot_policy.extend(program.artifact.bytes());
             }
             #[cfg(not(fn64_game_linked))]
-            let runs_native_code = generated.is_some();
+            let (native_code, generated) = generated.unzip();
+            #[cfg(not(fn64_game_linked))]
+            let runs_native_code = native_code.is_some();
             #[cfg(not(fn64_game_linked))]
             println!(
                 "[fn64-shell] engine: {}",
-                if runs_native_code {
-                    "native (compiled resident code and available native overlays, with dynamic fallback)"
-                } else {
-                    "dynamic"
+                match native_code {
+                    Some(crate::NativeCode::ResidentAndOverlays) =>
+                        "native (compiled resident code and available native overlays, with dynamic fallback)",
+                    Some(crate::NativeCode::Resident) =>
+                        "native (compiled resident code, with dynamic fallback)",
+                    None => "dynamic",
                 }
             );
             #[cfg(not(fn64_game_linked))]
@@ -2216,11 +2224,7 @@ mod game {
                 crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
             };
             #[cfg(not(fn64_game_linked))]
-            let lane = if runs_native_code {
-                ExecutionLane::Native
-            } else {
-                ExecutionLane::Dynamic
-            };
+            let lane = native_code.map_or(ExecutionLane::Dynamic, crate::NativeCode::lane);
             let simulation_digest = |ports| {
                 let renderer = if active_renderer == "wgpu" {
                     format!("{active_renderer}:{:?}", knobs.render.wgpu)
