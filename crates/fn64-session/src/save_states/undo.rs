@@ -593,16 +593,14 @@ impl UndoRing {
                 })
                 .and_then(|()| settle_for(&target).map_err(UndoLoadError::Restore));
             let attempt = ready.and_then(|()| {
-                for (old, new) in self.renumber_if_needed() {
-                    if (old.kind, old.seq) == (source, seq) {
-                        seq = new.seq;
-                        break;
-                    }
+                // Entries keep their order but not always their number, and one
+                // that went bad leaves the stack.
+                let dropped = self.renumber_if_needed();
+                let gone_below = |at: &&(StackKind, usize)| at.0 == source && at.1 < idx;
+                older = idx - dropped.iter().filter(gone_below).count();
+                if !dropped.contains(&(source, idx)) {
+                    seq = self.stack(source)[older].entry.seq;
                 }
-                // Renumbering also drops entries that went bad.
-                older = self
-                    .stack(source)
-                    .partition_point(|held| held.entry.seq < seq);
                 self.run_restore_transaction(
                     target,
                     dest,
@@ -764,11 +762,12 @@ impl UndoRing {
     /// If an entry's number leaves no room above it, give every entry the
     /// lowest free number that keeps the order. A stop part way loses no entry,
     /// but some then have both their old and new number, so the next run offers
-    /// those steps twice. Returns the moves that lasted.
-    fn renumber_if_needed(&mut self) -> Vec<(SeenFile, SeenFile)> {
+    /// those steps twice. Returns where the entries it dropped as unusable stood.
+    fn renumber_if_needed(&mut self) -> Vec<(StackKind, usize)> {
         if self.next_seq <= RENUMBER_ABOVE {
             return Vec::new();
         }
+        let mut dropped = Vec::new();
         let mut all: Vec<SeenFile> = Vec::new();
         for kind in [StackKind::Undo, StackKind::Redo] {
             for idx in (0..self.stack(kind).len()).rev() {
@@ -781,6 +780,7 @@ impl UndoRing {
                     });
                 } else {
                     self.stack_mut(kind).remove(idx);
+                    dropped.push((kind, idx));
                 }
             }
         }
@@ -800,13 +800,11 @@ impl UndoRing {
                 free = old.seq + 1;
             }
         }
-        let undone = self.finish_moves(moves.clone());
-        for (old, new) in &undone {
-            self.renumber(new, old);
+        for (old, new) in self.finish_moves(moves) {
+            self.renumber(&new, &old);
         }
         self.next_seq = self.highest_seq() + 1;
-        moves.retain(|moved| !undone.contains(moved));
-        moves
+        dropped
     }
 
     fn renumber(&mut self, from: &SeenFile, to: &SeenFile) {

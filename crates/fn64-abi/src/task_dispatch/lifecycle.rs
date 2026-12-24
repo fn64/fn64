@@ -226,6 +226,9 @@ pub(crate) struct ThreadedRenderBackend {
     /// Captured once at registration. Delivery selection made later lives in
     /// the presenter's shared committed state, so it needs no refresh.
     concurrent_vi_presenter: Option<std::sync::Arc<dyn fn64_render::ConcurrentViPresenter>>,
+    /// Captured once at registration, for a load that comes while it draws.
+    #[cfg(feature = "recomp-rs")]
+    state_format: Option<u32>,
 }
 
 impl ThreadedRenderBackend {
@@ -234,6 +237,8 @@ impl ThreadedRenderBackend {
             .deferred_non_rdp_write16_disposition()
             .expect("a threaded renderer must declare deferred non-RDP write behavior");
         let concurrent_vi_presenter = backend.concurrent_vi_presenter();
+        #[cfg(feature = "recomp-rs")]
+        let state_format = backend.renderer_state_format();
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
         let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
         let completion_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -340,6 +345,8 @@ impl ThreadedRenderBackend {
             deferred_non_rdp_writes: Vec::new(),
             deferred_write_disposition,
             concurrent_vi_presenter,
+            #[cfg(feature = "recomp-rs")]
+            state_format,
         }
     }
 
@@ -578,6 +585,16 @@ pub(crate) enum RegisteredRenderBackend {
 }
 
 impl RegisteredRenderBackend {
+    /// See [`fn64_render::RawDpcBackend::renderer_state_format`]. Answers while
+    /// the worker owns the backend too.
+    #[cfg(feature = "recomp-rs")]
+    pub(crate) fn state_format(&self) -> Option<u32> {
+        match self {
+            Self::Local(backend) => backend.renderer_state_format(),
+            Self::Threaded(backend) => backend.state_format,
+        }
+    }
+
     pub(crate) fn backend_mut(&mut self, operation: &'static str) -> &mut dyn FullBackend {
         match self {
             Self::Local(backend) => backend.as_mut(),
@@ -3929,6 +3946,10 @@ mod threaded_render_backend_tests {
     }
 
     impl RawDpcBackend for DeferredWriteBackend {
+        fn renderer_state_format(&self) -> Option<u32> {
+            Some(0x1087)
+        }
+
         fn execute_raw_dpc_task_batch(
             &mut self,
             bounds: Vec<fn64_render::BoundSubmittedRawDpc>,
@@ -3970,6 +3991,8 @@ mod threaded_render_backend_tests {
         );
         assert_eq!(events.lock().unwrap().len(), 1);
         assert!(registered.poll_raw_dpc_task_batch(false).is_none());
+        #[cfg(feature = "recomp-rs")]
+        assert_eq!(registered.state_format(), Some(0x1087));
 
         release.wait();
         let execution = registered

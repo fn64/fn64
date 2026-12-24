@@ -20,4 +20,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 fn64-diag = { path = "../fn64-diag" }
+fn64-render-reference = { path = "../fn64-render-reference" }
 tempfile = "3"

@@ -1718,10 +1718,11 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   digests recorded on the block clock keep their value.
 - **A state that can never fit is refused first.** `LoadableState::check` reads
   the clock, cache size, CPU registers and clock, RDRAM size, accessories, save
-  chip and whether there is a renderer. Load, Undo and Redo ask it before the
-  guest runs on, a hook runs or a history entry gets another number, and again
-  once the session has settled. The renderer checks its own part only when the
-  state is applied, because it may still be drawing.
+  chip and the format of the renderer's part (`renderer_state_format`; the
+  reference renderer has none and takes no state). Load, Undo and Redo ask it
+  before the guest runs on, a hook runs or a history entry gets another number,
+  and again once the session has settled. The renderer reads the contents of its
+  part only when the state is applied, because it may still be drawing.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on

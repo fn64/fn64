@@ -384,6 +384,14 @@ pub trait RawDpcBackend {
         Ok(GpuRangeSyncOutcome::AlreadyCoherent)
     }
 
+    /// The format of the state this renderer saves and loads, or `None` if it
+    /// does neither. Fixed for the renderer's lifetime. An encoded state starts
+    /// with it as four little-endian bytes, so a load can be refused without
+    /// asking a renderer that is still drawing.
+    fn renderer_state_format(&self) -> Option<u32> {
+        None
+    }
+
     /// Write every GPU-resident target back to `rdram` and encode the renderer
     /// state RDRAM cannot express, for a save state.
     fn save_renderer_state(&mut self, rdram: &mut [u8]) -> Result<Vec<u8>, RenderError> {

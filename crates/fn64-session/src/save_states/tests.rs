@@ -56,6 +56,19 @@ fn boot() {
 }
 
 fn boot_cartridge(prepared: crate::PreparedRom) {
+    boot_cartridge_with(prepared, |config| {
+        let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new().expect("GPU adapter");
+        backend.enable_presented_post_vi_field_delivery().expect("post-VI delivery");
+        backend.create(config).expect("create renderer");
+        fn64_abi::set_threaded_render_backend(Box::new(backend), GUEST_RDRAM_LEN);
+        fn64_abi::set_raw_dpc_session(session);
+    });
+}
+
+fn boot_cartridge_with(
+    prepared: crate::PreparedRom,
+    set_renderer: impl FnOnce(&fn64_render::RenderConfig),
+) {
     let tv_type = prepared.tv_type();
     let save_type = prepared.inferred_save_type();
     let installed = prepared.install();
@@ -64,13 +77,7 @@ fn boot_cartridge(prepared: crate::PreparedRom) {
     fn64_abi::set_audio_backend(Box::new(OrderedAudio::default()), GUEST_RDRAM_LEN);
     fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)));
     installed.bind_flash_handle();
-    let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new().expect("GPU adapter");
-    backend.enable_presented_post_vi_field_delivery().expect("post-VI delivery");
-    backend
-        .create(&fn64_render::RenderConfig::for_tv(320, 240, tv_type))
-        .expect("create renderer");
-    fn64_abi::set_threaded_render_backend(Box::new(backend), GUEST_RDRAM_LEN);
-    fn64_abi::set_raw_dpc_session(session);
+    set_renderer(&fn64_render::RenderConfig::for_tv(320, 240, tv_type));
     installed.start(StartOptions::default()).expect("start");
 }
 
@@ -478,66 +485,110 @@ fn states_that_cannot_fit() -> [(Vec<u8>, &'static str); 3] {
 
 /// Settling would commit the pending save, and making room for a new entry
 /// would rename the old ones, so the refusal has to come before both.
+fn assert_refused_without_a_trace(
+    route: &str,
+    (state, reason): (&[u8], &str),
+    save: &Path,
+    dir: &Path,
+) {
+    let names = UndoRing::new(dir.to_path_buf(), ROM);
+    let file = encode_file_with_meta(ROM, &SlotMeta::default(), state);
+    let highest = u64::MAX / 2;
+    for path in [names.path_for(highest), names.redo_path_for(highest - 1)] {
+        write_atomically(&path, &file).expect("write entry");
+    }
+    let everything = || {
+        let history: std::collections::BTreeMap<_, _> = std::fs::read_dir(dir)
+            .expect("history")
+            .map(|entry| entry.expect("entry").path())
+            .map(|path| (path.clone(), std::fs::read(path).expect("read")))
+            .collect();
+        (
+            fn64_abi::sim_time(),
+            std::fs::read(save).expect("save file"),
+            history,
+        )
+    };
+    let mut ring = UndoRing::open(dir.to_path_buf(), ROM);
+    assert_eq!((ring.len(), ring.redo_len()), (1, 1));
+    let before = everything();
+    let mut hooks = 0;
+    let hook = |_: &LoadableState| {
+        hooks += 1;
+        Ok::<(), io::Error>(())
+    };
+    let meta = SlotMeta::default();
+    let refused = match route {
+        "load" => {
+            let state = LoadableState::decode(state).expect("decode");
+            ring.load_with_undo(state, meta, hook).map(drop)
+        }
+        "undo" => ring.undo_load(meta, hook).map(drop),
+        _ => ring.redo_load(meta, hook).map(drop),
+    }
+    .expect_err("nothing may load")
+    .to_string();
+    let after = everything();
+    assert_eq!(after.0, before.0, "{route}: the guest ran");
+    assert!(after.1 == before.1, "{route}: the save file changed");
+    assert!(after.2.keys().eq(before.2.keys()), "{route}: {:?}", after.2.keys());
+    assert!(after.2 == before.2, "{route}: the history changed");
+    assert_eq!(hooks, 0, "{route}");
+    assert!(refused.contains(reason), "{route}: {refused}");
+    assert!(load_blocker().is_some(), "the chip is still at it");
+}
+
+/// Give the session a save file on disk, and return its path.
+fn save_to_disk(root: &tempfile::TempDir) -> PathBuf {
+    let path = root.path().join("game.sav");
+    fn64_abi::set_save(Box::new(
+        fn64_runtime::FileSaveStorage::open_for_device(&path, fn64_runtime::SaveType::Eeprom4k)
+            .expect("save file"),
+    ));
+    path
+}
+
 fn a_state_that_cannot_fit_changes_nothing(route: &'static str) {
     on_session_thread(move || {
         let root = tempfile::tempdir().expect("temp dir");
-        let save = root.path().join("game.sav");
         boot_to_save_point();
-        fn64_abi::set_save(Box::new(
-            fn64_runtime::FileSaveStorage::open_for_device(&save, fn64_runtime::SaveType::Eeprom4k)
-                .expect("save file"),
-        ));
+        let save = save_to_disk(&root);
         let states = states_that_cannot_fit();
         write_eeprom_block(*b"progress");
         for (case, (state, reason)) in states.iter().enumerate() {
             let dir = root.path().join(format!("history-{case}"));
-            let names = UndoRing::new(dir.clone(), ROM);
-            let file = encode_file_with_meta(ROM, &SlotMeta::default(), state);
-            let highest = u64::MAX / 2;
-            for path in [names.path_for(highest), names.redo_path_for(highest - 1)] {
-                write_atomically(&path, &file).expect("write entry");
-            }
-            let everything = || {
-                let history: std::collections::BTreeMap<_, _> = std::fs::read_dir(&dir)
-                    .expect("history")
-                    .map(|entry| entry.expect("entry").path())
-                    .map(|path| (path.clone(), std::fs::read(path).expect("read")))
-                    .collect();
-                (
-                    fn64_abi::sim_time(),
-                    std::fs::read(&save).expect("save file"),
-                    history,
-                )
-            };
-            let mut ring = UndoRing::open(dir.clone(), ROM);
-            assert_eq!((ring.len(), ring.redo_len()), (1, 1));
-            let before = everything();
-            let mut hooks = 0;
-            let hook = |_: &LoadableState| {
-                hooks += 1;
-                Ok::<(), io::Error>(())
-            };
-            let meta = SlotMeta::default();
-            let refused = match route {
-                "load" => {
-                    let state = LoadableState::decode(state).expect("decode");
-                    ring.load_with_undo(state, meta, hook).map(drop)
-                }
-                "undo" => ring.undo_load(meta, hook).map(drop),
-                _ => ring.redo_load(meta, hook).map(drop),
-            }
-            .expect_err("nothing may load")
-            .to_string();
-            let after = everything();
-            assert_eq!(after.0, before.0, "{route}: the guest ran");
-            assert!(after.1 == before.1, "{route}: the save file changed");
-            assert!(after.2.keys().eq(before.2.keys()), "{route}: {:?}", after.2.keys());
-            assert!(after.2 == before.2, "{route}: the history changed");
-            assert_eq!(hooks, 0, "{route}");
-            assert!(refused.contains(reason), "{route}: {refused}");
-            assert!(load_blocker().is_some(), "the chip is still at it");
+            assert_refused_without_a_trace(route, (state, reason), &save, &dir);
         }
     });
+}
+
+/// The reference renderer can neither save nor load its state, and the shell
+/// can fall back to it. An intact save made with the GPU renderer must not get
+/// further there than a damaged one.
+#[test]
+fn a_gpu_renderers_state_is_refused_on_the_reference_renderer() {
+    let state = on_session_thread(|| {
+        boot_with_eeprom();
+        capture_session().expect("capture")
+    });
+    for route in ["load", "undo", "redo"] {
+        let state = state.clone();
+        on_session_thread(move || {
+            let root = tempfile::tempdir().expect("temp dir");
+            boot_cartridge_with(synthetic_kernel(), |config| {
+                let mut backend = fn64_render_reference::ReferenceBackend::new()
+                    .with_f3dex2()
+                    .with_clear_color([0, 0, 0, 255]);
+                backend.create(config).expect("create renderer");
+                fn64_abi::set_render_backend(Box::new(backend), GUEST_RDRAM_LEN);
+            });
+            (0..FIELDS_BEFORE_SAVE).for_each(|_| run_field());
+            let save = save_to_disk(&root);
+            write_eeprom_block(*b"progress");
+            let dir = root.path().join("undo");
+            assert_refused_without_a_trace(route, (&state, "renderer"), &save, &dir);
+        });
+    }
 }
 
 #[test]
@@ -1908,6 +1959,47 @@ fn a_file_replaced_during_renumbering_costs_neither_the_state_nor_the_new_file()
             for ring in [ring, UndoRing::open(dir, ROM)] {
                 assert!(offered_saves(&ring)[0].contains(&[1; 8]));
             }
+        }
+    });
+}
+
+/// When only some entries could get a new number, their numbers no longer say
+/// which one is older. The older one stays on offer after the step.
+#[test]
+fn a_step_after_a_renumbering_that_half_failed_hides_no_entry() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let [first, second] = [1, 2].map(|n| next_state_with_save([n; 8]));
+        run_field();
+        let file = |state: &[u8]| encode_file_with_meta(ROM, &SlotMeta::default(), state);
+        for redo in [false, true] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let dir = root.path().join("undo");
+            let names = UndoRing::new(dir.clone(), ROM);
+            let path = |seq| match redo {
+                true => names.redo_path_for(seq),
+                false => names.path_for(seq),
+            };
+            write_atomically(&path(5), &file(&first)).expect("older entry");
+            write_atomically(&path(u64::MAX / 2), &file(&second)).expect("newer entry");
+            let mut ring = UndoRing::open(dir.clone(), ROM);
+            replace_before_removal(path(1), b"not a state".to_vec());
+            let ok = |_: &LoadableState| Ok::<(), io::Error>(());
+            let done = match redo {
+                true => ring.redo_load(SlotMeta::default(), ok),
+                false => ring.undo_load(SlotMeta::default(), ok),
+            };
+            assert_eq!(done.expect("step").not_persisted, None);
+            assert_removal_was_reached();
+            assert!(capture_session().expect("capture") == second);
+            for ring in [ring, UndoRing::open(dir, ROM)] {
+                assert_eq!(
+                    offered_saves(&ring)[usize::from(redo)],
+                    [[1; 8]],
+                    "redo {redo}"
+                );
+            }
+            assert_eq!(std::fs::read(path(1)).expect("foreign file"), b"not a state");
         }
     });
 }

@@ -1382,6 +1382,7 @@ dependencies = [
  "fn64-diag",
  "fn64-discover-core",
  "fn64-render",
+ "fn64-render-reference",
  "fn64-render-wgpu",
  "fn64-runtime",
  "sha2",

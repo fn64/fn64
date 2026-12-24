@@ -603,7 +603,8 @@ fn read_session() -> Result<SessionState, SaveStateError> {
 }
 
 /// Whether `state` can belong to this session. Reads only. The renderer may
-/// still be at work, so what it says of its own part waits for [`apply`].
+/// still be at work, so this compares the format of its part and leaves the
+/// contents to [`apply`].
 fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
     let SessionState { runner, executor, fabric, renderer, rdram, .. } = state;
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
@@ -628,10 +629,13 @@ fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
     if !with_host(|live| live.device_fabric.accepts_cartridge_save(&fabric.cartridge)) {
         return refuse("the cartridge save type differs");
     }
-    if task_dispatch::RENDER_BACKEND.with_borrow(Option::is_some) != renderer.is_some() {
-        return refuse("the renderer differs");
+    let live = task_dispatch::RENDER_BACKEND
+        .with_borrow(|backend| backend.as_ref().map(|backend| backend.state_format()));
+    match (live, renderer) {
+        (None, None) => Ok(()),
+        (Some(Some(format)), Some(state)) if state.0.starts_with(&format.to_le_bytes()) => Ok(()),
+        _ => refuse("the renderer differs"),
     }
-    Ok(())
 }
 
 /// Every check that can fail runs before the first owner changes.

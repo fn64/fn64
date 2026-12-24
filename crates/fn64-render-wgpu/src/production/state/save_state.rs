@@ -10,7 +10,7 @@ use crate::targets::SavedRdpMemory;
 use crate::tmem::SavedPhysicalTmem;
 use fn64_runtime::state_codec::{decode_state, encode_state};
 
-const FORMAT: u32 = 1;
+pub(super) const FORMAT: u32 = 1;
 
 struct SavedRenderer {
     format: u32,
