@@ -82,6 +82,20 @@ enum Wake {
     },
 }
 
+const LEAVE_THE_ROOM: &str = "Leave the room to play on your own.";
+
+/// What a solo game that passed its check does now, or why it does not start.
+///
+/// The interleaving closed here: the player starts a game, joins a room while
+/// a large ROM is still being checked, and the check ends during the match.
+/// Booting would drop the room and stop its game.
+fn vetted(rom: PathBuf, in_room: bool) -> Result<Outcome, &'static str> {
+    if in_room {
+        return Err(LEAVE_THE_ROOM);
+    }
+    Ok(Outcome::Boot(rom))
+}
+
 /// The room this window is in, and what it did about the room's game.
 struct Room {
     client: RoomClient,
@@ -278,7 +292,7 @@ impl RomDropApp {
             }
             CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
             CouchCommand::Play { .. } if self.room.is_some() => {
-                self.status = Some("Leave the room to play on your own.".to_owned());
+                self.status = Some(LEAVE_THE_ROOM.to_owned());
             }
             CouchCommand::Play { id } => {
                 if let Some(path) = self.shelf_path(&id) {
@@ -582,7 +596,16 @@ impl ApplicationHandler<Wake> for RomDropApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
-            Wake::Vetted(Ok(path)) => self.finish(event_loop, Outcome::Boot(path)),
+            Wake::Vetted(Ok(path)) => {
+                self.vetting = None;
+                match vetted(path, self.room.is_some()) {
+                    Ok(outcome) => self.finish(event_loop, outcome),
+                    Err(status) => {
+                        self.status = Some(status.to_owned());
+                        self.request_redraw();
+                    }
+                }
+            }
             Wake::Vetted(Err(error)) => {
                 #[cfg(windows)]
                 crate::windows_startup::rom_rejected();
@@ -818,6 +841,15 @@ pub fn run(knobs: &Knobs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Joining is possible during the check, and the check ends in a message
+    /// that is handled later. Only what holds then may decide.
+    #[test]
+    fn a_solo_game_checked_before_joining_a_room_does_not_leave_it() {
+        let rom = || PathBuf::from("game.z64");
+        assert!(matches!(vetted(rom(), false), Ok(Outcome::Boot(path)) if path == rom()));
+        assert_eq!(vetted(rom(), true).err(), Some(LEAVE_THE_ROOM));
+    }
 
     #[test]
     fn vetting_names_the_file_and_why_it_cannot_boot() {
