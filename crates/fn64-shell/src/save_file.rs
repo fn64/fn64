@@ -12,9 +12,11 @@
 //! separate writer lock survives atomic image replacement. Copies of the image
 //! are kept beside it: see [`crate::controller_pak`].
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fn64_boot_harness::CartridgeSaveChip;
@@ -135,28 +137,81 @@ impl fn64_runtime::SaveStorage for DeferredSaveStorage {
     }
 }
 
+/// A cartridge save without a file. It is gone when the game ends.
+pub struct VolatileSave {
+    memory: fn64_runtime::InMemorySaveStorage,
+    used: Rc<Cell<bool>>,
+}
+
+impl VolatileSave {
+    /// The second value turns `true` once the game has stored something.
+    pub fn new(save_type: fn64_runtime::SaveType) -> (Self, Rc<Cell<bool>>) {
+        let used = Rc::new(Cell::new(false));
+        let memory = fn64_runtime::InMemorySaveStorage::for_device(save_type);
+        let save = Self {
+            memory,
+            used: used.clone(),
+        };
+        (save, used)
+    }
+}
+
+impl fn64_runtime::SaveStorage for VolatileSave {
+    fn len(&self) -> usize {
+        self.memory.len()
+    }
+
+    fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
+        self.memory.read_into(offset, buf);
+    }
+
+    fn write_from(&mut self, offset: usize, data: &[u8]) {
+        self.used.set(true);
+        self.memory.write_from(offset, data);
+    }
+}
+
 /// Tells a player who wants to leave that the cartridge save would be lost.
 #[derive(Default)]
 pub struct CartridgeWatch {
+    /// Whether a [`VolatileSave`] holds anything.
+    volatile: Option<Rc<Cell<bool>>>,
     told: bool,
 }
 
 impl CartridgeWatch {
+    /// The game plays with a [`VolatileSave`], and `used` is its second value.
+    pub fn is_volatile(&mut self, used: Rc<Cell<bool>>, board: &SaveStateBoard) {
+        self.volatile = Some(used);
+        board.warn(
+            Warning::CartridgeNotSaving,
+            "fn64 can't use this game's save file. What you save is lost when you quit.",
+        );
+    }
+
     /// `flush` is what storing the save just came to. Returns whether the game
     /// may end: not before the player could read that it is not stored.
     pub fn before_quit(&mut self, flush: io::Result<()>, board: &SaveStateBoard) -> bool {
-        let Err(error) = flush else {
-            if std::mem::take(&mut self.told) {
-                board.clear_warning(Warning::CartridgeNotSaving);
+        let text = match (flush, &self.volatile) {
+            (Err(error), _) => {
+                eprintln!("[fn64-shell] ERROR: cartridge save flush failed: {error}");
+                "fn64 can't write this game's save file to disk. Close again to quit without the \
+                 new saves."
             }
-            return true;
+            // Its flush has nothing to store and always works.
+            (Ok(()), Some(used)) if used.get() => {
+                "fn64 can't use this game's save file, so your saves are only in memory. Leave \
+                 again to quit without them."
+            }
+            (Ok(()), Some(_)) => return true,
+            (Ok(()), None) => {
+                if std::mem::take(&mut self.told) {
+                    board.clear_warning(Warning::CartridgeNotSaving);
+                }
+                return true;
+            }
         };
-        eprintln!("[fn64-shell] ERROR: cartridge save flush failed: {error}");
-        board.warn(
-            Warning::CartridgeNotSaving,
-            "fn64 can't write this game's save file to disk. Close again to quit without the \
-             new saves.",
-        );
+        board.warn(Warning::CartridgeNotSaving, text);
         std::mem::replace(&mut self.told, true)
     }
 }
@@ -380,6 +435,40 @@ mod tests {
     use super::*;
     use crate::controller_pak::tests::{once_released, open_released};
     use crate::controller_pak::{open_for_session, PortOnePak};
+
+    /// Leaving would throw the progress away, so the player is kept once.
+    #[test]
+    fn a_save_that_is_only_in_memory_keeps_the_player_once_it_holds_something() {
+        use fn64_runtime::SaveStorage as _;
+        let board = SaveStateBoard::default();
+        let mut watch = CartridgeWatch::default();
+        assert!(watch.before_quit(Ok(()), &board), "a save with a file");
+        let (mut save, used) = VolatileSave::new(fn64_runtime::SaveType::Eeprom4k);
+        watch.is_volatile(used, &board);
+        assert!(watch.before_quit(Ok(()), &board), "nothing to lose");
+        save.write_from(8, &[1; 8]);
+        let mut held = [0; 8];
+        save.read_into(8, &mut held);
+        assert_eq!(held, [1; 8]);
+        let warning = || board.snapshot().warnings[&Warning::CartridgeNotSaving].clone();
+        let before = warning();
+        assert!(!watch.before_quit(Ok(()), &board));
+        assert_ne!(warning(), before, "the player reads why the game goes on");
+        assert!(watch.before_quit(Ok(()), &board), "the player chose");
+    }
+
+    #[test]
+    fn a_cartridge_save_that_cannot_be_flushed_keeps_the_player_once() {
+        let refused = || Err(io::Error::other("disk full"));
+        let board = SaveStateBoard::default();
+        let mut watch = CartridgeWatch::default();
+        assert!(!watch.before_quit(refused(), &board));
+        assert!(board.has_warning(Warning::CartridgeNotSaving));
+        assert!(watch.before_quit(refused(), &board));
+        assert!(watch.before_quit(Ok(()), &board));
+        assert!(!board.has_warning(Warning::CartridgeNotSaving));
+        assert!(!watch.before_quit(refused(), &board), "new trouble");
+    }
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

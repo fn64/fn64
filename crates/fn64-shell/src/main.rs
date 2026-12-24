@@ -1606,7 +1606,7 @@ mod game {
             // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
-            let mut cartridge_save_in_memory = false;
+            let mut volatile_save = None;
             if offline_flight.is_none() {
                 match save_chip.save_type() {
                     None => {
@@ -1628,8 +1628,9 @@ mod game {
                             save_chip,
                         )
                         .unwrap_or_else(|| {
-                            cartridge_save_in_memory = true;
-                            Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
+                            let (save, used) = crate::save_file::VolatileSave::new(save_type);
+                            volatile_save = Some(used);
+                            Box::new(save)
                         });
                         crate::title::install_save_for_chip(save_chip, Some(storage));
                     }
@@ -2165,11 +2166,9 @@ mod game {
             if let Some(warning) = no_controller_pak {
                 save_state_board.warn(crate::save_states::Warning::PakUnused, warning);
             }
-            if cartridge_save_in_memory {
-                save_state_board.warn(
-                    crate::save_states::Warning::CartridgeNotSaving,
-                    "fn64 can't use this game's save file. What you save is lost when you quit.",
-                );
+            let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
+            if let Some(used) = volatile_save {
+                cartridge_flush.is_volatile(used, &save_state_board);
             }
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]
@@ -2417,7 +2416,7 @@ mod game {
                     .map(std::rc::Rc::downgrade)
                     .unwrap_or_default(),
                 controller_pak_flush: Default::default(),
-                cartridge_flush: Default::default(),
+                cartridge_flush,
                 #[cfg(fn64_game_linked)]
                 rdram: GuestRdram::shell_owned(rdram),
                 #[cfg(not(fn64_game_linked))]

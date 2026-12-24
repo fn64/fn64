@@ -44,7 +44,16 @@ struct Game {
     colour: u16,
     /// One pixel in the middle of the screen.
     spot: Option<u16>,
+    /// Stores eight pixels in the cartridge's SRAM.
+    saves: bool,
 }
+
+const RED: u16 = 0xf801;
+const GAME: Game = Game {
+    colour: RED,
+    spot: None,
+    saves: false,
+};
 
 mod asm {
     pub const T0: u32 = 8;
@@ -105,6 +114,11 @@ impl Game {
         ] {
             store(&mut code, 0xa440_0000 + register, value);
         }
+        if self.saves {
+            store(&mut code, 0xa460_0000, FRAMEBUFFER & 0x1fff_ffff);
+            store(&mut code, 0xa460_0004, 0x0800_0000);
+            store(&mut code, 0xa460_0008, 15);
+        }
         // Acknowledge the VI interrupt for ever.
         code.extend(li(T0, 0xa440_0010));
         code.extend([sw(0, 0, T0), bne(T0, 0, -2), NOP]);
@@ -126,7 +140,18 @@ impl Game {
 
     /// Plays `scene` of [`child`] in a process and a profile of its own.
     fn play(self, scene: &str) -> std::process::Output {
-        let dir = tempfile::tempdir().unwrap();
+        self.play_in(&tempfile::tempdir().unwrap(), scene)
+    }
+
+    /// Where a player with the folder `dir` has the cartridge save.
+    fn save_file(self, dir: &tempfile::TempDir) -> std::path::PathBuf {
+        use sha2::Digest as _;
+        let sha = format!("{:x}", sha2::Sha256::digest(self.rom()));
+        let saves = knobs(dir.path()).profile_paths().saves_dir().to_path_buf();
+        crate::save_file::save_path_for_sha(&saves, &sha)
+    }
+
+    fn play_in(self, dir: &tempfile::TempDir, scene: &str) -> std::process::Output {
         std::fs::write(dir.path().join("game.z64"), self.rom()).unwrap();
         let _forks = crate::hold_test_forks();
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -165,6 +190,7 @@ fn child() {
         "trial" => trial::play(&knobs, 20),
         "early play" => early_play(&knobs),
         "pak" => leave_during_a_pak_write(knobs),
+        "leave" => leave(knobs),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -229,7 +255,9 @@ fn leave_during_a_pak_write(knobs: Knobs) {
     let recovered = saves.with_file_name("recovered");
     let (event, events) = channel();
     let event = std::sync::Mutex::new(event);
-    let waker = move |said| drop(event.lock().unwrap().send(said));
+    let waker = move |said| {
+        let _ = event.lock().unwrap().send(said);
+    };
     let (in_field, field_runs) = channel();
     let (asked, was_asked) = channel();
     let pumps = Arc::new(AtomicU32::new(0));
@@ -283,6 +311,48 @@ fn leave_during_a_pak_write(knobs: Knobs) {
     println!("STAYED, THEN LEFT");
 }
 
+/// The window asks a game that has played a few fields to end, and asks again
+/// if it does not.
+fn leave(knobs: Knobs) {
+    let (event, events) = channel();
+    let event = std::sync::Mutex::new(event);
+    let waker = move |said| {
+        let _ = event.lock().unwrap().send(said);
+    };
+    let (played, has_played) = channel();
+    let session = EmuSession::spawn(Arc::new(waker), move |endpoint| {
+        let (shell, _abi) = boot(&knobs);
+        // It saves right after it has switched the picture on.
+        let mut waiting = Some(played);
+        let before = move |_| {
+            if fn64_abi::device_trace_summary().vi_interrupts >= 3 {
+                if let Some(played) = waiting.take() {
+                    played.send(()).unwrap();
+                }
+            }
+        };
+        let mut game = Observed {
+            shell,
+            pumps: 0,
+            before,
+        };
+        run_paced(&mut game, &endpoint);
+        ExitReport { exit_code: None }
+    })
+    .unwrap();
+    has_played.recv().unwrap();
+    let mut answers = 0;
+    loop {
+        assert!(session.send(LEAVE).is_ok());
+        answers += 1;
+        if answer(&events) == SessionEvent::Exited {
+            break;
+        }
+    }
+    assert!(session.join().is_ok());
+    println!("LEFT AFTER {answers}");
+}
+
 /// Plays until this start counts as a good one, which is after three fields.
 fn early_play(knobs: &Knobs) {
     let game = knobs.profile_dir.as_ref().unwrap().join("build");
@@ -311,31 +381,56 @@ fn early_play(knobs: &Knobs) {
 
 #[test]
 fn only_a_game_that_outlives_early_play_had_a_good_start() {
-    let game = Game {
-        colour: 0xf801,
-        spot: None,
-    };
-    let output = game.play("early play");
+    let output = GAME.play("early play");
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("GOOD START AFTER 3\n"), "{output:?}");
 }
 
 #[test]
 fn a_restart_asked_for_during_a_pak_write_that_fails_waits_for_the_player() {
-    let game = Game {
-        colour: 0xf801,
-        spot: None,
-    };
-    let output = game.play("pak");
+    let output = GAME.play("pak");
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("STAYED, THEN LEFT"), "{output:?}");
 }
 
 #[test]
+fn leaving_takes_a_second_ask_only_if_it_loses_the_cartridge_save() {
+    let saving = Game {
+        saves: true,
+        ..GAME
+    };
+    for (what, game, usable, asks) in [
+        ("saved to its file", saving, true, 1),
+        ("saved in memory", saving, false, 2),
+        ("in memory, nothing saved", GAME, false, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = game.save_file(&dir);
+        if !usable {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "of another device").unwrap();
+        }
+        let output = game.play_in(&dir, "leave");
+        let said = String::from_utf8_lossy(&output.stdout);
+        let left = format!("LEFT AFTER {asks}\n");
+        assert!(said.contains(&left), "{what}: {output:?}");
+        let held = std::fs::read(&file).unwrap();
+        if usable {
+            assert_eq!(held[..16], RED.to_be_bytes().repeat(8), "{what}");
+        } else {
+            assert_eq!(held, b"of another device", "{what}");
+        }
+    }
+}
+
+#[test]
 fn a_trial_sees_whether_the_picture_has_more_than_one_colour() {
     const BLACK: u16 = 0x0001;
-    const RED: u16 = 0xf801;
-    let game = |colour, spot| Game { colour, spot };
+    let game = |colour, spot| Game {
+        colour,
+        spot,
+        saves: false,
+    };
     for (what, game, flat) in [
         ("black", game(BLACK, None), true),
         ("red", game(RED, None), true),

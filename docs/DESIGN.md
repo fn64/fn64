@@ -1208,7 +1208,8 @@ file, and another build ends the choice. Both restarts are refused in a match
 by the check that also guards a dropped ROM (`game/restart.rs`), before anything
 is written. The emulation thread then ends the game between two fields, after
 storing its saves once more. If a Controller Pak cannot be stored, the first
-request only says where the copy is. The choice is kept, the restart is not.
+request only says where the copy is. If the cartridge save has no file, it says
+that the saves are only in memory. The choice is kept, the restart is not.
 
 [Switching to a finished build during play](plans/switch-to-native-now.md) is
 only proposed.

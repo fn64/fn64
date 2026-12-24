@@ -191,8 +191,10 @@ the changes again, the warning goes and one message says so.
 Closing the window, a restart and a dropped ROM are decided by the emulation
 thread between two fields. It stores the pak and the cartridge save once more,
 and the game ends only if that worked or the player has read that it did not. So
-a write that fails in the very last field is not missed. A restart that has to
-wait does not happen later by itself.
+a write that fails in the very last field is not missed. A cartridge save that
+has no file keeps the player once in the same way, as soon as the game has
+stored something in it; there is no copy of it. A restart that has to wait does
+not happen later by itself.
 
 If the pak still cannot be saved when the player closes the window, fn64 writes
 it, with the unsaved changes, to
