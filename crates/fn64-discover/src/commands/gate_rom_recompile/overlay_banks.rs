@@ -9,7 +9,8 @@
 //! holds an address of proven resident code: whatever is loaded there, that
 //! address takes the same path as in the dynamic build.
 
-use super::{BankShard, ExecutionImage, PhysicalBank, TextExtents};
+use super::called_functions::{CallTally, CalledFunctions, follow_calls};
+use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
 use fn64_cpu_runtime::{BankId, Instruction, MAX_DYNAMIC_BLOCK_INSTRUCTIONS};
 use fn64_cpu_runtime_codegen::{TurnBank, TurnBlock};
 use fn64_discover::NormalizedRom;
@@ -21,6 +22,9 @@ use std::ops::Range;
 /// Bounds generated code on a ROM whose overlays exceed any seen so far.
 /// Words, across all overlay images: 2 MiB of guest text.
 const MAX_OVERLAY_WORDS: usize = 512 * 1024;
+/// Bounds generated code on a boot image whose calls lead further than any seen
+/// so far: 256 KiB of guest text, a quarter of what IPL3 copies.
+const MAX_CALLED_WORDS: usize = 64 * 1024;
 const RDRAM_BYTES: u32 = 8 * 1024 * 1024;
 
 /// Shards grow until the first safe cut past this many words. LLVM time rises
@@ -68,10 +72,12 @@ pub(super) struct LostWords {
 #[derive(Debug)]
 pub(super) struct OverlayPlan {
     pub(super) resident: MaterializedPackedBank,
-    /// Resident words between proven blocks. Discovery did not prove them, but
-    /// they are compiled into the resident bank: each turn is checked against
-    /// live memory before it runs, so data among them is inert.
+    /// Unproven words of the boot image: pages between proven blocks that look
+    /// like code, and functions that compiled code calls. They are compiled into
+    /// the resident bank: each turn is checked against live memory before it
+    /// runs, so data among them is inert.
     pub(super) gaps: Vec<ResidentGap>,
+    pub(super) called: CallTally,
     /// Overlay code, one contiguous block each. An overlay yields several.
     pub(super) images: Vec<OverlayImage>,
     pub(super) excluded: Vec<OverlayExclusion>,
@@ -83,6 +89,7 @@ impl OverlayPlan {
         Self {
             resident: resident.clone(),
             gaps: Vec::new(),
+            called: CallTally::default(),
             images: Vec::new(),
             excluded: Vec::new(),
             lost: LostWords::default(),
@@ -102,18 +109,31 @@ impl OverlayPlan {
     }
 
     pub(super) fn emit(&self) -> Result<Vec<BankShard>, String> {
-        let mut shards = super::emit_bank_shards(
-            &self.resident,
-            0,
-            super::MAX_SHARD_WORDS,
-            ExecutionImage::Live,
-        )?;
+        let mut shards =
+            super::emit_bank_shards(&self.resident, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
+        let proven = extent(&self.resident);
         for gap in &self.gaps {
+            let own = block_extent(&gap.block);
+            // Proven code is compiled for the extent it always had. A gap beyond
+            // it leaves through the resolver, like every transfer into it does.
+            let within = if overlaps(&proven, &own) {
+                proven.clone()
+            } else {
+                own
+            };
             let first_shard = shards.len();
-            shards.extend(emit_turns(&self.resident, 0, first_shard, &gap.turns())?);
+            let turns = gap.turns();
+            shards.extend(emit_turns(&self.resident, within, 0, first_shard, &turns)?);
         }
         for (index, image) in self.images.iter().enumerate() {
-            shards.extend(emit_turns(&image.bank, 1 + index, 0, &image.block())?);
+            let within = extent(&image.bank);
+            shards.extend(emit_turns(
+                &image.bank,
+                within,
+                1 + index,
+                0,
+                &image.block(),
+            )?);
         }
         Ok(shards)
     }
@@ -148,7 +168,7 @@ impl<'a> FromIterator<TurnBlock<'a>> for StagedWords {
 pub(super) struct ResidentGap {
     pub(super) block: MaterializedPackedBlock,
     next_word: u32,
-    /// A proven block starts behind it, rather than a page left out.
+    /// A proven block starts behind it, rather than words left out.
     code_follows: bool,
 }
 
@@ -185,15 +205,17 @@ impl OverlayImage {
     }
 }
 
+/// `within` is the extent whose transfers stay in the bank.
 fn emit_turns(
     bank: &MaterializedPackedBank,
+    within: Range<u32>,
     bank_index: usize,
     first_shard: usize,
     block: &TurnBlock<'_>,
 ) -> Result<Vec<BankShard>, String> {
     let turn_bank = TurnBank {
         bank: BankId::new(bank.bank_id),
-        extent: extent(bank),
+        extent: within,
         calls: ExecutionImage::Live.link_calls(),
     };
     let shards = block
@@ -223,6 +245,10 @@ pub(super) struct OverlayPlanInput<'a> {
 }
 
 pub(super) fn plan(input: &OverlayPlanInput<'_>) -> Result<OverlayPlan, String> {
+    plan_within(input, MAX_CALLED_WORDS)
+}
+
+fn plan_within(input: &OverlayPlanInput<'_>, called_words: usize) -> Result<OverlayPlan, String> {
     let mut plan = OverlayPlan::resident_only(input.resident);
     let resident_code = merged_extents(&input.resident.blocks);
     let mut candidates = Vec::new();
@@ -272,7 +298,19 @@ pub(super) fn plan(input: &OverlayPlanInput<'_>) -> Result<OverlayPlan, String> 
     plan.images
         .sort_by_key(|image| (image.bank.bank.clone(), extent(&image.bank).start));
     let boot = mapping(input.physical, &input.resident.bank)?;
-    plan.gaps = resident_gaps(input.rom, boot, input.resident, &slots)?;
+    let mut resident = ResidentBlocks::split(input.resident, &slots);
+    resident.taken.extend(ipl3_written_pages(input.rom, boot));
+    plan.gaps = resident_gaps(input.rom, boot, &resident)?;
+    let (called, tally) = called_gaps(input.rom, boot, &resident, &plan.gaps, called_words);
+    if tally.over_limit != 0 {
+        eprintln!(
+            "[fn64-discover] {} called boot functions stay dynamic: the limit is {called_words} words",
+            tally.over_limit
+        );
+    }
+    plan.called = tally;
+    plan.gaps.extend(called);
+    plan.gaps.sort_by_key(|gap| gap.block.start_va);
     Ok(plan)
 }
 
@@ -288,6 +326,28 @@ fn merged_extents(blocks: &[MaterializedPackedBlock]) -> Vec<Range<u32>> {
     merged
 }
 
+/// The proven resident blocks, by whether an overlay loads over them.
+struct ResidentBlocks<'a> {
+    clear: Vec<&'a MaterializedPackedBlock>,
+    /// Where nothing may be staged: the slots, any proven block under one, and
+    /// what IPL3 writes over.
+    taken: Vec<Range<u32>>,
+}
+
+impl<'a> ResidentBlocks<'a> {
+    fn split(resident: &'a MaterializedPackedBank, slots: &[Range<u32>]) -> Self {
+        let (under_slots, clear): (Vec<_>, Vec<_>) = (resident.blocks.iter()).partition(|block| {
+            slots
+                .iter()
+                .any(|slot| overlaps(slot, &block_extent(block)))
+        });
+        let taken = (slots.iter().cloned())
+            .chain(under_slots.into_iter().map(block_extent))
+            .collect();
+        Self { clear, taken }
+    }
+}
+
 /// The unproven words between proven resident blocks, a page at a time, where
 /// they look like code and no overlay loads over them.
 ///
@@ -297,17 +357,9 @@ fn merged_extents(blocks: &[MaterializedPackedBlock]) -> Vec<Range<u32>> {
 fn resident_gaps(
     rom: &NormalizedRom,
     boot: &PhysicalBank,
-    resident: &MaterializedPackedBank,
-    slots: &[Range<u32>],
+    resident: &ResidentBlocks<'_>,
 ) -> Result<Vec<ResidentGap>, String> {
-    let (under_slots, clear): (Vec<_>, Vec<_>) = (resident.blocks.iter()).partition(|block| {
-        slots
-            .iter()
-            .any(|slot| overlaps(slot, &block_extent(block)))
-    });
-    let taken: Vec<_> = (slots.iter().cloned())
-        .chain(under_slots.into_iter().map(block_extent))
-        .collect();
+    let ResidentBlocks { clear, taken } = resident;
     let mut gaps = Vec::new();
     for pair in clear.windows(2) {
         let gap = block_extent(pair[0]).end..pair[1].start_va;
@@ -334,6 +386,86 @@ fn resident_gaps(
         }
     }
     Ok(gaps)
+}
+
+/// The boot functions that the clear blocks and `gaps` call, directly or through
+/// one another, and that neither of them holds.
+fn called_gaps(
+    rom: &NormalizedRom,
+    boot: &PhysicalBank,
+    resident: &ResidentBlocks<'_>,
+    gaps: &[ResidentGap],
+    word_limit: usize,
+) -> (Vec<ResidentGap>, CallTally) {
+    // IPL3 copies a fixed length, which a short ROM does not fill.
+    let end = boot.rom_end.min(rom.bytes.len() as u32) as usize;
+    let words: Vec<u32> = (rom.bytes.get(boot.rom_start as usize..end))
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+        .collect();
+    let index_of = |va: u32| (va.saturating_sub(boot.va_start) as usize / 4).min(words.len());
+    let indices = |range: &Range<u32>| index_of(range.start)..index_of(range.end);
+    let compiled: Vec<_> = (resident.clear.iter().copied())
+        .chain(gaps.iter().map(|gap| &gap.block))
+        .map(|block| indices(&block_extent(block)))
+        .collect();
+    let closed: Vec<_> = resident.taken.iter().map(indices).collect();
+    let CalledFunctions { runs, tally } =
+        follow_calls(boot.va_start, &words, &compiled, &closed, word_limit);
+    let pieces = runs
+        .into_iter()
+        .flat_map(|run| runner_sized(boot.va_start, run));
+    let gaps = pieces.map(|run| {
+        let va = |index: usize| boot.va_start + index as u32 * 4;
+        ResidentGap {
+            next_word: words[run.end],
+            code_follows: (resident.clear.iter()).any(|block| block.start_va == va(run.end)),
+            block: MaterializedPackedBlock {
+                start_va: va(run.start),
+                words: words[run].to_vec(),
+            },
+        }
+    });
+    (gaps.collect(), tally)
+}
+
+/// Pieces of `run`, word indices of the image at `start_va`, that one runner may
+/// hold. The cuts are at page boundaries, where every dynamic block ends too, so
+/// no turn crosses one. A piece doesn't see the branches of the others: an entry
+/// that only they lead to may get no native turn, and then runs dynamic. A
+/// branch before a cut still finds its delay slot behind it.
+fn runner_sized(start_va: u32, run: Range<usize>) -> Vec<Range<usize>> {
+    const PAGE_WORDS: usize = PAGE_BYTES as usize / 4;
+    const { assert!(MAX_SHARD_WORDS >= PAGE_WORDS) };
+    let mut pieces = Vec::new();
+    let mut start = run.start;
+    while run.end - start > MAX_SHARD_WORDS {
+        let end = start + MAX_SHARD_WORDS;
+        let end = end - (start_va as usize / 4 + end) % PAGE_WORDS;
+        pieces.push(start..end);
+        start = end;
+    }
+    pieces.push(start..run.end);
+    pieces
+}
+
+/// The boot pages that do not hold what the cartridge copy put there when the
+/// program starts. The runtime refuses to boot with a staged word that differs.
+fn ipl3_written_pages(rom: &NormalizedRom, boot: &PhysicalBank) -> Vec<Range<u32>> {
+    pages(boot.va_start..boot.va_end)
+        .filter(|page| exclusion(rom, page) == Some(OverlayExclusion::Ipl3Writeback))
+        .collect()
+}
+
+/// The pages of `extent`, without what lies outside it.
+fn pages(extent: Range<u32>) -> impl Iterator<Item = Range<u32>> {
+    let mut start = extent.start;
+    std::iter::from_fn(move || {
+        let page = start..extent.end.min((start | (PAGE_BYTES - 1)).saturating_add(1));
+        start = page.end;
+        (!page.is_empty()).then_some(page)
+    })
 }
 
 /// Runs of the pages that `keep` admits among `len` words from `start_va`, as
@@ -556,7 +688,7 @@ fn ambiguous(left: &MaterializedPackedBank, right: &MaterializedPackedBank) -> b
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const ENTRY: u32 = 0x8000_0400;
@@ -568,7 +700,8 @@ mod tests {
     const OVERLAY_B_ROM: u32 = 0x3000;
 
     fn rom(writes: &[(u32, &[u32])]) -> NormalizedRom {
-        let mut bytes = vec![0; 0x4000];
+        let end = |&(start, words): &(u32, &[u32])| start as usize + words.len() * 4;
+        let mut bytes = vec![0; writes.iter().map(end).max().unwrap_or(0).max(0x4000)];
         bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
         bytes[8..12].copy_from_slice(&ENTRY.to_be_bytes());
         for &(start, words) in writes {
@@ -613,14 +746,18 @@ mod tests {
 
     impl Fixture {
         fn plan(&self) -> OverlayPlan {
-            plan(&OverlayPlanInput {
+            self.plan_within(MAX_CALLED_WORDS)
+        }
+
+        fn plan_within(&self, called_words: usize) -> OverlayPlan {
+            let input = OverlayPlanInput {
                 rom: &self.rom,
                 physical: &self.physical,
                 resident: &self.materialized[0],
                 materialized: &self.materialized,
                 text: &self.text,
-            })
-            .unwrap()
+            };
+            plan_within(&input, called_words).unwrap()
         }
     }
 
@@ -961,7 +1098,7 @@ mod tests {
         assert_eq!(images.len(), 2);
         assert!(extent(&images[0].bank).end < extent(&images[1].bank).start);
         for image in &images {
-            emit_turns(&image.bank, 1, 0, &image.block()).unwrap();
+            emit_turns(&image.bank, extent(&image.bank), 1, 0, &image.block()).unwrap();
             let last = *image.bank.blocks[0].words.last().unwrap();
             assert!(!fn64_cpu_runtime::decode(last).has_delay_slot());
         }
@@ -1005,6 +1142,302 @@ mod tests {
         let plan = fixture.plan();
         let gap = ENTRY + 12..SLOT + 400;
         assert_eq!(block_extent(&plan.gaps[0].block), gap);
+    }
+
+    const UNDECODABLE: u32 = 0x4c00_0000;
+
+    fn jal(index: usize) -> u32 {
+        0x0c00_0000 | ((ENTRY as usize / 4 + index) & 0x03ff_ffff) as u32
+    }
+
+    /// A boot image of at least three pages with two proven blocks and a staged gap
+    /// between them, which calls `targets`. No other word of the image decodes,
+    /// except for `functions`.
+    fn calling(targets: &[usize], functions: &[(usize, &[u32])]) -> Fixture {
+        let entry: &[u32] = &[ADDIU, JR_RA, 0];
+        let end = functions.iter().map(|(at, words)| at + words.len() + 1);
+        let mut image = vec![UNDECODABLE; end.max().unwrap_or(0).max(0x3000 / 4)];
+        let calls: Vec<u32> = targets.iter().flat_map(|&at| [jal(at), 0]).collect();
+        let gap = [&calls[..], &[JR_RA, 0]].concat();
+        for (at, words) in [(0, entry), (3, &gap), (3 + gap.len(), entry)]
+            .into_iter()
+            .chain(functions.iter().copied())
+        {
+            image[at..at + words.len()].copy_from_slice(words);
+        }
+        let after = ENTRY + 4 * (3 + gap.len() as u32);
+        Fixture {
+            rom: rom(&[(BOOT_ROM, &image)]),
+            physical: vec![PhysicalBank {
+                rom_end: BOOT_ROM + 4 * image.len() as u32,
+                va_end: ENTRY + 4 * image.len() as u32,
+                ..physical("boot", BOOT_ROM, ENTRY)
+            }],
+            materialized: vec![bank("boot", &[(ENTRY, entry), (after, entry)])],
+            text: TextExtents::new(),
+        }
+    }
+
+    /// The word ranges of the gaps, counted from the entry point.
+    fn gap_words(plan: &OverlayPlan) -> Vec<Range<usize>> {
+        let index = |va: u32| (va - ENTRY) as usize / 4;
+        (plan.gaps.iter())
+            .map(|gap| block_extent(&gap.block))
+            .map(|gap| index(gap.start)..index(gap.end))
+            .collect()
+    }
+
+    #[test]
+    fn a_called_function_is_native_wherever_the_page_rule_missed_it() {
+        // Behind the last proven block and beside a word that does not decode.
+        // It branches forward over its first return and calls another function,
+        // which only that call leads to.
+        let first: &[u32] = &[0x1000_0003, 0, JR_RA, 0, jal(0x500), 0, JR_RA, 0];
+        let second: &[u32] = &[ADDIU, JR_RA, 0];
+        let uncalled: &[u32] = &[ADDIU, JR_RA, 0];
+        let plan = calling(
+            &[0x100],
+            &[(0x100, first), (0x500, second), (0x120, uncalled)],
+        )
+        .plan();
+        assert_eq!(gap_words(&plan), [3..7, 0x100..0x108, 0x500..0x503]);
+        assert_eq!(
+            plan.called,
+            CallTally {
+                functions: 2,
+                words: 11,
+                ..CallTally::default()
+            }
+        );
+        assert_eq!(plan.banks()[0].blocks.len(), 5);
+    }
+
+    #[test]
+    fn called_functions_leave_the_proven_code_as_a_dynamic_build_has_it() {
+        let function: &[u32] = &[ADDIU, JR_RA, 0];
+        let fixture = calling(&[0x100], &[(0x100, function)]);
+        let plan = fixture.plan();
+        assert_eq!(blocks(&plan.resident), blocks(&fixture.materialized[0]));
+        let native = plan.emit().unwrap();
+        let dynamic = OverlayPlan::resident_only(&fixture.materialized[0]);
+        for shard in dynamic.emit().unwrap() {
+            assert!(
+                (native.iter())
+                    .any(|other| (other.start_va, &other.source) == (shard.start_va, &shard.source))
+            );
+        }
+    }
+
+    #[test]
+    fn a_called_function_stays_dynamic_if_it_cannot_run_as_the_cartridge_has_it() {
+        // One holds a word that does not decode, one branches past its return
+        // into such words, and one calls out of the image, which leads nowhere.
+        let broken: &[u32] = &[ADDIU, UNDECODABLE, JR_RA, 0];
+        let passes: &[u32] = &[0x1440_0008, 0, JR_RA, 0];
+        let leaves: &[u32] = &[0x0fff_ffff, 0, JR_RA, 0];
+        let plan = calling(
+            &[0x100, 0x200, 0x300],
+            &[(0x100, broken), (0x200, passes), (0x300, leaves)],
+        )
+        .plan();
+        assert_eq!(gap_words(&plan), [3..11, 0x300..0x304]);
+        assert_eq!((plan.called.functions, plan.called.refused), (1, 2));
+
+        // An overlay loads over the end of this one.
+        let function: &[u32] = &[ADDIU, ADDIU, JR_RA, 0];
+        let mut fixture = calling(&[0x100], &[(0x100, function)]);
+        assert_eq!(fixture.plan().called.functions, 1);
+        let overlay: &[u32] = &[0x2402_000b, JR_RA, 0];
+        fixture.rom = {
+            let mut bytes = fixture.rom.bytes.clone();
+            bytes.resize(0x5000, 0);
+            for (index, word) in overlay.iter().enumerate() {
+                bytes[0x4000 + index * 4..][..4].copy_from_slice(&word.to_be_bytes());
+            }
+            fn64_discover::normalize(&bytes).unwrap()
+        };
+        let slot = ENTRY + 4 * 0x103;
+        fixture.physical.push(physical("a", 0x4000, slot));
+        fixture.materialized.push(bank("a", &[(slot, overlay)]));
+        let plan = fixture.plan();
+        assert_eq!(plan.images.len(), 1);
+        assert_eq!((plan.called.functions, plan.called.refused), (0, 1));
+    }
+
+    #[test]
+    fn a_called_function_ends_its_turns_where_every_gap_does() {
+        // Its last words are the last of a page, and it goes on behind it: the
+        // image's page boundaries are at 0x300, 0x700 and 0xb00.
+        let turns_of = |function: &[u32], at: usize| {
+            let plan = calling(&[at], &[(at, function)]).plan();
+            let gap = plan.gaps.last().unwrap();
+            assert_eq!(gap_words(&plan).last(), Some(&(at..at + function.len())));
+            plan.emit().unwrap();
+            gap.turns().layout().turns().to_vec()
+        };
+        // Straight code stops at the boundary.
+        assert_eq!(
+            turns_of(&[ADDIU, ADDIU, ADDIU, JR_RA, 0], 0x2fe)[..3],
+            [2, 1, 3]
+        );
+        // A branch takes its delay slot along from the next page.
+        assert_eq!(turns_of(&[ADDIU, JR_RA, 0], 0x2fe), [3, 2, 0]);
+        // A function that ends with the page.
+        assert_eq!(turns_of(&[ADDIU, JR_RA, 0], 0x2fd), [3, 2, 1]);
+    }
+
+    #[test]
+    fn a_function_that_runs_into_compiled_code_adds_only_its_own_words() {
+        // It lies between two gaps, and a proven block starts behind it.
+        let proven: &[u32] = &[ADDIU, JR_RA, 0];
+        let plan_of = |function: &[u32], at: usize| {
+            let behind = at + function.len();
+            let mut fixture = calling(
+                &[at],
+                &[
+                    (at, function),
+                    (behind, proven),
+                    (behind + 3, &[JR_RA, 0]),
+                    (behind + 5, proven),
+                ],
+            );
+            for start in [behind, behind + 5] {
+                fixture.materialized[0]
+                    .blocks
+                    .push(MaterializedPackedBlock {
+                        start_va: ENTRY + 4 * start as u32,
+                        words: proven.to_vec(),
+                    });
+            }
+            let plan = fixture.plan();
+            assert_eq!(gap_words(&plan), [3..7, at..behind, behind + 3..behind + 5]);
+            assert_eq!(plan.called.words, function.len());
+            plan.emit().unwrap();
+            plan
+        };
+        // Straight code ends its turn before the proven block.
+        let plan = plan_of(&[ADDIU, ADDIU], 0x100);
+        assert!(plan.gaps[1].code_follows);
+        assert_eq!(plan.gaps[1].turns().layout().turns(), [2, 1]);
+        // A branch takes its delay slot from there, here on the next page.
+        let plan = plan_of(&[ADDIU, JR_RA], 0x2fe);
+        assert_eq!(plan.gaps[1].next_word, ADDIU);
+        assert_eq!(plan.gaps[1].turns().layout().turns(), [3, 2]);
+    }
+
+    /// A plan that has room for six words of its three called functions, which
+    /// hold three, four and three.
+    pub(in super::super) fn plan_at_the_word_limit() -> OverlayPlan {
+        let short: &[u32] = &[ADDIU, JR_RA, 0];
+        let long: &[u32] = &[ADDIU, ADDIU, JR_RA, 0];
+        let fixture = calling(
+            &[0x100, 0x120, 0x140],
+            &[(0x100, short), (0x120, long), (0x140, short)],
+        );
+        let all = fixture.plan().called;
+        assert_eq!((all.words, all.over_limit), (10, 0));
+        fixture.plan_within(6)
+    }
+
+    #[test]
+    fn at_the_word_limit_the_rest_stays_dynamic_and_the_build_goes_on() {
+        let plan = plan_at_the_word_limit();
+        assert_eq!(
+            plan.called,
+            CallTally {
+                functions: 2,
+                words: 6,
+                refused: 0,
+                over_limit: 1,
+            }
+        );
+        // The one left out is in no bank, so the runtime finds nothing native there.
+        assert_eq!(gap_words(&plan), [3..11, 0x100..0x103, 0x140..0x143]);
+        assert_eq!(plan.banks()[0].blocks.len(), 5);
+        plan.emit().unwrap();
+    }
+
+    #[test]
+    fn called_functions_that_touch_fill_no_runner_past_its_limit() {
+        // Two functions in which every jump leads to its own delay slot. No turn
+        // ends between two pairs, and every page boundary splits one.
+        const LEN: usize = 4096;
+        let first = (0x8001_0004 - ENTRY) as usize / 4;
+        let function = |at: usize| -> Vec<u32> {
+            let mut words: Vec<u32> = (0..LEN / 2)
+                .flat_map(|pair| [jal(at + 2 * pair + 1), 0])
+                .collect();
+            words[LEN - 2] = 0x0800_0000 | words[LEN - 2] & 0x03ff_ffff;
+            words
+        };
+        let both = [function(first), function(first + LEN)].concat();
+        let plan = calling(&[first, first + LEN], &[(first, &both)]).plan();
+        assert_eq!((plan.called.functions, plan.called.words), (2, 2 * LEN));
+        let shards = plan.emit().unwrap();
+        let words = |shard: &BankShard| (shard.end_va - shard.start_va) as usize / 4;
+        assert!(shards.iter().all(|shard| words(shard) <= MAX_SHARD_WORDS));
+        for unit in super::super::plan_compile_units(&shards) {
+            let held = unit
+                .shard_indices
+                .iter()
+                .map(|&index| words(&shards[index]));
+            assert!(held.sum::<usize>() <= super::super::MAX_COMPILE_UNIT_WORDS);
+        }
+        // The pieces hold every word, and the turns that the whole run lays out.
+        let pieces: Vec<_> = plan.gaps[1..].iter().map(ResidentGap::turns).collect();
+        assert!(pieces.len() > 1);
+        let whole = TurnBlock {
+            start_va: pieces[0].start_va,
+            words: &both,
+            next_word: Some(UNDECODABLE),
+            code_follows: false,
+        };
+        let turns: Vec<u8> = (pieces.iter())
+            .flat_map(|piece| piece.layout().turns().to_vec())
+            .collect();
+        assert_eq!(turns, whole.layout().turns());
+    }
+
+    #[test]
+    fn a_boot_copy_may_end_in_the_last_page_of_the_address_space() {
+        assert_eq!(
+            pages(0x8000_0400..0x8000_1c00).collect::<Vec<_>>(),
+            [0x8000_0400..0x8000_1000, 0x8000_1000..0x8000_1c00]
+        );
+        let mut fixture = calling(&[], &[]);
+        fixture.physical[0].va_start = 0xffef_f400;
+        fixture.physical[0].va_end = 0xffff_f400;
+        fixture.physical[0].rom_end = BOOT_ROM + 0x10_0000;
+        let entry = fixture.materialized[0].blocks[0].words.clone();
+        fixture.materialized[0].blocks = vec![MaterializedPackedBlock {
+            start_va: 0xffef_f400,
+            words: entry,
+        }];
+        let last = pages(0xffef_f400..0xffff_f400).last();
+        assert_eq!(last, Some(0xffff_f000..0xffff_f400));
+        assert_eq!(pages(0xffff_f400..0xffff_ffff).count(), 1);
+        assert!(fixture.plan().gaps.is_empty());
+    }
+
+    #[test]
+    fn neither_rule_stages_code_where_ipl3_wrote_over_the_copy() {
+        // Only a real 6105 image has such pages, so the page is named by hand.
+        let function: &[u32] = &[ADDIU, JR_RA, 0];
+        let fixture = calling(&[0x100], &[(0x100, function)]);
+        let boot = &fixture.physical[0];
+        assert!(ipl3_written_pages(&fixture.rom, boot).is_empty());
+        let mut resident = ResidentBlocks::split(&fixture.materialized[0], &[]);
+        let gaps = resident_gaps(&fixture.rom, boot, &resident).unwrap();
+        let (called, _) = called_gaps(&fixture.rom, boot, &resident, &gaps, MAX_CALLED_WORDS);
+        assert_eq!((gaps.len(), called.len()), (1, 1));
+        resident.taken.push(0x8000_0000..0x8000_1000);
+        let (called, tally) = called_gaps(&fixture.rom, boot, &resident, &gaps, MAX_CALLED_WORDS);
+        assert_eq!((called.len(), tally.refused), (0, 1));
+        assert!(
+            resident_gaps(&fixture.rom, boot, &resident)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -169,7 +169,7 @@ of each binary. Repeat and interleave timings before drawing conclusions.
 
 ### Native overlays
 
-`build-aot-probe --overlays native` compiles two kinds of code that
+`build-aot-probe --overlays native` compiles three kinds of code that
 `--overlays dynamic` leaves to the dynamic runtime. Discovery supplies every
 address, and `overlay_banks.rs` plans the images:
 
@@ -178,6 +178,14 @@ address, and `overlay_banks.rs` plans the images:
   undecodable word or few control transfers counts as data and is left out.
 - **Resident gaps.** Pages between two proven resident blocks that pass the same
   test. They usually hold functions reached only through pointers.
+- **Called functions.** Boot functions that the proven code or a gap calls or
+  jumps to directly, `bal` included, wherever they are in the boot copy, and the functions those
+  call. The page test never sees one behind the last proven block, and refuses a
+  whole page for one word of data. `called_functions.rs` takes the words from the
+  target to the first return or jump that no earlier branch passes. A function
+  that holds an undecodable word, has no end, or enters code pages that this
+  build compiles for an overlay is refused. These functions are gaps too, and count as unproven everywhere. The
+  code around them compiles as before, for the same extent.
 
 The generated driver stages the images with
 `fn64_abi::recompiled::stage_generated_overlays_v1` before it boots. The next
@@ -272,7 +280,10 @@ Two images that live memory could match at once are never both compiled. An
 overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
 is one whose ROM bytes are not the code that runs, because it is compressed or
 relocated as it loads. The `overlays` object in the build receipt lists each
-exclusion and counts words. `staged_words` and `staged_gap_words` are all words of
+exclusion and counts words. `called` counts the targets that became functions and
+their words, the refused ones, and in `over_limit` those met but left out at
+65,536 words. What only a function left out leads to isn't counted.
+The build also says the last on stderr. `staged_words` and `staged_gap_words` are all words of
 the images and the gaps, including those only the dynamic lane runs.
 `native_words` and `native_gap_words` are the ones that a native turn runs. None of
 them says how much a game runs. For that, the probe prints

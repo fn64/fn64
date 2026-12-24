@@ -19,7 +19,9 @@ const ADDIU_V0: u32 = 0x2402_0000; // addiu v0, zero, 0
 const J_INSTALL: u32 = 0x0800_0000 | 0x7000 >> 2; // j 0x80007000
 const J_SECOND: u32 = 0x0800_0000 | 0x9014 >> 2; // j 0x80009014
 const J_GAP: u32 = 0x0800_0000 | 0x91f0 >> 2; // j 0x800091f0
+const B_OVER_ONE: u32 = 0x1000_0002; // b to the word behind the next two
 const SW_ZERO_PAGE_BEFORE: u32 = 0xAFA0_F000; // sw zero, -4096(sp)
+const SW_T0_A0: u32 = 0xAC88_0000; // sw t0, 0(a0)
 const SW_ZERO_A0: u32 = 0xAC80_0000; // sw zero, 0(a0)
 const TAIL: u32 = 0x2403_0063; // addiu v1, zero, 99
 const OTHER_TAIL: u32 = 0x2403_0064;
@@ -68,6 +70,31 @@ const PROVEN: (u32, &[u32]) = (
     0x8000_9200,
     &[LW_T0, ADDU_T1, ADDIU_V0 | 3, J_INSTALL, ADDIU_T1],
 );
+/// Two unproven functions behind the last proven block, as code that only calls
+/// lead to. The branch in the last word of a page has its delay slot, a load, on
+/// the next one, and its target uses what that loads.
+const CALLED: (u32, &[u32]) = (
+    0x8000_AFF0,
+    &[
+        LW_T0,
+        ADDU_T1,
+        ADDIU_V0 | 5,
+        B_OVER_ONE,
+        LW_T0,
+        ADDIU_V0 | 6,
+        ADDU_T1,
+        J_INSTALL,
+        ADDIU_T1,
+    ],
+);
+/// Stores what it loads from `sp` to `a0`, which can be a word further on.
+const CALLED_THAT_STORES: (u32, &[u32]) = (
+    0x8000_B100,
+    &[LW_T0, SW_T0_A0, NOP, ADDIU_V0 | 11, J_INSTALL, NOP],
+);
+/// A load in the last word of a page, and its use on the next one.
+const CALLED_AT_PAGE_END: (u32, &[u32]) =
+    (0x8000_BFF8, &[ADDIU_V0 | 9, LW_T0, ADDU_T1, J_INSTALL, NOP]);
 
 fn emitted() -> String {
     let mut out = String::from(
@@ -78,6 +105,9 @@ fn emitted() -> String {
         ("OTHER_IMAGE", OTHER_IMAGE),
         ("GAP", GAP),
         ("PROVEN", PROVEN),
+        ("CALLED", CALLED),
+        ("CALLED_THAT_STORES", CALLED_THAT_STORES),
+        ("CALLED_AT_PAGE_END", CALLED_AT_PAGE_END),
     ] {
         write!(
             out,
@@ -133,6 +163,14 @@ fn emitted() -> String {
         Some(PROVEN.1[0]),
         true,
     );
+    for (name, code) in [
+        ("run_called", CALLED),
+        ("run_called_that_stores", CALLED_THAT_STORES),
+        ("run_called_at_page_end", CALLED_AT_PAGE_END),
+    ] {
+        let own = code.0..end(code);
+        out += &turns(name, RESIDENT_BANK, code, own, Some(0), false);
+    }
     // As the resident bank of every AOT build.
     out += &emit_dense_bank_shard_runner_function_with_delay_predecessor(
         &DenseBankShardInput {

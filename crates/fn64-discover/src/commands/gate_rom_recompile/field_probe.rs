@@ -345,6 +345,7 @@ impl Built<'_> {
                 "native_words": images.native,
                 "staged_gap_words": gaps.staged,
                 "native_gap_words": gaps.native,
+                "called": self.plan.called,
                 "lost_words": self.plan.lost,
                 "excluded": self.plan.excluded,
             },
@@ -707,6 +708,45 @@ mod tests {
         }
     }
 
+    fn built(plan: &OverlayPlan, rom_digest: [u8; 32]) -> Built<'_> {
+        Built {
+            rom_digest,
+            plan,
+            shards: 3,
+            units: 2,
+            cache_hits: 1,
+            shard_archive_bytes: 4096,
+            executable_bytes: 8192,
+            driver_cache: Value::Null,
+            preparation_secs: 0.25,
+            emission_secs: 0.5,
+            shard_secs: 1.25,
+            driver_secs: 2.5,
+            build_secs: 4.5,
+        }
+    }
+
+    #[test]
+    fn a_build_that_reached_the_word_limit_says_so_in_its_record() {
+        use clap::Parser;
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--overlays=native",
+        ]);
+        let plan = overlay_banks::tests::plan_at_the_word_limit();
+        let written = built(&plan, [0; 32])
+            .record(&args, "0123abcd", "false")
+            .to_string();
+        let read: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            read["overlays"]["called"],
+            json!({"functions": 2, "words": 6, "refused": 0, "over_limit": 1})
+        );
+    }
+
     /// fn64-shell's `the_builders_own_report_is_understood` reads the same
     /// file, so a change here that the app cannot read fails there.
     #[test]
@@ -732,21 +772,7 @@ mod tests {
             bank_id: 1,
             blocks: Vec::new(),
         });
-        let built = Built {
-            rom_digest: Sha256::digest(image).into(),
-            plan: &plan,
-            shards: 3,
-            units: 2,
-            cache_hits: 1,
-            shard_archive_bytes: 4096,
-            executable_bytes: 8192,
-            driver_cache: Value::Null,
-            preparation_secs: 0.25,
-            emission_secs: 0.5,
-            shard_secs: 1.25,
-            driver_secs: 2.5,
-            build_secs: 4.5,
-        };
+        let built = built(&plan, Sha256::digest(image).into());
         let failed = |error: BuildError| {
             let (mut record, _) = failure_record(args.profile, error);
             // A stamped test binary names its own.

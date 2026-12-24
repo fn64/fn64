@@ -17,7 +17,10 @@ mod emitted {
 }
 use crate::recompiled::generated_overlays::SkippedStage;
 use crate::recompiled::live_program::FORCE_NATIVE_IMAGE_DISPATCH;
-use emitted::{GAP_WORDS, IMAGE_WORDS, OTHER_IMAGE_WORDS, PROVEN_WORDS};
+use emitted::{
+    CALLED_AT_PAGE_END_WORDS, CALLED_THAT_STORES_WORDS, CALLED_WORDS, GAP_WORDS, IMAGE_WORDS,
+    OTHER_IMAGE_WORDS, PROVEN_WORDS,
+};
 
 /// Stands in for the rest of the program: control returns here.
 const RETURN_WORD: u32 = 0x2402_0001;
@@ -36,6 +39,12 @@ const TAIL: usize = IMAGE_WORDS.len() - 1;
 const REGISTER: u32 = 0xa440_0010;
 const GAP_PC: GuestPc = GuestPc::new(0x8000_91f0);
 const PROVEN_PC: GuestPc = GuestPc::new(0x8000_9200);
+/// Unproven functions behind the last proven block. The first has a branch in
+/// the last word of a page, the second stores to `a0`, and the third has a load
+/// in the last word of a page.
+const CALLED_PC: GuestPc = GuestPc::new(0x8000_aff0);
+const CALLED_THAT_STORES_PC: GuestPc = GuestPc::new(0x8000_b100);
+const CALLED_AT_PAGE_END_PC: GuestPc = GuestPc::new(0x8000_bff8);
 const DATA_PC: u32 = 0x8000_a000;
 const THREAD: ThreadId = 0xe0;
 const THREAD_HANDLE: u32 = 0x8000_4000;
@@ -47,6 +56,9 @@ const RESIDENT_ROM: u32 = 0x180;
 const OVER_RESIDENT_ROM: u32 = 0x200;
 /// What the cartridge copy leaves where the image loads.
 const UNDER_IMAGE_ROM: u32 = 0x240;
+const CALLED_ROM: u32 = 0x2a0;
+const CALLED_AT_PAGE_END_ROM: u32 = 0x2d0;
+const CALLED_THAT_STORES_ROM: u32 = 0x2f0;
 const RESIDENT_ARTIFACT: ProgramArtifactIdentity = ProgramArtifactIdentity::new([0xe1; 32]);
 const IMAGE_BANK: BankId = BankId::new(0xe2);
 const OTHER_IMAGE_BANK: BankId = BankId::new(0xe4);
@@ -61,6 +73,8 @@ thread_local! {
     static NATIVE_TURNS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     /// The same for the other image.
     static OTHER_IMAGE_TURNS: Cell<u32> = const { Cell::new(0) };
+    /// What each native entry of the function that stores retired.
+    static STORING_TURNS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// No word equals the resident one at its address.
@@ -89,6 +103,16 @@ fn run_resident(
     match entry.pc {
         INSTALL_PC => BlockRun::new(BlockExit::ThreadReturn, 1),
         pc if pc < PROVEN_PC => counted(1, emitted::run_gap(entry, budget, ctx, mem)),
+        pc if pc >= CALLED_AT_PAGE_END_PC => counted(
+            1,
+            emitted::run_called_at_page_end(entry, budget, ctx, mem),
+        ),
+        pc if pc >= CALLED_THAT_STORES_PC => {
+            let run = counted(1, emitted::run_called_that_stores(entry, budget, ctx, mem));
+            STORING_TURNS.with_borrow_mut(|turns| turns.push(run.instructions));
+            run
+        }
+        pc if pc >= CALLED_PC => counted(1, emitted::run_called(entry, budget, ctx, mem)),
         _ => counted(2, emitted::run_proven(entry, budget, ctx, mem)),
     }
 }
@@ -119,9 +143,15 @@ fn resident_code(gap: bool) -> CodeBank {
         fn64_cpu_runtime::CodeSpan::new(INSTALL_BANK, PROVEN_PC, PROVEN_WORDS.to_vec()).unwrap(),
     ];
     if gap {
-        spans.push(
-            fn64_cpu_runtime::CodeSpan::new(INSTALL_BANK, GAP_PC, GAP_WORDS.to_vec()).unwrap(),
-        );
+        for (pc, words) in [
+            (GAP_PC, &GAP_WORDS[..]),
+            (CALLED_PC, &CALLED_WORDS[..]),
+            (CALLED_THAT_STORES_PC, &CALLED_THAT_STORES_WORDS[..]),
+            (CALLED_AT_PAGE_END_PC, &CALLED_AT_PAGE_END_WORDS[..]),
+        ] {
+            spans
+                .push(fn64_cpu_runtime::CodeSpan::new(INSTALL_BANK, pc, words.to_vec()).unwrap());
+        }
     }
     CodeBank::from_spans(INSTALL_BANK, spans).unwrap()
 }
@@ -175,7 +205,14 @@ fn overlays() -> GeneratedOverlaysV1 {
                 artifact: RESIDENT_ARTIFACT,
             },
         ],
-        resident_gaps: vec![GAP_PC.get()..PROVEN_PC.get()],
+        resident_gaps: vec![
+            GAP_PC.get()..PROVEN_PC.get(),
+            CALLED_PC.get()..CALLED_PC.get() + 4 * CALLED_WORDS.len() as u32,
+            CALLED_THAT_STORES_PC.get()
+                ..CALLED_THAT_STORES_PC.get() + 4 * CALLED_THAT_STORES_WORDS.len() as u32,
+            CALLED_AT_PAGE_END_PC.get()
+                ..CALLED_AT_PAGE_END_PC.get() + 4 * CALLED_AT_PAGE_END_WORDS.len() as u32,
+        ],
     }
 }
 
@@ -211,6 +248,9 @@ fn cartridge() -> Vec<u8> {
         (RESIDENT_ROM, &resident[..]),
         (OVER_RESIDENT_ROM, &over_resident_words()[..]),
         (UNDER_IMAGE_ROM, &[0xdead_beef; IMAGE_WORDS.len()][..]),
+        (CALLED_ROM, &CALLED_WORDS[..]),
+        (CALLED_AT_PAGE_END_ROM, &CALLED_AT_PAGE_END_WORDS[..]),
+        (CALLED_THAT_STORES_ROM, &CALLED_THAT_STORES_WORDS[..]),
     ] {
         for (index, word) in words.iter().enumerate() {
             let at = at as usize + index * 4;
@@ -233,6 +273,7 @@ fn boot_with(dynamic: bool) -> Result<Booted, BootstrapImportErrorV1> {
     with_host(|host| *host = crate::HostState::default());
     NATIVE_TURNS.set([0; 3]);
     OTHER_IMAGE_TURNS.set(0);
+    STORING_TURNS.take();
     let rom = cartridge();
     crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
     crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
@@ -248,6 +289,17 @@ fn boot_with(dynamic: bool) -> Result<Booted, BootstrapImportErrorV1> {
         (RETURN_ROM, INSTALL_PC, 4),
         (RESIDENT_ROM, GAP_PC, resident_len),
         (UNDER_IMAGE_ROM, IMAGE_PC, 4 * IMAGE_WORDS.len() as u32),
+        (CALLED_ROM, CALLED_PC, 4 * CALLED_WORDS.len() as u32),
+        (
+            CALLED_THAT_STORES_ROM,
+            CALLED_THAT_STORES_PC,
+            4 * CALLED_THAT_STORES_WORDS.len() as u32,
+        ),
+        (
+            CALLED_AT_PAGE_END_ROM,
+            CALLED_AT_PAGE_END_PC,
+            4 * CALLED_AT_PAGE_END_WORDS.len() as u32,
+        ),
     ] {
         bootstrap
             .publish_resident_rom_image(rom_start, pc.get(), len)
@@ -646,6 +698,68 @@ fn a_patched_gap_word_never_splits_a_turn() {
 }
 
 #[test]
+fn a_called_function_behind_the_proven_code_takes_the_dynamic_builds_turns() {
+    // Two turns each: the branch takes its delay slot along from the next page,
+    // and straight code stops at the page boundary.
+    let calls = in_both_builds([0, 4, 0], |booted| {
+        vec![booted.call(CALLED_PC), booted.call(CALLED_AT_PAGE_END_PC)]
+    });
+    assert_eq!((calls[0].v0, calls[0].t1, calls[0].instructions), (5, 43, 9));
+    assert_eq!((calls[1].v0, calls[1].t1, calls[1].instructions), (9, 42, 6));
+    // The first function's first use is in its load's turn. The other two uses
+    // are not, so neither books an interlock.
+    assert_eq!(calls[0].stall, 2 * LINE_MISS + 1);
+    assert_eq!(calls[1].stall, 2 * LINE_MISS);
+}
+
+#[test]
+fn a_changed_word_of_a_called_function_runs_as_the_guest_wrote_it() {
+    // The turn with the changed word is dynamic, and the other one still native.
+    let calls = in_both_builds([0, 4, 0], |booted| {
+        let mut calls = vec![booted.call(CALLED_PC)];
+        // The delay slot on the next page, then a word of the second turn.
+        for (word, patch) in [(4, ADDIU_V0_9), (6, ADDIU_V0_9)] {
+            booted.store(CALLED_PC.get() + 4 * word, patch);
+            calls.push(booted.call(CALLED_PC));
+            booted.store(CALLED_PC.get() + 4 * word, CALLED_WORDS[word as usize]);
+        }
+        calls
+    });
+    assert_eq!([calls[0].v0, calls[1].v0, calls[2].v0], [5, 9, 9]);
+}
+
+#[test]
+fn a_called_function_that_stores_over_its_own_turn_runs_what_it_stored() {
+    let calls = in_both_builds([0, 2, 0], |booted| {
+        booted.store(DATA_PC, ADDIU_V0_9);
+        // To data first, then to the `addiu v0` two words behind the store.
+        [DATA_PC + 8, CALLED_THAT_STORES_PC.get() + 12]
+            .map(|a0| booted.call_with(CALLED_THAT_STORES_PC, DATA_PC, a0))
+            .to_vec()
+    });
+    assert_eq!((calls[0].v0, calls[1].v0), (11, 9));
+    assert_eq!(calls[0].instructions, calls[1].instructions);
+    // The whole first turn is native. The second one stops behind its store,
+    // and native code refuses the rest.
+    let native: Vec<u32> = STORING_TURNS.take();
+    assert_eq!(native[..2], [6, 2], "{native:?}");
+    assert!(native[2..].iter().all(|&retired| retired == 0));
+}
+
+#[test]
+fn writing_over_a_called_function_that_never_runs_costs_the_guest_nothing() {
+    // A target can be data that decodes. The guest writes it like any data.
+    let calls = in_both_builds([0, 0, 2], |booted| {
+        let before = booted.call(PROVEN_PC);
+        for (word, _) in CALLED_WORDS.iter().enumerate() {
+            booted.store(CALLED_PC.get() + 4 * word as u32, 0x1234_5678);
+        }
+        vec![before, booted.call(PROVEN_PC)]
+    });
+    assert_eq!(calls[0], calls[1]);
+}
+
+#[test]
 fn an_overlay_over_resident_code_runs_its_own_words_and_the_code_comes_back() {
     let resident_len = GAP_WORDS.len() + PROVEN_WORDS.len();
     let calls = in_both_builds([0, 2, 4], |booted| {
@@ -821,6 +935,17 @@ fn boot_bytes_under_an_image_need_a_publication() {
     for (rom_start, pc, len) in [
         (RETURN_ROM, INSTALL_PC, 4),
         (RESIDENT_ROM, GAP_PC, resident_len),
+        (CALLED_ROM, CALLED_PC, 4 * CALLED_WORDS.len() as u32),
+        (
+            CALLED_THAT_STORES_ROM,
+            CALLED_THAT_STORES_PC,
+            4 * CALLED_THAT_STORES_WORDS.len() as u32,
+        ),
+        (
+            CALLED_AT_PAGE_END_ROM,
+            CALLED_AT_PAGE_END_PC,
+            4 * CALLED_AT_PAGE_END_WORDS.len() as u32,
+        ),
     ] {
         bootstrap
             .publish_resident_rom_image(rom_start, pc.get(), len)

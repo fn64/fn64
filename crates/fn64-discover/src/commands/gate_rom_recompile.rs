@@ -33,6 +33,7 @@
 //!   spawns do not share Cargo's job limit, so corpus sweeps set this.
 
 pub(super) mod build_profile;
+mod called_functions;
 mod cargo_artifacts;
 pub(crate) mod diagnose_boot_pi_dma;
 mod driver_cache;
