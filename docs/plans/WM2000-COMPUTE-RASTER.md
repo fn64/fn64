@@ -506,7 +506,9 @@ The shell starts sharpening after eight consecutive on-time results. A late,
 unsupported or refused result returns to original pixels at once. Recovery
 requires 120 consecutive on-time results. Another miss within 120 enhanced
 fields doubles that requirement up to 480. A stable run restores the 120-field
-threshold for the next recovery. These are presentation policy choices in
+threshold for the next recovery. A successful state load, undo or redo
+discards the queued original and restarts the eight-field warm-up, even if
+the next retrace looks continuous. These are presentation policy choices in
 `geometry_playback.rs`. They do not change guest timing or the chosen scale.
 
 The final `fn64-geometry-playback` line counts quality `switches` across
@@ -515,7 +517,8 @@ play time for switches per second. `unavailable`, `late`, `rejected` and
 `warming` count original selections due to an unsupported offer, no matching
 result at the deadline, a rejected result and recovery respectively.
 `finished` counts successful worker publications. `ready_overwrites` counts
-those evicted by a full queue. `finished_unshown` subtracts distinct enhanced
+images evicted by a full queue while their scene and settings are still
+current. `finished_unshown` subtracts distinct enhanced
 submissions from publications, so it includes warm-up, stale and still-queued
 images at exit. The original may still show the same game content.
 

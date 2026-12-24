@@ -4396,6 +4396,7 @@ mod game {
         /// here that paces or compares against them starts over.
         #[cfg(not(fn64_game_linked))]
         fn follow_loaded_timeline(&mut self) {
+            self.geometry_playback.reset();
             self.emulated_wall_clock = None;
             self.boot_held_advance = None;
             self.last_swap_count = fn64_abi::vi_swap_count();

@@ -246,10 +246,9 @@ impl Shared {
                 // the worker or make its backlog unbounded.
                 if slots.ready.len() == READY_CAPACITY {
                     old = slots.ready.pop_front();
-                    if old
-                        .as_ref()
-                        .is_some_and(|(_, image)| image.presentation_geometry().is_ok())
-                    {
+                    if old.as_ref().is_some_and(|(stamp, image)| {
+                        *stamp == epoch && image.presentation_geometry().is_ok()
+                    }) {
                         self.ready_overwrites.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -447,6 +446,14 @@ mod tests {
         count: usize,
         inspect: impl FnOnce(&PresentationGeometryControl, &[PresentedPostViField]),
     ) {
+        run_burst(count, None, inspect);
+    }
+
+    fn run_burst(
+        count: usize,
+        invalidate_after: Option<usize>,
+        inspect: impl FnOnce(&PresentationGeometryControl, &[PresentedPostViField]),
+    ) {
         let control = PresentationGeometryControl::default();
         control.set_scale(Some(PresentationGeometryScale::X2));
         let state = &control.0;
@@ -468,7 +475,10 @@ mod tests {
             })
             .unwrap();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        for frame in &frames[1..] {
+        for (finished, frame) in frames[1..].iter().enumerate() {
+            if Some(finished) == invalidate_after {
+                state.invalidate_scene();
+            }
             state.submit(job(state, frame)).unwrap();
             resume.send(()).unwrap();
             started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -518,6 +528,20 @@ mod tests {
                     .unwrap()
                     .same_native_field(frame));
             }
+        });
+    }
+
+    #[test]
+    fn evicting_already_invalidated_results_is_not_queue_loss() {
+        // Two published results and one running job become stale together.
+        run_burst(4, Some(2), |control, frames| {
+            assert_eq!(control.finished_images(), 3);
+            assert_eq!(control.ready_overwrites(), 0);
+            assert!(control
+                .take_completed()
+                .unwrap()
+                .same_native_field(&frames[3]));
+            assert!(control.take_completed().is_none());
         });
     }
 

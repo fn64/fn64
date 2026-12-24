@@ -273,7 +273,7 @@ impl GeometryPlayback {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fn64_render::{PresentationGeometry, ViPresentation, ViScanoutRegisters, ViScanoutState};
     fn field(tick: u64) -> PresentedPostViField {
@@ -352,6 +352,22 @@ mod tests {
         result: Option<PresentedPostViField>,
     ) -> FrameChoice {
         buffer.select(Some(current), result, 2, 1, CameraAspect::Original, 10)
+    }
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    pub(crate) fn prime_from(buffer: &mut GeometryPlayback, start: u64) -> u64 {
+        let mut previous = field(start);
+        assert!(
+            matches!(choose(buffer, &previous, None), FrameChoice::Current),
+            "the first field must come from the restored timeline"
+        );
+        for i in 1..=PRIME {
+            let current = field(start + u64::from(i) * 10);
+            let choice = choose(buffer, &current, Some(complete(&previous)));
+            assert_eq!(enhanced(&choice), i == PRIME, "field {i} after restore");
+            previous = current;
+        }
+        previous.presentation().noise_seed + 10
     }
 
     #[test]

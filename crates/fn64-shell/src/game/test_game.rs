@@ -293,6 +293,16 @@ fn child() {
             trial::play(&knobs, 20);
         }
         "early play" => early_play(&knobs),
+        "restore geometry" => {
+            use crate::geometry_playback::tests::prime_from;
+            let (mut shell, _abi) = boot(&knobs);
+            let next = prime_from(&mut shell.geometry_playback, 100);
+            // A restored timeline can start exactly one retrace after the old one.
+            shell.follow_loaded_timeline();
+            prime_from(&mut shell.geometry_playback, next);
+            shell.follow_loaded_timeline();
+            prime_from(&mut shell.geometry_playback, 10);
+        }
         "pak" => leave_during_a_pak_write(knobs),
         "leave" => leave(knobs, Disk::Works),
         "leave, no disk" => leave(knobs, Disk::Fake(SaveType::FlashRam)),
@@ -688,6 +698,12 @@ fn early_play(knobs: &Knobs) {
     });
     session.unwrap().wait_ready();
     panic!("the game ended early");
+}
+
+#[test]
+fn loaded_timeline_discards_the_old_field_and_primes_from_scratch() {
+    let output = GAME.play("restore geometry");
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
