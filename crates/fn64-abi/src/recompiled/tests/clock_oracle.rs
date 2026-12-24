@@ -911,7 +911,9 @@ fn annulled_bltzall_writes_the_link_but_skips_multiply_latency_and_effects() {
 
 #[test]
 fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
-    for refused in [true, false] {
+    // Without the live program's watch on its code, the turn itself has to see
+    // that the words behind its store changed.
+    for (refused, watched) in [(true, true), (false, true), (false, false)] {
         let mut m = Machine::new(
             Lane::Fixed,
             code::REPLACE,
@@ -923,6 +925,9 @@ fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
         put_physical_word(&mut m.ram, 0x4000, 0x2402_000b);
         if refused {
             put_physical_word(&mut m.ram, 0x2020, 1);
+        }
+        if !watched {
+            fn64_cpu_runtime::set_guest_write_boundary_observer(None);
         }
         let run = run_attempt(&mut m, code::replace_fixed, 0, 11);
         assert_eq!(run.instructions, if refused { 0 } else { 2 });

@@ -134,6 +134,32 @@ pub fn emit_all(out: &mut String) {
             ADDIU_T1,
         ]),
     );
+    // b +1 / mfc0 t1,Count, then b +1 / mfc0 t2,Random
+    all(
+        "xslotread",
+        spin_after(&[
+            0,
+            LW_T0,
+            0x1000_0001,
+            0x4009_4800,
+            0,
+            0x1000_0001,
+            0x400a_0800,
+            0,
+        ]),
+    );
+    // lui t3,0xa000 / ori t3,t3,0x4000 / ll t0,0(t3) / sc t1,0(t3): in KSEG1
+    all(
+        "xlocked",
+        spin_after(&[
+            0x3c0b_a000,
+            0x356b_4000,
+            0xc168_0000,
+            ADDIU_T1,
+            0xe169_0000,
+            0,
+        ]),
+    );
     all(
         "xcount",
         spin_after(&[0, 0, 0x4085_4800, 0, 0x4009_4800, 0, 0]),

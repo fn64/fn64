@@ -445,6 +445,24 @@ fn s7b_an_interrupt_gate_equals_the_stepper() {
     report.finish();
 }
 
+/// Count and Random, read in a slot.
+#[test]
+fn s7b_a_read_in_a_slot_equals_the_stepper() {
+    let mut report = Report::default();
+    let program = program!(XSLOTREAD, xslotread, xslotread_sparse, xslotread_fixed);
+    agrees_with_stepper("a read in a slot", &program, 0, 1..160, &mut report);
+    report.finish();
+}
+
+/// SC compares the address that LL was given, not the KSEG0 one of its span.
+#[test]
+fn s7b_a_link_in_kseg1_equals_the_stepper() {
+    let mut report = Report::default();
+    let program = program!(XLOCKED, xlocked, xlocked_sparse, xlocked_fixed);
+    agrees_with_stepper("a link in KSEG1", &program, u32::MAX, 1..12, &mut report);
+    report.finish();
+}
+
 /// The gate only takes a turn of its own where it admits a line that it did not
 /// admit when the span began.
 #[test]

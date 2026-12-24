@@ -567,9 +567,55 @@ mod tests {
         ] {
             assert_eq!(may(start, from, to), want, "{start:#x} {from:#x} {to:#x}");
         }
-        sampled(on, || sampled(0, || ()));
         ctx.cop0_status = RCP;
+        sampled(0, || {
+            sampled(on, || assert!(may_write_status(&ctx, on)));
+            assert!(!may_write_status(&ctx, on));
+        });
+        sampled(on, || ());
         assert!(!may_write_status(&ctx, on), "outside a span");
+    }
+
+    #[test]
+    fn a_slot_leaves_every_mtc0_to_the_stepper() {
+        for cop0d in 0..32 {
+            let write = Instruction::Mtc0 { rt: 31, cop0d };
+            assert!(never_runs_in_slot(write), "{cop0d}");
+            assert_eq!(never_runs(write), !matches!(cop0d, 12 | 14), "{cop0d}");
+        }
+    }
+
+    /// The dispatcher has to see a store that changed code before it enters
+    /// anything else, also one in a slot.
+    #[test]
+    fn a_turn_hands_over_the_request_of_its_store() {
+        const WORDS: &[u32] = &[B, 0];
+        let costs: &[u64] = Box::leak(word_costs(START, WORDS).into_boxed_slice());
+        let key = ExecutionKey::new(BankId::new(1), GuestPc::new(START));
+        let changed = |_| crate::runtime::GuestWriteBoundary::ExecutableChanged;
+        crate::runtime::set_guest_write_boundary_observer(Some(changed));
+        let mut bytes = [0; 16];
+        let mut mem = Rdram::new(&mut bytes);
+        for stored in [false, true] {
+            let mut ctx = RecompContext::new();
+            let end = InstructionBudget::new(4096).unwrap();
+            let run = within(Some(u32::MAX), || {
+                let (account, _) = TurnAccount::open(key, end, WORDS, costs).unwrap();
+                if stored {
+                    mem.store_w(0xffff_ffff_8000_0008, 1);
+                }
+                let exit = BlockExit::Transfer(key);
+                account.close(exit, 2, 0, TransferPolicy::Carry, &mut ctx)
+            });
+            let handed_over =
+                matches!(run.exit, BlockExit::ExecutableWrite { resume, .. } if resume == key);
+            assert_eq!(handed_over, stored, "{:?}", run.exit);
+            assert!(!with_execution(
+                |execution| execution.block_exit_request_pending()
+            ));
+        }
+        crate::runtime::set_guest_write_boundary_observer(None);
+        cpi::reset_icache();
     }
 
     #[test]
