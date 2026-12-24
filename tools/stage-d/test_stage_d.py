@@ -592,7 +592,7 @@ class Comparable(unittest.TestCase):
     """The generic player's three records of one ROM."""
     OLD = STAMP
     NEW = STAMP | {"timing_revision": "issue"}
-    COLD = {"save_type": "SramBanked", "save": "blank", "controller_pak": "none"}
+    COLD = {"save_type": "SramBanked", "save": "blank", "accessory": "none"}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -631,7 +631,7 @@ class Comparable(unittest.TestCase):
     def test_records_of_one_stamp_or_all_from_before_stamps_are_scored(self):
         saved_nothing = {"save": {"written_at_start": False, "pak": {"written_at_start": False}}}
         for change in ({}, saved_nothing, {"timing_stamp": self.NEW, "power_on": self.COLD},
-                       {"timing_stamp": self.NEW, "power_on": self.COLD | {"controller_pak": "blank"}}):
+                       {"timing_stamp": self.NEW, "power_on": self.COLD | {"accessory": "blank"}}):
             with self.subTest(change=change):
                 records = self.roles(change, change, change)
                 self.assertTrue(stage_d.verdict(*records, CRIT)["d2"])
@@ -647,7 +647,7 @@ class Comparable(unittest.TestCase):
 
     def test_a_generic_run_from_a_save_is_never_scored(self):
         written = {"sha256": "1" * 64}
-        for change in ({"power_on": self.COLD | {"save": written}}, {"power_on": self.COLD | {"controller_pak": written}},
+        for change in ({"power_on": self.COLD | {"save": written}}, {"power_on": self.COLD | {"accessory": written}},
                        {"save": {"written_at_start": True, "pak": None}},
                        {"save": {"written_at_start": False, "pak": {"written_at_start": True}}}):
             with self.subTest(change=change):
@@ -674,7 +674,7 @@ class Comparable(unittest.TestCase):
 
 
 class FieldScripts(unittest.TestCase):
-    BLANK = {"save_type": "neutral", "save": "blank", "controller_pak": "none"}
+    BLANK = {"save_type": "neutral", "save": "blank", "accessory": "none"}
     BEGAN = BLANK | {"save_type": "SramBanked"}
     # Part of every path here. No refusal, record or result may repeat it.
     PRIVATE = "private-name"
@@ -985,9 +985,9 @@ class FieldScripts(unittest.TestCase):
     def test_a_record_that_began_otherwise_than_its_script_says_is_never_scored(self):
         saved = self.saved()
         for start, began, others in (
-                (self.BLANK, self.BEGAN, ({"save": {"sha256": "1" * 64}}, {"controller_pak": "blank"}, {"save_type": "disk"},
-                                          {"save_type": None})),
-                (saved, {"save_type": "Eeprom4k", "save": {"sha256": saved["save"]["sha256"]}, "controller_pak": "none"},
+                (self.BLANK, self.BEGAN, ({"save": {"sha256": "1" * 64}}, {"accessory": "blank"},
+                                          {"accessory": "rumble"}, {"save_type": "disk"}, {"save_type": None})),
+                (saved, {"save_type": "Eeprom4k", "save": {"sha256": saved["save"]["sha256"]}, "accessory": "none"},
                  ({"save": "blank"}, {"save": {"sha256": "1" * 64}}, {"save_type": "SramBanked"}))):
             table = self.write_table("t.json", start=start)
             self.table_id = hashlib.sha256(table.read_bytes()).hexdigest()
@@ -1020,7 +1020,7 @@ class FieldScripts(unittest.TestCase):
         for start, why in ((good | {"save": good["save"] | {"sha256": "0" * 64}}, "not the table's"),
                            (good | {"save_type": "sram"}, "the device has 32768"),
                            (good | {"save": good["save"] | {"path": str(self.tmp / "absent")}}, "unreadable"),
-                           ({k: v for k, v in good.items() if k != "controller_pak"}, "missing field")):
+                           ({k: v for k, v in good.items() if k != "accessory"}, "missing field")):
             with self.subTest(why=why):
                 self.assertIn(why, self.refuse_run("--field-scripts", str(self.write_table("t.json", start=start))))
         self.assertEqual(self.files(), set())
@@ -1038,7 +1038,7 @@ class FieldScripts(unittest.TestCase):
                 ("role", lambda: (role.mkdir(parents=True), os.link(file, role / "stderr.log")), file),
                 ("named", lambda: named.write_bytes(data), named),
                 ("inside", lambda: (inside.parent.mkdir(), inside.write_bytes(data)), inside)):
-            for key in ("save", "controller_pak"):
+            for key in ("save", "accessory"):
                 with self.subTest(name=name, key=key):
                     place()
                     given = {"path": str(path), "sha256": start["save"]["sha256"]}
@@ -1059,7 +1059,7 @@ class FieldScripts(unittest.TestCase):
     def test_a_starting_file_that_cannot_be_looked_up_is_refused_without_its_path(self):
         start = self.saved()
         blocked = {"path": str(Path(start["save"]["path"]) / "a.sav"), "sha256": start["save"]["sha256"]}
-        for key, what in (("save", "starting save"), ("controller_pak", "Controller Pak")):
+        for key, what in (("save", "starting save"), ("accessory", "Controller Pak")):
             with self.subTest(key=key):
                 table = self.write_table("t.json", start=(start if key == "save" else self.BLANK) | {key: blocked})
                 refused = f"{what} {self.ROM[:12]} is unreadable: "
@@ -1248,7 +1248,7 @@ class FieldScripts(unittest.TestCase):
         script.write_text(json.dumps([[0, 0, 0]] * 2 * N))
         entry = self.entry(path=str(script), sha256=hashlib.sha256(script.read_bytes()).hexdigest(), fields=2 * N)
         table = self.write_doc("three.json", {"schema": field_scripts.SCHEMA, "scripts": {
-            self.ROM: self.entry(start=self.BLANK | {"controller_pak": "blank"}), rom: entry,
+            self.ROM: self.entry(start=self.BLANK | {"accessory": "rumble"}), rom: entry,
             saved: self.entry(start=self.saved())}})
         self.bind(table)
         expected = stage_d.check_field_scripts(self.out, self.sel, CRIT)

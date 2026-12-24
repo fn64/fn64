@@ -278,9 +278,10 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   The generic player's count stays the score of record: a scripted D2 is
   reported beside it and never added to it.
 - **Evidence.** `run.json` gains `field_script` (what was played, and the
-  starting save and pak by digest, with "none" for no pak) and
-  `final_state` (virtual time and a digest of guest RDRAM after the last field;
-  CPU and device registers are not covered). `policy` reads `field-script`, and
+  starting save and port 1's accessory: a Controller Pak by digest, "blank",
+  "rumble" or "none") and `final_state` (virtual time and a digest of guest
+  RDRAM after the last field; CPU and device registers are not covered).
+  `policy` reads `field-script`, and
   `policy_sha256` is the script's digest. Holds are the script's runs of equal
   rows, with reason `script`.
 

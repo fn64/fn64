@@ -78,10 +78,10 @@ def rows(run: dict) -> list[list[int]]:
 def start_of(run: dict, files: dict[str, Path]) -> dict:
     """The table's `start` for what the run began with. `files` holds the given saves by digest."""
     began = run.get("power_on")
-    need(isinstance(began, dict) and set(began) == {"save_type", "save", "controller_pak"}
+    need(isinstance(began, dict) and set(began) == {"save_type", "save", "accessory"}
          and isinstance(began["save_type"], str) and began["save_type"] in field_scripts.DEVICES, "it does not say what it began with")
     start = {"save_type": field_scripts.DEVICES[began["save_type"]]}
-    for key, what in (("save", "save"), ("controller_pak", "Controller Pak")):
+    for key, what in (("save", "save"), ("accessory", "Controller Pak")):
         held = began[key]
         if isinstance(held, dict):
             digest = held.get("sha256")

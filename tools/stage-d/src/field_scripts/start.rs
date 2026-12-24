@@ -1,4 +1,4 @@
-//! A script's `start`: what the cartridge save and the Controller Pak hold at power-on.
+//! A script's `start`: what the cartridge save holds and what is in controller port 1 at power-on.
 //!
 //! Files are the app's own `.sav` and `.mpk` contents, with no format around them. Each is read
 //! once, checked and played from memory, so a run never writes to one and every run of a game
@@ -48,7 +48,7 @@ impl fmt::Display for Problem {
 pub struct Start {
     save_type: Device,
     save: Save,
-    controller_pak: Pak,
+    accessory: Accessory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -125,13 +125,15 @@ impl TryFrom<WordOrFile> for Save {
 
 #[derive(Deserialize)]
 #[serde(try_from = "WordOrFile")]
-enum Pak {
+enum Accessory {
     None,
+    Rumble,
+    /// This and a file are a Controller Pak.
     Blank,
     File(File),
 }
 
-impl TryFrom<WordOrFile> for Pak {
+impl TryFrom<WordOrFile> for Accessory {
     type Error = &'static str;
 
     fn try_from(value: WordOrFile) -> Result<Self, Self::Error> {
@@ -139,8 +141,9 @@ impl TryFrom<WordOrFile> for Pak {
             WordOrFile::File(Object(file)) => Ok(Self::File(file)),
             WordOrFile::Word(word) => match word.as_str() {
                 "none" => Ok(Self::None),
+                "rumble" => Ok(Self::Rumble),
                 "blank" => Ok(Self::Blank),
-                _ => Err("unknown controller_pak"),
+                _ => Err("unknown accessory"),
             },
         }
     }
@@ -209,7 +212,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 pub struct Record {
     save_type: Device,
     pub save: Held,
-    pub controller_pak: Held,
+    pub accessory: Held,
 }
 
 /// The checked contents, in memory.
@@ -218,7 +221,24 @@ pub struct Loaded {
     /// `None` leaves the choice to the boot.
     pub save_type: Option<SaveType>,
     save: Option<Vec<u8>>,
-    pub controller_pak: Option<ControllerPak>,
+    pub accessory: Option<Plugged>,
+}
+
+/// What goes into port 1, by the same calls as in the app.
+pub enum Plugged {
+    Rumble,
+    Pak(ControllerPak),
+}
+
+impl Plugged {
+    pub fn plug_in(self) {
+        match self {
+            Self::Rumble => {
+                fn64_boot_harness::sync_pif_ports(0, 0b0001, 1, fn64_abi::set_controller_port_state);
+            }
+            Self::Pak(pak) => fn64_abi::attach_controller_pak(0, pak),
+        }
+    }
 }
 
 impl Loaded {
@@ -242,18 +262,19 @@ impl Start {
             (Save::File(_), Device::Neutral) => return Err(Rejection::Start(save, Problem::NoSaveType)),
             (Save::File(file), _) => file.check(save)?,
         };
-        let controller_pak = match &self.controller_pak {
-            Pak::None => Held::None,
-            Pak::Blank => Held::Blank,
-            Pak::File(file) => file.check(pak)?,
+        let accessory = match &self.accessory {
+            Accessory::None => Held::None,
+            Accessory::Rumble => Held::Rumble,
+            Accessory::Blank => Held::Blank,
+            Accessory::File(file) => file.check(pak)?,
         };
-        Ok(Record { save_type: self.save_type, save, controller_pak })
+        Ok(Record { save_type: self.save_type, save, accessory })
     }
 
     /// Refuse a file the run could write over: one in `out_dir`, or one that a name there leads to.
     pub fn check_apart_from(&self, out_dir: &Path, rom: &str) -> Result<(), Rejection> {
         let save = if let Save::File(file) = &self.save { Some((file, Source::save(rom))) } else { None };
-        let pak = if let Pak::File(file) = &self.controller_pak { Some((file, Source::pak(rom))) } else { None };
+        let pak = if let Accessory::File(file) = &self.accessory { Some((file, Source::pak(rom))) } else { None };
         let files: Vec<_> = save.into_iter().chain(pak).collect();
         if files.is_empty() {
             return Ok(());
@@ -289,20 +310,21 @@ impl Start {
             }
             _ => None,
         };
-        let controller_pak = match &self.controller_pak {
-            Pak::None => None,
-            Pak::Blank => Some(ControllerPak::new()),
-            Pak::File(file) => {
+        let accessory = match &self.accessory {
+            Accessory::None => None,
+            Accessory::Rumble => Some(Plugged::Rumble),
+            Accessory::Blank => Some(Plugged::Pak(ControllerPak::new())),
+            Accessory::File(file) => {
                 let source = Source::pak(rom);
                 let bytes = file.read(&source, SaveType::ControllerPak.byte_len())?;
                 if bytes[..] == *ControllerPak::new().raw_image() {
                     return Err(Rejection::Start(source, Problem::Blank));
                 }
                 let pak = ControllerPak::from_raw_image(bytes.into_boxed_slice());
-                Some(pak.map_err(|_| Rejection::Start(source, Problem::Banks))?)
+                Some(Plugged::Pak(pak.map_err(|_| Rejection::Start(source, Problem::Banks))?))
             }
         };
-        Ok(Loaded { record, save_type, save, controller_pak })
+        Ok(Loaded { record, save_type, save, accessory })
     }
 }
 

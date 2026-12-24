@@ -19,7 +19,7 @@ import script_from_run  # noqa: E402
 import stage_d  # noqa: E402
 
 ROM = "ab" * 32
-BLANK = {"save_type": "SramBanked", "save": "blank", "controller_pak": "none"}
+BLANK = {"save_type": "SramBanked", "save": "blank", "accessory": "none"}
 FIELDS = 120
 STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
 
@@ -102,9 +102,9 @@ class ScriptFromRun(unittest.TestCase):
             ({"power_on": BLANK | {"save_type": "ControllerPak"}}, "what it began with"),
             ({"power_on": BLANK | {"save_type": []}}, "what it began with"),
             ({"power_on": {"save_type": "SramBanked", "save": "blank"}}, "what it began with"),
-            ({"power_on": BLANK | {"controller_pak": None}}, "Controller Pak"),
+            ({"power_on": BLANK | {"accessory": None}}, "Controller Pak"),
             ({"power_on": BLANK | {"save": {"sha256": "0" * 64}}}, "a save that no --starting-file holds"),
-            ({"power_on": BLANK | {"controller_pak": {"sha256": "0" * 64}}}, "a Controller Pak that no --starting-file"),
+            ({"power_on": BLANK | {"accessory": {"sha256": "0" * 64}}}, "a Controller Pak that no --starting-file"),
             ({"schema": "fn64.stage-d.clock-shifted-run.v1"}, "not a fn64.stage-d.run.v1 record"),
             ({"vi_fields": float(FIELDS)}, "last field"), ({"vi_fields": FIELDS - 1}, "last field"),
             ({"target_fields": FIELDS + 1}, "last field"), ({"target_fields": 0, "vi_fields": 0}, "length"),
@@ -125,9 +125,10 @@ class ScriptFromRun(unittest.TestCase):
         return field_scripts.Table((self.out / "table.json").read_bytes()).scripts[ROM]["start"]
 
     def test_a_script_begins_with_what_its_run_did(self):
-        blank = {"save_type": "sram", "save": "blank", "controller_pak": "none"}
+        blank = {"save_type": "sram", "save": "blank", "accessory": "none"}
         self.assertEqual(self.start(), blank)
-        self.assertEqual(self.start(controller_pak="blank"), blank | {"controller_pak": "blank"})
+        for held in ("blank", "rumble"):
+            self.assertEqual(self.start(accessory=held), blank | {"accessory": held})
         for booted, named in (("Eeprom4k", "eeprom4k"), ("Eeprom16k", "eeprom16k"), ("FlashRam", "flash")):
             self.assertEqual(self.start(save_type=booted), blank | {"save_type": named})
         save, pak = self.tmp / "a.sav", self.tmp / "a.mpk"
@@ -135,10 +136,10 @@ class ScriptFromRun(unittest.TestCase):
         pak.write_bytes(b"\2" * field_scripts.PAK_BYTES)
         digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (save, pak)]
         given = ("--starting-file", save, "--starting-file", pak)
-        began = {"save_type": "Eeprom4k", "save": {"sha256": digests[0]}, "controller_pak": {"sha256": digests[1]}}
+        began = {"save_type": "Eeprom4k", "save": {"sha256": digests[0]}, "accessory": {"sha256": digests[1]}}
         self.assertEqual(self.start(*given, **began), {
             "save_type": "eeprom4k", "save": {"path": str(save), "sha256": digests[0]},
-            "controller_pak": {"path": str(pak), "sha256": digests[1]}})
+            "accessory": {"path": str(pak), "sha256": digests[1]}})
         # A file no run began with is not attached to one.
         self.assertEqual(self.start(*given), blank)
 

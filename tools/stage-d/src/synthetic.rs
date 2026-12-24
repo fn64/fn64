@@ -19,6 +19,7 @@ const SAVE_COPY: u32 = 0x0013_0000;
 const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
 /// Set, the child panics at boot; "locked" does it where the panic hook cannot read the run.
 const CHILD_PANICS: &str = "STAGE_D_SYNTHETIC_CHILD_PANICS";
+const CHILD_APP_PORTS: &str = "STAGE_D_SYNTHETIC_CHILD_APP_PORTS";
 
 const ZERO: u32 = 0;
 const T0: u32 = 8;
@@ -77,7 +78,8 @@ enum Seed {
     One,
     /// CP0 Count, as games seed their random numbers.
     Count,
-    /// The first word of the cartridge's SRAM and the last data byte of the Controller Pak.
+    /// The first word of the cartridge's SRAM and the last words port 1's accessory answers for its
+    /// last page and for the block that tells what it is.
     Saves,
 }
 
@@ -107,22 +109,18 @@ fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
         store(&mut code, 0xa460_000c, 7);
         code.extend([lui(T0, 0xa460), lw(T1, 0x10, T0), andi(T1, T1, 3), bne(T1, ZERO, -3), NOP]);
         store(&mut code, 0xa460_0010, 2);
-        // One "read accessory" command for block 0x7fe0, whose address carries a 5-bit checksum.
-        for (index, word) in [0x0321_027f, 0xecff_ffff].into_iter().chain([u32::MAX; 7]).enumerate() {
-            store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 4 * index as u32, word);
+        code.extend([lui(T0, 0xa000 + (SAVE_COPY >> 16)), lw(T1, 0, T0), addu(S1, S1, T1)]);
+        // "Read accessory" commands for blocks 0x7fe0 and 0x8000. An address carries a 5-bit checksum.
+        for command in [[0x0321_027f, 0xecff_ffff], [0x0321_0280, 0x01ff_ffff]] {
+            for (index, word) in command.into_iter().chain([u32::MAX; 7]).enumerate() {
+                store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 4 * index as u32, word);
+            }
+            store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 36, 0xffff_fe00);
+            store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 60, 1);
+            si_dma(&mut code, 0x80, 0x10);
+            si_dma(&mut code, 0xc0, 0x04);
+            code.extend([lui(T0, 0xa000 + (PIF_BLOCK >> 16)), lw(T1, 0xc0 + 36, T0), addu(S1, S1, T1)]);
         }
-        store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 36, 0xffff_fe00);
-        store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 60, 1);
-        si_dma(&mut code, 0x80, 0x10);
-        si_dma(&mut code, 0xc0, 0x04);
-        code.extend([
-            lui(T0, 0xa000 + (SAVE_COPY >> 16)),
-            lw(T1, 0, T0),
-            addu(S1, S1, T1),
-            lui(T0, 0xa000 + (PIF_BLOCK >> 16)),
-            lw(T1, 0xc0 + 36, T0),
-            addu(S1, S1, T1),
-        ]);
     }
     store(&mut code, 0xa430_000c, 0x80); // unmask VI
     code.extend([lui(S0, VI_COUNT >> 16), ori(T1, ZERO, 0x0401), mtc0(T1, 12)]);
@@ -197,7 +195,12 @@ fn synthetic_child() {
         let prepared = fn64_session::PreparedRom::from_boot_bank_for_test(
             rom, ROM_START, ROM_START + BANK_LEN, ENTRY, fn64_session::DiscoverOptions::default(),
         );
-        fn64_session::headless::boot_prepared(prepared, options, None)
+        let info = fn64_session::headless::boot_prepared(prepared, options, None);
+        if std::env::var_os(CHILD_APP_PORTS).is_some() {
+            // What the shell does with port 1 when a player's game starts.
+            fn64_boot_harness::sync_pif_ports(0, 0b0001, 1, fn64_abi::set_controller_port_state);
+        }
+        info
     });
     std::process::exit(0);
 }
@@ -279,7 +282,7 @@ impl Lab {
 
     /// The stamp of a plain run of the synthetic cartridge.
     fn stamp(&self) -> Value {
-        let power_on = PowerOn { save_type: "SramBanked".into(), save: Held::Blank, controller_pak: Held::None };
+        let power_on = PowerOn { save_type: "SramBanked".into(), save: Held::Blank, accessory: Held::None };
         json!(power_on.stamp(&save_manifest::sha256_hex(&self.rom), false, None))
     }
 
@@ -296,7 +299,7 @@ impl Lab {
             "field_clock": field_scripts::FIELD_CLOCK, "path": self.at(&format!("{name}-rows.json")),
             "sha256": save_manifest::sha256_hex(&script), "fields": rows.len(),
             "timing_stamp": self.stamp(),
-            "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"},
+            "start": {"save_type": "neutral", "save": "blank", "accessory": "none"},
         });
         change(&mut entry);
         let table = json!({"schema": field_scripts::SCHEMA, "scripts": {rom: entry}});
@@ -413,7 +416,7 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
         let record = record.unwrap();
         (record["power_on"].clone(), record["timing_stamp"].clone())
     };
-    let began = |save_type: &str, save: Value, pak: Value| json!({"save_type": save_type, "save": save, "controller_pak": pak});
+    let began = |save_type: &str, save: Value, pak: Value| json!({"save_type": save_type, "save": save, "accessory": pak});
     let (plain, stamp) = run("plain", &[]);
     assert_eq!(plain, began("SramBanked", json!("blank"), json!("none")));
     let rom = save_manifest::sha256_hex(&lab.rom);
@@ -501,6 +504,7 @@ fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
     };
     let starts = [
         ("plain", "neutral", json!("blank"), json!("none")),
+        ("rumble", "neutral", json!("blank"), json!("rumble")),
         ("one", "sram", one.clone(), json!("none")),
         ("two", "sram", two, json!("none")),
         ("blank-pak", "sram", json!("blank"), json!("blank")),
@@ -509,7 +513,7 @@ fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
     ];
     let runs = starts.map(|(name, save_type, save, pak)| {
         // The diagnostic says which stamp such a run has; the script then plays with it.
-        let start = json!({"save_type": save_type, "save": save, "controller_pak": pak});
+        let start = json!({"save_type": save_type, "save": save, "accessory": pak});
         let unstamped = lab.changed_table(name, &rows(30, &[]), |entry| entry["start"] = start.clone());
         let given = ["--field-scripts", unstamped.as_str()];
         if name != "plain" {
@@ -530,16 +534,23 @@ fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
         assert_eq!((&first["trace"], &first["final_state"]), (&again["trace"], &again["final_state"]), "{name}");
         let (save, pak) = (held(&save), held(&pak));
         assert_eq!(first["schema"], SCHEMA);
-        assert_eq!(first["field_script"]["start"], json!({"save_type": save_type, "save": save, "controller_pak": pak}));
-        assert_eq!(first["power_on"], json!({"save_type": "SramBanked", "save": save, "controller_pak": pak}));
+        assert_eq!(first["field_script"]["start"], json!({"save_type": save_type, "save": save, "accessory": pak}));
+        assert_eq!(first["power_on"], json!({"save_type": "SramBanked", "save": save, "accessory": pak}));
         assert!(first.get("save_type_override").is_none() && first["save"].is_null());
         (name, first)
     });
     for (i, (name, run)) in runs.iter().enumerate() {
         for (other, earlier) in &runs[..i] {
             assert!(divergence(run, earlier).is_some(), "the guest saw no difference between {name} and {other}");
+            assert_ne!(run["timing_stamp"], earlier["timing_stamp"], "{name} {other}");
         }
     }
+    // The guest gets the answers it gets in the app.
+    let table = lab.table("app", &rows(30, &[]));
+    let (code, app, stderr) = lab.probe_with("app", 30, &["--field-scripts", &table], &[(CHILD_APP_PORTS, "1")]);
+    assert_eq!(code, 0, "{stderr}");
+    let (app, rumble) = (app.unwrap(), &runs[1].1);
+    assert_eq!((&app["trace"], &app["final_state"]), (&rumble["trace"], &rumble["final_state"]));
 }
 
 #[test]
@@ -559,7 +570,7 @@ fn a_starting_save_that_is_not_the_named_one_is_refused_before_anything_is_writt
     std::fs::write(lab.at("a.sav"), vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]).unwrap();
     let table = lab.changed_table("t", &rows(2, &[]), |entry| {
         entry["start"] = json!({"save_type": "sram", "save": {"path": lab.at("a.sav"), "sha256": "0".repeat(64)},
-                                "controller_pak": "none"});
+                                "accessory": "none"});
     });
     let (code, record, stderr) = lab.probe("out", 2, &["--field-scripts", &table]);
     assert_eq!((code, record), (field_scripts::HARNESS_FAILURE_EXIT, None), "{stderr}");
@@ -757,11 +768,11 @@ fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
 fn starting_files() -> [(&'static str, Vec<u8>); 2] {
     let mut pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
     *pak.last_mut().unwrap() ^= 0x5a;
-    [("save", vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]), ("controller_pak", pak)]
+    [("save", vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]), ("accessory", pak)]
 }
 
 fn start_from(key: &str, file: &std::path::Path, bytes: &[u8]) -> Value {
-    let mut start = json!({"save_type": "sram", "save": "blank", "controller_pak": "none"});
+    let mut start = json!({"save_type": "sram", "save": "blank", "accessory": "none"});
     start[key] = json!({"path": file, "sha256": save_manifest::sha256_hex(bytes)});
     start
 }

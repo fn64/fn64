@@ -882,7 +882,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         Some(script) => (Some(script.binding), Some(script.player), Some(script.start)),
         None => (None, None, None),
     };
-    let script_pak = start.as_mut().and_then(|start| start.controller_pak.take());
+    let script_accessory = start.as_mut().and_then(|start| start.accessory.take());
     *RUN.lock().unwrap() = Some(Run {
         started: Instant::now(),
         cart_id: None,
@@ -959,19 +959,19 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             refuse_script(&"the ROM changed after its script was bound");
         }
     }
-    let (save, controller_pak) = match &field_script {
-        Some(script) => (script.start().save.clone(), script.start().controller_pak.clone()),
+    let (save, accessory) = match &field_script {
+        Some(script) => (script.start().save.clone(), script.start().accessory.clone()),
         None => (Held::Blank, Held::None),
     };
-    let mut power_on = PowerOn { save_type: info.save_type.clone(), save, controller_pak };
-    if let Some(pak) = script_pak {
-        fn64_abi::attach_controller_pak(0, pak);
+    let mut power_on = PowerOn { save_type: info.save_type.clone(), save, accessory };
+    if let Some(accessory) = script_accessory {
+        accessory.plug_in();
     }
     if let Some(table) = chips {
         let binding = table.bind(&info.rom_sha256_hex, policy.as_ref().expect("checked in parse_args"));
         if binding.controller_pak {
             fn64_abi::attach_controller_pak(0, fn64_runtime::ControllerPak::new());
-            power_on.controller_pak = Held::Blank;
+            power_on.accessory = Held::Blank;
         }
         with_run(|run| run.accessory = Some(binding));
     }
@@ -981,7 +981,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
             .unwrap_or_else(|e| panic!("--controller-pak: {e}"));
         let existed = file.path().exists();
-        power_on.controller_pak = saves::pak_image_held(pak.raw_image());
+        power_on.accessory = saves::pak_image_held(pak.raw_image());
         fn64_abi::attach_controller_pak(0, pak);
         (file, existed)
     });
@@ -1014,7 +1014,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
                 pak: pak_file.as_ref().map(|(file, existed)| PakState {
                     path: file.path().to_path_buf(),
                     existed_at_start: *existed,
-                    written_at_start: power_on.controller_pak != Held::Blank,
+                    written_at_start: power_on.accessory != Held::Blank,
                     flush_error: None,
                 }),
                 exit_flush: None,

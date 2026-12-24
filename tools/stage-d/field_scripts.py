@@ -139,7 +139,7 @@ def held(value, words: tuple[str, ...], what: str):
 
 def starts_from_save(record: dict) -> bool:
     """Does a run with this `start` begin with anything written earlier? Such a pass is counted apart."""
-    return any(isinstance(record[key], dict) for key in ("save", "controller_pak"))
+    return any(isinstance(record[key], dict) for key in ("save", "accessory"))
 
 
 def is_output(file: Path, out: Path, folders: list[Path]) -> bool:
@@ -164,16 +164,16 @@ def began_as(power_on, start: dict) -> bool:
         return False
     device = DEVICES.get(power_on["save_type"])
     return (device is not None and start["save_type"] in ("neutral", device)
-            and all(power_on.get(key) == start[key] for key in ("save", "controller_pak")))
+            and all(power_on.get(key) == start[key] for key in ("save", "accessory")))
 
 
 class Start:
-    """A script's `start`: what the cartridge save and the Controller Pak hold at power-on.
+    """A script's `start`: what the cartridge save holds and what is in port 1 at power-on.
     `src/field_scripts/start.rs` makes the same checks and loads the files."""
 
     def __init__(self, start, rom: str):
         self.rom = rom[:12]
-        need(isinstance(start, dict) and set(start) == {"save_type", "save", "controller_pak"},
+        need(isinstance(start, dict) and set(start) == {"save_type", "save", "accessory"},
              f"{self.rom}: start: unknown or missing field")
         need(isinstance(start["save_type"], str) and start["save_type"] in SAVE_BYTES,
              f"{self.rom}: save_type is unknown")
@@ -181,13 +181,13 @@ class Start:
         self.record = {
             "save_type": start["save_type"],
             "save": held(start["save"], ("blank",), f"starting save {self.rom}"),
-            "controller_pak": held(start["controller_pak"], ("none", "blank"), f"Controller Pak {self.rom}"),
+            "accessory": held(start["accessory"], ("none", "rumble", "blank"), f"Controller Pak {self.rom}"),
         }
         need(start["save_type"] != "neutral" or self.record["save"] == "blank",
              f"starting save {self.rom}: a file needs a save_type other than neutral")
 
     def check_apart_from(self, out: Path, folders: list[Path]) -> None:
-        for key, what in (("save", "starting save"), ("controller_pak", "Controller Pak")):
+        for key, what in (("save", "starting save"), ("accessory", "Controller Pak")):
             if not isinstance(self.start[key], dict):
                 continue
             try:
@@ -200,7 +200,7 @@ class Start:
         """Each file is the one named and fits its device. The probe checks this again on the bytes
         it plays, and also refuses a pak that is blank or declares another size."""
         for key, what, size in (("save", "starting save", SAVE_BYTES[self.start["save_type"]]),
-                                ("controller_pak", "Controller Pak", PAK_BYTES)):
+                                ("accessory", "Controller Pak", PAK_BYTES)):
             if not isinstance(self.start[key], dict):
                 continue
             what = f"{what} {self.rom}"

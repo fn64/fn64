@@ -14,11 +14,11 @@ fn load(doc: &Value) -> Result<Loaded, Rejection> {
 }
 
 fn with_save(device: &str, path: &std::path::Path, sha256: &str) -> Value {
-    json!({"save_type": device, "save": {"path": path, "sha256": sha256}, "controller_pak": "none"})
+    json!({"save_type": device, "save": {"path": path, "sha256": sha256}, "accessory": "none"})
 }
 
 fn with_pak(path: &std::path::Path, sha256: &str) -> Value {
-    json!({"save_type": "neutral", "save": "blank", "controller_pak": {"path": path, "sha256": sha256}})
+    json!({"save_type": "neutral", "save": "blank", "accessory": {"path": path, "sha256": sha256}})
 }
 
 fn refused(doc: &Value) -> Problem {
@@ -26,6 +26,11 @@ fn refused(doc: &Value) -> Problem {
         Rejection::Start(Source::Save(rom) | Source::Pak(rom), problem) if rom == ROM[..12] => problem,
         other => panic!("{other:?}"),
     }
+}
+
+fn image_in(loaded: &Loaded) -> &[u8] {
+    let Some(Plugged::Pak(pak)) = &loaded.accessory else { panic!("no Controller Pak") };
+    pak.raw_image()
 }
 
 fn contents(mut storage: InMemorySaveStorage) -> Vec<u8> {
@@ -53,12 +58,14 @@ fn both_readers_accept_and_record_the_same_forms() {
 
 #[test]
 fn a_blank_start_is_what_a_run_has_without_one() {
-    let blank = load(&json!({"save_type": "neutral", "save": "blank", "controller_pak": "none"})).unwrap();
-    assert!(blank.save_type.is_none() && blank.controller_pak.is_none());
+    let blank = load(&json!({"save_type": "neutral", "save": "blank", "accessory": "none"})).unwrap();
+    assert!(blank.save_type.is_none() && blank.accessory.is_none());
     assert_eq!(contents(blank.storage(SaveType::FlashRam)), vec![0xff; 128 * 1024]);
-    let pak = load(&json!({"save_type": "eeprom4k", "save": "blank", "controller_pak": "blank"})).unwrap();
+    let rumble = load(&json!({"save_type": "neutral", "save": "blank", "accessory": "rumble"})).unwrap();
+    assert!(matches!(rumble.accessory, Some(Plugged::Rumble)) && rumble.record.accessory == Held::Rumble);
+    let pak = load(&json!({"save_type": "eeprom4k", "save": "blank", "accessory": "blank"})).unwrap();
     assert_eq!(pak.save_type, Some(SaveType::Eeprom4k));
-    assert_eq!(pak.controller_pak.as_ref().unwrap().raw_image(), ControllerPak::new().raw_image());
+    assert_eq!(image_in(&pak), ControllerPak::new().raw_image());
 }
 
 #[test]
@@ -83,14 +90,14 @@ fn the_guest_gets_the_bytes_that_were_digested_and_never_writes_the_file() {
     let image = used_pak();
     let path = files.write("a.mpk", &image);
     let loaded = load(&with_pak(&path, &sha256_hex(&image))).unwrap();
-    assert_eq!(loaded.controller_pak.as_ref().unwrap().raw_image(), image);
-    assert_eq!(loaded.record.controller_pak, Held::Sha256(sha256_hex(&image)));
+    assert_eq!(image_in(&loaded), image);
+    assert_eq!(loaded.record.accessory, Held::Sha256(sha256_hex(&image)));
 }
 
 #[test]
 #[should_panic(expected = "the boot opened a FlashRam")]
 fn a_save_never_goes_into_another_device() {
-    let loaded = load(&json!({"save_type": "sram", "save": "blank", "controller_pak": "none"})).unwrap();
+    let loaded = load(&json!({"save_type": "sram", "save": "blank", "accessory": "none"})).unwrap();
     loaded.storage(SaveType::FlashRam);
 }
 

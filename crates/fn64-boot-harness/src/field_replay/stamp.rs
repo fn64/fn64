@@ -83,6 +83,9 @@ pub struct HeadlessPolicy<'a> {
     save_type: &'a str,
     pub host_kernel: bool,
     pub controller_pak: bool,
+    /// Left out when false, so a stamp from before there was a choice stays the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rumble_pak: bool,
     pub diag_entry_count: Option<u32>,
     pub diag_ipl3_stage2: bool,
     pub initial_save_digest: Option<[u8; 32]>,
@@ -96,6 +99,7 @@ impl<'a> HeadlessPolicy<'a> {
             save_type,
             host_kernel: false,
             controller_pak: false,
+            rumble_pak: false,
             diag_entry_count: None,
             diag_ipl3_stage2: false,
             initial_save_digest: None,
@@ -122,9 +126,10 @@ mod tests {
     fn each_simulation_choice_binds_the_stamp() {
         let mut policy = HeadlessPolicy::dynamic("None");
         let base = policy.digest();
-        let changes: [fn(&mut HeadlessPolicy<'_>); 7] = [
+        let changes: [fn(&mut HeadlessPolicy<'_>); 8] = [
             |p: &mut HeadlessPolicy<'_>| p.host_kernel = true,
             |p| p.controller_pak = true,
+            |p| p.rumble_pak = true,
             |p| p.diag_entry_count = Some(0),
             |p| p.diag_ipl3_stage2 = true,
             |p| p.initial_save_digest = Some([0; 32]),
@@ -137,5 +142,46 @@ mod tests {
             policy = HeadlessPolicy::dynamic("None");
         }
         assert_ne!(base, HeadlessPolicy::dynamic("SramBanked").digest());
+    }
+
+    #[test]
+    fn a_stamp_without_a_rumble_pak_is_the_same_bytes_as_before_there_was_one() {
+        use sha2::{Digest, Sha256};
+        let zeros = ["0"; 32].join(",");
+        let ones = ["1"; 32].join(",");
+        let twos = ["2"; 32].join(",");
+        let mut full = HeadlessPolicy::dynamic("SramBanked");
+        full.host_kernel = true;
+        full.controller_pak = true;
+        full.diag_entry_count = Some(7);
+        full.diag_ipl3_stage2 = true;
+        full.initial_save_digest = Some([0; 32]);
+        full.initial_pak_digest = Some([1; 32]);
+        full.native_artifact = Some([2; 32]);
+        let before = [
+            (
+                HeadlessPolicy::dynamic("None"),
+                r#"{"save_type":"None","host_kernel":false,"controller_pak":false,"diag_entry_count":null,"diag_ipl3_stage2":false,"initial_save_digest":null,"initial_pak_digest":null,"native_artifact":null}"#.to_owned(),
+            ),
+            (
+                full,
+                format!(
+                    r#"{{"save_type":"SramBanked","host_kernel":true,"controller_pak":true,"diag_entry_count":7,"diag_ipl3_stage2":true,"initial_save_digest":[{zeros}],"initial_pak_digest":[{ones}],"native_artifact":[{twos}]}}"#
+                ),
+            ),
+        ];
+        for (policy, policy_bytes) in before {
+            let hashed = format!(
+                "fn64-headless-v1:profile-ports:wgpu-320x240-post-vi:raw-dpc:lle:{TIMING_REVISION}{policy_bytes}"
+            );
+            let digest = Sha256::digest(hashed.as_bytes());
+            let stamp = TimingStamp::current(&"ab".repeat(32), policy.digest()).unwrap();
+            assert_eq!(
+                serde_json::to_string(&stamp).unwrap(),
+                format!(
+                    r#"{{"protocol":{SIMULATION_PROTOCOL_VERSION},"timing_revision":"{TIMING_REVISION}","policy_digest":"{digest:x}","raw_file_key":"abababababab"}}"#
+                )
+            );
+        }
     }
 }

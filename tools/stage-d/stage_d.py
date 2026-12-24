@@ -326,7 +326,7 @@ def began_with_save(run: dict) -> bool:
     """Did the cartridge save or the Controller Pak hold anything written before the run? Records
     from before `power_on` say so in `save`."""
     power_on, save = run.get("power_on") or {}, run.get("save") or {}
-    return (any(isinstance(power_on.get(key), dict) for key in ("save", "controller_pak"))
+    return (any(isinstance(power_on.get(key), dict) for key in ("save", "accessory"))
             or bool(save.get("written_at_start")) or bool((save.get("pak") or {}).get("written_at_start")))
 
 

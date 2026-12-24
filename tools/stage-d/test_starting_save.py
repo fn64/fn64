@@ -22,7 +22,7 @@ class StartingSave(unittest.TestCase):
         self.dir = Path(tmp.name)
 
     def start(self, save_type="neutral", save="blank", pak="none") -> Start:
-        return Start({"save_type": save_type, "save": save, "controller_pak": pak}, ROM)
+        return Start({"save_type": save_type, "save": save, "accessory": pak}, ROM)
 
     def file(self, data: bytes, digest: str | None = None) -> dict:
         path = self.dir / "contents"

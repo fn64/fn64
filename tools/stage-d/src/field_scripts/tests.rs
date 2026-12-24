@@ -47,7 +47,7 @@ fn table(script: &Path, change: impl FnOnce(&mut Value)) -> Value {
     let mut doc = json!({"schema": SCHEMA, "scripts": {sha256_hex(&image(1)): {
         "field_clock": "stage-d", "path": script, "sha256": sha256_hex(SCRIPT), "fields": ROWS,
         "timing_stamp": stamp(TimingRevision::PLAY),
-        "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"},
+        "start": {"save_type": "neutral", "save": "blank", "accessory": "none"},
     }}});
     change(&mut doc);
     doc
@@ -107,7 +107,7 @@ fn binding_names_the_table_the_script_and_the_game() {
         json!({"table_sha256": sha256_hex(text.as_bytes()), "script_sha256": sha256_hex(SCRIPT),
                "input_digest": rom, "field_clock": "stage-d", "fields": ROWS,
                "timing_stamp": stamp(TimingRevision::PLAY),
-               "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"}})
+               "start": {"save_type": "neutral", "save": "blank", "accessory": "none"}})
     );
     assert!(binding.is_for(&rom) && !binding.is_for(&sha256_hex(&image(2))));
     // The key is the normalized image, so byte order does not matter.
@@ -206,19 +206,19 @@ fn a_table_gives_a_run_its_starting_save_and_pak() {
     let case = Case::new("start");
     let save = case.files.write("a.sav", &[1; 512]);
     let digest = sha256_hex(&[1; 512]);
-    let start = json!({"save_type": "eeprom4k", "save": {"path": save, "sha256": digest}, "controller_pak": "blank"});
+    let start = json!({"save_type": "eeprom4k", "save": {"path": save, "sha256": digest}, "accessory": "blank"});
     let bound = case.bind(|doc| entry(doc)["start"] = start).unwrap();
     assert_eq!(bound.start.save_type, Some(fn64_runtime::SaveType::Eeprom4k));
-    assert!(bound.start.controller_pak.is_some());
+    assert!(bound.start.accessory.is_some());
     assert_eq!(
         serde_json::to_value(&bound.binding).unwrap()["start"],
-        json!({"save_type": "eeprom4k", "save": {"sha256": digest}, "controller_pak": "blank"})
+        json!({"save_type": "eeprom4k", "save": {"sha256": digest}, "accessory": "blank"})
     );
     // An entry no run asked for is held to the same form, but its files are not read.
     let other = |path: &str| {
         case.bind(|doc| {
             let mut second = entry(doc).clone();
-            second["start"] = json!({"save_type": "sram", "save": {"path": path, "sha256": digest}, "controller_pak": "none"});
+            second["start"] = json!({"save_type": "sram", "save": {"path": path, "sha256": digest}, "accessory": "none"});
             doc["scripts"][&"c".repeat(64)] = second;
         })
     };
@@ -352,10 +352,10 @@ fn a_private_name_in_the_wrong_place_is_not_repeated() {
     for key in ["field_clock", "path", "sha256", "fields", "timing_stamp", planted.as_str()] {
         case.refused(|doc| entry(doc)[key] = json!(planted));
     }
-    for part in ["save_type", "save", "controller_pak", planted.as_str()] {
+    for part in ["save_type", "save", "accessory", planted.as_str()] {
         case.refused(|doc| entry(doc)["start"][part] = json!(planted));
     }
-    case.refused(|doc| entry(doc)["start"]["controller_pak"] = json!({"path": planted, "sha256": "a".repeat(64)}));
+    case.refused(|doc| entry(doc)["start"]["accessory"] = json!({"path": planted, "sha256": "a".repeat(64)}));
     for part in ["protocol", "timing_revision", "policy_digest", "raw_file_key", planted.as_str()] {
         case.refused(|doc| entry(doc)["timing_stamp"][part] = json!(planted));
     }

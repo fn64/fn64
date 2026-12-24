@@ -213,10 +213,11 @@ Every `run.json` whose boot finished has two fields for this, except the short
 one, with only `schema` and `crash`, that a panic leaves when it could not read
 the run:
 
-- `power_on`: the save device the boot opened, and what the cartridge save and
-  the Controller Pak held, as the guest finds them: a save file shorter than its
-  device counts with the fill that opening it adds. Each is `"blank"` or `{"sha256": ...}` of its
-  contents; no pak is `"none"`.
+- `power_on`: the save device the boot opened, what the cartridge save held, and
+  the `accessory` in controller port 1. A save or a Controller Pak is `"blank"`
+  or `{"sha256": ...}` of its contents as the guest finds them: a save file
+  shorter than its device counts with the fill that opening it adds. A Rumble Pak
+  is `"rumble"`, and an empty port `"none"`.
 - `timing_stamp`: the simulation protocol, the guest clock's timing revision, a
   digest of the boot policy and the first 12 digits of the ROM file's SHA-256, as
   K10 and the shell write it ([DESIGN.md](../../docs/DESIGN.md)). The policy
@@ -243,7 +244,7 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
       "<sha256 of the normalized ROM>": {
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
         "timing_stamp": {"protocol": 4, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
-        "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"}
+        "start": {"save_type": "neutral", "save": "blank", "accessory": "none"}
     }}}
 
 `fields` is the row count. The driven run is as long as the script, which must be
@@ -261,8 +262,14 @@ fields differently and must be converted first.
   boot's own choice.
 - `save`: `"blank"`, or `{"path": "/abs/a.sav", "sha256": "..."}`, which needs a
   `save_type` other than `neutral`.
-- `controller_pak`: `"none"`, `"blank"` for a freshly formatted pak in port 1, or
-  `{"path": "/abs/a.mpk", "sha256": "..."}`.
+- `accessory`: what is in controller port 1. `"none"`, `"rumble"` for a Rumble Pak,
+  `"blank"` for a freshly formatted Controller Pak, or
+  `{"path": "/abs/a.mpk", "sha256": "..."}` for a used one.
+
+A game picked in the app starts with a blank Controller Pak if it uses one and does
+not support rumble, and with a Rumble Pak otherwise, unless the player chose. The
+generic player's runs start with an empty port. The table never adds an accessory
+by itself.
 
 The files are the app's own `.sav` and `.mpk` contents and must have exactly the
 device's size (a pak: 32 KiB). A file that is a blank device is refused; write
