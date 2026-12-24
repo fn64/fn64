@@ -5,8 +5,8 @@
 //! other cannot find a wrong result that they share. The fields are those of the
 //! VR4300 User's Manual (5.4, 6.3). What the manual leaves open is as
 //! n64-systemtest (MIT) `src/tests/cop0/mod.rs` and
-//! `src/tests/arithmetic/ll_sc.rs` at `747bf57c` have it, and
-//! `docs/HARDWARE-AMBIGUITY.md`, entry 27, says so.
+//! `src/tests/tlb/mod.rs` at `747bf57c` have it, and `docs/HARDWARE-AMBIGUITY.md`,
+//! entries 27 and 28, say so.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -32,6 +32,10 @@ const V0: u32 = 2;
 const V1: u32 = 3;
 const A0: u32 = 4;
 const A1: u32 = 5;
+const A2: u32 = 6;
+const A3: u32 = 7;
+/// Holds 31.
+const T0: u32 = 8;
 
 const EPC: u32 = 14;
 const LL_ADDR: u32 = 17;
@@ -53,7 +57,7 @@ struct Case {
     name: String,
     words: Vec<u32>,
     status: u32,
-    args: [u64; 2],
+    args: [u64; 4],
     want: String,
 }
 
@@ -108,14 +112,14 @@ const MOVES: [(&str, fn(u32, u32) -> u32); 2] = [("mtc0", mtc0), ("dmtc0", dmtc0
 
 fn register_cases() -> Vec<Case> {
     let mut cases = Vec::new();
-    let mut case = |name: String, words: &[u32], args, want| {
+    let mut case = |name: String, words: &[u32], [a0, a1]: [u64; 2], want| {
         let mut words = words.to_vec();
         words.extend([JR_RA, NOP]);
         cases.push(Case {
             name,
             words,
             status: 1 << 21,
-            args,
+            args: [a0, a1, 0, 0],
             want,
         });
     };
@@ -208,10 +212,94 @@ fn ll_addr_cases() -> Vec<Case> {
         name: name.to_owned(),
         words: read(access),
         status: 0,
-        args: [address, 0],
+        args: [address, 0, 0, 0],
         want: returns(want, want),
     })
     .into()
+}
+
+/// `(PageMask, EntryLo0, EntryLo1, EntryHi)`, written and read back.
+type TlbRow = ([u64; 4], [u64; 4]);
+
+/// The rows of the suite's "PageMask after TLBWI/TLBR" and "EntryLo0/1/Hi after
+/// TLBWI/TLBR", with the PageMask of its latter rows added.
+const TLB_ROWS: [TlbRow; 26] = {
+    const ALL: u64 = 0x3fff_ffff;
+    const LO: u64 = 0x03ff_ffff;
+    const HI: u64 = 0xffff_e0ff;
+    [
+        ([0, 0, 0, 0], [0, 0, 0, 0]),
+        ([0b11 << 13, 0, 0, 0], [0b11 << 13, 0, 0, 0]),
+        ([0b1111 << 13, 0, 0, 0], [0b1111 << 13, 0, 0, 0]),
+        ([0b11_1111 << 13, 0, 0, 0], [0b11_1111 << 13, 0, 0, 0]),
+        ([0b1 << 13, 0, 0, 0], [0, 0, 0, 0]),
+        ([0b111 << 13, 0, 0, 0], [0b11 << 13, 0, 0, 0]),
+        ([0b1_1111 << 13, 0, 0, 0], [0b1111 << 13, 0, 0, 0]),
+        ([0b1_1111_1111 << 13, 0, 0, 0], [0b1111_1111 << 13, 0, 0, 0]),
+        ([0b10 << 13, 0, 0, 0], [0b11 << 13, 0, 0, 0]),
+        ([0b100 << 13, 0, 0, 0], [0, 0, 0, 0]),
+        ([0b1000 << 13, 0, 0, 0], [0b1100 << 13, 0, 0, 0]),
+        ([0b10_0000 << 13, 0, 0, 0], [0b11_0000 << 13, 0, 0, 0]),
+        (
+            [0b11_00_01_10_10_01 << 13, 0, 0, 0],
+            [0b11_00_00_11_11_00 << 13, 0, 0, 0],
+        ),
+        ([0x017f_c000, 0, 0, 0], [0x01ff_e000, 0, 0, 0]),
+        ([0, ALL, 0, 0], [0, LO - 1, 0, 0]),
+        ([0, 0, ALL, 0], [0, 0, LO - 1, 0]),
+        ([0, ALL, ALL, HI], [0, LO, LO, HI]),
+        (
+            [0, ALL, ALL, 0xc000_00ff_ffff_e0ff],
+            [0, LO, LO, 0xc000_00ff_ffff_e0ff],
+        ),
+        ([0x6000, ALL, ALL, HI], [0x6000, LO, LO, 0xffff_80ff]),
+        ([0x1_e000, ALL, ALL, HI], [0x1_e000, LO, LO, 0xfffe_00ff]),
+        ([0x7_e000, ALL, ALL, HI], [0x7_e000, LO, LO, 0xfff8_00ff]),
+        ([0x1f_e000, ALL, ALL, HI], [0x1f_e000, LO, LO, 0xffe0_00ff]),
+        ([0x7f_e000, ALL, ALL, HI], [0x7f_e000, LO, LO, 0xff80_00ff]),
+        (
+            [0x7f_e000, ALL, ALL, 0xc000_00ff_ffff_e0ff],
+            [0x7f_e000, LO, LO, 0xc000_00ff_ff80_00ff],
+        ),
+        ([0x7f_8000, ALL, ALL, HI], [0x7f_8000, LO, LO, 0xff80_60ff]),
+        ([0x7f_2000, ALL, ALL, HI], [0x7f_8000, LO, LO, 0xff80_60ff]),
+    ]
+};
+
+fn tlb_cases() -> Vec<Case> {
+    const TLBR: u32 = 0x4200_0001;
+    let mut cases = Vec::new();
+    for (name, write) in [("tlbwi", 0x4200_0002), ("tlbwr", 0x4200_0006)] {
+        for (written, stored) in TLB_ROWS {
+            for (reg, value) in [5, 2, 3, 10].into_iter().zip(stored) {
+                cases.push(Case {
+                    name: format!("{name} of {written:#x?}, register {reg}").replace('\n', " "),
+                    words: vec![
+                        mtc0(T0, 6), // Wired, so that Random stays 31
+                        mtc0(T0, 0), // Index
+                        mtc0(A0, 5),
+                        mtc0(A1, 2),
+                        mtc0(A2, 3),
+                        dmtc0(A3, 10),
+                        write,
+                        mtc0(0, 5),
+                        mtc0(0, 2),
+                        mtc0(0, 3),
+                        dmtc0(0, 10),
+                        TLBR,
+                        dmfc0(V0, reg),
+                        mfc0(V1, reg),
+                        JR_RA,
+                        NOP,
+                    ],
+                    status: 0,
+                    args: written,
+                    want: returns(value, sign_extended(value)),
+                });
+            }
+        }
+    }
+    cases
 }
 
 const EXL: u32 = 1 << 1;
@@ -286,7 +374,7 @@ fn mode_cases() -> Vec<Case> {
                 name: format!("{name} in {mode} mode"),
                 words: vec![word, JR_RA, NOP],
                 status,
-                args: [0xffff_ffff_8765_4321, 0],
+                args: [0xffff_ffff_8765_4321, 0, 0, 0],
                 want: refused.map_or(done.clone(), |exception| {
                     format!("{exception} at 0x80001000 epc 0x80001000 bd false after 1")
                 }),
@@ -295,7 +383,7 @@ fn mode_cases() -> Vec<Case> {
                 name: format!("{name} in a delay slot in {mode} mode"),
                 words: vec![JR_RA, word],
                 status,
-                args: [0xffff_ffff_8765_4321, 0],
+                args: [0xffff_ffff_8765_4321, 0, 0, 0],
                 want: refused.map_or(done, |exception| {
                     format!("{exception} at 0x80001004 epc 0x80001000 bd true after 2")
                 }),
@@ -308,6 +396,7 @@ fn mode_cases() -> Vec<Case> {
 fn cases() -> Vec<Case> {
     let mut cases = register_cases();
     cases.extend(ll_addr_cases());
+    cases.extend(tlb_cases());
     cases.extend(mode_cases());
     cases
 }
@@ -365,7 +454,7 @@ fn native_code_moves_cop0_registers_like_the_hardware_and_the_interpreter() {
     }
     source.push_str(
         "type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\
-         const CASES: &[(Runner, u32, [u64; 2])] = &[\n",
+         const CASES: &[(Runner, u32, [u64; 4])] = &[\n",
     );
     for case in &cases {
         let program = programs.binary_search(&&case.words[..]).unwrap();

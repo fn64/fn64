@@ -721,7 +721,7 @@ fn random_counts_down_through_wired_and_tlbwr_samples_before_advancing() {
     ctx.cop0_entry_lo1 = 0x86;
     ctx.cop0_page_mask = 0x6000;
     ctx.tlbwr_record();
-    assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_500a);
+    assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_100a);
     assert_eq!(ctx.tlb_entries[30].entry_lo0, 0x46);
     assert_eq!(ctx.tlb_entries[30].entry_lo1, 0x86);
     assert_eq!(ctx.tlb_entries[30].page_mask, 0x6000);
@@ -779,7 +779,7 @@ fn tlb_read_and_probe_follow_vpn_mask_asid_and_global_rules() {
     ctx.cop0_entry_lo1 = 0;
     ctx.tlbr_read();
     assert_eq!(ctx.cop0_page_mask, 0x0000_6000);
-    assert_eq!(ctx.cop0_entry_hi, 0x1234_400a);
+    assert_eq!(ctx.cop0_entry_hi, 0x1234_000a);
     assert_eq!(ctx.cop0_entry_lo0, 0x0000_0046);
     assert_eq!(ctx.cop0_entry_lo1, 0x0000_0086);
 

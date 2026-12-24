@@ -192,7 +192,7 @@
         let result = run(&catalog, VA, words.len() as u32, &mut ctx).unwrap();
         assert_eq!(result.instructions, words.len() as u32);
         assert_eq!(ctx.r_u32(3), 29);
-        assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_500a);
+        assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_100a);
         assert_eq!(ctx.tlb_entries[30].entry_lo0, 0x46);
         assert_eq!(ctx.tlb_entries[30].entry_lo1, 0x86);
         assert_eq!(ctx.tlb_entries[30].page_mask, 0x6000);
@@ -262,7 +262,7 @@
         let result = run(&catalog, VA, words.len() as u32, &mut ctx).unwrap();
         assert_eq!(result.instructions, words.len() as u32);
         assert_eq!(ctx.r_u32(8), 7);
-        assert_eq!(ctx.r_u32(9), 0x1234_400a);
+        assert_eq!(ctx.r_u32(9), 0x1234_000a);
         assert_eq!(ctx.cop0_page_mask, 0x0000_6000);
         assert_eq!(ctx.cop0_entry_lo0, 0x0000_0046);
         assert_eq!(ctx.cop0_entry_lo1, 0x0000_0086);

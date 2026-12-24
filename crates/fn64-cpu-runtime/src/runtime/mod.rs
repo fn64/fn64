@@ -1268,18 +1268,31 @@ impl RecompContext {
         }
     }
 
+    /// The TLB entry that TLBWI and TLBWR make of the staged registers. Each pair
+    /// of PageMask bits takes the value of its upper bit, the entry has one
+    /// Global bit, and the VPN bits under the mask are zero.
+    /// `docs/HARDWARE-AMBIGUITY.md`, entry 28.
+    fn staged_tlb_entry(&self) -> TlbEntryRaw {
+        const UPPER_OF_EACH_PAIR: u32 = 0x0155_4000;
+        const GLOBAL: u32 = 1;
+        const STORED_ENTRY_LO: u32 = 0x03ff_fffe;
+
+        let upper = self.cop0_page_mask & UPPER_OF_EACH_PAIR;
+        let page_mask = upper | upper >> 1;
+        let global = self.cop0_entry_lo0 & self.cop0_entry_lo1 & GLOBAL;
+        let stored = |entry_lo: u32| entry_lo & STORED_ENTRY_LO | global;
+        TlbEntryRaw {
+            page_mask,
+            entry_hi: self.cop0_entry_hi & !u64::from(page_mask),
+            entry_lo0: stored(self.cop0_entry_lo0),
+            entry_lo1: stored(self.cop0_entry_lo1),
+        }
+    }
+
     /// `tlbwi`: record the indexed entry from the staged COP0 TLB registers.
     pub fn tlbwi_record(&mut self) {
         let index = (self.cop0_index & 31) as usize;
-        self.tlb_entries.write(
-            index,
-            TlbEntryRaw {
-                page_mask: self.cop0_page_mask,
-                entry_hi: self.cop0_entry_hi,
-                entry_lo0: self.cop0_entry_lo0,
-                entry_lo1: self.cop0_entry_lo1,
-            },
-        );
+        self.tlb_entries.write(index, self.staged_tlb_entry());
     }
 
     /// Install the unique invalid 4 KiB entry layout established before
@@ -1337,15 +1350,7 @@ impl RecompContext {
     /// used by the arbitrary-PC lanes.
     pub fn tlbwr_record(&mut self) {
         let index = self.cop0_random() as usize;
-        self.tlb_entries.write(
-            index,
-            TlbEntryRaw {
-                page_mask: self.cop0_page_mask,
-                entry_hi: self.cop0_entry_hi,
-                entry_lo0: self.cop0_entry_lo0,
-                entry_lo1: self.cop0_entry_lo1,
-            },
-        );
+        self.tlb_entries.write(index, self.staged_tlb_entry());
     }
 
     /// `tlbr`: load the staged COP0 registers from the indexed TLB entry.

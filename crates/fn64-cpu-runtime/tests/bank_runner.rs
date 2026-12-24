@@ -888,7 +888,7 @@ fn emitted_random_and_tlbwr_use_explicit_instruction_order() {
     );
     assert_eq!(run.instructions, 6);
     assert_eq!(ctx.r_u32(3), 29);
-    assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_500a);
+    assert_eq!(ctx.tlb_entries[30].entry_hi, 0x1234_100a);
     assert_eq!(ctx.tlb_entries[30].entry_lo0, 0x46);
     assert_eq!(ctx.tlb_entries[30].entry_lo1, 0x86);
     assert_eq!(ctx.tlb_entries[30].page_mask, 0x6000);

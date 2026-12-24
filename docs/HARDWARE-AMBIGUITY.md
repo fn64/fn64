@@ -1164,3 +1164,27 @@ that path.
 - **Not modelled.** A Wired value above 31 still stops fn64. A move takes effect
   at once, without the CP0 hazards of the manual's chapter 19.
 - **Capture.** Run the suite's COP0 tests on a console.
+
+## 28. What TLBWI and TLBWR store
+
+- **Decision** (`RecompContext::staged_tlb_entry` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). An entry differs from the four
+  staged registers, and TLBR reads the entry back:
+  1. The twelve PageMask bits are six pairs. Both bits of a pair take the value
+     of the upper one.
+  2. The entry has one Global bit, the AND of the two in EntryLo0 and EntryLo1.
+     TLBR puts it in both.
+  3. The VPN2 bits under the mask are zero.
+  4. EntryLo loses bits 26 to 29, which the PFN of this processor does not have.
+- **Sources.** The *VR4300 User's Manual* (5.4.3) gives an entry a single G bit
+  and calls the TLB undefined for a mask that is not one of its seven. MIT
+  nemu64-test 3.0.0
+  ([tlb/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/tlb/mod.rs))
+  expects all four. ISC `ares` (`n64/cpu/tlb.cpp`, read 2026-12-24) stores the
+  same.
+- **Alternatives.** Keep the raw registers, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. A translation
+  through a legal entry is the same either way.
+- **Not modelled.** A translation while any entry holds a mask with a gap still
+  stops fn64.
+- **Capture.** Run the suite's TLB tests on a console.

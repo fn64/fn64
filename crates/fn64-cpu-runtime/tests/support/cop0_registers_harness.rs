@@ -6,12 +6,14 @@ const VRAM: u32 = 0x8000_1000;
 const MAPPED: u64 = 0x0040_0000;
 
 /// A context whose read-only and hardware-owned bits are not zero.
-fn context(status: u32, args: [u64; 2]) -> RecompContext {
+fn context(status: u32, args: [u64; 4]) -> RecompContext {
     let mut ctx = RecompContext::new();
     ctx.set_r(2, 0x2222_2222_2222_2222);
     ctx.set_r(3, 0x3333_3333_3333_3333);
-    ctx.set_r(4, args[0]);
-    ctx.set_r(5, args[1]);
+    for (reg, value) in (4..).zip(args) {
+        ctx.set_r(reg, value);
+    }
+    ctx.set_r(8, 31);
     ctx.set_r(31, 0xffff_ffff_8000_9000);
     ctx.cop0_status = status;
     ctx.cop0_context = 0x0055_5550;
@@ -33,7 +35,7 @@ fn context(status: u32, args: [u64; 2]) -> RecompContext {
 /// How the run ended, then all registers, on one line each.
 fn report<E: std::fmt::Debug>(
     status: u32,
-    args: [u64; 2],
+    args: [u64; 4],
     run: impl FnOnce(
         ExecutionKey,
         InstructionBudget,
