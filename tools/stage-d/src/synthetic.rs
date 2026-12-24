@@ -4,6 +4,7 @@
 //! The guest reads the controller once per field over raw SI DMA, folds the answer into a running
 //! value and draws that value, so every frame depends on every earlier input. No game content.
 
+use super::synthetic_pages::PAGES;
 use super::*;
 use serde_json::{json, Value};
 use std::process::Command;
@@ -47,6 +48,7 @@ fn sw(rt: u32, at: i32, rs: u32) -> u32 { imm(43, rs, rt, at) }
 fn beq(rs: u32, rt: u32, words: i32) -> u32 { imm(4, rs, rt, words) }
 fn bne(rs: u32, rt: u32, words: i32) -> u32 { imm(5, rs, rt, words) }
 fn addu(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 33 }
+fn and(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 36 }
 fn or(rd: u32, rs: u32, rt: u32) -> u32 { rs << 21 | rt << 16 | rd << 11 | 37 }
 fn sll(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 }
 fn srl(rd: u32, rt: u32, bits: u32) -> u32 { rt << 16 | rd << 11 | bits << 6 | 2 }
@@ -72,15 +74,25 @@ fn si_dma(code: &mut Vec<u32>, offset: u32, start_register: u32) {
     code.push(sw(ZERO, 0x18, T0));
 }
 
+/// Wait for the next field, then read the pad into T3.
+fn read_pad_next_field(code: &mut Vec<u32>) {
+    code.extend([lw(T2, 0, S0), lw(T1, 0, S0), beq(T1, T2, -2), NOP]);
+    si_dma(code, 0, 0x10);
+    si_dma(code, 0x40, 0x04);
+    code.extend([lui(T0, 0xa000 + (PIF_BLOCK >> 16)), lw(T3, 0x44, T0)]);
+}
+
 /// Where the guest's running value starts.
 #[derive(Clone, Copy, PartialEq)]
-enum Seed {
+pub enum Seed {
     One,
     /// CP0 Count, as games seed their random numbers.
     Count,
     /// The first word of the cartridge's SRAM and the last words port 1's accessory answers for its
     /// last page and for the block that tells what it is.
     Saves,
+    /// One, after a page of words that waits for B and another that waits for A.
+    Pages,
 }
 
 /// `burst_at` shrinks each field to a few hundred cycles once that many have passed, so that one
@@ -127,13 +139,20 @@ fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     if seed == Seed::Count {
         code.push(mfc0(S1, 9));
     }
+    if seed == Seed::Pages {
+        for ((picture, _), button) in PAGES.into_iter().zip([0x4000, 0x8000]) {
+            store(&mut code, 0xa440_0004, picture);
+            let wait = code.len();
+            read_pad_next_field(&mut code);
+            code.extend([lui(T1, button), and(T1, T3, T1)]);
+            let back = wait as i32 - code.len() as i32 - 1;
+            code.extend([beq(T1, ZERO, back), NOP]);
+        }
+        store(&mut code, 0xa440_0004, FRAMEBUFFER);
+    }
     let top = code.len();
-    code.extend([lw(T2, 0, S0), lw(T1, 0, S0), beq(T1, T2, -2), NOP]);
-    si_dma(&mut code, 0, 0x10);
-    si_dma(&mut code, 0x40, 0x04);
+    read_pad_next_field(&mut code);
     code.extend([
-        lui(T0, 0xa000 + (PIF_BLOCK >> 16)),
-        lw(T3, 0x44, T0),
         // value = rotate(value, 5) + pad + 1
         sll(T1, S1, 5),
         srl(T2, S1, 27),
@@ -161,7 +180,7 @@ fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     code
 }
 
-fn cartridge(burst_at: Option<i32>, seed: Seed) -> Vec<u8> {
+pub fn cartridge(burst_at: Option<i32>, seed: Seed) -> Vec<u8> {
     let mut rom = vec![0; (ROM_START + BANK_LEN) as usize];
     rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
     rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
@@ -175,6 +194,13 @@ fn cartridge(burst_at: Option<i32>, seed: Seed) -> Vec<u8> {
         for (index, word) in code.into_iter().enumerate() {
             let at = (address - ENTRY + ROM_START) as usize + index * 4;
             rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+    if seed == Seed::Pages {
+        for (address, lines) in PAGES {
+            let at = (address - (ENTRY & 0x1fff_ffff) + ROM_START) as usize;
+            let picture = super::synthetic_pages::picture(lines);
+            rom[at..at + picture.len()].copy_from_slice(&picture);
         }
     }
     rom
@@ -205,8 +231,8 @@ fn synthetic_child() {
     std::process::exit(0);
 }
 
-struct Lab {
-    dir: PathBuf,
+pub struct Lab {
+    pub dir: PathBuf,
     rom: Vec<u8>,
 }
 
@@ -216,14 +242,14 @@ impl Drop for Lab {
     }
 }
 
-type Row = (u16, i8, i8);
+pub type Row = (u16, i8, i8);
 
 impl Lab {
     fn new(name: &str) -> Self {
         Self::with(name, cartridge(None, Seed::One))
     }
 
-    fn with(name: &str, rom: Vec<u8>) -> Self {
+    pub fn with(name: &str, rom: Vec<u8>) -> Self {
         let dir = std::env::temp_dir().join(format!("fn64-stage-d-synthetic-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -248,12 +274,12 @@ impl Lab {
         })
     }
 
-    fn at(&self, name: &str) -> String {
+    pub fn at(&self, name: &str) -> String {
         self.dir.join(name).to_str().unwrap().to_string()
     }
 
     /// Exit code, `run.json` if there is one, and stderr.
-    fn probe(&self, out: &str, fields: usize, extra: &[&str]) -> (i32, Option<Value>, String) {
+    pub fn probe(&self, out: &str, fields: usize, extra: &[&str]) -> (i32, Option<Value>, String) {
         self.probe_with(out, fields, extra, &[])
     }
 
@@ -291,7 +317,7 @@ impl Lab {
         self.changed_table(name, rows, |_| {})
     }
 
-    fn changed_table(&self, name: &str, rows: &[Row], change: impl FnOnce(&mut Value)) -> String {
+    pub fn changed_table(&self, name: &str, rows: &[Row], change: impl FnOnce(&mut Value)) -> String {
         let script = serde_json::to_vec(rows).unwrap();
         std::fs::write(self.at(&format!("{name}-rows.json")), &script).unwrap();
         let rom = save_manifest::sha256_hex(&self.rom);
@@ -315,14 +341,14 @@ impl Lab {
     }
 }
 
-fn divergence(a: &Value, b: &Value) -> Option<usize> {
+pub fn divergence(a: &Value, b: &Value) -> Option<usize> {
     let frames = |run: &Value| run["trace"]["frame"].as_array().unwrap().clone();
     let (a, b) = (frames(a), frames(b));
     assert_eq!(a.len(), b.len());
     (0..a.len()).find(|&f| a[f] != b[f])
 }
 
-fn rows(fields: usize, presses: &[(usize, Row)]) -> Vec<Row> {
+pub fn rows(fields: usize, presses: &[(usize, Row)]) -> Vec<Row> {
     let mut rows = vec![(0, 0, 0); fields];
     for &(field, row) in presses {
         rows[field] = row;
@@ -765,13 +791,13 @@ fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
 }
 
 /// A save and a pak, each a valid starting file.
-fn starting_files() -> [(&'static str, Vec<u8>); 2] {
+pub fn starting_files() -> [(&'static str, Vec<u8>); 2] {
     let mut pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
     *pak.last_mut().unwrap() ^= 0x5a;
     [("save", vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]), ("accessory", pak)]
 }
 
-fn start_from(key: &str, file: &std::path::Path, bytes: &[u8]) -> Value {
+pub fn start_from(key: &str, file: &std::path::Path, bytes: &[u8]) -> Value {
     let mut start = json!({"save_type": "sram", "save": "blank", "accessory": "none"});
     start[key] = json!({"path": file, "sha256": save_manifest::sha256_hex(bytes)});
     start

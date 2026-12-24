@@ -23,6 +23,8 @@ import field_scripts  # noqa: E402
 import stage_d  # noqa: E402
 
 NEUTRAL = [0, 0, 0]
+# A `--pad-from` run. It has no score, but its pad can become a script that gets one.
+RECIPE_RUN = "fn64.stage-d.recipe-run.v1"
 # A record with one of these set was not a whole run, or not one a script can repeat from power-on.
 UNREPEATABLE = {
     stage_d.HARNESS_FAILURE: "it did not play its input",
@@ -32,7 +34,7 @@ UNREPEATABLE = {
     "save_binding": "it used declared save hardware",
 }
 # These hold a field number, and 0 is one.
-CUT_SHORT = {"stopped_at_divergence": "it stopped at a divergence", "mute_from": "its input was muted"}
+CUT_SHORT = {"stopped_by_reader": "its recipe stopped", "stopped_at_divergence": "it stopped at a divergence", "mute_from": "its input was muted"}
 
 
 class Refused(ValueError):
@@ -50,7 +52,8 @@ def whole(value, low: int, high: int) -> bool:
 
 def rows(run: dict) -> list[list[int]]:
     """The pad of every field: the record's holds, neutral between them."""
-    stage_d.known_run(run, "it")
+    if not (isinstance(run, dict) and run.get("schema") == RECIPE_RUN and run.get("diag_clock_shift") is None):
+        stage_d.known_run(run, "it")
     for key, why in UNREPEATABLE.items():
         need(run.get(key) is None or run[key] is False, why)
     for key, why in CUT_SHORT.items():

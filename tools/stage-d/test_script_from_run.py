@@ -64,6 +64,14 @@ class ScriptFromRun(unittest.TestCase):
         self.assertNotIn(self.PRIVATE, str(stop.exception))
         return str(stop.exception)
 
+    def test_a_whole_recipe_run_can_become_a_script_but_is_never_scored(self):
+        run = record([hold(3, 9, 0x4000)], schema=script_from_run.RECIPE_RUN)
+        self.assertEqual(script_from_run.rows(run)[3], [0x4000, 0, 0])
+        with self.assertRaises(stage_d.UnknownRun):
+            stage_d.known_run(run, "it")
+        self.assertIn("its recipe stopped", self.refusal(self.save("stopped.json", run | {"stopped_by_reader": 0})))
+        self.assertIn("is not a", self.refusal(self.save("shifted.json", run | {"diag_clock_shift": {"ticks": 0}})))
+
     def test_each_field_gets_the_pad_that_was_held(self):
         rows = script_from_run.rows(record([hold(0, 2), hold(2, 4, 0x1000), hold(10, 11, 0, (-128, 127))]))
         self.assertEqual(rows[:5], [[0x8000, 0, 0]] * 2 + [[0x1000, 0, 0]] * 2 + [[0, 0, 0]])

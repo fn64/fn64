@@ -292,6 +292,13 @@ The probe's `--diag-clock-shift TICKS` tests that by starting CP0 Count late;
 its records have a schema of their own, so no scorer takes them.
 `script_from_run.py` makes a script from a saved driven run.
 
+The input of a script need not come from the generic player. With `--pad-from`
+the probe stops between two fields, shows another process the picture and waits
+for the pad. Emulated time stands still meanwhile, so the answer's delay cannot
+change the run. These records have the schema `fn64.stage-d.recipe-run.v1` and get
+no verdict. A script made from one is scored like any other, and only that score
+counts.
+
 A script holds controller input only. Tables, scripts and starting saves for
 real games stay in the private root, never in git.
 

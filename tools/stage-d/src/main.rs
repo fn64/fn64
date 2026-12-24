@@ -18,12 +18,15 @@ mod capture;
 mod accessory;
 mod driver;
 mod field_scripts;
+mod live;
 mod power_on;
 mod rcp_trace;
 mod save_manifest;
 mod saves;
 #[cfg(test)]
 mod synthetic;
+#[cfg(test)]
+mod synthetic_pages;
 
 use fn64_boot_harness::save_file;
 use driver::{Driver, FieldObservation, PadState, Policy, Reason};
@@ -112,16 +115,23 @@ struct Args {
     diag_clock_shift: Option<u32>,
     /// Diagnostic: play a script whose timing stamp is missing or another build's. Never scored.
     diag_unchecked_stamp: bool,
+    /// Lab: a screen reader's socket, asked for the pad while it plays a recipe. Never scored.
+    pad_from: Option<PathBuf>,
+    /// With `pad_from`: what the save devices hold, in the form of a script table's `start`.
+    start: Option<PathBuf>,
 }
 
 const USAGE: &str = "usage: fn64-stage-d --rom <path> --out-dir <dir> (--policy <policy.toml> | --field-scripts <table.json>) \
 [--seconds S] [--mute-from-s S] [--timeout-secs N] [--save-type sram|eeprom4k|eeprom16k|flash | --save-manifest <manifest.json>] \
 [--snap-every-s S --ffmpeg <path>] [--stop-on-divergence-from <run.json>] [--device-trace] [--rcp-trace FIRST:END[:HEX_START:HEX_END]] [--diag-census] [--audio-stages] \
-[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS] [--diag-unchecked-stamp]";
+[--save-dir <dir> [--controller-pak] | --save-chips <table.json>] [--diag-clock-shift TICKS] [--diag-unchecked-stamp] [--pad-from <socket> --start <start.json>]";
 
 impl Args {
     /// The schema of every record this process writes, whatever ends the run.
     fn schema(&self) -> &'static str {
+        if self.pad_from.is_some() {
+            return live::SCHEMA;
+        }
         match (self.diag_unchecked_stamp, self.diag_clock_shift) {
             (true, _) => UNCHECKED_SCHEMA,
             (false, Some(_)) => SHIFTED_SCHEMA,
@@ -152,6 +162,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut save_chips = None;
     let mut diag_clock_shift = None;
     let mut diag_unchecked_stamp = false;
+    let mut pad_from = None;
+    let mut start = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value\n{USAGE}"));
@@ -187,6 +199,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
                 assert!(diag_clock_shift.replace(ticks).is_none(), "--diag-clock-shift given twice");
             }
             "--diag-unchecked-stamp" => diag_unchecked_stamp = true,
+            "--pad-from" => pad_from = Some(PathBuf::from(value("--pad-from"))),
+            "--start" => start = Some(PathBuf::from(value("--start"))),
             "--stop-on-divergence-from" => {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -242,6 +256,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         assert!(policy.is_some(), "{USAGE}");
         assert!(!diag_unchecked_stamp, "--diag-unchecked-stamp needs --field-scripts");
     }
+    assert!(pad_from.is_some() == start.is_some(), "--pad-from and --start need each other");
+    if pad_from.is_some() {
+        assert!(ffmpeg.is_some(), "--pad-from needs --ffmpeg (the pictures are encoded as PNG)");
+        assert!(
+            field_scripts.is_none() && save_type.is_none() && save_manifest.is_none() && save_dir.is_none()
+                && save_chips.is_none() && mute_from_s.is_none() && stop_on_divergence_from.is_none(),
+            "--pad-from takes no other player, save setup, mute or reference"
+        );
+    }
     Args {
         rom: rom.unwrap_or_else(|| panic!("{USAGE}")),
         out_dir: out_dir.unwrap_or_else(|| panic!("{USAGE}")),
@@ -264,6 +287,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
         save_chips,
         diag_clock_shift,
         diag_unchecked_stamp,
+        pad_from,
+        start,
     }
 }
 
@@ -418,6 +443,8 @@ struct Run {
     trace: Trace,
     timed_out: bool,
     stopped_at_divergence: Option<u64>,
+    /// The field at which the `--pad-from` reader ended the run.
+    stopped_by_reader: Option<u64>,
     /// `FN64_EXC_STORM_CUTOFF` ended the run.
     exception_storm: bool,
     cap_kind: &'static str,
@@ -467,6 +494,8 @@ struct Record<'a> {
     /// itself is in `diag-census.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped_by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_by_reader: Option<u64>,
     cap_kind: &'static str,
     cap_secs: u64,
     emulation_secs: f64,
@@ -484,7 +513,7 @@ struct Record<'a> {
     save_binding: &'a Option<save_manifest::SaveBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accessory: &'a Option<accessory::Binding>,
-    /// With `--field-scripts` only, like `final_state`.
+    /// With `--field-scripts` only. `final_state` is there with `--pad-from` too.
     #[serde(skip_serializing_if = "Option::is_none")]
     field_script: &'a Option<field_scripts::Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -519,6 +548,7 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
         mute_from: args.mute_from,
         stopped_at_divergence: run.stopped_at_divergence,
         stopped_by: run.exception_storm.then_some(fn64_diag::exception::ExceptionStorm::TAG),
+        stopped_by_reader: run.stopped_by_reader,
         timed_out: run.timed_out,
         cap_kind: run.cap_kind,
         cap_secs: args.timeout_secs,
@@ -681,6 +711,13 @@ struct Latest {
 }
 
 impl Latest {
+    fn write_png(&self, args: &Args, path: &std::path::Path) {
+        let mut scaled = Vec::new();
+        capture::scale_to_output(&self.rgba, self.size.0, self.size.1, &mut scaled);
+        let ffmpeg = args.ffmpeg.as_ref().expect("checked in parse_args");
+        capture::write_png(ffmpeg, &scaled, path).expect("write snapshot");
+    }
+
     /// Drain every delivery this field; returns whether the frame changed.
     fn drain(&mut self) -> bool {
         let mut changed = false;
@@ -784,6 +821,7 @@ fn census_sample() -> Option<serde_json::Value> {
 enum Input {
     Explore(Box<Driver>),
     Script(field_scripts::Player),
+    Live(Box<live::Live>),
 }
 
 impl Input {
@@ -791,19 +829,68 @@ impl Input {
         match self {
             Self::Explore(driver) => driver.pad_for(field),
             Self::Script(player) => player.pad_for(field),
+            // Its holds end when the next look says so; `extend_hold` records them as they go.
+            Self::Live(live) => (live.pad_for(field), None),
         }
     }
 
     fn observe(&mut self, field: u64, observation: FieldObservation) {
-        if let Self::Explore(driver) = self {
-            driver.observe(field, observation);
+        match self {
+            Self::Explore(driver) => driver.observe(field, observation),
+            Self::Live(live) => live.driver().observe(field, observation),
+            Self::Script(_) => {}
         }
     }
 }
 
-/// End a scripted run that did not play its script. The record has no trace, so nothing can
-/// score it, and no crash, so nothing can count it against the game.
-fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) -> ! {
+impl Trace {
+    /// Record that `pad` was held from `field` for `delta` fields more; returns its hold.
+    fn extend_hold(&mut self, field: u64, delta: u64, pad: PadState, reason: Reason) -> usize {
+        let stick = [pad.stick_x, pad.stick_y];
+        match self.holds.last_mut() {
+            Some(h) if (h.to, h.buttons, h.stick, h.reason) == (field, pad.buttons, stick, reason) => h.to += delta,
+            _ => self.holds.push(HoldRecord { from: field, to: field + delta, buttons: pad.buttons, stick, reason, reads: 0 }),
+        }
+        self.holds.len() - 1
+    }
+}
+
+/// The picture a reader last saw, and what happened since.
+#[derive(Default)]
+struct SinceLook {
+    picture: Option<(u64, PathBuf)>,
+    changes: u64,
+    reads: u64,
+    nonzero_samples: u64,
+}
+
+impl SinceLook {
+    /// Write the latest picture unless it is the last one still, and ask the reader about it.
+    fn ask(&mut self, live: &mut live::Live, rom: &str, field: u64, latest: &Latest, args: &Args) -> Result<bool, live::Failure> {
+        if let Some(hash) = latest.hash.filter(|&hash| self.picture.as_ref().is_none_or(|(last, _)| *last != hash)) {
+            let path = args.out_dir.join(format!("look-{field:05}.png"));
+            latest.write_png(args, &path);
+            self.picture = Some((hash, path));
+        }
+        let nonzero_samples = fn64_abi::audio_output_stats().nonzero_samples;
+        let look = live::Look {
+            rom,
+            field,
+            picture: self.picture.as_ref().map(|(_, path)| path.as_path()),
+            changes: self.changes,
+            reads: self.reads,
+            sound: nonzero_samples > self.nonzero_samples,
+        };
+        let goes_on = live.ask(&look)?;
+        *self = Self { picture: self.picture.take(), nonzero_samples, ..Self::default() };
+        Ok(goes_on)
+    }
+}
+
+/// End a run that did not get its input: a script not played, or a reader that did not answer. The
+/// record has no trace, so nothing can score it, and no crash, so nothing can count it against the
+/// game.
+fn stop_for_harness_failure(args: &Args, failure: &dyn std::fmt::Display) -> ! {
     // The panic hook writes the same file; whoever claims this first is the only writer.
     if CRASH_OWNER.swap(true, Ordering::SeqCst) {
         loop {
@@ -832,7 +919,11 @@ fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) 
 
 /// Before anything was played: there is no record to write.
 fn refuse_script(why: &dyn std::fmt::Display) -> ! {
-    eprintln!("[stage-d] field-scripts refused: {why}");
+    refuse("field-scripts", why)
+}
+
+fn refuse(option: &str, why: &dyn std::fmt::Display) -> ! {
+    eprintln!("[stage-d] {option} refused: {why}");
     std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
 }
 
@@ -854,8 +945,15 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
     });
     let (save_binding, save_type) = match bound {
         Some((binding, declared)) => (Some(binding), declared),
-        None => (None, script.as_ref().map_or(args.save_type, |script| script.start.save_type)),
+        None => (None, args.save_type),
     };
+    let (field_script, player, start) = match script {
+        Some(script) => (Some(script.binding), Some(script.player), Some(script.start)),
+        None => (None, None, args.start.as_deref().map(|path| {
+            field_scripts::load_start(path, &args.rom, &args.out_dir).unwrap_or_else(|rejection| refuse("start", &rejection))
+        })),
+    };
+    let save_type = start.as_ref().map_or(save_type, |start| start.save_type);
     let clock_shift = args.diag_clock_shift.map(|ticks| ClockShift::of(&args.rom, ticks));
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
     let policy = args.policy.as_ref().map(|path| {
@@ -867,22 +965,21 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             .expect("invalid --save-chips")
     });
     // A scripted run names its script here, so nothing pinned to a policy accepts its record.
-    let policy_id = match (&policy, &script) {
+    let policy_id = match (&policy, &field_script) {
         (Some(policy), None) => (policy.name.clone(), policy.sha256_hex.clone()),
-        (None, Some(script)) => ("field-script".to_string(), script.binding.script_sha256().to_string()),
+        (None, Some(script)) => ("field-script".to_string(), script.script_sha256().to_string()),
         _ => unreachable!("parse_args admits exactly one input source"),
     };
     let marks = [
         clock_shift.map(|shift| format!("clock-shift-{}", shift.ticks)),
         args.diag_unchecked_stamp.then(|| "unchecked-stamp".to_string()),
+        args.pad_from.is_some().then(|| "recipe".to_string()),
     ];
     let policy_id = marks.into_iter().flatten().fold(policy_id, mark);
     POLICY_ID.set(policy_id).expect("policy id once");
-    let (field_script, player, mut start) = match script {
-        Some(script) => (Some(script.binding), Some(script.player), Some(script.start)),
-        None => (None, None, None),
-    };
-    let script_accessory = start.as_mut().and_then(|start| start.accessory.take());
+    let mut start = start;
+    let began = start.as_ref().map(|start| start.record.clone());
+    let start_accessory = start.as_mut().and_then(|start| start.accessory.take());
     *RUN.lock().unwrap() = Some(Run {
         started: Instant::now(),
         cart_id: None,
@@ -890,6 +987,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         trace: Trace::default(),
         timed_out: false,
         stopped_at_divergence: None,
+        stopped_by_reader: None,
         exception_storm: false,
         cap_kind: "thread_cpu",
         emulation_secs: 0.0,
@@ -959,12 +1057,12 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             refuse_script(&"the ROM changed after its script was bound");
         }
     }
-    let (save, accessory) = match &field_script {
-        Some(script) => (script.start().save.clone(), script.start().accessory.clone()),
+    let (save, accessory) = match began {
+        Some(start) => (start.save, start.accessory),
         None => (Held::Blank, Held::None),
     };
     let mut power_on = PowerOn { save_type: info.save_type.clone(), save, accessory };
-    if let Some(accessory) = script_accessory {
+    if let Some(accessory) = start_accessory {
         accessory.plug_in();
     }
     if let Some(table) = chips {
@@ -1062,8 +1160,17 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
     let mut drain = fn64_boot_harness::GuestDrain::default();
     let mut input = match (policy, player) {
         (_, Some(player)) => Input::Script(player),
-        (policy, None) => Input::Explore(Box::new(Driver::new(policy.expect("checked in parse_args")))),
+        (policy, None) => {
+            let driver = Driver::new(policy.expect("checked in parse_args"));
+            match &args.pad_from {
+                Some(socket) => Input::Live(Box::new(
+                    live::Live::connect(socket, driver).unwrap_or_else(|failure| stop_for_harness_failure(&args, &failure)),
+                )),
+                None => Input::Explore(Box::new(driver)),
+            }
+        }
     };
+    let mut since_look = SinceLook::default();
     let mut latest = Latest::default();
     let mut field = 0u64;
     let mut current_hold: Option<usize> = None;
@@ -1075,6 +1182,17 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         }
         if let Some(window) = &args.rcp_trace {
             window.begin(field);
+        }
+        if let Input::Live(live) = &mut input {
+            if live.looks_at(field) {
+                let goes_on = since_look
+                    .ask(live, &info.rom_sha256_hex, field, &latest, &args)
+                    .unwrap_or_else(|failure| stop_for_harness_failure(&args, &failure));
+                if !goes_on {
+                    with_run(|run| run.stopped_by_reader = Some(field));
+                    break;
+                }
+            }
         }
         let (decided, started) = input.pad_for(field);
         let muted = args.mute_from.is_some_and(|m| field >= m);
@@ -1183,6 +1301,13 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             if t.ai_rate_changes.last().map_or(0, |&(_, hz)| hz) != ai_rate_hz {
                 t.ai_rate_changes.push((field, ai_rate_hz));
             }
+            if let Input::Live(live) = &input {
+                since_look.changes += u64::from(changed);
+                since_look.reads += u64::from(field_reads);
+                if pad != PadState::NEUTRAL {
+                    current_hold = Some(t.extend_hold(field, delta, pad, live.reason()));
+                }
+            }
             if let Some(i) = current_hold {
                 if pad != PadState::NEUTRAL {
                     t.holds[i].reads = t.holds[i].reads.saturating_add(field_reads);
@@ -1247,11 +1372,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             break;
         }
         if snap && !latest.rgba.is_empty() {
-            let mut scaled = Vec::new();
-            capture::scale_to_output(&latest.rgba, latest.size.0, latest.size.1, &mut scaled);
-            let path = args.out_dir.join(format!("snap-{:05}.png", field));
-            let ffmpeg = args.ffmpeg.as_ref().expect("checked in parse_args");
-            capture::write_png(ffmpeg, &scaled, &path).expect("write snapshot");
+            latest.write_png(&args, &args.out_dir.join(format!("snap-{field:05}.png")));
             with_run(|run| run.trace.snaps.push(field));
         }
         if field.is_multiple_of(1800) {
@@ -1261,7 +1382,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
 
     // A timeout stops at a host-dependent instant, which two replays would not share.
     with_run(|run| {
-        if run.field_script.is_some() && !run.timed_out {
+        if (run.field_script.is_some() || args.pad_from.is_some()) && !run.timed_out {
             run.final_state = Some(FinalState::read());
         }
     });
@@ -1338,6 +1459,7 @@ mod tests {
             trace: Trace::default(),
             timed_out: false,
             stopped_at_divergence: None,
+            stopped_by_reader: None,
             exception_storm: false,
             cap_kind: "thread_cpu",
             emulation_secs: 0.5,

@@ -34,6 +34,8 @@ pub const MAX_FIELDS: u64 = 54_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Table,
+    /// A `--start` file.
+    Start,
     /// The first 12 digits of its ROM's key.
     Script(String),
     Save(String),
@@ -60,6 +62,7 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Table => f.write_str("table"),
+            Self::Start => f.write_str("start"),
             Self::Script(rom) => write!(f, "script {rom}"),
             Self::Save(rom) => write!(f, "starting save {rom}"),
             Self::Pak(rom) => write!(f, "Controller Pak {rom}"),
@@ -302,10 +305,6 @@ impl Binding {
         self.input_digest == rom_sha256
     }
 
-    pub fn start(&self) -> &start::Record {
-        &self.start
-    }
-
     /// The same rows are other input under another guest clock, protocol, boot policy or ROM file.
     pub fn check_stamp(&self, run: &TimingStamp) -> Result<(), Rejection> {
         let source = Source::script(&self.input_digest);
@@ -327,6 +326,23 @@ pub struct Bound {
     pub start: start::Loaded,
 }
 
+/// The SHA-256 of the normalized image, which does not depend on the file's byte order.
+fn rom_key(rom: &Path) -> Result<String, Rejection> {
+    let raw = std::fs::read(rom).map_err(|e| Rejection::Unreadable(Source::Rom, e.kind()))?;
+    let rom = fn64_discover_core::rom::normalize(&raw).map_err(|e| Rejection::Rom(format!("{e:?}")))?;
+    Ok(sha256_hex(&rom.bytes))
+}
+
+/// What a `--start` file, with nothing but a table's `start` in it, gives a run without a script.
+pub fn load_start(path: &Path, rom: &Path, out_dir: &Path) -> Result<start::Loaded, Rejection> {
+    let bytes = read_bounded(path, &Source::Start)?;
+    let Object(start) = serde_json::from_slice::<Object<start::Start>>(&bytes)
+        .map_err(|e| Rejection::Malformed(Source::Start, position(&e)))?;
+    let rom = rom_key(rom)?;
+    start.check_apart_from(out_dir, &rom)?;
+    start.load(&rom)
+}
+
 /// Resolve `rom`'s script for a run of `run_fields`. Reads files only. The driven run must use
 /// the whole script; the shorter muted runs use its opening rows. All begin with the same save.
 /// A run that would write over a starting file of any entry when it writes to `out_dir` is refused.
@@ -338,9 +354,7 @@ pub fn bind(
     mute_from: Option<u64>,
 ) -> Result<Bound, Rejection> {
     let table = Table::parse(&read_bounded(table, &Source::Table)?)?;
-    let raw = std::fs::read(rom).map_err(|e| Rejection::Unreadable(Source::Rom, e.kind()))?;
-    let rom = fn64_discover_core::rom::normalize(&raw).map_err(|e| Rejection::Rom(format!("{e:?}")))?;
-    let rom = sha256_hex(&rom.bytes);
+    let rom = rom_key(rom)?;
     let Some(Object(entry)) = table.scripts.get(&rom) else { return Err(Rejection::NoScript { rom }) };
     let source = Source::script(&rom);
     let script = FieldScript::parse(&read_bounded(&entry.path, &source)?).map_err(|e| {

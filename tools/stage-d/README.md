@@ -29,6 +29,8 @@ git (default `~/.local/state/pm/fn64-stage-d/sample`, dirs 0700).
 - `src/field_scripts.rs` binds and plays a fixed input script, and
   `field_scripts.py` checks its table (see "Fixed input scripts").
 - `script_from_run.py` turns saved driven records into scripts and their table.
+- `src/live.rs` lets another process look at the picture and say what the pad
+  does (see "A pad from another process").
 
 ## Run
 
@@ -343,8 +345,40 @@ The probe option `--diag-clock-shift TICKS` starts CP0 Count that many ticks
 after its default, to see whether a script or the generic player still gets
 where it did. A script's stamp is compared as if there were no shift. It is a diagnostic: `stage_d.py run` has no such option, and every
 record of such a run has the schema `fn64.stage-d.clock-shifted-run.v1`. A resume,
-an analysis, a paired replay, the nightly's reuse and `script_from_run.py` accept
-only `fn64.stage-d.run.v1`.
+an analysis, a paired replay and the nightly's reuse accept only
+`fn64.stage-d.run.v1`, and `script_from_run.py` takes no shifted run.
+
+### A pad from another process (`--pad-from`)
+
+    fn64-stage-d --rom ROM --out-dir DIR --policy POLICY.toml --seconds 180 \
+        --start START.json --ffmpeg ffmpeg --pad-from SOCKET
+
+The probe connects to a Unix socket and asks there what the pad does. It asks
+between two fields and waits, and no game time passes meanwhile, so a slow
+answer gives the same run as a fast one. The run's holds can then become a
+script (`script_from_run.py`) that repeats it with nobody asked.
+
+`START.json` is one `start` object, as in a script table. The first question
+comes at field 60, and each is one line:
+
+    {"rom": "<SHA-256>", "field": 60, "picture": "/abs/look-00060.png", "changes": 3, "reads": 58, "sound": true}
+
+`picture` is the last one the game finished, or null before the first. A path
+that was sent before means the same picture. The rest counts from the question
+before: new pictures, controller reads, and whether any sound was heard. The
+answer is one line too:
+
+- `{"pad": {"pad": [16384, 0, 0], "hold": 6, "look": 36}}` holds a pad (buttons,
+  stick) for 6 fields, then nothing, and asks again 36 fields from now.
+- `{"play": {"look": 60}}` gives the pad to the generic player until the next
+  question. `null` means there is none. The player has watched every field since
+  the start, as in a muted run.
+- `{"stop": {}}` ends the run; the record says where in `stopped_by_reader`.
+
+Any other answer, none within 60 seconds, or a lost connection is a
+`harness_failure` with no trace. Every record of such a run has the schema
+`fn64.stage-d.recipe-run.v1`, also with `--diag-clock-shift`, so nothing scores
+it. `script_from_run.py` takes one that ran to its end without a clock shift.
 
 ## Paired replays (`paired.py`)
 
