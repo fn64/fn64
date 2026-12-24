@@ -51,6 +51,25 @@ missing on the Studio; on GitHub-hosted runners it skips with a notice. Cold run
 (a per-content cache sits beside the denylist). `docs/compat.toml` and `docs/COMPATIBILITY.md` are exempt.
 Rule, generator and ratchet: `docs/CLEAN-ROOM.md#no-retail-titles-in-git`.
 
+## Hardware test suite
+
+`scripts/hardware-suite.py` runs the pinned hardware test ROM (n64-systemtest, MIT) on fn64 and compares
+every test with `.github/ci/hardware-suite-baseline.json`. The gate runs it when `fn64-boot-harness`,
+`fn64-session` or a crate they depend on changed; `--fast` leaves it out. It fails when a test newly fails,
+when a test no longer runs, and when fn64 stops earlier than before. Newly passing tests are printed and
+do not fail: record them with `scripts/hardware-suite.py --write-baseline` in the same commit as the fix,
+or a later regression of them goes unnoticed. `--write-baseline` refuses a regression unless
+`--allow-regression` is given.
+
+The ROM is private (`docs/CLEAN-ROOM.md`). The script expects it in
+`~/.local/state/pm/fn64-corpus-audit/systemtest/` or at `$FN64_SYSTEMTEST_ROM`, and
+`tools/ares/fetch-systemtest.sh` puts it there. A missing ROM fails the gate, except on GitHub-hosted
+runners, where the step skips with a notice, and with `FN64_HARDWARE_SUITE=skip` on a host without it.
+Exit 3 means the host time limit cut the run short: run it again, it is not a test result.
+
+By hand: `scripts/pipeline-slot.sh -- python3 scripts/hardware-suite.py`. The suite's text goes to
+`<target>/hardware-suite/text.log` and the probe's log, with any panic, to `probe.log` beside it.
+
 ## Worktrees: keep one per lane, switch branches inside it
 
 A new worktree starts with an empty `target/`, so its first gate is a cold build of the whole workspace (6 to 13 GB

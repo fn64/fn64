@@ -20,7 +20,8 @@ still run, the cargo steps do not.
 mode `--workspace` becomes `-p <each affected crate>` (dropping `--exclude NAME` and the crate
 it names), a command naming `-p` crates runs only if one of them is affected, and anything not
 cargo (python lints, `cargo deny`) is unchanged, except a full-only family step with no cargo in
-it, which is skipped. It prints the command, or nothing to skip it.
+it, which is skipped, and a step with `--package NAME`, which follows the same rule as cargo's
+`-p` (scripts/hardware-suite.py runs only if the emulation crates it names are affected). It prints the command, or nothing to skip it.
 
 `test_skip` in an affected plan names crates whose tests only full-scope gates run: those a
 feature lane with `affected_gate: skip` (.github/ci/feature-lanes.json) tests, unless the branch
@@ -167,9 +168,10 @@ def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] |
     """The command to run, or None to skip it."""
     if pl["mode"] == "full":
         return tokens
-    if not tokens or tokens[0] != "cargo":
-        return None if family == "full" else tokens
     crates = set(pl["crates"])
+    if not tokens or tokens[0] != "cargo":
+        named = {name for flag, name in zip(tokens, tokens[1:]) if flag == "--package"}
+        return None if family == "full" or (named and not named & crates) else tokens
     if "--workspace" in tokens:
         excluded: set[str] = set(pl.get("test_skip", [])) if tokens[1:2] in (["nextest"], ["test"]) else set()
         rest: list[str] = []
@@ -245,6 +247,9 @@ def self_test() -> int:
     assert rewrite("python3 scripts/lint-docs.py", pl, "python") == "python3 scripts/lint-docs.py"
     assert rewrite("python3 scripts/land-train.py --self-test", pl, "full") is None
     assert rewrite("python3 scripts/land-train.py --self-test", full, "full") == "python3 scripts/land-train.py --self-test"
+    assert rewrite("python3 scripts/suite.py --package a", pl, "test") == "python3 scripts/suite.py --package a"
+    assert rewrite("python3 scripts/suite.py --package c", pl, "test") is None
+    assert rewrite("python3 scripts/suite.py --package c", full, "test") == "python3 scripts/suite.py --package c"
     assert rewrite("cargo deny check", pl) == "cargo deny check"
     assert rewrite("scripts/check-tool-workspaces.sh", pl, "clippy") == "scripts/check-tool-workspaces.sh"
     assert rewrite("cargo check --workspace --target x86_64-pc-windows-msvc -q", {"mode": "affected", "crates": []}) is None

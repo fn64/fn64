@@ -8,7 +8,7 @@ command per line, in gate order:
   python   `python3 ...` steps of the docs job (cheap lints: fail fast first)
   deny     `uses: EmbarkStudios/cargo-deny-action` -> `cargo deny check`
   clippy   `cargo clippy ...` steps of the lint job
-  test     `cargo nextest run --workspace` of the test job
+  test     `cargo nextest run --workspace` and the hardware suite of the test job
   desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
   full     any step whose line above is `# local-gate: full-only` (slow Metal suites,
            the merge train's self-test): skipped by `local-gate.sh --fast`
@@ -51,7 +51,7 @@ USES_IGNORED = (
 RUN_PREFIX = {
     "python": "python3 ",
     "clippy": ("cargo clippy ", "scripts/check-tool-workspaces.sh"),
-    "test": "cargo nextest ",
+    "test": ("cargo nextest ", "python3 scripts/hardware-suite.py "),
     "desktop": ("cargo nextest ", "cargo build "),
 }
 FULL_ONLY_MARK = "# local-gate: full-only"

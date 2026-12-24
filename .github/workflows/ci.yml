@@ -77,6 +77,9 @@ jobs:
       # the levers are the cache above and the job-wide profile vars.
       # --workspace includes fn64-rt64-characterization in the test gate.
       - run: cargo nextest run --workspace
+      # The hardware test ROM against its committed baseline. The ROM is private, so this
+      # skips with a notice on hosted runners and fails closed on the Studio (docs/CI.md).
+      - run: python3 scripts/hardware-suite.py --package fn64-boot-harness --package fn64-session
 
   lint:
     name: clippy (workspace, -D warnings)
@@ -243,6 +246,8 @@ jobs:
       # The scheduled-main.yml `report` job's failure filter (known-failing lanes are not a failure).
       # local-gate: light
       - run: python3 scripts/ci-scheduled-report.py --self-test
+      # local-gate: light
+      - run: python3 scripts/hardware-suite.py --self-test
       # No retail titles in tracked files. The title list is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio
       # (docs/CLEAN-ROOM.md#no-retail-titles-in-git).
