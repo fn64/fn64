@@ -20,9 +20,9 @@
 //! An enhanced (2x/4x) geometry field is composed on this presenter's own
 //! device: [`Presenter::new`] requests the features and limits presentation
 //! geometry needs and `main.rs` attaches the device to the geometry worker.
-//! [`Presenter::stage_geometry`] then records a texture-to-texture copy of
-//! the composed image's visible columns into the staging texture, encoded by
-//! the next submitted render; no host buffer or `write_texture` is involved.
+//! [`Presenter::stage_geometry`] records the selected picture for the next
+//! submitted render. Aligned fields copy their visible rows directly. Native
+//! double-step pairs interleave through a device buffer. Neither needs host bytes.
 //! The composed texture is `Rgba8Unorm` holding the same sRGB-encoded bytes
 //! the CPU path uploads, and the copy into the `Rgba8UnormSrgb` staging
 //! texture is a raw byte copy (WebGPU allows copies between formats that
@@ -53,6 +53,7 @@
 //! can be tested without a GPU.
 
 mod acquisition;
+pub(crate) mod field;
 
 enum SurfaceAccess {
     Blocking {
@@ -116,6 +117,7 @@ pub struct Presenter {
     /// `frame_mut`/`render` keep the previous presenter's call shape.
     frame: Vec<u8>,
     staged: Staged,
+    weave_buffer: Option<wgpu::Buffer>,
     adapter_info: wgpu::AdapterInfo,
     /// Whether the device meets presentation geometry's requirements.
     geometry_device: bool,
@@ -128,7 +130,7 @@ enum Staged {
     Host,
     /// A device image not yet copied into `texture`. Holding it keeps the
     /// composer from reusing the texture before the copy is submitted.
-    PendingCopy(std::sync::Arc<dyn fn64_render::ResidentPresentationImage>),
+    PendingCopy(field::WindowField),
     /// Already in `texture`; `frame` is stale.
     Device,
 }
@@ -332,6 +334,7 @@ impl Presenter {
             geometry_device,
             dock: None,
             staged: Staged::Host,
+            weave_buffer: None,
             device,
             queue,
             surface_format,
@@ -470,12 +473,15 @@ impl Presenter {
     /// Sample the current staged frame for the Couch Drawer's live "now"
     /// preview (no-op when the drawer is closed or not on the Saves tab).
     pub(crate) fn sample_live_preview(&mut self, frame_seq: u64) -> bool {
-        let Some(dock) = self.dock.as_mut() else {
-            return false;
-        };
-        if !dock.wants_live_preview() {
+        if !self
+            .dock
+            .as_ref()
+            .is_some_and(|dock| dock.wants_live_preview())
+        {
             return false;
         }
+        self.flush_staged_copy();
+        let dock = self.dock.as_mut().unwrap();
         let (width, height) = self.texture_size;
         let staged = &self.staged;
         let frame = &self.frame;
@@ -485,16 +491,7 @@ impl Presenter {
         dock.sample_preview(std::time::Instant::now(), frame_seq, || {
             let bytes = match staged {
                 Staged::Host => std::borrow::Cow::Borrowed(frame.as_slice()),
-                Staged::PendingCopy(image) => {
-                    let composed = image
-                        .as_any()
-                        .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
-                        .expect("stage_geometry admits only composed textures")
-                        .texture();
-                    read_texture_rgba8(device, queue, composed, width, height)
-                        .ok()
-                        .map(std::borrow::Cow::Owned)?
-                }
+                Staged::PendingCopy(_) => unreachable!("flushed pending copy"),
                 Staged::Device => read_texture_rgba8(device, queue, texture, width, height)
                     .ok()
                     .map(std::borrow::Cow::Owned)?,
@@ -505,7 +502,7 @@ impl Presenter {
 
     /// Capture a single 160x120 thumbnail from the currently staged frame (for
     /// an explicit Save, Load, or Undo action).
-    pub(crate) fn capture_thumbnail(&self) -> Option<crate::save_preview::Thumbnail> {
+    pub(crate) fn capture_thumbnail(&mut self) -> Option<crate::save_preview::Thumbnail> {
         let (width, height) = self.texture_size;
         let rgba = self.staged_rgba8().ok()?;
         crate::save_preview::Thumbnail::downscale_from(&rgba, width, height)
@@ -611,59 +608,28 @@ impl Presenter {
         &mut self.frame
     }
 
-    /// Stage the leftmost `width` columns of a device-resident geometry image.
-    ///
-    /// Returns `false`, staging nothing, when the image is not a composed
-    /// texture on this presenter's device; the caller stages host bytes.
-    pub(crate) fn stage_geometry(
-        &mut self,
-        image: &std::sync::Arc<dyn fn64_render::ResidentPresentationImage>,
-        width: u32,
-        height: u32,
-    ) -> bool {
-        let Some(composed) = image
-            .as_any()
-            .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
-        else {
-            #[cfg(feature = "field-costs")]
-            fn64_runtime::field_costs::host_fallback();
-            return false;
-        };
-        if composed.device() != &self.device {
-            #[cfg(feature = "field-costs")]
-            fn64_runtime::field_costs::host_fallback();
-            return false;
+    pub(crate) fn stage_geometry(&mut self, picture: field::WindowField) {
+        self.resize_buffer(picture.width, picture.height());
+        if picture.textures(&self.device).is_some() {
+            self.staged = Staged::PendingCopy(picture);
+        } else {
+            picture.copy_host(self.frame_mut());
         }
-        let source = composed.texture();
-        assert!(
-            width <= source.width() && height == source.height(),
-            "staged geometry {width}x{height} exceeds composed {}x{}",
-            source.width(),
-            source.height()
-        );
-        self.resize_buffer(width, height);
-        self.staged = Staged::PendingCopy(std::sync::Arc::clone(image));
-        true
     }
 
-    fn encode_pending_copy(&self, encoder: &mut wgpu::CommandEncoder) {
-        let Staged::PendingCopy(image) = &self.staged else {
-            return;
-        };
-        let composed = image
-            .as_any()
-            .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
-            .expect("stage_geometry admits only composed textures");
-        let (width, height) = self.texture_size;
-        encoder.copy_texture_to_texture(
-            composed.texture().as_image_copy(),
-            self.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+    fn encode_pending_copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Staged::PendingCopy(picture) = &self.staged {
+            let sources = picture
+                .textures(&self.device)
+                .expect("staged on this device");
+            picture.encode(
+                encoder,
+                &self.device,
+                sources,
+                &self.texture,
+                &mut self.weave_buffer,
+            );
+        }
     }
 
     /// Submit a staged device copy now, so the staging texture holds the field.
@@ -681,26 +647,18 @@ impl Presenter {
         self.staged = Staged::Device;
     }
 
-    /// Whether the staged field lives in host memory (`frame_mut`'s buffer).
-    pub(crate) fn staged_on_host(&self) -> bool {
-        matches!(self.staged, Staged::Host)
+    pub(crate) fn staged_host_bytes(&self) -> Option<&[u8]> {
+        matches!(self.staged, Staged::Host).then_some(&self.frame)
     }
 
-    /// Tightly packed RGBA8888 of the staged field, reading a device-staged
-    /// field back. Diagnostic paths only: every call on a device field waits
-    /// for the GPU.
-    pub(crate) fn staged_rgba8(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    /// Diagnostic paths only. Reading a device field waits for the GPU.
+    pub(crate) fn staged_rgba8(&mut self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        self.flush_staged_copy();
+        if let Some(bytes) = self.staged_host_bytes() {
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
         let (width, height) = self.texture_size;
-        let source = match &self.staged {
-            Staged::Host => return Ok(std::borrow::Cow::Borrowed(&self.frame)),
-            Staged::PendingCopy(image) => image
-                .as_any()
-                .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
-                .expect("stage_geometry admits only composed textures")
-                .texture(),
-            Staged::Device => &self.texture,
-        };
-        read_texture_rgba8(&self.device, &self.queue, source, width, height)
+        read_texture_rgba8(&self.device, &self.queue, &self.texture, width, height)
             .map(std::borrow::Cow::Owned)
     }
 

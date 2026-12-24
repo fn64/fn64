@@ -660,45 +660,7 @@ impl WindowApp {
                 presenter.resize_buffer(width, height);
                 presenter.frame_mut().copy_from_slice(&rgba);
             }
-            Stage::Geometry { field, width } => {
-                let image = field
-                    .presentation_geometry()
-                    .expect("fn64-emu stages only available geometry images");
-                // A field composed on the presenter's device is copied texture
-                // to texture; any other is staged from host bytes.
-                let on_device = image
-                    .resident_image()
-                    .is_some_and(|resident| presenter.stage_geometry(resident, width, image.height()));
-                if !on_device {
-                    presenter.resize_buffer(width, image.height());
-                    let stride = image.width() as usize * 4;
-                    for (src, dst) in image
-                        .rgba8()
-                        .chunks_exact(stride)
-                        .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
-                    {
-                        dst.copy_from_slice(&src[..dst.len()]);
-                    }
-                }
-            }
-            Stage::NativeField {
-                field,
-                width,
-                height,
-            } => {
-                let on_device = field
-                    .resident_image()
-                    .is_some_and(|resident| presenter.stage_geometry(resident, width, height));
-                if !on_device {
-                    presenter.resize_buffer(width, height);
-                    framebuffer::copy_presented_post_vi_field(
-                        &field,
-                        width as usize,
-                        height as usize,
-                        presenter.frame_mut(),
-                    );
-                }
-            }
+            Stage::PostVi(picture) => presenter.stage_geometry(picture),
             Stage::Keep => {}
         }
     }
@@ -878,7 +840,7 @@ impl WindowApp {
             use sha2::Digest as _;
             match self
                 .presenter
-                .as_ref()
+                .as_mut()
                 .expect("checked above")
                 .staged_rgba8()
             {
@@ -1033,9 +995,9 @@ impl WindowApp {
         }
     }
 
-    fn capture_save_thumbnail(&self) -> Option<crate::save_preview::Thumbnail> {
+    fn capture_save_thumbnail(&mut self) -> Option<crate::save_preview::Thumbnail> {
         self.staged_seq?;
-        self.presenter.as_ref()?.capture_thumbnail()
+        self.presenter.as_mut()?.capture_thumbnail()
     }
 
     fn dispatch_save_state(&mut self, slot: StateSlot) {
@@ -1206,12 +1168,7 @@ impl WindowApp {
                 .inner_size();
             let presenter = self.presenter.as_mut().ok_or(CaptureError::NoViewport)?;
             presenter.flush_staged_copy();
-            let presenter = &*presenter;
-            let host = if presenter.staged_on_host() {
-                Some(presenter.staged_rgba8().map_err(CaptureError::Readback)?)
-            } else {
-                None
-            };
+            let host = presenter.staged_host_bytes();
             let renderer = self
                 .frame_presenter
                 .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
@@ -1219,7 +1176,7 @@ impl WindowApp {
             let shown = presenter
                 .game_area(surface, self.video.frame_shape())
                 .map_or(surface, |area| (area.width, area.height));
-            let shot = renderer.screenshot(presenter, shown, &self.video, host.as_deref())?;
+            let shot = renderer.screenshot(presenter, shown, &self.video, host)?;
             let path = crate::screenshot::capture(
                 dir,
                 &file,

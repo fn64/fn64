@@ -51,19 +51,8 @@ pub(super) enum Stage {
         width: u32,
         height: u32,
     },
-    /// An enhanced field whose geometry image is `Ok`; staged at `width` x
-    /// the image height, texture-to-texture when it is resident on the
-    /// presenter's device.
-    Geometry {
-        field: fn64_render::PresentedPostViField,
-        width: u32,
-    },
-    /// A buffered native post-VI field (enhanced image unavailable).
-    NativeField {
-        field: fn64_render::PresentedPostViField,
-        width: u32,
-        height: u32,
-    },
+    /// The selected native or enhanced field with its window placement.
+    PostVi(crate::present::field::WindowField),
     /// Keep whatever the presenter already holds.
     Keep,
 }

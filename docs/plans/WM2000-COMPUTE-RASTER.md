@@ -511,6 +511,17 @@ discards the queued original and restarts the eight-field warm-up, even if
 the next retrace looks continuous. These are presentation policy choices in
 `geometry_playback.rs`. They do not change guest timing or the chosen scale.
 
+The shell pairs the selected post-VI fields before delivery to the window
+so a missed redraw cannot lose the other half of a picture. At a unit Y step,
+a two-half-line difference in vertical start shifts the later field down one
+row at native density, two at 2× and four at 4×. At a double Y step the
+offset halves. Native output then interleaves the two originals in a
+double-height texture. Enhanced output uses the current field alone. The
+first field after a load, gap or incompatible mode change stands alone.
+The window applies the same placement to host bytes and device copies.
+The original VI images, frame dumps and guest hashes stay upstream of this
+operation. See [hardware ambiguity 32](../HARDWARE-AMBIGUITY.md#32-interlaced-vi-placement-on-a-progressive-display).
+
 The final `fn64-geometry-playback` line counts quality `switches` across
 `shown` successful game-surface submissions. Divide the changes by elapsed
 play time for switches per second. `unavailable`, `late`, `rejected` and

@@ -1291,3 +1291,25 @@ that path.
   matches at once for any Compare behind Count.
 - **Capture.** Write Compare from a Count read, with offsets from -4 to 4, and
   poll Cause for a few hundred instructions.
+
+## 32. Interlaced VI placement on a progressive display
+
+- **Decision.** The window in `fn64-shell/src/present/field.rs` pairs opposite
+  fields whose vertical starts differ by two half-lines. In the observed modes
+  the later start goes with a picture that starts one source row farther down.
+  Account for that row at the selected density and Y step. Clamp the exposed
+  top edge of both fields to the first shared row. When the displacement is
+  half a native sample, weave the original fields in start order.
+- **Evidence.** The public VI register definitions in `fn64-render`
+  (`ViActiveWindow`, `ViScaleAxis`, US 6,166,748 figures 35M and 35N) give
+  the units. Recorded fields with starts 35 and 37 show a one-row shift at
+  unit step and a half-row shift at double step. They establish the relative
+  alignment, but leave the analogue edge and motion treatment open.
+- **Alternatives.** Crop both fields to their common rows, leave an uncovered
+  line black, or interpolate high-resolution lines from a single field.
+  Weaving keeps vertical detail and can show combing during motion.
+- **Affected ROMs.** Observed interlaced scanouts include `0820db5f76a4`,
+  `8160abe7d4b9` and `f2c23cf3bbc4`. The last has starts 67 and 69.
+- **Capture.** Send a numbered line pattern and a moving vertical edge through
+  these modes on a console. Record both fields before deinterlacing, including
+  their first and last visible lines, and compare their positions against sync.

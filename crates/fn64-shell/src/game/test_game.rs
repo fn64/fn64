@@ -295,10 +295,19 @@ fn child() {
         "early play" => early_play(&knobs),
         "restore geometry" => {
             use crate::geometry_playback::tests::prime_from;
+            use crate::present::field::tests::sample;
             let (mut shell, _abi) = boot(&knobs);
             let next = prime_from(&mut shell.geometry_playback, 100);
+            shell
+                .field_history
+                .prepare(sample(10, 35, 2, 1), 2, Default::default(), 10);
             // A restored timeline can start exactly one retrace after the old one.
             shell.follow_loaded_timeline();
+            let first =
+                shell
+                    .field_history
+                    .prepare(sample(20, 37, 2, 1), 2, Default::default(), 10);
+            assert_eq!(first.height(), 4, "must not weave in an abandoned field");
             prime_from(&mut shell.geometry_playback, next);
             shell.follow_loaded_timeline();
             prime_from(&mut shell.geometry_playback, 10);

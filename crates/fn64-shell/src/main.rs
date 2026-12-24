@@ -1031,6 +1031,7 @@ mod game {
         fb_width: usize,
         staged_render_scale: u32,
         geometry_playback: crate::geometry_playback::GeometryPlayback,
+        field_history: crate::present::field::FieldHistory,
         geometry_submitted: [u64; 3],
         distinct_geometry_submitted: [u64; 3],
         staged_geometry_field: Option<fn64_render::PresentedPostViField>,
@@ -2438,6 +2439,7 @@ mod game {
                 fb_width: FB_WIDTH,
                 staged_render_scale: 1,
                 geometry_playback: Default::default(),
+                field_history: Default::default(),
                 geometry_submitted: [0; 3],
                 distinct_geometry_submitted: [0; 3],
                 staged_geometry_field: None,
@@ -3470,6 +3472,27 @@ mod game {
                 self.geometry_playback.reset();
                 FrameChoice::Current
             };
+            // A host hash can already have materialized this field. Keep its VI
+            // provenance for the window even on those pumps.
+            let mut current_field = resident_post_vi_fast.or_else(|| {
+                let field = presented_post_vi.as_ref()?;
+                field
+                    .presentation()
+                    .scanout
+                    .registers()?
+                    .resample()
+                    .field
+                    .interlaced()
+                    .then(|| field.share_native_field())
+            });
+            let mut post_vi = |field| {
+                Stage::PostVi(self.field_history.prepare(
+                    field,
+                    self.fb_width as u32,
+                    self.video.field_camera,
+                    fn64_abi::vi_field_interval().unwrap_or(0),
+                ))
+            };
             let stage = match selection {
                 FrameChoice::Buffered(field) => {
                     if let Ok(image) = field.presentation_geometry() {
@@ -3484,31 +3507,22 @@ mod game {
                         }
                         self.staged_render_scale = requested;
                         self.staged_geometry_field = Some(field.share_native_field());
-                        Stage::Geometry { field, width }
                     } else {
                         self.staged_render_scale = 1;
                         self.staged_geometry_field = None;
-                        Stage::NativeField {
-                            field,
-                            width: self.fb_width as u32,
-                            height: self.fb_height as u32,
-                        }
                     }
+                    post_vi(field)
                 }
                 FrameChoice::Current
-                    if resident_post_vi_fast.is_some()
+                    if current_field.is_some()
                         && (!reuse_resident_post_vi || self.staged_render_scale != 1) =>
                 {
                     self.staged_render_scale = 1;
                     self.staged_geometry_field = None;
-                    Stage::NativeField {
-                        field: resident_post_vi_fast.take().expect("checked is_some above"),
-                        width: self.fb_width as u32,
-                        height: self.fb_height as u32,
-                    }
+                    post_vi(current_field.take().expect("checked is_some above"))
                 }
                 FrameChoice::Current
-                    if resident_post_vi_fast.is_none()
+                    if current_field.is_none()
                         && (!reuse_owned_rgba || self.staged_render_scale != 1) =>
                 {
                     self.staged_render_scale = 1;
@@ -3517,6 +3531,7 @@ mod game {
                     let _cost = fn64_runtime::field_costs::picture(
                         fn64_runtime::field_costs::Picture::Stage,
                     );
+                    self.field_history = Default::default();
                     Stage::Native {
                         rgba: self.rgba.clone(),
                         width: self.fb_width as u32,
@@ -4398,6 +4413,7 @@ mod game {
         #[cfg(not(fn64_game_linked))]
         fn follow_loaded_timeline(&mut self) {
             self.geometry_playback.reset();
+            self.field_history = Default::default();
             self.emulated_wall_clock = None;
             self.boot_held_advance = None;
             self.last_swap_count = fn64_abi::vi_swap_count();

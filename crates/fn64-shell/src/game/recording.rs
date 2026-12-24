@@ -259,11 +259,11 @@ impl Pictures {
         self.staged = match stage {
             Stage::Keep => self.staged,
             Stage::Native { .. } => self.recent[0].map(|(_, at)| at),
-            Stage::Geometry { field, .. } | Stage::NativeField { field, .. } => self
+            Stage::PostVi(picture) => self
                 .recent
                 .iter()
                 .flatten()
-                .find(|(tick, _)| *tick == field.presentation().noise_seed)
+                .find(|(tick, _)| *tick == picture.field.presentation().noise_seed)
                 .map(|(_, at)| *at),
         };
         self.staged
@@ -653,23 +653,17 @@ mod tests {
         let mut a = field(1);
         let b = field(2);
         let c = field(3);
-        let buffered = Stage::NativeField {
-            field: a.share_native_field(),
-            width: 1,
-            height: 1,
-        };
+        let mut history = crate::present::field::FieldHistory::default();
+        let mut stage = |field| Stage::PostVi(history.prepare(field, 1, Default::default(), 1));
+        let buffered = stage(a.share_native_field());
         assert_eq!(pics.stage(Some(&a), Some(at), &buffered), Some(at));
         assert_eq!(pics.stage(None, Some(later), &Stage::Keep), Some(at));
         a.set_presentation_geometry(Ok(
             PresentationGeometry::rgba8888(0, 4, 4, 4, vec![1; 64]).unwrap()
         ));
-        let geometry = Stage::Geometry { field: a, width: 4 };
+        let geometry = stage(a);
         assert_eq!(pics.stage(Some(&b), Some(later), &geometry), Some(at));
-        let fallback = Stage::NativeField {
-            field: b,
-            width: 1,
-            height: 1,
-        };
+        let fallback = stage(b);
         assert_eq!(pics.stage(Some(&c), Some(last), &fallback), Some(later));
         assert_eq!(pics.stage(None, Some(last), &Stage::Keep), Some(later));
         assert_eq!(pics.stage(Some(&field(4)), Some(last), &geometry), None);
