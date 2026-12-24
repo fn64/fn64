@@ -227,6 +227,7 @@ pub(super) struct Recording {
     input: Rc<RefCell<Input>>,
     writer: Writer,
     timing: timing::Timing,
+    pictures: Pictures,
     rows: usize,
     elapsed: Duration,
     fields: u64,
@@ -235,7 +236,50 @@ pub(super) struct Recording {
     active: bool,
 }
 
+// The renderer carries the retrace tick in noise_seed across asynchronous
+// completion. Remember the producing pump for as long as playback can select it.
+#[derive(Default)]
+struct Pictures {
+    recent: [Option<(u64, Instant)>; crate::geometry_playback::MAX_LAG_FIELDS + 1],
+    staged: Option<Instant>,
+}
+
+impl Pictures {
+    fn stage(
+        &mut self,
+        current: Option<&fn64_render::PresentedPostViField>,
+        completed_at: Option<Instant>,
+        stage: &super::Stage,
+    ) -> Option<Instant> {
+        use super::Stage;
+        if let Some(field) = current {
+            self.recent.rotate_right(1);
+            self.recent[0] = completed_at.map(|at| (field.presentation().noise_seed, at));
+        }
+        self.staged = match stage {
+            Stage::Keep => self.staged,
+            Stage::Native { .. } => self.recent[0].map(|(_, at)| at),
+            Stage::Geometry { field, .. } | Stage::NativeField { field, .. } => self
+                .recent
+                .iter()
+                .flatten()
+                .find(|(tick, _)| *tick == field.presentation().noise_seed)
+                .map(|(_, at)| *at),
+        };
+        self.staged
+    }
+}
+
 impl Recording {
+    pub(super) fn picture_at(
+        &mut self,
+        current: Option<&fn64_render::PresentedPostViField>,
+        completed_at: Option<Instant>,
+        stage: &super::Stage,
+    ) -> Option<Instant> {
+        self.pictures.stage(current, completed_at, stage)
+    }
+
     pub(super) fn start(
         path: &Path,
         rom: &str,
@@ -289,6 +333,7 @@ impl Recording {
             input,
             writer: Writer::new(file)?,
             timing: timing::Timing::new(),
+            pictures: Pictures::default(),
             rows: 0,
             elapsed: Duration::ZERO,
             fields: 0,
@@ -577,6 +622,55 @@ fn desktop_trial() {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn picture_time_tracks_the_field_selected_after_a_late_geometry_result() {
+        use super::super::Stage;
+        use fn64_render::{
+            PresentationGeometry, PresentedPostViField, ViPresentation, ViScanoutRegisters,
+            ViScanoutState,
+        };
+        let field = |tick| {
+            let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+            words[0] = 2;
+            words[2] = 1;
+            words[9] = 1;
+            words[10] = 2;
+            let vi = ViPresentation {
+                noise_seed: tick,
+                scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                ..Default::default()
+            };
+            PresentedPostViField::rgba8888(vi, 1, 1, vec![tick as u8; 4]).unwrap()
+        };
+        let mut pics = Pictures::default();
+        let at = Instant::now();
+        let later = at + Duration::from_millis(17);
+        let last = at + Duration::from_millis(34);
+        let mut a = field(1);
+        let b = field(2);
+        let c = field(3);
+        let buffered = Stage::NativeField {
+            field: a.share_native_field(),
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(pics.stage(Some(&a), Some(at), &buffered), Some(at));
+        assert_eq!(pics.stage(Some(&b), Some(later), &Stage::Keep), Some(at));
+        a.set_presentation_geometry(Ok(
+            PresentationGeometry::rgba8888(0, 4, 4, 4, vec![1; 64]).unwrap(),
+        ));
+        let geometry = Stage::Geometry { field: a, width: 4 };
+        assert_eq!(pics.stage(Some(&c), Some(last), &geometry), Some(at));
+        let fallback = Stage::NativeField {
+            field: b,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(pics.stage(None, Some(last), &fallback), Some(later));
+        assert_eq!(pics.stage(None, Some(last), &Stage::Keep), Some(later));
+        assert_eq!(pics.stage(Some(&field(4)), Some(last), &geometry), None);
+    }
 
     #[test]
     fn keep_recordings_and_mark_failed_sessions() {

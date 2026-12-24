@@ -4,7 +4,7 @@ use fn64_render::{PresentationGeometryUnavailable, PresentedPostViField};
 use fn64_render_wgpu::{GeometryTraceSelect, PresentationGeometryControl};
 use std::collections::VecDeque;
 
-const MAX_LAG_FIELDS: usize = 2;
+pub(crate) const MAX_LAG_FIELDS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DisplayMode {

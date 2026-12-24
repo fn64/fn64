@@ -553,8 +553,8 @@ word or path. Recipes, words and pictures of real games stay out of git.
 ## Recording play
 
 This is an opt-in desktop lab tool. The shipping build refuses
-`--record-flight`. The lab uses the ordinary dynamic guest pump, native
-resolution, wgpu and the probe's VI edge blanking setting (off). With an SI
+`--record-flight`. The lab uses the ordinary dynamic guest pump, 4× geometry
+where supported, wgpu and the probe's VI edge blanking setting (off). With an SI
 test cartridge, the shell's usual edge blanking changed the first picture
 even with identical guest frame bytes. Both defaults stay in place outside
 recordings. The recorder samples the mapped keyboard and controller together
@@ -615,7 +615,7 @@ aspect and filter changes and presentation rate changes leave recording active.
 The writer hashes the native post-VI picture before presentation scaling.
 A standing warning names the stop reason if the game continues. Unplugging the only controller leaves port one present
 with neutral input unless the keyboard supplies input. Recording stops at
-54,000 fields and posts a notice. The game can continue.
+54,000 fields and leaves a standing warning. The game can continue.
 
 ### Private trace and replay
 
@@ -642,7 +642,8 @@ is the minimum across sliding one-second windows, null for shorter runs.
 A pump contributes its cycles on completion, so a late burst cannot fill
 an earlier empty second. `new_pictures_per_second` counts the first
 successfully submitted game picture and subsequent changes to its post-VI
-hash per elapsed second. Skipped submissions, superseded pictures and
+hash per elapsed second. Buffered geometry and native fallbacks use the
+source field selected for display. Skipped submissions, superseded pictures and
 redraws of the same image add nothing. This measures submissions to the
 window. The compositor can still drop a submission. Timing is null without
 two paced completions, including headless runs.

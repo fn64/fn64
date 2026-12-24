@@ -3517,12 +3517,18 @@ mod game {
                     .sample(std::time::Instant::now())
                     .map(|sample| sample.line())
             });
+            let picture_at = if matches!(stage, Stage::Keep) {
+                self.last_presented.as_ref().and_then(|r| r.picture_at)
+            } else {
+                self.perf.completed_at()
+            };
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let picture_at = match self.recording.as_mut() {
+                Some(r) => r.picture_at(presented_post_vi.as_ref(), self.perf.completed_at(), &stage),
+                None => picture_at,
+            };
             let record = PreparedRecord {
-                picture_at: if matches!(stage, Stage::Keep) {
-                    self.last_presented.as_ref().and_then(|r| r.picture_at)
-                } else {
-                    self.perf.completed_at()
-                },
+                picture_at,
                 seq,
                 presentation_identity,
                 swap_count,
