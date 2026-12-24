@@ -745,7 +745,7 @@ fn trap_kind(instr: &Instruction) -> Option<&'static str> {
         }
         Eret => "eret",
         Tlbwr => "tlb",
-        Mfc2 { .. } | Mtc2 { .. } | Cfc2 { .. } | Ctc2 { .. } => "cop2",
+        Cop2Op { .. } | Lwc2 { .. } | Ldc2 { .. } | Swc2 { .. } | Sdc2 { .. } => "cop2",
         Syscall { .. } => "syscall",
         Break { .. } => "break",
         _ => return None,

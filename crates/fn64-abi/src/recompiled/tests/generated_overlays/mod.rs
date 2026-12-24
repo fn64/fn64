@@ -1059,7 +1059,7 @@ fn an_install_that_skips_the_stage_has_a_reason() {
 
 /// A word that stands for a thread-priority routine of a libultra copy, whose
 /// running-thread global is `DATA_PC`.
-const ROUTINE_WORD: u32 = 0x4800_0000;
+const ROUTINE_WORD: u32 = 0xc800_0000;
 
 struct RoutineRecognizer;
 

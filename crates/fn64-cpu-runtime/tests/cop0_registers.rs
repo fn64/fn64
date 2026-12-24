@@ -344,6 +344,7 @@ const SX: u32 = 1 << 6;
 const KX: u32 = 1 << 7;
 const CU0: u32 = 1 << 28;
 const CU1: u32 = 1 << 29;
+const CU2: u32 = 1 << 30;
 
 /// What a mode makes of a word move, and of a doubleword move.
 const MODES: [(&str, u32, [Option<Raised>; 2]); 15] = {
@@ -624,6 +625,58 @@ fn fcr_cases() -> Vec<Case> {
         .collect()
 }
 
+/// COP2 has one register, whatever number names it. Its reserved encodings raise
+/// Reserved Instruction with Cause.CE at 2.
+fn cop2_cases() -> Vec<Case> {
+    const UNUSABLE: Raised = ("CoprocessorUnusable Some(2)", 11, 2);
+    const RESERVED: Raised = ("ReservedInstruction Some(2)", 10, 2);
+    let cop2 = |rs: u32, rt: u32, rd: u32| 0x4800_0000 | rs << 21 | rt << 16 | rd << 11;
+    let value = 0x0123_4567_89ab_cdef;
+    let mut cases = Vec::new();
+    for (write, to) in [("mtc2", 4), ("dmtc2", 5), ("ctc2", 6)] {
+        for (read, from, seen) in [
+            ("mfc2", 0, sign_extended(value)),
+            ("dmfc2", 1, value),
+            ("cfc2", 2, sign_extended(value)),
+        ] {
+            cases.push(Case {
+                name: format!("{write}, then {read}"),
+                words: vec![
+                    cop2(from, V1, 9),
+                    cop2(to, A0, 5),
+                    cop2(from, V0, 30),
+                    JR_RA,
+                    NOP,
+                ],
+                status: CU2,
+                args: [value, 0, 0, 0],
+                want: returns(seen, 0),
+            });
+        }
+    }
+    for rs in 0..32 {
+        let moves = matches!(rs, 0..=2 | 4..=6);
+        for (status, slot) in [(CU2, false), (CU2, true), (0, false), (0, true)] {
+            if moves && status != 0 {
+                continue;
+            }
+            let word = cop2(rs, 0, 0);
+            cases.push(Case {
+                name: format!("COP2 with rs {rs}, status {status:#x}, slot {slot}"),
+                words: if slot {
+                    vec![JR_RA, word]
+                } else {
+                    vec![word, JR_RA, NOP]
+                },
+                status,
+                args: [0; 4],
+                want: raises(if status == 0 { UNUSABLE } else { RESERVED }, slot),
+            });
+        }
+    }
+    cases
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -663,6 +716,7 @@ fn cases() -> Vec<Case> {
     cases.extend(cop1_alignment_cases());
     cases.extend(odd_double_cases());
     cases.extend(fcr_cases());
+    cases.extend(cop2_cases());
     cases
 }
 

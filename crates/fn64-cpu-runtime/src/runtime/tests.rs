@@ -125,6 +125,7 @@ fn context_from_evidence_for_test(
         cop0_ll_addr: snapshot.cop0_ll_addr,
         cop0_perr: snapshot.cop0_perr,
         cop0_write_latch: snapshot.cop0_write_latch,
+        cop2_latch: snapshot.cop2_latch,
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
         indirect_transfers: std::collections::VecDeque::new(),
@@ -179,6 +180,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_ll_addr = 0x0246_8ace;
     context.cop0_perr = 0x5a;
     context.cop0_write_latch = 0x1357_9bdf_0246_8ace;
+    context.cop2_latch = 0x2468_ace0_1357_9bdf;
     context.os_interrupt_mask = 0x1357_9bdf;
     context.set_thread_return_pc(Some(0xffff_fffc));
 
@@ -233,6 +235,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_ll_addr ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_perr ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_write_latch ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop2_latch ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.os_interrupt_mask ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.thread_return_pc = None);
 

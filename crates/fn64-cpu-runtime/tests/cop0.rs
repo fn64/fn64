@@ -523,21 +523,13 @@ fn privileged_ops_emit_loud_traps() {
             needle: "tlbwr",
         }, // tlbwr
         Case {
-            word: 0x48021800,
-            needle: "COP2 access in recompiled code",
-        }, // mfc2
+            word: 0xc802_0000,
+            needle: "COP2 load or store in recompiled code",
+        }, // lwc2
         Case {
-            word: 0x48821800,
-            needle: "COP2 access in recompiled code",
-        }, // mtc2
-        Case {
-            word: 0x48421800,
-            needle: "COP2 access in recompiled code",
-        }, // cfc2
-        Case {
-            word: 0x48C21800,
-            needle: "COP2 access in recompiled code",
-        }, // ctc2
+            word: 0x4862_1800,
+            needle: "reserved COP2 instruction",
+        }, // dcfc2
         Case {
             word: 0x0000000C,
             needle: "syscall (code 0x0) executed",

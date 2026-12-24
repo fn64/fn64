@@ -232,6 +232,7 @@ impl Columns {
             cop0_ll_addr,
             cop0_perr,
             cop0_write_latch,
+            cop2_latch,
             os_interrupt_mask,
             thread_return_pc,
         } = *cpu;
@@ -252,6 +253,7 @@ impl Columns {
         (cop0_watch_lo, cop0_watch_hi).encode(&mut self.sys);
         (cop0_config, cop0_tag_lo).encode(&mut self.sys);
         (cop0_ll_addr, cop0_perr, cop0_write_latch).encode(&mut self.sys);
+        cop2_latch.encode(&mut self.sys);
         (os_interrupt_mask, thread_return_pc).encode(&mut self.sys);
         for TlbEntryRaw {
             page_mask,
@@ -433,6 +435,7 @@ mod tests {
                 &[
                     |cpu, bits| cpu.cop0_entry_hi ^= bits,
                     |cpu, bits| cpu.cop0_write_latch ^= bits,
+                    |cpu, bits| cpu.cop2_latch ^= bits,
                 ],
             ),
             (

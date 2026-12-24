@@ -1794,9 +1794,9 @@ mod tests {
     const DYNAMIC_SHIM_PC: u32 = 0x8000_9000;
     const DYNAMIC_SHIM_PA: u32 = DYNAMIC_SHIM_PC & 0x1fff_ffff;
     /// Synthetic marker word placed at the dynamically loaded routine entry;
-    /// `0x4800_0000` (`mfc2`) is an unsupported instruction that faults loudly
+    /// `0xc800_0000` (`lwc2`) is an unsupported instruction that faults loudly
     /// if guest dynamic execution ever enters it without binding the host shim.
-    const SENTINEL_UNSUPPORTED_WORD: u32 = 0x4800_0000;
+    const SENTINEL_UNSUPPORTED_WORD: u32 = 0xc800_0000;
     const SENTINEL_SECOND_LINE_WORD: u32 = 0x2403_1234;
     const SENTINEL_REPLACEMENT_WORD: u32 = 0x2403_5678;
 
@@ -1947,7 +1947,7 @@ mod tests {
         let code = [
             0x3c08_8000, // lui $t0, 0x8000
             0x3508_9000, // ori $t0, $t0, 0x9000
-            0x3c09_4800, // lui $t1, 0x4800 (SENTINEL_UNSUPPORTED_WORD)
+            0x3c09_0000 | SENTINEL_UNSUPPORTED_WORD >> 16, // lui $t1, the sentinel
             0xad09_0000, // sw $t1, 0($t0)
             0x3c09_2403, // lui $t1, 0x2403
             0x3529_1234, // ori $t1, $t1, 0x1234 (SENTINEL_SECOND_LINE_WORD)
@@ -2049,7 +2049,7 @@ mod tests {
             code.extend([
                 0x3c08_8000, // lui $t0, 0x8000
                 0x3508_9000, // ori $t0, $t0, 0x9000
-                0x3c09_4800, // lui $t1, 0x4800 (SENTINEL_UNSUPPORTED_WORD)
+                0x3c09_0000 | SENTINEL_UNSUPPORTED_WORD >> 16, // lui $t1, the sentinel
                 0xad09_0000, // sw $t1, 0($t0)
             ]);
         }
@@ -2351,7 +2351,7 @@ mod tests {
         let code = [
             0x3c08_8000, // lui $t0, 0x8000
             0x3508_9000, // ori $t0, $t0, 0x9000
-            0x3c09_4800, // lui $t1, 0x4800
+            0x3c09_0000 | SENTINEL_UNSUPPORTED_WORD >> 16, // lui $t1, the sentinel
             0xad09_0000, // sw $t1, 0($t0)
             0x3c09_2403, // lui $t1, 0x2403
             0x3529_1234, // ori $t1, $t1, 0x1234

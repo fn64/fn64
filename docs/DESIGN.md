@@ -1696,7 +1696,7 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   Format 4 records the accessory in each controller port. A Controller Pak that
   is not in its controller is not in the state. Format 6 stores COP0 Context,
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
-  COP0.
+  COP0. Format 9 adds the COP2 latch.
 - **A state records an accessory swap at any point.** Format 5 adds, per port,
   whether the slot is empty for a swap (since when, and what goes in next),
   whether the game has yet to see the new accessory, and whether its motor is
@@ -2044,7 +2044,8 @@ The arbitrary-PC interpreter and generated banks check Status.CU2 before
 any COP2 move, operation, branch or memory transfer. When clear, ExcCode 11
 and Cause.CE = 2 identify Coprocessor Unusable. A fault in a delay slot keeps
 the branch EPC and sets Cause.BD (NEC VR4300 User's Manual, p. 193).
-Enabled COP2 operations remain unsupported.
+Usable COP2 is one 64-bit register that the six COP2 moves share. Its loads and
+stores remain unsupported.
 
 Reserved words in a dense bank now emit the architectural RI
 exception (ExcCode 10), including

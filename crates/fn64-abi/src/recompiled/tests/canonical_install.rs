@@ -2610,7 +2610,7 @@ fn canonical_unified_unsupported_dynamic_word_is_loud_with_prior_count() {
     let live = set_catalog_block_program(install, 0x8000);
     live.enable_dynamic_mapped_execution();
     let mut storage = vec![0; 0x8000];
-    put_physical_word(&mut storage, dynamic_pc.get() & 0x1fff_ffff, 0x4800_0000); // mfc2 zero,cop2r0
+    put_physical_word(&mut storage, dynamic_pc.get() & 0x1fff_ffff, 0xc800_0000); // lwc2
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = RsContext::new();
     // CU2 clear takes the guest CpU vector before unsupported-op accounting.
@@ -2631,7 +2631,7 @@ fn canonical_unified_unsupported_dynamic_word_is_loud_with_prior_count() {
         run.exit,
         BlockExit::Fault(CpuFault {
             at: ExecutionKey { pc, .. },
-            kind: CpuFaultKind::UnsupportedInstruction { word: 0x4800_0000 },
+            kind: CpuFaultKind::UnsupportedInstruction { word: 0xc800_0000 },
         }) if pc == dynamic_pc
     ));
     let telemetry = copy_dynamic_mapped_execution_telemetry_v1();

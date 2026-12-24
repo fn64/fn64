@@ -56,7 +56,7 @@
 //! an even register, and arithmetic operands follow the `fs_bits` rule) and FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
 //! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
 //! [`CpuException::IntegerOverflow`] without modifying the destination
-//! register. Enabled COP2 operations remain unsupported.
+//! register. COP2 has its moves; its loads and stores remain unsupported.
 //! Unsupported decoded instructions remain loud [`StepFault::Unsupported`]s.
 //! Canonical 32-bit instruction translation is supplied by the one-unit
 //! [`crate::fetch::run_mapped_bank`] wrapper, which fetches by physical identity
@@ -1123,8 +1123,10 @@ fn encoded_address(word: u32, ctx: &RecompContext) -> u64 {
 /// load-use and multicycle stalls (UM 4.7.7).
 pub(crate) fn raises_before_stalls(instr: Instruction, ctx: &RecompContext) -> bool {
     use Instruction::*;
-    matches!(instr, Syscall { .. } | Break { .. } | Unknown { .. })
-        || unusable_coprocessor(instr, ctx).is_some()
+    matches!(
+        instr,
+        Syscall { .. } | Break { .. } | Unknown { .. } | Cop2Op { .. }
+    ) || unusable_coprocessor(instr, ctx).is_some()
 }
 
 /// Whether the word would raise an exception of its own now, on the issue clock.
@@ -1644,7 +1646,8 @@ impl Interp<'_> {
                     branch_delay: site.branch_delay,
                     instruction_code: code,
                     bad_vaddr: None,
-                    coprocessor: None,
+                    // Only a reserved COP2 encoding has one here.
+                    coprocessor: instr.optional_coprocessor(),
                 },
             },
             attempted: if site.branch_delay { 2 } else { 1 },
@@ -1785,7 +1788,7 @@ impl Interp<'_> {
         }
 
         match instr {
-            Instruction::Unknown { .. } => {
+            Instruction::Unknown { .. } | Instruction::Cop2Op { .. } => {
                 return Err(trap_exception(CpuException::ReservedInstruction, 0));
             }
             Instruction::Lw { rt, base, off } => {
@@ -2498,6 +2501,9 @@ fn exec_straight(
                 return Err(fpu_trap());
             }
         }
+        Mfc2 { rt, .. } | Cfc2 { rt, .. } => ctx.set_r32(rt, ctx.cop2_latch as i32),
+        Dmfc2 { rt, .. } => ctx.set_r(rt, ctx.cop2_latch),
+        Mtc2 { rt, .. } | Dmtc2 { rt, .. } | Ctc2 { rt, .. } => ctx.cop2_latch = ctx.r(rt),
         CEqS { fs, ft } => ctx.try_fpu_compare_s(fs, ft, 2).map_err(|_| fpu_trap())?,
         CLtS { fs, ft } => ctx.try_fpu_compare_s(fs, ft, 12).map_err(|_| fpu_trap())?,
         CLeS { fs, ft } => ctx.try_fpu_compare_s(fs, ft, 14).map_err(|_| fpu_trap())?,

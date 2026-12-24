@@ -90,8 +90,8 @@ That promotion has several pieces, being landed incrementally:
   twelve conditional traps as architectural exceptions, matching the AOT lane
   word-for-word. This stopped being deferrable once a whole-ROM compose showed
   ~12k destinations (`dynamic_mips`, 96% of it `proven_code_no_owner`) reaching the
-  interpreter fallback. COP2 words remain a deliberate loud fault: COP2 is the
-  RSP vector unit, not CPU-accessible on N64, and the AOT lane traps it too.
+  interpreter fallback. COP2 loads and stores remain a deliberate loud fault in
+  both lanes.
 - **Whole-ROM `BlockProgram` emitter (partially proven).** The WM2000 gate now
   emits, compiles, and mechanically probes all five discovered banks, so the
   former single-bank/synthetic-only claim and globally unmeasured rustc claim

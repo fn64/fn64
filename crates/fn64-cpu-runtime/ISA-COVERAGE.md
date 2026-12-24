@@ -91,10 +91,10 @@ The arbitrary-PC lane checks every naturally aligned integer, LL/SC, and COP1
 load/store before executing it. Misaligned loads produce AdEL (ExcCode 4),
 misaligned stores produce AdES (ExcCode 5), and exception entry records the
 effective address in BadVAddr and its page number in Context, XContext and
-EntryHi. A delay-slot fault records the branch PC in EPC and sets Cause.BD. Byte and left/right merge instructions retain
-their architecturally unaligned behavior. The whole-function lane still uses
-the RDRAM accessors' loud alignment assertions because it has no exception
-return ABI.
+EntryHi. A delay-slot fault records the branch PC in EPC and sets Cause.BD. Byte
+and left/right merge instructions retain their architecturally unaligned
+behavior. The whole-function lane still uses the RDRAM accessors' loud alignment
+assertions because it has no exception return ABI.
 
 Instruction fetch uses the same architectural boundary. A misaligned initial
 PC or computed branch target produces AdEL with EPC and BadVAddr equal to the
@@ -343,9 +343,11 @@ lane still assumes its caller has established the libultra FPU context.
 
 ## COP2 and reserved space
 
-COP2 is absent on the N64. MFC2/DMFC2/CFC2/MTC2/DMTC2/CTC2, COP2 branch/op
-space, and LWC2/LDC2/SWC2/SDC2 decode to named loud unusable-coprocessor
-traps. All primary, SPECIAL, and REGIMM slots marked R remain `Unknown` and
+COP2 of the VR4300 is one 64-bit register behind every register number. MTC2,
+DMTC2 and CTC2 write it, and MFC2, DMFC2 and CFC2 read it. The rest of the COP2
+opcode raises Reserved Instruction with Cause.CE=2, behind Coprocessor Unusable
+(`docs/HARDWARE-AMBIGUITY.md`, entry 38). LWC2/LDC2/SWC2/SDC2 are named loud
+traps once COP2 is usable. All primary, SPECIAL, and REGIMM slots marked R remain `Unknown` and
 therefore become compile-time errors, never silent no-ops.
 
 ## Validation map

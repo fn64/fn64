@@ -1285,8 +1285,8 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched. A handler reads CE
   only after Coprocessor Unusable.
 - **Not modelled.** The suite finds that after a floating-point exception CE names
-  the coprocessor of the instruction behind the faulting one. ares also has 2 for
-  a reserved COP2 instruction. fn64 gives zero for both.
+  the coprocessor of the instruction behind the faulting one. fn64 gives zero.
+  A reserved COP2 instruction has 2 (entry 38).
 - **Capture.** Run the suite's exception tests on a console.
 
 ## 31. Compare written behind Count, or equal to it
@@ -1452,3 +1452,25 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** Write Wired 40, then TLBWR after 36 instructions, and see whether
   entry 27 changes.
+
+## 38. What COP2 is on the CPU
+
+- **Decision** (`RecompContext::cop2_latch` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`).
+  1. All COP2 register numbers, control ones included, name one 64-bit register.
+     MTC2, DMTC2 and CTC2 write the whole GPR to it. DMFC2 reads all of it, MFC2
+     and CFC2 the low word, sign-extended. It starts at zero.
+  2. Every other encoding of the COP2 opcode raises Reserved Instruction and sets
+     Cause.CE to 2. With Status.CU2 clear it raises Coprocessor Unusable.
+- **Sources.** The *VR4300 User's Manual* describes the COP2 instructions but no
+  unit behind them. MIT nemu64-test 3.0.0
+  ([cop_unusable/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop_unusable/mod.rs),
+  `COP2MFCBehavior`, `test_cop2_instruction_causes_ri`) expects both, though it
+  has no value test of CFC2 and CTC2. ISC `ares`
+  (`n64/cpu/interpreter-cop2.cpp`, read 2026-12-24) does all of the above.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Not modelled.** LWC2, LDC2, SWC2 and SDC2 still stop fn64. ares raises
+  Reserved Instruction for them. The suite has a test in which they move data,
+  but calls it poorly understood and does not run it by default.
+- **Capture.** Run the suite's COP2 tests on a console.

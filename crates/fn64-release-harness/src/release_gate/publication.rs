@@ -74,6 +74,7 @@ pub(super) fn encode_publication_cpu_snapshot(
         snapshot.cop0_ll_addr,
         snapshot.cop0_perr,
         snapshot.cop0_write_latch,
+        snapshot.cop2_latch,
     );
     push_u32(out, snapshot.os_interrupt_mask);
     push_option_u32(out, snapshot.thread_return_pc);

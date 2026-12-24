@@ -100,15 +100,15 @@
 
     #[test]
     fn unsupported_opcode_is_a_loud_typed_fault_not_a_panic_or_nop() {
-        // MFC2 remains outside this slice: decoded, then a typed unsupported
-        // fault naming the op, exactly where the AOT lane traps.
-        let mfc2 = 0x4802_4800;
-        let catalog = catalog_of(&[mfc2, 0x03E0_0008, 0x0000_0000]);
+        // LWC2 decodes, then gives a typed unsupported fault naming the op,
+        // exactly where the AOT lane traps.
+        let lwc2 = 0xc802_0000;
+        let catalog = catalog_of(&[lwc2, 0x03E0_0008, 0x0000_0000]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = 1 << 30;
         let err = run(&catalog, VA, 8, &mut ctx).unwrap_err();
         assert_eq!(err.at, ExecutionKey::new(BANK, GuestPc::new(VA)));
-        assert!(matches!(err.instruction, Instruction::Mfc2 { rt: 2, .. }));
+        assert!(matches!(err.instruction, Instruction::Lwc2 { rt: 2, .. }));
     }
 
     #[test]
@@ -2038,8 +2038,8 @@
     }
 
     #[test]
-    fn enabled_cop2_keeps_unsupported_operations_loud() {
-        let word = 0x4A00_0001;
+    fn enabled_cop2_keeps_loads_and_stores_loud() {
+        let word = 0xc802_0000; // lwc2
         let catalog = catalog_of(&[word]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = 1 << 30;

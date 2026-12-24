@@ -46,8 +46,8 @@ const BC1T: u32 = 0x4501_0001;
 const J_NOWHERE: u32 = 0x0820_0000; // j 0x80800000
 const JAL_NOWHERE: u32 = 0x0C20_0000;
 const J_LIMIT: u32 = 0x0800_0800; // j 0x80002000
-const DMFC2: u32 = 0x4828_4800;
-const MFC2: u32 = 0x4808_3800;
+const LDC2: u32 = 0xD828_4800;
+const LWC2: u32 = 0xC808_3800;
 const LINE_MISS: u32 = 19 + 30;
 const CU1: u32 = 0x2000_0000;
 const CU2: u32 = 0x4000_0000;
@@ -308,8 +308,8 @@ fn scenarios() -> (Vec<Program>, String) {
     let bc1 = short("bc1", &[BC1T, ADDIU_T1]);
     let jump_nowhere = short("jump_nowhere", &[J_NOWHERE, NOP]);
     let call_nowhere = short("call_nowhere", &[JAL_NOWHERE, NOP]);
-    let dmfc2 = short("dmfc2", &[DMFC2, JR_RA, NOP]);
-    let mfc2 = short("mfc2", &[MFC2, JR_RA, NOP]);
+    let ldc2 = short("ldc2", &[LDC2, JR_RA, NOP]);
+    let lwc2 = short("lwc2", &[LWC2, JR_RA, NOP]);
     let full = |program,
                 name,
                 entry: u32,
@@ -618,7 +618,7 @@ fn scenarios() -> (Vec<Program>, String) {
         ),
         full(
             11,
-            "an unsupported dmfc2",
+            "an unsupported ldc2",
             0x8000_2000,
             3,
             &[],
@@ -628,7 +628,7 @@ fn scenarios() -> (Vec<Program>, String) {
         ),
         full(
             12,
-            "an unsupported mfc2",
+            "an unsupported lwc2",
             0x8000_2000,
             3,
             &[],
@@ -649,8 +649,8 @@ fn scenarios() -> (Vec<Program>, String) {
         bc1,
         jump_nowhere,
         call_nowhere,
-        dmfc2,
-        mfc2,
+        ldc2,
+        lwc2,
         loop_branch,
         loop_use,
         store_next,
@@ -989,7 +989,7 @@ const RESIDENT_CASES: [ResidentCase; 43] = {
         ),
         case(
             "an odd double under FR=0",
-            // add.d f4, f1, f2, which neither lane models
+            // add.d f4, f1, f2
             &[0x4622_0900, JR_RA, NOP],
             OLD_T1,
         ),
@@ -1039,8 +1039,8 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
         ),
         ("a turn in user mode", "UserMode"),
         ("Count in a delay slot", "CountInDelaySlot"),
-        ("an unsupported dmfc2", "Unsupported"),
-        ("an unsupported mfc2", "Unsupported"),
+        ("an unsupported ldc2", "Unsupported"),
+        ("an unsupported lwc2", "Unsupported"),
         ("a jump in a delay slot", "TransferInDelaySlot"),
         ("ERET in a delay slot", "EretInDelaySlot"),
         (

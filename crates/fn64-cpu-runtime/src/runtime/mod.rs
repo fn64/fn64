@@ -550,6 +550,7 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub cop0_ll_addr: u32,
     pub cop0_perr: u32,
     pub cop0_write_latch: u64,
+    pub cop2_latch: u64,
     pub os_interrupt_mask: u32,
     pub thread_return_pc: Option<u32>,
 }
@@ -690,6 +691,9 @@ pub struct RecompContext {
     /// The last value moved to any COP0 register. The unassigned registers
     /// (7, 21 to 25 and 31) read it back.
     cop0_write_latch: u64,
+    /// The one register behind every COP2 register number
+    /// (`docs/HARDWARE-AMBIGUITY.md`, entry 38).
+    pub cop2_latch: u64,
     /// Libultra's combined CPU/RCP interrupt mask associated with this
     /// OSThread. CPU gating is mirrored into `cop0_status`; the packed value
     /// is retained so `osSetIntMask` returns this context's prior mask rather
@@ -778,6 +782,7 @@ impl RecompContext {
             cop0_ll_addr: self.cop0_ll_addr,
             cop0_perr: self.cop0_perr,
             cop0_write_latch: self.cop0_write_latch,
+            cop2_latch: self.cop2_latch,
             os_interrupt_mask: self.os_interrupt_mask,
             thread_return_pc: self.thread_return_pc.map(core::num::NonZeroU32::get),
         }
@@ -828,6 +833,7 @@ impl RecompContext {
             cop0_ll_addr,
             cop0_perr,
             cop0_write_latch,
+            cop2_latch,
             os_interrupt_mask,
             thread_return_pc,
         } = *snapshot;
@@ -867,6 +873,7 @@ impl RecompContext {
         self.cop0_ll_addr = cop0_ll_addr;
         self.cop0_perr = cop0_perr;
         self.cop0_write_latch = cop0_write_latch;
+        self.cop2_latch = cop2_latch;
         self.os_interrupt_mask = os_interrupt_mask;
         self.thread_return_pc = thread_return_pc.and_then(core::num::NonZeroU32::new);
     }
@@ -918,6 +925,7 @@ impl RecompContext {
         self.cop0_perr = cp0[26] as u32;
         self.cop0_tag_lo = cp0[28] as u32;
         self.cop0_write_latch = 0;
+        self.cop2_latch = 0;
         self.cop0_error_epc = sign_extended(cp0[30]);
         self.cop0_count_write = None;
         self.cop0_compare_write = None;

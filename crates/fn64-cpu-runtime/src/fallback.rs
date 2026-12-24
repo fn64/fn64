@@ -467,10 +467,10 @@ mod tests {
 
     #[test]
     fn unsupported_op_in_the_interpreter_is_a_typed_fault_not_a_panic() {
-        // COP2 is not modeled, so MFC2 remains a typed fault rather than
+        // COP2 loads are not modeled, so LWC2 remains a typed fault rather than
         // becoming a host panic or no-op.
         let id = BankId::new(0x72);
-        let words = [0x4802_4800, 0x03E0_0008, 0x0000_0000];
+        let words = [0xc802_0000, 0x03E0_0008, 0x0000_0000];
         let mut program = FallbackProgram::new();
         program
             .register_dynamic_mips(contiguous(0x72, &words))
@@ -492,7 +492,7 @@ mod tests {
                 kind: CpuFaultKind::UnsupportedInstruction { word },
             }) => {
                 assert_eq!(at, ExecutionKey::new(id, GuestPc::new(VA)));
-                assert_eq!(word, 0x4802_4800);
+                assert_eq!(word, 0xc802_0000);
             }
             other => panic!("expected typed UnsupportedInstruction fault, got {other:?}"),
         }

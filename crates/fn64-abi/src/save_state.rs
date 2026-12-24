@@ -39,7 +39,8 @@ use std::collections::HashMap;
 /// and the last value written to COP0.
 /// Version 7 adds the RDP drawing state and the policy that charges for it.
 /// Version 8 adds the CPU clock and the last executed word.
-pub const FORMAT_VERSION: u32 = 8;
+/// Version 9 adds the COP2 latch.
+pub const FORMAT_VERSION: u32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -188,7 +189,7 @@ cpu_codec!(
     cop0_error_epc, cop0_badvaddr, cop0_context, cop0_xcontext, cop0_index, cop0_entry_lo0,
     cop0_entry_lo1, cop0_page_mask, cop0_wired, cop0_entry_hi, cop0_random_phase, cop0_watch_lo,
     cop0_watch_hi, cop0_config, cop0_tag_lo, cop0_ll_addr, cop0_perr,
-    cop0_write_latch, os_interrupt_mask, thread_return_pc,
+    cop0_write_latch, cop2_latch, os_interrupt_mask, thread_return_pc,
 );
 
 /// The parked runner: its CPU and where the next slice starts. The bank that

@@ -475,7 +475,7 @@ pub(super) fn emit_bank_exception(
     let (condition, exception, code) = match instr {
         Syscall { code } => (None, "Syscall", code),
         Break { code } => (None, "Breakpoint", code),
-        Unknown { .. } => (None, "ReservedInstruction", 0),
+        Unknown { .. } | Cop2Op { .. } => (None, "ReservedInstruction", 0),
         Tge { rs, rt, code } => (
             Some(format!("{} >= {}", rs64(rs), rs64(rt))),
             "Trap",
@@ -526,6 +526,8 @@ pub(super) fn emit_bank_exception(
         ),
         _ => return false,
     };
+    // Only a reserved COP2 encoding has one here.
+    let coprocessor = instr.optional_coprocessor();
     if let Some(condition) = &condition {
         let _ = writeln!(out, "            if {condition} {{");
     }
@@ -553,7 +555,10 @@ pub(super) fn emit_bank_exception(
         "            {pad}        instruction_code: {code:#010X},"
     );
     let _ = writeln!(out, "            {pad}        bad_vaddr: None,");
-    let _ = writeln!(out, "            {pad}        coprocessor: None,");
+    let _ = writeln!(
+        out,
+        "            {pad}        coprocessor: {coprocessor:?},"
+    );
     let _ = writeln!(out, "            {pad}    }},");
     let _ = writeln!(out, "            {pad}}}));");
     if condition.is_some() {
@@ -1421,12 +1426,21 @@ pub(super) fn emit_straight(
         }
         Sync => line(out, "// sync: no-op (single-threaded recompiled context)".to_string()),
 
-        // --- COP2: unused coprocessor, loud trap ---
-        Mfc2 { .. } | Mtc2 { .. } | Cfc2 { .. } | Ctc2 { .. } | Dmfc2 { .. }
-        | Dmtc2 { .. } | Cop2Op { .. } | Lwc2 { .. } | Ldc2 { .. } | Swc2 { .. }
-        | Sdc2 { .. } => unsupported(
+        // --- COP2: one register behind every register number ---
+        Mfc2 { rt, .. } | Cfc2 { rt, .. } => {
+            line(out, format!("ctx.set_r32({rt}, ctx.cop2_latch as i32);"))
+        }
+        Dmfc2 { rt, .. } => line(out, format!("ctx.set_r({rt}, ctx.cop2_latch);")),
+        Mtc2 { rt, .. } | Dmtc2 { rt, .. } | Ctc2 { rt, .. } => {
+            line(out, format!("ctx.cop2_latch = {};", r(rt)))
+        }
+        Lwc2 { .. } | Ldc2 { .. } | Swc2 { .. } | Sdc2 { .. } => unsupported(
             out,
-            "COP2 access in recompiled code: COP2 is unused on the N64 and not modeled".to_owned(),
+            "COP2 load or store in recompiled code is not modeled".to_owned(),
+        ),
+        Cop2Op { word } => unsupported(
+            out,
+            format!("reserved COP2 instruction {word:#010x} in recompiled code"),
         ),
 
         // --- Traps ---

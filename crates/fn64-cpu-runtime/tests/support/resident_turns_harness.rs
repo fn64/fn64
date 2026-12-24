@@ -871,9 +871,8 @@ fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Opt
 
 /// What the resident lane says of an instruction that neither lane models.
 fn unsupported(word: u32) -> Option<String> {
-    matches!(word >> 26, 0x12 | 0x32 | 0x36 | 0x3a | 0x3e).then(|| {
-        "COP2 access in recompiled code: COP2 is unused on the N64 and not modeled".to_owned()
-    })
+    matches!(word >> 26, 0x32 | 0x36 | 0x3a | 0x3e)
+        .then(|| "COP2 load or store in recompiled code is not modeled".to_owned())
 }
 
 /// Where the runtime has no model, whichever lane calls it.
