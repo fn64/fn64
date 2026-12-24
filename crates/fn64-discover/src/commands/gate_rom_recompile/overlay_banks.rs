@@ -108,6 +108,15 @@ impl OverlayPlan {
             .collect()
     }
 
+    /// The extent of each bank in which compiled code takes a target as proven, in
+    /// driver order. A gap beyond the proven resident code lies outside.
+    pub(super) fn proven_extents(&self) -> Vec<Range<u32>> {
+        std::iter::once(&self.resident)
+            .chain(self.images.iter().map(|image| &image.bank))
+            .map(extent)
+            .collect()
+    }
+
     pub(super) fn emit(&self) -> Result<Vec<BankShard>, String> {
         let mut shards =
             super::emit_bank_shards(&self.resident, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
@@ -1266,6 +1275,18 @@ pub(super) mod tests {
         let plan = fixture.plan();
         assert_eq!(plan.images.len(), 1);
         assert_eq!((plan.called.functions, plan.called.refused), (0, 1));
+    }
+
+    /// Compiled code leaves through the resolver there, and the turn check has to
+    /// know that (#1122).
+    #[test]
+    fn a_gap_beyond_the_proven_code_lies_outside_the_proven_extent() {
+        let plan = calling(&[0x2fd], &[(0x2fd, &[ADDIU, JR_RA, 0])]).plan();
+        let proven = plan.proven_extents();
+        assert_eq!(proven, [extent(&plan.resident)]);
+        let gap = block_extent(&plan.gaps.last().unwrap().block);
+        assert!(!overlaps(&proven[0], &gap));
+        assert!(overlaps(&extent(&plan.banks()[0]), &gap));
     }
 
     #[test]

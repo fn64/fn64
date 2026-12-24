@@ -592,6 +592,11 @@ impl Start<'_> {
                 let stored = left.retired > 0 && !left.writes.is_empty();
                 (goes_on && stored, straight.then_some(left.retired))
             }
+            // Only JR leaves through the return address of a thread.
+            BlockExit::ThreadReturn => {
+                let returns = !straight && self.word(next - 8) & 0xfc00_003f == 8;
+                (returns, None)
+            }
             BlockExit::Fault(fault) => (fault.at.bank == bank, None),
             _ => (false, None),
         };
@@ -1052,28 +1057,28 @@ fn stop(at: &str, reason: String) -> (String, TurnDifference) {
 }
 
 /// Compare what a native turn of `shard` left behind with the dynamic lane, which
-/// runs here from the same state. `None` if the native lane refused the entry and
+/// runs here from the same state. `false` if the native lane refused the entry and
 /// left everything as it was.
 fn compare_native(
     start: &Start,
     shard: &Shard,
-    native: Left,
+    native: &Left,
     at: &str,
     catalog: &mut DynamicMappedUnitCatalogV1,
     seen: &mut Seen,
-) -> Result<Option<Left>, (String, TurnDifference)> {
+) -> Result<bool, (String, TurnDifference)> {
     let program = start.program;
     let until = start
-        .native_end(&native, shard)
+        .native_end(native, shard)
         .map_err(|reason| stop(at, reason))?;
     if until == Some(0) {
-        let touched = compare_turn(&native, &start.after(catalog, 0), false);
+        let touched = compare_turn(native, &start.after(catalog, 0), false);
         if !touched.is_empty() {
             let (machine, time) = (&touched.machine, &touched.time);
             let report = format!("{at}: refused, but left machine {machine:?} time {time:?}");
             return Err((report, touched));
         }
-        return Ok(None);
+        return Ok(false);
     }
     let dynamic = start.dynamic(catalog, until);
     let first = (start.pc - program.code_va) as usize / 4;
@@ -1081,20 +1086,20 @@ fn compare_native(
     // Resident code leaves the I-cache model alone at CACHE (#1096).
     let words = &program.code[first..end];
     let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
-    let mut found = compare_turn(&native, &dynamic, cache_op);
+    let mut found = compare_turn(native, &dynamic, cache_op);
     let mut own = TurnDifference::default();
     // A turn books its time at its end, which a panic never reaches. Where
     // only the native lane panics, the other one may owe the time of what
     // it retired.
     let mut timed = match native.raw {
-        Ok(_) => start.timed(&native),
+        Ok(_) => start.timed(native),
         Err(_) => start.untouched(),
     };
     timed.stall += native.device_stall;
-    if !start.ends_in_chain(&native) {
-        own.compare_time(&native, &timed);
+    if !start.ends_in_chain(native) {
+        own.compare_time(native, &timed);
     }
-    for left in [&native, &dynamic] {
+    for left in [native, &dynamic] {
         if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
             if left.stall != left.device_stall {
                 own.time.insert("stall".to_owned());
@@ -1121,7 +1126,7 @@ fn compare_native(
         return Err((report, own));
     }
     if !found.is_empty() {
-        found.known = known(start, catalog, &native, &dynamic, &found, until);
+        found.known = known(start, catalog, native, &dynamic, &found, until);
         let report = format!(
             "{at}\n  dynamic {}\n  native  {}\n  machine {:?} time {:?}",
             dynamic.brief(),
@@ -1143,7 +1148,7 @@ fn compare_native(
             seen.later_block[word] = seen.later_block[word].max(at);
         }
     }
-    Ok(Some(native))
+    Ok(true)
 }
 
 /// Run `script`, each native turn in both lanes from one state. The first turn
@@ -1208,7 +1213,7 @@ fn compare_resident(
                     ..start
                 };
                 seen.accesses += left.accesses.len() as u32;
-                compare_native(&start, shard, left, &at, catalog, seen)?
+                compare_native(&start, shard, &left, &at, catalog, seen)?.then_some(left)
             }
             None => None,
         };
@@ -1256,6 +1261,43 @@ fn cold_catalog() -> DynamicMappedUnitCatalogV1 {
     fn64_cpu_runtime::set_mmio_hooks(Some(device_read), Some(device_write));
     fn64_cpu_runtime::set_write_observer(Some(note_write));
     DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap()
+}
+
+/// A turn whose JR goes to the return address of the thread, and one whose JR goes
+/// elsewhere, in the program at `program`.
+fn run_thread_returns(program: usize) {
+    let program = &PROGRAMS[program];
+    let (pc, shard) = (program.code_va, &program.shards[0]);
+    let mut storage = vec![0; STORAGE];
+    for (index, &word) in program.code.iter().enumerate() {
+        Rdram::new(&mut storage).store_w(direct(pc + 4 * index as u32), word);
+    }
+    let mut ctx = RecompContext::new();
+    ctx.set_r(31, direct(0x8000_7f00));
+    let mut catalog = cold_catalog();
+    for returns in [true, false] {
+        ctx.set_thread_return_pc(Some(if returns { 0x8000_7f00 } else { 0x8000_7f08 }));
+        let machine = Machine {
+            ctx: ctx.clone(),
+            storage: storage.clone(),
+            icache: cpi::icache_tags().to_vec(),
+            count_phase: 0,
+            open: 0,
+            log: None,
+        };
+        let start = Start {
+            program,
+            machine: &machine,
+            pc,
+            budget: 64,
+        };
+        let native = start.native(shard);
+        assert_eq!(native.raw == Ok(BlockExit::ThreadReturn), returns);
+        let seen = &mut Seen::default();
+        let result = compare_native(&start, shard, &native, "thread return", &mut catalog, seen);
+        assert!(result.as_ref().is_ok_and(|ran| *ran), "{:?}", result.err().map(|e| e.0));
+        println!("{} {}", native.exit, native.retired);
+    }
 }
 
 /// `expected` names the cases that show a known difference.

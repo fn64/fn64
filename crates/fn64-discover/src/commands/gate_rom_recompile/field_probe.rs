@@ -526,7 +526,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     };
     let clock = fn64_runtime::TimingRevision::PLAY;
     let tables = if args.turn_check {
-        render_bank_tables(banks, native)
+        render_bank_tables(banks, &plan.proven_extents(), native)
     } else {
         String::new()
     };
@@ -585,8 +585,12 @@ fn main() {{
 
 /// Hand the words and shards of every bank to the turn check (#1122). An overlay
 /// has turns of fixed length only, the resident bank has them in its gaps.
-fn render_bank_tables(banks: &[MaterializedPackedBank], native: bool) -> String {
-    let tables = banks.iter().enumerate().map(|(index, bank)| {
+fn render_bank_tables(
+    banks: &[MaterializedPackedBank],
+    proven: &[std::ops::Range<u32>],
+    native: bool,
+) -> String {
+    let tables = banks.iter().zip(proven).enumerate().map(|(index, (bank, proven))| {
         let id = bank.bank_id;
         let fixed = match index {
             0 if native => "GAPS.to_vec()",
@@ -594,7 +598,7 @@ fn render_bank_tables(banks: &[MaterializedPackedBank], native: bool) -> String 
             _ => "vec![0..u32::MAX]",
         };
         format!(
-            "fn64_k10_probe::turn_check::BankTable {{ id: {id:#018X}, words: WORDS_{index}, spans: SPANS_{index}, shards: SHARDS_{index}.iter().map(|shard| (shard.0, shard.1)).collect(), fixed: {fixed} }}"
+            "fn64_k10_probe::turn_check::BankTable {{ id: {id:#018X}, words: WORDS_{index}, spans: SPANS_{index}, shards: SHARDS_{index}.iter().map(|shard| (shard.0, shard.1)).collect(), proven: {proven:#010X?}, fixed: {fixed} }}"
         )
     });
     let tables: Vec<_> = tables.collect();
@@ -789,6 +793,8 @@ mod tests {
             assert_eq!(plain.matches(&direct).count(), 1);
             assert_eq!(checked.matches(&direct).count(), 0);
             assert_eq!(checked.matches(&tapped).count(), 1);
+            let proven = format!("proven: {:#010X?}", plan.proven_extents()[index]);
+            assert!(checked.contains(&proven), "{proven}");
         }
         assert_eq!(checked.matches("turn_check::describe(").count(), 1);
         assert_eq!(checked.matches("turn_check::BankTable {").count(), banks.len());

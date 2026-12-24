@@ -13,6 +13,8 @@ const WORDS: &[u32] = &[
     0xa0c2_0000,
 ];
 const COUNT: u32 = WORDS.len() as u32;
+/// Unproven code of the bank, beyond the proven one. All turns return to it.
+const GAP: u32 = 0x8000_4000;
 const RESIDENT: ExecutionKey = ExecutionKey::new(BankId::new(7), GuestPc::new(0x8000_1000));
 const FIXED: ExecutionKey = ExecutionKey::new(BankId::new(8), GuestPc::new(0x8000_2000));
 
@@ -37,6 +39,13 @@ enum Wrong {
     RefusesAndWrites,
     /// Refuses the entry for no reason.
     Stays,
+    /// Names a changed word that did not change.
+    OtherMiss,
+    /// Has no code for the entry, as fixed code says it.
+    Declines,
+    DeclinesAndWrites,
+    /// The return address is that of the thread.
+    ThreadReturn,
 }
 
 fn tables() -> &'static [BankTable] {
@@ -45,13 +54,15 @@ fn tables() -> &'static [BankTable] {
         BankTable {
             id: key.bank.get(),
             words: WORDS,
-            spans: vec![(start, 0, COUNT)].leak(),
-            shards: vec![(start, start + 4 * COUNT)],
+            spans: vec![(start, 0, COUNT), (GAP, 0, COUNT)].leak(),
+            shards: vec![(start, start + 4 * COUNT), (GAP, GAP + 4 * COUNT)],
+            proven: start..start + 4 * COUNT,
             fixed,
         }
     };
-    let all = std::iter::once(0..u32::MAX).collect();
-    vec![table(RESIDENT, Vec::new()), table(FIXED, all)].leak()
+    let only = |range| std::iter::once(range).collect();
+    let resident = table(RESIDENT, only(GAP..GAP + 4 * COUNT));
+    vec![resident, table(FIXED, only(0..u32::MAX))].leak()
 }
 
 /// What generated code for `WORDS` does, or something wrong.
@@ -59,13 +70,24 @@ fn turn(wrong: Wrong, entry: ExecutionKey, ctx: &mut RecompContext, mem: &mut Rd
     if wrong == Wrong::Stays {
         return BlockRun::new(BlockExit::Checkpoint(entry), 0);
     }
-    let (bank, at) = (entry.bank, entry.pc);
-    let changed = fn64_cpu_runtime::verify_precompiled_instruction_word(bank, at, WORDS[0], mem);
-    if let Err(miss) = changed {
+    if matches!(wrong, Wrong::Declines | Wrong::DeclinesAndWrites) {
+        if wrong == Wrong::DeclinesAndWrites {
+            mem.store_b(direct(DATA), 1);
+        }
+        return fault(entry, CpuFaultKind::MissingAotEntry);
+    }
+    // Code of fixed length compares all its words first, resident code the next one.
+    let words = &WORDS[..if entry == FIXED { WORDS.len() } else { 1 }];
+    if let Err(refusal) = fn64_cpu_runtime::VerifiedTurn::begin(entry, words, mem) {
         if wrong == Wrong::RefusesAndWrites {
             mem.store_b(direct(DATA), 1);
         }
-        return BlockRun::new(BlockExit::ImageChanged { at: entry, miss }, 0);
+        return BlockRun::new(refusal, 0);
+    }
+    if wrong == Wrong::OtherMiss {
+        let other = [WORDS[0] ^ 1];
+        let refusal = fn64_cpu_runtime::VerifiedTurn::begin(entry, &other, mem);
+        return BlockRun::new(refusal.err().unwrap(), 0);
     }
     let sum = ctx.r(4) + 5 + u64::from(wrong == Wrong::Register);
     ctx.set_r(2, sum);
@@ -92,7 +114,14 @@ fn turn(wrong: Wrong, entry: ExecutionKey, ctx: &mut RecompContext, mem: &mut Rd
         source_bank: entry.bank,
         target_pc: GuestPc::new(target),
     };
+    if ctx.is_thread_return(target) {
+        return BlockRun::new(BlockExit::ThreadReturn, COUNT);
+    }
     BlockRun::new(exit, COUNT)
+}
+
+fn fault(at: ExecutionKey, kind: CpuFaultKind) -> BlockRun {
+    BlockRun::new(BlockExit::Fault(CpuFault { at, kind }), 0)
 }
 
 fn game_read(address: u64) -> Option<u32> {
@@ -118,7 +147,7 @@ fn game(ctx: &mut RecompContext, storage: &mut [u8]) {
     ctx.set_r(4, 7);
     ctx.set_r(5, DEVICE_AT);
     ctx.set_r(6, direct(DATA));
-    ctx.set_r(31, direct(0x8000_4000));
+    ctx.set_r(31, direct(GAP));
 }
 
 /// Two turns of each kind of code, the second one as `wrong` says.
@@ -132,6 +161,9 @@ fn compared(wrong: Wrong) -> (Report, Ended) {
         for entry in [RESIDENT, FIXED] {
             before_first_turn();
             let (mut ctx, mut mem) = (ctx.clone(), Rdram::new(&mut storage));
+            if wrong == Wrong::ThreadReturn {
+                ctx.set_thread_return_pc(Some(ctx.r(31) as u32));
+            }
             if matches!(wrong, Wrong::Refuses | Wrong::RefusesAndWrites) {
                 mem.store_w(direct(entry.pc.get()), 0);
             }
@@ -147,6 +179,7 @@ fn compared(wrong: Wrong) -> (Report, Ended) {
     let kept = Report {
         compared: report.compared,
         refused: report.refused,
+        declined: report.declined,
         skipped: report.skipped.clone(),
         findings: report.findings.clone(),
         ..Report::default()
@@ -202,6 +235,228 @@ fn a_refused_turn_must_leave_everything_alone() {
         .findings
         .iter()
         .all(|text| text.contains("no reason")));
+}
+
+#[test]
+fn fixed_code_may_decline_an_entry_if_it_leaves_everything_alone() {
+    // Resident code has an arm for every word, so there it is a difference.
+    let (report, _) = compared(Wrong::Declines);
+    assert_eq!((report.declined, report.findings.len()), (1, 1));
+    assert!(report.findings[0].contains(" resident "));
+    let (report, _) = compared(Wrong::DeclinesAndWrites);
+    assert_eq!((report.declined, report.findings.len()), (0, 2));
+}
+
+#[test]
+fn a_refusal_names_the_first_changed_word_of_the_turn() {
+    let (report, _) = compared(Wrong::OtherMiss);
+    assert_eq!((report.refused, report.findings.len()), (0, 2));
+    // Any word of a fixed turn can be the changed one, and only the first counts.
+    for changed in 0..COUNT {
+        let words = |at: u32| if at >= changed { 0 } else { WORDS[at as usize] };
+        assert_eq!(verdict(FIXED, words, |_, _| {}, |run| run).0, "refused");
+    }
+    // The dynamic lane stops behind the slot, so a word there is no reason.
+    let behind = |at: u32| WORDS.get(at as usize).copied().unwrap_or(0xffff);
+    let refuses = |_: BlockRun| {
+        let wrong = [WORDS, &[0]].concat();
+        let mut storage = vec![0; 0x8000];
+        let mem = memory_with(&mut storage, FIXED, behind);
+        let refusal = fn64_cpu_runtime::VerifiedTurn::begin(FIXED, &wrong, &mem);
+        BlockRun::new(refusal.err().unwrap(), 0)
+    };
+    let name = verdict_with(FIXED, behind, false, |_, _| {}, refuses, false);
+    assert_eq!(name.0, "FOUND");
+    assert!(name.1.findings[0].contains("no reason to refuse"));
+}
+
+#[test]
+fn an_entry_that_no_shard_holds_has_to_say_so_and_change_nothing() {
+    let outside = ExecutionKey::new(RESIDENT.bank, GuestPc::new(RESIDENT.pc.get() + 0x100));
+    let words = |_: u32| 0;
+    let kind = CpuFaultKind::UnmappedPc {
+        bank_start: 0,
+        bank_end: 0,
+    };
+    let unmapped = |_: BlockRun| fault(outside, kind);
+    let name = |ran: fn(&mut RecompContext, &mut Rdram), says: &dyn Fn(BlockRun) -> BlockRun| {
+        verdict(outside, words, ran, says).0
+    };
+    assert_eq!(name(|_, _| {}, &unmapped), "declined");
+    assert_eq!(name(|ctx, _| ctx.set_r(9, 1), &unmapped), "FOUND");
+    assert_eq!(
+        name(|_, mem| mem.store_b(direct(DATA), 1), &unmapped),
+        "FOUND"
+    );
+    assert_eq!(name(|_, mem| mem.as_mut_slice()[9] = 1, &unmapped), "FOUND");
+    let ran = |_: BlockRun| BlockRun::new(BlockExit::Checkpoint(outside), 2);
+    assert_eq!(name(|_, _| {}, &ran), "FOUND");
+    let refused = |_: BlockRun| fault(outside, CpuFaultKind::MissingAotEntry);
+    assert_eq!(name(|_, _| {}, &refused), "FOUND");
+}
+
+#[test]
+fn resident_code_leaves_the_proven_extent_through_the_resolver() {
+    let same = |run: BlockRun| run;
+    let words = |at: u32| WORDS.get(at as usize).copied().unwrap_or(0);
+    // The return address lies behind the proven extent, in the span of a gap.
+    let (name, _) = verdict(RESIDENT, words, |_, _| {}, same);
+    assert_eq!(name, "same");
+    let proven = |run: BlockRun| {
+        let BlockExit::ResolveTransfer { target_pc, .. } = run.exit else {
+            panic!("{run:?}");
+        };
+        let to = ExecutionKey::new(RESIDENT.bank, target_pc);
+        BlockRun::new(BlockExit::Transfer(to), run.instructions)
+    };
+    let (name, report) = verdict(RESIDENT, words, |_, _| {}, proven);
+    assert_eq!(name, "FOUND");
+    assert!(report.findings[0].contains("no reason to stop"));
+}
+
+#[test]
+fn a_thread_return_is_equal_in_both_kinds_of_code() {
+    let (report, ended) = compared(Wrong::ThreadReturn);
+    assert_eq!((report.compared, report.findings), ([2, 2], vec![]));
+    assert_eq!((ended.error, ended.end), (None, None));
+}
+
+#[test]
+fn memory_that_changes_during_a_case_voids_it_whatever_the_verdict_is() {
+    let words = |at: u32| WORDS.get(at as usize).copied().unwrap_or(0);
+    let other = |_: u32| 0;
+    let same = |run: BlockRun| run;
+    let wrong = |mut run: BlockRun| {
+        run.instructions += 1;
+        run
+    };
+    let declines = |_: BlockRun| fault(FIXED, CpuFaultKind::MissingAotEntry);
+    let cases: [(&str, &dyn Fn(u32) -> u32, &dyn Fn(BlockRun) -> BlockRun); 4] = [
+        ("same", &words, &same),
+        ("refused", &other, &same),
+        ("declined", &words, &declines),
+        ("FOUND", &words, &wrong),
+    ];
+    for (name, words, says) in cases {
+        for disturbed in [false, true] {
+            // A turn that says it declined must not have run.
+            let runs = name != "declined";
+            let (verdict, report) = verdict_with(FIXED, words, runs, |_, _| {}, says, disturbed);
+            assert_eq!(verdict, name);
+            assert_eq!(report.disturbed, u32::from(disturbed), "{name}");
+        }
+    }
+}
+
+/// The verdict on one turn at `entry` with `words` in memory. `ran` does something
+/// behind it, and `says` changes what it reports.
+fn verdict(
+    entry: ExecutionKey,
+    words: impl Fn(u32) -> u32,
+    ran: impl Fn(&mut RecompContext, &mut Rdram),
+    says: impl Fn(BlockRun) -> BlockRun,
+) -> (String, Report) {
+    let runs = tables()
+        .iter()
+        .any(|table| table.shard(entry.pc.get()).is_some());
+    verdict_with(entry, words, runs, ran, says, false)
+}
+
+fn memory_with<'a>(
+    storage: &'a mut [u8],
+    entry: ExecutionKey,
+    words: impl Fn(u32) -> u32,
+) -> Rdram<'a> {
+    let mut mem = Rdram::new(storage);
+    for at in 0..COUNT + 2 {
+        mem.store_w(direct(entry.pc.get() + 4 * at), words(at));
+    }
+    mem
+}
+
+fn verdict_with(
+    entry: ExecutionKey,
+    words: impl Fn(u32) -> u32,
+    runs: bool,
+    ran: impl Fn(&mut RecompContext, &mut Rdram),
+    says: impl Fn(BlockRun) -> BlockRun,
+    disturbed: bool,
+) -> (String, Report) {
+    let (mut ctx, mut storage) = (RecompContext::new(), vec![0; 0x8000]);
+    game(&mut ctx, &mut storage);
+    let path = std::env::temp_dir().join(format!(
+        "fn64-turn-list-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let options = Options {
+        list: Some(path.clone()),
+        ..Options::default()
+    };
+    start_with(tables(), "100".parse().unwrap(), options, || 1);
+    before_first_turn();
+    let mut mem = memory_with(&mut storage, entry, words);
+    let budget = InstructionBudget::new(100).unwrap();
+    let open = begin(entry, budget, &ctx, &mem).expect("the first turn is chosen");
+    let run = if runs {
+        turn(Wrong::Nothing, entry, &mut ctx, &mut mem)
+    } else {
+        BlockRun::new(BlockExit::Checkpoint(entry), 0)
+    };
+    ran(&mut ctx, &mut mem);
+    let live = live_turn(open, says(run), &ctx, &mem);
+    if disturbed {
+        mem.as_mut_slice()[0x7ff0] ^= 1;
+    }
+    let report = GAME.with_borrow_mut(|game| {
+        let game = game.as_mut().unwrap();
+        game.compare(live, &mem);
+        std::mem::take(&mut game.report)
+    });
+    finish();
+    let list = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let name = list.lines().next().unwrap().split(' ').next_back().unwrap();
+    (name.to_owned(), report)
+}
+
+/// A turn must not drop out before anything counts it.
+#[test]
+fn dynamic_turns_outside_the_first_segment_are_compared_or_counted_as_skipped() {
+    let (mut ctx, mut storage) = (RecompContext::new(), vec![0; 0x8000]);
+    game(&mut ctx, &mut storage);
+    let tables = vec![BankTable::of_memory()].leak();
+    start_with(tables, "100".parse().unwrap(), Options::default(), || 1);
+    before_first_turn();
+    let mem = Rdram::new(&mut storage);
+    let budget = InstructionBudget::new(100).unwrap();
+    let chosen = |pc: u32| {
+        let entry = ExecutionKey::new(BankId::new(3), GuestPc::new(pc));
+        let open = begin(entry, budget, &ctx, &mem);
+        LOG.take();
+        open.is_some()
+    };
+    assert!(chosen(0x8000_1000), "KSEG0");
+    assert!(chosen(0xa000_1000), "KSEG1");
+    assert!(!chosen(0x0000_1000) && !chosen(0xc000_1000), "mapped");
+    assert!(!chosen(0xa400_0040), "not in RDRAM");
+    let skipped = GAME.with_borrow(|game| game.as_ref().unwrap().report.skipped.clone());
+    let expected = BTreeMap::from([("mapped code", 2), ("code outside RDRAM", 1)]);
+    assert_eq!(skipped, expected);
+    assert_eq!(finish().end, Some(super::super::End::Skipped));
+}
+
+#[test]
+fn a_native_turn_in_an_unknown_bank_is_counted_as_skipped() {
+    let (mut ctx, mut storage) = (RecompContext::new(), vec![0; 0x8000]);
+    game(&mut ctx, &mut storage);
+    start_with(tables(), "100".parse().unwrap(), Options::default(), || 1);
+    before_first_turn();
+    let mem = Rdram::new(&mut storage);
+    let entry = ExecutionKey::new(BankId::new(99), RESIDENT.pc);
+    assert!(begin(entry, InstructionBudget::new(9).unwrap(), &ctx, &mem).is_none());
+    let skipped = GAME.with_borrow(|game| game.as_ref().unwrap().report.skipped.clone());
+    assert_eq!(skipped, BTreeMap::from([("a bank that no table has", 1)]));
 }
 
 #[test]

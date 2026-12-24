@@ -8,7 +8,13 @@
 //! A program without generated banks has no native turns. There, dynamic turns are
 //! the cases, so the check runs against itself: any difference is its own fault.
 
+// Of the two included harness files, which other tests share.
 #![allow(dead_code, unused_imports)]
+#![allow(
+    clippy::drop_non_drop,
+    clippy::type_complexity,
+    clippy::unnecessary_cast
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -49,6 +55,8 @@ pub struct BankTable {
     /// First address, offset in `words` and length of each block.
     pub spans: &'static [(u32, u32, u32)],
     pub shards: Vec<(u32, u32)>,
+    /// Where resident code takes a target as proven. Gaps can lie outside.
+    pub proven: Range<u32>,
     /// Where one native turn is one dynamic turn. The rest has resident turns.
     pub fixed: Vec<Range<u32>>,
 }
@@ -80,6 +88,7 @@ impl BankTable {
             words: &[],
             spans: &[],
             shards: Vec::new(),
+            proven: 0..0,
             fixed: std::iter::once(0..u32::MAX).collect(),
         }
     }
@@ -197,6 +206,7 @@ struct Entry {
 struct Bank {
     table: &'static BankTable,
     start: u32,
+    /// By word from `start` on. `Game::elsewhere` has the entries outside.
     entries: Vec<Entry>,
 }
 
@@ -204,6 +214,8 @@ struct Bank {
 struct Report {
     compared: [u32; 2],
     refused: u32,
+    /// Turns that the native lane doesn't have code for.
+    declined: u32,
     known: BTreeMap<String, u32>,
     skipped: BTreeMap<&'static str, u32>,
     findings: Vec<String>,
@@ -219,6 +231,7 @@ impl Report {
     fn cases(&self) -> u32 {
         self.compared.iter().sum::<u32>()
             + self.refused
+            + self.declined
             + self.known.values().sum::<u32>()
             + self.skipped.values().sum::<u32>()
             + self.findings.len() as u32
@@ -234,6 +247,7 @@ struct LiveTurn {
     entry: ExecutionKey,
     budget: u32,
     before: Machine,
+    /// What the native lane left behind. The worker gives it back as it was.
     native: Left,
     /// What the turn may run, if no generated bank holds it.
     words: Vec<u32>,
@@ -253,6 +267,7 @@ struct OpenTurn {
 enum Verdict {
     Same,
     Refused,
+    Declined,
     Known(Known),
     Found(String),
 }
@@ -265,6 +280,8 @@ struct Worker {
 struct Game {
     choice: Choice,
     banks: Vec<Bank>,
+    /// Entries outside the extent of their bank, or in no known bank.
+    elsewhere: BTreeMap<(u64, u32), Entry>,
     forms: Forms,
     worker: Worker,
     report: Report,
@@ -422,6 +439,7 @@ fn start_with(tables: &'static [BankTable], choice: Choice, options: Options, fi
     GAME.set(Some(Game {
         choice,
         banks: banks.collect(),
+        elsewhere: BTreeMap::new(),
         forms: Forms::default(),
         worker: Worker::start(tables),
         report: Report::default(),
@@ -513,6 +531,16 @@ fn begin(
 
 /// Compare the turn that `begin` opened, which ended with `run`.
 fn end(open: OpenTurn, run: BlockRun, ctx: &RecompContext, mem: &Rdram<'_>) {
+    let started = open.started;
+    let turn = live_turn(open, run, ctx, mem);
+    GAME.with_borrow_mut(|game| {
+        let game = game.as_mut().unwrap();
+        game.report.capture += started.elapsed();
+        game.compare(turn, mem);
+    });
+}
+
+fn live_turn(open: OpenTurn, run: BlockRun, ctx: &RecompContext, mem: &Rdram<'_>) -> LiveTurn {
     let epoch = fn64_cpu_runtime::guest_write_epoch() - open.epoch;
     let log = LOG.take().expect("the turn was logged");
     let after = capture(ctx, mem);
@@ -542,7 +570,7 @@ fn end(open: OpenTurn, run: BlockRun, ctx: &RecompContext, mem: &Rdram<'_>) {
         requests: [false; 3],
         machine: after,
     };
-    let turn = LiveTurn {
+    LiveTurn {
         at: String::new(),
         bank: open.bank,
         entry: open.entry,
@@ -553,12 +581,7 @@ fn end(open: OpenTurn, run: BlockRun, ctx: &RecompContext, mem: &Rdram<'_>) {
         },
         native,
         words: open.words,
-    };
-    GAME.with_borrow_mut(|game| {
-        let game = game.as_mut().unwrap();
-        game.report.capture += open.started.elapsed();
-        game.compare(turn, mem);
-    });
+    }
 }
 
 fn note_end(entry: ExecutionKey, run: BlockRun) {
@@ -624,7 +647,7 @@ pub(super) fn dynamic_leave(
 }
 
 fn memory_word(mem: &Rdram<'_>, pc: u32) -> Option<u32> {
-    let unmapped = (0x8000_0000..0xc000_0000).contains(&pc) && pc % 4 == 0;
+    let unmapped = (0x8000_0000..0xc000_0000).contains(&pc) && pc.is_multiple_of(4);
     let physical = unmapped.then_some(pc & 0x1fff_ffff)?;
     let inside = physical as usize + 4 <= mem.as_slice().len();
     mem.physical_rdram_word(physical).filter(|_| inside)
@@ -642,13 +665,19 @@ fn digest(parts: &[&[u8]]) -> u64 {
 }
 
 impl Game {
-    fn entry(&mut self, key: ExecutionKey) -> Option<(usize, &mut Entry)> {
-        let id = key.bank.get();
+    /// The entry of `key`, and its bank if a table has it. Every turn has an entry.
+    fn entry(&mut self, key: ExecutionKey) -> (Option<usize>, &mut Entry) {
+        let (id, pc) = (key.bank.get(), key.pc.get());
         let of_table = |bank: &Bank| bank.table.is_memory() || bank.table.id == id;
-        let index = self.banks.iter().position(of_table)?;
-        let bank = &mut self.banks[index];
-        let at = key.pc.get().checked_sub(bank.start)? / 4;
-        Some((index, bank.entries.get_mut(at as usize)?))
+        let bank = self.banks.iter().position(of_table);
+        let dense = bank.and_then(|bank| {
+            let bank = &mut self.banks[bank];
+            let at = pc.checked_sub(bank.start).filter(|_| pc % 4 == 0)? / 4;
+            bank.entries.get_mut(at as usize)
+        });
+        let elsewhere = &mut self.elsewhere;
+        let entry = dense.unwrap_or_else(|| elsewhere.entry((id, pc)).or_default());
+        (bank, entry)
     }
 
     /// The forms from `pc` on along straight code, up to the end of its shard.
@@ -682,19 +711,21 @@ impl Game {
     /// The bank of a chosen turn.
     fn choose(&mut self, key: ExecutionKey, ctx: &RecompContext, mem: &Rdram<'_>) -> Option<usize> {
         let (choice, pc) = (self.choice, key.pc.get());
-        let (bank, entry) = self.entry(key)?;
+        let (bank, entry) = self.entry(key);
         entry.calls += 1;
         let (calls, look) = (
             entry.calls,
             !entry.no_rare_left && entry.rare < RARE_PER_ENTRY,
         );
-        let rare = look && {
-            let forms = self.forms_from(bank, pc, mem);
-            (forms.iter()).any(|&form| self.forms.turns[form as usize] < RARE)
-        };
-        let table = self.banks[bank].table;
-        let fixed = table.is_fixed(pc);
-        let (_, entry) = self.entry(key)?;
+        let rare = look
+            && bank.is_some_and(|bank| {
+                let forms = self.forms_from(bank, pc, mem);
+                (forms.iter()).any(|&form| self.forms.turns[form as usize] < RARE)
+            });
+        let table = bank.map(|bank| self.banks[bank].table);
+        let fixed = table.is_some_and(|table| table.is_fixed(pc));
+        let id = table.map_or(key.bank.get(), |table| table.id);
+        let (_, entry) = self.entry(key);
         entry.no_rare_left |= look && !rare;
         entry.rare += u8::from(rare);
         let after_exit = entry.calls_after_exit > 0;
@@ -708,7 +739,7 @@ impl Game {
             } else {
                 let form: &[u8] = if fixed { b"fixed" } else { b"resident" };
                 let parts = [
-                    &table.id.to_be_bytes()[..],
+                    &id.to_be_bytes()[..],
                     form,
                     &pc.to_be_bytes(),
                     &[interval as u8],
@@ -738,15 +769,23 @@ impl Game {
             Some("mapped code")
         } else if !ctx.in_kernel_mode() {
             Some("not in kernel mode")
+        } else if bank.is_none() {
+            Some("a bank that no table has")
+        } else if memory_word(mem, pc).is_none() {
+            Some("code outside RDRAM")
         } else {
             None
         };
         if let Some(reason) = reason {
-            let forms = self.forms_from(bank, pc, mem);
-            self.skip(reason, forms);
+            let forms = bank.map(|bank| self.forms_from(bank, pc, mem));
+            self.skip(reason, forms.unwrap_or_default());
+            self.write(format_args!(
+                "entry bank {:#x} at {pc:#x} skipped: {reason}",
+                key.bank.get()
+            ));
             return None;
         }
-        Some(bank)
+        bank
     }
 
     fn skip(&mut self, reason: &'static str, forms: impl IntoIterator<Item = u16>) {
@@ -768,9 +807,7 @@ impl Game {
             _ => 7,
         };
         let target = u64::from(goes_on_at(&run.exit).unwrap_or(0));
-        let Some((_, entry)) = self.entry(key) else {
-            return;
-        };
+        let (_, entry) = self.entry(key);
         entry.instructions += u64::from(run.instructions);
         let exit = kind << 32 | target;
         // JR and JALR can have very many targets.
@@ -812,7 +849,7 @@ impl Game {
         let (verdict, turn) = (self.worker.verdicts.recv())
             .expect("turn-check: the worker failed outside guest code, so this run has no verdict");
         let live = &turn.native.machine.storage;
-        self.report.disturbed += u32::from(!live.is_empty() && live != mem.as_slice());
+        self.report.disturbed += u32::from(live != mem.as_slice());
         self.report.accesses += turn.native.accesses.len() as u64;
         let name = match verdict {
             Verdict::Same => {
@@ -823,6 +860,10 @@ impl Game {
             Verdict::Refused => {
                 self.report.refused += 1;
                 "refused".to_owned()
+            }
+            Verdict::Declined => {
+                self.report.declined += 1;
+                "declined".to_owned()
             }
             Verdict::Known(known) => {
                 let known = format!("{known:?}");
@@ -876,9 +917,7 @@ impl Game {
         for form in ran {
             self.forms.turns[form as usize] += 1;
         }
-        let bank = &mut self.banks[turn.bank];
-        let at = (turn.entry.pc.get() - bank.start) as usize / 4;
-        let entry = &mut bank.entries[at];
+        let (_, entry) = self.entry(turn.entry);
         entry.compared += 1;
         entry.short_store |= (turn.native.writes.iter()).any(|write| write.range().1 < 4);
     }
@@ -971,13 +1010,12 @@ impl DynamicLane {
     /// program is the extent in which targets are proven.
     fn program(&mut self, bank: usize, shard: (u32, u32)) -> &'static Program {
         let table = &self.tables[bank];
-        *self.programs.entry((bank, shard.0)).or_insert_with(|| {
+        self.programs.entry((bank, shard.0)).or_insert_with(|| {
             let words = (shard.0..shard.1 + 8).step_by(4);
             let words: Vec<_> = words.map(|pc| table.word(pc).unwrap_or(0)).collect();
-            let extent = table.extent();
-            let whole = Shard {
-                start: extent.start,
-                end: extent.end,
+            let proven = Shard {
+                start: table.proven.start,
+                end: table.proven.end,
                 run: never,
             };
             Box::leak(Box::new(Program {
@@ -985,7 +1023,7 @@ impl DynamicLane {
                 bank: BankId::new(table.id),
                 code_va: shard.0,
                 code: words.leak(),
-                shards: vec![whole].leak(),
+                shards: vec![proven].leak(),
                 proven_va: None,
                 status: 0,
             }))
@@ -1005,76 +1043,138 @@ impl DynamicLane {
         }))
     }
 
-    fn compare(&mut self, turn: LiveTurn) -> (Verdict, LiveTurn) {
-        let LiveTurn {
-            at,
-            bank,
-            entry,
-            budget,
-            before,
-            native,
-            words,
-        } = turn;
-        let (table, pc) = (&self.tables[bank], entry.pc.get());
-        let (accesses, retired) = (native.accesses.clone(), native.retired);
+    fn compare(&mut self, mut turn: LiveTurn) -> (Verdict, LiveTurn) {
+        let (table, pc) = (&self.tables[turn.bank], turn.entry.pc.get());
         let shard = table.shard(pc);
         let program = match shard {
-            _ if table.is_memory() => Some(Self::from_memory(entry, &words)),
-            Some(shard) => Some(self.program(bank, shard)),
-            // The runner declines an address that no shard holds.
-            None => None,
+            Some(shard) if !table.is_memory() => self.program(turn.bank, shard),
+            // Without words of its own, it only names the entry.
+            _ => Self::from_memory(turn.entry, &turn.words),
         };
-        let result = program.map(|program| {
-            let start = Start {
-                program,
-                machine: &before,
-                pc,
-                budget,
-            };
-            let catalog = &mut self.catalog;
-            let (first, end) = shard.unwrap_or((pc, pc + 4 * BLOCK_WORDS));
-            let shard = Shard {
-                start: first,
-                end,
-                run: never,
-            };
-            if !table.is_fixed(pc) {
-                let native = start.served(native, budget);
-                return compare_native(&start, &shard, native, &at, catalog, &mut self.seen);
-            }
+        let start = Start {
+            program,
+            machine: &turn.before,
+            pc,
+            budget: turn.budget,
+        };
+        let (first, end) = shard.unwrap_or((pc, pc + 4 * BLOCK_WORDS));
+        let shard_there = shard.is_some();
+        let shard = Shard {
+            start: first,
+            end,
+            run: never,
+        };
+        let (at, catalog) = (&turn.at, &mut self.catalog);
+        let result = if table.is_memory() {
+            compare_fixed(&start, &shard, &turn.native, at, catalog, |_| false).and_then(|ran| {
+                if let Ran::Same = ran {
+                    compare_joined(&start, &turn.native, at, catalog)?;
+                }
+                Ok(ran)
+            })
+        } else if !shard_there {
+            compare_outside(&start, &turn.native, at)
+        } else if table.is_fixed(pc) {
             let resident = &self.tables[0];
             let ends = |va: u32| resident.word(va).is_some() && !resident.is_fixed(va);
-            let result = compare_fixed(&start, &shard, native, &at, catalog, ends);
-            if table.is_memory() {
-                result.and_then(|native| compare_joined(&start, native, &at, catalog))
-            } else {
-                result
-            }
-        });
-        let (verdict, live) = match result {
-            None | Some(Ok(None)) => (Verdict::Refused, None),
-            Some(Ok(live)) => (Verdict::Same, live),
-            Some(Err((report, found))) => (
-                match found.known {
-                    Some(known) => Verdict::Known(known),
-                    None => Verdict::Found(report),
-                },
-                None,
-            ),
+            compare_fixed(&start, &shard, &turn.native, at, catalog, ends)
+        } else {
+            // The live turn left its interrupt window to the game.
+            let (window, requests) = (turn.native.window, turn.native.requests);
+            turn.native = start.served(turn.native, turn.budget);
+            let ran = compare_native(&start, &shard, &turn.native, at, catalog, &mut self.seen);
+            (turn.native.window, turn.native.requests) = (window, requests);
+            ran.map(|ran| if ran { Ran::Same } else { Ran::Refused })
         };
-        // What the game thread still reads.
-        let mut native = live.unwrap_or_else(|| start_over(&before));
-        (native.retired, native.accesses) = (retired, accesses);
-        let turn = LiveTurn {
-            at,
-            bank,
-            entry,
-            budget,
-            before,
-            native,
-            words,
+        let verdict = match result {
+            Ok(Ran::Same) => Verdict::Same,
+            Ok(Ran::Refused) => Verdict::Refused,
+            Ok(Ran::Declined) => Verdict::Declined,
+            Err((report, found)) => match found.known {
+                Some(known) => Verdict::Known(known),
+                None => Verdict::Found(report),
+            },
         };
         (verdict, turn)
+    }
+}
+
+/// What a turn without a difference was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ran {
+    Same,
+    /// Refused for a reason that holds, and left everything as it was.
+    Refused,
+    /// The same, because there is no native code for the entry.
+    Declined,
+}
+
+type Found = (String, TurnDifference);
+
+/// A native turn that retired nothing has to leave everything as it was.
+fn left_alone(start: &Start, native: &Left, at: &str) -> Result<(), Found> {
+    let mut touched = compare_turn(native, &start.untouched(), false);
+    touched.machine.remove("exit");
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let (machine, time) = (&touched.machine, &touched.time);
+    let report = format!("{at}: refused, but left machine {machine:?} time {time:?}");
+    Err((report, touched))
+}
+
+/// The entry of `start` lies in no shard, so the bank has to say so.
+fn compare_outside(start: &Start, native: &Left, at: &str) -> Result<Ran, Found> {
+    let entry = start.key(start.pc);
+    let unmapped = matches!(
+        native.raw,
+        Ok(BlockExit::Fault(CpuFault { at, kind: CpuFaultKind::UnmappedPc { .. } })) if at == entry
+    );
+    if !unmapped || native.retired != 0 {
+        let reason = format!("no shard holds the entry: {}", native.brief());
+        return Err(stop(at, reason));
+    }
+    left_alone(start, native, at)?;
+    Ok(Ran::Declined)
+}
+
+/// Whether code of fixed length may refuse `start` with this exit. It compares all
+/// words of the turn with memory before it runs the first one, so any of them can
+/// be the changed one. The first of these is what it names.
+fn refusal(start: &Start, native: &Left) -> Option<Ran> {
+    let entry = start.key(start.pc);
+    match native.raw {
+        Ok(BlockExit::Fault(CpuFault {
+            at,
+            kind: CpuFaultKind::MissingAotEntry,
+        })) => (at == entry).then_some(Ran::Declined),
+        Ok(BlockExit::ImageChanged { at, miss }) => {
+            let mut storage = start.machine.storage.clone();
+            let mem = Rdram::new(&mut storage);
+            let changed = |word: u32| {
+                let pc = start.pc + 4 * word;
+                fn64_cpu_runtime::verify_precompiled_instruction_word(
+                    start.program.bank,
+                    GuestPc::new(pc),
+                    start.word(pc),
+                    &mem,
+                )
+                .err()
+            };
+            // The word behind a full turn can be a branch, which ends it early.
+            let limit = fn64_cpu_runtime::MAX_DYNAMIC_BLOCK_INSTRUCTIONS as u32 + 1;
+            let ends = |word: &u32| {
+                let pc = start.pc + 4 * word;
+                start.in_slot(pc) || start.word(pc) == ERET
+            };
+            let last = (0..limit).find(ends).unwrap_or(limit - 1);
+            let first = (0..=last).find_map(changed);
+            (at == entry && first == Some(miss)).then_some(Ran::Refused)
+        }
+        Ok(BlockExit::Checkpoint(at)) => {
+            (at == entry && !start.room(0, start.budget)).then_some(Ran::Refused)
+        }
+        _ => None,
     }
 }
 
@@ -1082,85 +1182,55 @@ impl DynamicLane {
 /// compared with, told where to stop.
 fn compare_joined(
     start: &Start,
-    native: Option<Left>,
+    native: &Left,
     at: &str,
     catalog: &mut DynamicMappedUnitCatalogV1,
-) -> Result<Option<Left>, (String, TurnDifference)> {
-    let native = match native {
-        Some(native) if native.fault().is_none() => native,
-        other => return Ok(other),
-    };
+) -> Result<(), Found> {
+    if native.fault().is_some() {
+        return Ok(());
+    }
     let again = start.dynamic(catalog, Some(native.retired));
-    let mut found = compare_turn(&native, &again, false);
+    let mut found = compare_turn(native, &again, false);
     found.machine.remove("open window");
     if found.is_empty() {
-        return Ok(Some(native));
+        return Ok(());
     }
     let (machine, time) = (&found.machine, &found.time);
     let report = format!("{at}: joined blocks: machine {machine:?} time {time:?}");
     Err((report, found))
 }
 
-/// An empty `Left`.
-fn start_over(before: &Machine) -> Left {
-    Left {
-        machine: Machine {
-            storage: Vec::new(),
-            log: None,
-            icache: Vec::new(),
-            ctx: before.ctx.clone(),
-            ..*before
-        },
-        retired: 0,
-        stall: 0,
-        device_stall: 0,
-        blocks: 0,
-        first_block: None,
-        raw: Ok(BlockExit::ThreadReturn),
-        exit: String::new(),
-        next: None,
-        devices: Vec::new(),
-        accesses: Vec::new(),
-        writes: Vec::new(),
-        epoch: 0,
-        half_count: false,
-        window: None,
-        requests: [false; 3],
-    }
-}
-
 /// A turn of fixed length is one dynamic block, and equal to it in everything.
-/// `ends` tells where proven code starts, which ends a block. `None` if the
-/// native lane refused the entry and left everything as it was.
+/// `ends` tells where proven code starts, which ends a block.
 fn compare_fixed(
     start: &Start,
     shard: &Shard,
-    native: Left,
+    native: &Left,
     at: &str,
     catalog: &mut DynamicMappedUnitCatalogV1,
     ends: impl Fn(u32) -> bool,
-) -> Result<Option<Left>, (String, TurnDifference)> {
-    let refused = native.retired == 0 && !matches!(native.raw, Ok(BlockExit::Fault(_)));
-    let changed = matches!(
-        native.raw,
-        Ok(BlockExit::ImageChanged { .. } | BlockExit::ExecutableWrite { .. })
+) -> Result<Ran, Found> {
+    let declined = matches!(
+        native.fault(),
+        Some(CpuFault {
+            kind: CpuFaultKind::MissingAotEntry,
+            ..
+        })
     );
-    // Every other end is one that the dynamic block has to find itself.
-    let until = if refused || changed {
-        (start.native_end(&native, shard)).map_err(|reason| stop(at, reason))?
-    } else {
-        None
-    };
-    if refused {
-        let touched = compare_turn(&native, &start.untouched(), false);
-        let touched = without_exit(touched);
-        return if touched.is_empty() {
-            Ok(None)
-        } else {
-            let report = format!("{at}: refused, but left machine {:?}", touched.machine);
-            Err((report, touched))
-        };
+    if native.retired == 0 && (native.fault().is_none() || declined) {
+        let ran = refusal(start, native)
+            .ok_or_else(|| stop(at, format!("no reason to refuse: {}", native.brief())))?;
+        left_alone(start, native, at)?;
+        return Ok(ran);
     }
+    // A live program stops behind a store into code that it keeps. Every other end
+    // is one that the dynamic block has to find itself.
+    let until = match native.raw {
+        Ok(BlockExit::ExecutableWrite { .. }) => {
+            (start.native_end(native, shard)).map_err(|reason| stop(at, reason))?
+        }
+        _ => None,
+    };
     let dynamic = start.unopened(start.machine.clone().lane(|ctx, mem| {
         fn64_cpu_runtime::charge_cpu_stall_cycles(start.machine.open);
         let block = catalog.activate_and_run_basic_block_view(
@@ -1181,17 +1251,17 @@ fn compare_fixed(
         };
         (run.exit, run.instructions, take_mmio_stall_cycles(), 1)
     }));
-    let mut found = compare_turn(&native, &dynamic, false);
+    let mut found = compare_turn(native, &dynamic, false);
     // Only the live turn has its requests left out.
     found.machine.remove("open window");
-    if [&native, &dynamic]
+    if [native, &dynamic]
         .iter()
         .any(|left| start.undeclared(left).is_some())
     {
         found.machine.insert("undeclared write".to_owned());
     }
     if found.is_empty() {
-        return Ok(Some(native));
+        return Ok(Ran::Same);
     }
     let report = format!(
         "{at}\n  dynamic {}\n  native  {}\n  machine {:?} time {:?}",
@@ -1201,11 +1271,6 @@ fn compare_fixed(
         found.time
     );
     Err((report, found))
-}
-
-fn without_exit(mut found: TurnDifference) -> TurnDifference {
-    found.machine.remove("exit");
-    found
 }
 
 /// What a run with cases came to, beside its report.
@@ -1229,11 +1294,12 @@ pub(super) fn finish() -> Ended {
     let (cases, skipped) = (report.cases(), report.skipped.values().sum::<u32>());
     let found = report.findings.len() as u32 + report.findings_not_shown;
     println!(
-        "[turn-check] {:?} cases={cases} resident={} fixed={} refused={} known={:?} skipped={:?} found={found} disturbed={} accesses={} capture_ms={} compare_ms={}",
+        "[turn-check] {:?} cases={cases} resident={} fixed={} refused={} declined={} known={:?} skipped={:?} found={found} disturbed={} accesses={} capture_ms={} compare_ms={}",
         game.choice,
         report.compared[0],
         report.compared[1],
         report.refused,
+        report.declined,
         report.known,
         report.skipped,
         report.disturbed,
@@ -1245,28 +1311,35 @@ pub(super) fn finish() -> Ended {
         let mut entries = [0u64; 2];
         let mut instructions = [0u64; 2];
         let mut lines = Vec::new();
-        for bank in &game.banks {
-            for (at, entry) in bank.entries.iter().enumerate() {
-                let pc = bank.start + 4 * at as u32;
-                if entry.calls > 0 && bank.table.is_fixed(pc) == fixed {
-                    for hit in 0..1 + usize::from(entry.compared > 0) {
-                        entries[hit] += 1;
-                        instructions[hit] += entry.instructions;
-                    }
-                    lines.push(format!(
-                        "entry bank {:#x} {} at {pc:#x} calls {} instructions {} compared {}{}",
-                        bank.table.id,
-                        if fixed { "fixed" } else { "resident" },
-                        entry.calls,
-                        entry.instructions,
-                        entry.compared,
-                        if entry.short_store {
-                            " short store"
-                        } else {
-                            ""
-                        }
-                    ));
+        let dense = game.banks.iter().flat_map(|bank| {
+            let entries = bank.entries.iter().enumerate();
+            entries.map(|(at, entry)| (bank.table.id, bank.start + 4 * at as u32, entry))
+        });
+        let elsewhere = game.elsewhere.iter();
+        let elsewhere = elsewhere.map(|(&(id, pc), entry)| (id, pc, entry));
+        let is_fixed = |id: u64, pc: u32| {
+            let mut tables = game.banks.iter().map(|bank| bank.table);
+            tables.any(|table| (table.is_memory() || table.id == id) && table.is_fixed(pc))
+        };
+        for (id, pc, entry) in dense.chain(elsewhere) {
+            if entry.calls > 0 && is_fixed(id, pc) == fixed {
+                for hit in 0..1 + usize::from(entry.compared > 0) {
+                    entries[hit] += 1;
+                    instructions[hit] += entry.instructions;
                 }
+                lines.push(format!(
+                    "entry bank {:#x} {} at {pc:#x} calls {} instructions {} compared {}{}",
+                    id,
+                    if fixed { "fixed" } else { "resident" },
+                    entry.calls,
+                    entry.instructions,
+                    entry.compared,
+                    if entry.short_store {
+                        " short store"
+                    } else {
+                        ""
+                    }
+                ));
             }
         }
         for line in lines {

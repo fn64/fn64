@@ -111,9 +111,11 @@ program without native code the dynamic turns are the cases, which checks the ch
 | 4 | more than 1% of the cases were skipped, or a form every time |
 | 101 | void |
 
-Not compared: turns in mapped code or outside kernel mode, turns in which another writer
-than the CPU stored into RDRAM, requests that a turn leaves open, and iterations that
-the dispatcher retires in batches.
+Not compared: turns in mapped code, in code outside RDRAM or outside kernel mode, turns
+in which another writer than the CPU stored into RDRAM, requests that a turn leaves
+open, and iterations that the dispatcher retires in batches. All but the last two are
+counted as skips. A turn that native code refuses or has no code for counts as `refused`
+or `declined`, if the reason holds and nothing changed.
 
 ## Output
 

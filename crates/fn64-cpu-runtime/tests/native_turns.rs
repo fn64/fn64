@@ -1274,6 +1274,21 @@ fn reads_of_count_match_in_a_later_block() {
     print!("{stdout}");
 }
 
+#[test]
+fn a_thread_return_is_a_valid_end_of_a_resident_turn() {
+    const JR_RA: u32 = 0x03E0_0008;
+    let code = [0x2508_0001, JR_RA, 0x2529_0001, 0];
+    let program = Program::new("thread_return", 0x8000_1000, &code, 0..4);
+    let stdout = harness(
+        "fn64_resident_thread_return",
+        Form::Resident,
+        &[program],
+        32,
+        "    run_thread_returns(0);",
+    );
+    assert_eq!(stdout, "ThreadReturn 3\nto 0x80007F00 3\n");
+}
+
 /// Hand-written cases missed two wrong alarms here, and a wrong Count (#1122).
 #[test]
 fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
