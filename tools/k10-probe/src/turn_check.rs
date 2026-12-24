@@ -6,6 +6,10 @@
 //! dispatch census counts the turns of both lanes, which leaves the native turns
 //! that were refused.
 
+mod compare;
+
+pub use compare::{describe, BankTable};
+
 use crate::Finished;
 use fn64_abi::recompiled::{
     dispatch_census_turns, set_dynamic_turn_observer, take_counter_loop_turns, DynamicTurnEnd,
@@ -15,8 +19,9 @@ use fn64_cpu_runtime::{
     measure_cpu_run, BlockExit, BlockRun, CpuFault, CpuFaultKind, CpuRunCounts,
     DynamicMappedErrorV1, ExecutionKey, GeneratedBankFn, InstructionBudget, Rdram, RecompContext,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Seen {
@@ -124,6 +129,62 @@ fn has_no_room(entry: ExecutionKey, budget: InstructionBudget, run: BlockRun) ->
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::default();
+    static CHOICE: Cell<Option<compare::Choice>> = const { Cell::new(None) };
+    static OPTIONS: RefCell<compare::Options> = RefCell::default();
+    static END: Cell<Option<End>> = const { Cell::new(None) };
+    /// The entry of the dynamic turn that runs.
+    static DYNAMIC: Cell<Option<ExecutionKey>> = const { Cell::new(None) };
+}
+
+static FIELD: AtomicU64 = AtomicU64::new(0);
+
+/// How far the game is.
+pub(crate) fn set_field(field: u64) {
+    FIELD.store(field, Relaxed);
+}
+
+/// Compare the turns that `choice` names with the dynamic lane.
+pub(crate) fn compare(choice: &str) {
+    let choice = choice
+        .parse()
+        .expect("--turn-cases LIMIT[,CALLS[,nolater]]");
+    CHOICE.set(Some(choice));
+}
+
+/// Write every case to `path`.
+pub(crate) fn list(path: &str) {
+    OPTIONS.with_borrow_mut(|options| options.list = Some(path.into()));
+}
+
+/// Save the state in front of one case, `NUMBER=FOLDER`.
+pub(crate) fn save(case: &str) {
+    let (number, folder) = case.split_once('=').expect("--turn-save NUMBER=FOLDER");
+    let number = number.parse().expect("--turn-save NUMBER=FOLDER");
+    OPTIONS.with_borrow_mut(|options| options.save = Some((number, folder.into())));
+}
+
+/// Called once the arguments are read.
+pub(crate) fn start_comparing() {
+    if let Some(choice) = CHOICE.take() {
+        compare::start(choice, OPTIONS.take(), || FIELD.load(Relaxed));
+    }
+}
+
+/// How a run with a valid verdict ends that isn't clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// Turns differ. The record and the trace stay.
+    Found = 3,
+    /// More turns were skipped than the rule allows, or one form every time.
+    Skipped = 4,
+}
+
+/// Exit with the code of a run that isn't clean. Its outputs are written.
+pub(crate) fn exit_unless_clean() {
+    if let Some(end) = END.take() {
+        eprintln!("[turn-check] this run ends with {end:?}");
+        std::process::exit(end as i32);
+    }
 }
 
 /// Run a turn of a generated bank. The generated driver calls every bank
@@ -135,24 +196,43 @@ pub fn native(
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
 ) -> BlockRun {
+    compare::before_first_turn();
     SEEN.with_borrow_mut(|seen| seen.enter(entry));
-    let run = runner(entry, budget, ctx, mem);
+    let run = compare::native(entry, budget, ctx, mem, |ctx, mem| {
+        runner(entry, budget, ctx, mem)
+    });
     SEEN.with_borrow_mut(|seen| seen.native(entry, budget, run));
     run
 }
 
-fn dynamic_enter(start: DynamicTurnStart, _: &RecompContext, _: &Rdram<'_>) {
+fn dynamic_enter(start: DynamicTurnStart, ctx: &RecompContext, mem: &Rdram<'_>) {
+    compare::before_first_turn();
     SEEN.with_borrow_mut(|seen| {
         seen.enter(start.attempted);
         seen.dynamic_budget = Some(start.budget);
     });
+    DYNAMIC.set(Some(start.attempted));
+    compare::dynamic_enter(start.attempted, start.budget, ctx, mem);
 }
 
 fn dynamic_leave(
     end: Result<DynamicTurnEnd, &DynamicMappedErrorV1>,
-    _: &RecompContext,
-    _: &Rdram<'_>,
+    ctx: &RecompContext,
+    mem: &Rdram<'_>,
 ) {
+    let run = match end {
+        Ok(end) => Some(end.run),
+        Err(&DynamicMappedErrorV1::Fetch {
+            fault,
+            attempted_instructions,
+        }) => Some(BlockRun::new(
+            BlockExit::Fault(fault),
+            attempted_instructions,
+        )),
+        Err(_) => None,
+    };
+    let entry = DYNAMIC.take().expect("a dynamic turn ends that started");
+    compare::dynamic_leave(entry, run, ctx, mem);
     SEEN.with_borrow_mut(|seen| seen.dynamic(end));
 }
 
@@ -175,7 +255,15 @@ pub(crate) fn run(probe: impl FnOnce() -> Finished) -> Finished {
         receipt.counts(),
         census()
     );
-    finished.unless(&seen.gaps(receipt.counts(), counter_loop, census()))
+    let mut gaps = seen.gaps(receipt.counts(), counter_loop, census());
+    let outcome = compare::finish();
+    gaps.extend(outcome.error);
+    if let Some(list) = outcome.list.filter(|_| !gaps.is_empty()) {
+        list.set_len(0)
+            .expect("empty the --turn-list of a void run");
+    }
+    END.set(outcome.end);
+    finished.unless(&gaps)
 }
 
 impl Finished {

@@ -1,7 +1,6 @@
 // Compiled by `tests/native_turns.rs` with the emitted shards and the `PROGRAMS`
 // table behind it. Runs each program in both lanes and compares every turn.
 
-#![allow(unused_imports)]
 use fn64_cpu_runtime::{
     BackedPrecompiledGenerationCatalogV1, BankId, BlockExit, BlockProgram, BlockRun,
     CatalogBlockProgramV1, CodeBank, CpuException, CpuFault, CpuFaultKind, DynamicMappedErrorV1,

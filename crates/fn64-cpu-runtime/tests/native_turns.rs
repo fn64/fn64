@@ -21,7 +21,9 @@ use fn64_cpu_runtime_codegen::{
     LinkCallLowering, TurnBank, TurnBlock,
 };
 
+/// The field probe includes both files too, and has no interpreter.
 const HARNESS: &str = concat!(
+    "use fn64_cpu_runtime::run_bank;\n",
     include_str!("support/native_turns_harness.rs"),
     include_str!("support/resident_turns_harness.rs")
 );

@@ -525,12 +525,17 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
         ("stage_overlays();".to_owned(), report.to_owned())
     };
     let clock = fn64_runtime::TimingRevision::PLAY;
+    let tables = if args.turn_check {
+        render_bank_tables(banks, native)
+    } else {
+        String::new()
+    };
     match args.host {
         Host::Probe => writeln!(
             source,
             r#"
 fn main() {{
-    {stage}
+    {tables}{stage}
     fn64_k10_probe::run_generated(fn64_k10_probe::GeneratedProbe {{
         program: fn64_k10_probe::GeneratedProgram {{
             timing_revision: fn64_k10_probe::TimingRevision::{clock:?},
@@ -576,6 +581,27 @@ fn main() {{
     }
     .expect("writing field probe entry");
     source
+}
+
+/// Hand the words and shards of every bank to the turn check (#1122). An overlay
+/// has turns of fixed length only, the resident bank has them in its gaps.
+fn render_bank_tables(banks: &[MaterializedPackedBank], native: bool) -> String {
+    let tables = banks.iter().enumerate().map(|(index, bank)| {
+        let id = bank.bank_id;
+        let fixed = match index {
+            0 if native => "GAPS.to_vec()",
+            0 => "vec![]",
+            _ => "vec![0..u32::MAX]",
+        };
+        format!(
+            "fn64_k10_probe::turn_check::BankTable {{ id: {id:#018X}, words: WORDS_{index}, spans: SPANS_{index}, shards: SHARDS_{index}.iter().map(|shard| (shard.0, shard.1)).collect(), fixed: {fixed} }}"
+        )
+    });
+    let tables: Vec<_> = tables.collect();
+    format!(
+        "fn64_k10_probe::turn_check::describe(vec![{}]);\n    ",
+        tables.join(", ")
+    )
 }
 
 /// Hand the overlay banks to the ABI on the thread that is about to boot.
@@ -764,6 +790,8 @@ mod tests {
             assert_eq!(checked.matches(&direct).count(), 0);
             assert_eq!(checked.matches(&tapped).count(), 1);
         }
+        assert_eq!(checked.matches("turn_check::describe(").count(), 1);
+        assert_eq!(checked.matches("turn_check::BankTable {").count(), banks.len());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-// Compiled by `tests/native_turns.rs` behind `native_turns_harness.rs`.
+// Compiled by `tests/native_turns.rs` behind `native_turns_harness.rs`, and by the
+// turn check of the field probe.
 //
 // A resident turn is not one dynamic block: it runs on through the 64
 // instruction limit, a page end and most block ends, and stops at a transfer, a
@@ -26,7 +27,7 @@ struct Machine {
     /// Stalls that the machine still owes from earlier turns.
     open: u32,
     /// What the devices answer. `None` is the made-up device.
-    log: Option<Vec<Access>>,
+    log: Option<Log>,
 }
 
 /// What one lane left behind. Nothing is applied to it or taken away before it
@@ -99,7 +100,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-use fn64_cpu_runtime::{execution::UnbackedFetchRegion, run_bank, CodeCatalog, GuestWriteEvent};
+use fn64_cpu_runtime::{execution::UnbackedFetchRegion, CodeCatalog, GuestWriteEvent};
 
 const ERET: u32 = 0x4200_0018;
 
@@ -115,7 +116,17 @@ struct Access {
     stall: u32,
 }
 
+/// What a live turn learned from outside, for the other lane.
+#[derive(Clone, Debug, Default)]
+struct Log {
+    accesses: Vec<Access>,
+    /// The interrupt line or a held switch, each time a lane asked for one.
+    levels: Vec<bool>,
+}
+
 thread_local! {
+    static LEVELS: std::cell::RefCell<std::collections::VecDeque<bool>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     static ACCESSES: std::cell::RefCell<Vec<Access>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// What the made-up device charges.
@@ -214,6 +225,7 @@ fn left_through(exit: &BlockExit) -> String {
         } => format!("call {target_pc} {}", resume.pc),
         BlockExit::WideTransfer { .. } => "to wide code".to_owned(),
         BlockExit::Fault(fault) => format!("fault {} {:?}", fault.at.pc, fault.kind),
+        BlockExit::ExecutableWrite { resume, .. } => format!("to {}", resume.pc),
         other => format!("{other:?}"),
     }
 }
@@ -221,6 +233,7 @@ fn left_through(exit: &BlockExit) -> String {
 fn goes_on_at(exit: &BlockExit) -> Option<u32> {
     match exit {
         BlockExit::ImageChanged { at, .. } => Some(at.pc.get()),
+        BlockExit::ExecutableWrite { resume, .. } => Some(resume.pc.get()),
         exit => next_pc(&BlockRun::new(*exit, 0)),
     }
 }
@@ -243,7 +256,9 @@ impl Machine {
         DEVICES.with_borrow_mut(Vec::clear);
         DEVICE_STALL.set(0);
         ACCESSES.with_borrow_mut(Vec::clear);
-        REPLAY.set(self.log.clone().map(Into::into));
+        let log = self.log.clone();
+        LEVELS.set(log.iter().flat_map(|log| log.levels.clone()).collect());
+        REPLAY.set(log.map(|log| log.accesses.into()));
         WRITES.with_borrow_mut(Vec::clear);
         let (count, compare) = (self.ctx.cop0_count, self.ctx.cop0_compare);
         self.ctx
@@ -563,6 +578,12 @@ impl Start<'_> {
             }
             BlockExit::Yield(at) => (at.bank == bank && !straight, None),
             BlockExit::WideTransfer { source_bank } => (source_bank == bank && !straight, None),
+            // A live program stops behind a store into code that it keeps.
+            BlockExit::ExecutableWrite { resume, .. } if self.machine.log.is_some() => {
+                let goes_on = !straight || resume == self.key(next);
+                let stored = left.retired > 0 && !left.writes.is_empty();
+                (goes_on && stored, straight.then_some(left.retired))
+            }
             BlockExit::Fault(fault) => (fault.at.bank == bank, None),
             _ => (false, None),
         };
@@ -1168,7 +1189,10 @@ fn compare_resident(
             Some(shard) => {
                 let left = start.native(shard);
                 let logged = live.is_some().then(|| Machine {
-                    log: Some(left.accesses.clone()),
+                    log: Some(Log {
+                        accesses: left.accesses.clone(),
+                        ..Log::default()
+                    }),
                     ..machine.clone()
                 });
                 let start = Start {

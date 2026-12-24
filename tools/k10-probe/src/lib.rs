@@ -373,6 +373,8 @@ fn run_tapped(generated: Option<GeneratedProbe>) {
     #[cfg(not(feature = "turn-check"))]
     let finished = run_probe(generated);
     finished.write();
+    #[cfg(feature = "turn-check")]
+    turn_check::exit_unless_clean();
 }
 
 /// A run whose guest work is done. Its record and its `done` line are still to be
@@ -453,6 +455,12 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             "--stop-after-text" => {
                 stop_after_text = Some(args.next().expect("--stop-after-text string"))
             }
+            #[cfg(feature = "turn-check")]
+            "--turn-cases" => turn_check::compare(&args.next().expect("--turn-cases")),
+            #[cfg(feature = "turn-check")]
+            "--turn-list" => turn_check::list(&args.next().expect("--turn-list path")),
+            #[cfg(feature = "turn-check")]
+            "--turn-save" => turn_check::save(&args.next().expect("--turn-save NUMBER=FOLDER")),
             "--field-replay" => {
                 field_replay_path = Some(PathBuf::from(args.next().expect("--field-replay path")))
             }
@@ -478,6 +486,8 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     }
     let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH] [--debug-text PATH [--stop-after-text STRING]]");
 
+    #[cfg(feature = "turn-check")]
+    turn_check::start_comparing();
     assert!(
         !cpu_trace || field_trace_path.is_some(),
         "--cpu-trace adds columns to --field-trace"
@@ -742,6 +752,8 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
         };
         vi_fields_pumped = vi_fields_pumped.saturating_add(pump.delta_vi.max(1));
         pump_times.record(pump_started.elapsed());
+        #[cfg(feature = "turn-check")]
+        turn_check::set_field(vi_fields_pumped);
 
         pumps += 1;
         let delivered = deliveries.drain(vi_fields_pumped);

@@ -79,10 +79,41 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
                           prints there (without it no debug port exists, as in the app)
     --stop-after-text STRING  with --debug-text: end the run once the ROM has printed STRING
     --record PATH         JSON run record, schema fn64.k10-probe.run.v1
+    --turn-cases LIMIT[,CALLS[,nolater]]
+                          only with the feature `turn-check`: compare up to LIMIT turns with the
+                          dynamic lane (below)
+    --turn-list PATH      with --turn-cases: every case, entry and instruction form
+    --turn-save N=FOLDER  with --turn-cases: the state in front of case N, with all of RDRAM
 
 Environment: `FN64_NO_AUDIO` (no host audio device), plus the runtime's own
 knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
 `FN64_EXECUTOR_YIELD_CENSUS`, ... in `docs/RUNTIME-KNOBS.md`).
+
+## Comparing native turns
+
+`scripts/build-aot-gate.sh --k10 --turn-check` builds the probe with taps on every turn
+of either lane. `build-aot-probe --turn-check` then builds a program whose banks run
+through them. A run needs `FN64_DISPATCH_CENSUS=1`. It is void (exit 101, record, trace
+and list empty) if the runtime counted a turn that no tap saw.
+
+`--turn-cases` compares native turns while the game runs. The native turn is the one the
+game takes. A worker thread runs the dynamic lane from a copy of the state in front of
+it, with the device values that the native turn got, and compares registers, all of RDRAM,
+stores, devices, exit, count and time. Turns are chosen by the course of the game and a
+fixed seed, so each run takes the same ones: rare instruction forms, the first CALLS calls
+of each entry, calls after a new exit, and one later call in each doubling interval. In a
+program without native code the dynamic turns are the cases, which checks the check.
+
+| Exit | Means |
+| --- | --- |
+| 0 | no turn differs, or only as `Known` lists |
+| 3 | a turn differs: `[turn-check] FOUND` names what |
+| 4 | more than 1% of the cases were skipped, or a form every time |
+| 101 | void |
+
+Not compared: turns in mapped code or outside kernel mode, turns in which a device wrote
+RDRAM, requests that a turn leaves open, and iterations that the dispatcher retires in
+batches.
 
 ## Output
 
