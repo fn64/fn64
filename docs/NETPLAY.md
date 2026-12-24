@@ -467,7 +467,9 @@ released from FREEZE (#1026). Protocol 7 made the unassigned COP0 functions no-o
 instead of reserved-instruction exceptions (#1008). Protocol 8 changed which bits
 the COP0 registers and TLB entries keep, and made `DMFC0` and `DMTC0` reach every
 register (#1145). Protocol 9 sets RDP completion times by the work drawn instead
-of the number of triangles (#1142).
+of the number of triangles (#1142). Protocol 10 clears the coprocessor number in
+Cause on every exception that has none, and lets Compare match only behind the
+write (#1146).
 
 ### Bridge
 
