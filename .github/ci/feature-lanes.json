@@ -283,7 +283,9 @@
             "-p",
             "fn64-runtime",
             "-p",
-            "fn64-abi"
+            "fn64-abi",
+            "-p",
+            "fn64-clock-fixtures"
           ],
           "tracked": [
             {
