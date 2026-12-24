@@ -106,7 +106,7 @@ fn completes_at(stride: u64, asks: u32) -> u64 {
 #[test]
 #[ignore = "#1087 step 3: a chunk runs at each host request for time"]
 fn s3_a_host_cut_does_not_move_a_chunked_hle_completion() {
-    crate::pi::select_issue_clock_for_tests();
+    fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
     let one_large = completes_at(10_000, 0);
     let seen = [(1, 0), (7, 0), (1_000, 0), (10_000, 1), (10_000, 9)]
         .map(|(stride, asks)| ((stride, asks), completes_at(stride, asks)));

@@ -1,9 +1,10 @@
 use super::*;
 
 /// Put this thread on the issue clock, which no host selects yet (#1087).
-/// Hosts' own tests use it; a boot selects the play clock again.
+/// Only a host crate's tests enable `issue-clock-test`; a boot selects the play
+/// clock again.
 #[doc(hidden)]
-#[cfg(feature = "recomp-rs")]
+#[cfg(all(feature = "recomp-rs", feature = "issue-clock-test"))]
 pub fn select_issue_clock_for_tests() {
     fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
 }

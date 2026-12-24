@@ -15,6 +15,9 @@ crate-type = ["lib", "staticlib"]
 [features]
 field-costs = ["fn64-audio/field-costs", "fn64-runtime/field-costs"]
 default = []
+# Tests only: lets a host crate's tests select the issue clock. Enable it from
+# `[dev-dependencies]`, never from a shipped build.
+issue-clock-test = []
 recomp-rs = ["dep:fn64-cpu-runtime"]
 dynamic-mapped-runtime = ["recomp-rs", "fn64-cpu-runtime/dynamic-mapped-runtime"]
 # The field probe's check of native turns (#1122). No other build turns it on.

@@ -113,6 +113,7 @@ objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSBitmapImage
 objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
 
 [dev-dependencies]
+fn64-abi = { path = "../fn64-abi", features = ["issue-clock-test"] }
 tempfile = "3"
 # Validate the frame-presentation WGSL against the same Naga line wgpu 30
 # ships, before a Metal window reaches shader-module creation.
