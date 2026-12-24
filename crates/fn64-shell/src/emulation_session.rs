@@ -121,37 +121,7 @@ impl ControllerPortMask {
     }
 }
 
-/// Apply changed controller port presence bits to `set_port`, capped to
-/// `port_count.clamp(1, 4)`. Only ports whose presence bit changed are updated
-/// so hot-plugging P2–P4 never clears an active Rumble Pak motor on another
-/// port (since `PifModel::set_port_state` de-energizes the modified port).
-pub fn sync_pif_ports(
-    prev_applied_mask: u8,
-    desired_mask: u8,
-    port_count: usize,
-    mut set_port: impl FnMut(usize, fn64_runtime::PortState),
-) -> u8 {
-    let cap = port_count.clamp(1, 4);
-    let cap_bits = ((1u8 << cap) - 1) & 0x0F;
-    let effective = (desired_mask | 0x01) & cap_bits;
-    if effective == prev_applied_mask {
-        return prev_applied_mask;
-    }
-    for port in 0..4 {
-        let bit = 1u8 << port;
-        let was_present = (prev_applied_mask & bit) != 0;
-        let now_present = (effective & bit) != 0;
-        if was_present != now_present {
-            let state = if now_present {
-                fn64_runtime::PortState::StandardControllerRumblePak
-            } else {
-                fn64_runtime::PortState::Absent
-            };
-            set_port(port, state);
-        }
-    }
-    effective
-}
+pub use fn64_boot_harness::sync_pif_ports;
 
 /// Single-slot latest-wins handoff.
 pub struct FrameMailbox<T> {

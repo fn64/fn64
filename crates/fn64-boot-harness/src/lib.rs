@@ -21,7 +21,7 @@ pub use audio_output::{
 };
 #[cfg(feature = "recomp-rs")]
 pub use boot_context::{load_boot_context, parse_boot_context, BootContextLoadError};
-pub use controller_ports::attach_controllers_for_driven_ports;
+pub use controller_ports::{attach_controllers_for_driven_ports, sync_pif_ports};
 
 #[cfg(test)]
 #[path = "../build_support.rs"]
