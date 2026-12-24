@@ -764,13 +764,11 @@ fn emit_dense_bank_runner_inner(
         "        finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));"
     );
     let _ = writeln!(out, "    }}");
-    if verify_live_words {
-        let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
-        for word in words.iter().chain(delay_lookahead.iter().filter(|_| turns.is_some())) {
-            let _ = write!(out, "{word:#010X},");
-        }
-        let _ = writeln!(out, "];");
+    let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
+    for word in words.iter().chain(delay_lookahead.iter().filter(|_| turns.is_some())) {
+        let _ = write!(out, "{word:#010X},");
     }
+    let _ = writeln!(out, "];");
     if let Some(turns) = turns {
         let table: Vec<u8> = turns.iter().map(|turn| turn.encode()).collect();
         let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{table:?};");
@@ -836,6 +834,10 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "    }};");
     }
     let _ = writeln!(out, "    let mut pc = entry.pc.get();");
+    let _ = writeln!(out, "    if policy.is_some() {{");
+    let _ = writeln!(out, "        let first = (pc.wrapping_sub({base:#010X}) / 4) as usize;");
+    let _ = writeln!(out, "        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    'run: loop {{");
     if verify_each_word {
         let _ = writeln!(
@@ -1160,6 +1162,19 @@ fn emit_sparse_bank_runner_inner(
         out,
         "    let admitted = |target: u32| matches!(target, {admitted_patterns});"
     );
+    let _ = writeln!(out, "    if policy.is_some() {{");
+    let _ = writeln!(out, "        let first = match pc {{");
+    for &(start, end) in &ranges {
+        let _ = write!(out, "            {start:#010X}..{end:#010X} => {{ const WORDS: &[u32] = &[");
+        for word in raw.range(start..end).map(|(_, word)| word) {
+            let _ = write!(out, "{word:#010X},");
+        }
+        let _ = writeln!(out, "]; WORDS[((pc - {start:#010X}) / 4) as usize] }},");
+    }
+    let _ = writeln!(out, "            _ => 0,");
+    let _ = writeln!(out, "        }};");
+    let _ = writeln!(out, "        stall = fn64_cpu_runtime::cpi::incoming_stall(first);");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    'run: loop {{ match pc {{");
 
     for (&vram, &instr) in &instrs {
@@ -1264,21 +1279,22 @@ fn emit_sparse_bank_runner_inner(
 }
 
 // Keep clock bookkeeping shared across all arms of a generated shard.
-const TURN_CLOCK: &str = r#"    let issue = fn64_cpu_runtime::cpi::issue_timing();
+const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
+    let policy = fn64_cpu_runtime::cpi::transfer_policy();
+    let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
-        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
         (straight $word:expr) => {{
-            if issue { fn64_cpu_runtime::cpi::retire_straight($word); }
+            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
         (fault $run:expr) => {{
             let run = $run;
-            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
+            tail.finish(policy, entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
     }
 "#;
 
@@ -1288,7 +1304,7 @@ const TURN_CLOCK: &str = r#"    let issue = fn64_cpu_runtime::cpi::issue_timing(
 /// first control transfer, so those are consecutive; `unfetched` drops the
 /// unit a misaligned entry or jump target charges without a fetch
 /// ([`fn64_cpu_runtime::cpi`]).
-const CHARGE_CPI: &str = "fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), executed - unfetched, stall);";
+const CHARGE_CPI: &str = "tail.finish(policy, entry.pc.get(), executed - unfetched, stall);";
 
 /// Charge an arm's own static stall, and the interlock with the instruction
 /// before it when the turn arrived from there. A turn reaches an arm other
@@ -1296,7 +1312,6 @@ const CHARGE_CPI: &str = "fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), exe
 /// means it did. The dynamic lane counts both for every attempted
 /// instruction, including one that faults.
 fn emit_arm_stall(out: &mut String, own: u32, previous: Option<u32>, word: u32) {
-    let _ = writeln!(out, "            clock!(entry {word:#010X});");
     if own != 0 {
         let _ = writeln!(out, "            stall += {own};");
     }

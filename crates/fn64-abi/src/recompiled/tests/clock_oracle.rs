@@ -592,3 +592,61 @@ fn nested_oracle_install_restores_the_previous_clock() {
     cpi::retire_transfer(0);
     assert_eq!(cpi::predecessor(), None);
 }
+
+#[test]
+fn native_turn_publishes_only_the_last_retirement_at_exit() {
+    use fn64_cpu_runtime::set_mmio_hooks;
+    thread_local! { static SEEN: Cell<Option<u32>> = const { Cell::new(None) }; }
+    fn read(_: u64) -> Option<u32> {
+        SEEN.set(cpi::predecessor());
+        Some(17)
+    }
+    for lane in [Lane::Resident, Lane::Sparse, Lane::Fixed] {
+        let mut m = Machine::slip(lane);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        let old = set_mmio_hooks(Some(read), None);
+        cpi::retire_straight(code::SLIP[3]);
+        m.cpu.set_r32(29, 0xa460_0010u32 as i32);
+        m.warm(3);
+        m.slice(3);
+        let last = cpi::predecessor();
+        set_mmio_hooks(old.0, old.1);
+        assert_eq!(m.cpu.r_u32(8), 17);
+        assert_eq!(SEEN.take(), Some(code::SLIP[3]), "{lane:?}");
+        assert_eq!(last, Some(code::SLIP[2]));
+    }
+}
+
+#[test]
+fn refused_native_pair_keeps_the_interlock_for_retry() {
+    for run in [
+        code::slip as GeneratedBankFn,
+        code::slip_sparse,
+        code::slip_fixed,
+    ] {
+        let mut m = Machine::slip(Lane::Resident);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        cpi::retire_straight(code::SLIP[52]);
+        m.warm(55);
+        let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC + 4 * 53));
+        let mut mem = Rdram::new(&mut m.ram);
+        let refused = run(
+            entry,
+            InstructionBudget::new(1).unwrap(),
+            &mut m.cpu,
+            &mut mem,
+        );
+        assert_eq!(refused.instructions, 0);
+        assert_eq!(take_mmio_stall_cycles(), 0);
+        assert_eq!(cpi::predecessor(), Some(code::SLIP[52]));
+        let retried = run(
+            entry,
+            InstructionBudget::new(2).unwrap(),
+            &mut m.cpu,
+            &mut mem,
+        );
+        assert_eq!(retried.instructions, 2);
+        assert_eq!(take_mmio_stall_cycles(), 1);
+        assert_eq!(cpi::predecessor(), Some(0));
+    }
+}

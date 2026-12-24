@@ -136,6 +136,33 @@ pub fn retire_transfer(last: u32) {
     PREDECESSOR.set((ISSUE_TIMING.get() == Some(TransferPolicy::Carry)).then_some(last));
 }
 
+/// Last successful retirement in a generated turn. Keep this local until
+/// exit, including when a later word faults or fails live verification.
+pub enum TurnTail {
+    Empty,
+    Straight(u32),
+    Transfer(u32),
+}
+
+impl TurnTail {
+    pub fn finish(self, policy: Option<TransferPolicy>, pc: u32, fetched: u32, stall: u32) {
+        // A refused pair or stale entry never owes the speculative entry interlock.
+        if let Some(policy) = policy {
+            if fetched == 0 {
+                return;
+            }
+            match self {
+                Self::Empty => {}
+                Self::Straight(word) => retire_straight(word),
+                Self::Transfer(word) => {
+                    PREDECESSOR.set((policy == TransferPolicy::Carry).then_some(word));
+                }
+            }
+        }
+        charge_turn(pc, fetched, stall);
+    }
+}
+
 fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
     let slot = &tags[usize::from(line.index)];
     if slot.get() == line.tag {

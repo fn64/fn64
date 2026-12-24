@@ -3807,7 +3807,9 @@ exit charge. The separate fetch-at-issue change owns that ordering.
 
 The experimental issue clock keeps one previous instruction beside the
 CPU's cache tags. A turn adds only its incoming interlock to the precomputed
-stalls inside that turn. This state survives a checkpoint, same-thread
+stalls inside that turn. Generated code computes the entry charge once,
+discards it on a refused entry and keeps the last retirement local until
+turn exit. This state survives a checkpoint, same-thread
 resume or lane change. A taken exception or interrupt, ERET, thread switch,
 opaque host call or reset clears it. Restoring legacy cache tags also
 clears it because those snapshots contain no predecessor. The two

@@ -438,6 +438,7 @@ pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction, bank: BankId)
     }
     let _ = writeln!(out, "            executed += 1;");
     let _ = writeln!(out, "            let target = ctx.exception_return_pc();");
+    let _ = writeln!(out, "            tail = TurnTail::Empty;");
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
     let _ = writeln!(out, "            finish!(BlockExit::ResolveTransfer {{");
     let _ = writeln!(
