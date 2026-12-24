@@ -17,6 +17,8 @@ field-costs = ["fn64-audio/field-costs", "fn64-runtime/field-costs"]
 default = []
 recomp-rs = ["dep:fn64-cpu-runtime"]
 dynamic-mapped-runtime = ["recomp-rs", "fn64-cpu-runtime/dynamic-mapped-runtime"]
+# The field probe's check of native turns (#1122). No other build turns it on.
+turn-check = ["dynamic-mapped-runtime"]
 
 [dependencies]
 fn64-diag = { path = "../fn64-diag" }

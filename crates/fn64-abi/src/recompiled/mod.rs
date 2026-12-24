@@ -2176,6 +2176,8 @@ mod receipts;
 mod runners;
 mod snapshots;
 pub(crate) mod spin_telemetry;
+#[cfg(feature = "turn-check")]
+mod turn_tap;
 mod validation;
 
 // `execution`, `receipts`, `runners`, and `snapshots` carry this module's
@@ -2222,6 +2224,10 @@ pub use spin_telemetry::{
     copy_spin_telemetry_snapshot, rcp_mmio_register_name, reset_spin_telemetry,
     set_spin_telemetry_enabled, spin_telemetry_enabled, MmioPollHotspot, MmioPollSample,
     SpinPcHotspot, SpinTelemetrySnapshot,
+};
+#[cfg(feature = "turn-check")]
+pub use turn_tap::{
+    set_dynamic_turn_observer, DynamicTurnEnd, DynamicTurnObserver, DynamicTurnStart,
 };
 use validation::*;
 

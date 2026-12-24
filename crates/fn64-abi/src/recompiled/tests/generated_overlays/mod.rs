@@ -6,6 +6,8 @@
 
 use super::*;
 
+#[cfg(feature = "turn-check")]
+mod observed_turns;
 mod turn_writes;
 
 #[allow(unused_variables, unused_mut, unused_labels, unused_parens, clippy::all)]

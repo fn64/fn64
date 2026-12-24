@@ -919,6 +919,16 @@ pub(super) fn dispatch_unified_catalog_slice(
                 let catalog = units
                     .as_mut()
                     .expect("unified dynamic target exists without an installed dynamic catalog");
+                #[cfg(feature = "turn-check")]
+                turn_tap::enter(
+                    DynamicTurnStart {
+                        attempted,
+                        budget: turn_budget,
+                        retired: instructions,
+                    },
+                    ctx,
+                    mem,
+                );
                 let result = fn64_cpu_runtime::with_mmio_turn(instructions, || {
                     let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
                     catalog.activate_and_run_basic_block_view_at_revision(
@@ -931,6 +941,15 @@ pub(super) fn dispatch_unified_catalog_slice(
                         |bank| live.reserves_bank(bank),
                     )
                 });
+                #[cfg(feature = "turn-check")]
+                turn_tap::leave(
+                    result.as_ref().map(|view| DynamicTurnEnd {
+                        entry: view.entry,
+                        run: view.run,
+                    }),
+                    ctx,
+                    mem,
+                );
                 match result {
                     // Keep the activation view in the result slot through evidence recording.
                     Ok(ref dynamic) => {
@@ -1459,6 +1478,14 @@ pub fn report_dispatch_census() {
         return;
     }
     dispatch_census::report();
+}
+
+/// The turns of both lanes in all finished slices, or `None` without
+/// `FN64_DISPATCH_CENSUS`.
+#[cfg(feature = "turn-check")]
+pub fn dispatch_census_turns() -> Option<u64> {
+    dispatch_census::enabled()
+        .then(|| dispatch_census::CENSUS.with(|census| census.borrow().total_blocks))
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]
