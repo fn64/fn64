@@ -2004,36 +2004,88 @@ fn a_step_after_a_renumbering_that_half_failed_hides_no_entry() {
     });
 }
 
-/// Another program damages the new file of the older or the newer entry while
-/// they are renumbered. The next run still offers the newest entry first.
+/// Another program replaces one or two files at some removal of a renumbering
+/// that gives 5, 9 and the highest number the numbers 1, 2 and 3.
+/// The next run still offers the entries in their order, and `Undo` takes the
+/// newest one.
 #[test]
-fn a_renumbering_that_half_failed_keeps_the_order_for_the_next_run() {
+fn a_disturbed_renumbering_keeps_the_order_for_the_next_run() {
+    fn replace_before_removal_number(number: usize, files: Vec<PathBuf>) {
+        BEFORE_REMOVAL.set(Some(Box::new(move || match number {
+            1 => {
+                for file in files {
+                    write_atomically(&file, b"not a state").expect("replace file");
+                }
+            }
+            _ => replace_before_removal_number(number - 1, files),
+        })));
+    }
     on_session_thread(|| {
         boot_with_eeprom();
-        let [first, second, loaded] = [1, 2, 3].map(|n| next_state_with_save([n; 8]));
-        let file = |state: &[u8]| encode_file_with_meta(ROM, &SlotMeta::default(), state);
-        for damaged in [1, 2] {
+        const HIGHEST: u64 = u64::MAX / 2;
+        const CASES: [(usize, &[u64]); 18] = [
+            (1, &[1]),
+            (1, &[2]),
+            (1, &[5]),
+            (1, &[9]),
+            (1, &[HIGHEST]),
+            (1, &[1, 2]),
+            (1, &[1, 9]),
+            (1, &[1, HIGHEST]),
+            (1, &[2, 9]),
+            (1, &[5, 9]),
+            (1, &[9, HIGHEST]),
+            (2, &[1]),
+            (2, &[2]),
+            (2, &[2, HIGHEST]),
+            (2, &[9]),
+            (3, &[2]),
+            (3, &[3]),
+            (3, &[HIGHEST]),
+        ];
+        let states = [1, 2, 3, 4].map(|n| next_state_with_save([n; 8]));
+        for (number, damaged) in CASES {
+            let case = format!("{damaged:?} at removal {number}");
             let root = tempfile::tempdir().expect("temp dir");
             let dir = root.path().join("undo");
             let names = UndoRing::new(dir.clone(), ROM);
-            write_atomically(&names.path_for(5), &file(&first)).expect("older entry");
-            write_atomically(&names.path_for(u64::MAX / 2), &file(&second)).expect("newer entry");
+            for (seq, state) in [5, 9, HIGHEST].into_iter().zip(&states) {
+                let file = encode_file_with_meta(ROM, &SlotMeta::default(), state);
+                std::fs::create_dir_all(&dir).expect("undo folder");
+                std::fs::write(names.path_for(seq), file).expect("entry");
+            }
             let mut ring = UndoRing::open(dir.clone(), ROM);
-            replace_before_removal(names.path_for(damaged), b"not a state".to_vec());
-            let next = LoadableState::decode(&loaded).expect("decode");
-            let done = ring.load_with_undo(next, SlotMeta::default(), |_: &LoadableState| {
-                Ok::<(), io::Error>(())
-            });
+            let files: Vec<PathBuf> = damaged.iter().map(|seq| names.path_for(*seq)).collect();
+            replace_before_removal_number(number, files.clone());
+            // Without a low number for the last entry there is no room above it.
+            let pushed = ring.push(SlotMeta::default(), &states[3]).is_ok();
             assert_removal_was_reached();
-            // The newer entry stays at the highest number, with no room above.
-            assert_eq!(done.is_ok(), damaged == 1);
-            let live = offered_saves(&ring)[0].clone();
-            assert_eq!(live[..2], [[1; 8], [2; 8]], "file {damaged}");
-            assert_eq!(live.len(), 2 + usize::from(done.is_ok()));
-            let reopened = offered_saves(&UndoRing::open(dir, ROM));
-            assert_eq!(reopened[0], live, "file {damaged}");
-            let bytes = std::fs::read(names.path_for(damaged)).expect("foreign file");
-            assert_eq!(bytes, b"not a state");
+            let mut reopened = UndoRing::open(dir, ROM);
+            let intact: Vec<(u64, u8)> = reopened
+                .entries()
+                .filter_map(|held| Some((held.seq, reopened.read_seq(held.seq).ok()?)))
+                .map(|(seq, state)| (seq, save_of(&state)[0]))
+                .collect();
+            let saves: Vec<u8> = intact.iter().map(|(_, save)| *save).collect();
+            assert!(saves.is_sorted(), "{case}: {intact:?}");
+            assert_eq!(saves.contains(&4), pushed, "{case}");
+            let lost = 3 + usize::from(pushed) - intact.len();
+            assert!(lost <= damaged.len(), "{case}: {intact:?}");
+            // This run offers them in the same order.
+            let mut live = ring.entries().map(|held| held.seq);
+            let same = intact.iter().all(|(seq, _)| live.any(|held| held == *seq));
+            assert!(same, "{case}: {intact:?}");
+            for file in files {
+                let bytes = std::fs::read(file).expect("foreign file");
+                assert_eq!(bytes, b"not a state", "{case}");
+            }
+            reopened
+                .undo_load(SlotMeta::default(), |_: &LoadableState| {
+                    Ok::<(), io::Error>(())
+                })
+                .expect("undo");
+            let restored = save_of(&capture_session().expect("capture"))[0];
+            assert_eq!(Some(&restored), saves.last(), "{case}");
         }
     });
 }

@@ -760,72 +760,53 @@ impl UndoRing {
     }
 
     /// If an entry's number leaves no room above it, give every entry the
-    /// lowest free number that keeps the order. A stop part way loses no entry,
-    /// but some then have both their old and new number, so the next run offers
-    /// those steps twice. Returns where the entries it dropped as unusable stood.
+    /// lowest free number that keeps the order, one after the other from the
+    /// oldest. So the next run finds the same order wherever this stops: every
+    /// entry still to come has a higher number. A stop can leave one entry under
+    /// both its old and its new number, and the next run then offers that step
+    /// twice. Returns where the entries it dropped as unusable stood.
     fn renumber_if_needed(&mut self) -> Vec<(StackKind, usize)> {
         if self.next_seq <= RENUMBER_ABOVE {
             return Vec::new();
         }
+        let mut order: Vec<(u64, StackKind, usize)> = [StackKind::Undo, StackKind::Redo]
+            .into_iter()
+            .flat_map(|kind| {
+                let entries = self.stack(kind).iter().enumerate();
+                entries.map(move |(idx, held)| (held.entry.seq, kind, idx))
+            })
+            .collect();
+        order.sort_by_key(|(seq, ..)| *seq);
         let mut dropped = Vec::new();
-        let mut all: Vec<SeenFile> = Vec::new();
-        for kind in [StackKind::Undo, StackKind::Redo] {
-            for idx in (0..self.stack(kind).len()).rev() {
-                if let Some(contents) = self.usable_now(kind, idx) {
-                    let seq = self.stack(kind)[idx].entry.seq;
-                    all.push(SeenFile {
-                        kind,
-                        seq,
-                        state_checksum: contents.state_checksum,
-                    });
-                } else {
-                    self.stack_mut(kind).remove(idx);
-                    dropped.push((kind, idx));
-                }
-            }
-        }
-        all.sort_by_key(|file| file.seq);
-        // An entry whose new name another program spoiled keeps its old number,
-        // and the newer ones are numbered again, above it.
-        let mut stuck = Vec::new();
-        loop {
-            let mut moves = Vec::new();
-            let mut free = 1;
-            for file in &mut all {
-                let old = *file;
-                while free < old.seq && self.is_taken(free) {
-                    free += 1;
-                }
-                let new = SeenFile { seq: free, ..old };
-                if free < old.seq && !stuck.contains(&old) && self.link(&old, &new) {
-                    self.renumber(&old, &new);
-                    moves.push((old, new));
-                    *file = new;
-                    free += 1;
-                } else {
-                    free = old.seq + 1;
-                }
-            }
-            let undone = self.finish_renumbering(moves);
-            for (old, new) in &undone {
-                self.renumber(new, old);
-                let moved = all.iter_mut().find(|file| *file == new);
-                moved.expect("every move is in the list").seq = old.seq;
-            }
-            let Some((failed, _)) = undone.first() else {
-                break;
+        let mut free = 1;
+        for (seq, kind, idx) in order {
+            let Some(contents) = self.usable_now(kind, idx) else {
+                dropped.push((kind, idx));
+                continue;
             };
-            stuck.push(*failed);
+            let old = SeenFile {
+                kind,
+                seq,
+                state_checksum: contents.state_checksum,
+            };
+            while free < seq && self.is_taken(free) {
+                free += 1;
+            }
+            let new = SeenFile { seq: free, ..old };
+            let kept = if free < seq && self.link(&old, &new) {
+                self.finish_renumbering(old, new)
+            } else {
+                old
+            };
+            self.stack_mut(kind)[idx].entry.seq = kept.seq;
+            free = kept.seq + 1;
+        }
+        dropped.sort_by_key(|(_, idx)| std::cmp::Reverse(*idx));
+        for (kind, idx) in &dropped {
+            self.stack_mut(*kind).remove(*idx);
         }
         self.next_seq = self.highest_seq() + 1;
         dropped
-    }
-
-    fn renumber(&mut self, from: &SeenFile, to: &SeenFile) {
-        let mut stack = self.stack_mut(from.kind).iter_mut();
-        if let Some(held) = stack.find(|held| held.entry.seq == from.seq) {
-            held.entry.seq = to.seq;
-        }
     }
 
     /// First half of a move: give the file its new name. `false` if that name is
@@ -851,26 +832,21 @@ impl UndoRing {
         undone
     }
 
-    /// [`Self::finish_moves`] for `moves` ordered from the oldest entry to the
-    /// newest. The next run orders entries by number, so once one goes back to
-    /// its old number, every newer one does too.
-    fn finish_renumbering(&self, moves: Vec<(SeenFile, SeenFile)>) -> Vec<(SeenFile, SeenFile)> {
-        if moves.is_empty() {
-            return moves;
+    /// Remove `old` once `new` is durable and return the one the entry is under.
+    /// If `old` cannot go, `new` goes instead: left behind, the higher number
+    /// would put this entry above newer ones in the next run.
+    fn finish_renumbering(&self, old: SeenFile, new: SeenFile) -> SeenFile {
+        files::sync_dir(&self.directory);
+        let moved = self.retire(&old, &new) || !self.holds(&old);
+        if !moved {
+            self.retire(&new, &old);
         }
         files::sync_dir(&self.directory);
-        let mut undone = Vec::new();
-        for (old, new) in moves {
-            if undone.is_empty() && self.retire(&old, &new) {
-                continue;
-            }
-            if self.holds(&old) && (!undone.is_empty() || !self.holds(&new)) {
-                self.retire(&new, &old);
-                undone.push((old, new));
-            }
+        if moved {
+            new
+        } else {
+            old
         }
-        files::sync_dir(&self.directory);
-        undone
     }
 
     /// Delete `file` because `survivor` holds what it held, hashing both first.
