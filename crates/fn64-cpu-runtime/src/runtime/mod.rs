@@ -1982,15 +1982,11 @@ impl RecompContext {
         }
     }
 
-    /// VR4300 signed word division, including the implementation-defined
-    /// divide-by-zero results documented in User's Manual appendix D.2.
+    /// Signed word division (`DIV`). The zero-divisor results are not the VR4300
+    /// manual's: `docs/HARDWARE-AMBIGUITY.md`, "Integer division by zero".
     pub fn div_s32(&mut self, dividend: i32, divisor: i32) {
         if divisor == 0 {
-            self.lo = if dividend < 0 {
-                0xFFFF_FFFF_8000_0001
-            } else {
-                0x0000_0000_7FFF_FFFF
-            };
+            self.lo = if dividend < 0 { 1 } else { u64::MAX };
             self.hi = dividend as i64 as u64;
         } else {
             self.lo = dividend.wrapping_div(divisor) as i64 as u64;

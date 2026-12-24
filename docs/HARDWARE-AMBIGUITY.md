@@ -1034,3 +1034,34 @@ that path.
 - **Capture.** On hardware, log the status byte of `0x00` and `0xFF` every
   field from power-on through a removal and a reinsertion, with accessory reads
   between the insertion and the first identify command.
+
+## 23. Integer division by zero
+
+- **Decision.** `div_s32` and `div_u32` (`crates/fn64-cpu-runtime/src/runtime/mod.rs`)
+  and `div_s64` and `div_u64` (`runtime/fpu_ops.rs`) follow n64-systemtest. With a
+  zero divisor `DIV` and `DDIV` leave `LO = -1` for a dividend of zero or more
+  and `LO = 1` for a negative one. `DIVU` and `DDIVU` leave `LO = -1`. `HI` is
+  the dividend. `DIV` and `DIVU` sign-extend both results. The interpreter and
+  native code call these four functions, and nothing folds a division earlier.
+- **Conflict.** The two allowed sources that name the VR4300 disagree on `DIV`.
+  - The NEC *VR4300 User's Manual* (1995, appendix D.1, pages D-3 and D-4;
+    U10504EJ7V0UM00, section B.1.6, page 631) says the MIPS ISA leaves the
+    result undefined. It then says this part returns `LO = 0x7FFFFFFF` for a
+    dividend of zero or more and `0x80000001` for a negative one, and that the
+    VR4000 and VR4400 return `0xFFFFFFFF` and `1`. The instruction pages say
+    only "undefined". The table names no instruction and gives 32-bit values.
+  - MIT [n64-systemtest](https://github.com/lemmy-64/n64-systemtest/blob/196f5421173220eb2f63a7a99c64795dc0ea0698/src/tests/arithmetic/div.rs)
+    expects the values above for all four instructions, and so does its
+    successor nemu64-test. Neither says which console produced them.
+- **Why the test suite.** ISC `ares` (`n64/cpu/interpreter-ipu.cpp`, at
+  `99a40a48`) agrees with it. fn64 already used its values for `DIVU`, `DDIV`
+  and `DDIVU`, so only `DIV` followed the manual. `b8b0db1259ca` adds `0x78` to
+  a `DIV` quotient with the trapping `ADDI`. The manual's value overflows there
+  and kills the game's thread. This is weak evidence, because nothing shows
+  that the divisor is zero at that point on a console.
+- **Alternatives.** The manual's values, for `DIV` alone or for all four.
+- **Affected ROMs.** `b8b0db1259ca`. Any other ROM that divides by zero without
+  the compiler's `BREAK 7` guard and uses the quotient.
+- **Capture.** On a console, run the four instructions with a zero divisor and
+  dividends 0, 1, -1 and the two extremes, and store all 64 bits of `LO` and
+  `HI`. Running n64-systemtest's `DIV` test on a console answers the same.

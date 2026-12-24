@@ -454,8 +454,9 @@ The handshake checks the normalized ROM separately.
 
 The protocol number shared
 with recording tools lives in `fn64-runtime` and is re-exported by
-`fn64-net`. Adding a compatibility check leaves simulation protocol 4 in
-effect. A change to play timing requires a protocol bump and fresh scripts.
+`fn64-net`. Adding a compatibility check leaves the number as it is. A change
+to play timing or to a guest-visible result requires a protocol bump and fresh
+scripts. Protocol 5 changed what `DIV` by zero returns (#1139).
 
 ### Bridge
 

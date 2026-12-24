@@ -13,7 +13,8 @@ Primary sources:
   PageMask, EntryHi/EntryLo, and TLB exceptions), chapter 6 (exception
   processing, vectors, Context/BadVAddr, Cause/EPC/BD, and exception codes),
   sections 6.3.2.1–6.3.2.3 (FCR0/FCR31 and rounding), chapter 16 SC
-  (pp. 486–488) and SCD (pp. 488–490), and appendix D.2 (division by zero):
+  (pp. 486–488) and SCD (pp. 488–490), and appendix D.1 (division by zero,
+  pp. D-3–D-4, not followed for `DIV`):
   <https://bitsavers.org/components/nec/mips/1995_NEC_VR4300_MIPS_RISC_Microprocessor_Users_Manual.pdf>
 - The host RDRAM representation is the project ABI: native-endian word access,
   halfword address `^ 2`, byte address `^ 3`. The MIT N64Recomp `recomp.h`
@@ -140,12 +141,11 @@ and are eligible; compatibility AOT without one is not.
 | 30–37 | TGE P | TGEU P | TLT P | TLTU P | TEQ P | R | TNE P | R |
 | 38–3F | DSLL C | R | DSRL C | DSRA C | DSLL32 C | R | DSRL32 C | DSRA32 C |
 
-The VR4300 appendix D.2 explicitly gives word-sized DIV/DIVU zero-divisor
-results; those are implemented and boundary-tested. Doubleword DDIV/DDIVU
-zero-divisor results follow ISC ares (`99a40a48677075c4b6b120ef69c656fe48fbed98`,
-`ares/n64/cpu/interpreter-ipu.cpp:269-302`): `DDIV` produces `LO = +1` for
-negative dividends, `LO = u64::MAX` for non-negative dividends, and
-`HI = dividend`; `DDIVU` produces `LO = u64::MAX` and `HI = dividend`. In the
+Division by zero raises no exception. `DIV` and `DDIV` leave `LO = -1` for a
+dividend of zero or more and `LO = 1` for a negative one; `DIVU` and `DDIVU`
+leave `LO = -1`. `HI` is the dividend. The VR4300 manual gives other values
+for `DIV`; [the ambiguity log](../../docs/HARDWARE-AMBIGUITY.md#23-integer-division-by-zero)
+says why fn64 follows n64-systemtest. In the
 arbitrary-PC lane, conditional traps, SYSCALL, BREAK, and signed overflow build
 the architectural exception frame and enter the installed handler. The
 historical whole-function lane retains its named panic boundary.

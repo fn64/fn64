@@ -1,6 +1,7 @@
 //! Completeness regressions byte-cited to the public MIPS IV ISA Rev. 3.2
 //! encoding tables A-39/B-25 and the NEC VR4300 User's Manual sections
-//! 6.3.2 (FCR0/FCR31), 10.8 (LL/SC), and appendix D.2 (division by zero).
+//! 6.3.2 (FCR0/FCR31) and 10.8 (LL/SC). Division by zero follows
+//! `docs/HARDWARE-AMBIGUITY.md`; `integer_division.rs` covers it in each lane.
 
 use fn64_cpu_runtime::{decode, Instruction, Rdram, RecompContext, RDRAM_VBASE};
 use fn64_cpu_runtime_codegen::{emit_function, FuncInput};
@@ -348,9 +349,9 @@ fn ll_sc_reservation_succeeds_once_and_mismatch_fails() {
 fn vr4300_division_boundaries_and_zero_results() {
     let mut ctx = RecompContext::new();
     ctx.div_s32(7, 0);
-    assert_eq!((ctx.lo, ctx.hi), (0x7FFF_FFFF, 7));
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 7));
     ctx.div_s32(-7, 0);
-    assert_eq!((ctx.lo, ctx.hi), (0xFFFF_FFFF_8000_0001, (-7i64) as u64));
+    assert_eq!((ctx.lo, ctx.hi), (1, (-7i64) as u64));
     ctx.div_u32(0x8000_0001, 0);
     assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 0xFFFF_FFFF_8000_0001));
     ctx.div_s32(i32::MIN, -1);
