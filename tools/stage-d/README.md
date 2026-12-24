@@ -398,6 +398,11 @@ reuse and the playable cohort refuse that schema wherever the record lies.
 gets the pad after the last step, or at once in a recipe without steps, and
 nothing keeps it from choosing "erase" or "quit". Use saves made by test runs.
 
+**Never run a recipe on anyone's real saves without a stricter rule.** The
+player misses a dangerous word that the reader gave two wrong letters, alone on
+its screen, twice. That is accepted only because recipes run on blank storage or
+on saves that test runs made.
+
 A recipe says which screens of words a game shows and what to press on each. The
 lab reads the picture (`tools/corpus-reel/ocr.swift`, Apple's on-device text
 recognition), presses only on a screen the recipe names, and otherwise stops and
