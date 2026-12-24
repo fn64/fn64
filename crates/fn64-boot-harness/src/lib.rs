@@ -43,6 +43,8 @@ pub use fn64_title::*;
 /// fields. The public libultra idle priority is the semantic boundary: one
 /// idle-thread turn is observable, while a second consecutive turn means no
 /// higher-priority guest work can run until the host injects time or an event.
+/// On the issue clock an idle thread keeps the CPU and only an empty run queue
+/// advances the field ([`fn64_abi::host_may_skip_idle_thread`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainDecision {
     Step,
@@ -76,7 +78,7 @@ impl GuestDrain {
         match next_priority {
             None => DrainDecision::AdvanceField,
             Some(priority)
-                if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started)
+                if fn64_abi::host_may_skip_idle_thread(priority, guest_thread_started)
                     && self.ran_idle_thread =>
             {
                 DrainDecision::AdvanceField

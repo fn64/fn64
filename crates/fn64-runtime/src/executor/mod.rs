@@ -2217,15 +2217,22 @@ impl Executor {
     /// thread (a higher-priority runnable; a checkpoint never rotates equal
     /// priorities, see [`Self::requeue_continuing`]), when
     /// the compatibility retrace ticker -- which has no deadline query -- is
-    /// armed, or when `thread` runs at an idle-drain priority: the host drain
-    /// already skips that spin straight to the next device event, and a
-    /// batch would end on an iteration boundary instead of on that event.
-    pub fn idle_spin_horizon(&self, thread: ThreadId) -> Option<crate::EmulatedInstant> {
+    /// armed, or when `thread` runs at an idle-drain priority and
+    /// `host_skips_idle`: the host drain already skips that spin straight to the
+    /// next device event, and a batch would end on an iteration boundary instead
+    /// of on that event.
+    pub fn idle_spin_horizon(
+        &self,
+        thread: ThreadId,
+        host_skips_idle: bool,
+    ) -> Option<crate::EmulatedInstant> {
         if self.peripherals.retrace_armed() {
             return None;
         }
         let priority = self.thread_pri(thread);
-        if crate::is_idle_drain_priority(priority, self.has_started_guest_thread()) {
+        if host_skips_idle
+            && crate::is_idle_drain_priority(priority, self.has_started_guest_thread())
+        {
             return None;
         }
         if self

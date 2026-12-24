@@ -9,6 +9,17 @@ pub(crate) fn issue_clock() -> bool {
     false
 }
 
+/// Whether a host may jump over a runnable thread of this priority to the next
+/// device event, once it has had a turn. On the issue clock a host never skips
+/// a CPU that can run: the idle loop would see Compare, or an interrupt it
+/// polls for, only at that event.
+pub fn host_may_skip_idle_thread(
+    priority: fn64_runtime::Priority,
+    guest_thread_started: bool,
+) -> bool {
+    !issue_clock() && fn64_runtime::is_idle_drain_priority(priority, guest_thread_started)
+}
+
 /// Put this thread on the issue clock, which no host selects yet (#1087).
 /// Only a host crate's tests enable `issue-clock-test`; a boot selects the play
 /// clock again.

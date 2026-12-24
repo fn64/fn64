@@ -23,14 +23,37 @@ fn batch_ends_before(program: Program, pass: u64, from: u64) -> impl Fn(Lane, &m
     }
 }
 lanes!(
-    #[ignore = "#1087 step 4: a batch rounds up past its event"]
     s4_an_idle_batch_ends_before_its_event_dynamic,
     s4_an_idle_batch_ends_before_its_event_native,
     batch_ends_before(program!(XSPIN, xspin, xspin_sparse, xspin_fixed), 2, 3_000)
 );
 lanes!(
-    #[ignore = "#1087 step 4: a batch rounds up past its event"]
     s4_an_uncached_idle_batch_ends_before_its_event_dynamic,
     s4_an_uncached_idle_batch_ends_before_its_event_native,
     batch_ends_before(uncached_spin(), 80, 3_000)
+);
+
+/// No host skips the idle thread on this clock, so its loop is batched as well.
+/// The block clock leaves it to the host, one pass per step.
+fn an_idle_thread_batches_up_to_compare(lane: Lane, report: &mut Report) {
+    const DUE: u64 = 3_000;
+    let program = program!(XSPIN, xspin, xspin_sparse, xspin_fixed);
+    for (clock, batched) in [(TimingRevision::Issue, true), (TimingRevision::Block, false)] {
+        let setup = Setup {
+            clock,
+            priority: fn64_runtime::OS_PRIORITY_IDLE,
+            ..Setup::default()
+        };
+        let guest = Guest::boot(lane, &program, &setup).expect("every lane has a runner");
+        guest.arm_compare(DUE);
+        assert!(crate::run_one_step());
+        let end = crate::sim_time();
+        report.check(format_args!("{clock:?}, ended {end}"), end >= DUE - 4, batched);
+        report.check(format_args!("{clock:?} before Compare, ended {end}"), end < DUE, true);
+    }
+}
+lanes!(
+    s4_an_idle_thread_batches_up_to_compare_dynamic,
+    s4_an_idle_thread_batches_up_to_compare_native,
+    an_idle_thread_batches_up_to_compare
 );

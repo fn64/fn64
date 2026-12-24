@@ -370,7 +370,8 @@ pub fn subfield_device_deadline(
 
 /// State for exactly one host-driven VI retrace. A framebuffer swap is
 /// recorded in the outcome but cannot end the drain; only an empty run queue
-/// or a second consecutive turn for the idle thread is quiescence.
+/// or a second consecutive turn for the idle thread is quiescence. On the issue
+/// clock only the empty run queue is ([`fn64_abi::host_may_skip_idle_thread`]).
 pub struct RetraceDrain {
     start_swaps: u64,
     steps: u64,
@@ -400,7 +401,7 @@ impl RetraceDrain {
         match next_priority {
             None => DrainDecision::Quiescent,
             Some(priority)
-                if fn64_runtime::is_idle_drain_priority(priority, guest_thread_started)
+                if fn64_abi::host_may_skip_idle_thread(priority, guest_thread_started)
                     && self.ran_idle_thread =>
             {
                 DrainDecision::Quiescent
@@ -758,7 +759,6 @@ mod tests {
     /// the way would then be seen at that event.
     #[cfg(feature = "runtime-rom")]
     #[test]
-    #[ignore = "#1087 step 4: the pump jumps over a runnable idle thread"]
     fn s4_a_runnable_idle_thread_keeps_the_cpu_on_the_issue_clock() {
         fn64_abi::select_issue_clock_for_tests();
         let mut drain = RetraceDrain::new(0);

@@ -1232,7 +1232,8 @@ fn retire_inert_idle_spin(
 
 /// How many more `iteration_cycles`-cycle turns of the spin at `at` this
 /// checkpoint may charge: up to the first one that reaches the horizon, or
-/// the last whole one the slice budget fits.
+/// the last whole one the slice budget fits. On the issue clock every turn ends
+/// before the horizon, so the event finds the loop in a turn that really runs.
 fn further_spin_iterations(
     dispatched: &fn64_cpu_runtime::DispatchRun,
     budget: InstructionBudget,
@@ -1259,9 +1260,12 @@ fn further_spin_iterations(
         .instructions
         .saturating_add(fn64_cpu_runtime::mmio_stall_cycles());
     let reached = crate::host::sim_time() + u64::from(charged);
-    let wanted = horizon
-        .saturating_sub(reached)
-        .div_ceil(u64::from(iteration_cycles));
+    let distance = horizon.saturating_sub(reached);
+    let wanted = if fn64_cpu_runtime::cpi::issue_timing() {
+        distance.saturating_sub(1) / u64::from(iteration_cycles)
+    } else {
+        distance.div_ceil(u64::from(iteration_cycles))
+    };
     let room = budget.get().saturating_sub(charged) / iteration_cycles;
     let iterations = u32::try_from(wanted).map_or(room, |wanted| wanted.min(room));
     let Some(iterations) = std::num::NonZeroU32::new(iterations) else {

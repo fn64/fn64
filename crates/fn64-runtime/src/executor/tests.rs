@@ -1902,9 +1902,9 @@ fn spinning_executor(priority: Priority) -> Executor {
 #[test]
 fn idle_spin_horizon_is_the_earliest_executor_event() {
     let mut exec = spinning_executor(10);
-    assert_eq!(exec.idle_spin_horizon(1).map(crate::EmulatedInstant::get), Some(2_000));
+    assert_eq!(exec.idle_spin_horizon(1, true).map(crate::EmulatedInstant::get), Some(2_000));
     exec.set_timer(700, 0, RdramAddr::from_offset(0x100), 1, 1);
-    assert_eq!(exec.idle_spin_horizon(1).map(crate::EmulatedInstant::get), Some(700));
+    assert_eq!(exec.idle_spin_horizon(1, true).map(crate::EmulatedInstant::get), Some(700));
 }
 
 #[test]
@@ -1913,19 +1913,19 @@ fn idle_spin_horizon_refuses_when_the_next_checkpoint_could_switch_threads() {
     exec.create_thread(2, 5, |_, _| {});
     exec.start_thread(2);
     assert!(
-        exec.idle_spin_horizon(1).is_some(),
+        exec.idle_spin_horizon(1, true).is_some(),
         "a lower-priority runnable never runs while the spinner is runnable"
     );
     exec.create_thread(3, 10, |_, _| {});
     exec.start_thread(3);
     assert!(
-        exec.idle_spin_horizon(1).is_some(),
+        exec.idle_spin_horizon(1, true).is_some(),
         "a checkpoint never hands the CPU to an equal priority"
     );
     exec.create_thread(4, 11, |_, _| {});
     exec.start_thread(4);
     assert_eq!(
-        exec.idle_spin_horizon(1),
+        exec.idle_spin_horizon(1, true),
         None,
         "a higher-priority runnable takes the CPU at the next checkpoint"
     );
@@ -1934,14 +1934,19 @@ fn idle_spin_horizon_refuses_when_the_next_checkpoint_could_switch_threads() {
 #[test]
 fn idle_spin_horizon_leaves_idle_drain_priorities_to_the_host_drain() {
     let exec = spinning_executor(crate::thread::OS_PRIORITY_IDLE);
-    assert_eq!(exec.idle_spin_horizon(1), None);
+    assert_eq!(exec.idle_spin_horizon(1, true), None);
+    assert_eq!(
+        exec.idle_spin_horizon(1, false).map(crate::EmulatedInstant::get),
+        Some(2_000),
+        "a host that never skips the thread leaves the batch to it"
+    );
 }
 
 #[test]
 fn idle_spin_horizon_refuses_under_the_compatibility_retrace_ticker() {
     let mut exec = spinning_executor(10);
     exec.arm_retrace(1_000);
-    assert_eq!(exec.idle_spin_horizon(1), None);
+    assert_eq!(exec.idle_spin_horizon(1, true), None);
 }
 
 fn checkpoint_then_stop(yielder: &corosensei::Yielder<Resume, Yield>, checkpoints: usize) {

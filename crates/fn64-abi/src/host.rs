@@ -81,7 +81,8 @@ fn next_central_deadline() -> Option<u64> {
 /// when the next checkpoint could switch threads. See
 /// [`fn64_runtime::Executor::idle_spin_horizon`].
 pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
-    let executor = with_executor(|exec| exec.idle_spin_horizon(thread))?.get();
+    let executor =
+        with_executor(|exec| exec.idle_spin_horizon(thread, !crate::pi::issue_clock()))?.get();
     let device = device_deadline();
     Some(device.map_or(executor, |device| device.min(executor)))
 }

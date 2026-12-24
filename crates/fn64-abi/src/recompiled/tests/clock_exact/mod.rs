@@ -183,6 +183,7 @@ struct Setup {
     epc: u64,
     host_kernel: bool,
     clock: TimingRevision,
+    priority: fn64_runtime::Priority,
 }
 
 impl Default for Setup {
@@ -198,6 +199,7 @@ impl Default for Setup {
             epc: 0,
             host_kernel: false,
             clock: TimingRevision::Issue,
+            priority: 10,
         }
     }
 }
@@ -328,7 +330,7 @@ impl Guest {
                 install,
                 context,
                 THREAD,
-                10,
+                setup.priority,
             );
         }
         select_clock(setup.clock);

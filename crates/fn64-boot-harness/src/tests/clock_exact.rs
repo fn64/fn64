@@ -110,7 +110,6 @@ fn compare_seen_at() -> u64 {
 }
 
 #[test]
-#[ignore = "#1087 step 4: the host jumps over a runnable idle thread"]
 fn s4_an_idle_thread_sees_compare_before_the_next_device_event() {
     boot_idle_thread();
     fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));

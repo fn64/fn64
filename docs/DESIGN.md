@@ -3829,6 +3829,13 @@ each). A cached pair batches only when both translated lines are already
 resident. A pair crossing between cache policies runs singly. Play retains
 the block clock's two-cycle repetitions until the timing switch.
 
+On the issue clock (#1087) a batch ends strictly before the horizon, so the
+event finds the loop in a turn that really runs. A host never skips a thread
+that can run (`host_may_skip_idle_thread`): the headless and windowed drains
+step the idle thread to the VI edge, and its loop is batched like any other.
+Only an empty run queue lets a host jump to the next device event. The block
+clock keeps both the rounding and the skip described above.
+
 Play uses the block clock. At direct native turn exit, `TurnTail::finish`
 passes the virtual entry PC to `cpi::charge_turn` for stalls and fetches.
 It assumes a contiguous physical span starting at the entry PC masked
