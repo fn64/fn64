@@ -1131,6 +1131,11 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 9e6cb7da0 | FR=0 floating-point loads and stores use the physical even registers and preserve odd FR=1 registers across thread switches (#980). | Boots with mixed FR modes, including graphics and polling after interrupts |
 | 7d79fb142 | FR=0 single arithmetic reads the hardware operand view (#980). | Guest floating-point results, exceptions and dependent Stage D traces |
 | 768a39c3f | `DIV` by zero leaves -1 or +1 in LO, not 7FFFFFFF or 80000001; simulation protocol 5 (#1139). | Any row whose game divides by zero, and every script stamped with protocol 4 |
+| 7ff882b62 | A START from the RSP drops the half RDP command that the list before it left behind, as a CPU START does. The half command used to stay, so a later FREEZE release resumed at the wrong address and the last picture never finished (#1026). Simulation protocol 6 covers this row and the four after it. | f9ad43f64c3a: with this row and the next, a 7,920-field replay raised 20, 20, 20 and 18 DP interrupts in seconds 128 to 131, not 14, 0, 0 and 0. Every script stamped with protocol 5 |
+| 30bfc6f6a | When a command list ends inside a command, the complete commands before the cut run at once. They used to be lost (#1026). | f9ad43f64c3a: pictures change from field 7683 to the end of the same replay. Any row whose lists end inside a command |
+| 3d1f8b36c | A command resumed by a later END keeps the bytes it was exposed with, whatever the guest writes over them (#1026). | Rows whose guest reuses a command buffer before the END that completes a cut command. f9ad43f64c3a kept every picture |
+| af32194d1 | A FREEZE release between a CPU START and its END runs the older latched list and keeps the new START. Dropping a half command clears its busy bits (#1026). | Rows whose CPU writes DPC registers under FREEZE or polls the busy bits. f9ad43f64c3a kept every picture |
+| 0060ad188 | A FREEZE release that also changes XBUS finishes a cut command from its own bus instead of aborting (#1026, HARDWARE-AMBIGUITY 24). | None known. Rows signed `invalid stalled DPC continuation` |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
