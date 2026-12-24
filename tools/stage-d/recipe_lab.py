@@ -87,9 +87,12 @@ def number(value) -> bool:
 class Reader:
     """The compiled `tools/corpus-reel/ocr.swift`: a path in, its text lines out."""
 
-    def __init__(self, binary: Path):
-        binary.open("rb").close()  # `nice` would say its path.
-        self.proc = subprocess.Popen(["nice", "-n", "10", str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def __init__(self, binary: Path, stderr=subprocess.DEVNULL):
+        """`stderr` must be private: it can name the pictures and where they are."""
+        binary.open("rb").close()
+        # Unbuffered, so that a question it never took is not sent again when this is closed.
+        self.proc = subprocess.Popen(["nice", "-n", "10", str(binary)], bufsize=0, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=stderr)
         self.lines = Lines(self.proc.stdout.fileno())
         self.last: tuple[str | None, list[dict]] = (None, [])
 
@@ -301,7 +304,7 @@ def play(args, recipe: recipes.Recipe, result: dict, out: Path, cap: int, slot: 
         if args.clock_shift is not None:
             cmd += ["--diag-clock-shift", str(args.clock_shift)]
         try:
-            reader = Reader(args.ocr)
+            reader = Reader(args.ocr, err)
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
             conn = None
             while conn is None and proc.poll() is None and time.monotonic() < limit:

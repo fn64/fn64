@@ -225,12 +225,15 @@ fn a_wrong_answer_or_none_is_a_harness_failure() {
         assert!(record["harness_failure"].as_str().unwrap().contains(why), "{record}");
         assert!(record.get("trace").is_none());
     }
-    // The picture cannot be made: not the game's crash either.
-    let ((code, record, stderr), looks) = run_with(&lab, "no-encoder", 330, &["--ffmpeg", "/nowhere/ffmpeg"], |_| pad(0, 0, 60));
-    let record = record.unwrap();
-    assert_eq!((code, &record["crash"]), (field_scripts::HARNESS_FAILURE_EXIT, &Value::Null), "{stderr}");
-    assert_eq!(record["harness_failure"], "the picture was not written: entity not found");
-    assert!(record.get("trace").is_none() && looks.is_empty());
+    // The picture cannot be made: not the game's crash either, also when a snapshot comes before the first look.
+    for (name, more) in [("no-encoder", &[][..]), ("no-encoder-snap", &["--snap-every-s", "1"])] {
+        let options = [&["--ffmpeg", "/nowhere/ffmpeg"], more].concat();
+        let ((code, record, stderr), looks) = run_with(&lab, name, 330, &options, |_| pad(0, 0, 60));
+        let record = record.unwrap();
+        assert_eq!((code, &record["crash"]), (field_scripts::HARNESS_FAILURE_EXIT, &Value::Null), "{name}: {stderr}");
+        assert_eq!(record["harness_failure"], "the picture was not written: entity not found");
+        assert!(record.get("trace").is_none() && looks.is_empty());
+    }
     // Nobody listens.
     std::fs::write(lab.at("nobody"), "").unwrap();
     let (policy, start, ffmpeg, nobody) = (lab.at("policy.toml"), lab.at("start.json"), lab.at("ffmpeg"), lab.at("nobody"));

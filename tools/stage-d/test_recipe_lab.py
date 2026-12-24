@@ -22,6 +22,7 @@ READER = """#!{python}
 import json, sys, time
 for path in sys.stdin:
     open(sys.argv[0] + ".asked", "a").write(path)
+    print("cannot say", path, file=sys.stderr, flush=True)
     text = open(path.strip()).read()
     if "BREAK" in text: sys.exit(3)
     if "HANG" in text: time.sleep(60)
@@ -261,6 +262,37 @@ class Lab(unittest.TestCase):
             said = self.main("run", *new, "--recipe", self.recipe, *run[:2], "--rom", self.file("rom", json.dumps([self.LAMP])), *run[4:],
                              "--probe", self.program("probe", PROBE.format(python=sys.executable, rom=test_recipe.ROM, look="pass", end="pass")))
         self.assertEqual(said, f"{ROM_KEY}: press had no effect, 1 presses, exit 0\n")
+
+    def test_what_the_reader_says_of_its_pictures_stays_in_the_private_directory(self):
+        picture = self.tmp / ROM_KEY / "driven" / "snap-01800.png"
+        picture.parent.mkdir(parents=True)
+        picture.write_text(self.LAMP)
+        locked = self.file("locked", "not a program")
+        locked.chmod(0o600)
+        said, before = open(self.tmp / "said", "w+b"), os.dup(2)
+        self.addCleanup(said.close)
+        os.dup2(said.fileno(), 2)
+        try:
+            result, _ = self.play([self.LAMP, self.HALL])
+            self.main("read", "--ocr", self.ocr, "--out", self.tmp / "rows", picture)
+            with self.assertRaisesRegex(SystemExit, "^recipe_lab: reader failed: it ended$"):
+                self.main("read", "--ocr", locked, "--out", self.tmp / "none", picture)
+            self.ocr = locked
+            failed, _ = self.play([self.LAMP], out="locked-run", fails=True)
+        finally:
+            os.dup2(before, 2)
+            os.close(before)
+        said.seek(0)
+        self.assertEqual(said.read(), b"")
+        self.assertEqual((result["outcome"], failed["outcome"], failed["detail"]), ("finished", "reader failed", "it ended"))
+        self.assertIn("look-0.png", (self.tmp / "out/stderr.log").read_text())
+        self.assertIn("locked", (self.tmp / "locked-run/stderr.log").read_text())
+
+    def test_the_answer_on_the_wire_names_the_field_of_its_look(self):
+        # The pretend probe refuses another field; here the generic player goes on after the press.
+        self.recipe.write_text(test_recipe.HEAD + test_recipe.table() + '[last]\npolicy = "wander"\n')
+        result, looks = self.play([self.LAMP, self.HALL], "--policy", self.file("policy.toml", 'name = "wander"\n'))
+        self.assertEqual((result["outcome"], looks[-1]["reply"]), ("finished", {"play": {"look": 60}}))
 
     def test_a_run_too_short_for_its_recipe_did_not_finish(self):
         self.recipe.write_text(self.recipe.read_text().replace("wait = 600", "wait = 6000"))

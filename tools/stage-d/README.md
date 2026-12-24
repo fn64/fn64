@@ -446,7 +446,8 @@ read the controller between the two looks.
 **Every look is checked the same way** before anything is pressed or the pad is
 handed over. The picture is compared with every screen of the recipe. If two match,
 the run stops. If one does, only that screen's `allow` counts; if none does, no
-dangerous word is allowed. Then come the time limits, and then the step.
+dangerous word is allowed, unless the generic player has the pad or is about to get
+it in a recipe without steps. Then come the time limits, and then the step.
 
 **A screen is recognised** when every phrase of `words` is on a line of its own,
 no `not` words are there, and a second look 30 fields later says the same. The
@@ -454,11 +455,15 @@ first of the two must come in time (`wait` or `within`); the second may be later
 Another try needs two new looks. While a step waits, there is a look every 60
 fields.
 
-**A phrase matches** when its words follow each other on the line. A word of fewer
-than five letters, a word with a digit in it, `start` and `right` must be read
-exactly and as a word of their own, so "Press A" is not found on "Press B", nor
-"Slot 1" on "Slot 2". Longer words may differ in about a fifth of their letters and
-in their spaces. Case and punctuation do not count. Words under `not` have that
+**A phrase matches** when its words follow each other on the line, compared one by
+one: "Pick a door" is not found on "Pick a red door". A word of fewer than five
+letters, a word with a digit in it, `start`, `right` and the C buttons must be read
+exactly, so "Press A" is not found on "Press B", nor "Slot 1" on "Slot 2", nor
+"RIGHT" on "C-RIGHT". A longer word may differ in about a fifth of its letters and by
+one in its length. If all its letters are right, it may also be split in two, or run
+together with another long word of the phrase. Case and punctuation do not count.
+Two choices whose words are nearly alike ("enable", "unable") can still be mistaken
+for each other; name another line that only one screen has. Words under `not` have
 slack at any length, because a slip there only costs a press.
 
 **The run stops**, with no further press, for one of these reasons:
@@ -467,7 +472,8 @@ slack at any length, because a slip there only costs a press.
 - `two screens match`: the author must tell them apart, for instance with `not`.
 - `press had no effect`: the screen was still there after the last try.
 - `unexpected screen`: it left, and the one named by `then` did not appear within
-  `within`, or it left before the last press of a list, or between two tries.
+  `within`, or a `whenever` screen came first. Or it left before the last press of
+  a list, or between two tries.
 - `screen kept returning`: a `whenever` screen came more often than its `limit`.
 - `dangerous words`: a word that begins with quit, erase, delete, overwrite,
   format, restart or reset. A screen that is meant to show one lists it in
@@ -500,11 +506,11 @@ Choose the phrases on one night's pictures and check them on another's.
 
 `run` holds one Studio `run` slot. It always leaves `result.json` (the outcome, with the
 digests of the recipe and the reader and the macOS version), `looks.jsonl` (every
-look: the lines read, the screens they match, the reply), the pictures and the
-probe's record in `run/`. A macOS update can change the reading, so check again
-after one. The lab writes only outside git checkouts and only for the owner, and
-what it prints names no screen, word or path. Recipes, words and pictures of real
-games stay out of git.
+look: the lines read, the screens they match, the reply), `stderr.log` (what the
+probe and the reader complained of), the pictures and the probe's record in `run/`.
+A macOS update can change the reading, so check again after one. The lab writes only
+outside git checkouts and only for the owner, and what it prints names no screen,
+word or path. Recipes, words and pictures of real games stay out of git.
 
 ## Paired replays (`paired.py`)
 

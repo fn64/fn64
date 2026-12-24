@@ -1390,7 +1390,11 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             break;
         }
         if snap && !latest.rgba.is_empty() {
-            latest.write_png(&args, &args.out_dir.join(format!("snap-{field:05}.png"))).expect("write snapshot");
+            let written = latest.write_png(&args, &args.out_dir.join(format!("snap-{field:05}.png")));
+            if let (Err(e), true) = (&written, args.pad_from.is_some()) {
+                stop_for_harness_failure(&args, &live::Failure::Picture(e.kind()));
+            }
+            written.expect("write snapshot");
             with_run(|run| run.trace.snaps.push(field));
         }
         if field.is_multiple_of(1800) {

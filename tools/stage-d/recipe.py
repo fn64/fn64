@@ -11,7 +11,6 @@ import collections
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 import difflib
-import itertools
 import re
 import sys
 import tomllib
@@ -72,41 +71,40 @@ def whole(value, low: int, high: int) -> bool:
 
 
 def words_of(text: str) -> list[str]:
-    return re.findall(r"[^\W_]+", re.sub("['\u2019]", "", text.lower()))
+    """Its words. A C button is one word however it is written: "C-RIGHT" is not "RIGHT"."""
+    text = re.sub(r"\bc[\W_]+(?=(?:up|down|left|right)\b)", "c-", re.sub("['\u2019]", "", text.lower()))
+    return re.findall(r"\b[^\W_]-(?:up|down|left|right)\b|[^\W_]+", text)
 
 
 def exact(word: str) -> bool:
-    return len(word) < SHORT or word in BUTTON_WORDS or any(c.isdigit() for c in word)
+    return len(word) < SHORT or word in BUTTON_WORDS or not word.isalpha()
 
 
 def alike(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def end_of(part: str, read: list[str], at: int) -> int | None:
-    """Where the words that are `part` end when they begin at `read[at]`."""
-    if exact(part):
-        return at + 1 if read[at:at + 1] == [part] else None
-    if any(part in word for word in read[at:at + 1]):
-        return at + 1
-    likeness, end = max(((alike(part, "".join(read[at:end])), -end) for end in range(at + 1, len(read) + 1)), default=(0, 0))
-    return -end if likeness >= FUZZY_MIN else None
+def same(part: str, word: str) -> bool:
+    """`word` is `part`, or a slip of the reading away from it."""
+    return part == word or not (exact(part) or word in BUTTON_WORDS or abs(len(part) - len(word)) > 1) \
+        and alike(part, word) >= FUZZY_MIN
+
+
+def starts(read: list[str], parts: list[str]) -> bool:
+    """`read` starts with `parts`, word for word. Of words that may slip, the reading can also have
+    split one in two, or run two together."""
+    if not (parts and read):
+        return not parts
+    slips = [not exact(part) for part in parts[:2]]
+    return (same(parts[0], read[0]) and starts(read[1:], parts[1:])
+            or slips[0] and parts[0] == "".join(read[:2]) and starts(read[2:], parts[1:])
+            or slips == [True, True] and "".join(parts[:2]) == read[0] and starts(read[1:], parts[2:]))
 
 
 def says(phrase: str, line: str) -> bool:
-    """`phrase` is in `line`, word after word. An `exact` word must be a word of the line. A run of
-    other words may differ by a slip or by where the reading put its spaces."""
-    parts: list[str] = []
-    for strict, run in itertools.groupby(words_of(phrase), exact):
-        parts += run if strict else ["".join(run)]
-    read = words_of(line)
-    for at in range(len(read)):
-        for part in parts:
-            if (at := end_of(part, read, at)) is None:
-                break
-        else:
-            return True
-    return False
+    """`phrase` is in `line`, word after word."""
+    read, parts = words_of(line), words_of(phrase)
+    return any(starts(read[at:], parts) for at in range(len(read)))
 
 
 def on_lines(phrases: list[str], lines: list[str]) -> list[int] | None:
@@ -286,7 +284,12 @@ class Player:
                     raise Stopped("unexpected screen", target.name, f"it left before press {number + 1}")
                 until = self.look.field + target.within
                 yield from self.see({"pad": {"pad": PADS[name], "hold": TAP, "look": TAP + GAP}})
-            wanted = one_of([following]) if following else lambda screen: screen is not target
+
+            def wanted(screen: Screen | None) -> Screen | bool | None:
+                if following and screen in self.recipe.whenever:
+                    raise Stopped("unexpected screen", target.name, f"{screen.name} came before what should follow")
+                return one_of([following])(screen) if following else screen is not target
+
             if (yield from self.twice(wanted, until, AGAIN)):
                 self.at = came_from
                 return
@@ -310,8 +313,8 @@ class Player:
             until += self.look.field - began
 
     def run(self) -> Looks:
-        yield from self.see(None)
         steps, whenever, arrived = self.recipe.steps, self.recipe.whenever, None
+        yield from self.see(None, held=bool(steps))
         for step, following in zip(steps, [*steps[1:], None]):
             self.at = step.name
             if step is not arrived:

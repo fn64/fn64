@@ -88,7 +88,7 @@ class Matching(unittest.TestCase):
         self.assertIsNone(recipes.on_lines(LAMP, LAMP[:2]))
         # The first phrase fits both lines and must leave the first to the second.
         self.assertEqual(recipes.on_lines(["door", "red door"], ["Red door", "Blue door"]), [1, 0])
-        self.assertEqual(recipes.on_lines(["Go on without light", "Pick a door"], ["Go on wlth out light.", "Now: PICK A DOOR"]), [0, 1])
+        self.assertEqual(recipes.on_lines(["Go on without light", "Pick a door"], ["Go on with out light.", "Now: PICK A DOOR"]), [0, 1])
 
     def test_a_short_word_a_number_or_a_button_must_be_read_exactly(self):
         for phrase, line, found in (
@@ -100,10 +100,44 @@ class Matching(unittest.TestCase):
                 # Longer words keep their slack, also for a space too many or too few.
                 ("Lantern menu", "Lanlern menu", True), ("Lantern menu", "Lan tern menu", True),
                 ("Lantern options", "Lanternoptions", True), ("Lantern options", "Lantern", False),
-                ("Lantern", "Lanternoptions", True),
                 ("Lantern menu", "Lantern the menu", False)):
             with self.subTest(phrase=phrase, line=line):
                 self.assertEqual(recipes.on_lines([phrase], [line]), [0] if found else None)
+
+    def test_words_are_compared_one_by_one(self):
+        for phrase, line, found in (
+                # A word more, less or in another place is another choice.
+                ("Select lantern", "Select paper lantern", False), ("Light lanterns", "Light all lanterns", False),
+                ("Select paper lantern", "Select lantern", False), ("Paper lantern", "Lantern paper", False),
+                ("Select lantern", "Select nolantern", False), ("Select lantern", "Select no lantern", False),
+                ("Lantern", "Lanternoptions", False), ("Select lantern", "Now select lantern 2", True),
+                # The reader's space too many or too few: one word in two, or two in one, and not a letter else.
+                ("Select paper lantern", "Sel ect paper lantern", True), ("Select paper lantern", "Select paperlantern", True),
+                ("Select paper lantern", "Selectpaperlantern", False), ("Select lantern", "Select lan te rn", False),
+                ("Select lantern", "Select lan tem", False), ("Show lantern", "Showlantern", False),
+                ("Press START", "Press ST ART", False), ("Paper lantern", "Paperlanternoptions", False),
+                ("Paper lantern", "Paper", False), ("Paper lantern", "Paper lan", False),
+                # Slack is within a word, and never makes a button's word of another.
+                ("Select paper lantern", "Se1ect papor lanlern", True), ("Select lantern", "Select unlanterns", False),
+                ("Select lantern", "Select lectern", False),
+                ("Turn lights", "Turn right", False), ("Light it", "Right it", False)):
+            with self.subTest(phrase=phrase, line=line):
+                self.assertEqual(recipes.on_lines([phrase], [line]), [0] if found else None)
+
+    def test_a_c_button_is_not_the_other_button_of_that_name(self):
+        for way in ("UP", "DOWN", "LEFT", "RIGHT"):
+            for c in ("C-", "C ", "c - ", "C\u2013"):
+                with self.subTest(way=way, c=c):
+                    self.assertIsNone(recipes.on_lines([f"Press {way}"], [f"Press {c}{way}"]))
+                    self.assertIsNone(recipes.on_lines([f"{way} button"], [f"{c}{way} button"]))
+                    self.assertIsNone(recipes.on_lines([f"Press C-{way}"], [f"Press {way}"]))
+                    self.assertEqual(recipes.on_lines([f"Press C-{way}"], [f"Press {c}{way}"]), [0])
+            for button in (way, f"C-{way}"):
+                self.assertIsNone(recipes.on_lines([f"{button} button"], [f"G-{way} button"]))
+        self.assertIsNone(recipes.on_lines(["Press C-LEFT"], ["Press C-RIGHT"]))
+        # What the review pressed on.
+        self.assertEqual(shown(recipe(table(words=["Press C-LEFT", "Slot 1"], press="C-LEFT")), *2 * (["Press LEFT", "Slot 1"],)),
+                         [(60, "-"), (120, "-")])
 
     def test_a_word_that_rules_a_screen_out(self):
         lamp = recipe(table(**{"not": ["Blue door"]}))
@@ -199,11 +233,16 @@ class Playing(unittest.TestCase):
         for lines, stop in ((["Quit"], None), (nap, ("dangerous words", None))):
             game = Pretend("only", {"only": lambda field: HALL if field == 60 else lines}, {})
             self.assertEqual((game.play(recipe(table("whenever", **GUARD))), game.pressed), (stop, []))
-        # The first look, and one that would give the pad back, are checked before it is handed over.
-        for shows in ({"nap": ["Quit"]}, {"nap": NAP, "hall": ["Quit"]}):
-            game = Pretend("nap", shows, {("nap", "START"): "hall"})
-            self.assertEqual(game.play(recipe(table("whenever", **GUARD), last=ONWARD))[0], "dangerous words")
-            self.assertNotIn(HANDED_OVER, game.replies)
+        # So is a look that would give the pad back.
+        game = Pretend("nap", {"nap": NAP, "hall": ["Quit"]}, {("nap", "START"): "hall"})
+        self.assertEqual(game.play(recipe(table("whenever", **GUARD), last=ONWARD))[0], "dangerous words")
+        self.assertNotIn(HANDED_OVER, game.replies)
+        # Without steps the first look is already one of these.
+        for tables in ([], [table("whenever", **GUARD)]):
+            self.assertEqual(shown(recipe(*tables, last=ONWARD), ["Quit"], HALL), [(60, "plays on"), (120, "plays on")])
+            self.assertEqual(shown(recipe(*tables), ["Quit"], HALL), [(60, "-"), (120, "-")])
+        self.assertEqual(shown(recipe(table("whenever", **GUARD), last=ONWARD), nap), [(60, "dangerous words")])
+        self.assertEqual(shown(recipe(table(), last=ONWARD), ["Quit"]), [(60, "dangerous words")])
         # What the last step allows counts only on its own screen.
         game = two_rooms()
         game.shows["doors"] = nap
@@ -321,12 +360,25 @@ class EveryLook(unittest.TestCase):
         later = recipe(table(), table(**DOOR), table(name="hall", words=[*HALL, "Midnight"]))
         self.assertEqual(shown(later, LAMP + HALL + ["Midnight"]), [(60, "two screens match")])
 
+    def test_a_screen_that_may_come_must_not_come_between_a_press_and_the_named_next_one(self):
+        named = recipe(table(then="doors", tries=2), table(**DOOR), table("whenever", **GUARD))
+        pressed = [(60, "-"), (90, "B")]
+        self.assertEqual(shown(named, *SAFE, NAP, NAP, DOORS, DOORS), [*pressed, (126, "unexpected screen")])
+        self.assertEqual(shown(named, *SAFE, HALL, NAP, DOORS), [*pressed, (126, "-"), (156, "unexpected screen")])
+        self.assertEqual(shown(named, *SAFE, DOORS, NAP, DOORS), [*pressed, (126, "-"), (156, "unexpected screen")])
+        # With "gone" it may, and is pressed on in its turn.
+        gone = recipe(table(), table(**DOOR), table("whenever", **GUARD))
+        self.assertEqual(shown(gone, *SAFE, NAP, NAP, NAP)[2:], [(126, "-"), (156, "-"), (186, "START")])
+
     def test_a_first_look_after_the_time_is_too_late_and_a_second_is_not(self):
         waiting = recipe(table(wait=50))
         self.assertEqual(shown(waiting, HALL, LAMP, LAMP), [(60, "-"), (110, "-"), (140, "B")])
         self.assertEqual(shown(waiting, HALL, HALL), [(60, "-"), (110, "screen not seen")])
         self.assertEqual(shown(waiting, HALL, LAMP, HALL)[-1], (140, "screen not seen"))
         self.assertEqual(shown(recipe(table(wait=1)), HALL, LAMP, LAMP), [(60, "-"), (61, "-"), (91, "B")])
+        # The time a returning screen takes is given back whole, or one field would not be left.
+        self.assertEqual(shown(recipe(table(wait=1), table("whenever", **GUARD)), NAP, NAP, HALL, HALL, LAMP, LAMP),
+                         [(60, "-"), (90, "START"), (126, "-"), (156, "-"), (157, "-"), (187, "B")])
         then = recipe(table(then="doors", within=50), table(**DOOR))
         pressed = [(60, "-"), (90, "B"), (126, "-")]
         self.assertEqual(shown(then, *SAFE, HALL, DOORS, DOORS), [*pressed, (140, "-"), (170, "A")])
@@ -345,6 +397,10 @@ class EveryLook(unittest.TestCase):
                 with self.subTest(sign=sign, wanted=wanted):
                     self.assertEqual(shown(asked, still, there)[-1], (90, "B" if wanted else "-"))
                     self.assertEqual(shown(asked, there, still)[-1], (90, "-" if wanted else "B"))
+                    # The next step's screen needs its own, right after a press too.
+                    named = recipe(table(then="doors", within=36), table(**DOOR, **{sign: wanted}))
+                    for page, fits in ((still, not wanted), (there, wanted)):
+                        self.assertEqual(shown(named, *SAFE, DOORS, (DOORS, *page[1:]))[-1], (156, "A" if fits else "unexpected screen"))
 
 
 class Forms(unittest.TestCase):
