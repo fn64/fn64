@@ -529,7 +529,7 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
     let board = SaveStateBoard::default();
     let mut watch = FlushWatch::default();
     assert!(
-        !watch.before_quit(&file, &board),
+        !watch.before_quit(&file, &board, &Read::default()),
         "nobody was told before, not even that it does not save"
     );
     assert!(!board.has_warning(Warning::PakNotSaving));
@@ -556,11 +556,12 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
     assert_eq!(fs::read(copy).unwrap()[0x4000], 3);
     assert_eq!(fs::read(&moved).unwrap()[0x4000], 2);
 
-    assert!(watch.before_quit(&file, &board), "the player knows");
+    let read = Read::all_of(&board);
+    assert!(watch.before_quit(&file, &board, &read), "the player knows");
 
     // The file is back when the player quits, and is tried once more.
     fs::rename(&aside, file.path()).unwrap();
-    assert!(watch.before_quit(&file, &board));
+    assert!(watch.before_quit(&file, &board, &read));
     assert!(board.snapshot().warnings.is_empty());
     assert_eq!(board.take_notice().expect("notice").text, SAVING_AGAIN);
     assert_eq!(fs::read(file.path()).unwrap()[0x4000], 3);
@@ -568,7 +569,37 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
 
     fn64_abi::attach_controller_pak(0, unsaved_pak(4));
     fs::write(file.path(), image(9)).unwrap();
-    assert!(!watch.before_quit(&file, &board), "new trouble");
+    let read = Read::all_of(&board);
+    assert!(!watch.before_quit(&file, &board, &read), "new trouble");
+}
+
+/// The player read where the copy is, and now there cannot be one.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_can_no_longer_be_made_is_asked_about_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let saves = dir.path().join("saves");
+    fs::create_dir(&saves).unwrap();
+    let (mut file, _) = ControllerPakFile::open(&saves, SHA).unwrap();
+    file.recovery[1] = dir.path().join("no such folder").join("copies");
+    file.write_image_at(&image(1), millis(0)).unwrap();
+    fn64_abi::attach_controller_pak(0, unsaved_pak(2));
+    fs::write(file.path(), image(9)).unwrap();
+
+    let board = SaveStateBoard::default();
+    let mut watch = FlushWatch::default();
+    assert!(!watch.before_quit(&file, &board, &Read::default()));
+    let read = Read::all_of(&board);
+    let recovered = dir.path().join("recovered");
+    fn64_abi::attach_controller_pak(0, unsaved_pak(3));
+    let mode = |mode| fs::set_permissions(&recovered, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let leaves = watch.before_quit(&file, &board, &read);
+    mode(0o700);
+    let told = board.snapshot().warnings[&Warning::PakRescued].clone();
+    assert!(told.contains("couldn't put a copy anywhere"), "{told}");
+    assert!(!leaves, "nobody has read that");
 }
 
 /// Nothing at the path of the last copy can hold up the player who quits.
@@ -856,7 +887,11 @@ mod unix {
             let error = file.flush_or_rescue().unwrap_err();
             eprintln!("{error}");
         } else {
-            FlushWatch::default().before_quit(&file, &SaveStateBoard::default());
+            FlushWatch::default().before_quit(
+                &file,
+                &SaveStateBoard::default(),
+                &Read::default(),
+            );
         }
         fs::write(dir.join("done"), b"").unwrap();
     }

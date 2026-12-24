@@ -784,6 +784,14 @@ pub(crate) fn open_profile(knobs: &Knobs) -> ProfilePaths {
     paths
 }
 
+/// Go on with the builds the player asked for before fn64 last ended. The list
+/// stays until this process ends in order, so it may be read many times.
+pub(crate) fn resume_unfinished_builds(native: &AotManager, paths: &ProfilePaths) {
+    let mut unfinished = crate::rom_shelf::load_unfinished_builds(paths);
+    unfinished.retain(|rom| rom.is_file());
+    native.resume(unfinished);
+}
+
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 pub fn run(knobs: &Knobs) -> ! {
     let event_loop = EventLoop::<Wake>::with_user_event()
@@ -817,9 +825,7 @@ pub fn run(knobs: &Knobs) -> ! {
         shortcut_held: false,
     };
     app.refresh_shelf();
-    let mut unfinished = crate::rom_shelf::load_unfinished_builds(&app.paths);
-    unfinished.retain(|rom| rom.is_file());
-    app.native.request(unfinished);
+    resume_unfinished_builds(&app.native, &app.paths);
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Outcome::Failed(format!("event loop error: {error}"));
     }

@@ -174,6 +174,9 @@ mod intake;
 mod library;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod netplay;
+/// What a player who leaves has read about saves that would be lost.
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod leave;
 /// Native code for one ROM, linked in by a generated driver.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_program;
@@ -4542,16 +4545,31 @@ mod game {
         /// fails. The window cannot know, so it must not decide. This runs on
         /// `fn64-emu` between two fields, and if it returns `true` no other
         /// field follows, so nothing is written after this last flush.
-        fn may_leave(&mut self) -> bool {
+        fn may_leave(&mut self, read: &crate::leave::Read) -> bool {
+            let unsettled = finished_flash_waits();
+            if unsettled {
+                self.cartridge_flush.note_write();
+            }
+            if !self.holds_no_save_back(read) {
+                return false;
+            }
+            // Only now: a match compares this state with the other players', so
+            // a question that the game survives must not change it. If the disk
+            // then refuses the write, the save is worth more than the match.
+            settle_finished_flash();
+            !unsettled || self.holds_no_save_back(read)
+        }
+
+        fn holds_no_save_back(&mut self, read: &crate::leave::Read) -> bool {
             let board = &self.save_state_board;
             // Both, so that the player reads everything at once.
             let pak = self
                 .controller_pak_file
                 .upgrade()
-                .is_none_or(|file| self.controller_pak_flush.before_quit(&file, board));
+                .is_none_or(|file| self.controller_pak_flush.before_quit(&file, board, read));
             let cartridge = self
                 .cartridge_flush
-                .before_quit(fn64_abi::flush_save(), board);
+                .before_quit(fn64_abi::flush_save(), board, read);
             pak && cartridge
         }
 
@@ -4687,8 +4705,8 @@ mod game {
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
-                EmuCommand::Leave { path } => {
-                    if self.may_leave() {
+                EmuCommand::Leave { path, read } => {
+                    if self.may_leave(&read) {
                         self.exit_path = path;
                         return Flow::Exit;
                     }
@@ -4791,6 +4809,20 @@ mod game {
         controller_pak_file: Option<std::rc::Rc<crate::save_file::ControllerPakFile>>,
     }
 
+    /// Whether the FlashRAM has finished a write or an erase that the game has
+    /// not looked at yet, so that no storage has it.
+    fn finished_flash_waits() -> bool {
+        let pending = fn64_abi::flash_evidence_snapshot().pending;
+        pending.is_some_and(|operation| operation.ready_at.get() <= fn64_abi::sim_time())
+    }
+
+    /// Hand that to the storage, before the last flush.
+    fn settle_finished_flash() {
+        if !std::thread::panicking() && fn64_abi::session_crash().is_none() {
+            fn64_abi::settle_flash_at_current_time();
+        }
+    }
+
     impl TerminalTeardown for LiveAbiTeardown {
         type Stopped = fn64_abi::TerminalAudioProbes;
         type Sealed = (fn64_runtime::ProcessExitSummary, Option<String>);
@@ -4800,10 +4832,8 @@ mod game {
         }
 
         fn seal(&mut self) -> Self::Sealed {
+            settle_finished_flash();
             let crash = fn64_abi::session_crash();
-            if !std::thread::panicking() && crash.is_none() {
-                fn64_abi::settle_flash_at_current_time();
-            }
             let flush_err = crate::save_file::flush_save_storage_at_exit(crash, || {
                 let cartridge = fn64_abi::flush_save().map_err(|err| err.to_string());
                 let controller_pak = self

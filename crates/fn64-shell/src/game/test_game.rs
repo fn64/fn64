@@ -12,9 +12,12 @@ use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
 use crate::controller_pak::tests::unsaved_pak;
 use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
+use crate::leave::Read;
 use crate::native_program::{self, NativeCode};
 use crate::native_start::{self, EarlyPlay};
+use crate::save_states::SaveStateBoard;
 use fn64_cpu_runtime::{BankId, BlockExit, BlockRun, CodeBank, GuestPc, ProgramArtifactIdentity};
+use fn64_runtime::{InMemorySaveStorage, SaveStorage, SaveType};
 use fn64_session::{DiscoverOptions, GeneratedProgram, PreparedRom, SessionError};
 use sha2::Digest as _;
 use std::path::Path;
@@ -47,15 +50,15 @@ struct Game {
     colour: u16,
     /// One pixel in the middle of the screen.
     spot: Option<u16>,
-    /// Stores eight pixels in the cartridge's SRAM.
-    saves: bool,
+    /// The save chip it has, by its name in `fn64.toml`, and stores two pixels in.
+    saves: Option<&'static str>,
 }
 
 const RED: u16 = 0xf801;
 const GAME: Game = Game {
     colour: RED,
     spot: None,
-    saves: false,
+    saves: None,
 };
 
 mod asm {
@@ -145,10 +148,20 @@ impl Game {
         ] {
             store(&mut code, 0xa440_0000 + register, value);
         }
-        if self.saves {
-            store(&mut code, 0xa460_0000, FRAMEBUFFER & 0x1fff_ffff);
-            store(&mut code, 0xa460_0004, 0x0800_0000);
-            store(&mut code, 0xa460_0008, 15);
+        match self.saves {
+            None => {}
+            Some("sram") => {
+                store(&mut code, 0xa460_0000, FRAMEBUFFER & 0x1fff_ffff);
+                store(&mut code, 0xa460_0004, 0x0800_0000);
+                store(&mut code, 0xa460_0008, 15);
+            }
+            // Never looks whether the chip has finished.
+            Some("flash") => {
+                store(&mut code, 0xa801_0000, 0xb400_0000);
+                store(&mut code, 0xa800_0000, two);
+                store(&mut code, 0xa801_0000, 0xa500_0000);
+            }
+            Some(chip) => panic!("no code for {chip}"),
         }
         // Acknowledge the VI interrupt for ever.
         code.extend(li(T0, 0xa440_0010));
@@ -183,6 +196,8 @@ impl Game {
 
     fn play_in(self, dir: &tempfile::TempDir, scene: &str) -> std::process::Output {
         std::fs::write(dir.path().join("game.z64"), self.rom()).unwrap();
+        let chip = self.saves.unwrap_or("sram");
+        std::fs::write(dir.path().join("save-type"), chip).unwrap();
         let _forks = crate::hold_test_forks();
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -210,6 +225,11 @@ fn knobs(dir: &Path) -> Knobs {
     knobs.audio.enabled = false;
     // No test needs a GPU.
     knobs.render.backend = RenderBackendKind::Reference;
+    if let Ok(chip) = std::fs::read_to_string(dir.join("save-type")) {
+        let sha = sha2::Sha256::digest(std::fs::read(dir.join("game.z64")).unwrap());
+        let game = knobs.games.entry(format!("{sha:x}")).or_default();
+        game.settings.insert("save-type".to_owned(), chip.into());
+    }
     knobs
 }
 
@@ -233,7 +253,9 @@ fn child() {
         }
         "early play" => early_play(&knobs),
         "pak" => leave_during_a_pak_write(knobs),
-        "leave" => leave(knobs),
+        "leave" => leave(knobs, None),
+        "leave, no disk" => leave(knobs, Some(SaveType::FlashRam)),
+        "leave, no window" => leave_unseen(knobs),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -257,6 +279,7 @@ struct Observed<F> {
     shell: BootedShell,
     pumps: u32,
     before: F,
+    disk_fails: bool,
 }
 
 impl<F: FnMut(u32)> PacedEmulator<ReadyInfo, FramePayload, EmuCommand> for Observed<F> {
@@ -271,7 +294,38 @@ impl<F: FnMut(u32)> PacedEmulator<ReadyInfo, FramePayload, EmuCommand> for Obser
     }
 
     fn command(&mut self, endpoint: &Endpoint, command: EmuCommand) -> Flow {
-        self.shell.command(endpoint, command)
+        let state = fn64_abi::flash_evidence_snapshot();
+        let flow = self.shell.command(endpoint, command);
+        if flow == Flow::Continue && !self.disk_fails {
+            // A match compares it with the other players'.
+            assert_eq!(fn64_abi::flash_evidence_snapshot(), state);
+        }
+        flow
+    }
+}
+
+/// A cartridge save on a disk that takes nothing.
+struct NoDisk(InMemorySaveStorage, bool);
+
+impl SaveStorage for NoDisk {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
+        self.0.read_into(offset, buf);
+    }
+
+    fn write_from(&mut self, offset: usize, data: &[u8]) {
+        self.1 = true;
+        self.0.write_from(offset, data);
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.1 {
+            return Err(std::io::Error::other("disk full"));
+        }
+        Ok(())
     }
 }
 
@@ -286,9 +340,10 @@ fn answer(events: &Receiver<SessionEvent>) -> SessionEvent {
     }
 }
 
-const LEAVE: EmuCommand = EmuCommand::Leave {
-    path: "restart-engine",
-};
+fn ask_to_leave(session: &EmuSession, read: Read) {
+    let path = "restart-engine";
+    assert!(session.send(EmuCommand::Leave { path, read }).is_ok());
+}
 
 /// The window asks for a restart while a field runs that writes to the pak,
 /// and the disk refuses that write after the field.
@@ -313,13 +368,15 @@ fn leave_during_a_pak_write(knobs: Knobs) {
         let file = std::rc::Rc::new(file);
         shell.controller_pak_file = std::rc::Rc::downgrade(&file);
         let path = file.path().to_path_buf();
+        let board = shell.save_state_board.clone();
         let mut game = Observed {
             shell,
             pumps: 0,
+            disk_fails: false,
             before: move |pump| {
                 seen.store(pump, Ordering::SeqCst);
                 if pump == 3 {
-                    in_field.send(()).unwrap();
+                    in_field.send(board.clone()).unwrap();
                     was_asked.recv().unwrap();
                     // Another program's file: the next flush leaves it alone.
                     std::fs::write(&path, "in the way").unwrap();
@@ -332,8 +389,8 @@ fn leave_during_a_pak_write(knobs: Knobs) {
     })
     .unwrap();
 
-    field_runs.recv().unwrap();
-    assert!(session.send(LEAVE).is_ok());
+    let board: SaveStateBoard = field_runs.recv().unwrap();
+    ask_to_leave(&session, Read::default());
     asked.send(()).unwrap();
     assert_eq!(answer(&events), SessionEvent::Stays);
     let copies: Vec<_> = std::fs::read_dir(recovered)
@@ -348,7 +405,7 @@ fn leave_during_a_pak_write(knobs: Knobs) {
         std::thread::yield_now();
     }
 
-    assert!(session.send(LEAVE).is_ok());
+    ask_to_leave(&session, Read::all_of(&board));
     assert_eq!(answer(&events), SessionEvent::Exited, "asked again");
     assert!(session.join().is_ok());
     println!("STAYED, THEN LEFT");
@@ -356,37 +413,11 @@ fn leave_during_a_pak_write(knobs: Knobs) {
 
 /// The window asks a game that has played a few fields to end, and asks again
 /// if it does not.
-fn leave(knobs: Knobs) {
-    let (event, events) = channel();
-    let event = std::sync::Mutex::new(event);
-    let waker = move |said| {
-        let _ = event.lock().unwrap().send(said);
-    };
-    let (played, has_played) = channel();
-    let session = EmuSession::spawn(Arc::new(waker), move |endpoint| {
-        let (shell, _abi) = boot(&knobs);
-        // It saves right after it has switched the picture on.
-        let mut waiting = Some(played);
-        let before = move |_| {
-            if fn64_abi::device_trace_summary().vi_interrupts >= 3 {
-                if let Some(played) = waiting.take() {
-                    played.send(()).unwrap();
-                }
-            }
-        };
-        let mut game = Observed {
-            shell,
-            pumps: 0,
-            before,
-        };
-        run_paced(&mut game, &endpoint);
-        ExitReport { exit_code: None }
-    })
-    .unwrap();
-    has_played.recv().unwrap();
+fn leave(knobs: Knobs, no_disk_for: Option<SaveType>) {
+    let (session, events, board) = saved_game(knobs, no_disk_for);
     let mut answers = 0;
     loop {
-        assert!(session.send(LEAVE).is_ok());
+        ask_to_leave(&session, Read::all_of(&board));
         answers += 1;
         if answer(&events) == SessionEvent::Exited {
             break;
@@ -396,10 +427,65 @@ fn leave(knobs: Knobs) {
     println!("LEFT AFTER {answers}");
 }
 
+/// Nothing ever shows what the game answers.
+fn leave_unseen(knobs: Knobs) {
+    let (session, events, _) = saved_game(knobs, None);
+    for ask in 1..=3 {
+        ask_to_leave(&session, Read::default());
+        assert_eq!(answer(&events), SessionEvent::Stays, "ask {ask}");
+    }
+    println!("STAYED UNSEEN");
+}
+
+/// A game that has played a few fields, and what it says.
+fn saved_game(
+    knobs: Knobs,
+    no_disk_for: Option<SaveType>,
+) -> (EmuSession, Receiver<SessionEvent>, SaveStateBoard) {
+    let (event, events) = channel();
+    let event = std::sync::Mutex::new(event);
+    let waker = move |said| {
+        let _ = event.lock().unwrap().send(said);
+    };
+    let (played, has_played) = channel();
+    let session = EmuSession::spawn(Arc::new(waker), move |endpoint| {
+        let (shell, _abi) = boot(&knobs);
+        if let Some(chip) = no_disk_for {
+            let disk = NoDisk(InMemorySaveStorage::for_device(chip), false);
+            crate::title::install_save_for_chip(shell.save_chip, Some(Box::new(disk)));
+        }
+        // It saves right after it has switched the picture on.
+        let mut waiting = Some((played, shell.save_state_board.clone()));
+        let before = move |_| {
+            if fn64_abi::device_trace_summary().vi_interrupts >= 3 {
+                if let Some((played, board)) = waiting.take() {
+                    played.send(board).unwrap();
+                }
+            }
+        };
+        let mut game = Observed {
+            shell,
+            pumps: 0,
+            before,
+            disk_fails: no_disk_for.is_some(),
+        };
+        run_paced(&mut game, &endpoint);
+        ExitReport { exit_code: None }
+    })
+    .unwrap();
+    let board = has_played.recv().unwrap();
+    (session, events, board)
+}
+
 /// Plays until this start counts as a good one, which is after three fields.
 fn early_play(knobs: &Knobs) {
     let game = knobs.profile_dir.as_ref().unwrap().join("build");
     std::fs::create_dir_all(&game).unwrap();
+    // Of this build, and of one that has replaced it since.
+    let [own, newer] = ["crashed-build", "crashed-newer"].map(|name| game.join(name));
+    for crash in [&own, &newer] {
+        std::fs::write(crash, "").unwrap();
+    }
     let marker = game.join(format!("starting-build-{}", std::process::id()));
     std::fs::write(&marker, "").unwrap();
     assert!(native_start::begin(&game));
@@ -417,6 +503,8 @@ fn early_play(knobs: &Knobs) {
             assert!(Instant::now() < deadline, "the game does not play");
             shell.pump(&endpoint);
         }
+        assert!(!own.exists(), "the crash before a good start");
+        assert!(newer.exists(), "another build's crash");
         println!("GOOD START AFTER {}", fields());
         std::process::exit(0);
     });
@@ -438,32 +526,51 @@ fn a_restart_asked_for_during_a_pak_write_that_fails_waits_for_the_player() {
     assert!(said.contains("STAYED, THEN LEFT"), "{output:?}");
 }
 
+fn saving(chip: &'static str) -> Game {
+    Game {
+        saves: Some(chip),
+        ..GAME
+    }
+}
+
+#[test]
+fn a_game_whose_warning_was_never_on_screen_goes_on() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("sram"));
+    let file = game.save_file(&dir);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "of another device").unwrap();
+    let output = game.play_in(&dir, "leave, no window");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("STAYED UNSEEN"), "{output:?}");
+}
+
 #[test]
 fn leaving_takes_a_second_ask_only_if_it_loses_the_cartridge_save() {
-    let saving = Game {
-        saves: true,
-        ..GAME
-    };
+    let [sram, flash] = ["sram", "flash"].map(saving);
     for (what, game, usable, asks) in [
-        ("saved to its file", saving, true, 1),
-        ("saved in memory", saving, false, 2),
-        ("in memory, nothing saved", GAME, false, 1),
+        ("saved to its file", sram, Some(true), 1),
+        ("saved in memory", sram, Some(false), 2),
+        ("in memory, nothing saved", GAME, Some(false), 1),
+        ("its flash page saved to a file", flash, Some(true), 1),
+        ("its flash page in memory", flash, Some(false), 2),
+        ("its flash page on a full disk", flash, None, 2),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let file = game.save_file(&dir);
-        if !usable {
+        if usable == Some(false) {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "of another device").unwrap();
         }
-        let output = game.play_in(&dir, "leave");
+        let scene = usable.map_or("leave, no disk", |_| "leave");
+        let output = game.play_in(&dir, scene);
         let said = String::from_utf8_lossy(&output.stdout);
         let left = format!("LEFT AFTER {asks}\n");
         assert!(said.contains(&left), "{what}: {output:?}");
-        let held = std::fs::read(&file).unwrap();
-        if usable {
-            assert_eq!(held[..16], RED.to_be_bytes().repeat(8), "{what}");
-        } else {
-            assert_eq!(held, b"of another device", "{what}");
+        let held = std::fs::read(&file).ok();
+        match usable {
+            Some(true) => assert_eq!(held.unwrap()[..4], RED.to_be_bytes().repeat(2), "{what}"),
+            Some(false) => assert_eq!(held.unwrap(), b"of another device", "{what}"),
+            None => assert_eq!(held, None, "{what}"),
         }
     }
 }
@@ -488,7 +595,7 @@ fn a_trial_sees_whether_the_picture_has_more_than_one_colour() {
         let game = Game {
             colour,
             spot,
-            saves: false,
+            saves: None,
         };
         let seen = Progress {
             fields: 20,

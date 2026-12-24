@@ -400,7 +400,7 @@ fn stop_reason(command: &EmuCommand) -> Option<End> {
         EmuCommand::Video(_) => return None,
         EmuCommand::Presented(r) if r.overlay_open_before || r.overlay_open_after => End::Settings,
         // No recorded game holds a player back: its save is in memory by choice.
-        EmuCommand::Leave { path } | EmuCommand::Shutdown { path, .. }
+        EmuCommand::Leave { path, .. } | EmuCommand::Shutdown { path, .. }
             if matches!(*path, "dropped-rom" | "restart-engine" | "user-restart-now") =>
         {
             End::Restart
@@ -771,7 +771,10 @@ mod tests {
             assert_eq!(stop_reason(&cmd), Some(end));
             assert!(end.warning().unwrap().starts_with("Recording stopped."));
         }
-        let leave = |path| Leave { path };
+        let leave = |path| Leave {
+            path,
+            read: Default::default(),
+        };
         for path in ["dropped-rom", "restart-engine", "user-restart-now"] {
             assert_eq!(stop_reason(&leave(path)), Some(End::Restart));
         }

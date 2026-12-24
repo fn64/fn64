@@ -86,6 +86,9 @@ pub(super) struct WindowApp {
     exit_code: Option<i32>,
     shutdown_sent: bool,
     restart: Restart,
+    on_screen: crate::leave::OnScreen,
+    /// The game did not end, and the window has yet to show why.
+    owes_a_warning: bool,
     #[cfg(not(fn64_game_linked))]
     native: Option<NativeBuild>,
     #[cfg(target_os = "macos")]
@@ -137,15 +140,18 @@ impl NativeBuild {
         match (mode, self.running) {
             (EngineMode::InstantPlay, true) => Restart,
             (EngineMode::LocalNativeAot, false) => {
+                let phase = self.builds.phase(&self.rom);
+                // It may have crashed in another window since it was offered.
+                if phase.as_ref().is_some_and(Phase::is_ready) {
+                    return match self.builds.recheck(&self.rom) {
+                        Ok(()) => Restart,
+                        Err(why) => Note(format!("Cannot restart in Native: {why}.")),
+                    };
+                }
                 if let Some(reason) = self.builds.unavailable() {
                     return Note(format!("Cannot compile natively: {reason}."));
                 }
-                match self.builds.phase(&self.rom) {
-                    // It may have crashed in another window since it was offered.
-                    Some(phase) if phase.is_ready() => match self.builds.recheck(&self.rom) {
-                        Ok(()) => Restart,
-                        Err(why) => Note(format!("Cannot restart in Native: {why}.")),
-                    },
+                match phase {
                     Some(Phase::Untried | Phase::TrialQueued) => {
                         Build("The native version is built. fn64 tests it when you stop playing.")
                     }
@@ -255,6 +261,8 @@ impl WindowApp {
             exit_code: None,
             shutdown_sent: false,
             restart: Restart::new(ready.netplay_active),
+            on_screen: Default::default(),
+            owes_a_warning: false,
             #[cfg(not(fn64_game_linked))]
             native: None,
             #[cfg(target_os = "macos")]
@@ -372,11 +380,16 @@ impl WindowApp {
         event_loop.exit();
     }
 
+    fn leave(&self, path: &'static str) {
+        let read = self.on_screen.read(Instant::now());
+        self.send(EmuCommand::Leave { path, read });
+    }
+
     /// The player closes the game. `fn64-emu` decides whether that loses
     /// anything they have not read about: see `Shell::may_leave`.
     fn close(&mut self, path: &'static str) {
         if self.restart.close(path) {
-            self.send(EmuCommand::Leave { path });
+            self.leave(path);
         }
     }
 
@@ -457,7 +470,7 @@ impl WindowApp {
     /// Save and close this game, then start `next_rom` or the same one.
     fn restart(&mut self, why: &'static str, next_rom: Option<std::path::PathBuf>) {
         match self.restart.request(why, next_rom) {
-            Ok(true) => self.send(EmuCommand::Leave { path: why }),
+            Ok(true) => self.leave(why),
             Ok(false) => {}
             Err(refusal) => {
                 self.couch_note(refusal);
@@ -705,6 +718,9 @@ impl WindowApp {
             self.staged_heartbeat_due = false;
         }
         let Some(seq) = self.staged_seq else {
+            if !self.save_states.snapshot().warnings.is_empty() {
+                self.present_warnings(event_loop);
+            }
             return;
         };
         let overlay_open_before = self.overlay.open;
@@ -816,6 +832,9 @@ impl WindowApp {
             Ok(_) => PresentResult::Skipped,
             Err(_) => PresentResult::Failed,
         };
+        if matches!(result, PresentResult::Submitted { .. }) {
+            self.note_warnings_on_screen(ended);
+        }
         let overlay_active_after = self.overlay.active(&self.video);
         let game_surface = !overlay_open_before && !overlay_active_after;
         let stage_sha256 = if self.staged_heartbeat_due
@@ -855,6 +874,61 @@ impl WindowApp {
         if let Err(error) = render_result {
             self.fail_presentation(event_loop, "game-presentation-failed", error);
         }
+    }
+
+    /// Show the drawer's warnings before the game has a picture. `fn64-emu`
+    /// hears nothing of it: no field is in it.
+    fn present_warnings(&mut self, event_loop: &ActiveEventLoop) {
+        if self.surface_occluded {
+            return;
+        }
+        self.run_dock();
+        let (Some(window), Some(presenter), Some(frame)) =
+            (&self.window, &mut self.presenter, &mut self.frame_presenter)
+        else {
+            return;
+        };
+        let size = window.inner_size();
+        let size = (size.width.max(1), size.height.max(1));
+        match frame.render(presenter, size, &self.video) {
+            Ok(outcome) if outcome.submitted() => self.note_warnings_on_screen(Instant::now()),
+            Ok(_) => {}
+            Err(error) => self.fail_presentation(event_loop, "warning-presentation-failed", error),
+        }
+    }
+
+    fn note_warnings_on_screen(&mut self, now: Instant) {
+        if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+            self.on_screen.show(dock.warnings(), now);
+            self.owes_a_warning = false;
+        }
+    }
+
+    /// The game goes on because leaving would lose something. Put the window
+    /// where the player reads what: the settings would cover it.
+    fn show_why_the_game_stays(&mut self) {
+        println!("[fn64-shell] the game goes on: leaving would lose unsaved progress");
+        self.restart.stays();
+        let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
+        self.owes_a_warning = dock.is_some();
+        if !self.owes_a_warning {
+            // The log is all there is in a window without the drawer.
+            let warnings = self.save_states.snapshot().warnings;
+            for text in warnings.values() {
+                println!("[fn64-shell] {text}");
+            }
+            self.on_screen.show(&warnings, Instant::now());
+        }
+        if self.overlay.open {
+            self.overlay.close();
+            self.gamepads.suppress_p1_until_nav_release();
+        }
+        if let Some(window) = self.window.as_ref().filter(|_| self.surface_occluded) {
+            window.set_minimized(false);
+            window.focus_window();
+        }
+        self.invalidate_present_cache();
+        self.request_redraw_if_visible();
     }
 
     /// Run the Couch Drawer for this presentation and act on what it reports.
@@ -1620,6 +1694,10 @@ impl WindowApp {
                 return;
             }
         }
+        if self.owes_a_warning {
+            // A presentation can be skipped, and a waiting game asks for none.
+            self.request_redraw_if_visible();
+        }
         let now = Instant::now();
         let mut next_wake = now + GAMEPAD_POLL;
         // Drive timer-based host display ticks only when a throttled fresh
@@ -1685,11 +1763,7 @@ impl WindowApp {
                     }
                 }
             }
-            SessionEvent::Stays => {
-                println!("[fn64-shell] the game goes on: leaving would lose unsaved progress");
-                self.restart.stays();
-                self.request_redraw_if_visible();
-            }
+            SessionEvent::Stays => self.show_why_the_game_stays(),
             SessionEvent::Exited => {
                 // The player left, or fn64-emu ended on its own (bounded run,
                 // frame trip, failure); its teardown already ran. Join after
@@ -1819,6 +1893,15 @@ mod tests {
                 Phase::Ready
             });
         }
+
+        // Its compiler is gone, and it can still start.
+        native.builds = bench.without_a_compiler();
+        native.builds.shelve(shelved(&rom));
+        until("scan", || native.builds.phase(&rom).is_some());
+        assert_eq!(
+            native.choose(EngineMode::LocalNativeAot),
+            EngineChoice::Restart
+        );
 
         // Another window's launch of it has crashed for the second time.
         bench.rule_out(&rom);

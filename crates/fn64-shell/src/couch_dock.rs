@@ -15,6 +15,7 @@ use fn64_ui::couch::{
 };
 use fn64_ui::PreparedOverlayPaint;
 
+use crate::leave::Warnings;
 use crate::room_ui::{room_command, RoomScreen};
 use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
 use crate::save_states::{age, BoardAvailability, BoardSnapshot, Notice, SaveStateBoard};
@@ -87,6 +88,8 @@ pub struct CouchDock {
     frames_since: Instant,
     fps: Option<f32>,
     toasts: Toasts,
+    /// What the prepared frame says. Nothing while suspended.
+    warnings: Warnings,
     preview: PreviewSampler,
 }
 
@@ -105,6 +108,7 @@ impl CouchDock {
             frames_since: Instant::now(),
             fps: None,
             toasts: Toasts::default(),
+            warnings: Warnings::new(),
             preview: PreviewSampler::default(),
         }
     }
@@ -158,6 +162,9 @@ impl CouchDock {
     /// Hide the drawer and give the game the whole window (settings overlay).
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
+        if suspended {
+            self.warnings.clear();
+        }
     }
 
     pub fn visible(&self) -> bool {
@@ -210,6 +217,11 @@ impl CouchDock {
             self.notes.remove(0);
         }
         self.notes.push(text.to_owned());
+    }
+
+    /// The warnings the player sees once the prepared frame is on screen.
+    pub fn warnings(&self) -> &Warnings {
+        &self.warnings
     }
 
     /// Count one freshly presented guest frame.
@@ -350,6 +362,7 @@ impl CouchDock {
                 _ => {}
             }
         }
+        self.warnings = board.warnings;
         self.prepared =
             Some(
                 self.ui
@@ -469,6 +482,16 @@ mod tests {
             let expected = expected.map(|(text, failed)| (text.to_owned(), failed));
             assert_eq!(shown, expected, "at {millis} ms");
         }
+    }
+
+    #[test]
+    fn a_warning_behind_the_settings_is_not_on_screen() {
+        let mut dock = CouchDock::new(None);
+        dock.warnings.insert(Warning::PakRescued, "a copy".into());
+        dock.set_suspended(false);
+        assert_eq!(dock.warnings().len(), 1);
+        dock.set_suspended(true);
+        assert!(dock.warnings().is_empty());
     }
 
     #[test]

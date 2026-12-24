@@ -216,6 +216,11 @@ impl Cache {
         self.dir(sha).join("scratch")
     }
 
+    /// Whether this engine could have stored a build here.
+    fn has_any(&self) -> bool {
+        !self.revision.is_empty() && exists(&self.root).unwrap_or(false)
+    }
+
     fn identity(&self) -> Identity {
         Identity {
             timing_revision: fn64_boot_harness::field_replay::TIMING_REVISION.to_owned(),
@@ -331,7 +336,7 @@ impl Cache {
             return Ok(false);
         }
         remove_if_there(&self.trial_file(sha))?;
-        native_start::forget(&self.dir(sha))?;
+        native_start::forget(&self.dir(sha), None)?;
         remove_if_there(&self.failure(sha))?;
         Ok(true)
     }
@@ -467,7 +472,7 @@ impl Cache {
         std::fs::rename(built, self.executable(sha))?;
         std::fs::rename(built.with_extension("json"), self.receipt(sha))?;
         let failure = remove_if_there(&self.failure(sha));
-        if let Err(error) = failure.and(native_start::forget(&self.dir(sha))) {
+        if let Err(error) = failure.and(native_start::forget(&self.dir(sha), None)) {
             eprintln!("[fn64-shell] cannot forget an earlier build's failure: {error}");
         }
         Ok(())
@@ -499,7 +504,7 @@ impl Cache {
             }
             Next::Never => {
                 self.record_failure(sha, native_start::CRASHED_TWICE)?;
-                native_start::forget(&self.dir(sha))?;
+                native_start::forget(&self.dir(sha), None)?;
                 return Ok(None);
             }
         };
@@ -508,6 +513,50 @@ impl Cache {
             marker,
             _lock: lock,
         }))
+    }
+
+    /// Where `sha` stands, and why a launch now would not be the native game,
+    /// if so. Changes nothing.
+    ///
+    /// The interleaving closed here: a launch in another window records the
+    /// second crash and forgets the markers. Without the publish lock, this
+    /// could read the standing before that and the markers after it, and find
+    /// nothing wrong at either time.
+    fn before_restart(&self, sha: &str) -> std::io::Result<(Standing, Option<String>)> {
+        let gone = || {
+            (
+                Standing::Missing,
+                Some("it is not there any more".to_owned()),
+            )
+        };
+        if self.read_receipt(sha).is_none() {
+            return Ok(gone());
+        }
+        let lock = self.lock_file(sha, PUBLISH_LOCK)?;
+        lock.lock()?;
+        let standing = self.standing(sha);
+        let refusal = match &standing {
+            Standing::Current | Standing::Declined => {
+                let Some(build) = self.read_receipt(sha) else {
+                    return Ok(gone());
+                };
+                native_start::refusal(&self.dir(sha), &build.executable_sha256)?
+            }
+            Standing::Failed(reason) => {
+                let reason = reason.clone();
+                return Ok((standing, Some(reason)));
+            }
+            Standing::Untried => Some("it was built again and has to be tested first"),
+            Standing::Missing | Standing::Stale => Some("it is not there any more"),
+        };
+        // The next launch records this. Until then no window should offer it.
+        let standing = match refusal {
+            Some(native_start::CRASHED_TWICE) => {
+                Standing::Failed(native_start::CRASHED_TWICE.to_owned())
+            }
+            _ => standing,
+        };
+        Ok((standing, refusal.map(str::to_owned)))
     }
 
     /// [`Self::start`] for a ROM file.
@@ -1235,25 +1284,8 @@ impl Shared {
 
     /// See [`AotManager::recheck`].
     fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
-        let sha = rom_sha256(rom)?;
-        let mut standing = self.cache.standing(&sha);
-        let refusal = match &standing {
-            Standing::Current | Standing::Declined => self
-                .cache
-                .read_receipt(&sha)
-                .map(|build| native_start::refusal(&self.cache.dir(&sha), &build.executable_sha256))
-                .transpose()
-                .map_err(io("cannot read its earlier starts"))?
-                .flatten()
-                .map(str::to_owned),
-            Standing::Failed(reason) => Some(reason.clone()),
-            Standing::Untried => Some("it was built again and has to be tested first".to_owned()),
-            Standing::Missing | Standing::Stale => Some("it is not there any more".to_owned()),
-        };
-        // The next launch records this. Until then no window should offer it.
-        if refusal.as_deref() == Some(native_start::CRASHED_TWICE) {
-            standing = Standing::Failed(native_start::CRASHED_TWICE.to_owned());
-        }
+        let looked = self.cache.before_restart(&rom_sha256(rom)?);
+        let (standing, refusal) = looked.map_err(io("cannot read its earlier starts"))?;
         let mut state = self.state();
         if state.phases.get(rom).is_some_and(Phase::is_ready) {
             state.phases.insert(rom.to_path_buf(), (&standing).into());
@@ -1299,15 +1331,15 @@ impl Shared {
         self.wait_for_stops(rom)?;
         let lock = self.lock(rom, sha, BUILD_LOCK)?;
         // A copy of this ROM, or another fn64, may have built it meanwhile.
-        let automatic = {
+        let asked = {
             let mut state = self.state();
             let running = self.uninterrupted(&mut state, rom)?;
             running.lock = Some(lock);
-            running.build.job.reason.is_automatic()
+            running.build.job.reason == Reason::Requested
         };
         let mut standing = self.cache.standing(sha);
         if let Standing::Failed(reason) = &standing {
-            if automatic {
+            if !asked {
                 return Err(Stop::Failed(reason.clone()));
             }
             // The player asks for another chance. A build that is there needs
@@ -1954,9 +1986,12 @@ impl AotManager {
     }
 
     /// Learn, off this thread, where the games on the shelf stand, and build
-    /// those the policy picks.
+    /// those the policy picks. Without a compiler, only the builds that can
+    /// start get a phase.
     pub fn shelve(&self, shelf: Vec<Shelved>) {
-        if self.unavailable().is_some() {
+        let compiles = self.unavailable().is_none();
+        // A build outlives its compiler, and the player can still switch it.
+        if !compiles && !self.shared.cache.has_any() {
             return;
         }
         let mut unknown = Vec::new();
@@ -1964,13 +1999,20 @@ impl AotManager {
         let mut playing = false;
         self.update(|state| {
             for game in &shelf {
-                if !state.phases.contains_key(&game.path) {
+                let known = if compiles {
+                    state.phases.contains_key(&game.path)
+                } else {
+                    state.standings.contains_key(&game.path)
+                };
+                if !known {
                     unknown.push(game.path.clone());
                 }
             }
-            state.shelf = shelf;
             playing = state.play != Play::Nothing;
-            sweep = !playing && !std::mem::replace(&mut state.swept, true);
+            if compiles {
+                state.shelf = shelf;
+                sweep = !playing && !std::mem::replace(&mut state.swept, true);
+            }
             state.scans += 1;
         });
         let shared = Arc::clone(&self.shared);
@@ -1992,11 +2034,14 @@ impl AotManager {
                     Err(reason) => Standing::Failed(reason),
                 };
                 let mut state = shared.state();
-                // Requested meanwhile: the build's phase is newer.
-                state
-                    .phases
-                    .entry(rom.clone())
-                    .or_insert_with(|| (&standing).into());
+                // Without a compiler there is nothing to say about the others.
+                if compiles || matches!(standing, Standing::Current | Standing::Declined) {
+                    // Requested meanwhile: the build's phase is newer.
+                    state
+                        .phases
+                        .entry(rom.clone())
+                        .or_insert_with(|| (&standing).into());
+                }
                 state.standings.entry(rom).or_insert(standing);
                 shared.advance(&mut state);
                 drop(state);
@@ -2013,6 +2058,16 @@ impl AotManager {
     /// Build and try ROMs the player asked for, before any others. A failed ROM
     /// is retried.
     pub fn request(&self, roms: impl IntoIterator<Item = PathBuf>) {
+        self.enqueue(roms, Reason::Requested);
+    }
+
+    /// Go on with what the player asked an earlier process for. A ROM that has
+    /// failed since stays so until they ask again.
+    pub fn resume(&self, roms: impl IntoIterator<Item = PathBuf>) {
+        self.enqueue(roms, Reason::Resumed);
+    }
+
+    fn enqueue(&self, roms: impl IntoIterator<Item = PathBuf>, reason: Reason) {
         if self.unavailable().is_some() {
             return;
         }
@@ -2033,15 +2088,18 @@ impl AotManager {
                     None => state.waiting.iter_mut().find(|job| job.key == rom),
                 };
                 match known {
-                    Some(job) if job.reason == Reason::Requested => {}
                     // It now goes first and outlives the automatic setting.
-                    Some(job) => (job.reason, job.order) = (Reason::Requested, order),
+                    Some(job) if job.reason.is_automatic() => {
+                        (job.reason, job.order) = (reason, order);
+                    }
+                    Some(job) if reason == Reason::Requested => job.reason = reason,
+                    Some(_) => {}
                     None => {
                         state.phases.insert(rom.clone(), Phase::waiting_for(work));
                         state.waiting.push(Job {
                             key: rom,
                             work,
-                            reason: Reason::Requested,
+                            reason,
                             order,
                         });
                     }
@@ -2114,7 +2172,7 @@ impl AotManager {
                 leash.kill();
             }
         }
-        unfinished.retain(|job| job.reason == Reason::Requested);
+        unfinished.retain(|job| !job.reason.is_automatic());
         unfinished.sort_by_key(|job| job.order);
         self.shared.changed.notify_all();
         // Let builds remove their staging folders before the caller execs.
@@ -2210,6 +2268,17 @@ pub(crate) mod tests {
         /// As the process of a running game hosts it.
         fn beside_a_game(&self, beside_game: BesideGame) -> AotManager {
             manager_in(self.dir.path(), REVISION, beside_game, Play::Solo)
+        }
+
+        pub(crate) fn without_a_compiler(&self) -> AotManager {
+            AotManager::with_engine(
+                self.cache(REVISION),
+                Err("it was removed".to_owned()),
+                self.profile(),
+                BesideGame::Hold,
+                Play::Nothing,
+                || {},
+            )
         }
 
         pub(crate) fn without_a_game(&self) -> AotManager {
@@ -4306,6 +4375,98 @@ pub(crate) mod tests {
             0,
             "the player's request builds nothing"
         );
+    }
+
+    #[test]
+    fn unfinished_work_from_last_time_is_not_another_chance() {
+        let bench = Bench::new("echo x >> $B/runs");
+        let rom = bench.rom("a.z64", 1);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        let build = cache.read_receipt(&sha).unwrap().executable_sha256;
+        let waiting = bench.beside_a_game(BesideGame::Hold);
+        waiting.resume([rom.clone()]);
+        assert_eq!(waiting.shutdown(), [rom.clone()], "and not lost either");
+
+        let mut record = cache.trials(&sha, &build);
+        record.attempts = aot_trial::ATTEMPTS;
+        let failed_since = || cache.record_trial(&sha, &record).unwrap();
+        failed_since();
+        let manager = bench.manager();
+        let over = |manager: &AotManager| {
+            matches!(manager.phase(&rom), Some(Phase::Failed(_) | Phase::Ready))
+        };
+        let paths = ProfilePaths::resolve(Some(bench.dir.path()));
+        crate::rom_shelf::save_unfinished_builds(&paths, &[rom.clone()]).unwrap();
+        crate::rom_drop::resume_unfinished_builds(&manager, &paths);
+        until("over", || over(&manager));
+        let phase = manager.phase(&rom);
+        assert!(matches!(phase, Some(Phase::Failed(_))), "{phase:?}");
+        assert_eq!(cache.trials(&sha, &build).attempts, aot_trial::ATTEMPTS);
+        manager.request([rom.clone()]);
+        until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+
+        // Asked for while it waits to go on.
+        failed_since();
+        let manager = bench.manager();
+        manager.set_play(Play::Match);
+        manager.resume([rom.clone()]);
+        manager.request([rom.clone()]);
+        manager.set_play(Play::Nothing);
+        until("over", || over(&manager));
+        assert_eq!(manager.phase(&rom), Some(Phase::Ready));
+        assert_eq!(bench.count("runs"), 0);
+    }
+
+    #[test]
+    fn a_stored_build_is_offered_without_a_compiler() {
+        let bench = Bench::new("");
+        let [there, declined, none] =
+            [("a", 1), ("b", 2), ("c", 3)].map(|(name, fill)| bench.rom(name, fill));
+        for rom in [&there, &declined] {
+            bench.untried(rom);
+            assert_eq!(try_once(&bench, rom), Phase::Ready);
+        }
+        let sha = rom_sha256(&declined).unwrap();
+        bench.cache(REVISION).decline(&sha, true).unwrap();
+        let window = bench.without_a_compiler();
+        let games = [&there, &declined, &none].map(|rom| (rom, Source::Played));
+        window.shelve(shelf(&games));
+        until("looked at", || window.shared.state().scans == 0);
+        assert_eq!(window.phase(&there), Some(Phase::Ready));
+        assert_eq!(window.phase(&declined), Some(Phase::Declined));
+        assert_eq!(window.phase(&none), None, "it cannot be built");
+        window.prefer(&there, EngineMode::InstantPlay).unwrap();
+        window
+            .prefer(&declined, EngineMode::LocalNativeAot)
+            .unwrap();
+        assert_eq!(window.phase(&there), Some(Phase::Declined));
+        window.recheck(&declined).unwrap();
+    }
+
+    /// Interleaving: another window's launch holds the publish lock, records
+    /// the second crash and forgets the markers. A look in between finds the
+    /// build in order and no crash.
+    #[test]
+    fn looking_again_waits_for_a_launch_that_is_deciding() {
+        let bench = Bench::new("");
+        let rom = bench.rom("a", 1);
+        let sha = bench.untried(&rom);
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        let cache = bench.cache(REVISION);
+        let window = bench.manager();
+        let deciding = cache.lock_file(&sha, PUBLISH_LOCK).unwrap();
+        deciding.lock().unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| answer.send(window.recheck(&rom)).unwrap());
+            let early = answered.recv_timeout(Duration::from_millis(300));
+            bench.rule_out(&rom);
+            drop(deciding);
+            assert!(early.is_err(), "it did not wait: {early:?}");
+            let refusal = answered.recv().unwrap().unwrap_err();
+            assert!(refusal.contains("ruled out"), "{refusal}");
+        });
     }
 
     #[test]

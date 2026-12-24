@@ -1069,8 +1069,9 @@ or a damaged file is a miss. A finished game is replaced under a lock that a
 launch holds from checking it until it has become it. The launch also leaves a
 marker of its own, named after the build it starts and held by a file lock that
 passes to the game (`native_start.rs`). Playing 3,600 fields removes it, a
-minute at 60 Hz, and so does any exit without a panic, headless modes and
-rejected options included, and Ctrl-C, SIGTERM or SIGHUP. A minute is six times
+minute at 60 Hz, and clears the earlier crashes of the same build. Any exit
+without a panic removes it too, headless modes and rejected options included, and
+so do Ctrl-C, SIGTERM and SIGHUP. A minute is six times
 the trial below and covers what a player does first: leave the title screen,
 load a save, open the drawer. A longer count would take more forced quits for
 crashes. A marker nobody holds is a start that crashed, or hung until it was
@@ -1151,8 +1152,8 @@ write, lasts only until the process that saw it ends.
 - **One switch.** `[native] automatic`, shown on the shelf and in the drawer's
   Export tab, is on by default. Off kills and forgets every automatic build in
   every window. The saved file is the only truth: if it cannot be written, the
-  player is told and nothing changes. Without an engine nothing is shown or
-  built.
+  player is told and nothing changes. Without an engine nothing is built, and
+  only builds that can start are shown, so the player can still switch them.
 - **Disk.** No build starts with less than 5 GB free. A shard averages 6 MB (820
   of them in a development cache, 4.7 GB) and the largest games have around 100,
   so a build with its final link may take 1 GB; up to four run at once, which
@@ -1191,7 +1192,9 @@ first 600 fields, the first picture that is not one flat colour came by field
   fn64 process tries again. The attempt is counted before it runs, so one that
   takes the computer down counts. The third undecided one refuses the build, and
   so do three that nobody saw the end of. An attempt that fn64 itself interrupts
-  does not count. Compile Native after a refusal gives the build that is there new attempts, without building it again.
+  does not count. Compile Native after a refusal gives the build that is there
+  new attempts, without building it again. Going on with a request from before
+  fn64 last ended does not: only a click does.
 - **When.** Only while no window of the profile runs a game or a match, even if
   the player asked for the build. A game that starts ends the trial, which then
   waits. While a game runs the drawer says that the test comes after it.
@@ -1207,9 +1210,10 @@ first 600 fields, the first picture that is not one flat colour came by field
 dynamic engine and writes the executable's digest to `declined`. The shelf has
 the same choice for a game that leaves no time to open its drawer. Several
 windows share the builds, so one looks again where a build stands when its drawer
-opens and once more before it closes the game to restart into it. A build that
-is ruled out by then, replaced, gone or due to be skipped once after a crash
-leaves the game running and says why. As long as the
+opens and once more before it closes the game to restart into it. It does so
+under the lock that launches and new builds take, so it never sees half of what
+they change. A build that is ruled out by then, replaced, gone or due to be
+skipped once after a crash leaves the game running and says why. As long as the
 two agree every launch of that game is dynamic; Restart in Native removes the
 file, and another build ends the choice. Both restarts are refused in a match
 by the check that also guards a dropped ROM (`game/restart.rs`), before anything

@@ -191,24 +191,32 @@ the changes again, the warning goes and one message says so.
 Closing the window, a restart and a dropped ROM are decided by the emulation
 thread between two fields. It stores the pak and the cartridge save once more,
 and the game ends only if that worked or the player has read that it did not. So
-a write that fails in the very last field is not missed. A cartridge save that
-has no file keeps the player once in the same way, as soon as the game has
-stored something in it; there is no copy of it. A restart that has to wait does
-not happen later by itself.
+a write that fails in the very last field is not missed, nor a FlashRAM page the
+game wrote and never looked at again. A cartridge save that has no file keeps
+the player in the same way, as soon as the game has stored something in it;
+there is no copy of it. A restart that has to wait does not happen later by
+itself.
+
+"Has read" means that exactly this message was on screen for a second when the
+player asked (`leave.rs`). So a double click is one request, and one made before
+the message could be drawn does not count. If something else is at stake by then,
+for example because no copy of the pak can be made any more, the player is asked
+again. To show the message, the window closes the settings, opens if it was
+minimized, and draws the drawer over black if the game has no picture yet.
 
 If the pak still cannot be saved when the player closes the window, fn64 writes
 it, with the unsaved changes, to
 `<sha256>.p1.unsaved-<unix-seconds>.mpk` in `<profile>/recovered`, or else in
 `fn64-recovered` in the system's folder for temporary files. The window stays
-open once and says where the copy is; closing it again always quits. The copy is
+open and says where the copy is; closing it after that quits. The copy is
 brought up to date as the session ends. If the copy is no longer at that path, or
 something other than a plain save file is there, fn64 leaves that alone and makes
 another copy. To use the copy, quit fn64 and copy it over the pak file.
 
 Known gaps in telling the player, all tracked in #1112: quitting from the macOS
 menu makes the same copy but can only name it in the log; the message is part of
-the drawer, so it is not on screen before the game's first picture, may be behind
-the settings, and is missing in a window without the drawer; and a copy made as
+the drawer, so it may be behind the settings until the player leaves, and in a
+window without the drawer it is only in the log; and a copy made as
 the session ends can be at another path than the one that was shown, which only
 the log says.
 

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fn64_boot_harness::CartridgeSaveChip;
 
+use crate::leave::Read;
 use crate::save_states::{SaveStateBoard, Warning};
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub use crate::controller_pak::ControllerPakFile;
@@ -176,7 +177,6 @@ impl fn64_runtime::SaveStorage for VolatileSave {
 pub struct CartridgeWatch {
     /// Whether a [`VolatileSave`] holds anything.
     volatile: Option<Rc<Cell<bool>>>,
-    told: bool,
 }
 
 impl CartridgeWatch {
@@ -189,9 +189,21 @@ impl CartridgeWatch {
         );
     }
 
+    /// The game has written something that its storage does not hold yet.
+    pub fn note_write(&mut self) {
+        if let Some(used) = &self.volatile {
+            used.set(true);
+        }
+    }
+
     /// `flush` is what storing the save just came to. Returns whether the game
-    /// may end: not before the player could read that it is not stored.
-    pub fn before_quit(&mut self, flush: io::Result<()>, board: &SaveStateBoard) -> bool {
+    /// may end: not before the player has `read` that it is not stored.
+    pub fn before_quit(
+        &mut self,
+        flush: io::Result<()>,
+        board: &SaveStateBoard,
+        read: &Read,
+    ) -> bool {
         let text = match (flush, &self.volatile) {
             (Err(error), _) => {
                 eprintln!("[fn64-shell] ERROR: cartridge save flush failed: {error}");
@@ -205,14 +217,11 @@ impl CartridgeWatch {
             }
             (Ok(()), Some(_)) => return true,
             (Ok(()), None) => {
-                if std::mem::take(&mut self.told) {
-                    board.clear_warning(Warning::CartridgeNotSaving);
-                }
+                board.clear_warning(Warning::CartridgeNotSaving);
                 return true;
             }
         };
-        board.warn(Warning::CartridgeNotSaving, text);
-        std::mem::replace(&mut self.told, true)
+        board.warn_leaving(Warning::CartridgeNotSaving, text, read)
     }
 }
 
@@ -442,22 +451,26 @@ mod tests {
         use fn64_runtime::SaveStorage as _;
         let board = SaveStateBoard::default();
         let mut watch = CartridgeWatch::default();
-        assert!(watch.before_quit(Ok(()), &board), "a save with a file");
+        let unread = &Read::default();
+        assert!(watch.before_quit(Ok(()), &board, unread), "a save with a file");
         let (mut save, used) = VolatileSave::new(fn64_runtime::SaveType::Eeprom4k);
         watch.is_volatile(used, &board);
-        assert!(watch.before_quit(Ok(()), &board), "nothing to lose");
+        assert!(watch.before_quit(Ok(()), &board, unread), "nothing to lose");
         save.write_from(8, &[1; 8]);
         let mut held = [0; 8];
         save.read_into(8, &mut held);
         assert_eq!(held, [1; 8]);
         let warning = || board.snapshot().warnings[&Warning::CartridgeNotSaving].clone();
         let before = warning();
-        assert!(!watch.before_quit(Ok(()), &board));
+        let at_start = Read::all_of(&board);
+        assert!(!watch.before_quit(Ok(()), &board, &at_start));
         assert_ne!(warning(), before, "the player reads why the game goes on");
         for part in ["your saves are only in memory", "Leave again to quit without them"] {
             assert!(warning().contains(part), "{}", warning());
         }
-        assert!(watch.before_quit(Ok(()), &board), "the player chose");
+        assert!(!watch.before_quit(Ok(()), &board, unread), "not on screen yet");
+        let read = Read::all_of(&board);
+        assert!(watch.before_quit(Ok(()), &board, &read), "the player chose");
     }
 
     #[test]
@@ -465,12 +478,14 @@ mod tests {
         let refused = || Err(io::Error::other("disk full"));
         let board = SaveStateBoard::default();
         let mut watch = CartridgeWatch::default();
-        assert!(!watch.before_quit(refused(), &board));
-        assert!(board.has_warning(Warning::CartridgeNotSaving));
-        assert!(watch.before_quit(refused(), &board));
-        assert!(watch.before_quit(Ok(()), &board));
+        let unread = &Read::default();
+        assert!(!watch.before_quit(refused(), &board, unread));
+        assert!(!watch.before_quit(refused(), &board, unread), "not read");
+        let read = Read::all_of(&board);
+        assert!(watch.before_quit(refused(), &board, &read));
+        assert!(watch.before_quit(Ok(()), &board, unread));
         assert!(!board.has_warning(Warning::CartridgeNotSaving));
-        assert!(!watch.before_quit(refused(), &board), "new trouble");
+        assert!(!watch.before_quit(refused(), &board, unread), "new trouble");
     }
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

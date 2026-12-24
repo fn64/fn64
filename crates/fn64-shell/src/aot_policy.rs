@@ -53,6 +53,9 @@ impl Work {
 pub enum Reason {
     /// The player pressed a button for this game.
     Requested,
+    /// They did so before fn64 last ended. It goes on where it was, and is not
+    /// another chance for a build that failed since.
+    Resumed,
     Played,
     Added,
     EngineChanged,
@@ -62,7 +65,7 @@ pub enum Reason {
 
 impl Reason {
     pub fn is_automatic(self) -> bool {
-        self != Self::Requested
+        !matches!(self, Self::Requested | Self::Resumed)
     }
 }
 
@@ -355,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_trial_waits_for_every_game_to_end_even_if_it_was_asked_for() {
-        for reason in [Reason::Requested, Reason::Built] {
+        for reason in [Reason::Requested, Reason::Resumed, Reason::Built] {
             let trial = Job {
                 work: Work::Trial,
                 ..job("trial", reason, 0)

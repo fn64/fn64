@@ -106,12 +106,22 @@ fn is_dead(marker: &Path) -> bool {
     File::open(marker).is_ok_and(|file| file.try_lock().is_ok())
 }
 
-/// Forget the crashes of every build in the cache folder `game`.
-pub fn forget(game: &Path) -> io::Result<()> {
+/// Forget the crashes of `build`, or of every build, in the cache folder `game`.
+pub fn forget(game: &Path, build: Option<&str>) -> io::Result<()> {
     remove_children(game, |name, _| {
         let text = name.to_string_lossy();
-        text.starts_with(CRASHED) || (text.starts_with(STARTING) && is_dead(&game.join(name)))
+        let of_it = |found: &str| build.is_none_or(|build| build == found);
+        if let Some(crashed) = text.strip_prefix(CRASHED) {
+            return of_it(crashed);
+        }
+        started_build(&text).is_some_and(of_it) && is_dead(&game.join(name))
     })
+}
+
+/// The build in the name of a marker of a start.
+fn started_build(marker: &str) -> Option<&str> {
+    let (build, _process) = marker.strip_prefix(STARTING)?.rsplit_once('-')?;
+    Some(build)
 }
 
 impl Marker {
@@ -161,11 +171,14 @@ impl EarlyPlay {
     }
 }
 
-/// Forget this start and the crashes before it.
+/// Forget this start and the crashes before it. Another window may have
+/// replaced the build meanwhile: the new one's crashes are not this one's.
 fn good_start() {
     #[cfg(unix)]
-    if let Some(game) = unix::remove_marker().and_then(Path::parent) {
-        if let Err(error) = forget(game) {
+    if let Some(marker) = unix::remove_marker() {
+        let game = marker.parent().expect("a marker is in a cache folder");
+        let name = marker.file_name().unwrap_or_default().to_string_lossy();
+        if let Err(error) = forget(game, started_build(&name)) {
             eprintln!("[fn64-shell] cannot forget an earlier native crash: {error}");
         }
     }

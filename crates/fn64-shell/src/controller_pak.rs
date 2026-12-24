@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fn64_boot_harness::pinned_dir::{Access, PinnedDir, Staged};
 use fn64_runtime::{Cycles, EmulatedInstant};
 
+use crate::leave::Read;
 use crate::save_states::{SaveStateBoard, Warning};
 
 const SESSION_COPIES: usize = 5;
@@ -67,8 +68,6 @@ const SAVING_AGAIN: &str = "This game's Controller Pak is saved to disk again.";
 #[derive(Default)]
 pub struct FlushWatch {
     failing: bool,
-    /// The player asked to leave and was told where the unsaved pak is.
-    told: bool,
 }
 
 impl FlushWatch {
@@ -83,7 +82,7 @@ impl FlushWatch {
                 board.clear_warning(Warning::PakNotSaving);
                 board.clear_warning(Warning::PakRescued);
                 board.post(SAVING_AGAIN.to_owned(), false);
-                (self.failing, self.told) = (false, false);
+                self.failing = false;
             }
             _ => {}
         }
@@ -91,8 +90,13 @@ impl FlushWatch {
 
     /// The player wants to leave. Store the pak, or else put its changes
     /// somewhere the player can find them. Returns whether the game may end:
-    /// not before the player could read where that is.
-    pub fn before_quit(&mut self, file: &ControllerPakFile, board: &SaveStateBoard) -> bool {
+    /// not before the player has `read` where that is, or that it failed.
+    pub fn before_quit(
+        &mut self,
+        file: &ControllerPakFile,
+        board: &SaveStateBoard,
+        read: &Read,
+    ) -> bool {
         let flush = file.flush_port_one();
         // Before anything is logged: a log that blocks must not cost the copy.
         let rescued = flush.is_err().then(|| file.rescue());
@@ -114,8 +118,7 @@ impl FlushWatch {
             }
         };
         board.clear_warning(Warning::PakNotSaving);
-        board.warn(Warning::PakRescued, text);
-        std::mem::replace(&mut self.told, true)
+        board.warn_leaving(Warning::PakRescued, text, read)
     }
 }
 

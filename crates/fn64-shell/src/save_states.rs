@@ -211,6 +211,20 @@ impl SaveStateBoard {
         self.lock().snapshot.warnings.insert(cause, text.into());
     }
 
+    /// Tell a player who wants to leave what that would lose. Returns whether
+    /// they had `read` just this when they asked.
+    pub fn warn_leaving(
+        &self,
+        cause: Warning,
+        text: impl Into<Cow<'static, str>>,
+        read: &crate::leave::Read,
+    ) -> bool {
+        let text = text.into();
+        let known = read.has(cause, &text);
+        self.warn(cause, text);
+        known
+    }
+
     /// `true` if the player was being warned about `cause`.
     pub fn clear_warning(&self, cause: Warning) -> bool {
         self.lock().snapshot.warnings.remove(&cause).is_some()

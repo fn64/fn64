@@ -146,8 +146,11 @@ pub(super) enum EmuCommand {
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },
     /// The player wants to leave. The game ends if that loses nothing the
-    /// player has not read about, or answers `SessionEvent::Stays`.
-    Leave { path: &'static str },
+    /// player had not `read` about, or answers `SessionEvent::Stays`.
+    Leave {
+        path: &'static str,
+        read: crate::leave::Read,
+    },
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {
