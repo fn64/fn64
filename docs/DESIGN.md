@@ -1202,7 +1202,11 @@ first 600 fields, the first picture that is not one flat colour came by field
 
 **The way back.** Instant Play in the drawer of a native game restarts it on the
 dynamic engine and writes the executable's digest to `declined`. The shelf has
-the same choice for a game that leaves no time to open its drawer. As long as the
+the same choice for a game that leaves no time to open its drawer. Several
+windows share the builds, so one looks again where a build stands when its drawer
+opens and once more before it closes the game to restart into it. A build that
+is ruled out by then, replaced, gone or due to be skipped once after a crash
+leaves the game running and says why. As long as the
 two agree every launch of that game is dynamic; Restart in Native removes the
 file, and another build ends the choice. Both restarts are refused in a match
 by the check that also guards a dropped ROM (`game/restart.rs`), before anything

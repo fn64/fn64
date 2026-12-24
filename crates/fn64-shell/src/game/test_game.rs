@@ -8,11 +8,11 @@ use super::{
     trial, BootedShell, ControllerPortMask, EmuCommand, EmuSession, Endpoint, ExitReport,
     FramePayload, PadLatch, ReadyInfo, RumbleLatch, Shell,
 };
-use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
-use crate::controller_pak::tests::unsaved_pak;
-use crate::native_start::{self, EarlyPlay};
 use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
+use crate::controller_pak::tests::unsaved_pak;
+use crate::emulation_session::{run_paced, Flow, PacedEmulator, Schedule, SessionEvent};
+use crate::native_start::{self, EarlyPlay};
 use fn64_session::{DiscoverOptions, PreparedRom, SessionError};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -155,7 +155,12 @@ impl Game {
         std::fs::write(dir.path().join("game.z64"), self.rom()).unwrap();
         let _forks = crate::hold_test_forks();
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "game::test_game::child", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "game::test_game::child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env(SCENE, scene)
             .env(FOLDER, dir.path())
             .output()

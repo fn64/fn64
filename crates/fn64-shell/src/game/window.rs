@@ -141,7 +141,11 @@ impl NativeBuild {
                     return Note(format!("Cannot compile natively: {reason}."));
                 }
                 match self.builds.phase(&self.rom) {
-                    Some(phase) if phase.is_ready() => Restart,
+                    // It may have crashed in another window since it was offered.
+                    Some(phase) if phase.is_ready() => match self.builds.recheck(&self.rom) {
+                        Ok(()) => Restart,
+                        Err(why) => Note(format!("Cannot restart in Native: {why}.")),
+                    },
                     Some(Phase::Untried | Phase::TrialQueued) => {
                         Build("The native version is built. fn64 tests it when you stop playing.")
                     }
@@ -970,7 +974,15 @@ impl WindowApp {
                 let _ = path;
                 return;
             }
-            CouchCommand::SetDrawerOpen(_) => self.invalidate_present_cache(),
+            CouchCommand::SetDrawerOpen(open) => {
+                self.invalidate_present_cache();
+                #[cfg(not(fn64_game_linked))]
+                if let Some(native) = self.native.as_ref().filter(|_| open) {
+                    native.builds.recheck_soon(&native.rom);
+                }
+                #[cfg(fn64_game_linked)]
+                let _ = open;
+            }
             CouchCommand::SetResolution(resolution) => {
                 let resolution = match resolution {
                     InternalResolution::Original => RenderResolution::Native,
@@ -1809,6 +1821,13 @@ mod tests {
                 Phase::Ready
             });
         }
+
+        // Another window's launch of it has crashed for the second time.
+        bench.rule_out(&rom);
+        assert_eq!(native.builds.phase(&rom), Some(Phase::Ready), "not known");
+        let choice = native.choose(EngineMode::LocalNativeAot);
+        assert!(matches!(choice, EngineChoice::Note(_)), "{choice:?}");
+        assert!(matches!(native.builds.phase(&rom), Some(Phase::Failed(_))));
     }
 
     #[test]

@@ -493,7 +493,7 @@ impl Cache {
                 return Ok(None);
             }
             Next::Never => {
-                self.record_failure(sha, "it crashed twice in the first minute of play")?;
+                self.record_failure(sha, native_start::CRASHED_TWICE)?;
                 native_start::forget(&self.dir(sha))?;
                 return Ok(None);
             }
@@ -1226,6 +1226,38 @@ impl Shared {
         drop(state);
         self.changed.notify_all();
         (self.notify)();
+    }
+
+    /// See [`AotManager::recheck`].
+    fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
+        let sha = rom_sha256(rom)?;
+        let mut standing = self.cache.standing(&sha);
+        let refusal = match &standing {
+            Standing::Current | Standing::Declined => self
+                .cache
+                .read_receipt(&sha)
+                .map(|build| native_start::refusal(&self.cache.dir(&sha), &build.executable_sha256))
+                .transpose()
+                .map_err(io("cannot read its earlier starts"))?
+                .flatten()
+                .map(str::to_owned),
+            Standing::Failed(reason) => Some(reason.clone()),
+            Standing::Untried => Some("it was built again and has to be tested first".to_owned()),
+            Standing::Missing | Standing::Stale => Some("it is not there any more".to_owned()),
+        };
+        // The next launch records this. Until then no window should offer it.
+        if refusal.as_deref() == Some(native_start::CRASHED_TWICE) {
+            standing = Standing::Failed(native_start::CRASHED_TWICE.to_owned());
+        }
+        let mut state = self.state();
+        if state.phases.get(rom).is_some_and(Phase::is_ready) {
+            state.phases.insert(rom.to_path_buf(), (&standing).into());
+            state.standings.insert(rom.to_path_buf(), standing);
+            self.advance(&mut state);
+        }
+        drop(state);
+        (self.notify)();
+        refusal.map_or(Ok(()), Err)
     }
 
     fn progress(&self, rom: &Path, phase: Phase) {
@@ -2013,6 +2045,24 @@ impl AotManager {
         self.shared.state().phases.get(rom).cloned()
     }
 
+    /// Look again whether `rom` can still be restarted into its native
+    /// version, which another window may have ruled out or replaced since this
+    /// one last looked. `Err` says why not. Changes only an offer that is
+    /// there: what this window failed at or was told to stop stays as it is.
+    pub fn recheck(&self, rom: &Path) -> Result<(), String> {
+        self.shared.recheck(rom)
+    }
+
+    /// [`Self::recheck`] off this thread, for the phase alone.
+    pub fn recheck_soon(&self, rom: &Path) {
+        if !self.phase(rom).is_some_and(|phase| phase.is_ready()) {
+            return;
+        }
+        let (shared, rom) = (Arc::clone(&self.shared), rom.to_path_buf());
+        // Reported by `spawn`; the click asks again.
+        let _ = spawn("fn64-aot-recheck", move || drop(shared.recheck(&rom)));
+    }
+
     /// Remember whether the player wants `rom` on the dynamic engine although
     /// it has a native build. The next build is another question.
     pub fn decline(&self, rom: &Path, decline: bool) -> Result<(), String> {
@@ -2200,6 +2250,13 @@ pub(crate) mod tests {
             cache.stage(&built, 1.0).unwrap();
             cache.commit(&sha, &built).unwrap();
             sha
+        }
+
+        /// What a launch in another window records after two crashes.
+        pub(crate) fn rule_out(&self, rom: &Path) {
+            let sha = rom_sha256(rom).unwrap();
+            let recorded = self.cache(REVISION).record_failure(&sha, "ruled out");
+            recorded.unwrap();
         }
 
         fn count(&self, file: &str) -> usize {
@@ -3921,6 +3978,85 @@ pub(crate) mod tests {
         assert_eq!(cache.standing(&sha), Standing::Current, "another build");
         assert!(play_until(&bench, "exit"));
         assert!(cache.decline(&"b".repeat(64), true).is_err(), "no build");
+    }
+
+    #[test]
+    fn an_offer_is_withdrawn_when_another_window_has_ruled_the_build_out() {
+        let bench = Bench::new("");
+        let rom = bench.rom("a", 1);
+        let crashes = |number: usize| {
+            for at in 0..number {
+                let sha = rom_sha256(&rom).unwrap();
+                let cache = bench.cache(REVISION);
+                let build = cache.read_receipt(&sha).unwrap().executable_sha256;
+                let marker = format!("starting-{build}-{at}");
+                std::fs::write(cache.dir(&sha).join(marker), "").unwrap();
+            }
+        };
+        type Change<'a> = &'a dyn Fn();
+        let cases: [(&str, Change, &str, bool); 6] = [
+            ("nothing", &|| (), "", true),
+            ("one crash", &|| crashes(1), "Instant Play", true),
+            ("two crashes", &|| crashes(2), "crashed twice", false),
+            ("a failure", &|| bench.rule_out(&rom), "ruled out", false),
+            (
+                "another build",
+                &|| {
+                    let (cache, sha) = (bench.cache(REVISION), rom_sha256(&rom).unwrap());
+                    let built = bench.dir.path().join("built");
+                    std::fs::write(&built, "better").unwrap();
+                    cache.stage(&built, 1.0).unwrap();
+                    cache.commit(&sha, &built).unwrap();
+                },
+                "tested",
+                false,
+            ),
+            (
+                "no build",
+                &|| std::fs::remove_dir_all(bench.dir.path().join("cache")).unwrap(),
+                "not there",
+                false,
+            ),
+        ];
+        for (what, change, why, offered) in cases {
+            let sha = bench.untried(&rom);
+            let built = bench.dir.path().join("built");
+            std::fs::copy(bench.dir.path().join("game.sh"), &built).unwrap();
+            let cache = bench.cache(REVISION);
+            cache.publish(&sha, &built, 1.0).unwrap();
+            let windows = [(); 2].map(|()| {
+                bench.profile().set_automatic(false).unwrap();
+                let window = bench.sharing_with_a_game(|| {});
+                window.shelve(shelf(&[(&rom, Source::Played)]));
+                until("offered", || window.phase(&rom) == Some(Phase::Ready));
+                window
+            });
+            change();
+            let [clicked, opened] = &windows;
+            match clicked.recheck(&rom) {
+                Ok(()) => assert_eq!(why, "", "{what}"),
+                Err(said) => assert!(!why.is_empty() && said.contains(why), "{what}: {said}"),
+            }
+            assert_eq!(clicked.phase(&rom) == Some(Phase::Ready), offered, "{what}");
+            opened.recheck_soon(&rom);
+            if !offered {
+                until(what, || opened.phase(&rom) == clicked.phase(&rom));
+            }
+        }
+    }
+
+    #[test]
+    fn looking_again_does_not_forget_what_this_window_failed_at() {
+        let bench = Bench::new("exit 3");
+        let rom = bench.rom("a", 1);
+        let window = bench.manager();
+        bench.touch("full");
+        window.request([rom.clone()]);
+        let failed = || matches!(window.phase(&rom), Some(Phase::Failed(_)));
+        until("failed", failed);
+        window.recheck_soon(&rom);
+        assert!(window.recheck(&rom).is_err());
+        assert!(failed(), "it would be built again unasked");
     }
 
     #[test]

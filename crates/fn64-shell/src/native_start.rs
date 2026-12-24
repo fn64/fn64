@@ -47,11 +47,9 @@ pub struct Marker {
     held: File,
 }
 
-/// Decide about starting `build`, a native game in the cache folder `game`.
-/// One process at a time: the caller holds the game's launch lock.
-pub fn next(game: &Path, build: &str) -> io::Result<Next> {
+/// The markers of starts of `build` that crashed and were not answered yet.
+fn dead_starts(game: &Path, build: &str) -> io::Result<Vec<PathBuf>> {
     let marker = format!("{STARTING}{build}-");
-    let crashed = game.join(format!("{CRASHED}{build}"));
     let mut dead = Vec::new();
     for file in std::fs::read_dir(game)? {
         let file = file?;
@@ -59,9 +57,34 @@ pub fn next(game: &Path, build: &str) -> io::Result<Next> {
             dead.push(file.path());
         }
     }
+    Ok(dead)
+}
+
+fn crashed_marker(game: &Path, build: &str) -> PathBuf {
+    game.join(format!("{CRASHED}{build}"))
+}
+
+/// Why a start of `build` now would not be the native game. Changes nothing.
+pub fn refusal(game: &Path, build: &str) -> io::Result<Option<&'static str>> {
+    let dead = dead_starts(game, build)?.len();
+    Ok(match (dead, exists(&crashed_marker(game, build))?) {
+        (0, _) => None,
+        (1, false) => Some("it crashed early last time, so the next start uses Instant Play"),
+        _ => Some(CRASHED_TWICE),
+    })
+}
+
+/// Why [`Next::Never`].
+pub const CRASHED_TWICE: &str = "it crashed twice in the first minute of play";
+
+/// Decide about starting `build`, a native game in the cache folder `game`.
+/// One process at a time: the caller holds the game's launch lock.
+pub fn next(game: &Path, build: &str) -> io::Result<Next> {
+    let crashed = crashed_marker(game, build);
+    let dead = dead_starts(game, build)?;
     match (dead.as_slice(), exists(&crashed)?) {
         ([], _) => {
-            let path = game.join(format!("{marker}{}", std::process::id()));
+            let path = game.join(format!("{STARTING}{build}-{}", std::process::id()));
             let held = new_file(&path)?;
             let marker = Marker { path, held };
             let ready = marker.held.lock();
