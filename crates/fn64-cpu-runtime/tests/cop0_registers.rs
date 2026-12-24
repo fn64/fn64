@@ -324,6 +324,7 @@ const UX: u32 = 1 << 5;
 const SX: u32 = 1 << 6;
 const KX: u32 = 1 << 7;
 const CU0: u32 = 1 << 28;
+const CU1: u32 = 1 << 29;
 
 /// What a mode makes of a word move, and of a doubleword move.
 const MODES: [(&str, u32, [Option<Raised>; 2]); 15] = {
@@ -441,6 +442,44 @@ fn cause_cases() -> Vec<Case> {
     cases
 }
 
+/// COP1 loads and stores check their alignment, once COP1 is usable.
+fn cop1_alignment_cases() -> Vec<Case> {
+    const LOAD: Raised = ("AddressErrorLoad None", 4, 0);
+    const STORE: Raised = ("AddressErrorStore None", 5, 0);
+    const UNUSABLE: Raised = ("CoprocessorUnusable Some(1)", 11, 1);
+    let mut cases = Vec::new();
+    for (name, opcode, size, fault) in [
+        ("lwc1", 0x31, 4, LOAD),
+        ("ldc1", 0x35, 8, LOAD),
+        ("swc1", 0x39, 4, STORE),
+        ("sdc1", 0x3d, 8, STORE),
+    ] {
+        for offset in 0..size {
+            for (status, slot) in [(CU1, false), (CU1, true), (0, false), (0, true)] {
+                let word = opcode << 26 | A0 << 21 | 2 << 16 | offset;
+                cases.push(Case {
+                    name: format!("{name} at {offset}, status {status:#x}, slot {slot}"),
+                    words: if slot {
+                        vec![JR_RA, word]
+                    } else {
+                        vec![word, JR_RA, NOP]
+                    },
+                    status,
+                    args: [0xffff_ffff_8000_2000, 0, 0, 0],
+                    want: if status == 0 {
+                        raises(UNUSABLE, slot)
+                    } else if offset != 0 {
+                        raises(fault, slot)
+                    } else {
+                        returns(0x2222_2222_2222_2222, 0x3333_3333_3333_3333)
+                    },
+                });
+            }
+        }
+    }
+    cases
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -477,6 +516,7 @@ fn cases() -> Vec<Case> {
     cases.extend(mode_cases());
     cases.extend(cause_cases());
     cases.extend(compare_cases());
+    cases.extend(cop1_alignment_cases());
     cases
 }
 
