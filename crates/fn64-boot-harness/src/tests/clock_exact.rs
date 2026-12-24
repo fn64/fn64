@@ -1,7 +1,9 @@
 //! #1087 step 4: the host runs an idle guest thread instead of jumping to the
 //! next device event.
 use super::*;
-use fn64_abi::recompiled::{boot_thread0_catalog_program_v1, CatalogResolverInstallV1};
+use fn64_abi::recompiled::{
+    boot_thread0_catalog_program_with_dynamic_mapped_v1, CatalogResolverInstallV1,
+};
 use fn64_cpu_runtime::RecompContext as RsContext;
 use fn64_cpu_runtime::{
     BankId, BlockExit, BlockProgram, BlockRun, BootCicIdentity, BootContext, BootCop0Context,
@@ -9,8 +11,8 @@ use fn64_cpu_runtime::{
     GuestPc, HostFunctionCatalogV1, InstructionBudget, ProgramArtifactIdentity, Rdram,
     Sha256Digest, BOOT_CONTEXT_SCHEMA_V1,
 };
+use fn64_runtime::{RdramAddr, RdramView, RdramViewMut};
 use sha2::Digest;
-use std::cell::Cell;
 
 const BANK: BankId = BankId::new(0x1087);
 const PC: GuestPc = GuestPc::new(0x8000_2000);
@@ -21,20 +23,32 @@ const COMPARE: u32 = 500;
 const DUE: u64 = 2 * COMPARE as u64;
 /// IP7: the timer line in Cause.
 const IP7: u32 = 1 << 15;
+/// Where the guest stores the Count it read when it first saw the timer line.
+const SEEN: u32 = 0x3000;
+const IDLE: [u32; 9] = [
+    0x4008_6800, // mfc0  t0, Cause
+    0x3108_8000, // andi  t0, t0, IP7
+    0x1100_fffd, // beq   t0, zero, IDLE
+    0,
+    0x4009_4800, // mfc0  t1, Count
+    0x3c0a_8000, // lui   t2, 0x8000
+    0xad49_3000, // sw    t1, SEEN(t2)
+    0x1000_ffff, // b     .
+    0,
+];
 
-thread_local! {
-    static SEEN: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// An idle loop. Each slice records whether the timer line is up yet.
+/// [`IDLE`] for the block clock. The exact clock runs the words themselves.
 fn idle(
     at: ExecutionKey,
     budget: InstructionBudget,
     ctx: &mut RsContext,
-    _: &mut Rdram<'_>,
+    mem: &mut Rdram<'_>,
 ) -> BlockRun {
-    if ctx.read_cop0(13) & IP7 != 0 && SEEN.get().is_none() {
-        SEEN.set(Some(2 * u64::from(ctx.read_cop0(9))));
+    if fn64_cpu_runtime::cpi::issue_timing() {
+        return BlockRun::new(BlockExit::Checkpoint(at), 0);
+    }
+    if ctx.read_cop0(13) & IP7 != 0 && mem.physical_rdram_word(SEEN) == Some(0) {
+        mem.store_w(0xffff_ffff_8000_0000 | u64::from(SEEN), ctx.read_cop0(9));
     }
     BlockRun::new(BlockExit::Yield(at), budget.get())
 }
@@ -48,7 +62,7 @@ fn boot_idle_thread() {
     let mut blocks = BlockProgram::new();
     blocks
         .register(
-            CodeBank::new(BANK, PC, vec![0; 2]).unwrap(),
+            CodeBank::new(BANK, PC, IDLE.to_vec()).unwrap(),
             GeneratedBankRunner::new_with_artifact_identity(
                 BANK,
                 idle,
@@ -87,26 +101,47 @@ fn boot_idle_thread() {
         cp0: BootCop0Context { registers: cp0 },
     };
     let (rdram, len) = boundary_rdram();
+    // SAFETY: the allocation is leaked, and no guest runs yet.
+    let mut memory =
+        RdramViewMut::from_storage(unsafe { std::slice::from_raw_parts_mut(rdram, len) });
+    for (at, word) in (0x2000..).step_by(4).zip(IDLE) {
+        memory.write_u32(RdramAddr::from_offset(at), word);
+    }
     // SAFETY: the allocation is leaked, so it outlives the guest thread.
     unsafe {
-        boot_thread0_catalog_program_v1(rdram, len, install, context, 0x1087, 0);
+        boot_thread0_catalog_program_with_dynamic_mapped_v1(
+            rdram, len, install, context, 0x1087, 0,
+        );
     }
 }
 
-/// Pump one field; returns the cycle at which the guest first saw Compare.
+/// The Count the guest stored, once it has seen the timer line.
+fn seen() -> Option<u32> {
+    let (rdram, len) = boundary_rdram();
+    // SAFETY: the allocation is leaked, and the guest runs only in a host step.
+    let memory = RdramView::from_storage(unsafe { std::slice::from_raw_parts(rdram, len) });
+    Some(memory.read_u32(RdramAddr::from_offset(SEEN))).filter(|&count| count != 0)
+}
+
+/// Pump until the guest has seen Compare, for at most one field; returns the
+/// cycle at which it did.
 fn compare_seen_at() -> u64 {
     let vi = fn64_abi::next_vi_deadline().expect("VI configured");
     assert!(vi > 100 * DUE);
     let pump = field_replay::pump_to_vi(&mut GuestDrain::default(), None, |step| {
         assert!(step < 100_000, "the pump never reached the VI edge");
-        false
+        seen().is_some()
     });
-    assert_eq!(pump.unwrap().delta_vi, 1);
-    // The edge itself wakes the thread that slept through Compare.
-    while SEEN.get().is_none() {
-        assert!(fn64_abi::run_one_step());
+    if let Some(pump) = pump {
+        assert_eq!(pump.delta_vi, 1);
     }
-    SEEN.get().unwrap()
+    // The edge itself wakes the thread that slept through Compare.
+    loop {
+        match seen() {
+            Some(count) => return 2 * u64::from(count),
+            None => assert!(fn64_abi::run_one_step()),
+        }
+    }
 }
 
 #[test]
@@ -123,6 +158,7 @@ fn s4_an_idle_thread_sees_compare_before_the_next_device_event() {
 #[test]
 fn control_the_block_clock_still_jumps_over_an_idle_thread() {
     boot_idle_thread();
+    fn64_cpu_runtime::cpi::set_issue_timing(None);
     let seen = compare_seen_at();
     assert!(seen > 100 * DUE, "the guest saw Compare at {seen}");
 }

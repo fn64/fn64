@@ -26,5 +26,7 @@ thiserror.workspace = true
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+# The exact clock runs a guest only with dynamic execution installed (#1087).
+fn64-abi = { path = "../fn64-abi", features = ["dynamic-mapped-runtime"] }
 fn64-render = { path = "../fn64-render" }
 tempfile = "3"
