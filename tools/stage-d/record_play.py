@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Stage a private batch of launchers, or run exactly one of them."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+import save_manifest
+from script_from_flight import Refused, convert, need, prefix_length, read
+
+KEY = re.compile(r"[0-9a-f]{12}")
+MAP = ".n64-pad.map"
+TOOLS = ("record_play.py", "script_from_flight.py", "script_from_run.py", "field_scripts.py",
+         "stage_d.py", "save_manifest.py")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def game(old, key):
+    need(isinstance(key, str) and KEY.fullmatch(key), "invalid game code")
+    folder = old/".roms"/key
+    files = [p for p in folder.iterdir() if p.suffix.lower() in (".z64", ".n64", ".v64")]
+    need(len(files) == 1 and files[0].is_file(), "expected one game file")
+    raw = files[0].read_bytes()
+    digest = sha(save_manifest.normalize_rom(raw))
+    raw_digest = sha(raw)
+    need(key in (digest[:12], raw_digest[:12]), "the game file changed")
+    return files[0], dict(raw=raw_digest, rom=digest)
+
+
+def stage(root, old, binary, keys):
+    need(1 <= len(keys) <= 10 and len(set(keys)) == len(keys), "select one to ten different games")
+    config = tomllib.loads((old/".profile/config/fn64.toml").read_text())
+    games = {}
+    for key in keys:
+        _, entry = game(old, key)
+        settings = config.get("game", {}).get(entry["rom"], {}).get("settings", {})
+        pak = settings.get("controller-pak")
+        need(pak is None or type(pak) is bool, "unknown controller pak choice")
+        games[key] = entry | dict(pak=pak)
+    root.mkdir(mode=0o700, parents=True)
+    for folder in ("bin", "profile", "recordings", "logs"):
+        (root/folder).mkdir(mode=0o700)
+    tools = root/"bin"
+    shutil.copy2(binary, tools/"fn64")
+    with tempfile.TemporaryDirectory(dir=root) as sandbox:
+        info = subprocess.run([str(tools/"fn64"), "--profile-dir", sandbox, "--print-build-info"],
+                              cwd=sandbox, env=environment(sandbox, ""), capture_output=True)
+        need(info.returncode == 0 and "play-recording" in json.loads(info.stdout)["features"],
+             "expected the dynamic lab build")
+    shutil.copyfile(old/MAP, tools/MAP)
+    for name in TOOLS:
+        shutil.copyfile(Path(__file__).with_name(name), tools/name)
+    pins = {name: sha((tools/name).read_bytes()) for name in ("fn64", MAP, *TOOLS)}
+    (tools/"batch.json").write_text(json.dumps(dict(files=pins, games=games)))
+    batch = sha((tools/"batch.json").read_bytes())
+    for key in keys:
+        command = root/f"{key}.command"
+        command.write_text(f"""#!/bin/zsh
+set -eu
+umask 077
+echo '{key}'
+echo 'Get through the menus and play for about 10 seconds.'
+echo 'Close the game window when you are done.'
+cd "${{0:A:h}}"
+exec {shlex.quote(sys.executable)} -B -E -s ./bin/record_play.py --play {key} --batch {batch}
+""")
+        command.chmod(0o700)
+
+
+def environment(cwd, mapping):
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR", "LC_ALL") if k in os.environ}
+    env.update(HOME=str(cwd), CFFIXED_USER_HOME=str(cwd), SDL_GAMECONTROLLERCONFIG=mapping)
+    return env
+
+
+def play(root, old, key, batch):
+    fields = 0
+    raw = None
+    try:
+        tools = root/"bin"
+        for folder in (root, tools, root/"profile", root/"recordings", root/"logs"):
+            need(folder.is_dir() and not folder.is_symlink(), "the private folder changed")
+        manifest = (tools/"batch.json").read_bytes()
+        need(sha(manifest) == batch, "the batch settings changed")
+        pins = json.loads(manifest)
+        for name in ("fn64", MAP, *TOOLS):
+            need(sha((tools/name).read_bytes()) == pins["files"][name], "the lab build or controls changed")
+        path, identity = game(old, key)
+        entry = pins["games"][key]
+        need(all(entry[k] == v for k, v in identity.items()), "wrong game file")
+        mapping = (tools/MAP).read_text().strip()
+        need(mapping, "controller mapping is missing")
+        need(shutil.disk_usage(root).free >= 256 << 20, "check free space")
+        session = Path(tempfile.mkdtemp(prefix=key+"-", dir=root/"recordings"))
+        profile = root/"profile"/session.name
+        need(not profile.exists() and not profile.is_symlink(), "a fresh profile is required")
+        raw = session/"play.jsonl"
+        args = [str(tools/"fn64"), "--rom", str(path), "--profile-dir", str(profile), "--record-flight", str(raw)]
+        if entry["pak"] is not None:
+            args += ["--record-controller-pak", str(entry["pak"]).lower()]
+        with (root/"logs"/(session.name+".log")).open("xb") as log:
+            result = subprocess.run(args, cwd=session, env=environment(session, mapping),
+                                    stdout=log, stderr=subprocess.STDOUT)
+        need(raw.is_file(), "could not start with the pinned profile, settings or storage")
+        with raw.open("rb") as stream:
+            data = read(stream)
+        fields = data.fields
+        need(result.returncode == 0 or data.limited, "the game stopped unexpectedly")
+        need(data.header["rom_sha256"] == entry["rom"] and
+             data.header["timing_stamp"]["raw_file_key"] == entry["raw"][:12], "game identity changed")
+        if entry["pak"] is not None:
+            need((data.header["power_on"]["accessory"] == "blank") == entry["pak"], "wrong pak")
+        convert(data, session/"scripts")
+        with (session/"session.json").open("x") as receipt:
+            json.dump(dict(status="pending_replay", shell_sha256=pins["files"]["fn64"],
+                           recording_sha256=sha(raw.read_bytes())), receipt)
+        print(f"{key}  {fields} fields  saved. Recording complete. Replay pending.")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
+        if raw and not fields:
+            try:
+                with raw.open("rb") as stream:
+                    fields = prefix_length(stream)
+            except OSError:
+                pass
+        why = str(err) if isinstance(err, Refused) else "check the lab files and free space"
+        print(f"{key}  {fields} fields  cut short. Not usable. {why}.")
+        return 1
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--stage", type=Path, metavar="LAB_BINARY")
+    mode.add_argument("--play", metavar="KEY")
+    parser.add_argument("--batch")
+    parser.add_argument("keys", nargs="*")
+    args = parser.parse_args()
+    old = Path.home()/"fn64-stuck-games"
+    if args.play:
+        need(KEY.fullmatch(args.play) and not args.keys, "choose one game code")
+        return play(Path(__file__).resolve().parents[1], old, args.play, args.batch)
+    stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError) as err:
+        sys.exit(str(err) if isinstance(err, Refused) else "Check the batch, lab binary and new folder.")

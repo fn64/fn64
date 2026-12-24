@@ -112,6 +112,20 @@ def write_new(path: Path, data: bytes) -> None:
         f.write(data)
 
 
+def write_scripts(out: Path, scripts: dict[str, bytes], entries: dict[str, dict]) -> dict:
+    table = {"schema": field_scripts.SCHEMA, "scripts": {
+        rom: {"field_clock": field_scripts.FIELD_CLOCK, "path": str(out / f"{rom[:12]}.json"),
+              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data))} | entries[rom]
+        for rom, data in scripts.items()}}
+    encoded = json.dumps(table, indent=1).encode()
+    field_scripts.Table(encoded)
+    out.mkdir(mode=0o700, parents=True)
+    for rom, data in scripts.items():
+        write_new(out / f"{rom[:12]}.json", data)
+    write_new(out / "table.json", encoded)
+    return table
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True, help="a new private directory for the scripts and table.json")
@@ -144,17 +158,8 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"script_from_run: record {number} is not JSON") from None
         scripts[rom], entries[rom] = data, {"timing_stamp": stamp, "start": start}
     out = args.out.expanduser().absolute()
-    table = {"schema": field_scripts.SCHEMA, "scripts": {
-        rom: {"field_clock": field_scripts.FIELD_CLOCK, "path": str(out / f"{rom[:12]}.json"),
-              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data))} | entries[rom]
-        for rom, data in scripts.items()}}
-    encoded = json.dumps(table, indent=1).encode()
-    field_scripts.Table(encoded)
     try:
-        out.mkdir(mode=0o700, parents=True)
-        for rom, data in scripts.items():
-            write_new(out / f"{rom[:12]}.json", data)
-        write_new(out / "table.json", encoded)
+        table = write_scripts(out, scripts, entries)
     except FileExistsError:
         raise SystemExit("script_from_run: --out already exists; give a new directory") from None
     except OSError as e:

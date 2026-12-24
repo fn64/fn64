@@ -1,0 +1,134 @@
+import copy
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import field_scripts
+import script_from_flight as flight
+
+ROM = "a" * 64
+STAMP = dict(protocol=4, timing_revision="block", policy_digest="b"*64, raw_file_key=ROM[:12])
+HEADER = dict(schema="fn64.play.v1", engine_revision="c"*40, engine="dynamic",
+              rom_sha256=ROM, timing_stamp=STAMP, field_clock="stage-d", vi_edge_blanking=False,
+              power_on=dict(save_type="SramBanked", accessory="rumble", save="blank"))
+NEUTRAL = [0,0,0]
+HELD = [65535,-128,127]
+TRACE = [HEADER,
+         dict(field=0, vi_begin=0, vi_end=0, pad=NEUTRAL, reads=[], frame=""),
+         dict(field=1, vi_begin=0, vi_end=3, pad=HELD, reads=[HELD,HELD], frame="e"*16),
+         dict(field=4, vi_begin=3, vi_end=4, pad=NEUTRAL, reads=[NEUTRAL], frame="e"*16),
+         dict(end="complete", fields=5)]
+
+
+for i, row in enumerate(TRACE[1:-1]):
+    row["state"] = dict(sim_time=i+1, rdram_sha256="f"*64)
+
+
+def read(records):
+    return flight.read(io.BytesIO(b"".join(json.dumps(r).encode()+b"\n" for r in records)))
+
+
+class TestFlight(unittest.TestCase):
+    def test_boot_gap_and_multiple_edges(self):
+        data = read(TRACE)
+        self.assertEqual(data.pads, [NEUTRAL, HELD, HELD, HELD, NEUTRAL])
+        self.assertEqual(data.polls, [0,2,0,0,1])
+        self.assertEqual(data.frame, [""]+["e"*16]*4)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/"scripts"
+            flight.convert(data, out)
+            table = field_scripts.Table((out/"table.json").read_bytes())
+            table.check_files(ROM)
+            self.assertEqual(table.scripts[ROM]["start"], dict(save_type="sram",save="blank",accessory="rumble"))
+            self.assertEqual(table.scripts[ROM]["timing_stamp"], STAMP)
+            self.assertEqual(json.loads((out/(ROM[:12]+".json")).read_bytes()), data.pads)
+            with self.assertRaises(FileExistsError):
+                flight.convert(data, out)
+
+    def test_close_and_boundaries(self):
+        for i, change in [(0,dict(vi_edge_blanking=True)), (0,dict(engine="native")), (0,dict(field_clock="shell")),
+                          (0,dict(engine_revision="unknown")), (0,dict(timing_stamp=None)),
+                          (0,dict(power_on=HEADER["power_on"] | {"save":"old"})),
+                          (1,dict(field=1)), (2,dict(vi_begin=1)), (2,dict(vi_end=-1)),
+                          (2,dict(reads=[NEUTRAL])), (2,dict(pad=[0,0,128])),
+                          (3,dict(field=2)), (4,dict(fields=4))]:
+            data = copy.deepcopy(TRACE)
+            data[i].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                read(data)
+        for why in ["load","rewind","pak","second_controller","restart","video","error"]:
+            with self.subTest(why=why), self.assertRaises(ValueError):
+                read(TRACE[:-1]+[dict(end=why,fields=5)])
+        for bad in (TRACE[:-1], TRACE+[TRACE[-1]], TRACE[:1]+[dict(end="complete",fields=0)]):
+            with self.assertRaises(ValueError):
+                read(bad)
+        with self.assertRaises(ValueError):
+            flight.read(io.BytesIO(json.dumps(HEADER).encode()+b'\n{"field":0'))
+
+    def test_cut_inside_pump_keeps_raw_length(self):
+        data = read([HEADER, TRACE[1],TRACE[2] | dict(vi_end=54001),
+                     dict(end="complete", fields=54002)])
+        self.assertEqual(data.fields, 54002)
+        self.assertEqual(len(data.pads), 54000)
+        self.assertEqual(data.pads[-1], HELD)
+        self.assertEqual(sum(data.polls), 2)
+
+    def test_compare_checks_first_difference(self):
+        data = read(TRACE)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/"result"
+            flight.convert(data,out)
+            table = field_scripts.Table((out/"table.json").read_bytes())
+            run = dict(schema="fn64.stage-d.run.v1", rom_sha256=ROM, timing_stamp=STAMP,
+                       vi_fields=5, target_fields=5, timed_out=False, crash=None,
+                       power_on=HEADER["power_on"], field_script=flight.binding(data, table),
+                       trace=dict(frame=data.frame, polls=data.polls))
+            flight.compare(data, table, run)
+            for k, bad in [("frame","0"*16), ("polls",100)]:
+                changed = copy.deepcopy(run)
+                changed["trace"][k][2] = bad
+                with self.assertRaisesRegex(ValueError, "field 2"):
+                    flight.compare(data, table, changed)
+            for change in [dict(timed_out=True), dict(timing_stamp={}), dict(vi_fields=3),
+                           dict(field_script={}), dict(mute_from=0), dict(schema="unchecked")]:
+                with self.assertRaises(ValueError):
+                    flight.compare(data, table, run | change)
+
+    def test_limit_and_interrupted_prefix(self):
+        clipped = [HEADER, TRACE[1], TRACE[2] | dict(vi_end=54001), dict(end="limit", fields=54000)]
+        data = read(clipped)
+        self.assertEqual(data.fields, 54000)
+        self.assertEqual(data.checks[-1]["fields"], 53999)
+        self.assertEqual(data.checks[-1]["vi_end"], 54001)
+        with self.assertRaises(ValueError):
+            read(TRACE[:-1] + [dict(end="limit", fields=5)])
+        with self.assertRaises(ValueError):
+            read([HEADER, TRACE[1], TRACE[3] | dict(field=1, vi_begin=0, vi_end=1),
+                  dict(end="complete", fields=2)])
+        prefix = b"".join(json.dumps(r).encode()+b"\n" for r in TRACE[:-1])
+        for tail in (b"", b'{"field"', b'{"end":"complete","fields":5}', b'{"end":"save"}\n'):
+            with self.assertRaises(flight.Refused):
+                flight.read(io.BytesIO(prefix+tail))
+            self.assertEqual(flight.prefix_length(io.BytesIO(prefix+tail)), 5)
+
+    def test_sidecar_requires_each_boundary_and_memory_digest(self):
+        data = read(TRACE)
+        def check(rows):
+            flight.compare_states(data, io.BytesIO(b"".join(json.dumps(r).encode()+b"\n" for r in rows)))
+        check(data.checks)
+        for bad in [dict(vi_end=4), dict(state=dict(sim_time=2, rdram_sha256="d"*64))]:
+            with self.assertRaisesRegex(ValueError, "field 1"):
+                check([data.checks[0], data.checks[1] | bad, data.checks[2]])
+        for bad in [data.checks[:-1], data.checks * 2]:
+            with self.assertRaises(ValueError):
+                check(bad)
+
+    def test_different_revision_cannot_count_as_a_match(self):
+        data = read(TRACE)
+        probe = dict(engine_revision=HEADER["engine_revision"], probe_sha256="b"*64)
+        flight.check_build(data, probe)
+        for changed in [dict(engine_revision="d"*40), dict(probe_sha256="")]:
+            with self.assertRaisesRegex(ValueError, "menu script"):
+                flight.check_build(data, probe | changed)

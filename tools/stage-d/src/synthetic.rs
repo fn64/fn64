@@ -884,3 +884,43 @@ fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
     assert!(trace.contains(&format!("\npump={field} ")), "no history of field {field}");
     assert_eq!(record["field_script"]["input_digest"], record["rom_sha256"]);
 }
+
+#[cfg(feature = "play-checks")]
+#[test]
+#[ignore = "requires the shell test executable with play-recording"]
+fn desktop_pump_matches_the_script_probe() {
+    let shell = std::env::var_os("FN64_SHELL_TEST_BIN").expect("shell test binary");
+    let lab = Lab::with("desktop", cartridge(None, Seed::Count));
+    let pads = rows(24, &[(2, (0x8000, -41, 67)), (10, (0x1000, 9, -8))]);
+    let mut connected = pads.clone();
+    // The test shell unplugs at 3 and reconnects at 10. No stale input may leak through.
+    connected[3..10].fill((0x1000, 9, -8));
+    std::fs::write(lab.at("desktop-rows.json"), serde_json::to_vec(&connected).unwrap()).unwrap();
+    let child = Command::new(shell)
+        .args(["--ignored", "--exact", "--nocapture", "game::recording::synthetic_desktop"])
+        .current_dir(&lab.dir)
+        .env("RUST_MIN_STACK", (64 << 20).to_string())
+        .output().unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let convert = |args: &[&str]| {
+        let output = Command::new("python3")
+            .arg("-B").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/script_from_flight.py"))
+            .args(["play.jsonl", "--out", "scripts"]).args(args)
+            .current_dir(&lab.dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    convert(&[]);
+    let table = lab.at("scripts/table.json");
+    let decoded: Vec<Row> = serde_json::from_slice(&std::fs::read(
+        lab.at(&format!("scripts/{}.json",&save_manifest::sha256_hex(&lab.rom)[..12]))
+    ).unwrap()).unwrap();
+    assert_eq!(pads, decoded);
+    for out in ["first", "second"] {
+        let (exit, run, err) = lab.probe(out, pads.len(), &["--field-scripts", &table]);
+        assert_eq!(exit, 0, "{err}");
+        let run = run.unwrap();
+        assert!(run["trace"]["polls"].as_array().unwrap().iter().any(|p| p != 0));
+        assert!(run["trace"]["frame"].as_array().unwrap().iter().any(|p| p != ""));
+        convert(&["--compare", out]);
+    }
+}

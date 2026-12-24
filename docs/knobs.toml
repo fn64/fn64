@@ -423,7 +423,7 @@ note = "Records whether the checkout had local changes when the AOT generator an
 
 [FN64_BUILD_SHA]
 class = "build-time"
-note = "Records the checkout revision used to build the AOT generator and K10 probe. The field driver requires matching revisions and includes the revision in run records."
+note = "Records the checkout revision used to build the AOT generator, K10 probe and desktop play recorder. The field driver requires matching revisions and includes the revision in run records."
 
 [FN64_BUILD_TARGET]
 class = "build-time"

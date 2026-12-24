@@ -550,6 +550,100 @@ A macOS update can change the reading, so check again after one. The lab writes 
 outside git checkouts and only for the owner, and what it prints names no screen,
 word or path. Recipes, words and pictures of real games stay out of git.
 
+## Recording play
+
+This is an opt-in desktop lab tool. The shipping build refuses
+`--record-flight`. The lab uses the ordinary dynamic guest pump, native
+resolution, wgpu and the probe's VI edge blanking setting (off). With an SI
+test cartridge, the shell's usual edge blanking changed the first picture
+even with identical guest frame bytes. Both defaults stay in place outside
+recordings. The recorder samples the mapped keyboard and controller together
+at the start of each pump. A button can take one extra field to register
+(about 17 ms at 60 Hz or 20 ms at 50 Hz, longer under load).
+
+Build both tools from the same clean Git commit. Keep the binaries, their
+digests, raw logs and original ROM files private. The Git SHA identifies the
+checkout and cannot detect uncommitted changes. Use Python 3.11 or later.
+
+```sh
+scripts/cargo-slot.sh build --locked --release -p fn64-shell --features play-recording
+scripts/cargo-slot.sh build --locked --release --manifest-path tools/stage-d/Cargo.toml --features play-checks
+python3 tools/stage-d/record_play.py --stage "$LAB_BINARY" "$KEY"
+```
+
+Pass one to ten distinct 12-hex directory keys. Staging creates a new
+`~/fn64-lab/1067` and refuses an existing one. It copies the lab binary,
+tools and pad mapping, reads the Controller Pak preference from the existing
+config, and pins the digests of the files under
+`~/fn64-stuck-games/.roms/<key>/`. Each command checks its pins, opens one
+game and returns after it closes. The game image stays where it was.
+The app gets a new profile, empty private home, built-in keyboard bindings
+and the copied SDL mapping. It uses in-memory blank cartridge storage and a
+new Controller Pak or Rumble Pak. Auto chooses a Controller Pak when that
+is the only accessory the cartridge uses. An explicit saved choice wins.
+No profile import, native build or automatic relaunch runs during capture.
+For a direct lab run give the shell only `--rom FILE --profile-dir NEW_DIR
+--record-flight NEW_FILE` and optionally `--record-controller-pak true|false`.
+
+Close the window after entering play. The launcher prints the code, field
+count and result. A saved session has a private `play.jsonl`, a local v2
+table and a `session.json` receipt marked `pending_replay`. Keep process logs
+under `logs/` private too. They may include paths. A second launch creates
+a separate session. Opening settings, changing video or paks, adding another
+controller, a restart, saving/loading a state or undoing/redoing a load ends
+the recording early. Unplugging the only controller leaves port one present
+with neutral input unless the keyboard supplies input. Recording stops at
+54,000 fields and posts a notice. The game can continue.
+
+### Private trace and replay
+
+`fn64.play.v1` is append-only JSON Lines. The header names the normalized
+ROM digest, engine revision, dynamic engine, timing stamp (including the raw
+file key), field clock, VI edge mode, accessory and blank save device. Each
+pump stores the first field number, VI counters before and after, held pad,
+all port-one reads in order, post-VI picture hash, simulated time and SHA-256
+of guest RAM. No pictures or RAM bytes are stored. As in the probe's loop,
+a pump with no VI after 4096 advances counts once. A burst counts once per
+edge with reads on its first row. The last burst can be clipped to the limit.
+A writer thread hashes and writes in order with three reusable snapshots.
+It syncs at least once per second while writing and on close. A slow writer
+blocks the pump when all three buffers are in use. Footer `snapshot_ns`
+counts emulation-thread copy and enqueue time including such waits.
+
+Without a complete newline-terminated `complete` or `limit` footer the log is
+cut short. Preserve the prefix through the last complete line. The launcher
+reports that length even after a crash or torn write. The converter rejects
+incomplete sessions, unexpected stop reasons, missing pictures, no observed
+button or stick input, broken field boundaries and inconsistent reads.
+
+On the replay host regenerate the table in a fresh directory because its
+paths are local. Use seconds equal to the exact script length divided by 60.
+Run twice with separate output directories before accepting a human trial.
+
+```sh
+python3 tools/stage-d/script_from_flight.py "$RAW" --out "$SCRIPTS"
+seconds=$(python3 -c 'import json,sys; print(next(iter(json.load(open(sys.argv[1]))["scripts"].values()))["fields"]/60)' "$SCRIPTS/table.json")
+"$PROBE" --rom "$ROM_FILE" --field-scripts "$SCRIPTS/table.json" --seconds "$seconds" --out-dir "$REPLAY"
+python3 tools/stage-d/script_from_flight.py "$RAW" --out "$SCRIPTS" --compare "$REPLAY"
+```
+
+The probe writes its executable digest and revision in `play-probe.json` and
+one boundary and memory check per pump in `field-checks.jsonl`. Comparison
+requires the same revision, script, stamp and starting hardware, every
+picture, poll count, boundary, simulated time and RAM digest. Only a match
+produces a `matched` receipt bound to the raw trace, probe and table. A
+comparison refusal records `unmatched` with the reason. To
+reconstruct pictures use the same probe's `--snap-every-s` and `--ffmpeg`.
+Do not re-stamp a recording after an engine change. A visually reviewed
+route through menus may inform a new screen-based recipe. Such a route is
+menu-only and supplies no exact replay evidence.
+
+The ignored `synthetic::desktop_pump_matches_the_script_probe` test needs
+`play-checks` and `FN64_SHELL_TEST_BIN` pointing at the `play-recording`
+shell test executable. It runs the desktop pump without a window or audio
+output, simulates a controller disconnect and reconnect, converts the trace
+and checks two replays.
+
 ## Paired replays (`paired.py`)
 
 Answers "does this policy, or this binary, gain anything, and does it lose

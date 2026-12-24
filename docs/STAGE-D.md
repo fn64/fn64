@@ -239,6 +239,11 @@ See the Stage D tool README for the observation-only comparison.
 
 ## Fixed input scripts (`--field-scripts`)
 
+The [desktop lab recorder](../tools/stage-d/README.md#recording-play) uses
+this same table and field clock. Its matching-build check also compares
+pictures, controller reads, VI boundaries and guest memory on every pump.
+A complete recording still needs replay before it counts as a match.
+
 Opt-in. `--field-scripts TABLE` replaces the generic player with one fixed
 script per ROM. The script is the field replay that K10 and the shell already
 read ([FAST-LOOP.md](FAST-LOOP.md#field-indexed-replay)). That form has no

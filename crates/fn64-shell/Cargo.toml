@@ -11,6 +11,7 @@ name = "fn64"
 path = "src/main.rs"
 
 [features]
+play-recording = ["runtime-rom"]
 field-costs = ["fn64-abi/field-costs", "fn64-render-wgpu/field-costs", "fn64-runtime/field-costs"]
 default = ["runtime-rom"]
 # Boot any dropped-in ROM through `fn64-session` when no title is linked. A

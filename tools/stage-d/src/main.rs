@@ -1183,6 +1183,16 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         }
     };
     let mut since_look = SinceLook::default();
+    #[cfg(feature = "play-checks")]
+    let mut checks = field_script.as_ref().map(|_| {
+        let exe = std::env::current_exe().expect("running probe");
+        let mut proof = std::fs::File::create_new(args.out_dir.join("play-probe.json")).expect("new probe identity");
+        writeln!(proof, "{}", serde_json::json!({
+            "engine_revision": option_env!("FN64_BUILD_SHA"),
+            "probe_sha256": save_manifest::sha256_hex(&std::fs::read(exe).expect("read running probe")),
+        })).expect("write probe identity");
+        std::fs::File::create_new(args.out_dir.join("field-checks.jsonl")).expect("new check file")
+    });
     let mut latest = Latest::default();
     let mut field = 0u64;
     let mut current_hold: Option<usize> = None;
@@ -1303,6 +1313,14 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         }
         let field_reads = reads.get();
         let changed = latest.drain();
+        #[cfg(feature = "play-checks")]
+        if let Some(file) = &mut checks {
+            writeln!(file, "{}", serde_json::json!({
+                "field":field, "fields":delta, "vi_begin":start_vi,
+                "vi_end":fn64_abi::device_trace_summary().vi_interrupts,
+                "state": FinalState::read(),
+            })).expect("write field check");
+        }
         let (gfx_tasks, _) = fn64_abi::task_counts();
         let audio_stats = fn64_abi::audio_output_stats();
         let audio_stage_row = fn64_abi::audio_stage_counts()

@@ -446,10 +446,14 @@ pub struct Cli {
     #[arg(long, value_name = "BOOL")]
     pub hd_textures: Option<bool>,
 
-    /// Reserved: record an `fn64.flight-recorder.v1` bundle to PATH (live shell
-    /// capture wiring is pending; exits loudly on launch).
+    #[cfg_attr(feature = "play-recording", doc = "Record Stage D play to a new file with --rom and a fresh --profile-dir.")]
+    #[cfg_attr(not(feature = "play-recording"), doc = "Reserved: record an `fn64.flight-recorder.v1` bundle to PATH (live shell capture wiring is pending; exits loudly on launch).")]
     #[arg(long, value_name = "PATH", conflicts_with = "replay_flight")]
     pub record_flight: Option<PathBuf>,
+    /// Use a fresh Controller Pak (true) or a Rumble Pak (false) instead of auto.
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    #[arg(long, requires = "record_flight")]
+    pub record_controller_pak: Option<bool>,
 
     /// Replay an `fn64.flight-recorder.v1` bundle from PATH. Combined with
     /// `--export-video <OUT.{mp4,webm}>`, runs offline frame-perfect video export;
@@ -831,6 +835,8 @@ pub struct DebugKnobs {
     pub ui: bool,
     pub dump_textures: bool,
     pub hd_textures: bool,
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    pub record_controller_pak: Option<bool>,
     pub record_flight: Option<PathBuf>,
     pub replay_flight: Option<PathBuf>,
     pub export_video: Option<PathBuf>,
@@ -844,6 +850,8 @@ impl Default for DebugKnobs {
             ui: false,
             dump_textures: false,
             hd_textures: true,
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            record_controller_pak: None,
             record_flight: None,
             replay_flight: None,
             export_video: None,
@@ -1764,6 +1772,8 @@ impl Knobs {
                     .hd_textures
                     .or(file.debug.hd_textures)
                     .unwrap_or(default.debug.hd_textures),
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                record_controller_pak: cli.record_controller_pak,
                 record_flight: cli.record_flight.or(file.debug.record_flight),
                 replay_flight: cli.replay_flight.or(file.debug.replay_flight),
                 export_video: cli.export_video.or(file.debug.export_video),
@@ -1980,6 +1990,15 @@ impl Knobs {
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
         let cli = Cli::parse();
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        if cli.record_flight.is_some() {
+            // Never import, discover or even open a profile before isolation.
+            if cli.config.is_some() {
+                eprintln!("Recording requires the built-in settings. Remove --config.");
+                std::process::exit(2);
+            }
+            return Self::resolve(cli, None, |_| None);
+        }
         #[cfg(windows)]
         let cli = {
             let mut cli = cli;
@@ -2682,6 +2701,8 @@ pub fn build_info_json() -> String {
         features.push("rt64");
     }
 
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    features.push("play-recording");
     let payload = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "engine_revision": engine_revision,

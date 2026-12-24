@@ -670,7 +670,10 @@ fn netplay_cli_rejects_alternate_launch_modes() {
 }
 
 #[test]
-fn flight_cli_flags_fail_loudly_until_live_shell_pump_is_wired() {
+fn incomplete_flight_cli_flags_fail_loudly() {
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    assert_cli_rejected(&["--record-flight", "flight.json"], "--record-flight needs");
+    #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
     assert_cli_rejected(
         &["--record-flight", "flight.json"],
         "--record-flight is not yet wired",

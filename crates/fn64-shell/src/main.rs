@@ -280,6 +280,17 @@ fn launch_knobs() -> Option<cli::Knobs> {
             std::process::exit(2);
         }
     }
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    if knobs.debug.record_flight.is_some() {
+        if native_program::running() {
+            eprintln!("Recording needs the dynamic lab build.");
+            std::process::exit(2);
+        }
+        return Some(game::recording::isolated(knobs).unwrap_or_else(|err| {
+            eprintln!("[fn64-shell] {err}");
+            std::process::exit(2)
+        }));
+    }
     if let Some(output) = &knobs.export_app_identity {
         let export_res = if let Some(rom) = &knobs.rom {
             app_identity::export(rom, output)
@@ -313,6 +324,7 @@ fn launch_knobs() -> Option<cli::Knobs> {
         eprintln!("[fn64-shell] {conflict}");
         std::process::exit(2);
     }
+    #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
     if knobs.debug.record_flight.is_some() {
         eprintln!(
             "[fn64-shell] --record-flight is not yet wired to capture live controller polls in the interactive shell"
@@ -763,6 +775,8 @@ const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTR
 /// unresolved `recomp_entrypoint`.
 #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
 mod game {
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    pub(crate) mod recording;
     #[cfg(fn64_game_linked)]
     mod field_replay;
     mod guest_rdram;
@@ -941,6 +955,8 @@ mod game {
         save_states: Option<crate::save_states::SaveStates>,
         save_state_board: crate::save_states::SaveStateBoard,
         title_settings: Option<crate::title::TitleSettingsState>,
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        recording: Option<recording::Recording>,
         flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
         /// Presentation-only wgpu geometry/texture-pack control handle (present
         /// whenever `WgpuBackend` is active, independent of widescreen support).
@@ -1289,12 +1305,21 @@ mod game {
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
             #[cfg(fn64_game_linked)]
             let mut replay_file_sha = None;
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let mut recorded_file = None;
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let capture = capture || knobs.debug.record_flight.is_some();
             let ingested = fn64_rom_intake::read_rom_file(&rom_path)
                 .and_then(|raw| {
                     #[cfg(fn64_game_linked)]
                     if knobs.field_replay.is_some() {
                         use sha2::Digest as _;
                         replay_file_sha = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                    }
+                    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                    if knobs.debug.record_flight.is_some() {
+                        use sha2::Digest as _;
+                        recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
                     }
                     fn64_rom_intake::ingest_rom_payload(raw)
                 })
@@ -1330,7 +1355,18 @@ mod game {
             let manifest = crate::title::LINKED_TITLE_MANIFEST.as_ref();
             #[cfg(not(fn64_game_linked))]
             let (prepared_rom, manifest) = {
-                let prepared = fn64_session::PreparedRom::discover(
+                let discover = fn64_session::PreparedRom::discover;
+                #[cfg(all(test, feature = "play-recording"))]
+                let discover = |rom: &[u8], options| {
+                    if recording::SYNTHETIC.get() {
+                        Ok(fn64_session::PreparedRom::from_boot_bank_for_test(
+                            rom.to_vec(), 0x1000, 0x101000, 0x8000_0400, options,
+                        ))
+                    } else {
+                        discover(rom, options)
+                    }
+                };
+                let prepared = discover(
                     &rom_bytes,
                     fn64_session::DiscoverOptions {
                         log_tag: Some("fn64-shell"),
@@ -1400,6 +1436,15 @@ mod game {
                     &raw_title_settings,
                     &rom_bytes,
                 ) {
+                plugin.with_controller_pak_by_default()
+            } else {
+                plugin
+            };
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let plugin = if recorded_file.is_some()
+                && knobs.debug.record_controller_pak
+                    .unwrap_or_else(|| recording::controller_pak(&rom_bytes))
+            {
                 plugin.with_controller_pak_by_default()
             } else {
                 plugin
@@ -2156,6 +2201,10 @@ mod game {
             let port_count = manifest
                 .map_or(4, |m| usize::from(m.port_count))
                 .clamp(1, 4);
+            // A hotplug can arrive between checking the mask and syncing the PIF.
+            // During capture no second port may be admitted, even for one step.
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let port_count = if recorded_file.is_some() { 1 } else { port_count };
             use crate::netplay::ExecutionLane;
             #[cfg(fn64_game_linked)]
             let lane = match knobs.recomp {
@@ -2244,7 +2293,25 @@ mod game {
                 fn64_abi::attach_controller_pak(0, pak);
             }
 
-            let flight_recorder = if knobs.debug.ui || knobs.debug.record_flight.is_some() {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let recording = knobs.debug.record_flight.as_ref().map(|path| {
+                let control = wgpu_control.as_ref().expect("recording needs wgpu");
+                control.set_vi_edge_blanking(false);
+                recording::Recording::start(
+                    path,
+                    identity.id(),
+                    recorded_file.as_deref().expect("recording digest"),
+                    save_chip.save_type().expect("runtime cartridge save"),
+                    enable_controller_pak,
+                )
+                .unwrap_or_else(|err| {
+                    eprintln!("Could not create a new recording ({}). Check the folder and free space.", err.kind());
+                    std::process::exit(2)
+                })
+            });
+            let flight_recorder = if knobs.debug.ui
+                || (!cfg!(feature = "play-recording") && knobs.debug.record_flight.is_some())
+            {
                 let profile_paths = knobs.profile_paths();
                 let export_dir = profile_paths.bug_reports_dir();
                 let sim_digest =
@@ -2305,6 +2372,8 @@ mod game {
                 stall_fade: Default::default(),
                 identity,
                 title_settings: Some(title_settings),
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                recording,
                 flight_recorder,
                 wgpu_control,
                 vi_standard: match tv_type {
@@ -2467,6 +2536,8 @@ mod game {
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
                 fn64_abi::advance_virtual_time(target)
             };
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            self.observe_play(true);
             Ok((
                 advance.controller_input_wait().is_none(),
                 self.after_advance()?,
@@ -2496,6 +2567,8 @@ mod game {
         /// not arrived; it returns `None` and the next call resumes it.
         #[cfg(not(fn64_game_linked))]
         fn pump_guest_kernel_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+            #[cfg(feature = "play-recording")]
+            self.begin_play_pump();
             let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
             let lockstep = self.netplay.is_some();
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
@@ -2571,12 +2644,18 @@ mod game {
                     return Ok(None);
                 }
             }
+            #[cfg(feature = "play-recording")]
+            self.observe_play(false);
             self.publish_rumble();
             Ok(Some(field.drain.finish(fn64_abi::vi_swap_count())))
         }
 
         /// Push controller levels the window changed since the last step.
         fn push_live_pads(&mut self) {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            if self.recording.is_some() {
+                return;
+            }
             for port in 0..4 {
                 let state = self.pad_latch.load_port(port);
                 if state != self.last_pushed_pads[port] {
@@ -3923,6 +4002,8 @@ mod game {
         /// Before programming VI, boot can only pace against guest work and
         /// exact device deadlines.
         fn boot_step(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            self.begin_play_pump();
             if let Some(target) = self.boot_held_advance {
                 let (reached, disposition) = self.advance_device(target)?;
                 self.boot_held_advance = (!reached).then_some(target);
@@ -3947,6 +4028,8 @@ mod game {
                 fn64_abi::run_one_step()
             };
             let disposition = self.after_advance()?;
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            self.observe_play(false);
             if stepped || disposition == AdvanceDisposition::Stalled {
                 return Ok(disposition);
             }
@@ -3961,6 +4044,8 @@ mod game {
                 "pre-VI device deadline regressed from {current} to {next}"
             );
             let (reached, disposition) = self.advance_device(next)?;
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            self.observe_play(false);
             self.boot_held_advance = (!reached).then_some(next);
             Ok(disposition)
         }
@@ -4504,6 +4589,10 @@ mod game {
         }
 
         fn command(&mut self, _endpoint: &Endpoint, command: EmuCommand) -> Flow {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            if self.recording.is_some() {
+                self.play_command(&command);
+            }
             match command {
                 EmuCommand::Start {
                     worker_presentation,
@@ -5031,7 +5120,9 @@ mod game {
             });
         let mut app = WindowApp::new(session, ready, effective_knobs.settings, room);
         #[cfg(not(fn64_game_linked))]
-        if let Some(rom) = &effective_knobs.rom {
+        if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
+            !cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none()
+        }) {
             let running = crate::native_program::running();
             app.offer_native_build(&effective_knobs, rom, running);
         }
@@ -5051,7 +5142,11 @@ mod game {
             .or_else(|| app.exit_code())
             .or(emulation_code)
             .unwrap_or(0);
-        if app.restart_requested() && exit_code == 0 && effective_knobs.netplay.is_none() {
+        if app.restart_requested()
+            && exit_code == 0
+            && effective_knobs.netplay.is_none()
+            && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
+        {
             let err = match app.next_rom() {
                 Some(dropped) => crate::relaunch::start_players_game(dropped),
                 None => crate::relaunch::relaunch_process(effective_knobs.rom.as_deref()),
@@ -5093,6 +5188,18 @@ mod game {
             return;
         }
         use std::io::Write as _;
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        if shell.recording.is_some() {
+            let reason = if fn64_abi::session_crash().is_some()
+                || shell.exit_code.unwrap_or_default() != 0
+                || matches!(path, "window-create-failed" | "window-session-dropped")
+            {
+                recording::End::Error
+            } else {
+                recording::End::Complete
+            };
+            shell.end_play(reason);
+        }
         let final_geometry = shell.geometry_checkpoint();
         shell.geometry_heartbeat("final", &final_geometry, false, None);
         fn64_render_wgpu::PresentationGeometryControl::trace_flush();
