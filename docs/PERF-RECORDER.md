@@ -27,6 +27,7 @@ as unknown. Neither establishes a pass.
 | `game` | First 12 lowercase hex digits of the normalized ROM SHA-256 |
 | `engine_revision`, `mac_model` | Native cache revision or source HEAD when available, and macOS hardware model |
 | `engine` | `dynamic` or `native` resident program. Native covers compiled resident code and native overlay images, with dynamic fallback. |
+| `execution_lane` | What the engine was built with, as online play names it: `dynamic`, `native-resident`, `native-overlays`, `linked-c` or `linked-rs`. Reports from before 2026-12-24 lack it. |
 | `settings` | Effective renderer, requested audio output, render scale, MSAA, presentation frame rate, VI deblur and CRT mode at export |
 | `pumps`, `late_by_cause` | Session pump count and counts of budget breaches by primary cause |
 | `between_pumps` | Count of gaps after both the previous finish and the scheduled start that exceed a field budget |

@@ -798,16 +798,24 @@ mod tests {
         );
     }
 
-    /// Online play refuses a player whose build compiled something else.
+    /// Online play refuses a player whose build compiled something else, so
+    /// what a driver says it compiled is what it has to hand over.
     #[test]
     fn a_shell_driver_says_what_was_compiled() {
         use clap::Parser;
-        let bank = MaterializedPackedBank {
-            bank: "boot".into(),
-            bank_id: 1,
-            blocks: Vec::new(),
-        };
-        let plan = OverlayPlan::resident_only(&bank);
+        let [resident, overlay] =
+            [("boot", 1, 0x8000_0400), ("overlay", 2, 0x8010_0000)].map(|(name, id, start_va)| {
+                MaterializedPackedBank {
+                    bank: name.into(),
+                    bank_id: id,
+                    blocks: vec![fn64_discover::block_pack::MaterializedPackedBlock {
+                        start_va,
+                        words: vec![0x03e0_0008, 0],
+                    }],
+                }
+            });
+        let plan = OverlayPlan::resident_only(&resident);
+        let banks = [resident, overlay];
         for (policy, code) in [
             ("refuse", "Resident"),
             ("dynamic", "Resident"),
@@ -822,11 +830,29 @@ mod tests {
                 "--overlays",
                 policy,
             ]);
-            let banks = std::slice::from_ref(&bank);
+            let overlays = policy == "native";
+            let banks = &banks[..1 + usize::from(overlays)];
             let driver =
                 render_field_driver(&[], &[], banks, &plan, [7; 32], &args, "0123abcd", "false");
             let call = format!(", fn64_shell_play::NativeCode::{code}, program);");
             assert!(driver.contains(&call), "{policy}: {driver}");
+
+            let body = |function: &str| {
+                let (_, rest) = driver.split_once(&format!("\nfn {function}("))?;
+                Some(rest.split_once("\n}").expect("a function ends").0)
+            };
+            let program = body("program").expect("a shell driver has a program");
+            assert_eq!(
+                program.contains("\n    stage_overlays();"),
+                overlays,
+                "{policy}: {driver}"
+            );
+            let image = "GeneratedBankV1 { code: code_bank_1(), runner: run_rom_bank_1,";
+            assert_eq!(
+                body("stage_overlays").is_some_and(|stage| stage.contains(image)),
+                overlays,
+                "{policy}: {driver}"
+            );
         }
     }
 

@@ -384,7 +384,7 @@ pub enum ExecutionLane {
     LinkedRust,
     Dynamic,
     /// Compiled resident code; overlays run dynamically.
-    Native,
+    NativeResident,
     /// Compiled resident code and overlays.
     NativeOverlays,
 }
@@ -397,18 +397,19 @@ impl ExecutionLane {
         use fn64_boot_harness::field_replay::ReplayClock;
         match self {
             Self::LinkedC => ReplayClock::LinkedC,
-            Self::LinkedRust | Self::Dynamic | Self::Native | Self::NativeOverlays => {
+            Self::LinkedRust | Self::Dynamic | Self::NativeResident | Self::NativeOverlays => {
                 ReplayClock::Rust(revision)
             }
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::LinkedC => "linked-c",
             Self::LinkedRust => "linked-rs",
             Self::Dynamic => "dynamic",
-            Self::Native => "native",
+            // Never "native" again: builds with and without overlays both used it.
+            Self::NativeResident => "native-resident",
             Self::NativeOverlays => "native-overlays",
         }
     }
@@ -1226,7 +1227,7 @@ mod tests {
         assert_eq!(settings.digest_for(Block), settings.digest_for(Issue));
         for lane in [
             ExecutionLane::Dynamic,
-            ExecutionLane::Native,
+            ExecutionLane::NativeResident,
             ExecutionLane::NativeOverlays,
             ExecutionLane::LinkedRust,
         ] {
@@ -1269,7 +1270,7 @@ mod tests {
                 ..base()
             },
             SimulationSettings {
-                lane: ExecutionLane::Native,
+                lane: ExecutionLane::NativeResident,
                 ..base()
             },
             SimulationSettings {
@@ -1283,8 +1284,8 @@ mod tests {
         ] {
             assert_ne!(base().digest(), distinct.digest());
         }
-        use ExecutionLane::{Dynamic, LinkedC, LinkedRust, Native, NativeOverlays};
-        let lanes = [LinkedC, LinkedRust, Dynamic, Native, NativeOverlays];
+        use ExecutionLane::{Dynamic, LinkedC, LinkedRust, NativeOverlays, NativeResident};
+        let lanes = [LinkedC, LinkedRust, Dynamic, NativeResident, NativeOverlays];
         let digests = lanes.map(|lane| SimulationSettings { lane, ..base() }.digest());
         for (at, digest) in digests.iter().enumerate() {
             assert!(!digests[..at].contains(digest), "{:?}", lanes[at]);

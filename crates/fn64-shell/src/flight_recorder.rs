@@ -989,7 +989,7 @@ mod tests {
                 fn64_runtime::field_costs::begin(fn64_abi::thread_cpu_time);
             }
             let mut perf =
-                measure.then(|| crate::perf::Recorder::new(crate::perf::Engine::Native, None));
+                measure.then(|| crate::perf::Recorder::new(crate::netplay::ExecutionLane::NativeOverlays, None));
             let mut wall = std::time::Instant::now();
             let mut field_start = perf.as_ref().map(|_| crate::perf::Snapshot::at(wall));
             let mut trace = Vec::new();

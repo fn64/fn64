@@ -1754,7 +1754,7 @@ mod session {
             on_shell_session_thread(|| {
                 let rig = Rig::new(0x73);
                 let mut states = rig.open();
-                let mut perf = crate::perf::Recorder::new(crate::perf::Engine::Dynamic, None);
+                let mut perf = crate::perf::Recorder::new(crate::netplay::ExecutionLane::Dynamic, None);
                 assert!(!states.restore(Restore::Undo, None, &mut perf));
                 assert_eq!(perf.load_count(), 0);
                 states.save(StateSlot::One, None);

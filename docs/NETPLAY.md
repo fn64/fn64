@@ -389,11 +389,13 @@ exits. Every netplay session reports its digest cost and poll rate on exit.
 The handshake carries the normalized ROM SHA-256, television standard, semantic
 build fingerprint, and simulation-policy digest. The versioned policy digest
 covers the applied title settings, active ports, whether P1 has a Controller
-Pak, the execution lane (`dynamic`, `native`, `native-overlays`, `linked-c`, or
+Pak, the execution lane (`dynamic`, `native-resident`, `native-overlays`, `linked-c`, or
 `linked-rs`), the resolved renderer and its wgpu options, boot handles, resident-section setting,
 and the identity-checked IPL3 boot context on the rs lane. Lanes charge guest time differently, so
-players on different lanes are refused. `native` compiles the resident code and `native-overlays`
-the overlays too. Rooms start every game with `--no-native`, so all their players are on `dynamic`.
+players on different lanes are refused. `native-resident` compiles the resident code and
+`native-overlays` the overlays too. Builds from before 2026-12-24 called both of them `native`, so
+that name is retired and those builds are refused by both. Rooms start every game with
+`--no-native`, so all their players are on `dynamic`.
 Host-local presentation resolution is excluded from the simulation policy. The committed-state digest covers the installed
 save and accessory bytes. Use isolated profiles with matching starting save and
 Pak images when running both peers on one machine.

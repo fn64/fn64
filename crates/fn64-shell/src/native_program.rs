@@ -22,7 +22,7 @@ pub enum NativeCode {
 impl NativeCode {
     pub const fn lane(self) -> ExecutionLane {
         match self {
-            Self::Resident => ExecutionLane::Native,
+            Self::Resident => ExecutionLane::NativeResident,
             Self::ResidentAndOverlays => ExecutionLane::NativeOverlays,
         }
     }
@@ -62,11 +62,16 @@ pub fn covers(rom_sha256: &str) -> bool {
     installed().is_some_and(|installed| installed == rom_sha256)
 }
 
-/// The program to boot this ROM with; `None` boots it dynamically.
-pub fn take_for(rom_sha256: &str) -> Option<(NativeCode, GeneratedProgram)> {
-    let native = INSTALLED.get().filter(|_| covers(rom_sha256))?;
-    RUNNING.store(true, Ordering::Relaxed);
-    Some((native.code, (native.build)()))
+/// The program to boot this ROM with, and the lane that makes of the process.
+/// `None` boots it dynamically, as `allowed` can demand.
+pub fn select(rom_sha256: &str, allowed: bool) -> (Option<GeneratedProgram>, ExecutionLane) {
+    match INSTALLED.get().filter(|_| allowed && covers(rom_sha256)) {
+        Some(native) => {
+            RUNNING.store(true, Ordering::Relaxed);
+            (Some((native.build)()), native.code.lane())
+        }
+        None => (None, ExecutionLane::Dynamic),
+    }
 }
 
 /// Whether the booted game runs its native code.

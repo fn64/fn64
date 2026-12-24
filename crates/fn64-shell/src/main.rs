@@ -2162,27 +2162,28 @@ mod game {
                     crate::SHELL_BOOT_THREAD_PRIORITY,
                 );
             }
+            use crate::netplay::ExecutionLane;
+            #[cfg(fn64_game_linked)]
+            let lane = match knobs.recomp {
+                crate::cli::RecompLane::C => ExecutionLane::LinkedC,
+                crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
+            };
             #[cfg(not(fn64_game_linked))]
-            let generated = (!knobs.no_native)
-                .then(|| crate::native_program::take_for(identity.id()))
-                .flatten();
+            let (generated, lane) =
+                crate::native_program::select(identity.id(), !knobs.no_native);
             #[cfg(not(fn64_game_linked))]
-            if let (Some(_), Some((_, program))) = (&knobs.netplay, &generated) {
+            if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
                 netplay_boot_policy.extend(program.artifact.bytes());
             }
             #[cfg(not(fn64_game_linked))]
-            let (native_code, generated) = generated.unzip();
-            #[cfg(not(fn64_game_linked))]
-            let runs_native_code = native_code.is_some();
-            #[cfg(not(fn64_game_linked))]
             println!(
                 "[fn64-shell] engine: {}",
-                match native_code {
-                    Some(crate::NativeCode::ResidentAndOverlays) =>
+                match lane {
+                    ExecutionLane::NativeOverlays =>
                         "native (compiled resident code and available native overlays, with dynamic fallback)",
-                    Some(crate::NativeCode::Resident) =>
+                    ExecutionLane::NativeResident =>
                         "native (compiled resident code, with dynamic fallback)",
-                    None => "dynamic",
+                    _ => "dynamic",
                 }
             );
             #[cfg(not(fn64_game_linked))]
@@ -2217,14 +2218,6 @@ mod game {
             // During capture no second port may be admitted, even for one step.
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             let port_count = if recorded_file.is_some() { 1 } else { port_count };
-            use crate::netplay::ExecutionLane;
-            #[cfg(fn64_game_linked)]
-            let lane = match knobs.recomp {
-                crate::cli::RecompLane::C => ExecutionLane::LinkedC,
-                crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
-            };
-            #[cfg(not(fn64_game_linked))]
-            let lane = native_code.map_or(ExecutionLane::Dynamic, crate::NativeCode::lane);
             let simulation_digest = |ports| {
                 let renderer = if active_renderer == "wgpu" {
                     format!("{active_renderer}:{:?}", knobs.render.wgpu)
@@ -2461,18 +2454,7 @@ mod game {
                 video_sync_landmark: None,
                 reported_av_sync_pair: false,
                 av_sync_frame_dump_dir: knobs.diagnostics.sinks.av_sync_frame_dump.clone(),
-                perf: crate::perf::Recorder::new(
-                    {
-                        #[cfg(fn64_game_linked)]
-                        let runs_native_code = true;
-                        if runs_native_code {
-                            crate::perf::Engine::Native
-                        } else {
-                            crate::perf::Engine::Dynamic
-                        }
-                    },
-                    knobs.diagnostics.perf_probe,
-                ),
+                perf: crate::perf::Recorder::new(lane, knobs.diagnostics.perf_probe),
                 perf_report: knobs.diagnostics.perf_report.clone(),
                 audio_enabled: knobs.audio.enabled,
                 pump_census: crate::pump_census::PumpCensus::new(),

@@ -3,6 +3,9 @@
 #[allow(dead_code)]
 #[path = "../src/netplay.rs"]
 mod netplay;
+#[allow(dead_code)]
+#[path = "../src/native_program.rs"]
+mod native_program;
 
 use std::fs::{self, File};
 use std::io;
@@ -51,29 +54,92 @@ fn wait_for_file(path: &Path, deadline: Instant) -> String {
     })
 }
 
+/// What a peer's executable carries. The lane follows from the shell's own
+/// `native_program::select`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Build {
+    Nothing,
+    Resident,
+    Overlays,
+    /// Started with `--no-native`.
+    OverlaysRefused,
+    OverlaysOfAnotherRom,
+    /// A build from before the lanes had names of their own.
+    Legacy,
+}
+
+const BUILDS: [Build; 6] = [
+    Build::Nothing,
+    Build::Resident,
+    Build::Overlays,
+    Build::OverlaysRefused,
+    Build::OverlaysOfAnotherRom,
+    Build::Legacy,
+];
+
+/// The policy digest (v3, block timing) that this fixture's settings had on the
+/// retired "native" lane. Frozen: that name is gone from the source.
+const LEGACY_POLICY: &str = "0d63cd0e3d66b82943f4a5b22ed5d301cb3b1e84e4c288fad5da6138eacddc14";
+
+impl Build {
+    fn lane(self) -> netplay::ExecutionLane {
+        use native_program::NativeCode;
+        let (code, digest) = match self {
+            Self::Nothing | Self::Legacy => (None, [0; 32]),
+            Self::Resident => (Some(NativeCode::Resident), [0; 32]),
+            Self::Overlays | Self::OverlaysRefused => {
+                (Some(NativeCode::ResidentAndOverlays), [0; 32])
+            }
+            Self::OverlaysOfAnotherRom => (Some(NativeCode::ResidentAndOverlays), [1; 32]),
+        };
+        if let Some(code) = code {
+            native_program::install(digest, code, synthetic_program);
+        }
+        let (program, lane) =
+            native_program::select(&"00".repeat(32), self != Self::OverlaysRefused);
+        assert_eq!(
+            program.is_some(),
+            matches!(self, Self::Resident | Self::Overlays)
+        );
+        lane
+    }
+}
+
+fn synthetic_program() -> fn64_session::GeneratedProgram {
+    use fn64_cpu_runtime::{BankId, CodeBank, GuestPc, ProgramArtifactIdentity};
+    fn64_session::GeneratedProgram {
+        rom_digest: [0; 32],
+        code: CodeBank::new(BankId::new(1), GuestPc::new(0x8000_0400), vec![0]).unwrap(),
+        runner: |_, _, _, _| unreachable!("nothing executes in this fixture"),
+        artifact: ProgramArtifactIdentity::new([1; 32]),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     Match,
     ZeroDelay,
     HandshakeMismatch,
-    /// The guest's native build has overlays, the host's does not.
-    OtherNativeCode,
+    Builds {
+        host: Build,
+        guest: Build,
+    },
     Desync,
 }
 
 impl Scenario {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Self::Match => "match",
-            Self::ZeroDelay => "zero-delay",
-            Self::HandshakeMismatch => "mismatch",
-            Self::OtherNativeCode => "other-native-code",
-            Self::Desync => "desync",
+            Self::Match => "match".into(),
+            Self::ZeroDelay => "zero-delay".into(),
+            Self::HandshakeMismatch => "mismatch".into(),
+            Self::Builds { host, guest } => format!("{host:?}+{guest:?}"),
+            Self::Desync => "desync".into(),
         }
     }
 
     fn poll_count(self) -> u64 {
-        if matches!(self, Self::ZeroDelay) {
+        if matches!(self, Self::ZeroDelay | Self::Builds { .. }) {
             8
         } else {
             POLLS
@@ -93,9 +159,20 @@ impl Scenario {
             "match" => Self::Match,
             "zero-delay" => Self::ZeroDelay,
             "mismatch" => Self::HandshakeMismatch,
-            "other-native-code" => Self::OtherNativeCode,
             "desync" => Self::Desync,
-            _ => panic!("unknown soak scenario {raw}"),
+            _ => {
+                let build = |name: &str| {
+                    BUILDS
+                        .into_iter()
+                        .find(|build| format!("{build:?}") == name)
+                        .unwrap_or_else(|| panic!("unknown soak scenario {raw}"))
+                };
+                let (host, guest) = raw.split_once('+').unwrap_or((raw, raw));
+                Self::Builds {
+                    host: build(host),
+                    guest: build(guest),
+                }
+            }
         }
     }
 }
@@ -302,17 +379,17 @@ fn netplay_soak_child_worker() {
     let mut rdram = Rdram::new(DEFAULT_RDRAM_SIZE);
     // SAFETY: rdram stays live through the fixture and the session's teardown.
     unsafe { fn64_abi::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    let build = match scenario {
+        Scenario::Builds { host, guest: other } => [host, other][usize::from(guest)],
+        _ => Build::Nothing,
+    };
     let settings = netplay::SimulationSettings {
         title_digest: Some(
             [u8::from(guest && matches!(scenario, Scenario::HandshakeMismatch)); 32],
         ),
         ports: config.ports(),
         controller_pak: false,
-        lane: match (scenario, guest) {
-            (Scenario::OtherNativeCode, false) => netplay::ExecutionLane::Native,
-            (Scenario::OtherNativeCode, true) => netplay::ExecutionLane::NativeOverlays,
-            _ => netplay::ExecutionLane::Dynamic,
-        },
+        lane: build.lane(),
         renderer: "none",
         boot_policy: &[],
     };
@@ -320,7 +397,11 @@ fn netplay_soak_child_worker() {
         rom_sha256: [0; 32],
         tv_type: TvType::Ntsc,
         save_type: netplay::save_type_mode(fn64_boot_harness::CartridgeSaveChip::None),
-        simulation_settings: settings.digest(),
+        simulation_settings: if build == Build::Legacy {
+            SimulationPolicyDigest::from_bytes(netplay::parse_hex(LEGACY_POLICY).unwrap())
+        } else {
+            settings.digest()
+        },
     });
     let mut session = NetplaySession::install_with_socket(socket, config, handshake).unwrap();
     if !guest && matches!(scenario, Scenario::Match) {
@@ -479,15 +560,48 @@ fn two_process_zero_delay_with_a_peer_that_owns_no_ports() {
     assert_matching_trace(&run_pair(scenario), scenario.poll_count());
 }
 
+fn assert_refused(scenario: Scenario) {
+    for (status, log) in run_pair(scenario) {
+        let name = scenario.name();
+        assert_eq!(status.code(), Some(1), "{name}: {log}");
+        assert!(
+            log.contains("HandshakeRejected SimulationPolicy"),
+            "{name}: {log}"
+        );
+        assert!(log.contains("COMMITTED 0"), "{name}: {log}");
+    }
+}
+
 #[test]
 fn two_process_loopback_handshake_mismatch_fails_loudly() {
-    for scenario in [Scenario::HandshakeMismatch, Scenario::OtherNativeCode] {
-        for (status, log) in run_pair(scenario) {
-            assert_eq!(status.code(), Some(1), "{log}");
-            assert!(log.contains("HandshakeRejected SimulationPolicy"), "{log}");
-            assert!(log.contains("COMMITTED 0"), "{log}");
+    assert_refused(Scenario::HandshakeMismatch);
+}
+
+#[test]
+fn only_players_with_the_same_native_code_are_matched() {
+    use Build::{Legacy, Nothing, Overlays, OverlaysOfAnotherRom, OverlaysRefused, Resident};
+    std::thread::scope(|scope| {
+        for (host, guest) in [
+            (Resident, Resident),
+            (Overlays, Overlays),
+            (Nothing, OverlaysRefused),
+            (Nothing, OverlaysOfAnotherRom),
+        ] {
+            scope.spawn(move || {
+                let scenario = Scenario::Builds { host, guest };
+                assert_matching_trace(&run_pair(scenario), scenario.poll_count());
+            });
         }
-    }
+        for (host, guest) in [
+            (Resident, Overlays),
+            (Nothing, Resident),
+            (Nothing, Overlays),
+            (Legacy, Resident),
+            (Legacy, Overlays),
+        ] {
+            scope.spawn(move || assert_refused(Scenario::Builds { host, guest }));
+        }
+    });
 }
 
 #[test]

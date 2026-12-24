@@ -20,7 +20,7 @@ fn planted_stalls_and_ambiguous_work() {
         cpu_ns: Some(STALL),
         ..pump(2)
     };
-    let mut rec = Recorder::new(Engine::Native, None);
+    let mut rec = Recorder::new(ExecutionLane::NativeOverlays, None);
     for (row, cause) in [
         (
             Row {
@@ -113,7 +113,7 @@ fn planted_stalls_and_ambiguous_work() {
 
 #[test]
 fn audio_only_gap_keeps_context_across_wrap_and_long_quiet_tail() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let before = (rec.recent.capacity(), rec.incidents.capacity());
     for i in 1..2000 {
         let gap_slots = if i == 600 || i == 700 { 48 } else { 0 };
@@ -147,7 +147,7 @@ fn audio_only_gap_keeps_context_across_wrap_and_long_quiet_tail() {
 
 #[test]
 fn exports_only_whitelisted_fields_and_session_totals() {
-    let mut rec = Recorder::new(Engine::Native, None);
+    let mut rec = Recorder::new(ExecutionLane::NativeOverlays, None);
     let id = crate::game_identity::GameIdentity::from_manifest_title_and_sha(
         "sensitive",
         &"ab".repeat(32),
@@ -186,6 +186,7 @@ fn exports_only_whitelisted_fields_and_session_totals() {
     assert_eq!(json["schema"], "fn64.performance.v1");
     assert_eq!(json["game"], "abababababab");
     assert_eq!(json["engine"], "native");
+    assert_eq!(json["execution_lane"], "native-overlays");
     assert_eq!(
         json["progress"]["slowest_second"]["outside_native_share"],
         "unknown"
@@ -208,10 +209,32 @@ fn exports_only_whitelisted_fields_and_session_totals() {
 }
 
 #[test]
+fn a_report_tells_the_two_native_builds_apart() {
+    let id = crate::game_identity::GameIdentity::from_manifest_title_and_sha("", &"ab".repeat(32))
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    for (lane, engine, name) in [
+        (ExecutionLane::Dynamic, "dynamic", "dynamic"),
+        (ExecutionLane::NativeResident, "native", "native-resident"),
+        (ExecutionLane::NativeOverlays, "native", "native-overlays"),
+        (ExecutionLane::LinkedRust, "native", "linked-rs"),
+    ] {
+        let video = crate::video_config::VideoConfig::default();
+        let saved = Recorder::new(lane, None)
+            .save(&temp.path().join(name), &id, "wgpu", true, &video)
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        assert_eq!(json["engine"], engine, "{name}");
+        assert_eq!(json["execution_lane"], name);
+    }
+}
+
+#[test]
 fn target_follows_live_vi_registers_and_tv_clock() {
     use fn64_runtime::TvType;
 
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     for (tv, h, v) in [
         (TvType::Ntsc, 3093, 525),
         (TvType::Ntsc, 3093, 521),
@@ -236,7 +259,7 @@ fn target_follows_live_vi_registers_and_tv_clock() {
 
 #[test]
 fn present_interval_is_consumed_once() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let t = Instant::now();
     rec.submitted(t, None);
     rec.submitted(t + Duration::from_millis(32), Some(t));
@@ -271,7 +294,7 @@ fn cli_enables_export_only_on_request() {
 
 #[test]
 fn debt_is_attached_to_the_preceding_pump_and_all_its_copies() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     rec.record(Row {
         gap_slots: Some(8),
         ..pump(1)
@@ -303,7 +326,7 @@ fn only_actual_audio_contributes_to_sound() {
 #[cfg(unix)]
 #[test]
 fn sleeping_thread_is_off_cpu() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let t = Instant::now();
     let start = rec.begin(t, t);
     std::thread::sleep(Duration::from_millis(30));
@@ -351,7 +374,7 @@ fn perf_cost_three_arms() {
         for round in 0..15 {
             for j in 0..3 {
                 let arm = (round + j) % 3;
-                let mut rec = Recorder::new(Engine::Dynamic, arms[arm]);
+                let mut rec = Recorder::new(ExecutionLane::Dynamic, arms[arm]);
                 let t = cpu();
                 for _ in 0..8 {
                     let wall = Instant::now();
@@ -389,7 +412,7 @@ fn perf_cost_three_arms() {
 #[test]
 fn finish_splits_nested_work_and_requires_evidence() {
     const MS: u64 = 1_000_000;
-    let mut rec = Recorder::new(Engine::Native, None);
+    let mut rec = Recorder::new(ExecutionLane::NativeOverlays, None);
     let mut plant = |wall: u64,
                      cpu: Option<u64>,
                      executor: u64,
@@ -454,7 +477,7 @@ fn finish_splits_nested_work_and_requires_evidence() {
 
 #[test]
 fn slow_pump_debt_is_separate_from_small_gaps() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let mut row = pump(1);
     row.wall_ns = 60_000_000;
     row.end_ns = row.wall_ns;
@@ -480,7 +503,7 @@ fn slow_pump_debt_is_separate_from_small_gaps() {
 
 #[test]
 fn a_late_start_alone_keeps_both_sides_after_wrap() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     for i in 1..=600 {
         rec.record(pump(i));
     }
@@ -516,7 +539,7 @@ fn a_late_start_alone_keeps_both_sides_after_wrap() {
 
 #[test]
 fn deadlines_absorb_jitter_but_preserve_a_real_deficit() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let hz = fn64_runtime::CPU_CLOCK_HZ as u64;
     let edge = |i| fn64_runtime::EmulatedInstant::new(i * hz * 16 / 1000);
     let mut clock = crate::timing::EmulatedWallClock::new(edge(0u64), rec.epoch);
@@ -566,7 +589,7 @@ fn deadlines_absorb_jitter_but_preserve_a_real_deficit() {
 
 #[test]
 fn loads_undo_and_redo_keep_independent_speed_segments() {
-    let mut rec = Recorder::new(Engine::Dynamic, None);
+    let mut rec = Recorder::new(ExecutionLane::Dynamic, None);
     let hz = fn64_runtime::CPU_CLOCK_HZ as u64;
     for (index, (base, percent)) in [(0, 75), (120, 75), (1, 50), (125, 100)]
         .into_iter()
@@ -598,7 +621,7 @@ fn loads_undo_and_redo_keep_independent_speed_segments() {
 
 #[test]
 fn native_image_selection_inside_the_executor_is_first_visit_work() {
-    let mut rec = Recorder::new(Engine::Native, None);
+    let mut rec = Recorder::new(ExecutionLane::NativeOverlays, None);
     let mut start = Snapshot::at(rec.epoch);
     start.cpu = Some(Duration::ZERO);
     let mut end = start;
@@ -613,7 +636,7 @@ fn native_image_selection_inside_the_executor_is_first_visit_work() {
 
 #[test]
 fn image_checks_inside_rsp_have_already_left_guest_time() {
-    let mut rec = Recorder::new(Engine::Native, None);
+    let mut rec = Recorder::new(ExecutionLane::NativeOverlays, None);
     let mut start = Snapshot::at(rec.epoch);
     start.cpu = Some(Duration::ZERO);
     let mut end = start;

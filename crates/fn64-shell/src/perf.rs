@@ -2,6 +2,7 @@
 
 mod progress;
 
+use crate::netplay::ExecutionLane;
 use crate::pump_census::PumpSample;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -108,7 +109,7 @@ fn ns(t: Duration) -> u64 {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Engine {
+enum Engine {
     Native,
     #[default]
     Dynamic,
@@ -290,6 +291,7 @@ impl Snapshot {
 pub struct Recorder {
     probe: Option<crate::cli::PerfProbe>,
     epoch: Instant,
+    lane: ExecutionLane,
     engine: Engine,
     recent: VecDeque<Row>,
     incidents: VecDeque<Row>,
@@ -326,12 +328,16 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(engine: Engine, probe: Option<crate::cli::PerfProbe>) -> Self {
+    pub fn new(lane: ExecutionLane, probe: Option<crate::cli::PerfProbe>) -> Self {
         fn64_abi::record_pump_stages(probe.is_none());
         Self {
             probe,
             epoch: Instant::now(),
-            engine,
+            lane,
+            engine: match lane {
+                ExecutionLane::Dynamic => Engine::Dynamic,
+                _ => Engine::Native,
+            },
             recent: VecDeque::with_capacity(HISTORY),
             incidents: VecDeque::with_capacity(RETAINED),
             slowest_second_rows: VecDeque::with_capacity(HISTORY),
@@ -695,6 +701,7 @@ impl Recorder {
             "game": &identity.id()[..12],
             "engine_revision": revision,
             "engine": self.engine,
+            "execution_lane": self.lane.name(),
             "mac_model": model(),
             "settings": {
                 "renderer": match renderer {
