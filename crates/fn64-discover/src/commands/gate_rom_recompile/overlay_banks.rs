@@ -801,9 +801,13 @@ pub(super) mod tests {
             .collect()
     }
 
+    pub(in super::super) fn plan_with_two_images() -> OverlayPlan {
+        shared_slot(&[0x2402_000b, JR_RA, 0]).plan()
+    }
+
     #[test]
     fn overlays_sharing_a_slot_are_both_native() {
-        let plan = shared_slot(&[0x2402_000b, JR_RA, 0]).plan();
+        let plan = plan_with_two_images();
         assert!(plan.excluded.is_empty());
         // The hull of `a` includes the words discovery left open.
         assert_eq!(

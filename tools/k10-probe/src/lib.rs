@@ -7,6 +7,8 @@
 mod boot;
 mod cpu_trace;
 mod panic_counters;
+#[cfg(feature = "turn-check")]
+pub mod turn_check;
 pub use boot::GeneratedProgram;
 
 use fn64_boot_harness::field_replay::{
@@ -319,7 +321,7 @@ pub struct GeneratedProbe {
 }
 
 pub fn run() {
-    run_probe(None);
+    run_tapped(None);
 }
 
 pub fn run_generated(probe: GeneratedProbe) {
@@ -335,7 +337,14 @@ pub fn run_generated(probe: GeneratedProbe) {
         probe.dirty, FN64_DIRTY,
         "generator and K10 tree states differ"
     );
-    run_probe(Some(probe));
+    run_tapped(Some(probe));
+}
+
+fn run_tapped(generated: Option<GeneratedProbe>) {
+    #[cfg(feature = "turn-check")]
+    turn_check::run(|| run_probe(generated));
+    #[cfg(not(feature = "turn-check"))]
+    run_probe(generated);
 }
 
 fn run_probe(generated: Option<GeneratedProbe>) {

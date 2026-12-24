@@ -66,6 +66,9 @@ pub(super) struct Args {
     /// Validate an exact hit without compiling. Report cache_miss if a build slot is needed.
     #[arg(long, requires = "driver_cache")]
     pub(super) cache_only: bool,
+    /// Call every bank through the taps of `build-aot-gate.sh --k10 --turn-check`.
+    #[arg(long, conflicts_with = "driver_cache")]
+    pub(super) turn_check: bool,
     /// A new private executable outside the checkout.
     #[arg(long)]
     pub(super) out: PathBuf,
@@ -76,6 +79,11 @@ pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     if args.driver_cache && args.host == Host::Shell {
         return Err(crate::CommandError::Message(
             "--driver-cache stamps K10 builds only".to_owned(),
+        ));
+    }
+    if args.turn_check && args.host == Host::Shell {
+        return Err(crate::CommandError::Message(
+            "--turn-check is for the field probe only".to_owned(),
         ));
     }
     super::gate_rom_recompile::field_probe::build(args).map_err(crate::CommandError::Message)

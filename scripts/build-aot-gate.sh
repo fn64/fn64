@@ -14,11 +14,14 @@ targets=(-p fn64-discover --bin fn64-discover)
 if [[ $# == 1 && ${1:-} == --k10 ]]; then
   manifest=tools/k10-probe/Cargo.toml
   targets=(--lib --bin fn64-k10-probe)
+elif [[ $# == 2 && $1 == --k10 && $2 == --turn-check ]]; then
+  manifest=tools/k10-probe/Cargo.toml
+  targets=(--lib --bin fn64-k10-probe --features turn-check)
 elif [[ $# == 1 && ${1:-} == --shell ]]; then
   manifest=crates/fn64-shell/play/Cargo.toml
   targets=(--lib)
 elif [[ $# != 0 ]]; then
-  echo 'usage: scripts/build-aot-gate.sh [--k10|--shell]' >&2
+  echo 'usage: scripts/build-aot-gate.sh [--k10 [--turn-check]|--shell]' >&2
   exit 2
 fi
 if revision=$(git rev-parse --verify HEAD 2>/dev/null); then

@@ -426,6 +426,15 @@ fn measured(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompCont
 }
 "#;
 
+/// How a probe's wrapper calls the runner of bank `index`.
+fn bank_call(index: usize, turn_check: bool) -> String {
+    if turn_check {
+        format!("fn64_k10_probe::turn_check::native(run_rom_bank_{index}, entry, budget, ctx, mem)")
+    } else {
+        format!("run_rom_bank_{index}(entry, budget, ctx, mem)")
+    }
+}
+
 fn gap_ranges(plan: &OverlayPlan) -> Vec<std::ops::Range<u32>> {
     let extents = plan
         .gaps
@@ -456,7 +465,9 @@ static CHARGED: AtomicU64 = AtomicU64::new(0);
 
 "#,
         );
-        source.push_str(if native { MEASURED_WITH_GAPS } else { MEASURED });
+        let measured = if native { MEASURED_WITH_GAPS } else { MEASURED };
+        let call = bank_call(0, args.turn_check);
+        source.push_str(&measured.replace(&bank_call(0, false), &call));
         if native {
             let gaps = gap_ranges(plan);
             writeln!(
@@ -468,11 +479,12 @@ static CHARGED: AtomicU64 = AtomicU64::new(0);
             .expect("writing overlay counters");
         }
         for index in overlays.clone() {
+            let call = bank_call(index, args.turn_check);
             writeln!(
                 source,
                 r#"
 fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
-    let run = run_rom_bank_{index}(entry, budget, ctx, mem);
+    let run = {call};
     CHARGED.fetch_add(u64::from(run.instructions), Ordering::Relaxed);
     OVERLAY_CHARGED[{}].fetch_add(u64::from(run.instructions), Ordering::Relaxed);
     run
@@ -678,6 +690,39 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(build("one", "1"), build("two", "8"));
+    }
+
+    /// A bank called any other way would be missing from the check of native
+    /// turns (#1122), and the taps must not reach any other build.
+    #[test]
+    fn only_a_turn_check_driver_calls_its_banks_through_the_tap() {
+        use clap::Parser;
+        let plan = overlay_banks::tests::plan_with_two_images();
+        let (shards, banks) = (plan.emit().unwrap(), plan.banks());
+        assert_eq!(banks.len(), 3);
+        let driver = |extra: &[&str]| {
+            let args = [
+                "build-aot-probe",
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--overlays=native",
+            ];
+            let args = Args::parse_from(args.iter().chain(extra));
+            let units = plan_compile_units(&shards);
+            render_field_driver(
+                &units, &shards, &banks, &plan, [1; 32], &args, "fixture", "false",
+            )
+        };
+        let (plain, shell) = (driver(&[]), driver(&["--host=shell"]));
+        let checked = driver(&["--turn-check"]);
+        assert!(!plain.contains("turn_check") && !shell.contains("turn_check"));
+        for index in 0..banks.len() {
+            let (direct, tapped) = (bank_call(index, false), bank_call(index, true));
+            assert_eq!(plain.matches(&direct).count(), 1);
+            assert_eq!(checked.matches(&direct).count(), 0);
+            assert_eq!(checked.matches(&tapped).count(), 1);
+        }
     }
 
     #[test]

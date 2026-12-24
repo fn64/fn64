@@ -10,6 +10,10 @@ description = "Headless dynamic-mapped boot of one ROM: per-field trace, run rec
 [workspace]
 resolver = "2"
 
+[features]
+# Taps for the check of native turns against the dynamic lane (#1122).
+turn-check = ["fn64-abi/turn-check"]
+
 [dependencies]
 fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
 fn64-audio = { path = "../../crates/fn64-audio" }
