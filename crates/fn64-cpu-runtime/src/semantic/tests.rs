@@ -816,6 +816,7 @@
         };
         let mut storage = vec![0u8; 64];
         let mut raised = std::collections::BTreeSet::new();
+        crate::cpi::set_issue_timing(Some(crate::cpi::TransferPolicy::Carry));
         for shape in 0..(1u32 << 17) {
             // Every opcode with every rs and function field.
             let fields = (random() as u32) & 0x001f_ffc0;
@@ -877,6 +878,7 @@
             assert_eq!(foretold, own.is_some(), "{word:#010x}: {own:?}\n{before:?}");
             raised.extend(own.map(|exception| format!("{exception:?}")));
         }
+        crate::cpi::set_issue_timing(None);
         let expected = [
             "AddressErrorLoad",
             "AddressErrorStore",
@@ -938,6 +940,84 @@
                 let expected = (offset % width != 0).then_some((address_error, Some(addr)));
                 assert_eq!(raised(COP1), expected, "{word:#010x} at {addr:#x}");
                 assert_eq!(raised(0), Some((CoprocessorUnusable, None)));
+            }
+        }
+    }
+
+    /// The handler state a COP1 transfer at `addr` leaves: ExcCode, vector and
+    /// EntryHi, or `None` for a fault that enters no handler.
+    fn cop1_transfer_fault(word: u32, addr: u64, slot: bool) -> Option<(u32, u32, u64)> {
+        let mut storage = vec![0x5a_u8; 64];
+        let mut ctx = RecompContext::new();
+        // $2000 is readable, $3000 invalid, $4000 writable, $5000 past the bus.
+        for (index, hi, lo0, lo1) in [(0, 0x2000, 0x3, 0x1), (1, 0x4000, 0x7, 0x80_0007)] {
+            ctx.cop0_index = index;
+            ctx.cop0_entry_hi = hi;
+            ctx.cop0_entry_lo0 = lo0;
+            ctx.cop0_entry_lo1 = lo1;
+            ctx.tlbwi_record();
+        }
+        ctx.cop0_entry_hi = 0;
+        ctx.cop0_status = 1 << 29;
+        ctx.set_d_bits(2, 7);
+        ctx.set_r(8, addr);
+        let site = if slot {
+            FaultSite::delay_slot(VA)
+        } else {
+            FaultSite::straight(VA)
+        };
+        let mut mem = Rdram::new(&mut storage);
+        let ran = execute_word_at(BANK, site, word, 0, &mut ctx, &mut mem);
+        let Err(StepFault::Cpu { fault, .. }) = ran else {
+            panic!("{word:#010x} at {addr:#x} did not fault");
+        };
+        assert_eq!(ctx.d_bits(2), 7);
+        if !matches!(fault.kind, CpuFaultKind::Exception { .. }) {
+            return None;
+        }
+        let vector = fault.enter_exception(&mut ctx).unwrap().get();
+        assert_eq!(ctx.cop0_badvaddr, addr);
+        let epc = GuestPc::new(VA).sign_extended();
+        assert_eq!((ctx.cop0_epc, ctx.cop0_cause >> 31), (epc, u32::from(slot)));
+        assert!(storage.iter().all(|byte| *byte == 0x5a));
+        Some((ctx.cop0_cause >> 2 & 31, vector, ctx.cop0_entry_hi))
+    }
+
+    #[test]
+    fn the_block_clock_reports_a_misaligned_cop1_translation_fault_first() {
+        const GENERAL: u32 = 0x8000_0180;
+        let transfers = [
+            (0xc502_0000_u32, false, false), // lwc1 $f2,0($t0)
+            (0xe502_0000, true, false),      // swc1 $f2,0($t0)
+            (0xd502_0000, false, true),      // ldc1 $f2,0($t0)
+            (0xf502_0000, true, true),       // sdc1 $f2,0($t0)
+        ];
+        for (word, store, double) in transfers {
+            let code = if store { 3 } else { 2 };
+            let address_error = Some((code + 2, GENERAL, 0));
+            let read_only = if store {
+                Some((1, GENERAL, 0x2000))
+            } else {
+                address_error
+            };
+            let direct_unbacked = 0xffff_ffff_8000_0041;
+            let cases = [
+                (0x0040_0001, Some((code, 0x8000_0000, 0x0040_0000))),
+                (0x3011, Some((code, GENERAL, 0x2000))),
+                (0x2011, read_only),
+                (0x4011, address_error),
+                (0x5011, None),
+                (direct_unbacked, address_error.filter(|_| !double)),
+            ];
+            for (addr, on_block) in cases {
+                for slot in [false, true] {
+                    let fault = cop1_transfer_fault(word, addr, slot);
+                    assert_eq!(fault, on_block, "block: {word:#010x} at {addr:#x}");
+                    crate::cpi::set_issue_timing(Some(crate::cpi::TransferPolicy::Carry));
+                    let fault = cop1_transfer_fault(word, addr, slot);
+                    crate::cpi::set_issue_timing(None);
+                    assert_eq!(fault, address_error, "issue: {word:#010x} at {addr:#x}");
+                }
             }
         }
     }

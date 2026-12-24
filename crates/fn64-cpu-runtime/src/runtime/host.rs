@@ -2280,6 +2280,19 @@ impl<'a> Rdram<'a> {
         }
     }
 
+    /// Whether a misaligned COP1 transfer of `width` bytes gets past its
+    /// translation and backing checks, to an accessor that asserts alignment.
+    pub(crate) fn reaches_storage(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        access: DataAccessKind,
+        width: u64,
+    ) -> bool {
+        Self::translated_backing_address(ctx, vaddr, access)
+            .is_ok_and(|address| width == 4 || self.dword_backed(address))
+    }
+
     #[inline]
     fn translated_load_address(ctx: &RecompContext, vaddr: u64) -> Result<u64, DataAccessError> {
         Self::translated_backing_address(ctx, vaddr, DataAccessKind::Load)

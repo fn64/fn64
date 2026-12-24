@@ -1064,7 +1064,8 @@ pub(crate) fn raises_before_stalls(instr: Instruction, ctx: &RecompContext) -> b
         || unusable_coprocessor(instr, ctx).is_some()
 }
 
-/// Whether the word would raise an exception of its own now. Changes nothing.
+/// Whether the word would raise an exception of its own now, on the issue clock.
+/// Changes nothing.
 pub(crate) fn raises(word: u32, ctx: &RecompContext, mem: &mut Rdram<'_>) -> bool {
     use Instruction::*;
     let instr = decode(word);
@@ -1717,7 +1718,17 @@ impl Interp<'_> {
         // without mutation. Only `Lw`/`Sw` use this deliberately narrow seam.
         if let Some((base, off, alignment, exception)) = aligned_memory_access(instr) {
             let addr = Rdram::eff_addr(ctx.r(base), off);
-            if addr & (alignment - 1) != 0 {
+            // The block clock's recordings depend on a COP1 transfer reporting
+            // a failed translation or unbacked storage first.
+            let alignment_first = || {
+                let Some((access, width)) = data_access(instr) else {
+                    return true;
+                };
+                crate::cpi::issue_timing()
+                    || !instr.requires_cop1()
+                    || mem.reaches_storage(ctx, addr, access, width)
+            };
+            if addr & (alignment - 1) != 0 && alignment_first() {
                 return Err(address_fault(exception, addr));
             }
         }
