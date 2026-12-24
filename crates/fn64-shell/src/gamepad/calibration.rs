@@ -52,28 +52,74 @@ const NSO_RANGE: Calibration = Calibration {
     },
 };
 
-fn calibrated(id: [u8; 16], axis: Axis, value: f32) -> f32 {
-    match (id, axis) {
-        (NSO_N64, Axis::LeftStickX) => NSO_RANGE.x.scale(value),
-        (NSO_N64, Axis::LeftStickY) => NSO_RANGE.y.scale(value),
-        _ => value,
+fn seed(id: [u8; 16]) -> Option<Calibration> {
+    (id == NSO_N64).then_some(NSO_RANGE)
+}
+
+impl Calibration {
+    // gilrs 0.11.2 ev/filter.rs runs jitter before the radial dead zone. Its
+    // paired-axis clear goes back on the raw queue, where a nonzero center
+    // would turn that zero into motion. Commit both zeros directly instead.
+    fn next_event(
+        self,
+        axis: Axis,
+        raw: f32,
+        previous: Option<f32>,
+        paired: f32,
+        deadzone: Option<f32>,
+        clear_pair: impl FnOnce(),
+    ) -> Option<f32> {
+        let value = match axis {
+            Axis::LeftStickX => self.x.scale(raw),
+            Axis::LeftStickY => self.y.scale(raw),
+            _ => unreachable!("only left-stick events are calibrated"),
+        };
+        if value != 0.
+            && previous
+                .is_some_and(|v| (value - v).abs() < gilrs::ev::filter::Jitter::new().threshold)
+        {
+            return None;
+        }
+        let Some(threshold) = deadzone else {
+            return Some(value);
+        };
+        let magnitude = (value * value + paired * paired).sqrt().min(1.);
+        if magnitude <= threshold {
+            if paired != 0. {
+                clear_pair();
+            }
+            return Some(0.);
+        }
+        let gain = ((magnitude - threshold) / (1. - threshold)) / magnitude;
+        Some(value * gain)
     }
 }
 
-// Same order as Gilrs::next_event_inner. The default deadzone discards
-// near-center samples, so correcting the cached gamepad state is too late.
 pub(super) fn next_event(gilrs: &mut Gilrs) -> Option<Event> {
     use gilrs::ev::filter::{axis_dpad_to_button, deadzone, Jitter};
     loop {
         let mut ev = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs)?;
-        if let EventType::AxisChanged(
-            axis @ (Axis::LeftStickX | Axis::LeftStickY),
-            ref mut value,
-            _,
-        ) = ev.event
+        if let EventType::AxisChanged(axis @ (Axis::LeftStickX | Axis::LeftStickY), raw, code) =
+            ev.event
         {
-            if cfg!(target_os = "macos") {
-                *value = calibrated(gilrs.gamepad(ev.id).uuid(), axis, *value);
+            let pad = gilrs.gamepad(ev.id);
+            if let Some(range) = seed(pad.uuid()).filter(|_| cfg!(target_os = "macos")) {
+                let previous = pad.state().axis_data(code).map(|d| d.value());
+                let other = axis.second_axis().unwrap();
+                let pair = pad.axis_code(other);
+                let paired = pair.map_or(0., |c| pad.state().value(c));
+                let threshold = pad.deadzone(code);
+                let Some(value) = range.next_event(axis, raw, previous, paired, threshold, || {
+                    let mut clear = ev;
+                    clear.event =
+                        EventType::AxisChanged(other, 0., pair.expect("nonzero paired axis"));
+                    gilrs.update(&clear);
+                }) else {
+                    continue;
+                };
+                ev.event = EventType::AxisChanged(axis, value, code);
+                gilrs.update(&ev);
+                return Some(ev);
             }
         }
         let ev = Some(ev)
@@ -90,6 +136,59 @@ pub(super) fn next_event(gilrs: &mut Gilrs) -> Option<Event> {
 mod tests {
     use super::super::map_n64_stick;
     use super::*;
+
+    fn calibrated(id: [u8; 16], axis: Axis, value: f32) -> f32 {
+        if !matches!(axis, Axis::LeftStickX | Axis::LeftStickY) {
+            return value;
+        }
+        seed(id).map_or(value, |range| {
+            range
+                .next_event(axis, value, None, 0., None, || unreachable!())
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn gain_never_exceeds_two_even_for_minimum_travel() {
+        let short = AxisRange {
+            center: 0.1,
+            negative: -0.4,
+            positive: 0.6,
+        };
+        for offset in [-0.25, 0.25] {
+            assert_eq!(short.scale(short.center + offset), offset * 2.);
+        }
+    }
+
+    #[test]
+    fn calibrated_stick_release_clears_both_axes_before_jitter_can_drop_the_zero() {
+        let mut cache = [None; 2];
+        let mut event = |axis, value| {
+            let index = usize::from(axis == Axis::LeftStickY);
+            let other = 1 - index;
+            if let Some(v) = NSO_RANGE.next_event(
+                axis,
+                value,
+                cache[index],
+                cache[other].unwrap_or(0.),
+                Some(0.1),
+                || cache[other] = Some(0.),
+            ) {
+                cache[index] = Some(v);
+            }
+            cache.map(Option::unwrap_or_default)
+        };
+        let [px, py] = event(Axis::LeftStickX, x(43000));
+        assert!((px - 0.4785).abs() < 0.001 && py == 0.);
+        let [px, py] = event(Axis::LeftStickY, y(32700));
+        assert!((px - 0.4785).abs() < 0.001 && (py + 0.049).abs() < 0.001);
+        let [sx, sy] = event(Axis::LeftStickX, x(32288));
+        assert_eq!([sx, sy], [0., 0.]);
+        for deadzone in [0., 0.15] {
+            assert_eq!(map_n64_stick(sx, sy, deadzone, 1., true), (0, 0));
+        }
+        assert_eq!(event(Axis::LeftStickY, y(8655)), [0., 1.]);
+    }
 
     fn sample(rx: u16, ry: u16) -> (i8, i8) {
         let sx = calibrated(NSO_N64, Axis::LeftStickX, x(rx));

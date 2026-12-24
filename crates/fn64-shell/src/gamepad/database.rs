@@ -8,7 +8,10 @@ fn stock_database_reachability() {
     let bindings = InputConfig::default().gamepad;
     let mut count = 0;
     let mut half_axes = 0;
-    for line in include_str!("controllerdb.txt").lines() {
+    for line in include_str!("controllerdb.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
         let mut columns = line.split(',');
         let id = columns.next().unwrap();
         let name = columns.next().unwrap();

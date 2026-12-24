@@ -484,7 +484,10 @@ fall 5% short of the measured travel and still reach full scale. Shorter
 travel undershoots. Longer travel saturates earlier, always within the
 configured gate. A different center shifts those thresholds. This seed
 stays fixed throughout play, recording and netplay. Other mappings keep
-their usual input range.
+their usual input range. macOS cannot distinguish USB from Bluetooth by
+this GUID. A USB unit with wider travel can reach full speed early. A
+second controller with the same GUID shares the measured center, while a
+different firmware GUID can miss the calibration entirely.
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
