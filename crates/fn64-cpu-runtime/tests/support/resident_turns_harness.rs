@@ -963,10 +963,8 @@ fn enters_rightly(ctx: &RecompContext, fault: CpuFault) -> bool {
         expected.cop0_epc = epc.sign_extended();
         expected.cop0_cause = expected.cop0_cause & !(1 << 31) | u32::from(branch_delay) << 31;
     }
-    expected.cop0_cause = expected.cop0_cause & !(0x1f << 2) | code << 2;
-    if let Some(unit) = coprocessor {
-        expected.cop0_cause = expected.cop0_cause & !(3 << 28) | u32::from(unit) << 28;
-    }
+    let unit = u32::from(coprocessor.unwrap_or(0));
+    expected.cop0_cause = expected.cop0_cause & !(3 << 28 | 0x1f << 2) | unit << 28 | code << 2;
     expected.cop0_badvaddr = bad_vaddr.unwrap_or(expected.cop0_badvaddr);
     expected.cop0_status |= 1 << 1;
     let base = if expected.cop0_status & 1 << 22 == 0 {

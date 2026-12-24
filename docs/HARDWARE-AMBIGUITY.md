@@ -1243,3 +1243,23 @@ that path.
   thing at a time: pixels per cycle type, rows at a fixed area, Z and image
   read on their own, loads by size, and each sync. Time every list from its
   start to its DP interrupt, both CPU-started and RSP-fed.
+
+## 30. Cause.CE after an exception without a coprocessor
+
+- **Decision** (`CpuFault::enter_exception` and `enter_pending_interrupt` in
+  `crates/fn64-cpu-runtime/src/execution/mod.rs`). Every exception writes CE:
+  the unit of a Coprocessor Unusable exception, and zero for all others,
+  interrupts too.
+- **Sources.** The *VR4300 User's Manual* (6.3.6, p. 171) calls CE undefined
+  unless Coprocessor Unusable occurred. MIT nemu64-test 3.0.0
+  ([cop0.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/cop0.rs),
+  `preset_cause_to_copindex2`) sets CE to 2 before most of its exception tests
+  and expects zero after. ISC `ares` (`n64/cpu/exceptions.cpp`, read 2026-12-24)
+  writes zero.
+- **Alternatives.** Keep the old number, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. A handler reads CE
+  only after Coprocessor Unusable.
+- **Not modelled.** The suite finds that after a floating-point exception CE names
+  the coprocessor of the instruction behind the faulting one. ares also has 2 for
+  a reserved COP2 instruction. fn64 gives zero for both.
+- **Capture.** Run the suite's exception tests on a console.

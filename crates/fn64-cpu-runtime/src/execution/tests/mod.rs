@@ -647,16 +647,17 @@ use programs::mapped_observation_bank;
     }
 
     #[test]
-    fn coprocessor_unusable_exception_records_cause_ce() {
+    fn cause_ce_names_the_unusable_coprocessor_and_is_zero_for_the_rest() {
         let bank = BankId::new(11);
-        for coprocessor in [0, 1, 2] {
+        let pc = GuestPc::new(0x8000_7000);
+        for coprocessor in [0, 1, 2, 3] {
             let mut ctx = RecompContext::new();
             ctx.cop0_cause = 3 << 28;
             let fault = CpuFault {
-                at: ExecutionKey::new(bank, GuestPc::new(0x8000_7000)),
+                at: ExecutionKey::new(bank, pc),
                 kind: CpuFaultKind::Exception {
                     exception: CpuException::CoprocessorUnusable,
-                    epc: GuestPc::new(0x8000_7000),
+                    epc: pc,
                     branch_delay: false,
                     instruction_code: 0,
                     bad_vaddr: None,
@@ -672,6 +673,23 @@ use programs::mapped_observation_bank;
             assert_eq!((ctx.cop0_cause >> 28) & 0b11, u32::from(coprocessor));
             assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_7000);
         }
+
+        // A nested exception clears it too, and so does an interrupt.
+        for status in [0, 1 << 1] {
+            let mut ctx = RecompContext::new();
+            ctx.cop0_status = status;
+            ctx.cop0_cause = 2 << 28 | 0x300;
+            let fault = CpuFault::instruction_address_error(ExecutionKey::new(bank, pc));
+            fault.enter_exception(&mut ctx);
+            assert_eq!(ctx.cop0_cause, 4 << 2 | 0x300);
+        }
+        let mut ctx = RecompContext::new();
+        ctx.cop0_cause = 2 << 28 | 0x300;
+        assert_eq!(enter_pending_interrupt(&mut ctx, pc), None);
+        assert_eq!(ctx.cop0_cause, 2 << 28 | 0x300);
+        ctx.cop0_status = 0x101;
+        assert!(enter_pending_interrupt(&mut ctx, pc).is_some());
+        assert_eq!(ctx.cop0_cause, 0x300);
     }
 
     #[test]

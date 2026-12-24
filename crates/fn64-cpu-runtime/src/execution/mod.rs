@@ -564,11 +564,15 @@ impl CpuInterruptLine {
     }
 }
 
+/// The fields of Cause that every exception replaces.
+const CAUSE_EXCCODE_MASK: u32 = 0x1F << 2;
+const CAUSE_CE_MASK: u32 = 0b11 << 28;
+
 /// Enter an enabled pending interrupt between translated instructions.
 ///
 /// VR4300 User's Manual sections 6.2-6.3 define the gate as Status.IE set,
 /// EXL/ERL clear, and a nonempty `Status.IM & Cause.IP`. Interrupts use
-/// ExcCode 0 and the BEV-selected general exception vector. The arbitrary-PC
+/// ExcCode 0, CE 0 and the BEV-selected general exception vector. The arbitrary-PC
 /// dispatcher calls this only at an instruction boundary, so BD is clear and
 /// EPC is the instruction that would otherwise execute next.
 pub fn enter_pending_interrupt(
@@ -581,7 +585,6 @@ pub fn enter_pending_interrupt(
     const STATUS_IM_MASK: u32 = 0xFF << 8;
     const STATUS_BEV: u32 = 1 << 22;
     const CAUSE_IP_MASK: u32 = 0xFF << 8;
-    const CAUSE_EXCCODE_MASK: u32 = 0x1F << 2;
     const CAUSE_BD: u32 = 1 << 31;
 
     let enabled = ctx.cop0_status & STATUS_IE != 0;
@@ -594,7 +597,7 @@ pub fn enter_pending_interrupt(
     crate::cpi::flush_predecessor();
     ctx.provenance.interrupt(interrupted_pc);
     ctx.cop0_epc = interrupted_pc.sign_extended();
-    ctx.cop0_cause &= !(CAUSE_BD | CAUSE_EXCCODE_MASK);
+    ctx.cop0_cause &= !(CAUSE_BD | CAUSE_CE_MASK | CAUSE_EXCCODE_MASK);
     ctx.cop0_status |= STATUS_EXL;
     Some(GuestPc::new(if ctx.cop0_status & STATUS_BEV != 0 {
         CATALOG_RESOLVER_EXCEPTION_VECTORS_V1[5]
@@ -777,8 +780,6 @@ impl CpuFault {
         const STATUS_EXL: u32 = 1 << 1;
         const STATUS_BEV: u32 = 1 << 22;
         const CAUSE_BD: u32 = 1 << 31;
-        const CAUSE_CE_MASK: u32 = 0b11 << 28;
-        const CAUSE_EXCCODE_MASK: u32 = 0x1F << 2;
 
         let was_exl = ctx.cop0_status & STATUS_EXL != 0;
         if !was_exl {
@@ -805,14 +806,12 @@ impl CpuFault {
                     (bad_vaddr & 0xc000_00ff_ffff_e000) | (ctx.cop0_entry_hi & 0xff);
             }
         }
-        if let Some(coprocessor) = coprocessor {
-            assert!(
-                coprocessor < 4,
-                "Cause.CE coprocessor index exceeds two bits"
-            );
-            ctx.cop0_cause = (ctx.cop0_cause & !CAUSE_CE_MASK) | (u32::from(coprocessor) << 28);
-        }
-        ctx.cop0_cause = (ctx.cop0_cause & !CAUSE_EXCCODE_MASK) | (exception.cause_code() << 2);
+        // Zero where no coprocessor is involved: docs/HARDWARE-AMBIGUITY.md, 30.
+        let unit = coprocessor.unwrap_or(0);
+        assert!(unit < 4, "Cause.CE coprocessor index exceeds two bits");
+        ctx.cop0_cause = ctx.cop0_cause & !(CAUSE_CE_MASK | CAUSE_EXCCODE_MASK)
+            | u32::from(unit) << 28
+            | exception.cause_code() << 2;
         ctx.cop0_status |= STATUS_EXL;
 
         let refill_vector = exception.is_tlb_refill() && !was_exl;

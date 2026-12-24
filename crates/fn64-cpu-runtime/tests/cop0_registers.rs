@@ -1,12 +1,12 @@
-//! Moves to and from every COP0 register, in the interpreter and in compiled
-//! native code.
+//! Moves to and from every COP0 register, and the Cause of an exception, in the
+//! interpreter and in compiled native code.
 //!
 //! Both lanes are held to one table of values, because comparing them with each
 //! other cannot find a wrong result that they share. The fields are those of the
 //! VR4300 User's Manual (5.4, 6.3). What the manual leaves open is as
 //! n64-systemtest (MIT) `src/tests/cop0/mod.rs` and
 //! `src/tests/tlb/mod.rs` at `747bf57c` have it, and `docs/HARDWARE-AMBIGUITY.md`,
-//! entries 27 and 28, say so.
+//! entries 27 to 29, say so.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -68,6 +68,20 @@ fn sign_extended(word: u64) -> u64 {
 /// `v0` and `v1` at the return.
 fn returns(v0: u64, v1: u64) -> String {
     format!("{v0:#x} {v1:#x} to 0x80009000")
+}
+
+/// How a fault reads: its name, its exception code and the coprocessor it names.
+type Raised = (&'static str, u32, u32);
+
+/// A fault of the first instruction, or of the slot behind it. The context
+/// starts with every other bit of Cause's BD, CE and ExcCode set.
+fn raises((name, code, unit): Raised, slot: bool) -> String {
+    format!(
+        "{name} at {:#x} epc 0x80001000 cause {:#x} after {}",
+        VRAM + 4 * u32::from(slot),
+        u32::from(slot) << 31 | unit << 28 | 0xfc00 | code << 2,
+        1 + u32::from(slot),
+    )
 }
 
 /// `(register, the bits software can write, the value of the others)`. Random,
@@ -312,9 +326,9 @@ const KX: u32 = 1 << 7;
 const CU0: u32 = 1 << 28;
 
 /// What a mode makes of a word move, and of a doubleword move.
-const MODES: [(&str, u32, [Option<&str>; 2]); 15] = {
-    const UNUSABLE: Option<&str> = Some("CoprocessorUnusable Some(0)");
-    const RESERVED: Option<&str> = Some("ReservedInstruction None");
+const MODES: [(&str, u32, [Option<Raised>; 2]); 15] = {
+    const UNUSABLE: Option<Raised> = Some(("CoprocessorUnusable Some(0)", 11, 0));
+    const RESERVED: Option<Raised> = Some(("ReservedInstruction None", 10, 0));
     [
         ("kernel", 0, [None, None]),
         ("user", USER, [UNUSABLE, UNUSABLE]),
@@ -375,18 +389,52 @@ fn mode_cases() -> Vec<Case> {
                 words: vec![word, JR_RA, NOP],
                 status,
                 args: [0xffff_ffff_8765_4321, 0, 0, 0],
-                want: refused.map_or(done.clone(), |exception| {
-                    format!("{exception} at 0x80001000 epc 0x80001000 bd false after 1")
-                }),
+                want: refused.map_or(done.clone(), |fault| raises(fault, false)),
             });
             cases.push(Case {
                 name: format!("{name} in a delay slot in {mode} mode"),
                 words: vec![JR_RA, word],
                 status,
                 args: [0xffff_ffff_8765_4321, 0, 0, 0],
-                want: refused.map_or(done, |exception| {
-                    format!("{exception} at 0x80001004 epc 0x80001000 bd true after 2")
-                }),
+                want: refused.map_or(done, |fault| raises(fault, true)),
+            });
+        }
+    }
+    cases
+}
+
+/// Cause.CE names the coprocessor of Coprocessor Unusable. Every other
+/// exception clears it.
+fn cause_cases() -> Vec<Case> {
+    const TOP: u64 = 0x7fff_ffff;
+    let raised: [(Raised, u32); 11] = [
+        (("AddressErrorLoad None", 4, 0), 0x8c82_0000), // lw v0, 0(a0)
+        (("AddressErrorStore None", 5, 0), 0xac82_0000), // sw v0, 0(a0)
+        (("Syscall None", 8, 0), 0x0000_000c),
+        (("Breakpoint None", 9, 0), 0x0000_000d),
+        (("ReservedInstruction None", 10, 0), 0x0000_0001),
+        (("CoprocessorUnusable Some(1)", 11, 1), 0x4402_0000), // mfc1 v0, f0
+        (("CoprocessorUnusable Some(2)", 11, 2), 0x4802_0000), // mfc2 v0
+        (("IntegerOverflow None", 12, 0), 0x0085_1020),        // add v0, a0, a1
+        (("Trap None", 13, 0), 0x0000_0034),                   // teq r0, r0
+        (("FloatingPoint None", 15, 0), 0x44c6_f800),          // ctc1 a2, fcsr
+        (("IntegerOverflow None", 12, 0), 0x2082_0001),        // addi v0, a0, 1
+    ];
+    let mut cases = Vec::new();
+    for (fault, word) in raised {
+        let status = if fault.1 == 15 { 1 << 29 } else { 0 };
+        for slot in [false, true] {
+            cases.push(Case {
+                name: format!("{word:#010x} raises {}, slot {slot}", fault.0),
+                words: if slot {
+                    vec![JR_RA, word]
+                } else {
+                    vec![word, JR_RA, NOP]
+                },
+                status,
+                // FCSR with the overflow enable and cause.
+                args: [TOP, 1, 1 << 9 | 1 << 14, 0],
+                want: raises(fault, slot),
             });
         }
     }
@@ -398,6 +446,7 @@ fn cases() -> Vec<Case> {
     cases.extend(ll_addr_cases());
     cases.extend(tlb_cases());
     cases.extend(mode_cases());
+    cases.extend(cause_cases());
     cases
 }
 

@@ -55,32 +55,37 @@ fn report<E: std::fmt::Debug>(
             &mut Rdram::new(&mut storage),
         )
     }));
+    let registers = format!("{:?}", ctx.evidence_snapshot_v1());
     let end = match ended {
         Ok(Ok(run)) => match run.exit {
             BlockExit::ResolveTransfer { target_pc, .. } => {
                 format!("{:#x} {:#x} to {:#x}", ctx.r(2), ctx.r(3), target_pc.get())
             }
-            BlockExit::Fault(CpuFault {
-                at,
-                kind:
-                    CpuFaultKind::Exception {
-                        exception,
-                        epc,
-                        branch_delay,
-                        bad_vaddr: None,
-                        coprocessor,
-                        ..
-                    },
-            }) => format!(
-                "{exception:?} {coprocessor:?} at {:#x} epc {:#x} bd {branch_delay} after {}",
-                at.pc.get(),
-                epc.get(),
-                run.instructions
-            ),
+            BlockExit::Fault(
+                fault @ CpuFault {
+                    at,
+                    kind:
+                        CpuFaultKind::Exception {
+                            exception,
+                            epc,
+                            coprocessor,
+                            ..
+                        },
+                },
+            ) => {
+                fault.enter_exception(&mut ctx);
+                format!(
+                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}",
+                    at.pc.get(),
+                    epc.get(),
+                    ctx.cop0_cause,
+                    run.instructions
+                )
+            }
             exit => format!("{exit:?}"),
         },
         Ok(Err(error)) => format!("{error:?}"),
         Err(_) => "host panic".to_owned(),
     };
-    (end, format!("{:?}", ctx.evidence_snapshot_v1()))
+    (end, registers)
 }
