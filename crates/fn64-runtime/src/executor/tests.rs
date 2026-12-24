@@ -438,6 +438,60 @@ fn cp0_count_runs_at_half_cpu_rate_and_compare_latches_ip7() {
 }
 
 #[test]
+fn clock_oracle_session_teardown_discards_a_held_write() {
+    let mut exec = Executor::new();
+    exec.defer_cp0_write(Cp0TimingWrite::Compare(4), 3, 6);
+    exec.advance_clock_to(4);
+    exec.preflight_session_teardown();
+    // Preflight alone must leave the live session and save refusal intact.
+    assert_eq!(
+        exec.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::UncommittedTimeTarget(
+            crate::EmulatedInstant::new(9)
+        ))
+    );
+    // SAFETY: this executor has no threads or pointers into coroutine stacks.
+    unsafe { exec.teardown_and_reset() };
+    assert_eq!(
+        exec.control_evidence_snapshot(),
+        Executor::new().control_evidence_snapshot()
+    );
+    assert!(exec.pending_cp0_write.is_none());
+}
+
+#[test]
+fn clock_oracle_process_exit_discards_a_held_write() {
+    let mut exec = Executor::new();
+    exec.defer_cp0_write(Cp0TimingWrite::Compare(4), 3, 6);
+    exec.advance_clock_to(4);
+    assert_eq!(exec.prepare_process_exit().threads, 0);
+    assert!(exec.pending_cp0_write.is_none());
+    assert_eq!(
+        (exec.sim_time(), exec.cp0_count(), exec.cp0_compare()),
+        (4, 2, 0)
+    );
+}
+
+#[test]
+#[should_panic(expected = "UncommittedTimeTarget")]
+fn clock_oracle_teardown_still_rejects_an_unclaimed_checkpoint() {
+    let mut exec = Executor::new();
+    exec.defer_cp0_write(Cp0TimingWrite::Compare(4), 3, 6);
+    exec.pending_time_target = Some(crate::EmulatedInstant::new(9));
+    exec.preflight_session_teardown();
+}
+
+#[test]
+#[should_panic(expected = "RunQueueUnknownThread")]
+fn clock_oracle_held_write_does_not_hide_scheduler_corruption_on_exit() {
+    let mut exec = Executor::new();
+    exec.defer_cp0_write(Cp0TimingWrite::Compare(4), 3, 6);
+    exec.advance_clock_to(4);
+    exec.run_queue.push(17);
+    exec.prepare_process_exit();
+}
+
+#[test]
 fn clock_oracle_intermediate_deadlines_observe_the_old_cp0_clock() {
     for write in [Cp0TimingWrite::Count(u32::MAX), Cp0TimingWrite::Compare(4)] {
         let mut exec = Executor::new();

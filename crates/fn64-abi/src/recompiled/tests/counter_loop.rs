@@ -77,7 +77,20 @@ impl Guest {
         budget: u32,
         extra_bank: Option<(BankId, GuestPc, Vec<u32>, fn64_cpu_runtime::GeneratedBankFn)>,
     ) -> Self {
-        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        Self::boot_with_kernel(code, entry, t0, budget, extra_bank, Default::default())
+    }
+
+    fn boot_with_kernel(
+        code: &[(u32, u32)],
+        entry: u32,
+        t0: u64,
+        budget: u32,
+        extra_bank: Option<(BankId, GuestPc, Vec<u32>, fn64_cpu_runtime::GeneratedBankFn)>,
+        kernel: fn64_runtime::KernelAuthority,
+    ) -> Self {
+        with_executor(|executor| {
+            *executor = fn64_runtime::Executor::new_with_kernel_authority(kernel)
+        });
         with_host(|host| *host = crate::HostState::default());
         fn64_cpu_runtime::cpi::reset_icache();
         fn64_cpu_runtime::take_mmio_stall_cycles();
@@ -796,6 +809,80 @@ fn timing_writer(
     super::super::execution::select_clock(revision);
     warm_icache(&[GuestPc::new(PC)]);
     guest
+}
+
+#[test]
+fn clock_oracle_quit_during_input_wait_discards_the_held_compare_write() {
+    use crate::pi::write_raw_mmio_word;
+    use fn64_runtime::{
+        bounded_input_loopback, ControllerInputWait, ControllerPollOrdinal, ControllerPort,
+        ControllerPortSet, EmulatedInstant, ExecutorControlInvariantError, KernelAuthority,
+        NetplaySessionId, TimingRevision,
+    };
+    let guest = Guest::boot_with_kernel(
+        &[(LOOP_PC, 0), (LOOP_PC + 4, 0), (LOOP_PC + 8, 0x4088_5800)], // mtc0 t0,Compare
+        LOOP_PC,
+        4,
+        4,
+        None,
+        KernelAuthority::guest_kernel(),
+    );
+    super::super::execution::select_clock(TimingRevision::Issue);
+    warm_icache(&[GuestPc::new(LOOP_PC)]);
+    let session = NetplaySessionId::from_bytes([0x41; 16]);
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let ordinal = ControllerPollOrdinal::new(0);
+    let (_ingress, source) =
+        bounded_input_loopback(session, ports, NonZeroUsize::new(1).unwrap(), ordinal).unwrap();
+    let _input =
+        crate::AuthoritativeControllerInput::install(Box::new(source), session, ports, ordinal)
+            .unwrap();
+    // Parse a one-port read-buttons frame, then start the SI read with no input.
+    let frame = crate::test_support::port1_read_buttons_frame();
+    for (i, bytes) in frame.chunks_exact(4).enumerate() {
+        guest.put(
+            0x8000_4000 + i as u32 * 4,
+            u32::from_be_bytes(bytes.try_into().unwrap()),
+        );
+    }
+    assert!(write_raw_mmio_word(0xa480_0000, 0x4000));
+    assert!(write_raw_mmio_word(0xa480_0010, 0x1fc0_07c0));
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+    assert!(write_raw_mmio_word(0xa480_0018, 0));
+    assert!(write_raw_mmio_word(0xa480_0000, 0x4000));
+    assert!(write_raw_mmio_word(0xa480_0004, 0x1fc0_07c0));
+    let poll = crate::next_device_deadline().unwrap();
+    crate::advance_virtual_time(poll - 2);
+    with_executor(|exec| exec.restore_cp0_clock(0, 77, false));
+
+    // The four-cycle checkpoint straddles the missing poll. Its time target
+    // has passed to the ABI, but the executor still owes the Compare write.
+    assert!(crate::run_one_step());
+    let wait = ControllerInputWait { ordinal };
+    assert_eq!(crate::controller_input_wait(), Some(wait));
+    assert_eq!(crate::si::held_controller_time_target(), Some(poll + 2));
+    assert_eq!(crate::sim_time(), poll - 2);
+    with_executor(|exec| {
+        assert_eq!(exec.cp0_compare(), 77);
+        assert_eq!(
+            exec.validate_control_evidence_invariants(),
+            Err(ExecutorControlInvariantError::UncommittedTimeTarget(
+                EmulatedInstant::new(poll + 2)
+            ))
+        );
+    });
+    assert!(matches!(
+        crate::save_state::capture(),
+        Err(crate::save_state::SaveStateError::Busy("the CPU thread is not parked"))
+    ));
+    assert_eq!(
+        crate::simulation_state_digest(),
+        Err(crate::SimulationStateDigestError::Waiting(wait))
+    );
+    assert_eq!(crate::teardown_and_reset_session().reclaimed_coroutines, 1);
+    assert_eq!(crate::controller_input_wait(), None);
+    assert_eq!(crate::sim_time(), 0);
+    assert_eq!(with_executor(|exec| exec.cp0_compare()), 0);
 }
 
 #[test]

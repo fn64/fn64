@@ -630,10 +630,18 @@ impl Executor {
     pub fn validate_control_evidence_invariants(
         &self,
     ) -> Result<(), ExecutorControlInvariantError> {
-        if let Some(target) = self
-            .pending_time_target
-            .or_else(|| self.pending_cp0_write.map(|(at, _)| at))
-        {
+        self.validate_teardown_invariants()?;
+        if let Some((target, _)) = self.pending_cp0_write {
+            return Err(ExecutorControlInvariantError::UncommittedTimeTarget(target));
+        }
+        Ok(())
+    }
+
+    // The ABI can take a checkpoint target, stop at a missing SI poll,
+    // then quit before the CP0 write completes. Shutdown discards that
+    // write, but an unclaimed target or corrupt scheduler still blocks it.
+    fn validate_teardown_invariants(&self) -> Result<(), ExecutorControlInvariantError> {
+        if let Some(target) = self.pending_time_target {
             return Err(ExecutorControlInvariantError::UncommittedTimeTarget(target));
         }
         if let Some(work) = self.host_kernel_work {
@@ -1560,7 +1568,7 @@ impl Executor {
         // A crashed session may have panicked mid-update; its control
         // evidence is not expected to hold, and stacks are reclaimed anyway.
         if self.guest_crash == GuestCrashState::Running {
-            self.validate_control_evidence_invariants()
+            self.validate_teardown_invariants()
                 .unwrap_or_else(|error| {
                     panic!("Executor::prepare_process_exit found corrupt scheduler state: {error:?}")
                 });
@@ -1580,6 +1588,7 @@ impl Executor {
         self.orphaned_waits.clear();
         self.last_resumed_thread = None;
         self.host_kernel_work = None;
+        self.pending_cp0_write = None;
         ProcessExitSummary {
             threads,
             detached_coroutines: u32::try_from(detached_coroutines)
@@ -1596,7 +1605,7 @@ impl Executor {
             self.running
         );
         if self.guest_crash == GuestCrashState::Running {
-            self.validate_control_evidence_invariants()
+            self.validate_teardown_invariants()
                 .unwrap_or_else(|error| {
                     panic!("Executor::teardown_and_reset found corrupt scheduler state: {error:?}")
                 });

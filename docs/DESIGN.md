@@ -3828,8 +3828,12 @@ time. The block clock retains its turn-local Count calculation.
 Under issue timing an MTC0 to Count or Compare ends the slice, including
 when it executes in a delay slot. The executor advances the old clock through
 the entire checkpoint, including stalls, before applying the write once.
-Deadlines and input waits before completion leave the write pending. A Count
-write resets the half-rate phase and preserves IP7. A Compare write clears
+Deadlines and input waits before completion leave the write pending.
+After a controller input wait the host must resume the held step with
+`resume_held_controller_time_target` before advancing time further.
+Saves and state digests require the write to have completed. Quitting
+the session or process discards it without advancing guest time.
+A Count write resets the half-rate phase and preserves IP7. A Compare write clears
 IP7 even if the old Compare matched on the final cycle or the value is
 unchanged. The block clock still applies writes before charging the slice.
 These are the experimental ordering rules for the executor clock described
