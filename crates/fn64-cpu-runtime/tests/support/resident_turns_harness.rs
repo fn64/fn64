@@ -1049,17 +1049,21 @@ fn compare_resident(
                 let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
                 let mut found = compare_turn(&native, &dynamic, cache_op);
                 let mut own = TurnDifference::default();
-                // A turn books its time at its end, which a panic never reaches.
+                // A turn books its time at its end, which a panic never reaches. Where
+                // only the native lane panics, the other one may owe the time of what
+                // it retired.
                 let timed = match native.raw {
                     Ok(_) => start.timed(&native),
                     Err(_) => start.untouched(),
                 };
                 own.compare_time(&native, &timed);
                 for left in [&native, &dynamic] {
-                    if left.raw.is_err() && left.stall != 0 {
+                    if (left.raw.is_err() || (native.raw.is_err() && left.retired == 0))
+                        && left.stall != 0
+                    {
                         own.time.insert("stall".to_owned());
                     }
-                    if left.raw.is_err() && left.window == Some(true) {
+                    if (native.raw.is_err() || dynamic.raw.is_err()) && left.window == Some(true) {
                         own.machine.insert("open window".to_owned());
                     }
                     let mut faults = left.fault().into_iter();
@@ -1209,8 +1213,10 @@ fn run_resident_generated(rounds: u64) {
     differences.finish();
 }
 
-/// Every program, cut behind each of its instructions: `instructions` is the
-/// budget of the first turn, and what is left of it that of each later one.
+/// Sweeps the requested budget of every program from one to twice its length:
+/// `instructions` is the budget of the first turn, and what is left of it that of
+/// each later one. A pair cannot be cut inside, so a turn that starts with one
+/// gets at least two.
 fn run_resident_cuts() {
     let mut differences = Differences::default();
     let mut known = std::collections::BTreeMap::new();

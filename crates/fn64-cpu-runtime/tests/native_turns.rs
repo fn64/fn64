@@ -685,7 +685,7 @@ const LONG_RUN: [u32; 102] = {
     (code[100], code[101]) = (JR_RA, NOP);
     code
 };
-const RESIDENT_CASES: [ResidentCase; 38] = {
+const RESIDENT_CASES: [ResidentCase; 40] = {
     const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
         ResidentCase {
             name,
@@ -906,6 +906,18 @@ const RESIDENT_CASES: [ResidentCase; 38] = {
             &[NOP, 0x4091_7000, 0x2631_0002, 0x0220_0008, 0x4088_4800, NOP],
             OLD_T1,
         ),
+        // The write to Count ends a dynamic block, so the read is in a later one.
+        case(
+            "a read of Count two instructions into a turn",
+            &[NOP, 0x4088_4800, MFC0_T2_COUNT, JR_RA, NOP],
+            OLD_T1,
+        ),
+        // Here Count reads one more if a single cycle is added.
+        case(
+            "a read of Count one instruction into a turn",
+            &[0x4088_4800, MFC0_T2_COUNT, JR_RA, NOP],
+            OLD_T1,
+        ),
         // addiu s1, s1, 2; jalr s1
         ResidentCase {
             instructions: 3,
@@ -1082,10 +1094,23 @@ fn counting(index: usize) -> Program {
     Program::new(&format!("counting_{index}"), START, &code, 0..len)
 }
 
+/// A straight read of Count in a later dynamic block, one to nine instructions
+/// into the turn. The block in front of it ends in a write to Count or Compare.
+fn reading(index: usize) -> Program {
+    let (before, between) = (index % 6, index / 6 % 4);
+    let end = [0x4088_4800, 0x4080_5800][index / 24]; // mtc0 t0, Count; mtc0 zero, Compare
+    let mut code = vec![NOP; before];
+    code.push(end);
+    code.extend(vec![ADDIU_T1; between]);
+    code.extend([MFC0_T2_COUNT, JR_RA, NOP]);
+    let len = code.len();
+    Program::new(&format!("reading_{index}"), 0x8000_2000, &code, 0..len)
+}
+
 /// Hand-written cases missed two wrong alarms here, and a wrong Count (#1122).
 #[test]
 fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
-    let programs: Vec<_> = (0..240).map(counting).collect();
+    let programs: Vec<_> = (0..240).map(counting).chain((0..48).map(reading)).collect();
     let stdout = harness(
         "fn64_resident_turns_counting",
         Form::Resident,
