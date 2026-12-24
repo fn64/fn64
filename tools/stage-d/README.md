@@ -568,19 +568,31 @@ checkout and cannot detect uncommitted changes. Use Python 3.11 or later.
 ```sh
 scripts/cargo-slot.sh build --locked --release -p fn64-shell --features play-recording
 scripts/cargo-slot.sh build --locked --release --manifest-path tools/stage-d/Cargo.toml --features play-checks
-python3 tools/stage-d/record_play.py --stage "$LAB_BINARY" "$KEY"
+python3 tools/stage-d/record_play.py --stage "$LAB_BINARY" --plan "$PLAN" "$TRIAL_KEY"
+# After both trial replays match, add the next keys to that lab.
+python3 tools/stage-d/record_play.py --add --plan "$PLAN" "$KEY1" "$KEY2"
 ```
 
-Pass one to ten distinct 12-hex directory keys. Staging creates a new
-`~/fn64-lab/1067` and refuses an existing one. It copies the lab binary,
-tools and pad mapping, reads the Controller Pak preference from the existing
-config, and pins the digests of the files under
-`~/fn64-stuck-games/.roms/<key>/`. Each command checks its pins, opens one
-game and returns after it closes. The game image stays where it was.
+Pass one to ten distinct 12-hex keys per command. The private JSON plan maps
+each key to `rom_sha256` (full normalized digest), `pak` (`controller` or
+`rumble`) and `lines` (one or two printable instruction strings). Use the
+plan for the entire trial and batch to pin the starting accessory even when
+the saved preference differs. Omitting the plan uses generic text and
+the existing Controller Pak preference or auto.
+
+Staging creates `~/fn64-lab/1067` or accepts that folder with only `roms/`
+already in it. It copies the lab binary, tools and pad mapping. The launcher
+reads `roms/<key>/<key>.z64` there if the key directory exists, otherwise
+it uses `~/fn64-stuck-games/.roms/<key>/`. It pins both raw and normalized
+digests and refuses a changed file. The images stay where they are.
+`--add` checks the installed tools and creates new per-key manifests and
+commands exclusively. It refuses a batch containing an existing key.
+Each command checks its pins, opens one game and returns after it closes.
+
 The app gets a new profile, empty private home, built-in keyboard bindings
 and the copied SDL mapping. It uses in-memory blank cartridge storage and a
 new Controller Pak or Rumble Pak. Auto chooses a Controller Pak when that
-is the only accessory the cartridge uses. An explicit saved choice wins.
+is the only accessory the cartridge uses. A plan choice takes priority over saved settings.
 No profile import, native build or automatic relaunch runs during capture.
 For a direct lab run give the shell only `--rom FILE --profile-dir NEW_DIR
 --record-flight NEW_FILE` and optionally `--record-controller-pak true|false`.

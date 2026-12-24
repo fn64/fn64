@@ -28,10 +28,15 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def game(old, key):
+def game(root, old, key):
     need(isinstance(key, str) and KEY.fullmatch(key), "invalid game code")
-    folder = old/".roms"/key
-    files = [p for p in folder.iterdir() if p.suffix.lower() in (".z64", ".n64", ".v64")]
+    local = root/"roms"/key
+    if local.exists() or local.is_symlink():
+        need(not local.parent.is_symlink() and not local.is_symlink(), "the lab folder changed")
+        files = [local/f"{key}.z64"]
+        need(not files[0].is_symlink(), "the lab file changed")
+    else:
+        files = [p for p in (old/".roms"/key).iterdir() if p.suffix.lower() in (".z64", ".n64", ".v64")]
     need(len(files) == 1 and files[0].is_file(), "expected one game file")
     raw = files[0].read_bytes()
     digest = sha(save_manifest.normalize_rom(raw))
@@ -40,17 +45,32 @@ def game(old, key):
     return files[0], dict(raw=raw_digest, rom=digest)
 
 
-def stage(root, old, binary, keys):
-    need(1 <= len(keys) <= 10 and len(set(keys)) == len(keys), "select one to ten different games")
-    config = tomllib.loads((old/".profile/config/fn64.toml").read_text())
-    games = {}
-    for key in keys:
-        _, entry = game(old, key)
-        settings = config.get("game", {}).get(entry["rom"], {}).get("settings", {})
-        pak = settings.get("controller-pak")
-        need(pak is None or type(pak) is bool, "unknown controller pak choice")
-        games[key] = entry | dict(pak=pak)
-    root.mkdir(mode=0o700, parents=True)
+def instructions(entry, choice):
+    need(isinstance(choice, dict) and set(choice) == {"rom_sha256", "pak", "lines"}
+         and choice["rom_sha256"] == entry["rom"], "the game does not match the plan")
+    need(choice["pak"] in ("controller", "rumble"), "unknown controller pak choice")
+    lines = choice["lines"]
+    need(isinstance(lines, list) and 1 <= len(lines) <= 2
+         and all(isinstance(line, str) and line.isprintable() and line.strip() for line in lines),
+         "expected one or two lines of instructions")
+    return choice["pak"] == "controller", lines
+
+
+def check_tools(root):
+    tools = root/"bin"
+    for folder in (root, tools, root/"profile", root/"recordings", root/"logs"):
+        need(folder.is_dir() and not folder.is_symlink(), "the private folder changed")
+    manifest = (tools/"batch.json").read_bytes()
+    pins = json.loads(manifest)
+    for name in ("fn64", MAP, *TOOLS):
+        need(sha((tools/name).read_bytes()) == pins[name], "the lab build or controls changed")
+    return sha(manifest), pins
+
+
+def install(root, old, binary):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if any(p.name != "roms" for p in root.iterdir()):
+        raise FileExistsError
     for folder in ("bin", "profile", "recordings", "logs"):
         (root/folder).mkdir(mode=0o700)
     tools = root/"bin"
@@ -63,19 +83,45 @@ def stage(root, old, binary, keys):
     shutil.copyfile(old/MAP, tools/MAP)
     for name in TOOLS:
         shutil.copyfile(Path(__file__).with_name(name), tools/name)
-    pins = {name: sha((tools/name).read_bytes()) for name in ("fn64", MAP, *TOOLS)}
-    (tools/"batch.json").write_text(json.dumps(dict(files=pins, games=games)))
-    batch = sha((tools/"batch.json").read_bytes())
+    with (tools/"batch.json").open("x") as manifest:
+        json.dump({name: sha((tools/name).read_bytes()) for name in ("fn64", MAP, *TOOLS)}, manifest)
+
+
+def stage(root, old, binary, keys, plan=None):
+    need(1 <= len(keys) <= 10 and len(set(keys)) == len(keys), "select one to ten different games")
+    need(not root.is_symlink(), "the private folder changed")
+    config = tomllib.loads((old/".profile/config/fn64.toml").read_text()) if plan is None else {}
+    games = {}
     for key in keys:
+        _, entry = game(root, old, key)
+        pin = root/"bin"/f"{key}.json"
         command = root/f"{key}.command"
-        command.write_text(f"""#!/bin/zsh
+        if any(p.exists() or p.is_symlink() for p in (pin, command)):
+            raise FileExistsError
+        if plan is None:
+            settings = config.get("game", {}).get(entry["rom"], {}).get("settings", {})
+            pak = settings.get("controller-pak")
+            need(pak is None or type(pak) is bool, "unknown controller pak choice")
+            lines = ["Get through the menus and play for about 10 seconds.",
+                     "Close the game window when you are done."]
+        else:
+            need(isinstance(plan, dict) and key in plan, "missing game in the plan")
+            pak, lines = instructions(entry, plan[key])
+        games[key] = (entry | dict(pak=pak), lines, pin, command)
+    if binary is not None:
+        install(root, old, binary)
+    batch, _ = check_tools(root)
+    for key, (entry, lines, pin, command) in games.items():
+        manifest = json.dumps(entry | dict(batch=batch)).encode()
+        with pin.open("xb") as output:
+            output.write(manifest)
+        with command.open("x") as output:
+            output.write(f"""#!/bin/zsh
 set -eu
 umask 077
-echo '{key}'
-echo 'Get through the menus and play for about 10 seconds.'
-echo 'Close the game window when you are done.'
+printf '%s\\n' {key} {shlex.join(lines)}
 cd "${{0:A:h}}"
-exec {shlex.quote(sys.executable)} -B -E -s ./bin/record_play.py --play {key} --batch {batch}
+exec {shlex.quote(sys.executable)} -B -E -s ./bin/record_play.py --play {key} --batch {sha(manifest)}
 """)
         command.chmod(0o700)
 
@@ -91,15 +137,13 @@ def play(root, old, key, batch):
     raw = None
     try:
         tools = root/"bin"
-        for folder in (root, tools, root/"profile", root/"recordings", root/"logs"):
-            need(folder.is_dir() and not folder.is_symlink(), "the private folder changed")
-        manifest = (tools/"batch.json").read_bytes()
-        need(sha(manifest) == batch, "the batch settings changed")
-        pins = json.loads(manifest)
-        for name in ("fn64", MAP, *TOOLS):
-            need(sha((tools/name).read_bytes()) == pins["files"][name], "the lab build or controls changed")
-        path, identity = game(old, key)
-        entry = pins["games"][key]
+        need(isinstance(key, str) and KEY.fullmatch(key), "invalid game code")
+        shared, pins = check_tools(root)
+        manifest = (tools/f"{key}.json").read_bytes()
+        need(sha(manifest) == batch, "the game settings changed")
+        entry = json.loads(manifest)
+        need(entry["batch"] == shared, "the batch settings changed")
+        path, identity = game(root, old, key)
         need(all(entry[k] == v for k, v in identity.items()), "wrong game file")
         mapping = (tools/MAP).read_text().strip()
         need(mapping, "controller mapping is missing")
@@ -125,7 +169,7 @@ def play(root, old, key, batch):
             need((data.header["power_on"]["accessory"] == "blank") == entry["pak"], "wrong pak")
         convert(data, session/"scripts")
         with (session/"session.json").open("x") as receipt:
-            json.dump(dict(status="pending_replay", shell_sha256=pins["files"]["fn64"],
+            json.dump(dict(status="pending_replay", shell_sha256=pins["fn64"],
                            recording_sha256=sha(raw.read_bytes())), receipt)
         print(f"{key}  {fields} fields  saved. Recording complete. Replay pending.")
         return 0
@@ -146,7 +190,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stage", type=Path, metavar="LAB_BINARY")
+    mode.add_argument("--add", action="store_true", help="add keys to an existing lab")
     mode.add_argument("--play", metavar="KEY")
+    parser.add_argument("--plan", type=Path, help="private JSON with one pak and instructions per key")
     parser.add_argument("--batch")
     parser.add_argument("keys", nargs="*")
     args = parser.parse_args()
@@ -154,7 +200,8 @@ def main():
     if args.play:
         need(KEY.fullmatch(args.play) and not args.keys, "choose one game code")
         return play(Path(__file__).resolve().parents[1], old, args.play, args.batch)
-    stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys)
+    plan = json.loads(args.plan.read_bytes()) if args.plan else None
+    stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys, plan)
     return 0
 
 

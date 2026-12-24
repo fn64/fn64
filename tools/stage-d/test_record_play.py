@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -40,7 +41,7 @@ exit 1
 """)
         self.bin.chmod(0o700)
         lab.stage(self.lab, self.old, self.bin, [self.key])
-        self.batch = lab.sha((self.lab/"bin/batch.json").read_bytes())
+        self.batch = lab.sha((self.lab/"bin"/f"{self.key}.json").read_bytes())
         self.sessions = []
 
     def game(self, args, *, cwd, env, **kwargs):
@@ -103,3 +104,82 @@ exit 1
         self.assertIn("10 seconds", result.stdout)
         self.assertIn("cut short", result.stdout)
         self.assertEqual(len(list((self.lab/"logs").iterdir())), 1)
+
+    def extra(self):
+        image = self.rom.read_bytes() + bytes(4)
+        digest = lab.sha(image)
+        key = digest[:12]
+        folder = self.lab/"roms"/key
+        folder.mkdir(parents=True)
+        rom = folder/f"{key}.z64"
+        rom.write_bytes(image)
+        return key, rom, {key: dict(rom_sha256=digest, pak="controller", lines=["Try a match."])}
+
+    def test_add_pins_a_private_copy_and_preserves_trial(self):
+        key, rom, plan = self.extra()
+        self.launch(self.game)
+        before = {p: p.read_bytes() for p in self.lab.rglob("*") if p.is_file()}
+        lab.stage(self.lab, self.old, None, [key], plan)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        command = self.lab/f"{key}.command"
+        self.assertIn("Try a match.", command.read_text())
+        self.assertNotIn("Close the game window", command.read_text())
+        pin = (self.lab/"bin"/f"{key}.json").read_bytes()
+        self.assertIs(json.loads(pin)["pak"], True)
+        with self.assertRaises(FileExistsError):
+            lab.stage(self.lab, self.old, None, [key], plan)
+        self.assertIn("saved", self.launch(self.game))
+        self.key, self.digest, self.batch = key, lab.sha(rom.read_bytes()), lab.sha(pin)
+        def check(args, **kwargs):
+            self.assertEqual(Path(args[args.index("--rom")+1]), rom)
+            return self.game(args, **kwargs)
+        self.assertIn("saved", self.launch(check))
+        rom.write_bytes(b"changed")
+        self.assertIn("cut short", self.launch(self.fail))
+
+    def test_stage_around_existing_roms_and_reject_a_bad_plan(self):
+        key, rom, plan = self.extra()
+        root = self.lab.parent/"fresh"
+        (root/"roms").mkdir(parents=True)
+        rom.parent.rename(root/"roms"/key)
+        for bad in [dict(rom_sha256="e"*64), dict(lines=["\n"]), dict(pak="unknown")]:
+            with self.assertRaises(lab.Refused):
+                lab.stage(root, self.old, self.bin, [key], {key: plan[key] | bad})
+            self.assertFalse((root/"bin").exists())
+        lab.stage(root, self.old, self.bin, [key], plan)
+        self.assertTrue((root/f"{key}.command").exists())
+
+    def test_existing_launcher_and_changed_tool_block_add(self):
+        key, _, plan = self.extra()
+        command = self.lab/f"{key}.command"
+        command.write_text("preserve")
+        with self.assertRaises(FileExistsError):
+            lab.stage(self.lab, self.old, None, [key], plan)
+        self.assertEqual(command.read_text(), "preserve")
+        self.assertFalse((self.lab/"bin"/f"{key}.json").exists())
+        command.unlink()
+        self.bin = self.lab/"bin"/"fn64"
+        self.bin.write_text("changed")
+        with self.assertRaises(lab.Refused):
+            lab.stage(self.lab, self.old, None, [key], plan)
+        self.assertFalse(command.exists())
+
+    @unittest.skipUnless(Path("/bin/zsh").exists(), "the Mac launcher uses zsh")
+    def test_plan_text_prints_literally_and_add_keeps_the_old_command(self):
+        key, _, plan = self.extra()
+        line = "Don't expand $HOME or $(echo executed)."
+        plan[key]["lines"] = [line]
+        source = self.lab.parent/"plan.json"
+        source.write_text(json.dumps(plan))
+        home = self.old.parent
+        env = dict(HOME=str(home), PATH=os.environ["PATH"])
+        tool = self.lab/"bin"/"record_play.py"
+        original = (self.lab/f"{self.key}.command").read_bytes()
+        result = subprocess.run([sys.executable, "-B", str(tool), "--add", "--plan", str(source), key],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run([str(self.lab/f"{key}.command")], capture_output=True, text=True, env=env)
+        self.assertEqual(result.stdout.splitlines()[:2], [key, line])
+        self.assertEqual(len(result.stdout.splitlines()), 3)
+        self.assertIn("cut short", result.stdout)
+        self.assertEqual((self.lab/f"{self.key}.command").read_bytes(), original)
