@@ -46,44 +46,60 @@ class WindowsWorkflowTests(unittest.TestCase):
         workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
         self.assertIn("run: python scripts/build-windows.py", workflow)
         build = pack.load_script("build-windows")
-        with patch.dict(os.environ, {"CARGO_HOME": r"C:\Build Root\registry", "FN64_RECOMP": "test"}):
+        cargo = r"C:\Build Root\registry"
+        alias = r"C:\BUILDR~3\REGIST~2"
+        with (
+            patch.dict(os.environ, {"CARGO_HOME": cargo, "FN64_RECOMP": "test"}),
+            patch.object(build, "short_path", side_effect=lambda p: alias if p == cargo else p),
+        ):
             env = build.release_environment()
         self.assertFalse("FN64_RECOMP" in env)
-        self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+        self.assertTrue(env["CC_SHELL_ESCAPED_FLAGS"] == "1", "missing flag quoting")
         rust = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-        self.assertIn("-Ctarget-feature=+crt-static", rust)
-        self.assertIn("-Clink-arg=/PDBALTPATH:%_PDB%", rust)
-        self.assertIn(r"--remap-path-prefix=C:\Build Root\registry=/cargo", rust)
+        # assertIn would print every runner path on failure.
+        self.assertTrue("-Ctarget-feature=+crt-static" in rust, "missing static CRT flag")
+        self.assertTrue("-Clink-arg=/PDBALTPATH:%_PDB%" in rust, "missing PDB basename flag")
+        for root in (cargo, alias):
+            self.assertTrue(f"--remap-path-prefix={root}=/cargo" in rust, "missing Rust map")
         for compiler, flags in (("CC", "CFLAGS"), ("CXX", "CXXFLAGS")):
-            self.assertEqual(env[compiler + "_x86_64_pc_windows_msvc"], "clang-cl")
+            self.assertTrue(env[compiler + "_x86_64_pc_windows_msvc"] == "clang-cl", "wrong native compiler")
             native = shlex.split(env[flags + "_x86_64_pc_windows_msvc"])
-            for root in (r"C:\Build Root\registry", "C:/Build Root/registry"):
-                self.assertIn(f"/clang:-ffile-prefix-map={root}=/cargo", native)
+            for root in (cargo, alias, cargo.replace("\\", "/"), alias.replace("\\", "/")):
+                self.assertTrue(f"/clang:-ffile-prefix-map={root}=/cargo" in native, "missing native map")
 
-    @unittest.skipUnless(shutil.which("clang-cl"), "requires clang-cl")
     def test_native_file_macro_omits_registry_root(self):
+        if not shutil.which("clang-cl"):
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("Windows release requires clang-cl")
+            self.skipTest("requires clang-cl")
         build = pack.load_script("build-windows")
         with tempfile.TemporaryDirectory() as temp:
             registry = Path(temp).resolve() / "fixture registry"
             registry.mkdir()
-            source = registry / "probe.c"
-            source.write_text("const char *source_name(void) { return __FILE__; }\n")
+            if os.name != "nt":
+                # Exercise a distinct spelling even on a host without Windows aliases.
+                alias = registry.with_name("FIXTUR~3")
+                alias.symlink_to(registry, target_is_directory=True)
+                build.short_path = lambda p: str(alias) if p == str(registry) else p
+            short = Path(build.short_path(str(registry)))
+            (registry / "probe.c").write_text("const char *source_name(void) { return __FILE__; }\n")
             with patch.dict(os.environ, {"CARGO_HOME": str(registry)}):
                 env = build.release_environment()
             obj = registry / "probe.obj"
             compiler = env["CC_x86_64_pc_windows_msvc"]
             flags = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
-            for options, leaked in (([], True), (flags, False)):
-                cmd = [
-                    compiler, f"--target={build.TARGET}", "/c", "/O2", f"/Fo{obj}",
-                    *options, "--", str(source),
-                ]
-                result = subprocess.run(cmd, capture_output=True)
-                self.assertEqual(result.returncode, 0, "native filename probe failed")
-                data = obj.read_bytes().replace(b"\\", b"/")
-                self.assertEqual(registry.as_posix().encode() in data, leaked)
-                if not leaked:
-                    self.assertTrue(b"/cargo/probe.c" in data)
+            for spelling in (registry, short):
+                for options, leaked in (([], True), (flags, False)):
+                    cmd = [
+                        compiler, f"--target={build.TARGET}", "/c", "/O2", f"/Fo{obj}",
+                        *options, "--", str(spelling / "probe.c"),
+                    ]
+                    result = subprocess.run(cmd, capture_output=True)
+                    self.assertEqual(result.returncode, 0, "native filename probe failed")
+                    data = obj.read_bytes().replace(b"\\", b"/")
+                    self.assertEqual(spelling.as_posix().encode() in data, leaked)
+                    if not leaked:
+                        self.assertTrue(b"/cargo/probe.c" in data)
 
     def test_artifact_upload_requires_explicit_opt_in(self):
         workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
@@ -173,9 +189,31 @@ class WindowsPackageTests(unittest.TestCase):
                 self.binary.write_bytes(synthetic_pe() + b"!" + text.encode(encoding))
                 with self.assertRaises(ValueError) as error:
                     self.package()
+                self.assertFalse(text in str(error.exception), "audit echoed the input path")
                 self.assertIn("fn64.exe", str(error.exception))
                 self.assertIn(category, str(error.exception))
-                self.assertNotIn(text, str(error.exception))
+        self.assertFalse(self.output.exists())
+
+    def test_audit_reports_all_kinds_and_sections_without_values(self):
+        image = bytearray(synthetic_pe())
+        struct.pack_into("<H", image, 134, 2)
+        struct.pack_into("<8s", image, 392, b".rdata")
+        struct.pack_into("<8sIIII", image, 432, b".text", 512, 8192, 512, 1024)
+        image.extend(bytes(512))
+        private = "privatefixture"
+        narrow = f"C:/Users/{private}/".encode()
+        wide = f"D:/Users/{private}/".encode("utf-16le")
+        image[720:720 + len(narrow) * 2] = narrow * 2
+        image[1060:1060 + len(wide)] = wide
+        image.extend(str(pack.ROOT).encode())
+        self.binary.write_bytes(image)
+        with self.assertRaises(ValueError) as error:
+            self.package()
+        report = str(error.exception)
+        self.assertFalse(private in report or str(pack.ROOT) in report, "audit leaked path data")
+        self.assertIn("fn64.exe .rdata utf-8 user profile: 2", report)
+        self.assertIn("fn64.exe .text utf-16le user profile: 1", report)
+        self.assertIn("fn64.exe outside-sections utf-8 builder repo root path: 1", report)
         self.assertFalse(self.output.exists())
 
     def test_staged_capture_is_rejected(self):

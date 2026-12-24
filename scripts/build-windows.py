@@ -10,6 +10,26 @@ TARGET = "x86_64-pc-windows-msvc"
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def short_path(path: str) -> str:
+    """Use the same 8.3 spelling as aws-lc-sys's Windows manifest and output directories."""
+    if os.name != "nt":
+        return path
+    import ctypes
+    from ctypes import wintypes
+
+    get_short = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    get_short.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_short.restype = wintypes.DWORD
+    size = get_short(path, None, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size)
+    written = get_short(path, buffer, size)
+    if not 0 < written < size:
+        raise RuntimeError("GetShortPathNameW failed to fill the release path buffer")
+    return buffer.value
+
+
 def release_environment() -> dict[str, str]:
     env = os.environ.copy()
     for key in (
@@ -28,17 +48,21 @@ def release_environment() -> dict[str, str]:
         (str(ROOT), "/src"),
         (str(ROOT / "target"), "/target"),
     ]
+    # The API can return the long form unchanged on volumes without short names.
+    mappings = dict.fromkeys(
+        (alias, dest) for root, dest in roots for alias in (root, short_path(root))
+    )
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
         "-Ctarget-feature=+crt-static",
         "-Clink-arg=/PDBALTPATH:%_PDB%",
-        *(f"--remap-path-prefix={root}={dest}" for root, dest in roots),
+        *(f"--remap-path-prefix={root}={dest}" for root, dest in mappings),
     ])
 
     # aws-lc-sys passes absolute filenames to cc. rustc's remaps cannot reach
     # __FILE__, and clang-cl matches the source argument's literal separators.
     flags = shlex.join(
         f"/clang:-ffile-prefix-map={prefix}={dest}"
-        for root, dest in roots
+        for root, dest in mappings
         for prefix in (root.replace("/", "\\"), root.replace("\\", "/"))
     )
     env["CC_SHELL_ESCAPED_FLAGS"] = "1"

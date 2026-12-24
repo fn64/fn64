@@ -14,8 +14,14 @@ extract all three files and open `fn64.exe`. Choose a local image or drop
 it onto the home window. The unsigned build runs the
 runtime-ROM lane. It ships no native build engine, installer or game data.
 
-The release build combines `-Ctarget-feature=+crt-static` with the existing
-path remaps. The packager reads the PE import and delay-load directories
+[The release build](../scripts/build-windows.py) uses `-Ctarget-feature=+crt-static`
+and remaps source paths for both Rust and native code. Native dependencies
+use `clang-cl` with `-ffile-prefix-map` so C and C++ `__FILE__` strings omit
+the build paths. The maps cover long names and the 8.3 aliases returned by
+Windows, including the short source directory used by `aws-lc-sys`.
+The linker records only the PDB basename.
+
+The packager reads the PE import and delay-load directories
 and refuses VCRUNTIME, MSVCP and api-ms-win-crt dependencies before trying
 to run the executable, even if the builder has those DLLs installed.
 
@@ -28,7 +34,9 @@ macOS exercises none of the Windows system calls.
 [The packager](../scripts/package-windows.py) checks the x64 GUI header, requires
 explicit null linked title and engine revision plus the runtime-ROM feature,
 and reuses the macOS file, host-path and private name audits. Only the executable
-and both licenses are staged. The zip is read back and compared byte for byte
+and both licenses are staged. A host-path failure reports counts by staged
+file, PE section, encoding and path category without printing path values.
+The zip is read back and compared byte for byte
 with that set. The hosted runner has no private denylist. Only an unsigned
 `--ci-preview` on Actions can proceed with a warning when it is absent. A hit
 always fails. Recheck with the private list before distribution. These checks

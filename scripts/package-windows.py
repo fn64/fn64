@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -101,25 +103,47 @@ def check_build_info(executable: Path) -> None:
         raise ValueError("expected an unlinked build without a native engine revision")
 
 
+def section_ranges(blob: bytes):
+    """Raw file offsets in the PE section table already checked by check_pe."""
+    pe = struct.unpack_from("<I", blob, 60)[0]
+    table = pe + 24 + struct.unpack_from("<H", blob, pe + 20)[0]
+    for index in range(struct.unpack_from("<H", blob, pe + 6)[0]):
+        name, size, start = struct.unpack_from("<8s8xII", blob, table + 40 * index)
+        name = name.rstrip(b"\0")
+        # Never print arbitrary bytes from the executable in public logs.
+        known = (b".text", b".rdata", b".data", b".pdata", b".rsrc", b".reloc", b".tls")
+        label = name.decode("ascii") if name in known else f"section-{index + 1}"
+        yield start, start + size, label
+
+
 def check_paths(stage: Path) -> None:
-    violations = desktop.scan_bundle_for_host_paths(stage, home_dir=Path.home(), repo_root=ROOT)
-    if violations:
-        # The shared scanner returns only staged names, counts and categories.
-        raise ValueError("narrow host path in " + ", ".join(violations))
-    # Also catch wide strings, alternate separators, and other user profiles.
+    checks = desktop.host_path_patterns(home_dir=Path.home(), repo_root=ROOT)
     roots = [
-        ("repo", str(ROOT.resolve()).replace("\\", "/")),
-        ("home", str(Path.home().resolve()).replace("\\", "/")),
-        ("other user profile", "/users/"),
-        ("other user profile", "/home/"),
+        ("builder repo root path", str(ROOT.resolve()).replace("\\", "/")),
+        ("builder home directory path", str(Path.home().resolve()).replace("\\", "/")),
+        ("user profile", "/users/"),
+        ("user profile", "/home/"),
     ]
+    counts = Counter()
     for name in FILES:
-        data = (stage / name).read_bytes().lower()
+        data = (stage / name).read_bytes()
+        # Keep every shared check, including username-only hits. Deduplicate
+        # matches found again after case and separator normalization.
+        hits = {(m.start(), "utf-8", kind) for kind, pattern in checks for m in pattern.finditer(data)}
+        lower = data.lower()
         for encoding in ("utf-8", "utf-16le"):
-            normalized = data.replace("\\".encode(encoding), "/".encode(encoding))
+            normalized = lower.replace("\\".encode(encoding), "/".encode(encoding))
             for kind, root in roots:
-                if root.encode(encoding).lower() in normalized:
-                    raise ValueError(f"{kind} path in {name} ({encoding})")
+                needle = re.escape(root.encode(encoding).lower())
+                hits.update((m.start(), encoding, kind) for m in re.finditer(needle, normalized))
+        sections = list(section_ranges(data)) if name == "fn64.exe" else []
+        for offset, encoding, kind in hits:
+            section = next((label for lo, hi, label in sections if lo <= offset < hi),
+                           "outside-sections" if sections else "file")
+            counts[name, section, encoding, kind] += 1
+    if counts:
+        report = "; ".join(f"{' '.join(key)}: {count}" for key, count in sorted(counts.items()))
+        raise ValueError("host paths found: " + report)
 
 
 def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
