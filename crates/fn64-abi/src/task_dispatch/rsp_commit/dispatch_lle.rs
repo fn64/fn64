@@ -57,8 +57,9 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 mod polling;
 use polling::{PollingTask, RspWait};
 pub(crate) use polling::{
-    abandon_lle_poll, advance_lle_poll, advance_paced_rsp, cancel_lle_poll_on_cpu_halt,
-    lle_poll_pending, paced_rsp_deadline, take_poll_observation, with_paced_rsp,
+    abandon_lle_poll, advance_due_rsp_waits, advance_lle_poll, cancel_lle_poll_on_cpu_halt,
+    lle_poll_pending, rsp_wait_deadline, take_poll_observation,
+    wake_rsp_poll_on_cpu_write, with_paced_rsp,
 };
 #[cfg(feature = "recomp-rs")]
 pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};
@@ -240,6 +241,8 @@ unsafe fn run_segment(
     let first_slice = matches!(segment, Segment::Start);
     let slice_origin = match &segment {
         Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
+        // Agrees with the fabric, which times this segment's completion.
+        _ if crate::pi::issue_clock() => with_host(|host| host.device_fabric.now().get()),
         _ => crate::sim_time(),
     };
     if fn64_runtime::rcp_trace::active() {
@@ -1288,7 +1291,7 @@ fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
     assert_eq!(first.suspended.segments, 1);
     assert_eq!(first.suspended.steps, 4096);
     assert_eq!(first.terminal.segments, 0);
-    let _ = crate::advance_virtual_time(paced_rsp_deadline().unwrap());
+    let _ = crate::advance_virtual_time(rsp_wait_deadline().unwrap());
     let after = pump_totals().rsp;
     #[cfg(feature = "field-costs")]
     {

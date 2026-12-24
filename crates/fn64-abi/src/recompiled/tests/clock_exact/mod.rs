@@ -182,6 +182,7 @@ struct Setup {
     stored: u64,
     epc: u64,
     host_kernel: bool,
+    clock: TimingRevision,
 }
 
 impl Default for Setup {
@@ -196,6 +197,7 @@ impl Default for Setup {
             stored: 7,
             epc: 0,
             host_kernel: false,
+            clock: TimingRevision::Issue,
         }
     }
 }
@@ -329,7 +331,7 @@ impl Guest {
                 10,
             );
         }
-        select_clock(TimingRevision::Issue);
+        select_clock(setup.clock);
         with_executor(|e| e.restore_cp0_clock(0, u32::MAX, false));
         let words = setup.warm.min(program.words.len() as u32);
         let code = (0..words).map(|i| program.at + 4 * i);
@@ -549,6 +551,7 @@ fn parked_guest() -> CanonicalThreadCheckpointEvidenceV1 {
 
 // After the macros they use.
 mod batches;
+mod block;
 mod cuts;
 mod faults;
 mod saves;

@@ -700,6 +700,41 @@ fn netplay_missing_input_freezes_guest_time_ordinal_and_si_until_it_arrives() {
     assert_eq!(committed.at.get(), deadline);
 }
 
+/// The block clock steps an HLE chunk at each host request and remembers that
+/// across a missing poll. The issue clock does neither, so the state digest is
+/// available whichever way the host resumes.
+#[cfg(feature = "recomp-rs")]
+#[test]
+fn a_missing_poll_leaves_no_host_step_behind_on_the_issue_clock() {
+    use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
+    for (clock, stepped) in [(None, true), (Some(TransferPolicy::Carry), false)] {
+        reset();
+        set_issue_timing(clock);
+        let queue = register_si_queue();
+        let (_ingress, source) = bounded_input_loopback(
+            SESSION,
+            session_ports(),
+            NonZeroUsize::new(4).unwrap(),
+            ordinal(0),
+        )
+        .unwrap();
+        let _guard = AuthoritativeControllerInput::install(
+            Box::new(source),
+            SESSION,
+            session_ports(),
+            ordinal(0),
+        )
+        .unwrap();
+        initialize_controller_manager_for_test_channels(4);
+        start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+        let deadline = crate::next_device_deadline().unwrap();
+        let held = crate::advance_virtual_time(deadline).controller_input_wait();
+        assert!(held.is_some());
+        assert_eq!(take_hle_stepped_before_wait(), stepped);
+    }
+    set_issue_timing(None);
+}
+
 #[test]
 fn netplay_guest_initiated_time_advance_into_a_missing_poll_traps_instead_of_waiting() {
     reset();

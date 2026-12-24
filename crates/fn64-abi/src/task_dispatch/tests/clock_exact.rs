@@ -1,5 +1,5 @@
-//! #1087 step 3: a chunked HLE task takes the same guest time however often
-//! the host asks for time.
+//! #1087 step 3: an RSP or HLE wait takes the same guest time however often the
+//! host asks for time.
 use super::*;
 use fn64_render::{RenderTaskChunkStatus, RenderTaskContinuation, RenderTaskStep};
 
@@ -66,10 +66,15 @@ impl RenderBackend for Chunks {
 impl RawDpcBackend for Chunks {}
 impl SettingsSink for Chunks {}
 
-/// Start the task at cycle 0, then let the host ask for `stride` cycles at a
-/// time, `asks` times per stop. Returns the cycle MI-SP rises.
-fn completes_at(stride: u64, asks: u32) -> u64 {
-    const HEADER: usize = 0x40;
+const HEADER: usize = 0x40;
+const SP_STATUS: u64 = 0xffff_ffff_a404_0010;
+
+fn select_issue_clock() {
+    fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
+}
+
+/// Start the chunked task at cycle 0.
+fn start_chunks() -> Vec<u8> {
     crate::load_rom(Vec::new());
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     let mut rdram = vec![0u8; 0x400];
@@ -81,35 +86,332 @@ fn completes_at(stride: u64, asks: u32) -> u64 {
     set_render_backend(Box::new(Chunks), rdram.len());
     // SAFETY: `rdram` outlives the task, which `drop_backends` ends.
     unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx) };
-    let at = loop {
+    rdram
+}
+
+/// The first cycle at which the RSP completed a task.
+fn completed_at() -> Option<u64> {
+    with_host(|host| {
+        let mut trace = host.device_fabric.trace().iter();
+        trace
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    fn64_runtime::DeviceTraceKind::RcpTaskComplete(_)
+                )
+            })
+            .map(|event| event.at.get())
+    })
+}
+
+/// Let the host ask for `stride` cycles at a time, first `asks` times for the
+/// time it already has, until the RSP completes its task.
+fn run_host(stride: u64, asks: u32) -> u64 {
+    loop {
         for _ in 0..asks {
             crate::advance_virtual_time(crate::sim_time());
         }
         crate::advance_virtual_time(crate::sim_time() + stride);
         assert!(crate::sim_time() < 1_000_000, "the task never completed");
-        let raised = with_host(|host| {
-            let sp =
-                fn64_runtime::DeviceTraceKind::MiInterruptRaised(fn64_runtime::InterruptSource::Sp);
-            let mut trace = host.device_fabric.trace().iter();
-            trace
-                .find(|event| event.kind == sp)
-                .map(|event| event.at.get())
-        });
-        if let Some(at) = raised {
-            break at;
+        if let Some(at) = completed_at() {
+            return at;
         }
-    };
-    drop_backends();
-    at
+    }
+}
+
+const HOSTS: [(u64, u32); 5] = [(1, 0), (7, 0), (1_000, 0), (200_000, 1), (200_000, 9)];
+
+/// Every host must see `run` end in the same cycle as one large advance.
+fn same_for_every_host(run: impl Fn(u64, u32) -> u64) -> u64 {
+    select_issue_clock();
+    let one_large = run(200_000, 0);
+    let seen = HOSTS.map(|(stride, asks)| ((stride, asks), run(stride, asks)));
+    assert_eq!(seen, HOSTS.map(|host| (host, one_large)));
+    one_large
 }
 
 #[test]
-#[ignore = "#1087 step 3: a chunk runs at each host request for time"]
 fn s3_a_host_cut_does_not_move_a_chunked_hle_completion() {
-    fn64_cpu_runtime::cpi::set_issue_timing(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
-    let one_large = completes_at(10_000, 0);
-    let seen = [(1, 0), (7, 0), (1_000, 0), (10_000, 1), (10_000, 9)]
-        .map(|(stride, asks)| ((stride, asks), completes_at(stride, asks)));
-    let want = seen.map(|(host, _)| (host, one_large));
-    assert_eq!(seen, want);
+    let at = same_for_every_host(|stride, asks| {
+        let _rdram = start_chunks();
+        let first = next_hle_chunk_at().expect("the first chunk is running");
+        assert_eq!(crate::next_device_deadline(), Some(first));
+        let at = run_host(stride, asks);
+        drop_backends();
+        // One RCP cycle is two master cycles, rounded up. The first chunk also
+        // pays its rspboot.
+        assert_eq!(at, first + 2 * (CHUNKS - 1));
+        at
+    });
+    assert!(at > 2 * CHUNKS, "rspboot costs time: {at}");
+}
+
+/// The block clock runs one chunk per host request, so its completion still
+/// moves with the host. Play keeps that until it switches clocks.
+#[test]
+fn control_the_block_clock_steps_a_chunk_per_host_request() {
+    let seen = HOSTS.map(|(stride, asks)| {
+        let _rdram = start_chunks();
+        let at = run_host(stride, asks);
+        drop_backends();
+        at
+    });
+    assert_eq!(seen, [5, 23, 3_002, 200_002, 2]);
+}
+
+/// The CPU asks for a yield inside the first chunk. The task yields where that
+/// chunk ends, wherever the request fell and however the host cut the time.
+#[test]
+fn s3_a_yield_request_takes_effect_where_the_chunk_ends() {
+    for request_at in [0, 1, 2] {
+        same_for_every_host(|stride, asks| {
+            let _rdram = start_chunks();
+            let ends = next_hle_chunk_at().expect("the first chunk is running");
+            assert!(request_at < ends);
+            crate::advance_virtual_time(request_at);
+            crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELD);
+            let at = run_host(stride, asks);
+            assert_ne!(
+                crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELDED,
+                0
+            );
+            assert_eq!(at, ends + 2, "one RCP cycle after the chunk");
+            drop_backends();
+            at
+        });
+    }
+}
+
+/// `osSpTaskLoad` waits for a chunked task to halt. The load returns in the
+/// cycle the last chunk completes.
+#[test]
+fn s3_a_load_waits_for_a_chunked_task_without_adding_time() {
+    const NEXT: usize = 0x3000;
+    let halts = same_for_every_host(|stride, asks| {
+        let _rdram = start_chunks();
+        let at = run_host(stride, asks);
+        drop_backends();
+        at
+    });
+    let mut rdram = start_chunks();
+    write_test_task_header(
+        &mut rdram,
+        NEXT,
+        OsTaskHeader {
+            task_type: fn64_runtime::M_GFXTASK,
+            ucode_boot: 0x8000_3100,
+            ucode_boot_size: 8,
+            ..OsTaskHeader::default()
+        },
+    );
+    let ram = rdram.as_mut_ptr() as usize;
+    let loaded = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&loaded);
+    spawn_test_thread(1, 10, move || {
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0000 + NEXT as u64;
+        // SAFETY: `rdram` outlives the thread, which ends in this test.
+        unsafe { osSpTaskLoad_recomp(ram as *mut u8, &mut ctx) };
+        seen.set(Some(crate::sim_time()));
+    });
+    for _ in 0..64 {
+        if loaded.get().is_some() || !run_one_step() {
+            break;
+        }
+    }
+    assert_eq!(loaded.get(), Some(halts));
+    drop_backends();
+}
+
+fn kick(rdram: &mut [u8], program: &[u32]) {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    super::dispatch_b::kick_poll_program(rdram, program);
+    assert!(lle_poll_pending());
+}
+
+/// Wait for SIG0, then BREAK.
+const WAIT_FOR_SIG0: [u32; 5] = [0x4002_2000, 0x3042_0080, 0x1040_fffd, 0, 0x0000_000d];
+
+/// The CPU sets SIG0 and clears it with the next store. No time passes between
+/// them and the host never runs. The RSP sees the edge in its own cycle.
+#[test]
+fn s3_a_signal_the_cpu_clears_again_still_wakes_the_rsp() {
+    same_for_every_host(|stride, asks| {
+        let mut rdram = vec![0u8; 0x1000];
+        kick(&mut rdram, &WAIT_FOR_SIG0);
+        crate::advance_virtual_time(5_000);
+        assert!(crate::pi::write_live_device_mmio(
+            SP_STATUS,
+            fn64_runtime::SP_SET_YIELD
+        ));
+        assert!(crate::pi::write_live_device_mmio(
+            SP_STATUS,
+            fn64_runtime::SP_CLR_YIELD
+        ));
+        assert!(
+            !lle_poll_pending(),
+            "the signal wakes the RSP inside the store"
+        );
+        let at = run_host(stride, asks);
+        assert!((5_000..5_100).contains(&at), "halted at {at}");
+        at
+    });
+}
+
+/// The RSP rereads one RDRAM word until the CPU changes it. No signal says so,
+/// so the RSP looks again at its retry deadline and only there.
+#[test]
+fn s3_an_rdram_poll_retries_at_its_own_deadline() {
+    same_for_every_host(|stride, asks| {
+        let mut rdram = vec![0u8; 0x1000];
+        kick(
+            &mut rdram,
+            &[
+                0x2403_0100,
+                0x4080_0000,
+                0x4083_0800,
+                0x4080_1000,
+                0x8c02_0000,
+                0x1040_fffb,
+                0,
+                0x0000_000d,
+            ],
+        );
+        let retry = rsp_wait_deadline().expect("the poll has a deadline");
+        crate::advance_virtual_time(3_000);
+        assert_eq!(rsp_wait_deadline(), Some(retry));
+        rdram[0x100..0x104].copy_from_slice(&1u32.to_ne_bytes());
+        let at = run_host(stride, asks);
+        assert!(
+            (retry..retry + 100).contains(&at),
+            "retry {retry}, halted at {at}"
+        );
+        at
+    });
+}
+
+/// `osSpTaskYield` signals through the library call, not through a store.
+#[test]
+fn s3_a_yield_call_wakes_the_rsp_in_its_own_cycle() {
+    select_issue_clock();
+    let mut rdram = vec![0u8; 0x1000];
+    kick(&mut rdram, &WAIT_FOR_SIG0);
+    crate::advance_virtual_time(5_000);
+    // SAFETY: the call reads neither argument.
+    unsafe { osSpTaskYield_recomp(std::ptr::null_mut(), std::ptr::null_mut()) };
+    let at = run_host(1_000, 0);
+    assert!((5_000..5_100).contains(&at), "halted at {at}");
+}
+
+/// A loop that starts an RDRAM read and also tests SIG0 counts as an RDRAM
+/// poll. The signal still ends its wait.
+#[test]
+fn s3_a_signal_wakes_a_loop_that_also_reads_rdram() {
+    select_issue_clock();
+    let mut rdram = vec![0u8; 0x1000];
+    kick(
+        &mut rdram,
+        &[
+            0x2403_0100,
+            0x4080_0000,
+            0x4083_0800,
+            0x4080_1000,
+            0x4002_2000,
+            0x3042_0080,
+            0x1040_fffa,
+            0,
+            0x0000_000d,
+        ],
+    );
+    assert!(rsp_wait_deadline().unwrap() > 50_000);
+    crate::advance_virtual_time(5_000);
+    assert!(crate::pi::write_live_device_mmio(
+        SP_STATUS,
+        fn64_runtime::SP_SET_YIELD
+    ));
+    let at = run_host(1_000, 0);
+    assert!((5_000..5_100).contains(&at), "halted at {at}");
+}
+
+/// The fabric may be ahead of the executor inside a guest slice. A wait that
+/// starts there counts from the fabric's time, like the completion would.
+#[test]
+fn s3_a_wait_counts_from_the_fabric_time() {
+    select_issue_clock();
+    let retry_after = |store_at: u64| {
+        let mut rdram = vec![0u8; 0x1000];
+        // Wait for SIG0, then for SIG1.
+        kick(
+            &mut rdram,
+            &[
+                0x4002_2000,
+                0x3042_0080,
+                0x1040_fffd,
+                0,
+                0x4002_2000,
+                0x3042_0100,
+                0x1040_fffd,
+                0,
+                0x0000_000d,
+            ],
+        );
+        let ahead = fn64_runtime::EmulatedInstant::new(store_at);
+        assert!(with_host(|host| host
+            .device_fabric
+            .advance_clock_if_idle(ahead)));
+        assert!(crate::pi::write_live_device_mmio(
+            SP_STATUS,
+            fn64_runtime::SP_SET_YIELD
+        ));
+        let retry = rsp_wait_deadline().expect("the second wait");
+        abandon_lle_poll();
+        retry
+    };
+    assert_eq!(retry_after(700), retry_after(0) + 700);
+}
+
+/// The RSP waits for a DMA the CPU starts, first for its busy bit and then for
+/// its end. The start is a CPU write, the end a device event. The RSP sees each
+/// in its own cycle.
+#[test]
+fn s3_an_rsp_sees_a_cpu_dma_start_and_end() {
+    same_for_every_host(|stride, asks| {
+        let mut rdram = vec![0u8; 0x1000];
+        kick(
+            &mut rdram,
+            &[
+                0x4002_2000,
+                0x3042_0004,
+                0x1040_fffd,
+                0,
+                0x4002_2000,
+                0x3042_0004,
+                0x1440_fffd,
+                0,
+                0x0000_000d,
+            ],
+        );
+        crate::advance_virtual_time(5_000);
+        for (register, value) in [(0x00, 0x800), (0x04, 0x100), (0x08, 0x1ff)] {
+            assert!(crate::pi::write_live_device_mmio(
+                SP_STATUS - 0x10 + register,
+                value
+            ));
+        }
+        let at = run_host(stride, asks);
+        let ended = with_host(|host| {
+            let mut trace = host.device_fabric.trace().iter();
+            let cleared = fn64_runtime::DeviceTraceKind::SpDmaBusyCleared;
+            trace
+                .find(|event| event.kind == cleared)
+                .map(|event| event.at.get())
+        });
+        let ended = ended.expect("the DMA ended");
+        assert!(ended > 5_000, "the DMA takes time");
+        assert!(
+            (ended..ended + 100).contains(&at),
+            "DMA ended at {ended}, RSP halted at {at}"
+        );
+        at
+    });
 }

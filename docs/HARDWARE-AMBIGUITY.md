@@ -42,6 +42,31 @@ next lane doesn't argue it again and a capture can settle it later.
   strands these producers. Cycle-interleaved DMA could observe the update
   earlier. Vary a CPU store's delay on hardware and capture the first
   changed word, signal acknowledgement and SP interrupt time.
+- **Issue clock (#1087)** — Any `SP_STATUS` change wakes a polling RSP in the
+  cycle of the change: inside the CPU's store, or after the device events of
+  the cycle that made it. Everything else, such as a changed RDRAM word, is
+  seen at the poll's next retry, one 65,536-step slice after the last. Both
+  instants are deadlines, so the host's stops and unrelated events move
+  neither. Three limits remain. The position inside the RSP's loop is not
+  modelled. A signal that arrives while the RSP is still working before its
+  loop also takes effect at once, because the slice does not record when the
+  loop began. Signals the RSP sets in a resumed slice are published when that
+  slice starts, not at their own cycles.
+
+## Chunks of a high-level graphics task
+
+- **Decision** — On the issue clock (#1087) a resumable renderer's chunk takes
+  one RCP cycle (`HLE_CHUNK_RSP_CYCLES` in `lifecycle.rs`), and the first chunk
+  also takes its rspboot's cycles. The next chunk starts at that deadline. SIG0
+  is sampled there; a yield completes one RCP cycle later.
+- **Evidence** — None from hardware: the RSP has no such chunks. The values are
+  the ones the block clock already gives a chunk's completion. There, each host
+  request ran one chunk, so a five-chunk test task completed at cycle 5, 23,
+  3,002, 10,002, 2 or 30,002 depending only on the host's stops.
+- **Alternatives and capture** — The accuracy path runs the real microcode and
+  needs no such choice. A cost per display-list command would be closer to
+  hardware but needs a measured model. To settle it, record on hardware the time
+  from a yield request to the SP interrupt for a known display list.
 
 ## Raw RSP signal publication
 

@@ -56,7 +56,7 @@ pub(crate) fn lle_poll_pending() -> bool {
 }
 
 /// The master-clock instant a paced RSP phase resumes at.
-pub(crate) fn paced_rsp_deadline() -> Option<u64> {
+fn paced_rsp_deadline() -> Option<u64> {
     POLLING.with(|pending| {
         pending
             .borrow()
@@ -66,10 +66,29 @@ pub(crate) fn paced_rsp_deadline() -> Option<u64> {
     })
 }
 
-/// Resume a paced RSP phase whose instant has arrived. Runs after every device
-/// event of the same cycle, so a transfer landing now is visible to it. A
-/// clock that moved past several slices at once runs them all.
-pub(crate) fn advance_paced_rsp() {
+/// When the RSP next continues by itself. On the issue clock every wait has a
+/// deadline: a paced slice, a poll's retry and a graphics task's next chunk.
+/// The block clock retries the last two at each host boundary instead.
+pub(crate) fn rsp_wait_deadline() -> Option<u64> {
+    if !crate::pi::issue_clock() {
+        return paced_rsp_deadline();
+    }
+    let poll = POLLING.with(|pending| pending.borrow().as_ref().map(|task| task.next_poll));
+    poll.into_iter().chain(next_hle_chunk_at()).min()
+}
+
+/// Run what [`rsp_wait_deadline`] names once its instant has arrived. Runs
+/// after every device event of the same cycle, so a transfer landing now is
+/// visible to it. On the block clock, a clock that moved past several slices at
+/// once runs them all; the issue clock stops at each.
+pub(crate) fn advance_due_rsp_waits() {
+    if crate::pi::issue_clock() {
+        advance_lle_poll();
+        if next_hle_chunk_at().is_some_and(|at| at <= crate::sim_time()) {
+            step_hle_render_chunk();
+        }
+        return;
+    }
     while paced_rsp_deadline().is_some_and(|at| at <= crate::sim_time()) {
         advance_lle_poll();
     }
@@ -134,24 +153,53 @@ pub(crate) fn take_poll_observation(
     POLLING.with(|pending| pending.borrow_mut().as_mut()?.observation.take())
 }
 
-pub(crate) fn advance_lle_poll() {
-    let Some(mut task) = POLLING.with(|pending| {
+fn take_poll_if(ready: impl FnOnce(&PollingTask) -> bool) -> Option<Box<PollingTask>> {
+    POLLING.with(|pending| {
         let mut pending = pending.borrow_mut();
         let task = pending.as_ref()?;
-        // Returning to the CPU lets it set SIG0 or patch the buffer that
-        // the next read DMA will fetch. Only the microcode can acknowledge
-        // that signal or execute BREAK. The SP token stays busy throughout.
-        let changed = crate::pi::live_sp_status() != task.state.architectural_state().sp_status();
-        // A signal edge wakes a status poll immediately. Even without a
-        // change, retry at the next slice so a stuck guest still reaches
-        // the cumulative instruction limit.
-        if !(task.wait == RspWait::Poll(RspPoll::Signal) && changed) && crate::sim_time() < task.next_poll {
-            return None;
-        }
-        pending.take()
-    }) else {
-        return;
+        ready(task).then(|| pending.take()).flatten()
+    })
+}
+
+/// Whether `SP_STATUS` changed since the poll stopped. A read-DMA loop may test
+/// a status bit too, so on the issue clock every kind of poll looks at it.
+fn sees_new_status(task: &PollingTask) -> bool {
+    let looks = match task.wait {
+        RspWait::Poll(RspPoll::Signal) => true,
+        RspWait::Poll(_) => crate::pi::issue_clock(),
+        RspWait::Paced => false,
     };
+    looks && crate::pi::live_sp_status() != task.state.architectural_state().sp_status()
+}
+
+pub(crate) fn advance_lle_poll() {
+    // Returning to the CPU lets it set SIG0 or patch the buffer that
+    // the next read DMA will fetch. Only the microcode can acknowledge
+    // that signal or execute BREAK. The SP token stays busy throughout.
+    // A signal edge wakes a status poll immediately. Even without a
+    // change, retry at the next slice so a stuck guest still reaches
+    // the cumulative instruction limit.
+    if let Some(task) =
+        take_poll_if(|task| sees_new_status(task) || crate::sim_time() >= task.next_poll)
+    {
+        resume(task);
+    }
+}
+
+/// The CPU wrote an SP register: on the issue clock a polling RSP phase sees the
+/// new `SP_STATUS` in the cycle of that write. Runs inside the store, like a raw
+/// kick, so a clear that follows cannot hide the edge. A device event that
+/// changes the status wakes the poll in its own cycle, after the device pass.
+pub(crate) fn wake_rsp_poll_on_cpu_write() {
+    if !crate::pi::issue_clock() {
+        return;
+    }
+    if let Some(task) = take_poll_if(sees_new_status) {
+        resume(task);
+    }
+}
+
+fn resume(mut task: Box<PollingTask>) {
     let addr = match task.owner {
         RspInterpreterOwner::Task { offset, .. } => Some(RdramAddr::from_offset(offset)),
         RspInterpreterOwner::RawKick { .. } => None,

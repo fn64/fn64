@@ -2,7 +2,7 @@
 use super::*;
 
 /// Wait for SIG0, then `TAIL` instructions, then BREAK.
-fn start_rsp_wait(tail: usize) {
+pub(super) fn start_rsp_wait(tail: usize) {
     let mut words = vec![0x4002_2000u32, 0x3042_0080, 0x1040_fffd, 0];
     words.extend(vec![0; tail]);
     words.push(0x0000_000d);
@@ -18,11 +18,19 @@ fn start_rsp_wait(tail: usize) {
     assert!(crate::pi::write_live_device_mmio(SP_STATUS, 1));
 }
 
-fn sp_halts_at() -> Option<u64> {
-    match crate::pi::live_sp_halt_wait() {
-        fn64_runtime::SpHaltWait::CompletesAt(at) => Some(at.get()),
-        _ => None,
-    }
+/// Read from the trace: one long guest slice can cover the signal and the halt.
+fn sp_halted_at() -> Option<u64> {
+    with_host(|host| {
+        let mut trace = host.device_fabric.trace().iter();
+        trace
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    fn64_runtime::DeviceTraceKind::RcpTaskComplete(_)
+                )
+            })
+            .map(|event| event.at.get())
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +55,7 @@ fn signal_run(lane: Lane, budget: u32, unrelated: u64, host: HostStep) -> Option
     guest.arm_pi();
     let mut asked = false;
     loop {
-        if let Some(at) = sp_halts_at() {
+        if let Some(at) = sp_halted_at() {
             return Some(at);
         }
         assert!(crate::sim_time() < 40_000, "the RSP never saw SIG0");
@@ -79,12 +87,10 @@ fn rsp_wait_ignores_slice_cuts(lane: Lane, report: &mut Report) {
     }
 }
 #[test]
-#[ignore = "#1087 step 3: a waiting RSP resumes at the next unrelated event"]
 fn s3_an_unrelated_event_does_not_move_an_rsp_completion() {
     verify(DYNAMIC, rsp_wait_ignores_unrelated_events);
 }
 #[test]
-#[ignore = "#1087 step 3: a waiting RSP resumes when the host asks for time"]
 fn s3_a_host_step_with_nothing_due_does_not_move_an_rsp_completion() {
     verify(DYNAMIC, rsp_wait_ignores_host_steps);
 }
@@ -98,7 +104,6 @@ fn control_a_slice_cut_with_nothing_due_does_not_move_an_rsp_completion() {
 /// new work in a cycle whose queue pass is over. The host asks only for the
 /// time it already has.
 #[test]
-#[ignore = "#1087 step 3: work inserted after the queue pass waits for a later request"]
 fn s3_work_inserted_after_the_queue_pass_runs_in_the_same_cycle() {
     use fn64_runtime::{DeviceTraceKind, DmaDirection, PiDeviceAddress, RdramAddr};
     let _clock = super::super::clock_oracle::ClockGuard::capture();

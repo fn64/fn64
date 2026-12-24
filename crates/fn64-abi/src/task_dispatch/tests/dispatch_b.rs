@@ -2146,7 +2146,7 @@ fn two_consecutive_normal_tasks_retire_running_lineage_without_yield_query() {
     }
 }
 
-fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
+pub(super) fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
     crate::load_rom(Vec::new());
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();

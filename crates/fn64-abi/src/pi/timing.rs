@@ -1,5 +1,14 @@
 use super::*;
 
+/// Whether this thread runs the experimental issue clock (#1087). Every wait is
+/// then a deadline, so no instant depends on how often the host stops.
+pub(crate) fn issue_clock() -> bool {
+    #[cfg(feature = "recomp-rs")]
+    return fn64_cpu_runtime::cpi::issue_timing();
+    #[cfg(not(feature = "recomp-rs"))]
+    false
+}
+
 /// Put this thread on the issue clock, which no host selects yet (#1087).
 /// Only a host crate's tests enable `issue-clock-test`; a boot selects the play
 /// clock again.

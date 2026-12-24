@@ -1222,6 +1222,7 @@ pub(crate) fn write_live_sp_status(command: u32) {
     if fn64_runtime::device::sp_status_command_sets_halt(command) {
         crate::task_dispatch::cancel_in_flight_sp_work_on_cpu_halt();
     }
+    crate::task_dispatch::wake_rsp_poll_on_cpu_write();
 }
 
 pub(crate) fn live_sp_status() -> u32 {
@@ -1589,6 +1590,10 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             // lane uses; ownership is a raw kick rather than a task lineage.
             unsafe { crate::task_dispatch::dispatch_raw_rsp_start(rdram, pc) };
         }
+    }
+    // SP_MEM_ADDR to SP_SEMAPHORE: a DMA start sets the busy bit in SP_STATUS.
+    if (0xA404_0000..0xA404_0020).contains(&addr.get()) {
+        crate::task_dispatch::wake_rsp_poll_on_cpu_write();
     }
     true
 }

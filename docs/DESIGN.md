@@ -3881,6 +3881,14 @@ settled before a lane steps.
 The choices no source settles are in
 [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
 
+On the issue clock the event loop finishes a cycle before it leaves it. Each
+pass runs the device queue, then the RSP, then the host kernel, then OS timers.
+Work a pass inserts for the same cycle runs in another pass, so nothing is due
+at the target when the loop returns, unless it holds on missing input. A cycle
+still busy after 4,096 passes traps and names its deadline. Every RSP wait is a
+central deadline: a paced slice, a poll's retry, a graphics task's next chunk.
+The number of times the host stops therefore moves no event.
+
 The experimental issue clock (#1096) fetches only after admission and
 budget checks. Each word uses its translated physical tag. A boundary
 lookahead, a refused entry or a misaligned jump target never fetches.
@@ -4338,7 +4346,9 @@ batch counting loops.
   A raw producer joins an outstanding renderer batch before committing
   new DPC registers. An audio task that submits no DP work can still run
   independently. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling)
-  for the scheduling policy and public register sources.
+  for the scheduling policy and public register sources. On the issue clock
+  the poll wakes in the cycle in which `SP_STATUS` changes, and its retry and
+  each HLE chunk have deadlines instead of waiting for a host boundary.
 
   For a raw kick that reaches BREAK without suspending, the interpreter
   records each `MTC0 SP_STATUS` signal command at the end of its modeled

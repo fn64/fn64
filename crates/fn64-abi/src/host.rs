@@ -54,7 +54,7 @@ pub struct VirtualTimeAdvance {
 fn device_deadline() -> Option<u64> {
     let fabric = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
     // A paced phase resumed late runs at the next committed boundary.
-    let rsp = crate::task_dispatch::paced_rsp_deadline().map(|at| at.max(sim_time()));
+    let rsp = crate::task_dispatch::rsp_wait_deadline().map(|at| at.max(sim_time()));
     fabric.into_iter().chain(rsp).min()
 }
 
@@ -86,6 +86,11 @@ pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
     Some(device.map_or(executor, |device| device.min(executor)))
 }
 
+/// Passes one cycle may take before the event loop traps. A cycle's work is a
+/// short chain (transfer, completion, next transfer); a chain this long feeds
+/// itself without spending time.
+const SAME_CYCLE_PASS_LIMIT: u32 = 4096;
+
 fn commit_time_target(target: u64) -> u32 {
     commit_time_target_with_settle(target, settle_renderer_before_boundary)
 }
@@ -97,6 +102,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         "central time target regressed from {current} to {target}"
     );
     let mut vi_retrace_ticks = 0u32;
+    let mut same_cycle_passes = 0u32;
     loop {
         let boundary = next_central_deadline()
             .filter(|deadline| *deadline <= target)
@@ -176,10 +182,26 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             hold_or_trap_on_missing_poll(wait, boundary, target);
             return vi_retrace_ticks;
         }
-        crate::task_dispatch::advance_paced_rsp();
+        crate::task_dispatch::advance_due_rsp_waits();
         crate::pi::commit_due_host_kernel_work();
         with_executor(fn64_runtime::Executor::commit_due_time_events);
 
+        if crate::pi::issue_clock() {
+            // Exact interleaving: a stage above may insert work due in this
+            // same cycle after the device queue ran (a PI completion starts the
+            // next transfer, a resumed RSP phase completes). Leaving it for the
+            // next request would let the host's stops choose its cycle.
+            if let Some(due) = next_central_deadline().filter(|at| *at <= boundary) {
+                same_cycle_passes += 1;
+                assert!(
+                    same_cycle_passes < SAME_CYCLE_PASS_LIMIT,
+                    "cycle {boundary} never becomes quiet: deadline {due} is still due after \
+                     {same_cycle_passes} passes"
+                );
+                continue;
+            }
+            same_cycle_passes = 0;
+        }
         if boundary == target {
             crate::si::release_reached_controller_time_target(target);
             return vi_retrace_ticks;
@@ -267,11 +289,13 @@ pub fn try_advance_virtual_time(now: u64) -> Result<VirtualTimeAdvance, GuestCra
             controller_input_wait: Some(wait),
         });
     }
-    if !crate::si::take_hle_stepped_before_wait() {
+    // On the issue clock a chunk is a central deadline, not a host step.
+    let steps_hle = !crate::pi::issue_clock();
+    if steps_hle && !crate::si::take_hle_stepped_before_wait() {
         crate::task_dispatch::advance_hle_render_task();
     }
     let vi_retrace_ticks = commit_time_target(now);
-    if crate::si::controller_input_wait().is_some() {
+    if steps_hle && crate::si::controller_input_wait().is_some() {
         crate::si::mark_hle_stepped_before_wait();
     }
     if vi_retrace_ticks != 0 {
@@ -1875,6 +1899,40 @@ mod tests {
                 executor.recv_mesg(0, queue, false),
                 fn64_runtime::RecvMesgOutcome::Delivered(0x42)
             );
+        });
+    }
+
+    /// Each pass starts another transfer that completes in the same cycle.
+    #[cfg(feature = "recomp-rs")]
+    #[test]
+    #[should_panic(expected = "cycle 0 never becomes quiet: deadline 0 is still due")]
+    fn a_cycle_that_feeds_itself_traps_on_the_issue_clock() {
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        crate::load_rom(vec![0; 0x100]);
+        with_host(|host| {
+            host.device_fabric = fn64_runtime::DeviceFabric::new(
+                fn64_runtime::PiDma::new(fn64_runtime::InMemoryRom::new(vec![0; 0x100])),
+                crate::LivePiTiming::Fixed(fn64_runtime::FixedPiTiming(
+                    fn64_runtime::Cycles::ZERO,
+                )),
+            );
+        });
+        fn64_cpu_runtime::cpi::set_issue_timing(Some(
+            fn64_cpu_runtime::cpi::TransferPolicy::Carry,
+        ));
+        let mut ram = vec![0u8; 0x100];
+        let ram = ram.as_mut_ptr();
+        commit_time_target_with_settle(0, |_| {
+            for _ in 0..2 {
+                assert!(crate::pi::start_raw_pi_dma(
+                    ram,
+                    fn64_runtime::DmaDirection::ToRdram,
+                    RdramAddr::from_offset(0),
+                    fn64_runtime::PiDeviceAddress::RomOffset(0),
+                    8,
+                    "endless chain test",
+                ));
+            }
         });
     }
 

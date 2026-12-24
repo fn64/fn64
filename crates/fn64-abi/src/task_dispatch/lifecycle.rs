@@ -1015,6 +1015,11 @@ pub(crate) enum HleRenderContinuationPhase {
     Suspended,
 }
 
+/// RCP cycles one chunk of a high-level graphics task takes; the first also
+/// takes its rspboot's. A model choice, see "Chunks of a high-level graphics
+/// task" in docs/HARDWARE-AMBIGUITY.md.
+const HLE_CHUNK_RSP_CYCLES: u64 = 1;
+
 #[derive(Debug)]
 pub(crate) struct HleRenderContinuation {
     pub(crate) phase: HleRenderContinuationPhase,
@@ -1025,7 +1030,10 @@ pub(crate) struct HleRenderContinuation {
     pub(crate) output_addr: u32,
     pub(crate) dp_full_sync: fn64_render::DpFullSyncStatus,
     pub(crate) dp_full_sync_scheduled: bool,
+    /// RCP cycles the last committed chunk takes.
     pub(crate) completion_latency: u64,
+    /// Issue clock only: when that chunk ends and the next one starts.
+    pub(crate) next_chunk_at: u64,
     pub(crate) rspboot_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
     pub(crate) admission_generation: RspTaskAdmissionGeneration,
     pub(crate) guest_task_observation:
@@ -1089,6 +1097,9 @@ pub(crate) fn retain_running_hle_continuation(
     );
     pending.token = token;
     pending.phase = HleRenderContinuationPhase::Running;
+    pending.next_chunk_at = with_host(|host| host.device_fabric.now().get()).saturating_add(
+        fn64_audio::rsp::rsp_cycles_to_master(pending.completion_latency),
+    );
     pending.dp_full_sync = merge_dp_full_sync(pending.dp_full_sync, result.dp_full_sync, operation);
     HLE_RENDER_CONTINUATION.with(|cell| {
         assert!(
@@ -1102,8 +1113,24 @@ pub(crate) fn retain_running_hle_continuation(
 /// Advance at most one committed HLE renderer chunk at a host scheduling
 /// boundary. Returning to the host after each `Continue` is what gives guest
 /// code a real interval in which to issue SIG0.
+///
+/// Block clock only. The issue clock runs each chunk at its own deadline.
 pub(crate) fn advance_hle_render_task() {
     advance_lle_poll();
+    step_hle_render_chunk();
+}
+
+/// When the running HLE task's next chunk starts, on the issue clock.
+pub(crate) fn next_hle_chunk_at() -> Option<u64> {
+    HLE_RENDER_CONTINUATION.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|pending| pending.phase == HleRenderContinuationPhase::Running)
+            .map(|pending| pending.next_chunk_at)
+    })
+}
+
+pub(crate) fn step_hle_render_chunk() {
     // Exact interleaving: a raw-DPC worker may complete immediately before or
     // immediately after this generic host boundary. Neither case consumes its
     // result here; VI visibility or a later graphics/DMEM dependency joins it,
@@ -1122,7 +1149,12 @@ pub(crate) fn advance_hle_render_task() {
     // next chunk would run past the sole representable yield boundary.
     if crate::pi::live_sp_status() & fn64_runtime::SP_STATUS_YIELD != 0 {
         pending.phase = HleRenderContinuationPhase::Suspended;
-        let completion_latency = pending.completion_latency;
+        // The issue clock already spent the last chunk's cycles on the way here.
+        let completion_latency = if crate::pi::issue_clock() {
+            HLE_CHUNK_RSP_CYCLES
+        } else {
+            pending.completion_latency
+        };
         let task_addr = pending.task_addr;
         let rspboot_state = pending.rspboot_state.clone();
         let dp_full_sync = unscheduled_hle_dp_full_sync(pending.dp_full_sync, pending.dp_full_sync_scheduled);
@@ -1155,7 +1187,7 @@ pub(crate) fn advance_hle_render_task() {
     };
     match result.status {
         fn64_render::RenderTaskChunkStatus::Continue(_) => {
-            pending.completion_latency = 1;
+            pending.completion_latency = HLE_CHUNK_RSP_CYCLES;
             retain_running_hle_continuation(pending, result, "resume HLE chunk")
         }
         fn64_render::RenderTaskChunkStatus::Complete => {
@@ -1165,7 +1197,7 @@ pub(crate) fn advance_hle_render_task() {
             );
             crate::pi::finish_live_rcp_task(
                 rcp_completion_plan(full_sync, "complete HLE chunk"),
-                1,
+                HLE_CHUNK_RSP_CYCLES,
             )
             .unwrap_or_else(|error| panic!("complete HLE chunk completion: {error}"));
             commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
@@ -1184,7 +1216,10 @@ pub(crate) fn advance_hle_render_task() {
                 "cooperatively yielded HLE chunk cannot also complete DP FullSync"
             );
             crate::pi::write_live_sp_status(fn64_runtime::SP_SET_YIELDED);
-            crate::pi::finish_live_rcp_task(fn64_runtime::RcpTaskCompletionPlan::SpOnly, 1)
+            crate::pi::finish_live_rcp_task(
+                fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+                HLE_CHUNK_RSP_CYCLES,
+            )
                 .unwrap_or_else(|error| panic!("cooperative HLE chunk completion: {error}"));
             commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);
             complete_emulation_thread_guest_task(
@@ -1505,8 +1540,11 @@ fn live_rspboot_waits_for_async_dmem_dpc() -> bool {
         })
 }
 
+/// A chunk may run at any host boundary. Never on the issue clock, where
+/// [`rsp_wait_deadline`] names the chunk's instant.
 pub(crate) fn hle_render_needs_progress() -> bool {
-    HLE_RENDER_CONTINUATION.with(|cell| {
+    !crate::pi::issue_clock()
+        && HLE_RENDER_CONTINUATION.with(|cell| {
         cell.borrow()
             .as_ref()
             .is_some_and(|pending| pending.phase == HleRenderContinuationPhase::Running)
@@ -3203,6 +3241,12 @@ fn wait_for_sp_halt() {
         let until = match wait {
             fn64_runtime::SpHaltWait::Halted => return,
             fn64_runtime::SpHaltWait::CompletesAt(at) => at.get(),
+            fn64_runtime::SpHaltWait::RunningUnscheduled if crate::pi::issue_clock() => {
+                rsp_wait_deadline().expect(
+                    "osSpTaskLoad_recomp: an RSP task is in flight with no completion scheduled \
+                     and no wait left; the load's HALT poll can never finish",
+                )
+            }
             fn64_runtime::SpHaltWait::RunningUnscheduled => {
                 assert!(
                     hle_render_needs_progress() || lle_poll_pending(),
@@ -3228,7 +3272,7 @@ fn wait_for_sp_halt() {
             "osSpTaskLoad_recomp: RSP busy ({wait:?}) with no guest coroutine running, \
              so no guest time can pass for the HALT poll"
         );
-        if wait == fn64_runtime::SpHaltWait::RunningUnscheduled {
+        if wait == fn64_runtime::SpHaltWait::RunningUnscheduled && !crate::pi::issue_clock() {
             advance_hle_render_task();
         }
     }
@@ -3625,7 +3669,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                 .as_ref()
                 .expect("gfx HLE chunk requires an admitted entry")
                 .pre_ucode_rsp_cycles()
-                .saturating_add(1);
+                .saturating_add(HLE_CHUNK_RSP_CYCLES);
             let result = unsafe { dispatch_gfx_task_chunk(rdram, &hle_header, step, output_addr) };
             match result.status {
                 fn64_render::RenderTaskChunkStatus::Complete => unscheduled_hle_dp_full_sync(
@@ -3647,6 +3691,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                             dp_full_sync: prior_full_sync,
                             dp_full_sync_scheduled: prior_full_sync_scheduled,
                             completion_latency: chunk_completion_latency,
+                            next_chunk_at: 0,
                             rspboot_state: hle_compatibility_state.clone(),
                             admission_generation,
                             guest_task_observation: guest_task_observation.take(),
