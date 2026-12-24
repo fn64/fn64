@@ -1,8 +1,17 @@
 {
  "_doc": "Hardware test suite results on fn64, by test name. Written by scripts/hardware-suite.py --write-baseline; do not edit by hand. `stopped_in` is the test during which fn64 stopped, null once the suite finishes.",
  "rom_sha256": "ede399c109041b1358fdeee4b5961e9132770eb344a09fb7ba4eaf3f19eaec07",
- "stopped_in": "StartupTest",
+ "stopped_in": "Unaligned LWC1 exception (with high bits of context set)",
  "checks": null,
- "failed": {},
- "passed": []
+ "failed": {
+  "Unaligned LW exception": [
+   ""
+  ],
+  "Unaligned LW exception (with high bits of context set)": [
+   ""
+  ]
+ },
+ "passed": [
+  "StartupTest"
+ ]
 }
