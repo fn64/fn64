@@ -67,6 +67,25 @@ pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
     kept
 }
 
+/// Marks a game the player picked in the app, so it may start with that
+/// player's defaults. Scripts start games without it and keep the plain ones.
+pub const PLAYERS_GAME_FLAG: &str = "--players-game";
+
+/// Relaunch into a ROM the player picked on the shelf or dropped on a window.
+pub fn start_players_game(rom: &Path) -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => exec_args(&exe, with_players_game_flag(relaunch_args(&exe, Some(rom)))),
+        Err(error) => error,
+    }
+}
+
+fn with_players_game_flag(mut argv: Vec<OsString>) -> Vec<OsString> {
+    if !argv.iter().any(|arg| arg == PLAYERS_GAME_FLAG) {
+        argv.push(PLAYERS_GAME_FLAG.into());
+    }
+    argv
+}
+
 /// Relaunch and room runners must not inherit a file dialog's temporary cwd.
 pub fn child_command(exe: &Path, args: &[OsString]) -> std::process::Command {
     let mut child = std::process::Command::new(exe);
@@ -91,9 +110,10 @@ pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
 /// Only returns on failure (on Unix `execv` replaces the process image in
 /// place; on Windows the spawned child takes over and this process exits 0).
 pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    exec_args(exe, relaunch_args(exe, rom_override))
+}
 
+fn relaunch_args(exe: &Path, rom_override: Option<&Path>) -> Vec<OsString> {
     let current_args: Vec<OsString> = std::env::args_os().collect();
     let mut argv = build_relaunch_argv(&current_args, rom_override);
     if argv.is_empty() {
@@ -101,6 +121,12 @@ pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
     } else {
         argv[0] = exe.as_os_str().to_os_string();
     }
+    argv
+}
+
+fn exec_args(exe: &Path, argv: Vec<OsString>) -> io::Error {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
 
     #[cfg(unix)]
     {
@@ -160,6 +186,30 @@ mod tests {
             without_option(&args, "--b"),
             os(&["--a", "1", "--bc", "c"])
         );
+    }
+
+    #[test]
+    fn a_picked_game_is_marked_once_and_a_restart_keeps_the_mark() {
+        let shelf = os(&["/app/fn64", "--profile-dir", "/tmp/p1"]);
+        let picked = with_players_game_flag(build_relaunch_argv(&shelf, Some(Path::new("/a.z64"))));
+        assert_eq!(
+            picked,
+            os(&[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p1",
+                "--rom",
+                "/a.z64",
+                "--players-game",
+            ])
+        );
+        let next = with_players_game_flag(build_relaunch_argv(&picked, Some(Path::new("/b.z64"))));
+        let marks = next.iter().filter(|arg| *arg == PLAYERS_GAME_FLAG).count();
+        assert_eq!(marks, 1);
+
+        assert_eq!(build_relaunch_argv(&picked, None), picked);
+        let scripted = os(&["/app/fn64", "--rom", "/a.z64"]);
+        assert_eq!(build_relaunch_argv(&scripted, None), scripted);
     }
 
     #[test]

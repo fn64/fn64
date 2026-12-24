@@ -391,6 +391,28 @@ fn a_save_that_lands_while_a_load_settles_is_on_disk_before_the_load_applies() {
     });
 }
 
+/// A save the chip is still programming would settle first, so the refusal has
+/// to come before that.
+#[test]
+fn a_state_for_another_accessory_is_refused_before_the_guest_runs() {
+    on_session_thread(|| {
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::Eeprom4k,
+        )));
+        let state = capture_session().expect("capture");
+        attach_pak_filled(1);
+        write_eeprom_block(*b"progress");
+        let time = fn64_abi::sim_time();
+        let refused = restore_session(LoadableState::decode(&state).expect("decode"), |_| {
+            panic!("nothing may be backed up for a load that cannot happen")
+        });
+        assert!(matches!(refused, Err(SaveStateError::Incompatible(_))));
+        assert_eq!(fn64_abi::sim_time(), time);
+        assert!(load_blocker().is_some(), "the chip is still at it");
+    });
+}
+
 const ROM: [u8; 32] = [7; 32];
 
 #[test]

@@ -1621,6 +1621,14 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   another format or any damage is a typed error raised before the session
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
+  Format 4 records the accessory in each controller port. A Controller Pak that
+  is not in its controller is not in the state.
+- **Another accessory is refused.** A state made with a Controller Pak in a port
+  loads only where that port has one now, and the other way round; Rumble Pak,
+  Transfer Pak and empty slots must match too. A controller that is unplugged on
+  one side is the host's business unless the other side holds a Controller Pak.
+  `restore_session` checks this first, before the guest runs on, a history entry
+  is written or a save file is touched, so Load, Undo and Redo all obey it.
 - **Player saves are never lost to Undo and Load.** A loaded state's in-game
   save (cartridge save and Controller Pak) becomes the active one and stays
   active after a restart. The in-game save it displaces stays in the history and
@@ -1639,12 +1647,23 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   whose bytes are intact but do not decode.
 - **Undo / Redo Load:** before any load applies, `UndoRing` captures the settled
   session (inside `restore_session`'s `before_apply` hook, after pending EEPROM
-  writes commit), publishes it as an entry, then runs the existing
-  `.pre-load.bak` backup of the cartridge save and port 1 Controller Pak, and
-  last reads the entry back. If safety capture, publishing, backup, that check or
-  the restore fails, the new entry is removed and the session, save files, and
-  history remain untouched; an entry that no longer holds what this load
-  published is another program's file, and stays. `Undo` moves the
+  writes commit), publishes it as an entry, then makes the `.pre-load.bak`
+  backups of the port 1 Controller Pak and the cartridge save, and last reads the
+  entry back. Both backups are written out before either replaces an older one,
+  a file whose name differs from a backup's only in upper and lower case stops the
+  load, as does a file that appeared or changed under a backup's name meanwhile, the
+  pak file is checked once more after both, and the older ones come back if
+  anything later stops the load. Until the load is settled an older backup is named
+  `<backup>.kept-<n>`. It keeps that name if it cannot come back, which the log
+  says, or if fn64 crashes, and nothing in fn64 removes it later. A state without
+  a pak leaves the pak file out of it. If safety capture, publishing, backup, that
+  check or the restore fails, the new entry is removed and the backups and
+  history are as they were; an entry that no longer holds what this load
+  published is another program's file, and stays. A state for another accessory
+  and a pak file that cannot be used are refused before the session settles, and
+  looked at again before the backups. A load refused later than that may already
+  have let the game run on for the few steps settling takes, and what it saved in
+  them, or just before, is in the save files. `Undo` moves the
   replaced live state onto the redo stack; `Redo` steps forward symmetrically. A
   `Load` after an `Undo` deletes no redo entry: it renames them onto the undo
   stack just below the state it replaced, the one played last on top. The next
@@ -1652,11 +1671,11 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   newest undone play.
 - **When a restored entry is deleted:** only after the player's `.sav` and
   Controller Pak files, read back, hold exactly what it restored. If a file
-  cannot be written, or the Controller Pak is turned off for the game, the state
-  is still restored, the player is told which save is not in the save files, and
-  the entry stays on disk and returns at the next start.
+  cannot be written after the restore, the state is still restored, the window
+  warns until the save files hold the game's save, and the entry stays on disk
+  and returns at the next start.
 - **Entries that cannot load now:** `Undo` and `Redo` pass over an entry that is
-  damaged or that this session cannot take (another save chip, another renderer)
+  damaged or that this session cannot take (another save chip, renderer or controller accessory)
   to the next good one, with a player-visible notice. Passed-over entries leave
   the step count for this run and stay on disk. If none is left, the button goes
   away. Entries another fn64 version made are never offered; the Saves tab says

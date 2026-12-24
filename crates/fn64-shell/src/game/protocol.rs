@@ -143,6 +143,8 @@ pub(super) enum EmuCommand {
     RedoLoad {
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },
+    /// The player asked to quit while the pak file refuses the game's changes.
+    RescuePak,
     Presented(PresentReport),
     Debug(crate::overlay::DebugCommand),
     Shutdown {

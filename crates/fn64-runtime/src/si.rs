@@ -59,6 +59,15 @@ pub enum PortState {
     Absent,
 }
 
+crate::state_enum!(PortState {
+    0 => StandardControllerNoPak,
+    1 => StandardControllerControllerPak,
+    2 => StandardControllerRumblePak,
+    3 => StandardControllerTransferPak,
+    4 => VoiceRecognitionUnit,
+    5 => Absent,
+});
+
 /// Guest-visible failure classes for Rumble Pak initialization/access.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RumbleError {

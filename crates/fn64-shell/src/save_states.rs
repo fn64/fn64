@@ -8,7 +8,8 @@
 
 use crate::save_preview::Thumbnail;
 use fn64_ui::couch::StateSlot;
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -61,6 +62,23 @@ pub struct BoardUndoBanner {
     pub busy: bool,
 }
 
+/// Why some of the player's saves may be lost. Its text stays over the game for
+/// as long as that is so, unlike a [`Notice`]. The worst comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Warning {
+    /// The pak file refuses the game's changes.
+    PakNotSaving,
+    /// As above, and the player asked to quit and reads where a copy is.
+    PakRescued,
+    /// The cartridge save has no file.
+    CartridgeNotSaving,
+    /// The game runs without the pak it should have.
+    PakUnused,
+    /// A load, undo or redo put a save in the game that its file does not hold.
+    #[cfg(fn64_runtime_rom)]
+    LoadNotStored,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BoardSnapshot {
     pub availability: BoardAvailability,
@@ -72,6 +90,7 @@ pub struct BoardSnapshot {
     /// Why some history files on disk have no button.
     pub history_note: Option<String>,
     pub live_play_time_secs: Option<u64>,
+    pub warnings: BTreeMap<Warning, Cow<'static, str>>,
 }
 
 #[derive(Debug, Default)]
@@ -177,7 +196,26 @@ impl SaveStateBoard {
 
     pub fn post(&self, text: String, failed: bool) {
         println!("[fn64-shell] {text}");
-        self.lock().notices.push_back(Notice { text, failed });
+        let notice = Notice { text, failed };
+        let mut board = self.lock();
+        // Waiting notices take turns, so a key pressed ten times must not fill
+        // the next twenty seconds.
+        if board.notices.back() != Some(&notice) {
+            board.notices.push_back(notice);
+        }
+    }
+
+    pub fn warn(&self, cause: Warning, text: impl Into<Cow<'static, str>>) {
+        self.lock().snapshot.warnings.insert(cause, text.into());
+    }
+
+    /// `true` if the player was being warned about `cause`.
+    pub fn clear_warning(&self, cause: Warning) -> bool {
+        self.lock().snapshot.warnings.remove(&cause).is_some()
+    }
+
+    pub fn has_warning(&self, cause: Warning) -> bool {
+        self.lock().snapshot.warnings.contains_key(&cause)
     }
 
     #[cfg(fn64_runtime_rom)]
@@ -277,15 +315,17 @@ pub use session::{locked_out, Restore, SaveStates};
 mod session {
     use super::*;
     use crate::save_file::ControllerPakFile;
+    use fn64_boot_harness::pinned_dir::{Access, PinnedDir, Staged};
     use fn64_session::save_states::{
-        capture_session, write_atomically, InGameSaves, LoadableState, SaveBlocker, SaveFiles,
+        capture_session, InGameSaves, LoadableState, SaveBlocker, SaveFiles,
         SaveStateError, SlotMeta, SlotSummary, StateFileError, StateSlots, StatesLock,
         StatesLockError, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
+    use std::ffi::{OsStr, OsString};
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::rc::Weak;
+    use std::rc::{Rc, Weak};
     use std::thread::JoinHandle;
 
     /// Suffix of the save files a load is about to replace.
@@ -297,6 +337,9 @@ mod session {
         Redo,
     }
 
+    /// Fields between two looks at whether a loaded save reached its files.
+    const STORED_CHECK_FIELDS: u32 = 60;
+
     /// The emulation thread's half: it must own the running session.
     pub struct SaveStates {
         slots: StateSlots,
@@ -306,6 +349,7 @@ mod session {
         board: SaveStateBoard,
         /// Compression and the disk write of the last save.
         writer: Option<(StateSlot, BoardSlot, JoinHandle<Result<(), StateFileError>>)>,
+        fields_since_stored_check: u32,
         /// `None` only in tests, which open one folder several times.
         _lock: Option<StatesLock>,
     }
@@ -371,6 +415,7 @@ mod session {
                 controller_pak,
                 board,
                 writer: None,
+                fields_since_stored_check: 0,
                 _lock: None,
             }
         }
@@ -468,15 +513,9 @@ mod session {
                         self.undo.redo_len(),
                     );
                     self.refresh_play_time();
-                    match not_persisted {
-                        None => self.board.post(format!("Loaded {}", slot_name(slot)), false),
-                        Some(reason) => self.board.post(
-                            format!(
-                                "Loaded {}, but its in-game save isn't in your save files: {reason}",
-                                slot_name(slot)
-                            ),
-                            true,
-                        ),
+                    let done = format!("Loaded {}", slot_name(slot));
+                    if self.note_stored(&done, not_persisted.as_deref()) {
+                        self.board.post(done, false);
                     }
                 }
                 Err(error) => {
@@ -571,24 +610,51 @@ mod session {
                     true,
                 );
             }
-            match not_persisted {
-                Some(reason) => self.board.post(
-                    format!(
-                        "{done}, but its in-game save isn't in your save files: {reason}. The \
-                         snapshot is kept"
-                    ),
-                    true,
-                ),
-                None if skipped_damaged + skipped_unrestorable == 0 => {
-                    self.board.post(done.to_owned(), false);
-                }
-                None => {}
+            if self.note_stored(done, not_persisted.as_deref())
+                && skipped_damaged + skipped_unrestorable == 0
+            {
+                self.board.post(done.to_owned(), false);
             }
             true
         }
 
-        /// Report a finished background write. `true` if there was one.
+        /// Whether the save that `done` put in the game is in the player's save
+        /// files. If not, warn for as long as that is so.
+        fn note_stored(&self, done: &str, not_persisted: Option<&str>) -> bool {
+            let Some(reason) = not_persisted else {
+                self.board.clear_warning(Warning::LoadNotStored);
+                return true;
+            };
+            eprintln!("[fn64-shell] ERROR: {done}, but its in-game save is not stored: {reason}");
+            self.board.warn(
+                Warning::LoadNotStored,
+                format!("{done}, but its in-game save isn't in your save files yet."),
+            );
+            false
+        }
+
+        /// The game may have saved since, or the disk may be back.
+        fn recheck_stored(&mut self) {
+            if !self.board.has_warning(Warning::LoadNotStored) {
+                self.fields_since_stored_check = 0;
+                return;
+            }
+            self.fields_since_stored_check += 1;
+            if self.fields_since_stored_check < STORED_CHECK_FIELDS {
+                return;
+            }
+            self.fields_since_stored_check = 0;
+            if self.player_save_files().hold_live_saves().is_ok() {
+                self.board.clear_warning(Warning::LoadNotStored);
+                self.board
+                    .post("Your in-game save is in your save files now.".to_owned(), false);
+            }
+        }
+
+        /// Report a finished background write. `true` if there was one. Call it
+        /// once per field.
         pub fn poll(&mut self) -> bool {
+            self.recheck_stored();
             let done = self
                 .writer
                 .as_ref()
@@ -636,6 +702,8 @@ mod session {
             let state = LoadableState::decode(&self.slots.read(session_slot(slot))?)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
+            state.check_accessories()?;
+            files.check(&state)?;
             self.undo
                 .load_with_undo(state, safety_meta(safety_thumbnail), |next| {
                     files.back_up(next)
@@ -664,6 +732,7 @@ mod session {
             PlayerSaveFiles {
                 cartridge_save: self.cartridge_save.clone(),
                 controller_pak: self.controller_pak.clone(),
+                backups: Vec::new(),
             }
         }
 
@@ -699,37 +768,105 @@ mod session {
 
     /// The cartridge `.sav` and, unless the game runs without one, the port 1
     /// Controller Pak image.
+    ///
+    /// Dropped before [`SaveFiles::persist`], it puts back every backup that it
+    /// replaced: the load they were made for did not happen.
     struct PlayerSaveFiles {
         cartridge_save: PathBuf,
         controller_pak: Weak<ControllerPakFile>,
+        backups: Vec<PublishedBackup>,
+    }
+
+    impl PlayerSaveFiles {
+        /// The pak file `next` loads into. `None` if neither it nor the session,
+        /// which has the same accessory, uses one; a pak that is out of the slot
+        /// is not touched by the load.
+        fn pak_for(&self, next: &LoadableState) -> io::Result<Option<Rc<ControllerPakFile>>> {
+            if next.controller_pak_image(0).is_none() {
+                return Ok(None);
+            }
+            self.controller_pak.upgrade().map(Some).ok_or_else(|| {
+                io::Error::other("this game's Controller Pak has no save file to load into")
+            })
+        }
+
+        /// Both backups, finished under names of their own.
+        fn prepare_backups(&self, next: &LoadableState) -> io::Result<Vec<PreparedBackup>> {
+            let mut prepared = Vec::new();
+            if let Some(pak) = self.pak_for(next)? {
+                pak.flush_port_one()?;
+                let current = pak.read_image()?;
+                let image = next.controller_pak_image(0);
+                prepared.extend(PreparedBackup::new(
+                    pak.folder(),
+                    pak.name(),
+                    current,
+                    image,
+                )?);
+            }
+            fn64_abi::flush_save()?;
+            prepared.extend(PreparedBackup::of_file(
+                &self.cartridge_save,
+                next.cartridge_save(),
+            )?);
+            Ok(prepared)
+        }
+
+        /// The files hold what the session holds now, whether that is the loaded
+        /// save or one the game made since.
+        fn hold_live_saves(&self) -> io::Result<()> {
+            fn64_abi::flush_save()?;
+            let pak = self.controller_pak.upgrade();
+            if let Some(pak) = &pak {
+                pak.flush_port_one()?;
+            }
+            let (cartridge, image) = fn64_abi::save_state::live_saves();
+            if let Some(cartridge) = &cartridge {
+                holds_cartridge_save(&self.cartridge_save, cartridge)?;
+            }
+            match pak {
+                Some(pak) if image.is_some() && pak.read_image()? != image => {
+                    Err(io::Error::other("the Controller Pak file differs"))
+                }
+                _ => Ok(()),
+            }
+        }
     }
 
     impl SaveFiles for PlayerSaveFiles {
         type Error = io::Error;
 
-        fn back_up(&mut self, next: &LoadableState) -> io::Result<()> {
-            fn64_abi::flush_save()?;
-            back_up(&self.cartridge_save, next.cartridge_save())?;
-            if let Some(pak) = self.controller_pak.upgrade() {
-                pak.flush_port_one()?;
-                back_up(pak.path(), next.controller_pak_image(0))?;
+        fn check(&mut self, next: &LoadableState) -> io::Result<()> {
+            if let Some(pak) = self.pak_for(next)? {
+                pak.read_image()?;
             }
             Ok(())
         }
 
+        /// Everything that can fail without touching an older backup comes
+        /// before the first one is replaced.
+        fn back_up(&mut self, next: &LoadableState) -> io::Result<()> {
+            // An earlier attempt at another state came to nothing.
+            self.backups.clear();
+            for backup in self.prepare_backups(next)? {
+                #[cfg(test)]
+                if tests::fails_to_publish(self.backups.len()) {
+                    return Err(io::Error::other("the disk is full"));
+                }
+                self.backups.push(backup.publish()?);
+            }
+            // Writing them took a while, and the load comes next.
+            self.check(next)
+        }
+
         /// Succeeds only if the files, read back, hold exactly `restored`.
         fn persist(&mut self, restored: &InGameSaves) -> io::Result<()> {
+            for backup in self.backups.drain(..) {
+                backup.keep();
+            }
             fn64_abi::flush_save()?;
             if let Some(cartridge) = &restored.cartridge {
-                match std::fs::read(&self.cartridge_save) {
-                    Ok(on_disk) if on_disk == *cartridge => {}
-                    // An erased chip gets its file at the first write.
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && cartridge.iter().all(|byte| *byte == 0xFF) => {}
-                    Ok(_) => return Err(io::Error::other("the cartridge save file differs")),
-                    Err(error) => return Err(error),
-                }
+                holds_cartridge_save(&self.cartridge_save, cartridge)?;
             }
             let [port_one, other_ports @ ..] = &restored.controller_paks;
             if other_ports.iter().any(Option::is_some) {
@@ -746,16 +883,24 @@ mod session {
                 ));
             };
             pak.flush_port_one()?;
-            // A Pak the session counts as unchanged is not written by the flush,
-            // but its file can still be missing.
-            if std::fs::read(pak.path()).is_ok_and(|on_disk| on_disk == *image) {
-                return Ok(());
+            // The flush skips a pak the session counts as unchanged, but a new
+            // one may have no file yet. This also proves the file is the image.
+            pak.write_image(image)
+        }
+    }
+
+    fn holds_cartridge_save(file: &Path, cartridge: &[u8]) -> io::Result<()> {
+        match std::fs::read(file) {
+            Ok(on_disk) if on_disk == cartridge => Ok(()),
+            // An erased chip gets its file at the first write.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && cartridge.iter().all(|byte| *byte == 0xFF) =>
+            {
+                Ok(())
             }
-            pak.write_image(image)?;
-            if std::fs::read(pak.path())? != *image {
-                return Err(io::Error::other("the Controller Pak file differs"));
-            }
-            Ok(())
+            Ok(_) => Err(io::Error::other("the cartridge save file differs")),
+            Err(error) => Err(error),
         }
     }
 
@@ -806,20 +951,160 @@ mod session {
         fn64_session::save_states::StateSlot::ALL[slot.index()]
     }
 
-    /// Copy the player's save file aside if `replacement` differs from it.
-    /// Loading twice in a row therefore keeps the first backup.
-    fn back_up(file: &Path, replacement: Option<&[u8]>) -> io::Result<()> {
-        let current = match std::fs::read(file) {
-            Ok(current) => current,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if replacement.is_none_or(|replacement| replacement == current) {
-            return Ok(());
+    /// A finished pre-load backup, and a copy of the one it is to replace. The
+    /// player's own files are as they were.
+    struct PreparedBackup {
+        dir: PinnedDir,
+        name: OsString,
+        next: Staged,
+        current: Vec<u8>,
+        older: Option<(Staged, Vec<u8>)>,
+    }
+
+    impl PreparedBackup {
+        /// Back up `current`, what the player's save `file` holds, if
+        /// `replacement` differs from it. Loading twice in a row therefore keeps
+        /// the first backup.
+        fn new(
+            dir: &PinnedDir,
+            file: &OsStr,
+            current: Option<Vec<u8>>,
+            replacement: Option<&[u8]>,
+        ) -> io::Result<Option<Self>> {
+            let (Some(current), Some(replacement)) = (current, replacement) else {
+                return Ok(None);
+            };
+            if current == replacement {
+                return Ok(None);
+            }
+            let mut name = file.to_owned();
+            name.push(BACKUP_SUFFIX);
+            // A process that stopped in the middle of a load left these. The
+            // save-state lock says that no other load is running.
+            dir.remove_stages(|target| target == name)?;
+            dir.require_spelling(&name)?;
+            let older = match dir.read(&name, Access::Read)? {
+                Some((older, _)) if older == current => return Ok(None),
+                Some((older, _)) => Some((dir.stage(&name, &older, None)?, older)),
+                None => None,
+            };
+            Ok(Some(Self {
+                next: dir.stage(&name, &current, None)?,
+                dir: dir.clone(),
+                name,
+                current,
+                older,
+            }))
         }
-        let mut backup = file.as_os_str().to_owned();
-        backup.push(BACKUP_SUFFIX);
-        write_atomically(Path::new(&backup), &current)
+
+        fn of_file(file: &Path, replacement: Option<&[u8]>) -> io::Result<Option<Self>> {
+            let folder = file.parent().unwrap_or(Path::new("."));
+            let dir = match PinnedDir::open(folder) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                dir => dir?,
+            };
+            let name = file.file_name().expect("a save path names a file");
+            let current = dir.read(name, Access::Read)?.map(|(bytes, _)| bytes);
+            Self::new(&dir, name, current, replacement)
+        }
+
+        fn publish(self) -> io::Result<PublishedBackup> {
+            let (older, expected) = self.older.unzip();
+            // Kept first: when this backup has the name and the folder then
+            // takes no more changes, the older one can no longer be renamed.
+            let older = older
+                .map(|older| keep_older(&self.dir, &self.name, older))
+                .transpose()?;
+            if let Err(error) = self.next.publish(&self.name, expected.as_deref()) {
+                older.into_iter().for_each(Staged::discard);
+                return Err(error);
+            }
+            let published = PublishedBackup {
+                dir: self.dir,
+                name: self.name,
+                current: self.current,
+                older,
+                undo_on_drop: true,
+            };
+            published.dir.sync()?;
+            Ok(published)
+        }
+    }
+
+    /// Name `older` so that no cleanup removes it, until the load is settled.
+    fn keep_older(dir: &PinnedDir, name: &OsStr, mut older: Staged) -> io::Result<Staged> {
+        let mut number = 1_u32;
+        loop {
+            let mut kept = name.to_owned();
+            kept.push(format!(".kept-{number}"));
+            match older.keep_as(&kept) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    number = number.checked_add(1).ok_or(error)?;
+                }
+                Err(error) => return Err(error),
+                Ok(()) => break,
+            }
+        }
+        match dir.sync() {
+            Ok(()) => Ok(older),
+            Err(error) => {
+                older.discard();
+                Err(error)
+            }
+        }
+    }
+
+    /// A pre-load backup under its own name. Unless it is kept, dropping it
+    /// brings back the one from before, or else leaves that under the name from
+    /// [`keep_older`].
+    struct PublishedBackup {
+        dir: PinnedDir,
+        name: OsString,
+        current: Vec<u8>,
+        older: Option<Staged>,
+        undo_on_drop: bool,
+    }
+
+    impl PublishedBackup {
+        fn keep(mut self) {
+            self.undo_on_drop = false;
+            self.older.take().into_iter().for_each(Staged::discard);
+        }
+
+        fn undo(&mut self) -> io::Result<()> {
+            match self.older.take() {
+                Some(older) => {
+                    let kept = older.path();
+                    older
+                        .publish(&self.name, Some(&self.current))
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "{error}; the older backup is kept as {}",
+                                kept.display()
+                            ))
+                        })?;
+                }
+                None => {
+                    self.dir.require_holds(&self.name, &self.current)?;
+                    self.dir.remove(&self.name)?;
+                }
+            }
+            self.dir.sync()
+        }
+    }
+
+    impl Drop for PublishedBackup {
+        fn drop(&mut self) {
+            if !self.undo_on_drop {
+                return;
+            }
+            if let Err(error) = self.undo() {
+                eprintln!(
+                    "[fn64-shell] ERROR: cannot bring back {}: {error}",
+                    self.dir.path().join(&self.name).display()
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -830,7 +1115,31 @@ mod session {
         mod recovery;
 
         use super::*;
-        use std::rc::Rc;
+        use fn64_session::save_states::write_atomically;
+        use std::cell::Cell;
+
+        thread_local! {
+            /// How many backups of one load get their name before the disk is full.
+            static BACKUPS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+            /// What happens elsewhere once this many backups of a load have their
+            /// name and the next is written but has none.
+            static MEANWHILE: Cell<Option<(usize, Box<dyn FnOnce()>)>> = const { Cell::new(None) };
+        }
+
+        pub(super) fn fails_to_publish(published: usize) -> bool {
+            match MEANWHILE.take() {
+                Some((after, act)) if after == published => act(),
+                other => MEANWHILE.set(other),
+            }
+            published >= BACKUPS_LEFT.get()
+        }
+
+        fn back_up_file(save: &Path, replacement: Option<&[u8]>) -> io::Result<()> {
+            if let Some(prepared) = PreparedBackup::of_file(save, replacement)? {
+                prepared.publish()?.keep();
+            }
+            Ok(())
+        }
 
         /// Minimal synthetic GuestKernel cartridge: increments a counter word in
         /// RDRAM in a tight loop so every step mutates live CPU/RDRAM state
@@ -890,7 +1199,8 @@ mod session {
                 .expect("open save file"),
             ));
             let (pak_file, pak) =
-                ControllerPakFile::open(pak_dir, rom_sha_hex).expect("open controller pak");
+                crate::controller_pak::tests::open_released(pak_dir, rom_sha_hex)
+                    .expect("open controller pak");
             fn64_abi::attach_controller_pak(0, pak);
             installed
                 .start(fn64_session::StartOptions::default())
@@ -911,6 +1221,12 @@ mod session {
         }
 
         fn write_eeprom(bytes: [u8; 8]) {
+            write_eeprom_with(fn64_abi::osEepromLongWrite_recomp, bytes);
+        }
+
+        type EepromWrite = unsafe extern "C" fn(*mut u8, *mut fn64_abi::RecompContext);
+
+        fn write_eeprom_with(write: EepromWrite, bytes: [u8; 8]) {
             let mut buffer = [0u32; 2];
             for (word, chunk) in buffer.iter_mut().zip(bytes.chunks_exact(4)) {
                 *word = u32::from_be_bytes(chunk.try_into().unwrap());
@@ -919,7 +1235,7 @@ mod session {
             ctx.r6 = 0xffff_ffff_8000_0000;
             ctx.r7 = 8;
             // SAFETY: reads one 8-byte EEPROM block from `buffer`.
-            unsafe { fn64_abi::osEepromLongWrite_recomp(buffer.as_mut_ptr().cast(), &mut ctx) };
+            unsafe { write(buffer.as_mut_ptr().cast(), &mut ctx) };
             assert_eq!(ctx.r2, 0);
         }
 
@@ -928,19 +1244,19 @@ mod session {
             let dir = tempfile::tempdir().expect("temp dir");
             let save = dir.path().join("game.sav");
             let backup = dir.path().join("game.sav.pre-load.bak");
-            back_up(&save, Some(b"state")).expect("no save yet");
+            back_up_file(&save, Some(b"state")).expect("no save yet");
             assert!(!backup.exists());
 
             std::fs::write(&save, b"player").expect("write save");
-            back_up(&save, Some(b"player")).expect("same bytes");
-            back_up(&save, None).expect("the state holds no save");
+            back_up_file(&save, Some(b"player")).expect("same bytes");
+            back_up_file(&save, None).expect("the state holds no save");
             assert!(!backup.exists());
-            back_up(&save, Some(b"state")).expect("different bytes");
+            back_up_file(&save, Some(b"state")).expect("different bytes");
             assert_eq!(std::fs::read(&backup).expect("backup"), b"player");
 
             // The load wrote its bytes; a second load keeps the real backup.
             std::fs::write(&save, b"state").expect("loaded save");
-            back_up(&save, Some(b"state")).expect("second load");
+            back_up_file(&save, Some(b"state")).expect("second load");
             assert_eq!(std::fs::read(&backup).expect("backup"), b"player");
         }
 
@@ -1365,6 +1681,7 @@ mod session {
                 let _ = fn64_abi::teardown_and_reset_session();
                 let saves = self.save.parent().unwrap().to_owned();
                 // Releases the open pak file's lock before the same file opens again.
+                std::fs::create_dir_all(saves.join("parked")).expect("parked dir");
                 self.pak = Rc::new(
                     ControllerPakFile::open(&saves.join("parked"), &"ff".repeat(32))
                         .expect("parked pak")

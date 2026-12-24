@@ -42,6 +42,7 @@ FORBIDDEN_EXTENSIONS = frozenset({
 CONTENT_FREE_BUNDLE_ALLOWLIST = frozenset({
     "Contents/Info.plist",
     "Contents/MacOS/fn64",
+    "Contents/Resources/LICENSE-ares",
     "Contents/Resources/fn64.icns",
     "Contents/_CodeSignature/CodeResources",
     "Contents/CodeResources",
@@ -49,6 +50,7 @@ CONTENT_FREE_BUNDLE_ALLOWLIST = frozenset({
 CONTENT_FREE_REQUIRED_FILES = (
     "Contents/Info.plist",
     "Contents/MacOS/fn64",
+    "Contents/Resources/LICENSE-ares",
 )
 ANCHOR_STEP = 32
 ANCHOR_LEN = 8
@@ -294,6 +296,7 @@ def run_self_test() -> int:
         (cf_clean / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
         (cf_clean / "Contents/Resources/fn64.icns").write_bytes(b"icns")
         (cf_clean / "Contents/_CodeSignature/CodeResources").write_text("<plist/>", encoding="utf-8")
+        (cf_clean / "Contents/Resources/LICENSE-ares").write_text("notice", encoding="utf-8")
         ok, violations = scan_content_free_bundle(cf_clean)
         assert ok and not violations, f"content-free clean bundle failed: {violations}"
 

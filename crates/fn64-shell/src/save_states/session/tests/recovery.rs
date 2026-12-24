@@ -3,7 +3,7 @@
 
 use super::*;
 use fn64_session::save_states::encode_file_with_meta;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 fn pair(value: u8) -> InGameSave {
@@ -104,10 +104,11 @@ fn a_stop_right_after_undo_or_redo_keeps_the_restored_controller_pak() {
     });
 }
 
-/// With the Controller Pak turned off a restored Pak has no file, so its
-/// history entry must stay for a run that has one.
+/// With the Controller Pak turned off, a state made with one would put a device
+/// the session does not have into the game's memory. Nothing changes, and the
+/// history is there for a run that has the pak.
 #[test]
-fn undo_without_a_controller_pak_file_keeps_the_paks_it_could_not_save() {
+fn a_session_without_the_controller_pak_takes_no_state_made_with_one() {
     on_shell_session_thread(|| {
         let mut rig = Rig::new(0xa2);
         let mut states = rig.open();
@@ -116,15 +117,23 @@ fn undo_without_a_controller_pak_file_keeps_the_paks_it_could_not_save() {
         assert!(states.load(StateSlot::One, None));
         rig.save_in_game(pair(3));
         assert!(states.load(StateSlot::One, None));
+        assert!(states.undo_load(None));
 
         let mut states = restart_without_pak(&rig, states);
-        let mut told = Vec::new();
-        for value in [3, 2] {
-            notices(&states);
-            assert!(states.undo_load(None));
-            assert_eq!(live_save(), pair(value));
-            told.push(notices(&states).pop().expect("notice"));
+        let before = (rig.save_on_disk(), rig.history_files(), fn64_abi::sim_time());
+        notices(&states);
+        assert!(!states.load(StateSlot::One, None));
+        assert!(!states.undo_load(None));
+        assert!(!states.redo_load(None));
+        for notice in notices(&states) {
+            assert!(
+                notice.failed && notice.text.contains("made with a Controller Pak"),
+                "{}",
+                notice.text
+            );
         }
+        let after = (rig.save_on_disk(), rig.history_files(), fn64_abi::sim_time());
+        assert_eq!(after, before);
 
         let mut states = rig.restart(states);
         let reached = walk(&mut states);
@@ -132,34 +141,436 @@ fn undo_without_a_controller_pak_file_keeps_the_paks_it_could_not_save() {
             reached.is_superset(&BTreeSet::from([pair(2), pair(3)])),
             "{reached:?}"
         );
-        for notice in told {
+    });
+}
+
+#[test]
+fn a_session_with_the_controller_pak_takes_no_state_made_without_one() {
+    on_shell_session_thread(|| {
+        let mut rig = Rig::new(0xa3);
+        let states = rig.open();
+        let mut states = restart_without_pak(&rig, states);
+        states.save(StateSlot::One, None);
+        states.finish();
+
+        let mut states = rig.restart(states);
+        rig.save_in_game(pair(4));
+        notices(&states);
+        assert!(!states.load(StateSlot::One, None));
+        let notice = notices(&states).pop().expect("notice");
+        assert!(
+            notice.text.contains("made without a Controller Pak"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(live_save(), pair(4));
+        assert_eq!(rig.save_on_disk(), pair(4));
+    });
+}
+
+/// A pak file that cannot take the loaded bytes stops the load before the
+/// session or any save file changes.
+#[test]
+fn a_load_that_cannot_store_the_pak_changes_nothing() {
+    on_shell_session_thread(|| {
+        let rig = Rig::new(0xba);
+        let mut states = rig.open();
+        save_slot_one(&rig, &mut states, 1);
+        rig.save_in_game(pair(2));
+        assert!(states.load(StateSlot::One, None));
+        rig.save_in_game(pair(3));
+        let (pak, aside) = (rig.pak.path().to_owned(), rig.save.with_extension("aside"));
+        let ours = fs::read(&pak).expect("pak");
+        fs::rename(&pak, &aside).expect("move the pak away");
+        let theirs = vec![0x77; ours.len()];
+        fs::write(&pak, &theirs).expect("another pak");
+
+        let (cartridge, history) = (fs::read(&rig.save).expect("save"), rig.history_files());
+        notices(&states);
+        // The chip has taken a block and is still programming it. Settling for
+        // a load would wait for that; a refusal comes first.
+        write_eeprom_with(fn64_abi::osEepromWrite_recomp, [3; 8]);
+        assert!(fn64_abi::save_state::load_blocker().is_some());
+        let time = fn64_abi::sim_time();
+        assert!(!states.load(StateSlot::One, None));
+        assert!(!states.undo_load(None));
+        assert_eq!(fn64_abi::sim_time(), time);
+        for notice in notices(&states) {
             assert!(
-                notice.failed && notice.text.contains("Controller Pak is turned off"),
+                notice.failed && notice.text.contains("another program changed this file"),
                 "{}",
                 notice.text
             );
         }
+        assert_eq!(live_save(), pair(3));
+        assert_eq!(fs::read(&pak).expect("pak"), theirs);
+        assert_eq!(fs::read(&rig.save).expect("save"), cartridge);
+        assert_eq!(rig.history_files(), history);
+
+        fs::rename(&aside, &pak).expect("put the pak back");
+        // This guest has no device events, and the chip finishes a block at one
+        // of those or before it takes the next.
+        write_eeprom([3; 8]);
+        assert!(states.undo_load(None));
+        assert_eq!(rig.save_on_disk(), pair(2));
     });
 }
 
-/// A state captured without a Controller Pak says nothing about the one that is
-/// mounted now, so the current Pak save stays.
+/// Every name in the saves folder and what is under it, `None` for a folder.
+fn saves_folder(rig: &Rig) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fs::read_dir(rig.save.parent().expect("saves folder"))
+        .expect("read saves folder")
+        .map(|entry| {
+            let path = entry.expect("entry").path();
+            let bytes = path.is_file().then(|| fs::read(&path).expect("read"));
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// A load that stops after the first of its two backups, or later, leaves both
+/// older backups, the save files, the history and the game as they were.
 #[test]
-fn a_restored_state_without_a_controller_pak_keeps_the_current_one() {
+fn a_load_that_did_not_happen_keeps_the_older_backups() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        /// The second backup cannot be prepared.
+        FolderInTheWay,
+        /// The second backup cannot get its name.
+        DiskFull,
+        /// Another program replaces the pak while the backups are written.
+        OtherPak,
+        /// Both backups are made and the session refuses the state.
+        OtherSaveChip,
+    }
+    type Action = fn(&mut SaveStates) -> bool;
+    let actions: [(&str, Action); 3] = [
+        ("load", |states| states.load(StateSlot::One, None)),
+        ("undo", |states| states.undo_load(None)),
+        ("redo", |states| states.redo_load(None)),
+    ];
+    on_shell_session_thread(move || {
+        for stop in [
+            Stop::FolderInTheWay,
+            Stop::DiskFull,
+            Stop::OtherPak,
+            Stop::OtherSaveChip,
+        ] {
+            for (name, action) in actions {
+                for older in [true, false] {
+                    let case = format!("{name}, {stop:?}, older backups: {older}");
+                    let rig = Rig::new(0xbb);
+                    let mut states = rig.open();
+                    save_slot_one(&rig, &mut states, 1);
+                    for value in [2, 3] {
+                        rig.save_in_game(pair(value));
+                        assert!(states.load(StateSlot::One, None), "{case}");
+                    }
+                    assert!(states.undo_load(None), "{case}");
+                    rig.save_in_game(pair(4));
+
+                    let backup = |file: &Path| {
+                        let mut name = file.as_os_str().to_owned();
+                        name.push(BACKUP_SUFFIX);
+                        PathBuf::from(name)
+                    };
+                    let (of_pak, of_cartridge) = (backup(rig.pak.path()), backup(&rig.save));
+                    for (path, bytes) in [(&of_pak, b"older pak"), (&of_cartridge, b"older sav")] {
+                        fs::remove_file(path).expect("the setup's own backup");
+                        if older {
+                            fs::write(path, bytes).expect("older backup");
+                        }
+                    }
+                    match stop {
+                        Stop::FolderInTheWay => {
+                            let _ = fs::remove_file(&of_cartridge);
+                            fs::create_dir(&of_cartridge).expect("folder");
+                        }
+                        Stop::DiskFull => BACKUPS_LEFT.set(1),
+                        Stop::OtherPak => {
+                            let pak = rig.pak.path().to_owned();
+                            let act = move || {
+                                fs::write(pak, b"another program's").expect("write");
+                            };
+                            MEANWHILE.set(Some((1, Box::new(act))));
+                        }
+                        Stop::OtherSaveChip => {
+                            use_eeprom(&rig, fn64_runtime::SaveType::Eeprom16k);
+                        }
+                    }
+                    let live = capture_session().expect("live");
+                    let (files, history) = (saves_folder(&rig), rig.history_files());
+                    let stopped = !action(&mut states);
+                    BACKUPS_LEFT.set(usize::MAX);
+                    assert!(stopped, "{case}");
+                    if stop == Stop::OtherPak {
+                        let pak = rig.pak.path();
+                        assert_eq!(fs::read(pak).expect("pak"), b"another program's");
+                        let ours = files[pak].as_ref().expect("a file");
+                        fs::write(pak, ours).expect("the file from before");
+                    }
+                    assert_eq!(saves_folder(&rig), files, "{case}");
+                    assert_eq!(rig.history_files(), history, "{case}");
+                    assert!(capture_session().expect("live") == live, "{case}");
+
+                    match stop {
+                        Stop::FolderInTheWay => fs::remove_dir(&of_cartridge).expect("folder"),
+                        Stop::DiskFull | Stop::OtherPak => {}
+                        Stop::OtherSaveChip => {
+                            use_eeprom(&rig, fn64_runtime::SaveType::Eeprom4k);
+                            // It gave up on the entries it could not take.
+                            states = rig.open();
+                        }
+                    }
+                    assert!(action(&mut states), "{case}");
+                    assert_eq!(fs::read(&of_pak).expect("backup")[1], 4, "{case}");
+                    assert_eq!(fs::read(&of_cartridge).expect("backup")[0], 4, "{case}");
+                }
+            }
+        }
+    });
+}
+
+/// The game runs between the first look at the pak file and the backup.
+#[test]
+fn a_pak_replaced_while_a_load_settles_stops_it_at_the_backup() {
     on_shell_session_thread(|| {
-        let mut rig = Rig::new(0xa3);
+        let rig = Rig::new(0xbd);
         let mut states = rig.open();
         save_slot_one(&rig, &mut states, 1);
-        let mut states = restart_without_pak(&rig, states);
-        assert!(states.load(StateSlot::One, None));
+        rig.save_in_game(pair(2));
+        let state = states.slots.read(session_slot(StateSlot::One));
+        let state = LoadableState::decode(&state.expect("slot")).expect("decode");
+        let mut files = states.player_save_files();
+        files.check(&state).expect("nothing is wrong yet");
+        fs::write(rig.pak.path(), b"another program's").expect("write");
+        let before = saves_folder(&rig);
+        let error = files.back_up(&state).expect_err("the pak is not ours");
+        assert!(
+            error.to_string().contains("another program changed"),
+            "{error}"
+        );
+        drop(files);
+        assert_eq!(saves_folder(&rig), before);
+    });
+}
 
-        let mut states = rig.restart(states);
-        rig.save_in_game(pair(4));
+/// Another program puts a file of its own, or a new version, where a backup
+/// goes, once the backup is written but has no name yet.
+#[test]
+fn a_backup_another_program_changes_during_the_write_stays() {
+    on_shell_session_thread(|| {
+        for (nth, capitals) in [(0, false), (0, true), (1, false), (1, true)] {
+            for older in [false, true] {
+                let rig = Rig::new(0xc0);
+                let mut states = rig.open();
+                save_slot_one(&rig, &mut states, 1);
+                rig.save_in_game(pair(2));
+                let backup = |file: &Path| {
+                    let mut name = file.file_name().expect("name").to_owned();
+                    name.push(BACKUP_SUFFIX);
+                    file.with_file_name(name)
+                };
+                let backups = [backup(rig.pak.path()), backup(&rig.save)];
+                if older {
+                    for backup in &backups {
+                        fs::write(backup, b"older").expect("older backup");
+                    }
+                }
+                let ours = &backups[nth];
+                let mut theirs = ours.clone();
+                if capitals {
+                    let name = ours.file_name().and_then(OsStr::to_str).expect("name");
+                    theirs.set_file_name(name.to_uppercase());
+                }
+                let case = format!("backup {nth}, capitals {capitals}, older {older}");
+                let path = theirs.clone();
+                let act = move || fs::write(path, b"their own").expect("write");
+                MEANWHILE.set(Some((nth, Box::new(act))));
+                let loaded = states.load(StateSlot::One, None);
+                assert_eq!(fs::read(&theirs).expect("theirs"), b"their own", "{case}");
+                let one_name = fs::read(ours).expect("ours") == b"their own";
+                assert!(one_name || capitals, "{case}");
+                assert_eq!(loaded, !one_name, "{case}");
+                let other = fs::read(&backups[1 - nth]).ok();
+                if one_name {
+                    let before = older.then(|| b"older".to_vec());
+                    assert_eq!(other, before, "{case}");
+                }
+                let left: Vec<PathBuf> = saves_folder(&rig)
+                    .into_keys()
+                    .filter(|path| {
+                        let name = path.to_str().expect("name");
+                        name.ends_with(".tmp") || name.contains(".kept-")
+                    })
+                    .collect();
+                assert!(left.is_empty(), "{case}: {left:?}");
+            }
+        }
+    });
+}
+
+/// While the backups are written, only a byte past the size limit changes.
+#[test]
+fn a_backup_over_the_size_limit_stops_the_load_and_stays() {
+    on_shell_session_thread(|| {
+        let rig = Rig::new(0xc3);
+        let mut states = rig.open();
+        save_slot_one(&rig, &mut states, 1);
+        rig.save_in_game(pair(2));
+        for file in [rig.pak.path(), &rig.save] {
+            let mut backup = file.as_os_str().to_owned();
+            backup.push(BACKUP_SUFFIX);
+            let mut theirs = vec![7; fn64_boot_harness::pinned_dir::MAX_FILE_BYTES + 2];
+            fs::write(&backup, &theirs).expect("backup");
+            *theirs.last_mut().expect("a byte") = 8;
+            let (path, changed) = (backup.clone(), theirs.clone());
+            let act = move || fs::write(path, changed).expect("write");
+            MEANWHILE.set(Some((0, Box::new(act))));
+            let loaded = states.load(StateSlot::One, None);
+            if let Some((_, act)) = MEANWHILE.take() {
+                act();
+            }
+            assert!(!loaded);
+            assert!(fs::read(&backup).expect("backup") == theirs);
+            fs::remove_file(&backup).expect("remove");
+        }
+        assert!(states.load(StateSlot::One, None));
+    });
+}
+
+/// The first backup has its name, another program changes it, and then the load
+/// stops: bringing back the older one would replace that program's version.
+#[test]
+fn a_backup_another_program_changed_is_not_undone() {
+    on_shell_session_thread(|| {
+        for older in [false, true] {
+            let rig = Rig::new(0xc2);
+            let mut states = rig.open();
+            save_slot_one(&rig, &mut states, 1);
+            rig.save_in_game(pair(2));
+            let mut backup = rig.pak.path().as_os_str().to_owned();
+            backup.push(BACKUP_SUFFIX);
+            let mut kept = backup.clone();
+            kept.push(".kept-1");
+            if older {
+                fs::write(&backup, b"older").expect("older backup");
+            }
+            let path = backup.clone();
+            let act = move || fs::write(path, b"their own").expect("write");
+            MEANWHILE.set(Some((1, Box::new(act))));
+            BACKUPS_LEFT.set(1);
+            let loaded = states.load(StateSlot::One, None);
+            BACKUPS_LEFT.set(usize::MAX);
+            assert!(!loaded);
+            assert_eq!(fs::read(&backup).expect("backup"), b"their own");
+            let expected = older.then(|| b"older".to_vec());
+            assert_eq!(fs::read(&kept).ok(), expected);
+        }
+    });
+}
+
+/// The folder takes no more changes after the first backup has its name, so
+/// neither the second one nor the older first one can get theirs.
+#[cfg(unix)]
+#[test]
+fn an_older_backup_that_cannot_come_back_is_kept_for_good() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).expect("permissions");
+    };
+    on_shell_session_thread(move || {
+        let rig = Rig::new(0xc1);
+        let folder = rig.save.parent().expect("saves folder").to_owned();
+        let named = |file: &Path, suffix: &str| {
+            let mut name = file.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let of_pak = named(rig.pak.path(), BACKUP_SUFFIX);
+        let of_cartridge = named(&rig.save, BACKUP_SUFFIX);
+        let kept = |number: u32| named(&of_pak, &format!(".kept-{number}"));
+        let mut states = rig.open();
+        save_slot_one(&rig, &mut states, 1);
+        rig.save_in_game(pair(2));
+        for number in [1, 2] {
+            fs::write(&of_pak, [number; 9]).expect("older pak");
+            fs::write(&of_cartridge, b"older sav").expect("older save");
+            let read_only = folder.clone();
+            MEANWHILE.set(Some((1, Box::new(move || allow(&read_only, 0o555)))));
+            let loaded = states.load(StateSlot::One, None);
+            allow(&folder, 0o755);
+            assert!(!loaded);
+            assert_eq!(rig.save_on_disk(), pair(2));
+            assert_eq!(fs::read(&of_cartridge).expect("save backup"), b"older sav");
+            assert_eq!(fs::read(kept(number.into())).expect("kept"), [number; 9]);
+        }
+
+        // The next load cleans up, and the ones after it keep new backups.
+        for value in [3, 4] {
+            assert!(states.load(StateSlot::One, None));
+            rig.save_in_game(pair(value));
+        }
+        assert_eq!(fs::read(&of_pak).expect("backup")[1], 3);
+        for number in [1, 2] {
+            assert_eq!(fs::read(kept(number.into())).expect("kept"), [number; 9]);
+        }
+        assert!(!kept(3).exists());
+
+        // The log names it.
+        let current = fs::read(rig.pak.path()).ok();
+        let folder_handle = rig.pak.folder();
+        let prepared = PreparedBackup::new(folder_handle, rig.pak.name(), current, Some(b"next"));
+        let mut published = prepared.expect("prepare").expect("differs").publish().expect("publish");
+        allow(&folder, 0o555);
+        let error = published.undo().expect_err("a folder that takes no changes");
+        published.keep();
+        allow(&folder, 0o755);
+        assert!(error.to_string().contains(kept(3).to_str().expect("path")), "{error}");
+        assert_eq!(fs::read(kept(3)).expect("kept")[1], 3);
+    });
+}
+
+/// The player's own file can have a backup's name in capitals.
+#[test]
+fn a_file_with_a_backups_name_in_capitals_is_never_replaced() {
+    on_shell_session_thread(|| {
+        let rig = Rig::new(0xbe);
+        let mut states = rig.open();
+        save_slot_one(&rig, &mut states, 1);
+        rig.save_in_game(pair(2));
+        for file in [rig.pak.path(), &rig.save] {
+            let mut name = file.file_name().expect("name").to_owned();
+            name.push(BACKUP_SUFFIX);
+            let backup = file.with_file_name(&name);
+            let theirs = file.with_file_name(name.to_str().expect("name").to_uppercase());
+            fs::write(&theirs, b"their own").expect("write");
+            let in_the_way = backup.exists();
+            assert_eq!(states.load(StateSlot::One, None), !in_the_way);
+            assert_eq!(fs::read(&theirs).expect("theirs"), b"their own");
+            fs::remove_file(&theirs).expect("remove");
+            rig.save_in_game(pair(2));
+        }
+    });
+}
+
+/// A pak file that no state here holds cannot stop a load.
+#[test]
+fn a_load_without_a_pak_leaves_the_pak_file_out_of_it() {
+    on_shell_session_thread(|| {
+        let rig = Rig::new(0xbc);
+        rig.save_in_game(pair(1));
+        let states = rig.open();
+        drop(restart_without_pak(&rig, states));
+        let mut states = rig.open();
+        fs::write(rig.pak.path(), b"another program's").expect("write");
+        states.save(StateSlot::One, None);
+        states.finish();
+        write_eeprom([2; 8]);
+        assert!(states.load(StateSlot::One, None));
         assert!(states.undo_load(None));
-        assert_eq!(live_save().1, 4);
-        assert_eq!(rig.save_on_disk().1, 4);
-        assert!(states.redo_load(None), "{:?}", notices(&states));
-        assert_eq!(live_save(), pair(4));
+        assert!(states.board().snapshot().warnings.is_empty());
+        assert_eq!(fs::read(rig.pak.path()).expect("pak"), b"another program's");
     });
 }
 

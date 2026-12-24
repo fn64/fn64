@@ -220,6 +220,13 @@ mod room_ui;
 /// Recent and discovered ROMs for the home view.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_shelf;
+/// Which controller accessories each cartridge uses. Not in a linked game: its
+/// package carries no notice for the table.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+mod cartridge_accessories;
+/// The player's Controller Pak file and the copies kept of it.
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod controller_pak;
 /// Where a ROM's save file lives: pure path derivation, split from the I/O
 /// that opens it.
 #[allow(dead_code)]
@@ -802,7 +809,8 @@ mod game {
     // three.
 
     /// Cartridge save for a ROM supplied at runtime. Its device is a guess
-    /// unless `fn64.toml` names one, so see [`DeferredSaveStorage`].
+    /// unless `fn64.toml` names one, so see [`DeferredSaveStorage`]. `None` if
+    /// the save file cannot be used.
     ///
     /// [`DeferredSaveStorage`]: crate::save_file::DeferredSaveStorage
     #[cfg(not(fn64_game_linked))]
@@ -811,7 +819,7 @@ mod game {
         rom_sha256: &str,
         _rom_path: &std::path::Path,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) -> Box<dyn fn64_runtime::SaveStorage> {
+    ) -> Option<Box<dyn fn64_runtime::SaveStorage>> {
         let save_type = save_chip
             .save_type()
             .expect("save_storage_for_rom requires a chip with backing storage");
@@ -819,7 +827,7 @@ mod game {
         match crate::save_file::DeferredSaveStorage::open(path.clone(), save_type) {
             Ok(storage) => {
                 println!("[fn64-shell] save file ({save_type:?}): {}", path.display());
-                Box::new(storage)
+                Some(Box::new(storage))
             }
             Err(error) => {
                 eprintln!(
@@ -827,22 +835,21 @@ mod game {
                      to an IN-MEMORY save store (progress will NOT persist across exit)",
                     path.display()
                 );
-                Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
+                None
             }
         }
     }
 
     /// Open the real, file-backed SHA-keyed save store (`<saves_dir>/<sha256>.sav`),
     /// running one-time auto-migration from legacy `<saves_dir>/<stem>.sav` when
-    /// the title declares 32 KiB banked SRAM, and falling back to an ephemeral
-    /// in-memory store on I/O error.
+    /// the title declares 32 KiB banked SRAM. `None` on I/O error.
     #[cfg(fn64_game_linked)]
     fn save_storage_for_rom(
         saves_dir: &std::path::Path,
         rom_sha256: &str,
         rom_path: &std::path::Path,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) -> Box<dyn fn64_runtime::SaveStorage> {
+    ) -> Option<Box<dyn fn64_runtime::SaveStorage>> {
         let save_type = save_chip
             .save_type()
             .expect("save_storage_for_rom requires a chip with backing storage");
@@ -882,7 +889,7 @@ mod game {
                     "[fn64-shell] save file ({save_type:?}): {}",
                     save_path.display()
                 );
-                Box::new(storage)
+                Some(Box::new(storage))
             }
             Err(e) => {
                 eprintln!(
@@ -890,7 +897,7 @@ mod game {
                      an IN-MEMORY save store (progress will NOT persist across exit)",
                     save_path.display()
                 );
-                Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
+                None
             }
         }
     }
@@ -940,7 +947,7 @@ mod game {
         last_interp_swap_count: u64,
         interp_capture_error_logged: bool,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
-        controller_pak_flush_failed: bool,
+        controller_pak_flush: crate::controller_pak::FlushWatch,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
@@ -1372,6 +1379,18 @@ mod game {
             let plugin = manifest
                 .map(crate::title::LinkedTitlePlugin::new)
                 .expect("fn64-shell: linked build must declare a title manifest");
+            // A choice saved for this game replaces the default, either way.
+            #[cfg(not(fn64_game_linked))]
+            let plugin = if !capture
+                && crate::cartridge_accessories::starts_with_controller_pak(
+                    knobs,
+                    &raw_title_settings,
+                    &rom_bytes,
+                ) {
+                plugin.with_controller_pak_by_default()
+            } else {
+                plugin
+            };
             let mut title_settings = crate::title::TitleSettingsState::new(
                 Box::new(plugin),
                 Some(&raw_title_settings),
@@ -1494,6 +1513,7 @@ mod game {
             // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
+            let mut cartridge_save_in_memory = false;
             if offline_flight.is_none() {
                 match save_chip.save_type() {
                     None => {
@@ -1507,16 +1527,18 @@ mod game {
                             ))),
                         );
                     }
-                    Some(_) => {
-                        crate::title::install_save_for_chip(
+                    Some(save_type) => {
+                        let storage = save_storage_for_rom(
+                            profile_paths.saves_dir(),
+                            identity.id(),
+                            &rom_path,
                             save_chip,
-                            Some(save_storage_for_rom(
-                                profile_paths.saves_dir(),
-                                identity.id(),
-                                &rom_path,
-                                save_chip,
-                            )),
-                        );
+                        )
+                        .unwrap_or_else(|| {
+                            cartridge_save_in_memory = true;
+                            Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
+                        });
+                        crate::title::install_save_for_chip(save_chip, Some(storage));
                     }
                 }
             }
@@ -1959,36 +1981,55 @@ mod game {
                 );
             }
 
+            // A game the app starts has its profile already, see
+            // `create_saves_dir`. One started by hand may be the first.
+            let saves_dir = profile_paths.saves_dir();
+            if !capture && offline_bundle_for_input.is_none() && !knobs.players_game {
+                if let Err(error) = profile_paths.create_saves_dir() {
+                    eprintln!(
+                        "[fn64-shell] cannot make the saves folder {}: {error}",
+                        saves_dir.display()
+                    );
+                }
+            }
+
             // Taken before the Controller Pak: on Windows it waits for the process
             // this one replaces, which holds both.
             #[cfg(not(fn64_game_linked))]
             let states_lock = if knobs.netplay.is_some() {
                 Err("Save states are disabled during netplay.".to_owned())
+            } else if knobs.players_game && !saves_dir.is_dir() {
+                let missing = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the saves folder is missing",
+                );
+                Err(crate::save_states::locked_out(&missing.into()))
             } else {
                 fn64_session::save_states::StatesLock::acquire(&profile_paths.states_dir())
                     .map_err(|error| crate::save_states::locked_out(&error))
             };
 
-            let mut pak_in_use = false;
+            let mut no_controller_pak = None;
             let (controller_pak_file, controller_pak) = match (enable_controller_pak, capture) {
                 (true, false) => {
-                    let opened = crate::save_file::open_controller_pak_unless_in_use(
-                        profile_paths.saves_dir(),
+                    let opened = crate::controller_pak::open_for_session(
+                        saves_dir,
                         identity.id(),
-                    )
-                    .unwrap_or_else(|err| {
-                        panic!("fn64-shell: could not open Controller Pak: {err}")
-                    });
-                    if let Some((file, pak)) = opened {
-                        (Some(std::rc::Rc::new(file)), Some(pak))
-                    } else {
-                        assert!(
-                            knobs.netplay.is_none(),
-                            "fn64-shell: another copy of fn64 is using the Controller Pak this \
-                             match needs"
-                        );
-                        pak_in_use = true;
-                        (None, None)
+                        knobs.netplay.is_some(),
+                    );
+                    match opened {
+                        Ok(crate::controller_pak::PortOnePak::Mounted(file, pak)) => {
+                            (Some(std::rc::Rc::new(file)), Some(pak))
+                        }
+                        Ok(crate::controller_pak::PortOnePak::PlayWithout { warning, detail }) => {
+                            eprintln!("[fn64-shell] {warning} The file was left as it is. {detail}");
+                            no_controller_pak = Some(warning);
+                            (None, None)
+                        }
+                        Err(reason) => {
+                            eprintln!("[fn64-netplay] setup failed: {reason}");
+                            std::process::exit(1);
+                        }
                     }
                 }
                 (true, true) => (None, Some(fn64_runtime::ControllerPak::new())),
@@ -2047,12 +2088,13 @@ mod game {
             let save_state_board = crate::save_states::SaveStateBoard::unavailable(
                 "Save states are only available in Instant Play (linked native builds keep guest stacks in native code).",
             );
-            if pak_in_use {
-                save_state_board.post(
-                    "Another copy of fn64 is using this game's Controller Pak, so this one plays \
-                     without it."
-                        .to_owned(),
-                    true,
+            if let Some(warning) = no_controller_pak {
+                save_state_board.warn(crate::save_states::Warning::PakUnused, warning);
+            }
+            if cartridge_save_in_memory {
+                save_state_board.warn(
+                    crate::save_states::Warning::CartridgeNotSaving,
+                    "fn64 can't use this game's save file. What you save is lost when you quit.",
                 );
             }
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
@@ -2261,7 +2303,7 @@ mod game {
                     .as_ref()
                     .map(std::rc::Rc::downgrade)
                     .unwrap_or_default(),
-                controller_pak_flush_failed: false,
+                controller_pak_flush: crate::controller_pak::FlushWatch::default(),
                 #[cfg(fn64_game_linked)]
                 rdram: GuestRdram::shell_owned(rdram),
                 #[cfg(not(fn64_game_linked))]
@@ -4439,13 +4481,8 @@ mod game {
                 }
             }
             if let Some(file) = self.controller_pak_file.upgrade() {
-                let flush = file.flush_port_one();
-                if !self.controller_pak_flush_failed {
-                    if let Err(err) = &flush {
-                        eprintln!("[fn64-shell] ERROR: Controller Pak flush failed: {err}");
-                    }
-                }
-                self.controller_pak_flush_failed = flush.is_err();
+                self.controller_pak_flush
+                    .note(file.flush_port_one(), &self.save_state_board);
             }
             flow
         }
@@ -4481,6 +4518,12 @@ mod game {
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
+                EmuCommand::RescuePak => {
+                    if let Some(file) = self.controller_pak_file.upgrade() {
+                        self.controller_pak_flush
+                            .before_quit(&file, &self.save_state_board);
+                    }
+                }
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
                     if let Some(fr) = self.flight_recorder.as_mut() {
@@ -4596,8 +4639,7 @@ mod game {
                 let controller_pak = self
                     .controller_pak_file
                     .take()
-                    .map_or(Ok(()), |file| file.flush_port_one())
-                    .map_err(|err| err.to_string());
+                    .map_or(Ok(()), |file| file.flush_or_rescue());
                 (cartridge, controller_pak)
             });
             if let Some(ref err) = flush_err {
@@ -4675,6 +4717,7 @@ mod game {
                     | EmuCommand::LoadState { .. }
                     | EmuCommand::UndoLoad { .. }
                     | EmuCommand::RedoLoad { .. }
+                    | EmuCommand::RescuePak
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );
@@ -4993,8 +5036,10 @@ mod game {
             .or(emulation_code)
             .unwrap_or(0);
         if app.restart_requested() && exit_code == 0 && effective_knobs.netplay.is_none() {
-            let next_rom = app.next_rom().or(effective_knobs.rom.as_deref());
-            let err = crate::relaunch::relaunch_process(next_rom);
+            let err = match app.next_rom() {
+                Some(dropped) => crate::relaunch::start_players_game(dropped),
+                None => crate::relaunch::relaunch_process(effective_knobs.rom.as_deref()),
+            };
             eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
             std::process::exit(1);
         }

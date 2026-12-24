@@ -12,6 +12,7 @@ use fn64_net::room::{
     BootSave, GameHost, GameRef, GameTitle, Hex, MemberId, RomStatus, RunnerSpec, SaveKind,
 };
 
+use crate::cli::ConfigLocation;
 use crate::profile_paths::ProfilePaths;
 use crate::save_file::{legacy_save_path_for_rom, save_path_for_sha};
 
@@ -95,18 +96,27 @@ pub fn find(game: &GameRef, roms: &[PathBuf], known: &KnownGames) -> RomStatus {
 /// Launches runners from this app's own executable.
 pub struct ShellGames {
     paths: ProfilePaths,
+    config: ConfigLocation,
     known: KnownGames,
     /// The running guest match's throwaway profile.
     match_dir: Option<PathBuf>,
 }
 
 impl ShellGames {
-    pub fn new(paths: ProfilePaths, known: KnownGames) -> Self {
+    pub fn new(paths: ProfilePaths, config: ConfigLocation, known: KnownGames) -> Self {
         Self {
             paths,
+            config,
             known,
             match_dir: None,
         }
+    }
+
+    fn controller_pak_is_on(&self, rom_sha256: &[u8; 32]) -> io::Result<bool> {
+        let saved = self
+            .config
+            .saved_game_setting(&fn64_net::hex(rom_sha256), "controller-pak")?;
+        Ok(saved == Some(toml::Value::Boolean(true)))
     }
 
     /// A guest plays from the host's save in a profile of its own, so its own
@@ -172,10 +182,16 @@ impl GameHost for ShellGames {
         // The runner would migrate a legacy save on boot; send that one.
         let legacy = legacy_save_path_for_rom(self.paths.saves_dir(), &rom);
         let mut saves = Vec::new();
+        // A match uses a Controller Pak only if the host turned it on. One the
+        // app made for offline play is neither sent nor able to refuse a match.
+        let controller_pak = self.controller_pak_is_on(&rom_sha256)?;
         for (kind, fallback) in [
             (SaveKind::Cartridge, Some(legacy)),
             (SaveKind::ControllerPak, None),
         ] {
+            if kind == SaveKind::ControllerPak && !controller_pak {
+                continue;
+            }
             let path = save_file(&self.paths, &rom_sha256, kind);
             let path = match fallback {
                 Some(legacy) if !path.exists() => legacy,
@@ -229,6 +245,15 @@ impl Drop for ShellGames {
 mod tests {
     use super::*;
     use fn64_net::room::{MatchPlan, MatchPlayer, Seat};
+
+    fn shell_games(paths: ProfilePaths, known: KnownGames) -> ShellGames {
+        let profile = paths.config_dir().unwrap().parent().unwrap().to_owned();
+        let knobs = crate::cli::Knobs {
+            profile_dir: Some(profile),
+            ..crate::cli::Knobs::default()
+        };
+        ShellGames::new(paths, knobs.config_location(), known)
+    }
 
     fn write_rom(dir: &Path, name: &str, code: &[u8; 4], fill: u8) -> PathBuf {
         let mut image = vec![fill; 0x1000];
@@ -299,7 +324,7 @@ mod tests {
         std::fs::write(&own, [1; 512]).unwrap();
 
         let save = BootSave::new(SaveKind::Cartridge, vec![2; 512]).unwrap();
-        let mut games = ShellGames::new(paths, KnownGames::default());
+        let mut games = shell_games(paths, KnownGames::default());
         let dir = games
             .prepare_match_dir(&spec(1, vec![save], sha256))
             .unwrap();
@@ -320,23 +345,44 @@ mod tests {
         std::fs::create_dir_all(paths.saves_dir()).unwrap();
         let known = KnownGames::default();
         known.insert([7; 32], home.path().join("game.z64"));
-        let mut games = ShellGames::new(paths.clone(), known);
+        let mut games = shell_games(paths.clone(), known);
         assert!(games.boot_saves([8; 32]).is_err());
         assert_eq!(games.boot_saves([7; 32]).unwrap(), []);
         // A legacy save is what the runner would migrate and boot.
         std::fs::write(paths.saves_dir().join("game.sav"), [3; 2048]).unwrap();
         let pak = save_file(&paths, &[7; 32], SaveKind::ControllerPak);
-        std::fs::write(pak, vec![4; 0x8000]).unwrap();
-        let kinds: Vec<_> = games
-            .boot_saves([7; 32])
-            .unwrap()
-            .iter()
-            .map(|save| (save.kind, save.bytes()[0]))
-            .collect();
+        std::fs::write(&pak, vec![4; 0x8000]).unwrap();
+        let config = paths.config_dir().unwrap().join("fn64.toml");
+        std::fs::create_dir_all(paths.config_dir().unwrap()).unwrap();
+        let choose = |on: bool| {
+            let game = fn64_net::hex(&[7; 32]);
+            let text = format!("[game.\"{game}\".settings]\ncontroller-pak = {on}\n");
+            std::fs::write(&config, text).unwrap();
+        };
+        let kinds = |games: &mut ShellGames| -> Vec<_> {
+            let saves = games.boot_saves([7; 32]).unwrap();
+            saves
+                .iter()
+                .map(|save| (save.kind, save.bytes()[0]))
+                .collect()
+        };
+        // Nobody turned the Controller Pak on, so its file is offline play's.
+        assert_eq!(kinds(&mut games), [(SaveKind::Cartridge, 3)]);
+        choose(false);
+        assert_eq!(kinds(&mut games), [(SaveKind::Cartridge, 3)]);
+        choose(true);
         assert_eq!(
-            kinds,
+            kinds(&mut games),
             [(SaveKind::Cartridge, 3), (SaveKind::ControllerPak, 4)]
         );
+        // A size no room can carry matters only once the pak is in the match.
+        std::fs::write(&pak, vec![4; 0x10000]).unwrap();
+        assert!(games.boot_saves([7; 32]).is_err());
+        choose(false);
+        assert_eq!(kinds(&mut games), [(SaveKind::Cartridge, 3)]);
+        std::fs::write(&config, "not toml").unwrap();
+        assert!(games.boot_saves([7; 32]).is_err());
+        choose(false);
         let cartridge = save_file(&paths, &[7; 32], SaveKind::Cartridge);
         std::fs::write(cartridge, [5; 100]).unwrap();
         assert!(games.boot_saves([7; 32]).is_err());

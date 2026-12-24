@@ -942,6 +942,7 @@ dependencies = [
  "fn64-audio",
  "fn64-runtime",
  "fn64-title",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",

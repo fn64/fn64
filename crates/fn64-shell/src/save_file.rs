@@ -9,7 +9,8 @@
 //!
 //! A Controller Pak is a raw bank image at `<saves_dir>/<sha256>.p1.mpk`.
 //! The shell flushes dirty bytes at guest pump boundaries and on exit. The
-//! separate writer lock survives atomic image replacement.
+//! separate writer lock survives atomic image replacement. Copies of the image
+//! are kept beside it: see [`crate::controller_pak`].
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,22 +19,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fn64_boot_harness::CartridgeSaveChip;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
-pub use fn64_boot_harness::save_file::{save_path_for_sha, ControllerPakFile};
+pub use crate::controller_pak::ControllerPakFile;
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
+pub use fn64_boot_harness::save_file::save_path_for_sha;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom, test)), allow(unused_imports))]
 pub(crate) use fn64_boot_harness::save_file::{flush_save_storage_at_exit, sync_dir, write_atomic};
-
-/// The player's port 1 Controller Pak, or `None` while another copy of fn64
-/// holds its file.
-#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
-pub fn open_controller_pak_unless_in_use(
-    saves_dir: &Path,
-    rom_sha256: &str,
-) -> io::Result<Option<(ControllerPakFile, fn64_runtime::ControllerPak)>> {
-    match ControllerPakFile::open(saves_dir, rom_sha256) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        opened => opened.map(Some),
-    }
-}
 
 /// Size of the legacy hard-coded 256 Kbit banked SRAM save file (32 KiB).
 const LEGACY_SRAM_BYTES: u64 = 32 * 1024;
@@ -360,6 +350,8 @@ pub fn prepare_save_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller_pak::tests::{once_released, open_released};
+    use crate::controller_pak::{open_for_session, PortOnePak};
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -415,10 +407,11 @@ mod tests {
         pak.persist(|image| file.write_image(image)).unwrap();
         drop(file);
 
-        let (_file, mut reloaded) = ControllerPakFile::open(profile_a.saves_dir(), SHA_A).unwrap();
+        let (_file, mut reloaded) = open_released(profile_a.saves_dir(), SHA_A).unwrap();
         assert_eq!(reloaded.raw_image(), pak.raw_image());
         assert_eq!(reloaded.active_bank(), 0);
         reloaded.check_and_repair().unwrap();
+        fs::create_dir_all(profile_b.saves_dir()).unwrap();
         let (_isolated_file, isolated) =
             ControllerPakFile::open(profile_b.saves_dir(), SHA_A).unwrap();
         assert_eq!(isolated.bank_count(), ControllerPakBankCount::STANDARD);
@@ -649,14 +642,62 @@ mod tests {
     #[test]
     fn a_controller_pak_in_use_is_reported_apart_from_a_bad_one() {
         let saves = tempfile::tempdir().expect("temp dir");
-        let open = |rom: &str| open_controller_pak_unless_in_use(saves.path(), rom);
+        let open = |rom: &str, is_match| open_for_session(saves.path(), rom, is_match);
         let (one, two) = ("1".repeat(64), "2".repeat(64));
-        let first = open(&one).expect("open").expect("free");
-        assert!(open(&one).expect("open").is_none());
+        let first = open(&one, false).expect("open");
+        assert!(matches!(first, PortOnePak::Mounted(..)));
+        let Ok(PortOnePak::PlayWithout { warning, .. }) = open(&one, false) else {
+            panic!("the game starts without the pak");
+        };
+        assert!(warning.contains("another copy of fn64"), "{warning}");
+        let refusal = open(&one, true).err().expect("a match needs the pak");
+        assert!(refusal.contains("another copy of fn64"), "{refusal}");
         drop(first);
-        assert!(open(&one).expect("open").is_some());
+        let closed = |rom: &str, is_match| {
+            once_released(
+                || open(rom, is_match),
+                |opened| match opened {
+                    Ok(PortOnePak::Mounted(..)) => false,
+                    Ok(PortOnePak::PlayWithout { warning, .. }) => {
+                        warning.contains("another copy of fn64")
+                    }
+                    Err(text) => text.contains("another copy of fn64"),
+                },
+            )
+        };
+        assert!(matches!(closed(&one, true), Ok(PortOnePak::Mounted(..))));
 
-        fs::write(saves.path().join(format!("{two}.p1.mpk")), b"short").expect("write");
-        assert!(open(&two).is_err());
+        let path = saves.path().join(format!("{two}.p1.mpk"));
+        for len in [0, 32_767] {
+            fs::write(&path, vec![0; len]).expect("write");
+            let refusal = closed(&two, true).err().expect("a match needs the pak");
+            let Ok(PortOnePak::PlayWithout { warning, detail }) = closed(&two, false) else {
+                panic!("the game starts without the pak");
+            };
+            assert!(warning.contains("empty or damaged"), "{warning}");
+            for text in [detail, refusal] {
+                assert!(text.contains(path.to_str().unwrap()), "{text}");
+                assert!(text.contains(&format!("invalid {len}-byte")), "{text}");
+            }
+            assert_eq!(fs::read(&path).expect("read"), vec![0; len]);
+        }
+
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).expect("read-only");
+        let Ok(PortOnePak::PlayWithout { warning, detail }) = closed(&two, false) else {
+            panic!("the game starts without the pak");
+        };
+        assert!(warning.contains("isn't allowed to change"), "{warning}");
+        assert!(detail.contains("this file is read-only"), "{detail}");
+
+        let missing = saves.path().join("unplugged/saves");
+        let Ok(PortOnePak::PlayWithout { warning, .. }) = open_for_session(&missing, &two, false)
+        else {
+            panic!("the game starts without the pak");
+        };
+        assert!(warning.contains("can't find your saves folder"), "{warning}");
+        assert!(open_for_session(&missing, &two, true).is_err());
+        assert!(!saves.path().join("unplugged").exists());
     }
 }

@@ -32,7 +32,8 @@ use std::collections::HashMap;
 /// Raise when the encoding of any saved owner changes.
 /// Version 2 stores FR=0 pairs in the two halves of the even physical FPR.
 /// Version 3 adds reserved RDP image format tags 5–7.
-pub const FORMAT_VERSION: u32 = 3;
+/// Version 4 records the accessory in each port.
+pub const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -430,18 +431,37 @@ impl LoadableState {
         self.0.executor.controller_pak_image(port)
     }
 
+    /// Refuse a session whose controllers hold another accessory than the one
+    /// this state was made with. The host decides that, so running the guest
+    /// does not change the answer.
+    pub fn check_accessories(&self) -> Result<(), SaveStateError> {
+        with_executor(|live| live.accessory_mismatch(&self.0.executor))
+            .map_or(Ok(()), |reason| Err(SaveStateError::Incompatible(reason)))
+    }
+
     /// Replace the session, which must run the cartridge the state was
     /// captured from. An error leaves the session unchanged.
     pub fn restore(self) -> Result<(), SaveStateError> {
         if let Some(blocker) = diagnostics_blocker().or_else(blocker) {
             return Err(blocker.into());
         }
+        self.check_accessories()?;
         apply(self.0)?;
         drop(vi::take_presented_source_field());
         drop(vi::take_presented_post_vi_field());
         restart_audio();
         Ok(())
     }
+}
+
+/// The cartridge save and the port 1 Controller Pak image as the session holds
+/// them now, stored on disk or not.
+pub fn live_saves() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let cartridge = with_host(|host| host.device_fabric.pi_dma_mut().save_snapshot_bytes());
+    let pak = with_executor(|executor| {
+        executor.retained_controller_pak_mut(0).map(|pak| pak.raw_image().to_vec())
+    });
+    (cartridge, pak)
 }
 
 /// Move the host audio stream to the loaded timeline, starting with the DMAs

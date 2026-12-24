@@ -943,6 +943,7 @@ dependencies = [
  "fn64-cpu-runtime",
  "fn64-runtime",
  "fn64-title",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",

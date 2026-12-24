@@ -10,8 +10,10 @@
 mod audio_output;
 #[cfg(feature = "recomp-rs")]
 mod boot_context;
+pub mod controller_pak_file;
 mod controller_ports;
 pub mod field_replay;
+pub mod pinned_dir;
 pub mod save_file;
 
 pub use audio_output::{

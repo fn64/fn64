@@ -108,7 +108,15 @@ impl InGameSaves {
 pub trait SaveFiles {
     type Error;
 
-    /// Back up what `next` is about to replace. An error cancels the step.
+    /// Refuse a step whose saves these files cannot take. Called before the
+    /// step runs the guest, so nothing has changed yet.
+    fn check(&mut self, _next: &LoadableState) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Back up what `next` is about to replace. An error cancels the step, and
+    /// so can a later one: until [`Self::persist`], the backups that were there
+    /// before must be able to come back.
     fn back_up(&mut self, next: &LoadableState) -> Result<(), Self::Error>;
 
     /// Put every save in `restored`, which the session now holds, durably on
@@ -571,13 +579,19 @@ impl UndoRing {
                 }
             };
             let restored_saves = InGameSaves::of(&target);
-            let attempt = self.run_restore_transaction(
-                target,
-                dest,
-                safety_meta.clone(),
-                &mut capture_safety,
-                |next| save_files.back_up(next),
-            );
+            let ready = target
+                .check_accessories()
+                .map_err(UndoLoadError::Restore)
+                .and_then(|()| save_files.check(&target).map_err(UndoLoadError::BeforeApply));
+            let attempt = ready.and_then(|()| {
+                self.run_restore_transaction(
+                    target,
+                    dest,
+                    safety_meta.clone(),
+                    &mut capture_safety,
+                    |next| save_files.back_up(next),
+                )
+            });
             let staged = match attempt {
                 Ok(staged) => staged,
                 Err(UndoLoadError::Restore(

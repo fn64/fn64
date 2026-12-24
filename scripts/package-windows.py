@@ -16,7 +16,13 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ("fn64.exe", "LICENSE-MIT", "LICENSE-APACHE")
+# The accessory table in the executable is ares data, whose license asks for its notice.
+NOTICES = {
+    "LICENSE-MIT": "LICENSE-MIT",
+    "LICENSE-APACHE": "LICENSE-APACHE",
+    "LICENSE-ares": "crates/fn64-shell/data/cartridge-accessories.LICENSE",
+}
+FILES = ("fn64.exe", *NOTICES)
 
 
 def load_script(name: str):
@@ -153,8 +159,8 @@ def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
         stage.mkdir()
         executable = stage / FILES[0]
         shutil.copyfile(binary, executable)
-        for name in FILES[1:]:
-            shutil.copyfile(ROOT / name, stage / name)
+        for name, source in NOTICES.items():
+            shutil.copyfile(ROOT / source, stage / name)
         check_pe(executable.read_bytes())
         check_build_info(executable)
         clean, _ = audit.scan_content_free_bundle(stage, allowlist=frozenset(FILES), required=FILES)

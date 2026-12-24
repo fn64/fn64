@@ -4,9 +4,11 @@
 //! the saves directory and the legacy-name migration (`fn64-shell/src/save_file.rs`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use crate::controller_pak_file::ControllerPakFile;
 
 /// Canonical SHA-keyed save file path: `<saves_dir>/<sha256>.sav`.
 ///
@@ -18,76 +20,6 @@ pub fn save_path_for_sha(saves_dir: &Path, rom_sha256: &str) -> PathBuf {
         "save_path_for_sha: invalid ROM SHA-256 {rom_sha256:?} (expected 64 lowercase hex digits)"
     );
     saves_dir.join(format!("{rom_sha256}.sav"))
-}
-
-/// A Controller Pak image and its exclusive host writer for one play session.
-/// The lock lives beside the image because renaming replaces the image inode.
-pub struct ControllerPakFile {
-    path: PathBuf,
-    _lock: fs::File,
-}
-
-impl ControllerPakFile {
-    pub fn open(
-        saves_dir: &Path,
-        rom_sha256: &str,
-    ) -> io::Result<(Self, fn64_runtime::ControllerPak)> {
-        use fn64_runtime::pfs::{PFS_BANK_CAPACITY, PFS_MAX_BANKS};
-
-        let path = save_path_for_sha(saves_dir, rom_sha256).with_extension("p1.mpk");
-        let result = (|| {
-            fs::create_dir_all(saves_dir)?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path.with_extension("mpk.lock"))?;
-            lock.try_lock().map_err(io::Error::from)?;
-
-            let pak = match fs::File::open(&path) {
-                Ok(file) => {
-                    let mut bytes = Vec::new();
-                    let max_len = PFS_BANK_CAPACITY * usize::from(PFS_MAX_BANKS);
-                    file.take(max_len as u64 + 1).read_to_end(&mut bytes)?;
-                    let len = bytes.len();
-                    fn64_runtime::ControllerPak::from_raw_image(bytes.into_boxed_slice()).map_err(
-                        |_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("invalid {len}-byte Controller Pak bank image"),
-                            )
-                        },
-                    )?
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fn64_runtime::ControllerPak::new()
-                }
-                Err(err) => return Err(err),
-            };
-            Ok((
-                Self {
-                    path: path.clone(),
-                    _lock: lock,
-                },
-                pak,
-            ))
-        })();
-        result.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))
-    }
-
-    pub fn flush_port_one(&self) -> io::Result<()> {
-        fn64_abi::flush_controller_pak(0, |image| self.write_image(image))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn write_image(&self, image: &[u8]) -> io::Result<()> {
-        write_atomic(&self.path, image)
-            .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", self.path.display())))
-    }
 }
 
 /// Stage and sync bytes beside the destination before replacing it atomically.

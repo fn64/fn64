@@ -122,9 +122,15 @@ impl Executor {
         self.sole_thread().id == state.thread
     }
 
+    /// See `Peripherals::accessory_mismatch`.
+    pub fn accessory_mismatch(&self, state: &ExecutorState) -> Option<&'static str> {
+        self.peripherals.accessory_mismatch(&state.peripherals)
+    }
+
     pub fn load_state(&mut self, state: ExecutorState) {
         assert_eq!(self.save_blocker(), None);
         assert!(self.accepts_state(&state));
+        assert_eq!(self.accessory_mismatch(&state), None);
         let ExecutorState { clocks, thread, rcp_interrupt_mask, peripherals } = state;
         clocks.apply(self);
         self.threads

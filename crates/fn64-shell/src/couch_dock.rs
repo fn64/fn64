@@ -17,7 +17,7 @@ use fn64_ui::PreparedOverlayPaint;
 
 use crate::room_ui::{room_command, RoomScreen};
 use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
-use crate::save_states::{age, BoardAvailability, Notice, SaveStateBoard};
+use crate::save_states::{age, BoardAvailability, BoardSnapshot, Notice, SaveStateBoard};
 use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
 
 const NOTE_HISTORY: usize = 20;
@@ -39,6 +39,38 @@ pub struct DockHost<'a> {
 }
 
 
+/// The board's notices, each in turn for its full time.
+#[derive(Default)]
+struct Toasts {
+    notice: Option<(Notice, Instant)>,
+}
+
+impl Toasts {
+    fn advance(&mut self, now: Instant, board: &SaveStateBoard) {
+        let still_up = self.notice.as_ref().is_some_and(|(notice, since)| {
+            let time = if notice.failed { FAILED_TOAST_TIME } else { TOAST_TIME };
+            now.duration_since(*since) < time
+        });
+        if !still_up {
+            self.notice = board.take_notice().map(|notice| (notice, now));
+        }
+    }
+
+    /// The notice that is up. It ends by itself, so a frame must follow.
+    fn shown(&self) -> Option<Toast<'_>> {
+        self.notice.as_ref().map(|(notice, _)| Toast {
+            text: &notice.text,
+            failed: notice.failed,
+        })
+    }
+}
+
+/// Everything the player must know until its cause is gone, the worst first.
+fn standing_warning(board: &BoardSnapshot) -> Option<String> {
+    let texts: Vec<&str> = board.warnings.values().map(AsRef::as_ref).collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
 pub struct CouchDock {
     ui: CouchUi,
     prepared: Option<PreparedOverlayPaint>,
@@ -53,7 +85,7 @@ pub struct CouchDock {
     frames: u32,
     frames_since: Instant,
     fps: Option<f32>,
-    toast: Option<(Notice, Instant)>,
+    toasts: Toasts,
     preview: PreviewSampler,
 }
 
@@ -71,7 +103,7 @@ impl CouchDock {
             frames: 0,
             frames_since: Instant::now(),
             fps: None,
-            toast: None,
+            toasts: Toasts::default(),
             preview: PreviewSampler::default(),
         }
     }
@@ -226,13 +258,7 @@ impl CouchDock {
                 }
             }
         });
-        while let Some(notice) = host.save_states.take_notice() {
-            self.toast = Some((notice, Instant::now()));
-        }
-        self.toast = self.toast.take().filter(|(notice, since)| {
-            let time = if notice.failed { FAILED_TOAST_TIME } else { TOAST_TIME };
-            since.elapsed() < time
-        });
+        self.toasts.advance(Instant::now(), host.save_states);
         let now = SystemTime::now();
         let board = host.save_states.snapshot();
         let card_text: [Option<(String, String, Option<String>)>; 4] =
@@ -283,6 +309,7 @@ impl CouchDock {
             can_redo: b.can_redo,
             busy: b.busy,
         });
+        let warning = standing_warning(&board);
         let snapshot = GameSnapshot {
             save_states: Some(SaveStates {
                 availability,
@@ -295,10 +322,8 @@ impl CouchDock {
                 redo_depth: board.redo_depth,
                 history_note: board.history_note.as_deref(),
             }),
-            toast: self.toast.as_ref().map(|(notice, _)| Toast {
-                text: &notice.text,
-                failed: notice.failed,
-            }),
+            warning: warning.as_deref(),
+            toast: self.toasts.shown(),
             ports: screen.as_ref().map_or(local, RoomScreen::ports),
             room: screen.as_ref().map(|screen| screen.info(&members)),
             chat: &chat,
@@ -330,7 +355,7 @@ impl CouchDock {
             );
         (
             frame.commands,
-            frame.needs_immediate_repaint || self.toast.is_some(),
+            frame.needs_immediate_repaint || self.toasts.shown().is_some(),
         )
     }
 
@@ -393,6 +418,7 @@ pub fn apply_filter(video: &mut VideoConfig, filter: ViewFilter) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save_states::Warning;
 
     #[test]
     fn open_drawer_boxes_the_game_left_of_it_and_suspension_releases_it() {
@@ -406,6 +432,78 @@ mod tests {
         );
         dock.set_suspended(true);
         assert_eq!(dock.game_area((1920, 1080), FrameShape::Original), None);
+    }
+
+    fn shown_at(
+        toasts: &mut Toasts,
+        board: &SaveStateBoard,
+        now: Instant,
+    ) -> Option<(String, bool)> {
+        toasts.advance(now, board);
+        toasts
+            .shown()
+            .map(|toast| (toast.text.to_owned(), toast.failed))
+    }
+
+    #[test]
+    fn waiting_toasts_are_shown_one_after_another_for_their_full_time() {
+        let board = SaveStateBoard::default();
+        let mut toasts = Toasts::default();
+        let start = Instant::now();
+        board.post("no states".into(), true);
+        board.post("Saved Slot 1".into(), false);
+        board.post("Saved Slot 1".into(), false);
+        board.post("no undo".into(), true);
+        for (millis, expected) in [
+            (0, Some(("no states", true))),
+            (4_999, Some(("no states", true))),
+            (5_000, Some(("Saved Slot 1", false))),
+            (6_999, Some(("Saved Slot 1", false))),
+            (7_000, Some(("no undo", true))),
+            (11_999, Some(("no undo", true))),
+            (12_000, None),
+        ] {
+            let shown = shown_at(&mut toasts, &board, start + Duration::from_millis(millis));
+            let expected = expected.map(|(text, failed)| (text.to_owned(), failed));
+            assert_eq!(shown, expected, "at {millis} ms");
+        }
+    }
+
+    #[test]
+    fn a_warning_stays_until_its_cause_is_gone() {
+        let board = SaveStateBoard::default();
+        let mut toasts = Toasts::default();
+        let start = Instant::now();
+        let mut shown = |secs| {
+            let notice = shown_at(&mut toasts, &board, start + Duration::from_secs(secs));
+            (
+                standing_warning(&board.snapshot()),
+                notice.map(|(text, _)| text),
+            )
+        };
+        let warning = Some("not saving".to_owned());
+
+        board.warn(Warning::PakNotSaving, "not saving");
+        board.post("Saved Slot 1".into(), false);
+        assert_eq!(shown(0), (warning.clone(), Some("Saved Slot 1".to_owned())));
+        assert_eq!(shown(2), (warning.clone(), None));
+        assert_eq!(shown(3_600), (warning.clone(), None));
+        // Losing save states says nothing about the warning's cause.
+        board.set_unavailable("no states");
+        assert_eq!(shown(3_601), (warning.clone(), None));
+
+        // Causes end one by one, and the worst is read first.
+        board.warn(Warning::CartridgeNotSaving, "no save file");
+        board.warn(Warning::PakNotSaving, "not saving");
+        assert_eq!(
+            shown(3_602),
+            (Some("not saving\nno save file".to_owned()), None)
+        );
+        assert!(board.clear_warning(Warning::CartridgeNotSaving));
+        assert!(!board.clear_warning(Warning::CartridgeNotSaving));
+        assert_eq!(shown(3_603), (warning, None));
+        assert!(board.clear_warning(Warning::PakNotSaving));
+        assert_eq!(shown(3_604), (None, None));
     }
 
     #[test]
@@ -655,6 +753,7 @@ mod tests {
 
         // 1. Idle state: occupied loadable (active), empty, unloadable, and Undo/Redo row.
         let idle_snapshot = crate::save_states::BoardSnapshot {
+            warnings: Default::default(),
             availability: BoardAvailability::Available,
             slots: [
                 Some(BoardSlot {
@@ -697,6 +796,7 @@ mod tests {
 
         // 2. Loading state: Slot 3 is loading while Slot 1 is occupied and Slot 2 is empty.
         let loading_snapshot = crate::save_states::BoardSnapshot {
+            warnings: Default::default(),
             availability: BoardAvailability::Available,
             slots: [
                 Some(BoardSlot {

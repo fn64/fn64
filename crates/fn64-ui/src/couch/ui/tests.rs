@@ -571,6 +571,21 @@ fn a_toast_centers_over_the_visible_game() {
     assert!((x(&game_frame(&mut ui, &snapshot)) - 800.0).abs() < 2.0);
 }
 
+#[test]
+fn a_warning_stays_above_a_toast() {
+    let mut ui = CouchUi::new();
+    let mut snapshot = game();
+    snapshot.warning = Some("Not saved");
+    let alone = label(&game_frame(&mut ui, &snapshot), "Not saved").expect("warning");
+    snapshot.toast = Some(Toast { text: "Saved Slot 1", failed: false });
+    let frame = game_frame(&mut ui, &snapshot);
+    let warning = label(&frame, "Not saved").expect("warning");
+    let toast = label(&frame, "Saved Slot 1").expect("toast");
+    assert_eq!(warning, alone);
+    // Two pills of one line each, at least 32 points high.
+    assert!(toast.y - warning.y > 32.0, "{warning:?} {toast:?}");
+}
+
 const MEMBERS: [RoomMember<'static>; 3] = [
     RoomMember {
         id: 0,

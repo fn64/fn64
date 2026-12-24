@@ -37,6 +37,7 @@ use crate::aot_policy::Play;
 use crate::cli::Knobs;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
+use crate::cli::ConfigLocation;
 use crate::profile_paths::ProfilePaths;
 use crate::rom_shelf::ShelfRom;
 use crate::room_games::{KnownGames, ShellGames};
@@ -133,6 +134,7 @@ struct RomDropApp {
     error: Option<String>,
     outcome: Outcome,
     relay_url: String,
+    config: ConfigLocation,
     room: Option<Room>,
     known: KnownGames,
     player_name: Option<MemberName>,
@@ -375,7 +377,7 @@ impl RomDropApp {
             target,
             name: self.player_name.clone(),
         };
-        let games = ShellGames::new(self.paths.clone(), self.known.clone());
+        let games = ShellGames::new(self.paths.clone(), self.config.clone(), self.known.clone());
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let changed = move || {
             let _ = proxy
@@ -750,6 +752,9 @@ pub fn run(knobs: &Knobs) -> ! {
         .build()
         .expect("fn64-shell: failed to build winit event loop");
     let proxy = event_loop.create_proxy();
+    if let Err(error) = paths.create_saves_dir() {
+        eprintln!("[fn64-shell] cannot make the saves folder: {error}");
+    }
     let player_name = load_player_name(&paths);
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
@@ -769,6 +774,7 @@ pub fn run(knobs: &Knobs) -> ! {
         error: None,
         outcome: Outcome::Quit,
         relay_url: knobs.netplay_relay_url.clone(),
+        config: knobs.config_location(),
         room: None,
         known: KnownGames::default(),
         player_name,
@@ -792,7 +798,7 @@ pub fn run(knobs: &Knobs) -> ! {
     match app.outcome {
         Outcome::Quit => std::process::exit(0),
         Outcome::Boot(path) => {
-            let error = crate::relaunch::relaunch_process(Some(&path));
+            let error = crate::relaunch::start_players_game(&path);
             eprintln!(
                 "[fn64-shell] FATAL: cannot relaunch into {}: {error}",
                 path.display()

@@ -36,6 +36,7 @@ import zlib
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ICON_SVG = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.svg"
 DEFAULT_ICON_RGBA = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.rgba"
+ARES_LICENSE = REPO_ROOT / "crates/fn64-shell/data/cartridge-accessories.LICENSE"
 DEFAULT_MIN_MACOS = "13.0"
 BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
@@ -537,6 +538,8 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
         icon_png = work / "fn64-icon-1024.png"
         render_app_icon_png(args.icon_svg, args.icon_rgba, icon_png, work)
         make_icns(icon_png, resources / "fn64.icns", work)
+        # The accessory table in the executable is ares data, whose license asks for its notice.
+        shutil.copyfile(ARES_LICENSE, resources / "LICENSE-ares")
 
         plist_data = build_info_plist(
             short_version=short_version,

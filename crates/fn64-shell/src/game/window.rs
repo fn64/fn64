@@ -16,7 +16,7 @@ use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
-use crate::save_states::SaveStateBoard;
+use crate::save_states::{SaveStateBoard, Warning};
 use crate::video_config::RenderResolution;
 use fn64_ui::couch::{
     CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus, StateSlot,
@@ -82,6 +82,8 @@ pub(super) struct WindowApp {
     exit_path: &'static str,
     exit_code: Option<i32>,
     shutdown_sent: bool,
+    /// The player asked to quit and was kept to read where the unsaved pak is.
+    pak_rescue_asked: bool,
     restart_requested: bool,
     /// A vetted ROM dropped on the running game; the restart boots it.
     next_rom: Option<std::path::PathBuf>,
@@ -194,6 +196,7 @@ impl WindowApp {
             exit_path: "platform-loop-exiting",
             exit_code: None,
             shutdown_sent: false,
+            pak_rescue_asked: false,
             restart_requested: false,
             next_rom: None,
             #[cfg(not(fn64_game_linked))]
@@ -289,7 +292,7 @@ impl WindowApp {
                     self.couch_note("This measured run ends at its pump budget.");
                 } else {
                     self.restart_requested = true;
-                    self.shutdown(event_loop, "restart-native", Some(0));
+                    self.quit(event_loop, "restart-native", Some(0));
                 }
             }
             _ => {}
@@ -322,6 +325,21 @@ impl WindowApp {
             });
         }
         event_loop.exit();
+    }
+
+    /// [`Self::shutdown`], asked for by the player. While the pak file refuses
+    /// the game's changes, the first time only puts a copy of them somewhere
+    /// else and says where: nobody can read that in a closed window.
+    fn quit(&mut self, event_loop: &ActiveEventLoop, path: &'static str, code: Option<i32>) {
+        if !self.pak_rescue_asked && self.save_states.has_warning(Warning::PakNotSaving) {
+            println!("[fn64-shell] {path}: waiting, the Controller Pak has unsaved changes");
+            self.pak_rescue_asked = true;
+            self.restart_requested = false;
+            self.next_rom = None;
+            self.send(EmuCommand::RescuePak);
+            return;
+        }
+        self.shutdown(event_loop, path, code);
     }
 
     fn fail_presentation(
@@ -415,7 +433,7 @@ impl WindowApp {
                 println!("[fn64-shell] switching to dropped ROM {}", path.display());
                 self.next_rom = Some(path);
                 self.restart_requested = true;
-                self.shutdown(event_loop, "dropped-rom", Some(0));
+                self.quit(event_loop, "dropped-rom", Some(0));
             }
             Err(error) => {
                 #[cfg(windows)]
@@ -726,7 +744,7 @@ impl WindowApp {
             }
             if self.overlay.take_restart_requested() {
                 self.restart_requested = true;
-                self.shutdown(event_loop, "user-restart-now", Some(0));
+                self.quit(event_loop, "user-restart-now", Some(0));
             }
             res
         } else {
@@ -1221,7 +1239,7 @@ impl WindowApp {
                     return;
                 }
                 println!("[fn64-shell] window close requested -- exiting");
-                self.shutdown(event_loop, "window-close", None);
+                self.quit(event_loop, "window-close", None);
             }
             WindowEvent::Resized(new_size) => {
                 self.invalidate_present_cache();
@@ -1302,7 +1320,7 @@ impl WindowApp {
                         }
                         if self.overlay.take_restart_requested() {
                             self.restart_requested = true;
-                            self.shutdown(event_loop, "user-restart-now", Some(0));
+                            self.quit(event_loop, "user-restart-now", Some(0));
                         }
                     }
                 }
@@ -1452,7 +1470,7 @@ impl WindowApp {
                 return;
             }
             println!("[fn64-shell] Esc pressed -- exiting");
-            self.shutdown(event_loop, "escape-key", None);
+            self.quit(event_loop, "escape-key", None);
             return;
         }
         if self.pad.apply(&self.config, code, pressed) {
@@ -1479,6 +1497,9 @@ impl WindowApp {
         #[cfg(not(fn64_game_linked))]
         if let Some(building) = self.native.as_ref().and_then(NativeBuild::take_building) {
             crate::perf::set_build_running(building);
+        }
+        if !self.save_states.has_warning(Warning::PakNotSaving) {
+            self.pak_rescue_asked = false;
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);

@@ -309,7 +309,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Retained for command-line and fn64.toml compatibility only: fn64-shell still resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable) but only prints that it is ignored. Raw-DPC retirement is a deterministic emulated deadline with no host join budget (fn64-abi task_dispatch module doc). |
 | fn64-shell | `FN64_AUDIO_UNDERRUN_SEQ` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 4 | unknown | diagnostic | Census-aligned host audio underrun rows (requires FN64_PUMP_CENSUS=1); keeps the ordinary enhanced presentation path. |
 | fn64-shell | `FN64_AV_SYNC_CUE_ID` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Names one AV-sync cue for correlation with a capture. |
-| fn64-shell | `FN64_AV_SYNC_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 1 | unknown | diagnostic | Dumps frames around an AV-sync cue. |
+| fn64-shell | `FN64_AV_SYNC_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Dumps frames around an AV-sync cue. |
 | fn64-shell | `FN64_AV_SYNC_VIDEO_HASH` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Expected video-frame hash for AV-sync verification. |
 | fn64-shell | `FN64_AV_SYNC_VIDEO_OCCURRENCE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Which occurrence of the expected video hash to match for AV-sync verification. |
 | fn64-shell | `FN64_CART_HANDLE_VRAM` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | user | Overrides the cart-handle VRAM address for titles the default probe does not cover; documented example override in main.rs. |
@@ -318,7 +318,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Enables device-timing trace output. |
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the device-timing trace to one identifier. |
 | fn64-shell | `FN64_DEVICE_TRACE_SCOPE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Scopes the device-timing trace to a named subsystem. |
-| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Dumps rendered frames to disk. |
+| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Dumps rendered frames to disk. |
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
 | fn64-shell | `FN64_FXAA_SAMPLES` | `crates/fn64-shell/src/zoom_fill.rs` | 4 | runtime | test-only | Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing. |

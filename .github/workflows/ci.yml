@@ -248,6 +248,7 @@ jobs:
       # (docs/CLEAN-ROOM.md#no-retail-titles-in-git).
       # local-gate: light
       - run: python3 scripts/lint-clean-room-names.py --self-test
+      - run: python3 scripts/gen-cartridge-accessories.py --self-test
       # local-gate: light
       - run: python3 scripts/lint-clean-room-names.py
       # Task 4.6's invariant: the RT64 characterization crate is a one-way

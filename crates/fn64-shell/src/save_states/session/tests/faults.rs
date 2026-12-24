@@ -81,20 +81,34 @@ fn a_restore_that_misses_the_save_file_is_reported_and_keeps_the_entry() {
         let kept = rig.history_files();
         states.cartridge_save = rig.save.with_extension("elsewhere");
         assert!(states.undo_load(None), "the session itself was restored");
-        let notice = states.board().take_notice().expect("notice");
-        assert!(
-            notice.failed && notice.text.contains("isn't in your save files"),
-            "{}",
-            notice.text
-        );
+        let board = states.board();
+        let told = |done: &str| {
+            let expected = format!("{done}, but its in-game save isn't in your save files yet.");
+            assert_eq!(board.snapshot().warnings[&Warning::LoadNotStored], expected);
+            assert_eq!(board.take_notice(), None);
+        };
+        told("Undid load");
         assert!(rig.history_files().is_superset(&kept));
 
+        assert!(states.redo_load(None));
+        told("Redid load");
         assert!(states.load(StateSlot::One, None));
-        let notice = states.board().take_notice().expect("notice");
-        assert!(
-            notice.failed && notice.text.contains("isn't in your save files"),
-            "{}",
-            notice.text
+        told("Loaded Slot 1");
+
+        // It is looked at again now and then, and gone once the files have it.
+        for _ in 0..3 * STORED_CHECK_FIELDS {
+            states.poll();
+        }
+        told("Loaded Slot 1");
+        states.cartridge_save = rig.save.clone();
+        for _ in 0..STORED_CHECK_FIELDS {
+            states.poll();
+        }
+        assert!(!board.has_warning(Warning::LoadNotStored));
+        let notice = board.take_notice().expect("notice");
+        assert_eq!(
+            (notice.text.as_str(), notice.failed),
+            ("Your in-game save is in your save files now.", false)
         );
     });
 }

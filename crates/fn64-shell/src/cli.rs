@@ -346,6 +346,12 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub finish_native_build: bool,
 
+    /// The app adds this when the player picks a game on the shelf or drops
+    /// one on a window. Offline, such a game starts with the accessory its
+    /// cartridge uses.
+    #[arg(long, hide = true)]
+    pub players_game: bool,
+
     /// Open Video settings before gameplay. A content-free build opens the settings editor.
     #[arg(long, conflicts_with = "demo")]
     pub settings: bool,
@@ -514,6 +520,39 @@ pub struct FileConfig {
     /// (`[game.<sha256>]`).
     #[serde(default)]
     pub game: BTreeMap<String, FileGameConfig>,
+}
+
+/// Where this process finds `fn64.toml`, to read it again after it started.
+#[derive(Clone, Debug)]
+pub struct ConfigLocation(Vec<PathBuf>);
+
+impl ConfigLocation {
+    /// The choice saved under `[game.<sha256>.settings]`, if there is one.
+    pub fn saved_game_setting(
+        &self,
+        rom_sha256: &str,
+        key: &str,
+    ) -> std::io::Result<Option<toml::Value>> {
+        for path in &self.0 {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let config: FileConfig = toml::from_str(&text).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is malformed: {error}", path.display()),
+                )
+            })?;
+            return Ok(config
+                .game
+                .get(rom_sha256)
+                .and_then(|game| game.settings.get(key))
+                .cloned());
+        }
+        Ok(None)
+    }
 }
 
 /// Per-title overrides under `[game.<sha256>]` in `fn64.toml`.
@@ -841,6 +880,8 @@ pub struct Knobs {
     /// Ignore a cached native build of `rom`.
     pub no_native: bool,
     pub finish_native_build: bool,
+    /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
+    pub players_game: bool,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -887,6 +928,7 @@ impl PartialEq for Knobs {
             && self.native == other.native
             && self.no_native == other.no_native
             && self.finish_native_build == other.finish_native_build
+            && self.players_game == other.players_game
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1186,6 +1228,7 @@ impl Default for Knobs {
             native: NativeKnobs::default(),
             no_native: false,
             finish_native_build: false,
+            players_game: false,
             settings: false,
             demo: false,
             print_config: false,
@@ -1739,6 +1782,7 @@ impl Knobs {
             },
             no_native: cli.no_native,
             finish_native_build: cli.finish_native_build,
+            players_game: cli.players_game,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -1885,6 +1929,32 @@ impl Knobs {
             .get(rom_sha256)
             .map(|g| &g.settings)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn config_location(&self) -> ConfigLocation {
+        ConfigLocation(match &self.config_source_path {
+            Some(path) => vec![path.clone()],
+            None => config_search_paths_with_profile(
+                self.profile_dir.as_deref(),
+                self.shard_root.as_deref(),
+            ),
+        })
+    }
+
+    /// Whether this launch may start with defaults meant for a player: a game
+    /// picked in the app, offline, whose input is not recorded or scripted and
+    /// whose picture is not dumped for a comparison.
+    pub fn is_players_own_game(&self) -> bool {
+        self.players_game
+            && self.netplay.is_none()
+            && self.field_replay.is_none()
+            && self.controller_replay.is_none()
+            && self.debug.record_flight.is_none()
+            && self.debug.replay_flight.is_none()
+            && self.diagnostics.input_probe.is_none()
+            && self.diagnostics.wm2000_capture_dir.is_none()
+            && self.diagnostics.frame_dump.is_none()
+            && self.diagnostics.sinks.av_sync_frame_dump.is_none()
     }
 
     /// Resolve the profile directories (`config/`, `saves/`, `roms/`) honoring
@@ -2844,6 +2914,48 @@ mod tests {
             RenderBackendKind::Reference,
             "the flag must beat the file"
         );
+    }
+
+    #[test]
+    fn only_an_offline_unscripted_game_the_player_picked_gets_player_defaults() {
+        let own_with = |args: &[&str], file: Option<FileConfig>, variable: &str| {
+            let args = ["fn64", "--rom", "/a.z64"].iter().chain(args);
+            let env = |name: &str| (name == variable).then(|| "/x".to_owned());
+            Knobs::resolve(Cli::parse_from(args), file, env).is_players_own_game()
+        };
+        let own = |args: &[&str]| own_with(args, None, "");
+        assert!(own(&["--players-game"]));
+        assert!(!own(&[]), "a script's launch");
+        for scripted in [
+            &["--controller-replay=/x"][..],
+            &["--field-replay=/x", "--field-record=/y"],
+            &["--replay-flight=/x"],
+            &["--record-flight=/x"],
+            &["--input-probe=KeyA"],
+            &["--wm2000-capture-dir=/x"],
+            &["--frame-dump=/x"],
+        ] {
+            let args = [&["--players-game"], scripted].concat();
+            assert!(!own(&args), "{scripted:?}");
+        }
+        for variable in ["FN64_FRAME_DUMP", "FN64_AV_SYNC_FRAME_DUMP"] {
+            assert!(!own_with(&["--players-game"], None, variable), "{variable}");
+        }
+        let file = toml::from_str("[diagnostics]\nframe-dump = \"/x\"").expect("config");
+        assert!(!own_with(&["--players-game"], Some(file), ""), "fn64.toml");
+        let netplay = [
+            "--players-game",
+            "--netplay-role=host",
+            "--netplay-bind=127.0.0.1:0",
+            "--netplay-peer=127.0.0.1:9",
+            "--netplay-session=00000000000000000000000000000001",
+            "--netplay-delay=3",
+            "--netplay-capacity=8",
+            "--netplay-host-ports=1",
+            "--netplay-guest-ports=2",
+            "--netplay-handshake-timeout-ms=1000",
+        ];
+        assert!(!own(&netplay), "a match");
     }
 
     /// With nothing set anywhere, every knob is its documented default. This

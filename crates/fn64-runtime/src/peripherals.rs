@@ -139,13 +139,16 @@ pub struct RetraceTick {
 
 /// Saved peripheral state. Which controllers are plugged in, live input and
 /// rumble belong to the host at load time, and [`TaskLog`] is diagnostic.
+/// `ports` is saved only to refuse a session with another accessory. A pak
+/// that is not in its controller is the host's alone and is not saved.
 #[derive(Clone)]
 pub struct PeripheralsState {
     vi: ViState,
     retrace: Option<RetraceSchedule>,
+    ports: [PortState; 4],
     controller_paks: [Option<ControllerPakState>; 4],
 }
-crate::state_struct!(PeripheralsState { vi, retrace, controller_paks });
+crate::state_struct!(PeripheralsState { vi, retrace, ports, controller_paks });
 
 impl PeripheralsState {
     pub(crate) fn controller_pak_image(&self, port: usize) -> Option<&[u8]> {
@@ -168,12 +171,32 @@ impl Peripherals {
             .then_some("a Transfer Pak or Voice unit is attached")
     }
 
+    /// Why this session cannot take `state`: the game would find an accessory
+    /// its memory does not know, or a pak would get another pak's bytes.
+    pub(crate) fn accessory_mismatch(&self, state: &PeripheralsState) -> Option<&'static str> {
+        use PortState::{Absent, StandardControllerControllerPak as Pak};
+        (0..4).find_map(|port| match (state.ports[port], self.pif.port_state(port)) {
+            (saved, live) if saved == live => None,
+            (Pak, _) => Some(
+                "it was made with a Controller Pak, and this game is running without one. Turn on \
+                 this game's Controller Pak and start the game again to load it",
+            ),
+            (_, Pak) => Some(
+                "it was made without a Controller Pak, and this game is running with one. Turn off \
+                 this game's Controller Pak and start the game again to load it",
+            ),
+            (Absent, _) | (_, Absent) => None,
+            _ => Some("it was made with another controller accessory"),
+        })
+    }
+
     pub(crate) fn save_state(&self) -> PeripheralsState {
         PeripheralsState {
             vi: self.vi,
             retrace: self.retrace,
+            ports: std::array::from_fn(|port| self.pif.port_state(port)),
             controller_paks: std::array::from_fn(|port| {
-                self.controller_paks[port].as_ref().map(ControllerPak::save_state)
+                self.controller_pak(port).map(ControllerPak::save_state)
             }),
         }
     }
@@ -182,8 +205,7 @@ impl Peripherals {
         self.vi = state.vi;
         self.retrace = state.retrace;
         for (mounted, saved) in self.controller_paks.iter_mut().zip(state.controller_paks) {
-            // A pak that is mounted now but was not then stays mounted: the
-            // image belongs to the host's file, not to this state.
+            // The host keeps a pak the state does not hold.
             if let Some(saved) = saved {
                 *mounted = Some(ControllerPak::from_save_state(saved, mounted.as_ref()));
             }

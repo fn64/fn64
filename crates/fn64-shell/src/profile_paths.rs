@@ -79,6 +79,13 @@ impl ProfilePaths {
         &self.saves_dir
     }
 
+    /// Set up the profile, when the app starts. Nothing later makes this folder
+    /// for a game: gone by then, it is on a disk that went away, and a new one
+    /// would start a second, blank history.
+    pub fn create_saves_dir(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.saves_dir)
+    }
+
     pub fn roms_dir(&self) -> &Path {
         &self.roms_dir
     }

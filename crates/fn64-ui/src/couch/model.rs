@@ -309,6 +309,8 @@ pub struct GameSnapshot<'a> {
     pub automatic_native: Option<bool>,
     /// `None` when this session cannot save its state.
     pub save_states: Option<SaveStates<'a>>,
+    /// Stays over the game, above any toast, for as long as the host sets it.
+    pub warning: Option<&'a str>,
     pub toast: Option<Toast<'a>>,
 }
 

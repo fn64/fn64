@@ -25,8 +25,9 @@ struct Entry {
 struct Model {
     undo: Vec<Entry>,
     redo: Vec<Entry>,
-    /// Restored, but one of its saves had no file: not offered until the next
-    /// start. The first is an undo entry, the second a redo entry.
+    /// Passed over by a step because the Controller Pak was on for one of the
+    /// two sessions only: not offered until the next start. The first are undo
+    /// entries, the second redo entries.
     parked: [Vec<Entry>; 2],
     slots: [Option<Session>; 4],
     /// The cartridge and Controller Pak bytes in the player's save files.
@@ -47,6 +48,10 @@ impl Model {
             order: self.order,
             run: self.run,
         }
+    }
+
+    fn fits(&self, session: Session) -> bool {
+        (session.1 .1 != NO_PAK) == self.pak_on
     }
 
     fn in_files(&self, (cartridge, pak): InGameSave) -> bool {
@@ -80,24 +85,26 @@ impl Model {
         self.replace_live(displaced, target, self.pak_on);
     }
 
-    /// One Undo or Redo. `None` if there is nothing to step to.
+    /// One Undo or Redo. `None` if there is nothing this session can step to.
     fn step(&mut self, undo: bool, displaced: Session) -> Option<Session> {
-        let target = if undo { &mut self.undo } else { &mut self.redo }.pop()?;
+        let target = loop {
+            let target = if undo { &mut self.undo } else { &mut self.redo }.pop()?;
+            if self.fits(target.session) {
+                break target;
+            }
+            self.parked[usize::from(!undo)].push(target);
+        };
         let safety = self.entry(displaced);
         if undo { &mut self.redo } else { &mut self.undo }.push(safety);
-        let has_pak = target.session.1 .1 != NO_PAK;
         self.replace_live(displaced, target.session, self.pak_on);
-        if has_pak && !self.pak_on {
-            self.parked[usize::from(!undo)].push(target);
-            self.owed.insert(target.session.1);
-        }
         Some(target.session)
     }
 
     /// An Undo that stops after the restore: the cartridge file follows the
     /// restored session, the Pak file does not, and the entry stays.
     fn stopped_undo(&mut self, displaced: Session) -> bool {
-        let Some(target) = self.undo.last().copied() else {
+        let fitting = self.undo.iter().rev().find(|held| self.fits(held.session));
+        let Some(target) = fitting.copied() else {
             return false;
         };
         let safety = self.entry(displaced);
@@ -207,16 +214,6 @@ impl Reader {
     }
 }
 
-/// The live session is `target`. A Pak that is mounted stays mounted when
-/// `target` was captured without one.
-fn assert_restored(target: Session, at: &str) {
-    if target.1 .1 == NO_PAK {
-        assert_eq!(live().1 .0, target.1 .0, "{at}");
-    } else {
-        assert_eq!(live().0, target.0, "{at}");
-    }
-}
-
 fn assert_buttons(states: &SaveStates, model: &Model, at: &str) {
     let snap = states.board().snapshot();
     let depths = (model.undo.len(), model.redo.len());
@@ -226,14 +223,21 @@ fn assert_buttons(states: &SaveStates, model: &Model, at: &str) {
     assert_eq!(buttons, (depths.0 > 0, depths.1 > 0), "{at}");
 }
 
-/// Press Redo, then Undo, until neither has anything left.
-fn assert_owed_saves_are_reachable(states: &mut SaveStates, model: &Model, at: &str) {
-    let mut reached = BTreeSet::from([live().1]);
-    while states.redo_load(None) {
+/// Press Redo, then Undo, until neither has anything left, with the Controller
+/// Pak on and then off.
+fn assert_owed_saves_are_reachable(rig: &Rig, mut states: SaveStates, model: &Model, at: &str) {
+    let mut reached = BTreeSet::new();
+    for pak_on in [true, false] {
+        if !pak_on {
+            states = restart_without_pak(rig, states);
+        }
         reached.insert(live().1);
-    }
-    while states.undo_load(None) {
-        reached.insert(live().1);
+        while states.redo_load(None) {
+            reached.insert(live().1);
+        }
+        while states.undo_load(None) {
+            reached.insert(live().1);
+        }
     }
     for save in &model.owed {
         let found = reached
@@ -295,11 +299,12 @@ fn assert_model_holds(seeds: std::ops::RangeInclusive<u64>, faults: bool) {
                     }
                     "load" => {
                         let loaded = states.load(StateSlot::ALL[slot], None);
-                        assert_eq!(loaded, model.slots[slot].is_some(), "{at}");
-                        if let Some(target) = model.slots[slot] {
+                        let target = model.slots[slot].filter(|target| model.fits(*target));
+                        assert_eq!(loaded, target.is_some(), "{at}");
+                        if let Some(target) = target {
                             loads_with_redo += usize::from(!model.redo.is_empty());
                             model.load(displaced, target);
-                            assert_restored(target, &at);
+                            assert_eq!(live().0, target.0, "{at}");
                         }
                     }
                     "undo" | "redo" => {
@@ -311,7 +316,7 @@ fn assert_model_holds(seeds: std::ops::RangeInclusive<u64>, faults: bool) {
                         };
                         assert_eq!(done, target.is_some(), "{at}");
                         if let Some(target) = target {
-                            assert_restored(target, &at);
+                            assert_eq!(live().0, target.0, "{at}");
                         }
                     }
                     "slot save" => {
@@ -350,7 +355,7 @@ fn assert_model_holds(seeds: std::ops::RangeInclusive<u64>, faults: bool) {
             states = rig.restart(states);
             model.restart(true);
             model.accept_offered(reader.offered(&rig, &states), &at);
-            assert_owed_saves_are_reachable(&mut states, &model, &at);
+            assert_owed_saves_are_reachable(&rig, states, &model, &at);
         }
         assert!(loads_with_redo > 0, "no Load ran with undone states");
         assert!(

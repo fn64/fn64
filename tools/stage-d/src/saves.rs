@@ -119,6 +119,7 @@ mod tests {
     #[test]
     fn an_unused_controller_pak_is_no_save_and_a_written_block_is() {
         let dir = scratch("pak");
+        fs::create_dir_all(&dir).unwrap();
         let (file, mut pak) = ControllerPakFile::open(&dir, SHA).unwrap();
         assert!(!pak_written(file.path()).unwrap(), "no image yet");
         pak.persist(|image| write_atomic(file.path(), image)).unwrap();

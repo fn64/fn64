@@ -313,19 +313,40 @@ const CONTROLLER_PAK_SETTING: SettingDecl = SettingDecl {
     default: SettingDefault::Bool(false),
 };
 
+/// The same setting for a game that starts with the pak unless told not to.
+const CONTROLLER_PAK_DEFAULT_ON_SETTING: SettingDecl = SettingDecl {
+    default: SettingDefault::Bool(true),
+    ..CONTROLLER_PAK_SETTING
+};
+
 const STANDARD_TITLE_SETTINGS: &[SettingDecl] = &[CONTROLLER_PAK_SETTING];
+const STANDARD_TITLE_SETTINGS_WITH_PAK: &[SettingDecl] = &[CONTROLLER_PAK_DEFAULT_ON_SETTING];
 const WIDESCREEN_TITLE_SETTINGS: &[SettingDecl] =
     &[WIDESCREEN_CAMERA_SETTINGS[0], CONTROLLER_PAK_SETTING];
+const WIDESCREEN_TITLE_SETTINGS_WITH_PAK: &[SettingDecl] =
+    &[WIDESCREEN_CAMERA_SETTINGS[0], CONTROLLER_PAK_DEFAULT_ON_SETTING];
 
 /// Standalone single-title plugin backed by the build-time compiled
 /// [`TitleManifest`].
 pub struct LinkedTitlePlugin {
     manifest: &'static TitleManifest,
+    controller_pak_by_default: bool,
 }
 
 impl LinkedTitlePlugin {
     pub const fn new(manifest: &'static TitleManifest) -> Self {
-        Self { manifest }
+        Self {
+            manifest,
+            controller_pak_by_default: false,
+        }
+    }
+
+    /// Start with the Controller Pak unless the player saved another choice.
+    pub const fn with_controller_pak_by_default(self) -> Self {
+        Self {
+            controller_pak_by_default: true,
+            ..self
+        }
     }
 
     /// Return the linked build's plugin, or `None` in a content-free build.
@@ -340,10 +361,12 @@ impl TitlePlugin for LinkedTitlePlugin {
     }
 
     fn settings(&self) -> &'static [SettingDecl] {
-        if self.manifest.video_profile_id.is_some() {
-            WIDESCREEN_TITLE_SETTINGS
-        } else {
-            STANDARD_TITLE_SETTINGS
+        let widescreen = self.manifest.video_profile_id.is_some();
+        match (widescreen, self.controller_pak_by_default) {
+            (true, false) => WIDESCREEN_TITLE_SETTINGS,
+            (true, true) => WIDESCREEN_TITLE_SETTINGS_WITH_PAK,
+            (false, false) => STANDARD_TITLE_SETTINGS,
+            (false, true) => STANDARD_TITLE_SETTINGS_WITH_PAK,
         }
     }
 
@@ -842,6 +865,26 @@ mod tests {
         );
         assert!(default.restart_pending());
         assert_eq!(default.simulation_digest(), boot_digest);
+    }
+
+    #[test]
+    fn a_saved_choice_replaces_the_default_controller_pak() {
+        for manifest in [&TEST_MANIFEST_PLAIN, &TEST_MANIFEST_WITH_WIDE] {
+            let effective = |saved: Option<bool>| {
+                let raw = saved
+                    .map(|on| BTreeMap::from([("controller-pak".to_owned(), toml::Value::from(on))]));
+                let state = TitleSettingsState::new(
+                    Box::new(LinkedTitlePlugin::new(manifest).with_controller_pak_by_default()),
+                    raw.as_ref(),
+                    SHA_TEST.to_owned(),
+                );
+                assert!(!state.restart_pending());
+                state.effective("controller-pak")
+            };
+            assert_eq!(effective(None), Some(SettingValue::Bool(true)));
+            assert_eq!(effective(Some(false)), Some(SettingValue::Bool(false)));
+            assert_eq!(effective(Some(true)), Some(SettingValue::Bool(true)));
+        }
     }
 
     const SHA_TEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

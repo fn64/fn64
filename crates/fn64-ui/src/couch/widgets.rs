@@ -174,8 +174,8 @@ pub(super) fn drop_zone(ui: &Ui, rect: Rect, hovering: bool) {
     );
 }
 
-/// A pill near the top of `area`, the visible game.
-pub(super) fn draw_toast(ui: &Ui, area: Rect, toast: &Toast<'_>) {
+/// A pill near the top of `area`, the visible game. Returns where it is.
+pub(super) fn draw_toast(ui: &Ui, area: Rect, toast: &Toast<'_>) -> Rect {
     let color = if toast.failed { ALERT } else { TEXT };
     let galley = ui.painter().layout(
         toast.text.to_owned(),
@@ -196,6 +196,7 @@ pub(super) fn draw_toast(ui: &Ui, area: Rect, toast: &Toast<'_>) {
     );
     let text = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), pill);
     ui.painter().galley(text.min, galley, color);
+    pill
 }
 
 pub(super) fn child_at(ui: &mut Ui, rect: Rect) -> Ui {

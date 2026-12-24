@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT_PATH = Path(__file__).with_name("package-desktop-app.py")
 SPEC = importlib.util.spec_from_file_location("package_desktop_app", SCRIPT_PATH)
@@ -183,6 +184,31 @@ class PackageDesktopAppTests(unittest.TestCase):
             MOD.validate_build_info_payload(
                 '{"version":"0.0.0","engine_revision":null,"linked_title":null,"features":[]}'
             )
+
+    def test_bundle_holds_the_ares_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "fn64"
+            binary.write_bytes(b"synthetic")
+            args = MOD.parse_args(["--binary", str(binary), "--output-dir", str(root / "out")])
+
+            def write_dmg(_bundle: Path, dmg: Path, _work: Path) -> None:
+                dmg.write_bytes(b"synthetic")
+
+            with (
+                patch.object(MOD, "verify_arm64_binary"),
+                patch.object(MOD.subprocess, "check_output", return_value="{}"),
+                patch.object(MOD, "validate_build_info_payload"),
+                patch.object(MOD, "render_app_icon_png"),
+                patch.object(MOD, "make_icns"),
+                patch.object(MOD, "sign_bundle_adhoc"),
+                patch.object(MOD, "create_dmg", side_effect=write_dmg),
+            ):
+                app, _ = MOD.package_desktop_app(args)
+            notice = (app / "Contents/Resources/LICENSE-ares").read_text(encoding="utf-8")
+            self.assertIn("Copyright (c) 2004-2025 ares team", notice)
+            audit = [sys.executable, str(SCRIPT_PATH.with_name("clean-ip-bundle-audit.py"))]
+            subprocess.run([*audit, "--content-free", "--bundle", str(app)], check=True, capture_output=True)
 
     def test_refuses_output_dir_with_per_game_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

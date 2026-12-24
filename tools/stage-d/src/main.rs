@@ -736,6 +736,7 @@ fn main() {
     }
     let pak_file = args.controller_pak.then(|| {
         let dir = args.save_dir.as_ref().expect("checked in parse_args");
+        std::fs::create_dir_all(dir).expect("create --save-dir");
         let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
             .unwrap_or_else(|e| panic!("--controller-pak: {e}"));
         let existed = file.path().exists();
