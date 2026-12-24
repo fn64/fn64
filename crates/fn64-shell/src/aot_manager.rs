@@ -1610,6 +1610,14 @@ impl AotManager {
         self.shared.state().phases.get(rom).cloned()
     }
 
+    /// Whether this manager is building any game. `notify` runs after each
+    /// change of the answer.
+    pub fn is_building(&self) -> bool {
+        let state = self.shared.state();
+        let mut phases = state.phases.values();
+        phases.any(|phase| matches!(phase, Phase::Discovering | Phase::Compiling))
+    }
+
     /// Kill running builds and return the player's unfinished requests.
     pub fn shutdown(&self) -> Vec<PathBuf> {
         let mut state = self.shared.state();
@@ -1642,7 +1650,7 @@ impl Drop for AotManager {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
     use std::os::unix::process::CommandExt as _;
@@ -1651,7 +1659,7 @@ mod tests {
 
     const REVISION: &str = "0123abcd";
 
-    struct Bench {
+    pub(crate) struct Bench {
         dir: tempfile::TempDir,
         _forks: std::sync::RwLockReadGuard<'static, ()>,
     }
@@ -1660,7 +1668,7 @@ mod tests {
         /// An engine whose builder is `script`; `$ROM` is its input, `$SHA` that
         /// file's digest, `$OUT` the requested output, and `$AS_PROFILE` and
         /// `$AS_OVERLAYS` how to build it.
-        fn new(script: &str) -> Self {
+        pub(crate) fn new(script: &str) -> Self {
             let bench = Self {
                 dir: tempfile::tempdir().unwrap(),
                 _forks: crate::hold_test_forks(),
@@ -1703,6 +1711,16 @@ mod tests {
             manager_in(self.dir.path(), REVISION, beside_game, Play::Solo)
         }
 
+        /// The same, building beside that game.
+        pub(crate) fn sharing_with_a_game(
+            &self,
+            notify: impl Fn() + Send + Sync + 'static,
+        ) -> AotManager {
+            let cache = self.cache(REVISION);
+            let beside = BesideGame::Background;
+            manager_with(self.dir.path(), cache, beside, Play::Solo, notify)
+        }
+
         fn profile(&self) -> ProfileState {
             profile_in(self.dir.path())
         }
@@ -1718,11 +1736,11 @@ mod tests {
             started.lines().map(str::to_owned).collect()
         }
 
-        fn touch(&self, name: &str) {
+        pub(crate) fn touch(&self, name: &str) {
             std::fs::write(self.dir.path().join(name), "").unwrap();
         }
 
-        fn rom(&self, name: &str, fill: u8) -> PathBuf {
+        pub(crate) fn rom(&self, name: &str, fill: u8) -> PathBuf {
             let mut image = vec![fill; 0x2000];
             image[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
             let path = self.dir.path().join(name);
@@ -1806,7 +1824,7 @@ mod tests {
         })
     }
 
-    fn until(what: &str, mut done: impl FnMut() -> bool) {
+    pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(Instant::now() < deadline, "timed out: {what}");
@@ -1818,7 +1836,7 @@ mod tests {
     const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
     /// Reports what this engine should, except what the script has set.
-    const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"overlays\":{\"compiled\":3}}""#;
+    pub(crate) const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"overlays\":{\"compiled\":3}}""#;
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {

@@ -119,6 +119,14 @@ impl NativeBuild {
         );
         !settled && !self.running && !self.in_match && self.builds.automatic() == Some(true)
     }
+
+    /// Whether this process is building any game, if that may have changed
+    /// since the last call.
+    fn take_building(&self) -> Option<bool> {
+        self.changed
+            .swap(false, std::sync::atomic::Ordering::Acquire)
+            .then(|| self.builds.is_building())
+    }
 }
 
 impl WindowApp {
@@ -1447,17 +1455,8 @@ impl WindowApp {
             self.thermal_sample = Some(Instant::now());
         }
         #[cfg(not(fn64_game_linked))]
-        if let Some(native) = &self.native {
-            use crate::aot_manager::Phase;
-            if native
-                .changed
-                .swap(false, std::sync::atomic::Ordering::Acquire)
-            {
-                crate::perf::set_build_running(matches!(
-                    native.builds.phase(&native.rom),
-                    Some(Phase::Discovering | Phase::Compiling)
-                ));
-            }
+        if let Some(building) = self.native.as_ref().and_then(NativeBuild::take_building) {
+            crate::perf::set_build_running(building);
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -1638,5 +1637,88 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         // panic, if any, is kept for `finish`: unwinding from here would cross
         // AppKit frames.
         self.join_session();
+    }
+}
+
+#[cfg(all(test, unix, not(fn64_game_linked)))]
+mod tests {
+    use super::NativeBuild;
+    use crate::aot_manager::tests::{until, Bench, BUILT};
+    use crate::aot_manager::{Phase, Shelved};
+    use crate::aot_policy::{Play, Source};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_build_of_another_game_is_a_running_build_until_it_ends() {
+        for end in [
+            "ready",
+            "failure",
+            "stop",
+            "peer's stop",
+            "switch",
+            "peer's switch",
+            "match",
+        ] {
+            let bench = Bench::new(&format!(
+                "echo '{{\"schema\":\"fn64.aot-probe.stage.v1\",\"stage\":\"compiling\"}}'\n\
+                 while [ -e $B/hold ] && [ ! -e $B/go ]; do sleep 0.01; done\n\
+                 [ -e $B/fail ] && exit 3\necho native > $OUT\n{BUILT}"
+            ));
+            let [played, other] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+            let changed = Arc::new(AtomicBool::new(true));
+            let notify = changed.clone();
+            let native = NativeBuild {
+                builds: bench.sharing_with_a_game(move || notify.store(true, Ordering::Release)),
+                changed,
+                rom: played.clone(),
+                running: false,
+                in_match: false,
+                paths: crate::profile_paths::ProfilePaths::resolve(played.parent()),
+            };
+            let shelve = |roms: &[&std::path::PathBuf]| {
+                let shelved = roms.iter().map(|rom| Shelved {
+                    path: (*rom).clone(),
+                    source: Source::Played,
+                });
+                native.builds.shelve(shelved.collect());
+            };
+            // Keeps the last answer, as the recorder does.
+            let mut building = false;
+            let mut until_building = |wanted: bool| {
+                until(&format!("{end}: building is {wanted}"), || {
+                    building = native.take_building().unwrap_or(building);
+                    building == wanted
+                });
+            };
+            shelve(&[&played]);
+            until("ready", || {
+                native.builds.phase(&played) == Some(Phase::Ready)
+            });
+            until_building(false);
+
+            bench.touch("hold");
+            shelve(&[&played, &other]);
+            until("compiling", || {
+                native.builds.phase(&other) == Some(Phase::Compiling)
+            });
+            assert_eq!(native.builds.phase(&played), Some(Phase::Ready));
+            until_building(true);
+
+            let peer = bench.sharing_with_a_game(|| {});
+            match end {
+                "failure" => {
+                    bench.touch("fail");
+                    bench.touch("go");
+                }
+                "stop" => native.builds.stop(&other),
+                "peer's stop" => peer.stop(&other),
+                "switch" => native.builds.set_automatic(false).unwrap(),
+                "peer's switch" => peer.set_automatic(false).unwrap(),
+                "match" => native.builds.set_play(Play::Match),
+                _ => bench.touch("go"),
+            }
+            until_building(false);
+        }
     }
 }

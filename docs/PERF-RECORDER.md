@@ -137,7 +137,8 @@ thread's scheduled time during pump work, when the OS supplies it.
   until output landmarks establish source progression.
 - `thermal` is the window thread's roughly once-per-second macOS sample
   (nominal, fair, serious, critical or unknown). `build_running` covers
-  discovery or compilation for the session observed at either pump boundary.
+  discovery or compilation of any game by this process, not only the one being
+  played, observed at either pump boundary. Other windows' builds do not show.
   Neither proves causation.
 
 `late_cause` is null at or below budget. A cause must occupy more than half
