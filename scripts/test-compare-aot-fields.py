@@ -22,12 +22,35 @@ class ComparisonTests(unittest.TestCase):
                                                      "present_hash": "a" * 16, "rdram": "b" * 16}
             for i in (1, 2)
         ]
-        self.record = dict(rc=0, schema="fn64.k10-probe.run.v1", path="aot", profile="gate", timed_out=False,
+        self.stamp = dict(protocol=4, timing_revision="block", policy_digest="e"*64, raw_file_key="1"*12)
+        self.record = dict(timing_stamp=self.stamp, paired_policy="e"*64, input_provenance="built-in",
+                           rc=0, schema="fn64.k10-probe.run.v1", path="aot", profile="gate", timed_out=False,
                            first_nonuniform_field=1, blank=True,
                            file_sha256="1" * 64, outcome="completed", unsupported_presents=0,
                            requested={"fields": 2}, pumps=2, vi_fields=2, vi_irqs=2, generated_instructions=10,
                            fields_per_second=25.0, fn64_sha="e" * 40, dirty="true", rom_sha256="f" * 64,
                            observed_vi=2, pump_elapsed_secs=0.08, frame_hashes=["a" * 16] * 2)
+
+    def test_timing_stamp_is_required_and_all_fields_must_match(self):
+        old = self.record.copy()
+        del old["timing_stamp"]
+        self.assertFalse(fields.same_inputs(old, old))
+        self.assertFalse(fields.complete(old, self.rows, "aot", 2))
+        for change in (dict(protocol=5), dict(timing_revision="issue"), dict(policy_digest="a"*64),
+                       dict(raw_file_key="f"*12)):
+            self.assertFalse(fields.same_inputs(self.record, self.record | {"timing_stamp":self.stamp | change}))
+        diagnostic = self.record | {"input_provenance":"unstamped diagnostic input"}
+        self.assertFalse(fields.complete(diagnostic, self.rows, "aot", 2))
+
+    def test_trace_header_must_match_even_when_both_arms_finish(self):
+        with tempfile.TemporaryDirectory() as folder:
+            trace = Path(folder) / "trace"
+            for header in ("", json.dumps({k: self.record[k] for k in fields.HEADER})):
+                trace.write_text(header)
+                other = self.record | {"timing_stamp":self.stamp | {"protocol": 5}}
+                list(fields.trace_rows(trace, record=other))
+                self.assertIn("trace_error", other)
+        self.assertFalse(fields.same_inputs(self.record, self.record | {"path":"dynamic", "paired_policy":"d"*64}))
 
     def test_requires_generated_execution_and_every_vi(self):
         self.assertTrue(fields.complete(self.record, self.rows, "aot", 2))
@@ -121,6 +144,7 @@ class ComparisonTests(unittest.TestCase):
                 if traced:
                     trace = Path(command[command.index("--field-trace") + 1])
                     with trace.open("w") as stream:
+                        print(json.dumps({k: record[k] for k in fields.HEADER}), file=stream)
                         for row in self.rows:
                             full = row | {"present_hash": frame * 16, "rdram": "b" * 16}
                             if stalled_control and mode == "dynamic":

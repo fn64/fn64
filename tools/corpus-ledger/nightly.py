@@ -1632,7 +1632,7 @@ def cohort_section() -> list[str]:
         doc = json.loads(path.read_text())
         if doc.get("status") != "approved":
             continue
-        out += [f"{doc['name']}: ? is unmeasured; audio_correct is a proxy that can only fail; saves_persist "
+        out += [f"{doc['name']}: ? is unmeasured or not scored; p95 can be diagnostic only; audio_correct is a proxy that can only fail; saves_persist "
                 "reloads the play run's save files.", "",
                 "| ROM | measured at | " + " | ".join(COHORT_CHECKS) + " | p95 ms/VI | status |",
                 "|---|---|" + "---|" * len(COHORT_CHECKS) + "---|---|"]

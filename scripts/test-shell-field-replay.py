@@ -40,16 +40,28 @@ def check(binary: Path, root: Path, env: dict[str, str]) -> None:
     pads = root / "pads.json"
     pads.write_bytes(b"[[0,0,0],[32768,20,-10],[0,0,0]]")
     output = root / "record.json"
-    subprocess.run([
+    command = [
         ROOT / "scripts/pipeline-slot.sh", "--pool", "run", "--", binary,
         "--rom", root / "image.z64", "--boot-context", root / "boot.json",
         "--profile-dir", root / "profile", "--render", "wgpu",
         "--field-replay", pads, "--field-record", output,
-    ], cwd=ROOT, env=env, check=True)
+    ]
+    original = pads.read_bytes()
+    pads.write_text(json.dumps({"pads": json.loads(original), "timing_stamp": {
+        "protocol": 0, "timing_revision": "stale", "policy_digest": "0" * 64, "raw_file_key": "0" * 12,
+    }}))
+    bad = subprocess.run(command, cwd=ROOT, env=env, stderr=subprocess.PIPE)
+    if bad.returncode == 0 or b"timing stamp mismatch" not in bad.stderr or output.exists():
+        raise RuntimeError("refused script must leave no output and allow a retry")
+    pads.write_bytes(original)
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
     record = json.loads(output.read_bytes())
     # VI is armed with no active window. Wgpu publishes a ready, zero-size
     # field. K10 retains its initial zero hash until the first pixel change.
     if (record["schema"] != "fn64.shell-field-replay.v1"
+            or record["input_provenance"] != "unstamped diagnostic input"
+            or record["timing_stamp"]["raw_file_key"] != record["file_sha256"][:12]
+            or record["timing_stamp"]["timing_revision"] != "block"
             or record["rom_sha256"] != hashlib.sha256((root / "image.z64").read_bytes()).hexdigest()
             or record["field_replay_sha256"] != hashlib.sha256(pads.read_bytes()).hexdigest()
             or record["vi_fields"] != 3 or record["unsupported_presents"] != 0

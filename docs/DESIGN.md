@@ -2713,6 +2713,31 @@ the block back through admission before any work is charged. This keeps
 load-use stalls, Count offsets and budget cuts independent of cache history
 across aliases, eviction, save load and undo.
 
+The CPU timing revision in `fn64-runtime` selects the clock contract.
+Play still uses `block`. Its native program, shard and driver hashes keep
+their original inputs. App receipts without a timing field imply `block`
+only. The `issue` revision reserves separate keys. No save layout changes.
+
+Headless field recordings use `{"timing_stamp": {...}, "pads": [...]}`.
+The live reader checks all four stamp fields before installing input. They
+are the simulation protocol, timing revision, simulation policy digest and
+`raw_file_key` (first 12 lowercase hex digits of the raw file SHA-256).
+The normalized ROM digest stays separate. A protocol rise requires a new
+recording. Headless policy binds the common boot in `fn64-session`, save
+device and initial save digest, pak, kernel, entry diagnostics, timing and
+native artifact when present. K10 and the linked shell stamp their records.
+K10 writes the same identity on the first line of each field trace. A live
+dynamic/native experiment compares the common policy before adding the
+native artifact. Repeating one arm also checks its full policy.
+
+Bare pad arrays remain diagnostic stimuli for nightly parity and performance.
+Their records say `unstamped diagnostic input`. They cannot establish game
+acceptance. The cohort keeps p95 and the diagnostic VI rate separately so
+the ledger and reel leave full speed unknown. A replay crash still enters
+the impact queue as a watch signature. Older records remain readable
+for diagnosis and retain historical scores. They cannot match a current
+stamp by omission.
+
 With `--field-trace`, the K10 run record's `dynamic_readmissions` array
 counts rejected same-physical-entry L1 candidates by their previous end
 reason per pump. Cold entries and slot collisions are excluded. These

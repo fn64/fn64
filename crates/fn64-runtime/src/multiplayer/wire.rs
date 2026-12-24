@@ -7,6 +7,12 @@ use super::{
 use crate::{ContInput, TvType};
 use std::num::NonZeroU16;
 
+/// Bump whenever a change to fn64 moves guest-visible state or timing for the
+/// same ROM, settings and inputs. Builds no longer compare executable bytes,
+/// so this is the only handshake signal that two engines simulate differently;
+/// a missed bump surfaces later as a digest desync.
+pub const SIMULATION_PROTOCOL_VERSION: u16 = 4;
+
 pub const NETPLAY_WIRE_MAGIC: [u8; 8] = *b"FN64NP01";
 pub const NETPLAY_PROTOCOL_VERSION: u16 = 1;
 /// Size of the largest v1 datagram (a handshake offer or accept).

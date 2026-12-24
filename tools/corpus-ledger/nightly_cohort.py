@@ -12,9 +12,8 @@ Each ROM of an approved cohort (fn64.corpus-cohort.v1 files in the cohort dir) g
   the control holds the title and attract loop, the menu phase the menus;
 - the driven run's input replayed for SPEED_FIELDS fields on the perf-aot build (the night's AOT
   K10 at the perf job's preset and run environment; the release dynamic K10 when Stage A refuses
-  the ROM): full_speed passes when the p95 of ms/VI (emulation-thread CPU per field) over the fields
-  after the menu phase is under one VI period of the ROM header's region (1000/60 ms NTSC,
-  20 ms PAL; another country code leaves it unmeasured);
+  the ROM). Bare pad arrays provide only diagnostic CPU measurements. Scoring full_speed
+  requires a stamped script;
 - saves_persist from the play run's save files (`--save-dir`): when the private save-chip table
   (SAVE_CHIPS, sha-keyed, from what each guest was seen to access) names a cartridge device other
   than the one the boot's neutral profile chose, it fails as SAVE_UNDETECTED, since nothing saved
@@ -439,17 +438,21 @@ class CohortJob:
         elif not flags:
             put("full_speed", None, None, "unmeasured: the play run presented no field")
         else:
-            ok, speed_p95, speed_pct, text, speed_sig = self.speed(entry, rom, play, hz, tools, src)
-            put("full_speed", ok, speed_sig, text)
-            if near_miss(ok, speed_p95, hz):
-                watch["full_speed"] = impact.SLOW
+            # speed() synthesizes a bare array from holds. Keep even a failed
+            # replay diagnostic. Both impact and the reel infer a score from
+            # vi_rate_pct when the explicit check is null.
+            _, speed_p95, speed_pct, text, signature_id = self.speed(entry, rom, play, hz, tools, src)
+            if signature_id and signature_id != impact.SLOW:
+                watch["full_speed"] = signature_id
+            put("full_speed", None, None, f"not scored: unstamped input. {text}")
         reload = self.capture(stage_d, policy, rom, rdir / "reload", RELOAD_S, False, src, saves) \
             if needs_reload(play, chip) else None
         put("saves_persist", *saves_check(play, chip, reload))
         basis["saves_persist"] = "save-reload"
         return {"sha256": entry["sha256"], "fn64_sha": self.night.sha, "night": self.night.dir.name,
                 "measured_at": utc_now(), "region": code, "checks": checks, "evidence": evidence,
-                "check_signatures": sigs, "watch_signatures": watch, "check_basis": basis, "vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
+                "check_signatures": sigs, "watch_signatures": watch, "check_basis": basis, "vi_rate_pct": None,
+                "diagnostic_vi_rate_pct": speed_pct, "ms_per_vi_p95": speed_p95,
                 "policy_sha256": play.get("policy_sha256")}
 
     def roms(self) -> list[dict]:
@@ -480,6 +483,8 @@ class CohortJob:
                     continue
                 c.update({k: row[k] for k in ("checks", "evidence", "check_signatures", "watch_signatures", "check_basis", "vi_rate_pct",
                                               "ms_per_vi_p95")})
+                if "diagnostic_vi_rate_pct" in row:
+                    c["diagnostic_vi_rate_pct"] = row["diagnostic_vi_rate_pct"]
                 c["measured"] = {k: row[k] for k in ("fn64_sha", "night", "measured_at")}
                 n += 1
             doc["generated_at"], doc["fn64_sha"] = utc_now(), self.night.sha

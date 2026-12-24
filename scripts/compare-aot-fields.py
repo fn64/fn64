@@ -25,9 +25,19 @@ def cpu_keys(args: argparse.Namespace) -> tuple[str, ...]:
     return CPU_KEYS if getattr(args, "cpu_trace", False) else ()
 
 
-def trace_rows(path: Path, keys: tuple[str, ...] = TRACE_KEYS) -> Iterator[dict[str, str]]:
+HEADER = ("timing_stamp", "input_provenance", "file_sha256", "rom_sha256")
+
+
+def trace_rows(path: Path, keys: tuple[str, ...] = TRACE_KEYS, record: dict | None = None) -> Iterator[dict[str, str]]:
     # K10 writes each row immediately. Retain the prefix if the process dies mid-row.
     with path.open("rb") as stream:
+        # Keep old and partial traces readable for diagnosis only.
+        if stream.peek(1).startswith(b"{"):
+            header = json.loads(stream.readline())
+            if record is not None and header != {k: record.get(k) for k in HEADER}:
+                record["trace_error"] = "trace header does not match run record"
+        elif record is not None:
+            record["trace_error"] = "unstamped trace"
         for index, line in enumerate(stream, 1):
             parts = line.decode("ascii").split()
             row = dict(part.split("=", 1) for part in parts)
@@ -98,7 +108,7 @@ def run_probe(args: argparse.Namespace, mode: str, *, traced: bool) -> tuple[dic
     rows = []
     if traced:
         try:
-            rows.extend(trace_rows(trace, TRACE_KEYS + cpu_keys(args)))
+            rows.extend(trace_rows(trace, TRACE_KEYS + cpu_keys(args), data))
         except (OSError, ValueError):
             data["trace_error"] = f"missing or malformed trace at pump {len(rows) + 1}"
     # Ledger aliases. A uniform final frame can follow a non-uniform delivery.
@@ -116,6 +126,20 @@ def run_probe(args: argparse.Namespace, mode: str, *, traced: bool) -> tuple[dic
     return data, rows
 
 
+def current(record: dict) -> bool:
+    stamp = record.get("timing_stamp")
+    return (
+        isinstance(stamp, dict)
+        and set(stamp) == {"protocol", "timing_revision", "policy_digest", "raw_file_key"}
+        and type(stamp["protocol"]) is int and stamp["protocol"] == 4 and stamp["timing_revision"] == "block"
+        and isinstance(record.get("file_sha256"), str)
+        and stamp["raw_file_key"] == record["file_sha256"][:12]
+        and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                for v in (stamp["policy_digest"], record.get("paired_policy")))
+        and record.get("input_provenance") == "built-in"
+    )
+
+
 def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> bool:
     requested = record.get("requested")
     charged = record.get("generated_instructions")
@@ -127,7 +151,7 @@ def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> b
     # Trace rows count all interrupts since boot. The timer starts at the first pump.
     total_vi = record.get("vi_irqs")
     return (
-        record.get("rc") == 0 and record.get("schema") == "fn64.k10-probe.run.v1"
+        current(record) and record.get("rc") == 0 and record.get("schema") == "fn64.k10-probe.run.v1"
         and record.get("path") == mode and record.get("timed_out") is False
         and record.get("outcome") == "completed" and record.get("unsupported_presents") == 0
         and all(isinstance(record.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", record[k])
@@ -153,8 +177,14 @@ def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> b
 
 
 def same_inputs(left: dict, right: dict) -> bool:
+    if not current(left) or not current(right):
+        return False
+    # Only this live pair deliberately changes lane. A repeated arm must
+    # also match the native artifact included in its full policy digest.
+    if left.get("path") == right.get("path") and left["timing_stamp"] != right["timing_stamp"]:
+        return False
     return all(left.get(key) is not None and left[key] == right.get(key)
-               for key in ("rom_sha256", "file_sha256", "fn64_sha", "dirty", "requested"))
+               for key in ("rom_sha256", "file_sha256", "fn64_sha", "dirty", "requested", "paired_policy"))
 
 
 def cpu_comparable(record: dict) -> bool:
@@ -180,6 +210,7 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
             for row, frame in zip(rows, record["frame_hashes"], strict=True):
                 row["delivered_hash"] = frame
     summary = {
+        "timing_stamps": {mode: run.get("timing_stamp") for mode, run in (("dynamic", dynamic), ("aot", aot))},
         "complete": completed, "same_inputs": comparable,
         "fn64_sha": aot.get("fn64_sha"), "profile": aot.get("profile"),
         "first_vi_or_frame_difference": first_difference(
@@ -203,7 +234,7 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
         rates = {}
         for mode in reversed(MODES):
             record, _ = run_probe(args, mode, traced=False)
-            valid = (complete(record, None, mode, args.fields) and same_inputs(dynamic, record)
+            valid = (complete(record, None, mode, args.fields) and same_inputs(aot if mode == "aot" else dynamic, record)
                      and (mode != "aot" or record.get("profile") == aot["profile"]))
             rates[mode] = record["fields_per_second"] if valid else None
         summary["untraced_fields_per_second"] = rates

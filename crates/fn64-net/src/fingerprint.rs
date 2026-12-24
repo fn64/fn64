@@ -7,11 +7,7 @@ use fn64_runtime::multiplayer::wire::{
 use fn64_runtime::TvType;
 use sha2::{Digest, Sha256};
 
-/// Bump whenever a change to fn64 moves guest-visible state or timing for the
-/// same ROM, settings and inputs. Builds no longer compare executable bytes,
-/// so this is the only handshake signal that two engines simulate differently;
-/// a missed bump surfaces later as a digest desync.
-pub const SIMULATION_PROTOCOL_VERSION: u16 = 4;
+pub use fn64_runtime::multiplayer::wire::SIMULATION_PROTOCOL_VERSION;
 
 const LAYOUT_VERSION: u8 = 2;
 const HEADER_LEN: usize = 4;

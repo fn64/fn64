@@ -4,9 +4,6 @@ use fn64_boot_harness::field_replay::{delivery_hash, pump_to_vi, Deliveries, Fie
 use std::io;
 
 pub(super) fn run(knobs: &Knobs, paths: &FieldReplayPaths) -> io::Result<()> {
-    let script = FieldScript::load(&paths.input)?;
-    let fields = script.fields();
-    let file = std::fs::File::create_new(&paths.output)?;
     let (mut shell, mut abi) = Shell::boot(
         knobs,
         true,
@@ -14,15 +11,29 @@ pub(super) fn run(knobs: &Knobs, paths: &FieldReplayPaths) -> io::Result<()> {
         ControllerPortMask::default(),
         RumbleLatch::default(),
     );
-    let result = measure(&mut shell, script, fields);
+    let (_, expected) = shell
+        .replay_identity
+        .as_ref()
+        .expect("field replay identity");
+    let result = FieldScript::load(&paths.input, expected).and_then(|script| {
+        let file = std::fs::File::create_new(&paths.output)?;
+        Ok((file, measure(&mut shell, script)?))
+    });
     prepare_clean_exit(&mut shell, "field-replay", &mut abi);
-    serde_json::to_writer(file, &result?).map_err(io::Error::other)
+    let (file, record) = result?;
+    serde_json::to_writer(file, &record).map_err(io::Error::other)
 }
 
-fn measure(shell: &mut Shell, script: FieldScript, fields: u64) -> io::Result<serde_json::Value> {
+fn measure(shell: &mut Shell, script: FieldScript) -> io::Result<serde_json::Value> {
     if shell.active_renderer != "wgpu" {
         return Err(io::Error::other("field replay needs wgpu post-VI delivery"));
     }
+    let fields = script.fields();
+    let input_provenance = script.provenance();
+    let (file_sha256, timing_stamp) = shell
+        .replay_identity
+        .as_ref()
+        .expect("field replay identity");
     let mut replay = script.install();
     let mut deliveries = Deliveries::default();
     let mut hashes = Vec::new();
@@ -37,6 +48,9 @@ fn measure(shell: &mut Shell, script: FieldScript, fields: u64) -> io::Result<se
     let (gfx, audio) = fn64_abi::task_counts();
     Ok(serde_json::json!({
         "schema":"fn64.shell-field-replay.v1",
+        "file_sha256":file_sha256,
+        "timing_stamp":timing_stamp,
+        "input_provenance":input_provenance,
         "rom_sha256":shell.identity.id(),
         "field_replay_sha256":replay.input_sha256(),
         "field_cpu_ns":replay.cpu_ns(),

@@ -175,7 +175,9 @@ impl Inputs {
     }
 
     pub(super) fn key(&self) -> String {
-        sha256_hex(&serde_json::to_vec(&(SCHEMA, self)).expect("serializable driver inputs"))
+        let mut bytes = serde_json::to_vec(&(SCHEMA, self)).expect("serializable driver inputs");
+        bytes.extend_from_slice(fn64_runtime::TimingRevision::PLAY.cache_suffix());
+        sha256_hex(&bytes)
     }
 }
 

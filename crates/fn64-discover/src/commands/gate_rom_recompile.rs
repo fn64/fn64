@@ -1894,6 +1894,7 @@ impl ShardCacheContext {
 
     fn cache_key(&self, compile_flags: &[&str], shard_source: &str) -> String {
         let mut hasher = Sha256::new();
+        hasher.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
         hasher.update(RLIB_CACHE_KEY_DOMAIN);
         update_len_prefixed(&mut hasher, &self.rustc_vv);
 
@@ -2479,7 +2480,7 @@ mod tests {
     /// One block of `words` MIPS words at `start_va`. The final word is a
     /// `jr $ra`, so a split whose boundary lands just before it must supply
     /// the following word as `delay_lookahead`.
-    fn bank(start_va: u32, words: usize) -> MaterializedPackedBank {
+    pub(super) fn bank(start_va: u32, words: usize) -> MaterializedPackedBank {
         let mut body: Vec<u32> = (0..words).map(|index| 0x2408_0000 | index as u32).collect();
         if words >= 2 {
             body[words - 2] = 0x03e0_0008; // jr $ra

@@ -105,11 +105,18 @@ fn hex_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+// Receipts predating timing stamps were all generated for block timing.
+fn legacy_timing() -> String {
+    "block".to_owned()
+}
+
 /// What a build is a build by. The builder reports it, receipts and failures
 /// record it, and only an equal one counts for this process. Records from
 /// before profile and overlays were kept are another engine's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Identity {
+    #[serde(default = "legacy_timing")]
+    timing_revision: String,
     engine_revision: String,
     #[serde(default)]
     profile: String,
@@ -174,6 +181,7 @@ impl Cache {
 
     fn identity(&self) -> Identity {
         Identity {
+            timing_revision: fn64_boot_harness::field_replay::TIMING_REVISION.to_owned(),
             engine_revision: self.revision.clone(),
             profile: PROFILE.to_owned(),
             overlays: self.overlays.to_owned(),
@@ -1299,6 +1307,11 @@ impl BuildLine {
                 "built" => BuildRecord::Built {
                     rom_sha256: text("rom_sha256"),
                     identity: Identity {
+                        timing_revision: if value.get("timing_revision").is_none() {
+                            legacy_timing()
+                        } else {
+                            text("timing_revision")
+                        },
                         engine_revision: text("fn64_sha"),
                         profile: text("profile"),
                         overlays: text("overlay_policy"),
@@ -1962,6 +1975,12 @@ pub(crate) mod tests {
         let mut receipt: serde_json::Value = serde_json::from_slice(&text).unwrap();
         assert_eq!(receipt["profile"], "play-native");
         assert_eq!(receipt["overlays"], "dynamic", "until #1041 goes on");
+        receipt["timing_revision"] = "issue".into();
+        std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
+        assert_eq!(cache.standing(&sha), Standing::Stale);
+        receipt.as_object_mut().unwrap().remove("timing_revision");
+        std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
+        assert!(cache.lookup(&sha).is_some());
         receipt.as_object_mut().unwrap().remove("overlays");
         std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
         assert_eq!(cache.standing(&sha), Standing::Stale);

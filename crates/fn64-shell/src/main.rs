@@ -932,6 +932,8 @@ mod game {
     /// the calling thread for the headless entrypoints); the window side is
     /// [`window::WindowApp`].
     struct Shell {
+        #[cfg(fn64_game_linked)]
+        replay_identity: Option<(String, fn64_boot_harness::field_replay::TimingStamp)>,
         identity: crate::game_identity::GameIdentity,
         save_chip: fn64_boot_harness::CartridgeSaveChip,
         /// `None` when no slot can belong to this session, as in netplay.
@@ -1285,18 +1287,29 @@ mod game {
                 )
             });
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
-            let ingested = fn64_rom_intake::ingest_rom_file(&rom_path).unwrap_or_else(|e| {
-                if crate::stack::RUNTIME_ROM {
-                    #[cfg(windows)]
-                    crate::windows_startup::rom_rejected();
-                    eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
-                    std::process::exit(1);
-                }
-                panic!(
-                    "fn64-shell: failed to ingest ROM {}: {e}",
-                    rom_path.display()
-                )
-            });
+            #[cfg(fn64_game_linked)]
+            let mut replay_file_sha = None;
+            let ingested = fn64_rom_intake::read_rom_file(&rom_path)
+                .and_then(|raw| {
+                    #[cfg(fn64_game_linked)]
+                    if knobs.field_replay.is_some() {
+                        use sha2::Digest as _;
+                        replay_file_sha = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                    }
+                    fn64_rom_intake::ingest_rom_payload(raw)
+                })
+                .unwrap_or_else(|e| {
+                    if crate::stack::RUNTIME_ROM {
+                        #[cfg(windows)]
+                        crate::windows_startup::rom_rejected();
+                        eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
+                        std::process::exit(1);
+                    }
+                    panic!(
+                        "fn64-shell: failed to ingest ROM {}: {e}",
+                        rom_path.display()
+                    )
+                });
             let rom_bytes = ingested.bytes;
             println!(
                 "[fn64-shell] ROM size: {} bytes (source order: {})",
@@ -1462,7 +1475,7 @@ mod game {
                 .or_else(|| discovered_flash_handle_vram_for_save.map(i64::from))
                 .unwrap_or_default();
             let mut netplay_boot_policy = Vec::new();
-            if knobs.netplay.is_some() {
+            if knobs.netplay.is_some() || knobs.field_replay.is_some() {
                 netplay_boot_policy.extend(
                     knobs
                         .boot
@@ -1641,7 +1654,7 @@ mod game {
                     use sha2::Digest as _;
                     crate::flight_recorder::encode_hex(&sha2::Sha256::digest(&bc_bytes))
                 };
-                if knobs.netplay.is_some() {
+                if knobs.netplay.is_some() || knobs.field_replay.is_some() {
                     use sha2::Digest as _;
                     netplay_boot_policy.extend(sha2::Sha256::digest(&bc_bytes));
                 }
@@ -2120,6 +2133,10 @@ mod game {
                 .then(|| crate::native_program::take_for(identity.id()))
                 .flatten();
             #[cfg(not(fn64_game_linked))]
+            if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
+                netplay_boot_policy.extend(program.artifact.bytes());
+            }
+            #[cfg(not(fn64_game_linked))]
             let runs_native_code = generated.is_some();
             #[cfg(not(fn64_game_linked))]
             println!(
@@ -2158,6 +2175,47 @@ mod game {
             let port_count = manifest
                 .map_or(4, |m| usize::from(m.port_count))
                 .clamp(1, 4);
+            use crate::netplay::ExecutionLane;
+            #[cfg(fn64_game_linked)]
+            let lane = match knobs.recomp {
+                crate::cli::RecompLane::C => ExecutionLane::LinkedC,
+                crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
+            };
+            #[cfg(not(fn64_game_linked))]
+            let lane = if runs_native_code {
+                ExecutionLane::Native
+            } else {
+                ExecutionLane::Dynamic
+            };
+            let simulation_digest = |ports| {
+                let renderer = if active_renderer == "wgpu" {
+                    format!("{active_renderer}:{:?}", knobs.render.wgpu)
+                } else {
+                    active_renderer.to_owned()
+                };
+                let settings = crate::netplay::SimulationSettings {
+                    title_digest: Some(digest),
+                    ports,
+                    controller_pak: enable_controller_pak,
+                    lane,
+                    renderer: &renderer,
+                    boot_policy: &netplay_boot_policy,
+                };
+                settings.digest()
+            };
+            #[cfg(fn64_game_linked)]
+            let replay_identity = replay_file_sha.map(|file| {
+                let ports = fn64_runtime::ControllerPortSet::from_ports([
+                    fn64_runtime::ControllerPort::PORT_1,
+                ]);
+                let stamp = fn64_boot_harness::field_replay::TimingStamp::for_clock(
+                    &file,
+                    *simulation_digest(ports).as_bytes(),
+                    lane.clock(fn64_runtime::TimingRevision::PLAY),
+                )
+                .expect("computed file digest");
+                (file, stamp)
+            });
             let netplay = knobs.netplay.map(|config| {
                 if let Some(excess) = config
                     .ports()
@@ -2171,37 +2229,12 @@ mod game {
                     std::process::exit(2);
                 }
                 let install = || -> Result<NetplaySession, NetplayError> {
-                    use crate::netplay::ExecutionLane;
-                    let renderer = if active_renderer == "wgpu" {
-                        format!("{active_renderer}:{:?}", knobs.render.wgpu)
-                    } else {
-                        active_renderer.to_owned()
-                    };
-                    #[cfg(fn64_game_linked)]
-                    let lane = match knobs.recomp {
-                        crate::cli::RecompLane::C => ExecutionLane::LinkedC,
-                        crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
-                    };
-                    #[cfg(not(fn64_game_linked))]
-                    let lane = if runs_native_code {
-                        ExecutionLane::Native
-                    } else {
-                        ExecutionLane::Dynamic
-                    };
-                    let settings = crate::netplay::SimulationSettings {
-                        title_digest: Some(digest),
-                        ports: config.ports(),
-                        controller_pak: enable_controller_pak,
-                        lane,
-                        renderer: &renderer,
-                        boot_policy: &netplay_boot_policy,
-                    };
                     let handshake = config.handshake(fn64_net::SemanticIdentity {
                         rom_sha256: crate::netplay::parse_hex(identity.id())
                             .expect("validated game identity is a SHA-256"),
                         tv_type,
                         save_type: crate::netplay::save_type_mode(save_chip),
-                        simulation_settings: settings.digest(),
+                        simulation_settings: simulation_digest(config.ports()),
                     });
                     NetplaySession::install(config, handshake)
                 };
@@ -2277,6 +2310,8 @@ mod game {
             };
 
             let shell = BootedShell::new(Shell {
+                #[cfg(fn64_game_linked)]
+                replay_identity,
                 save_chip,
                 controller_replay,
                 netplay,

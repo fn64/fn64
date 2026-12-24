@@ -10,7 +10,7 @@ mod panic_counters;
 pub use boot::GeneratedProgram;
 
 use fn64_boot_harness::field_replay::{
-    delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript,
+    delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript, HeadlessPolicy, TimingStamp,
 };
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
@@ -422,7 +422,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         same_file::Handle::from_path(&rom_path)
             .unwrap_or_else(|err| panic!("open --rom {}: {err}", rom_path.display())),
     )];
-    let script = field_replay_path.as_deref().map(|path| {
+    if let Some(path) = field_replay_path.as_deref() {
         assert!(
             record_path.is_some() && press_a_at.is_none(),
             "--field-replay requires --record and conflicts with --press-a-at"
@@ -431,14 +431,7 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             "--field-replay",
             same_file::Handle::from_path(path).expect("open --field-replay"),
         ));
-        let script = FieldScript::load(path).expect("invalid --field-replay");
-        assert_eq!(
-            script.fields(),
-            target_fields,
-            "--fields must equal replay length"
-        );
-        script
-    });
+    }
     let mut record_file = record_path
         .as_deref()
         .map(|path| claim_output("--record", path, &mut claimed));
@@ -470,6 +463,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         .expect("normalize rom")
         .sha256;
     drop(raw_bytes);
+    let native_artifact = generated
+        .as_ref()
+        .map(|probe| probe.program.artifact.bytes());
     let charged = generated.as_ref().map(|probe| probe.charged);
     let profile = generated.as_ref().map(|probe| probe.profile);
     let execution_path = if generated.is_some() {
@@ -504,6 +500,40 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         !cpu_trace || !booted.host_kernel,
         "--cpu-trace needs GuestKernel: a thread inside a host call publishes no registers"
     );
+    let mut policy = HeadlessPolicy::dynamic(&save_type);
+    policy.host_kernel = booted.host_kernel;
+    policy.diag_entry_count = diag_entry_count;
+    policy.diag_ipl3_stage2 = diag_ipl3_stage2;
+    // A paired experiment intentionally varies the runner. Only the input
+    // comparison uses this digest. Stored scripts bind the actual artifact.
+    let paired_policy = format!(
+        "{:x}",
+        sha2::digest::Output::<Sha256>::from(policy.digest())
+    );
+    policy.native_artifact = native_artifact;
+    let timing_stamp =
+        TimingStamp::current(&file_sha256_hex, policy.digest()).expect("computed file digest");
+    let script = field_replay_path.as_deref().map(|path| {
+        let script = FieldScript::load(path, &timing_stamp).expect("invalid --field-replay");
+        assert_eq!(
+            script.fields(),
+            target_fields,
+            "--fields must equal replay length"
+        );
+        script
+    });
+    let input_provenance = script.as_ref().map_or("built-in", FieldScript::provenance);
+    if let Some(trace) = field_trace.as_mut() {
+        writeln!(
+            trace,
+            "{}",
+            serde_json::json!({
+                "timing_stamp": timing_stamp, "input_provenance": input_provenance,
+                "rom_sha256": rom_sha256_hex, "file_sha256": file_sha256_hex,
+            })
+        )
+        .expect("--field-trace header");
+    }
     if device_trace {
         fn64_abi::set_device_trace_enabled(true);
     }
@@ -530,16 +560,19 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             write_record(
                 file,
                 &serde_json::json!({
-                    "schema": RECORD_SCHEMA,
-                    "path": execution_path,
-                    "profile": profile,
-                    "fn64_sha": FN64_SHA,
-                    "dirty": FN64_DIRTY,
-                    "rom_sha256": rom_sha256_hex,
-                    "file_sha256": file_sha256_hex,
-                    "requested": requested,
-                    "outcome": RunOutcome::SkippedHostKernel.as_str(),
-                }),
+                        "schema": RECORD_SCHEMA,
+                "timing_stamp": timing_stamp,
+                "paired_policy": paired_policy,
+                "input_provenance": input_provenance,
+                        "path": execution_path,
+                        "profile": profile,
+                        "fn64_sha": FN64_SHA,
+                        "dirty": FN64_DIRTY,
+                        "rom_sha256": rom_sha256_hex,
+                        "file_sha256": file_sha256_hex,
+                        "requested": requested,
+                        "outcome": RunOutcome::SkippedHostKernel.as_str(),
+                    }),
             );
         }
         let _ = fn64_abi::prepare_process_exit();
@@ -942,6 +975,9 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     if let Some(file) = record_file.as_mut() {
         let mut record = serde_json::json!({
             "schema": RECORD_SCHEMA,
+            "timing_stamp": timing_stamp,
+            "paired_policy": paired_policy,
+            "input_provenance": input_provenance,
             "path": execution_path,
             "profile": profile,
             "generated_instructions": generated_instructions,

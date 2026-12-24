@@ -439,6 +439,24 @@ change that moves guest-visible state or timing must bump
 `SIMULATION_PROTOCOL_VERSION`. If the bump is missed, the peers connect and the
 per-poll digest stops them at the first difference.
 
+The shell policy digest v3 uses the clock of the active lane. Linked C
+always uses `linked-c`. Linked Rust, dynamic and native use the CPU timing
+revision. The same rule labels replay stamps. A v2 peer cannot join v3.
+
+Native peers must also agree on the generated program. The shell builder
+hashes the preset name, generated bank dispatchers (including bank IDs,
+guest words, spans and routing), then the ordered shard sources. Each input
+is prefixed by its byte length as a little-endian u64. SHA-256 also covers
+the timing suffix, empty for `block`. Generation uses the planned bank
+geometry before parallel compilation. User, paths, worker count, compiler
+outputs and the later driver entry point stay out of the program digest.
+The handshake checks the normalized ROM separately.
+
+The protocol number shared
+with recording tools lives in `fn64-runtime` and is re-exported by
+`fn64-net`. Adding a compatibility check leaves simulation protocol 4 in
+effect. A change to play timing requires a protocol bump and fresh scripts.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

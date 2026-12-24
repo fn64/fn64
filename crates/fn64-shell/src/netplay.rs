@@ -387,6 +387,17 @@ pub enum ExecutionLane {
 }
 
 impl ExecutionLane {
+    pub fn clock(
+        self,
+        revision: fn64_runtime::TimingRevision,
+    ) -> fn64_boot_harness::field_replay::ReplayClock {
+        use fn64_boot_harness::field_replay::ReplayClock;
+        match self {
+            Self::LinkedC => ReplayClock::LinkedC,
+            Self::LinkedRust | Self::Dynamic | Self::Native => ReplayClock::Rust(revision),
+        }
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::LinkedC => "linked-c",
@@ -411,9 +422,14 @@ pub struct SimulationSettings<'a> {
 
 impl SimulationSettings<'_> {
     pub fn digest(&self) -> SimulationPolicyDigest {
+        self.digest_for(fn64_runtime::TimingRevision::PLAY)
+    }
+
+    fn digest_for(&self, revision: fn64_runtime::TimingRevision) -> SimulationPolicyDigest {
         SimulationPolicyDigest::from_bytes(hash_fields(
-            b"fn64-shell-netplay-policy-v2",
+            b"fn64-shell-netplay-policy-v3",
             &[
+                self.lane.clock(revision).name().as_bytes(),
                 self.title_digest
                     .as_ref()
                     .map_or(&[][..], |digest| &digest[..]),
@@ -1188,6 +1204,36 @@ mod tests {
             .resolve(None),
             Err(SameAddress)
         ));
+    }
+
+    #[test]
+    fn linked_c_policy_is_independent_of_rust_clock_and_build_features() {
+        let settings = SimulationSettings {
+            title_digest: Some([1; 32]),
+            ports: ControllerPortSet::from_ports([ControllerPort::PORT_1]),
+            controller_pak: false,
+            lane: ExecutionLane::LinkedC,
+            renderer: "wgpu",
+            boot_policy: &[],
+        };
+        use fn64_runtime::TimingRevision::{Block, Issue};
+        assert_eq!(settings.digest_for(Block), settings.digest_for(Issue));
+        for lane in [
+            ExecutionLane::Dynamic,
+            ExecutionLane::Native,
+            ExecutionLane::LinkedRust,
+        ] {
+            let other = SimulationSettings { lane, ..settings };
+            assert_ne!(other.digest_for(Block), other.digest_for(Issue));
+        }
+        // One fixed v3 digest across default and --no-default-features builds.
+        assert_eq!(
+            settings.digest().as_bytes(),
+            &[
+                136, 244, 182, 55, 174, 29, 25, 249, 12, 140, 121, 47, 31, 146, 66, 147, 92, 244,
+                48, 143, 14, 126, 60, 81, 72, 62, 141, 252, 168, 25, 145, 56
+            ]
+        );
     }
 
     #[test]

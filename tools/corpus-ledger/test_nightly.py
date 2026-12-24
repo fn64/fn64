@@ -133,7 +133,7 @@ if mode == "all" or (mode == "aot" and os.path.basename(sys.argv[0]) != "replay"
     sys.exit(101)
 # FAKE_IDLE_<rom> set: one frame hash for every field, an idle screen.
 idle = os.environ.get("FAKE_IDLE_" + rom)
-json.dump({"path": "aot", "outcome": "completed", "vi_fields": n,
+json.dump({"path": "aot", "outcome": "completed", "vi_fields": n, "input_provenance":"unstamped diagnostic input",
            "frame_hashes": ["f" if idle else f"f{i}" for i in range(n)],
            "field_cpu_ns": [int(float(os.environ["FAKE_MS_" + rom]) * 1e6)] * n}, open(opt["--record"], "w"))
 """
@@ -157,7 +157,7 @@ rom = os.path.basename(opt["--rom"]).split(".")[0]
 ms = float(os.environ["FAKE_MS_" + rom])
 pads = hashlib.sha256(open(opt["--field-replay"], "rb").read()).hexdigest()
 json.dump({"path": "aot", "fn64_sha": os.environ["FAKE_SHA"], "profile": os.environ["FAKE_PRESET"], "outcome": "completed",
-           "rom_sha256": os.environ["FAKE_ROMSHA_" + rom], "field_replay_sha256": pads, "vi_fields": 600, "vi_irqs": 600,
+           "input_provenance": "unstamped diagnostic input", "rom_sha256": os.environ["FAKE_ROMSHA_" + rom], "field_replay_sha256": pads, "vi_fields": 600, "vi_irqs": 600,
            "gfx_tasks": 9, "audio_tasks": 3, "unique_presents": 40, "frame_hashes": ["f"] * 600,
            "field_cpu_ns": [int(ms * 1e6)] * 600}, open(opt["--record"], "w"))
 """
@@ -980,14 +980,14 @@ class NightlyTests(NightlyCase):
         rows = {r["sha256"]: r for r in map(json.loads, (night.dir / "cohort" / "cohort.jsonl").read_text().splitlines())}
         self.assertEqual(sorted(rows), sorted(ROMS))
         checks = {sha[:1]: tuple(rows[sha]["checks"][k] for k in nightly_cohort.CHECKS) for sha in ROMS}
-        self.assertEqual(checks, {"1": (True, True, True, True, None, True),
-                                  "2": (True, False, False, False, None, False),
-                                  "3": (True, False, False, False, False, None)})
+        self.assertEqual(checks, {"1": (True, True, True, None, None, True),
+                                  "2": (True, False, False, None, None, False),
+                                  "3": (True, False, False, None, False, None)})
         panic = "crates/fn64-abi/src/boom.rs:10 | boom at NxN"
         replay_panic = "crates/fn64-boot-harness/src/field_replay.rs:102 | assertion `left == right` failed: " \
                        "field replay requires one VI per pump"
         self.assertEqual(rows[ROMS[1]]["check_signatures"],
-                         {"in_game": panic, "play_10min": panic, "full_speed": replay_panic,
+                         {"in_game": panic, "play_10min": panic,
                           "saves_persist": nightly_cohort.SAVE_UNDETECTED})
         # Only rom1 wrote a save, so only it gets a reload run.
         self.assertEqual(sorted(p.parent.parent.name for p in (night.dir / "cohort").glob("*/reload/run.json")), [ROMS[0][:12]])
@@ -1006,11 +1006,13 @@ class NightlyTests(NightlyCase):
                       "p95 12.00 ms/VI", refused[3])
         self.assertEqual(rows[ROMS[2]]["check_signatures"],
                          {"in_game": nightly_cohort.TITLE_ONLY, "play_10min": "stage-d:stalled",
-                          "audio_correct": "stage-d:audio_silent", "full_speed": "perf:aot-p95"})
-        # ROM 1 passes at 16 ms, within 5% of 1000/60: watched, not failed.
+                          "audio_correct": "stage-d:audio_silent"})
+        for row in rows.values():
+            self.assertIsNone(row["vi_rate_pct"])
+            self.assertIn("not scored: unstamped input", row["evidence"]["full_speed"])
         self.assertEqual((rows[ROMS[0]]["watch_signatures"], rows[ROMS[2]]["watch_signatures"]),
-                         ({"full_speed": "perf:aot-p95"}, {}))
-        self.assertEqual((rows[ROMS[0]]["vi_rate_pct"], rows[ROMS[2]]["vi_rate_pct"]), (104.2, 83.3))
+                         ({}, {}))
+        self.assertEqual((rows[ROMS[0]]["diagnostic_vi_rate_pct"], rows[ROMS[2]]["diagnostic_vi_rate_pct"]), (104.2, 83.3))
         self.assertEqual((rows[ROMS[0]]["ms_per_vi_p95"], rows[ROMS[2]]["ms_per_vi_p95"]), (16.0, 20.0))
         self.assertEqual(rows[ROMS[0]]["check_basis"],
                          {"audio_correct": "proxy", "in_game": "heuristic", "saves_persist": "save-reload"})
@@ -1023,8 +1025,9 @@ class NightlyTests(NightlyCase):
         impact = json.loads((night.dir / "impact-queue.json").read_text())
         queued = {e["signature"]: e for e in impact["queue"]}
         self.assertEqual(queued[panic]["sources"], ["cohort"])
-        self.assertEqual((queued[replay_panic]["owner"], queued[replay_panic]["rom_sha12"]),
-                         ("Ledger (cohort speed tooling)", [ROMS[1][:12]]))
+        self.assertEqual(rows[ROMS[1]]["watch_signatures"], {"full_speed": replay_panic})
+        self.assertEqual(queued[replay_panic]["by_block"]["watch"], 1)
+        self.assertEqual(queued[replay_panic]["rom_sha12"], [ROMS[1][:12]])
         import ledger
         rules = ledger.owner_rules()
         self.assertEqual(ledger.owner_for("aot-replay:" + replay_panic, rules), "Ledger (cohort speed tooling)")
@@ -1032,16 +1035,13 @@ class NightlyTests(NightlyCase):
         self.assertEqual(queued["stage-d:stalled"]["rom_sha12"], [ROMS[2][:12]])
         undetected = queued[nightly_cohort.SAVE_UNDETECTED]
         self.assertEqual((undetected["owner"], undetected["rom_sha12"]), ("Ledger (save-device measurement)", [ROMS[1][:12]]))
-        slow = queued["perf:aot-p95"]
-        self.assertEqual((slow["owner"], slow["rom_sha12"], slow["by_block"]["late"], slow["by_block"]["watch"]),
-                         ("Lane 11 (mechanical perf)", sorted([ROMS[0][:12], ROMS[2][:12]]), 1, 1))
-        self.assertEqual(slow["weighted_reach"], 1)
+        self.assertNotIn("perf:aot-p95", queued)
         watched = {(c["cohort"], c["rom_sha12"]): (c["watch_signatures"], c["blocking_signatures"]) for c in impact["cohort"]}
-        self.assertEqual(watched["cohort-1", ROMS[0][:12]], (["perf:aot-p95"], []))
+        self.assertEqual(watched["cohort-1", ROMS[0][:12]], ([], []))
         report = (night.dir / "report.md").read_text()
         self.assertIn("## Playable cohort", report)
-        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | pass | ? | pass | 16.00 | clear |", report)
-        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | FAIL | FAIL | ? | 20.00 | BLOCKED `", report)
+        self.assertIn(f"| {ROMS[0][:12]} | {self.sha[:10]} | pass | pass | pass | ? | ? | pass | 16.00 | clear |", report)
+        self.assertIn(f"| {ROMS[2][:12]} | {self.sha[:10]} | pass | FAIL | FAIL | ? | FAIL | ? | 20.00 | BLOCKED `", report)
         self.assertEqual(nightly.cohort_status(["a|b", {"signature": "c"}]), "BLOCKED `a\\|b` +1")
         self.assertNotIn(str(root / "roms"), (night.dir / "cohort" / "cohort.jsonl").read_text())
         for bad in ({"work_dir": "rel"}, {"parallel": 0}):
@@ -1433,7 +1433,7 @@ class NightlyTests(NightlyCase):
             "assert pads[180] == [4096, 3, -2], pads[180]\n"
             "open(os.environ['PARITY_CALLS'], 'a').write(os.path.basename(sys.argv[0]) + ':' + os.path.basename(opt['--rom']) + '\\n')\n"
             "n = int(opt['--fields'])\n"
-            "json.dump({'path': 'aot', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n, 'gfx_tasks': 8,\n"
+            "json.dump({'path': 'aot', 'input_provenance':'unstamped diagnostic input', 'outcome': 'completed', 'vi_fields': n, 'vi_irqs': n, 'gfx_tasks': 8,\n"
             "           'audio_tasks': 2, 'first_nonuniform_field': 4, 'frame_hashes': [f'f{i}' for i in range(n)],\n"
             "           'field_cpu_ns': [12_000_000] * n}, open(opt['--record'], 'w'))\n"
         )

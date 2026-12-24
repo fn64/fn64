@@ -163,13 +163,17 @@ pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIn
 /// `.gz`) using non-blocking regular-file verification and a hard 64 MiB
 /// ceiling.
 pub fn ingest_rom_file(path: &Path) -> Result<NormalizedRomImage, RomIntakeError> {
+    ingest_rom_payload(read_rom_file(path)?)
+}
+
+/// Read bounded file bytes before normalization, for raw file provenance.
+pub fn read_rom_file(path: &Path) -> Result<Vec<u8>, RomIntakeError> {
     let file = archive::open_regular_file_nonblocking(path)?;
     // Raw container cap: a Stored ZIP of a 64 MiB ROM adds at most a few KiB of
     // headers; allow 65 MiB on the outer container while strictly enforcing
     // 64 MiB on the extracted ROM image.
     let container_cap = MAX_ROM_BYTES + 1024 * 1024;
-    let raw = archive::read_file_bounded(file, path, container_cap)?;
-    ingest_rom_payload(raw)
+    archive::read_file_bounded(file, path, container_cap)
 }
 
 /// Ingest an in-memory ROM or archive payload (raw `.z64`/`.v64`/`.n64`,

@@ -1,5 +1,8 @@
 //! Shared field-indexed inputs and post-VI observations for headless diagnostics.
 
+mod stamp;
+pub use stamp::{HeadlessPolicy, ReplayClock, TimingStamp, TIMING_REVISION};
+
 use fn64_runtime::ContInput;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, io, path::Path, rc::Rc, time::Duration};
@@ -8,16 +11,49 @@ use std::{cell::Cell, io, path::Path, rc::Rc, time::Duration};
 pub struct FieldScript {
     pads: Vec<(u16, i8, i8)>,
     sha256: String,
+    provenance: &'static str,
 }
 
 impl FieldScript {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        Self::parse(&std::fs::read(path)?)
+    pub fn load(path: &Path, expected: &TimingStamp) -> io::Result<Self> {
+        Self::decode(&std::fs::read(path)?, expected)
     }
 
+    pub fn provenance(&self) -> &'static str {
+        self.provenance
+    }
+
+    /// Plain diagnostic rows. Scorers using a separate script table must
+    /// verify its stamp before accepting these rows as evidence.
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         let pads: Vec<(u16, i8, i8)> = serde_json::from_slice(bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Self::from_rows(bytes, pads, "unstamped diagnostic input")
+    }
+
+    fn decode(bytes: &[u8], expected: &TimingStamp) -> io::Result<Self> {
+        type Pads = Vec<(u16, i8, i8)>;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Recording {
+            timing_stamp: TimingStamp,
+            pads: Pads,
+        }
+        // The nightly perf and parity tools supply bare arrays as stimuli.
+        // An object with a missing or bad stamp must never take that path.
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+            return Self::parse(bytes);
+        }
+        let recording: Recording = serde_json::from_slice(bytes)?;
+        expected.verify(&recording.timing_stamp)?;
+        Self::from_rows(bytes, recording.pads, "stamped script")
+    }
+
+    fn from_rows(
+        bytes: &[u8],
+        pads: Vec<(u16, i8, i8)>,
+        provenance: &'static str,
+    ) -> io::Result<Self> {
         if pads.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -26,6 +62,7 @@ impl FieldScript {
         }
         Ok(Self {
             pads,
+            provenance,
             sha256: format!("{:x}", Sha256::digest(bytes)),
         })
     }
@@ -291,6 +328,39 @@ pub fn delivery_hash(hash: Option<u64>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_stamp_guards_scripts_and_preserves_diagnostic_arrays() {
+        let file = "a".repeat(64);
+        let stamp = TimingStamp::current(&file, [1; 32]).unwrap();
+        for invalid in ["abc", &"G".repeat(64), &"a".repeat(65)] {
+            assert!(TimingStamp::current(invalid, [1; 32]).is_err());
+        }
+        let input = b" [[1,2,3]]";
+        let diagnostic = FieldScript::decode(input, &stamp).unwrap();
+        assert_eq!(diagnostic.provenance(), "unstamped diagnostic input");
+        assert_eq!(diagnostic.sha256, format!("{:x}", Sha256::digest(input)));
+        let script = serde_json::json!({"timing_stamp":stamp,"pads":[[1,2,3]]});
+        let bytes = script.to_string();
+        assert!(FieldScript::parse(bytes.as_bytes()).is_err());
+        let checked = FieldScript::decode(bytes.as_bytes(), &stamp).unwrap();
+        assert_eq!(checked.provenance(), "stamped script");
+        assert_eq!(diagnostic.pads, checked.pads);
+        assert!(FieldScript::decode(br#"{"pads":[[1,2,3]]}"#, &stamp).is_err());
+        for (field, value) in [
+            ("protocol", serde_json::json!(65535)),
+            ("timing_revision", "stale".into()),
+            ("policy_digest", "a".repeat(64).into()),
+            ("raw_file_key", "b".repeat(12).into()),
+        ] {
+            let mut bad = script.clone();
+            bad["timing_stamp"][field] = value;
+            assert!(
+                FieldScript::decode(bad.to_string().as_bytes(), &stamp).is_err(),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn typed_script_is_nonempty_and_preserves_edges() {

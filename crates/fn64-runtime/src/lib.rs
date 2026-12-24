@@ -34,6 +34,8 @@ pub mod si;
 pub mod state_codec;
 pub mod thread;
 pub mod timer;
+mod timing;
+pub use timing::TimingRevision;
 pub mod timing_census;
 pub mod rcp_trace;
 pub mod trace;

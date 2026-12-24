@@ -67,6 +67,7 @@ impl From<Refusal> for BuildError {
 /// use. fn64-shell stores a game only if all of them are what it asked for.
 fn with_identity(mut record: Value, args: &Args, revision: &str, dirty: &str) -> Value {
     for (name, value) in [
+        ("timing_revision", fn64_runtime::TimingRevision::PLAY.name()),
         ("fn64_sha", revision),
         ("dirty", dirty),
         ("profile", &args.profile.name()),
@@ -486,6 +487,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     for shard in shards {
         update_len_prefixed(&mut identity, shard.source.as_bytes());
     }
+    identity.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
     let artifact: [u8; 32] = identity.finalize().into();
     let (resident_runner, overlay_runner, report) = match args.host {
         Host::Probe => (
@@ -597,6 +599,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_identity_is_independent_of_build_host() {
+        use clap::Parser;
+        use std::{env, process::Command};
+
+        // Change the build environment in isolated processes. Other tests
+        // can be generating code on this thread pool at the same time.
+        if let Some(jobs) = env::var_os("GATE_IDENTITY_TEST_WORKERS") {
+            let root = env::current_dir().unwrap();
+            assert_eq!(
+                super::super::shard_compile_jobs().unwrap().to_string(),
+                jobs.to_str().unwrap()
+            );
+            let args = Args::parse_from([
+                "build-aot-probe".into(),
+                "--host=shell".into(),
+                "--profile=play-native".into(),
+                "--overlays=dynamic".into(),
+                "--rom".into(),
+                root.join("input").into_os_string(),
+                "--probe-artifacts".into(),
+                root.join("records").into_os_string(),
+                "--out".into(),
+                root.join("driver").into_os_string(),
+            ]);
+            let generate = |word| {
+                let mut bank = super::super::tests::bank(0x8000_0400, 16);
+                bank.blocks[0].words[0] = word;
+                let plan = OverlayPlan::resident_only(&bank);
+                let shards = plan.emit().unwrap();
+                let driver = render_field_driver(
+                    &plan_compile_units(&shards),
+                    &shards,
+                    &plan.banks(),
+                    &plan,
+                    [1; 32],
+                    &args,
+                    "fixture",
+                    "false",
+                );
+                driver
+                    .split_once("ProgramArtifactIdentity::new(")
+                    .unwrap()
+                    .1
+                    .split_once(')')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            };
+            let id = generate(0x2408_0001);
+            assert_ne!(id, generate(0x2408_0002));
+            println!("\nartifact={id}");
+            return;
+        }
+
+        let build = |user: &str, jobs: &str| {
+            let temp = TempDirGuard::create(&env::temp_dir(), "fn64-identity").unwrap();
+            let root = temp.path().join(user);
+            fs::create_dir(&root).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["native_identity_is_independent_of_build_host", "--nocapture"])
+                .env("GATE_IDENTITY_TEST_WORKERS", jobs)
+                .env("FN64_RECOMPILE_JOBS", jobs)
+                .env("USER", user)
+                .env("USERNAME", user)
+                .env("HOME", &root)
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("artifact="))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(build("one", "1"), build("two", "8"));
+    }
+
+    #[test]
     fn a_built_record_names_the_overlay_policy_beside_the_overlay_counts() {
         use clap::Parser;
         for policy in ["refuse", "dynamic", "native"] {
@@ -614,6 +697,7 @@ mod tests {
                 with_identity(record, &args, "0123abcd", "false"),
                 json!({
                     "overlays": {"compiled": 3},
+                    "timing_revision": "block",
                     "overlay_policy": policy,
                     "profile": "play-native",
                     "fn64_sha": "0123abcd",
