@@ -1,67 +1,58 @@
 #!/usr/bin/env bash
-# Fetch a prebuilt n64-systemtest.z64 from lemmy-64/n64-systemtest's own CI
-# ("Build ROM" GitHub Actions workflow) and verify its hash.
+# Fetch the pinned nemu64-test ROM (n64-systemtest 3.0.0, MIT) into a private
+# directory outside this repository. One exact CI artifact, two exact hashes:
+# anything else is refused, never used with a warning.
 #
-# n64-systemtest has no GitHub Releases as of 2026-07-18; its CI artifacts
-# are the only prebuilt source. This script pulls the artifact from the most
-# recent successful run of .github/workflows/build-rom.yml on `main` and
-# checks it against a known-good sha256 (recorded the day this script was
-# written -- update EXPECTED_SHA256 and EXPECTED_COMMIT if you deliberately
-# want a newer build).
-#
+# Usage: tools/ares/fetch-systemtest.sh <out-of-tree-dir>
 # Requires: gh (authenticated), unzip, shasum.
-# Output: never written into the git tree -- pass an out-of-tree directory.
-#
-# Usage: tools/ares/fetch-systemtest.sh /path/to/scratch/dir
 
 set -euo pipefail
 
-REPO="lemmy-64/n64-systemtest"
-EXPECTED_COMMIT="f2db2b92da9ddf281848f17c87b84c4aeea07c2f"
-EXPECTED_SHA256="08a82f082fb50bb5e1256e9fec83383a878458801a8ff8dac78a548d9eeb14d1"
+REPO="thelemmy/nemu64-test"
+COMMIT="747bf57cd015a78e08d7e28f6f01dc7808f1fa56"
+ARTIFACT_ID="17752809132" # n64-systemtest-base-z64; GitHub deletes it 2027-03-24
+ZIP_SHA256="e02012d4ea865faf3d726dd2a468644cab73975d7d043480f9632aea906efb12"
+ROM_SHA256="ede399c109041b1358fdeee4b5961e9132770eb344a09fb7ba4eaf3f19eaec07"
 
-OUT_DIR="${1:?usage: fetch-systemtest.sh <out-of-tree-scratch-dir>}"
+OUT_DIR="${1:?usage: fetch-systemtest.sh <out-of-tree-dir>}"
+ROM="$OUT_DIR/n64-systemtest.z64"
+
+sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+umask 077
 mkdir -p "$OUT_DIR"
-
-echo "Looking up latest n64-systemtest-z64 artifact from $REPO CI..." >&2
-ARTIFACT_JSON=$(gh api "repos/$REPO/actions/artifacts" --jq \
-  '.artifacts | map(select(.name == "n64-systemtest-z64" and .expired == false)) | sort_by(.created_at) | last')
-
-if [ -z "$ARTIFACT_JSON" ] || [ "$ARTIFACT_JSON" = "null" ]; then
-  echo "error: no unexpired n64-systemtest-z64 CI artifact found. n64-systemtest" >&2
-  echo "publishes no GitHub Releases -- if CI artifacts have all expired, you" >&2
-  echo "must build from source (see README.md 'Build from source' section)." >&2
+if [ "$(git -C "$OUT_DIR" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ]; then
+  echo "error: $OUT_DIR is inside a git work tree; the ROM must never enter git" >&2
   exit 1
 fi
 
-ARTIFACT_ID=$(echo "$ARTIFACT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-ZIP_PATH="$OUT_DIR/n64-systemtest-artifact.zip"
-
-echo "Downloading artifact id=$ARTIFACT_ID ..." >&2
-gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$ZIP_PATH"
-
-echo "Extracting ..." >&2
-unzip -o -q "$ZIP_PATH" -d "$OUT_DIR"
-
-ROM_PATH="$OUT_DIR/n64-systemtest.z64"
-if [ ! -f "$ROM_PATH" ]; then
-  echo "error: expected n64-systemtest.z64 not found after extraction" >&2
-  exit 1
+if [ -f "$ROM" ]; then
+  if [ "$(sha256_of "$ROM")" != "$ROM_SHA256" ]; then
+    echo "error: $ROM exists and is not the pinned build; move it away first" >&2
+    exit 2
+  fi
+  echo "$ROM"
+  exit 0
 fi
 
-ACTUAL_SHA256=$(shasum -a 256 "$ROM_PATH" | awk '{print $1}')
-echo "sha256: $ACTUAL_SHA256"
+WORK=$(mktemp -d "$OUT_DIR/fetch.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
 
-if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-  echo "" >&2
-  echo "WARNING: hash does not match the recorded known-good build." >&2
-  echo "  expected (commit $EXPECTED_COMMIT): $EXPECTED_SHA256" >&2
-  echo "  got:                                 $ACTUAL_SHA256" >&2
-  echo "This likely means main has moved since this script was written." >&2
-  echo "That is not necessarily bad -- just re-verify provenance (README.md)" >&2
-  echo "and update EXPECTED_SHA256/EXPECTED_COMMIT once you've done so." >&2
+if ! gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$WORK/artifact.zip"; then
+  echo "error: artifact $ARTIFACT_ID of $REPO (commit $COMMIT) is not available." >&2
+  echo "Restore the private copy, or pin a newer build in this script and regenerate" >&2
+  echo "the committed baseline for it." >&2
+  exit 1
+fi
+if [ "$(sha256_of "$WORK/artifact.zip")" != "$ZIP_SHA256" ]; then
+  echo "error: artifact zip is not the pinned one ($ZIP_SHA256)" >&2
   exit 2
 fi
-
-echo "OK: matches known-good build from commit $EXPECTED_COMMIT" >&2
-echo "$ROM_PATH"
+unzip -q "$WORK/artifact.zip" n64-systemtest.z64 -d "$WORK"
+if [ "$(sha256_of "$WORK/n64-systemtest.z64")" != "$ROM_SHA256" ]; then
+  echo "error: ROM is not the pinned one ($ROM_SHA256)" >&2
+  exit 2
+fi
+chmod 600 "$WORK/n64-systemtest.z64"
+mv "$WORK/n64-systemtest.z64" "$ROM"
+echo "$ROM"

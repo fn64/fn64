@@ -23,7 +23,13 @@ source it came from.
   - ares (ISC)
   - paraLLEl-RDP (MIT — its Angrylion reference lineage is unlicensed and stays
     excluded)
-  - n64-systemtest (MIT)
+  - n64-systemtest (MIT) and its official successor,
+    [thelemmy/nemu64-test](https://github.com/thelemmy/nemu64-test) (MIT, its
+    LICENSE and package metadata read 2026-12-24 at commit
+    `747bf57cd015a78e08d7e28f6f01dc7808f1fa56`; the old repository is marked
+    deprecated in its favour). The built test ROM is downloaded by
+    `tools/ares/fetch-systemtest.sh`, stays in a private directory and never
+    enters git.
   - libdragon (Unlicense)
   - Same precedent as reading MIT RT64.
   - MAME remains excluded (GPL-2.0+ as a whole; its documented Lua/debugger

@@ -2655,7 +2655,7 @@ LICENSE file (not asserted from memory):
 |---|---|---|---|
 | ares | ISC | readable | reference-accuracy emulator; oracle + trace hooks |
 | paraLLEl-RDP | MIT | readable (its Angrylion reference lineage is unlicensed — excluded) | LLE RDP candidate for U6 |
-| n64-systemtest | MIT | readable + vendorable | CPU/COP1/RSP/RDP/TLB/exception conformance ROMs (self-checking; real-hardware provenance of expected values is unverified either way) |
+| n64-systemtest, now thelemmy/nemu64-test | MIT | readable + vendorable | CPU/COP1/RSP/RDP/TLB/exception conformance ROMs (self-checking; real-hardware provenance of expected values is unverified either way) |
 | libdragon | Unlicense | readable | probe-ROM authoring; endorses ares for validation |
 | MAME | GPL-2.0+ whole | source excluded; documented Lua/debugger interfaces usable black-box | secondary tracer at best — its own N64 driver is flagged `MACHINE_NOT_WORKING` |
 | angr | BSD-2 | readable | MIPS64-BE VSA/symbolic reference (R4300-specific fidelity unverified) |

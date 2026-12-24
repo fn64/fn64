@@ -20,17 +20,16 @@ at run time.
   ISC (root `LICENSE`; combined manifest also covers vendored BSD/Apache/
   MPL/public-domain thirdparty code, no GPL component found -- see prior
   verification in `<local-job-tmp>/9e110870/tmp/license-report.md`).
-- **n64-systemtest**: repo `github.com/lemmy-64/n64-systemtest` (not
-  `lschmierer/n64-systemtest` -- that path 404s). MIT license (`LICENSE`,
-  copyright lemmy-64 2021). `Cargo.toml` version `2.1.0`. No GitHub Releases
-  exist. Test ROM used here: CI artifact `n64-systemtest-z64` from the repo's
-  own `.github/workflows/build-rom.yml` ("Build ROM") run
-  `26889818158`, commit `f2db2b92da9ddf281848f17c87b84c4aeea07c2f`
-  (2026-06-03T14:00:47Z, push to `main`), built via `cargo run --release`
-  (default feature set: `base` only -- no `timing`/`cycle`/`cop0hazard`/
-  stress-test features).
-  `sha256(n64-systemtest.z64) = 08a82f082fb50bb5e1256e9fec83383a878458801a8ff8dac78a548d9eeb14d1`
-  (2,742,220 bytes). Reproduce with `tools/ares/fetch-systemtest.sh`.
+- **n64-systemtest**: `github.com/thelemmy/nemu64-test`, the official successor
+  to `lemmy-64/n64-systemtest`, which is deprecated and whose CI artifacts have
+  all expired. MIT license; the package is still named `n64-systemtest`, version
+  `3.0.0`. There are no GitHub Releases. Pinned ROM: CI artifact `17752809132`
+  (`n64-systemtest-base-z64`) at commit
+  `747bf57cd015a78e08d7e28f6f01dc7808f1fa56`, default feature set (`base` only:
+  no `timing`, `cycle` or `cop0hazard` tests).
+  `sha256(n64-systemtest.z64) = ede399c109041b1358fdeee4b5961e9132770eb344a09fb7ba4eaf3f19eaec07`
+  (2,731,248 bytes). `tools/ares/fetch-systemtest.sh` downloads it and refuses any
+  other bytes. GitHub deletes the artifact on 2027-03-24, so keep the private copy.
 
 ## Systemtest results under ares: BLOCKED, not run
 
@@ -116,7 +115,7 @@ README's paraphrase) is built per test [`Level`](../../src/tests/mod.rs)
 category and looks like:
 
 ```
-n64-systemtest 2.1.0 (base=1 timing=0 cycle=0 cp0-hazards=0)
+n64-systemtest 3.0.0 (base=1 timing=0 cycle=0 cp0-hazards=0)
 Finished in 12.34s. Base: Failed 0 of 990 tests (100% success rate)
 Slowest tests: <name> (0.12s), <name> (0.08s), ...
 ```
