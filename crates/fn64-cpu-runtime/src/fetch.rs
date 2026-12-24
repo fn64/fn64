@@ -809,6 +809,7 @@ impl DynamicMappedUnitCatalogV1 {
             mem,
             &mut port,
             None,
+            None,
             stop_before_pc,
             reserved_by_static_program,
         )
@@ -838,6 +839,42 @@ impl DynamicMappedUnitCatalogV1 {
             mem,
             &mut port,
             Some(revision),
+            None,
+            stop_before_pc,
+            reserved_by_static_program,
+        )
+    }
+
+    /// The plain words of one block that end within `room` cycles, for the issue
+    /// clock. It stops before any other word, also before
+    /// one that would raise, and leaves the exact state that word needs: no
+    /// instruction runs if that is the first one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_and_run_span_view_at_revision(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        room: u32,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        revision: StaticCatalogRevision,
+        stop_before_pc: impl FnMut(GuestVAddr) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
+        assert!(
+            crate::cpi::issue_timing(),
+            "spans belong to the issue clock"
+        );
+        let mut no_mmio = NoMmio;
+        let mut port = MemoryPort::mmio_only(&mut no_mmio);
+        self.activate_and_run_basic_block_view_with_memory_port(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            &mut port,
+            Some(revision),
+            Some(room),
             stop_before_pc,
             reserved_by_static_program,
         )
@@ -862,6 +899,7 @@ impl DynamicMappedUnitCatalogV1 {
             mem,
             port,
             None,
+            None,
             stop_before_pc,
             reserved_by_static_program,
         )
@@ -877,6 +915,7 @@ impl DynamicMappedUnitCatalogV1 {
         mem: &mut Rdram<'_>,
         port: &mut MemoryPort<'_>,
         revision: Option<StaticCatalogRevision>,
+        span_room: Option<u32>,
         mut stop_before_pc: impl FnMut(GuestVAddr) -> bool,
         mut reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
@@ -1103,9 +1142,12 @@ impl DynamicMappedUnitCatalogV1 {
                             run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
                         });
                     }
-                    Err(err @ DynamicMappedErrorV1::Fetch { attempted_instructions: 2, .. })
-                        if crate::cpi::issue_timing() =>
-                    {
+                    Err(
+                        err @ DynamicMappedErrorV1::Fetch {
+                            attempted_instructions: 2,
+                            ..
+                        },
+                    ) if crate::cpi::issue_timing() && span_room.is_none() => {
                         // A translated branch issued. Its faulting slot has no PA.
                         let cost = crate::cpi::block_fetch_cost(attempted_entry.pc.get(), pa0.get(), 1)
                             + crate::cpi::incoming_stall(primary.word);
@@ -1134,9 +1176,33 @@ impl DynamicMappedUnitCatalogV1 {
         let mut clock = crate::semantic::IssuePrefix {
             static_stalls: block.static_stalls,
             extra: 0,
+            span: span_room.is_some(),
+        };
+        if issue {
+            clock.extra = crate::cpi::incoming_stall(block.instrs[0].word);
+        }
+        let budget = match span_room {
+            Some(room) => {
+                let fitting = block.fitting(entry.pc.get(), clock.extra, room);
+                match InstructionBudget::new(fitting.min(budget.get())) {
+                    Some(budget) => budget,
+                    None => {
+                        return Ok(DynamicMappedBlockViewV1 {
+                            unit_index: Some(unit_index),
+                            block_key,
+                            entry,
+                            identity,
+                            first_pa: pa0,
+                            instrs: block.instrs,
+                            disposition,
+                            run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
+                        });
+                    }
+                }
+            }
+            None => budget,
         };
         let result = if issue {
-            clock.extra = crate::cpi::incoming_stall(block.instrs[0].word);
             run_predecoded_basic_block_with_memory_port::<true>(
                 &block, entry.pc, &mut clock, budget, ctx, mem, port,
             )

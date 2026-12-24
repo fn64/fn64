@@ -121,6 +121,8 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
         ..Setup::default()
     };
     let _guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+    // The entry stub, then words that leave a last one behind.
+    assert!(crate::run_one_step());
     assert!(crate::run_one_step());
     let state = capture().unwrap();
     let name = state.windows(8).position(|at| at == b"issue-v2").unwrap();
@@ -166,12 +168,25 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
 
 /// The digest two peers compare, after an authoritative input is installed.
 fn with_peer_digest(check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStateDigest)) {
+    let program = program!(XLINE, xline, xline_sparse, xline_fixed);
+    with_peer(Lane::Dynamic, &program, 0, check);
+}
+
+fn with_peer<R>(
+    lane: Lane,
+    program: &Program,
+    entry: u32,
+    check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStateDigest) -> R,
+) -> R {
     use fn64_runtime::{
         bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
         NetplaySessionId,
     };
-    let program = program!(XLINE, xline, xline_sparse, xline_fixed);
-    let _guest = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
+    let setup = Setup {
+        entry,
+        ..Setup::default()
+    };
+    let _guest = Guest::boot(lane, program, &setup).unwrap();
     let session = NetplaySessionId::from_bytes([0x87; 16]);
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
     let first = ControllerPollOrdinal::new(0);
@@ -180,7 +195,7 @@ fn with_peer_digest(check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStat
     let _input =
         crate::AuthoritativeControllerInput::install(Box::new(source), session, ports, first)
             .unwrap();
-    check(&|| crate::simulation_state_digest().unwrap());
+    check(&|| crate::simulation_state_digest().unwrap())
 }
 
 /// The value is the one the code before #1087 gives. It may change only with
@@ -218,5 +233,68 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
         let block = digest();
         cpi::reset_icache();
         assert_eq!(block, digest());
+    });
+}
+
+/// Two peers that stop inside a step compare where they stand in it.
+#[test]
+fn s6_peers_compare_an_open_step() {
+    use crate::save_state::{leave_open, open_step, OpenStep};
+    // The same jump at the same cycle, to a target only the registers hold.
+    let program = stepped_words(&[
+        0x3408_2020, // ori t0,zero,0x2020
+        0x1000_0004, // b +4
+        0,
+        0x3408_2024, // ori t0,zero,0x2024
+        0x1000_0001, // b +1
+        0,
+        0x0100_0008, // jr t0
+        0,
+    ]);
+    let slot_of_jump = |entry| {
+        with_peer(Lane::Stepped, &program, entry, |digest| {
+            while open_step().is_none_or(|step| step.pc != PC + 4 * 6) {
+                assert!(crate::sim_time() < 100 && crate::run_one_step());
+            }
+            (crate::sim_time(), digest())
+        })
+    };
+    let (one, same, other) = (slot_of_jump(0), slot_of_jump(0), slot_of_jump(3));
+    assert_eq!(one, same);
+    assert_eq!(one.0, other.0);
+    assert_ne!(one.1, other.1);
+
+    // A multiply waits before it runs, a jump before its slot does.
+    for (words, ran, slot) in [
+        ([0x18, 0], false, None),
+        ([0x0100_0008, 0], true, Some((0, false))),
+    ] {
+        let _guest = Guest::boot(Lane::Stepped, &stepped_words(&words), &Setup::default());
+        while open_step().is_none() {
+            assert!(crate::sim_time() < 100 && crate::run_one_step());
+        }
+        assert_eq!(open_step(), Some(OpenStep { pc: PC, ran, slot }));
+    }
+
+    with_peer_digest(|digest| {
+        let at = |step| {
+            let mut seen = None;
+            leave_open(step, || seen = Some(digest()));
+            seen.unwrap()
+        };
+        let step = |pc, ran, slot| OpenStep { pc, ran, slot };
+        let mut seen = vec![
+            digest(),
+            at(step(PC, false, None)),
+            at(step(PC + 4, false, None)),
+            at(step(PC, true, None)),
+            at(step(PC, true, Some((PC, false)))),
+            at(step(PC, true, Some((PC, true)))),
+            at(step(PC, true, Some((PC + 4, false)))),
+        ];
+        assert_eq!(digest(), seen[0], "the step is over");
+        seen.sort_by_key(|digest| *digest.as_bytes());
+        seen.dedup();
+        assert_eq!(seen.len(), 7);
     });
 }

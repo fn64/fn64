@@ -1,6 +1,6 @@
 //! The exact issue clock's stepper (#1087): one word at a time, with every
-//! event committed on its own cycle. Only tests select it until the lanes
-//! hand it their boundaries.
+//! event committed on its own cycle. The dynamic lane hands it every word that
+//! no span may run; the native lane does not use it yet.
 //!
 //! A word pays its stalls, then runs in its base cycle, then pays the bus
 //! stall it caused. In the base cycle the order is fixed: due events,
@@ -8,19 +8,24 @@
 //! interrupt the next word, never this one. An exception ends the step with the
 //! cycles of its entry.
 use super::*;
+use crate::save_state::OpenStep;
 use fn64_cpu_runtime::cpi::EXCEPTION_ENTRY_STALL;
 use fn64_cpu_runtime::step::{PendingSlot, Stepped, SteppedWord};
-use fn64_cpu_runtime::BlockRun;
+use fn64_cpu_runtime::{BlockRun, DispatchRun};
 use fn64_runtime::{CheckpointPreemption, Yield};
 
+#[cfg(test)]
 thread_local! {
     static SELECTED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Send every word through the stepper, in either lane.
+#[cfg(test)]
 pub(in crate::recompiled) fn select(on: bool) {
     SELECTED.set(on);
 }
 
+#[cfg(test)]
 pub(super) fn selected() -> bool {
     SELECTED.get()
 }
@@ -50,15 +55,17 @@ struct Ran {
 enum Then {
     /// The slot of the branch that ran.
     Slot(PendingSlot),
-    /// [`BlockExit::Checkpoint`], or [`BlockExit::ThreadReturn`].
+    /// [`BlockExit::Checkpoint`], [`BlockExit::HostCall`] or
+    /// [`BlockExit::ThreadReturn`].
     Exit(BlockExit),
     /// The word again, or the branch of its slot, with nothing to pay.
     Again,
 }
 
 /// Run the instruction at `target`, with its slot if it is a branch, and
-/// return the next one, or `None` once the thread has returned. The caller
-/// has reconciled guest memory.
+/// return with its last cycle paid. The exit names the next instruction or the
+/// host call, or says that the thread returned. The caller has reconciled guest
+/// memory.
 ///
 /// A branch and its slot are two words with their own cycles and decisions.
 /// But the CPU is not left between them, so no save falls there.
@@ -67,15 +74,17 @@ pub(super) fn step(
     target: UnifiedCatalogTargetV1,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
-) -> Option<ExecutionKey> {
+) -> DispatchRun {
     load_shared_tlb(ctx);
     let mut at = target.key();
     let mut slot = None;
+    let mut instructions = 0;
     loop {
         let ran = match slot {
             Some(slot) if PendingSlot::annulled(&slot) => annul(live, slot, ctx, mem),
             _ => run_word(live, at, slot, ctx, mem),
         };
+        instructions += ran.instructions;
         match ran.then {
             Then::Slot(pending) => slot = Some(pending),
             Then::Again => {
@@ -87,9 +96,25 @@ pub(super) fn step(
             Then::Exit(BlockExit::Checkpoint(next)) if !next.pc.is_instruction_aligned() => {
                 (at, slot) = (next, None);
             }
-            Then::Exit(exit) => return leave(live, &ran, exit, ctx),
+            Then::Exit(exit) => {
+                let mut run = DispatchRun {
+                    exit,
+                    instructions,
+                    blocks: 0,
+                };
+                leave(live, &mut run, ctx, |_| ran.time());
+                return run;
+            }
         }
-        elapse(live, ran.time(), ctx, mem);
+        elapse(live, open_step(at, true, slot), ran.time(), ctx, mem);
+    }
+}
+
+fn open_step(at: ExecutionKey, ran: bool, slot: Option<PendingSlot>) -> OpenStep {
+    OpenStep {
+        pc: at.pc.get(),
+        ran,
+        slot: slot.map(|slot| (slot.target().get(), slot.annulled())),
     }
 }
 
@@ -106,7 +131,7 @@ fn run_word(
         None => SteppedWord::fetch(ctx, mem, at),
     };
     if let Ok(word) = &word {
-        wait(live, word.issue(ctx), ctx, mem);
+        wait(live, open_step(at, false, slot), word.issue(ctx), ctx, mem);
     }
     // A word that does not run still pays its base cycle.
     let replaced = |next, entry, preemption| Ran {
@@ -145,9 +170,15 @@ fn run_word(
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
     live.invalidate_pending_physical_writes(mem);
+    if live.dynamic_withheld_static_key.get() == Some(at) {
+        live.dynamic_withheld_static_key.set(None);
+    }
     let (then, instructions, stalls) = match ran {
         Stepped::Branch(pending) => (Then::Slot(pending), 1, 0),
         Stepped::Done(run) => {
+            if let BlockExit::Fault(fault) = run.exit {
+                stop_if_host_scheduled(live, fault, run.instructions, ctx, mem);
+            }
             let entry = match run.exit {
                 BlockExit::Fault(_) => EXCEPTION_ENTRY_STALL,
                 _ => 0,
@@ -174,7 +205,8 @@ fn annul(
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Ran {
-    wait(live, slot.annulled_refill(ctx, mem), ctx, mem);
+    let open = open_step(slot.branch(), false, Some(slot));
+    wait(live, open, slot.annulled_refill(ctx, mem), ctx, mem);
     let run = slot.annul(ctx);
     live.charge_canonical_instructions(run.instructions);
     Ran {
@@ -185,8 +217,32 @@ fn annul(
     }
 }
 
-/// Where a word leaves the CPU: at the next one, unless the thread returned.
-fn destination(
+/// HostKernel stops a thread it scheduled at the exception. That thread has no
+/// vector of its own and does not come back here.
+fn stop_if_host_scheduled(
+    live: &CanonicalLiveBlockProgramV1,
+    fault: CpuFault,
+    instructions: u32,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) {
+    if !host_schedules_running_thread() || !matches!(fault.kind, CpuFaultKind::Exception { .. }) {
+        return;
+    }
+    live.charge_canonical_instructions(instructions);
+    let entry = Yield::InstructionCheckpoint {
+        instructions,
+        stall_cycles: EXCEPTION_ENTRY_STALL + fn64_cpu_runtime::take_mmio_stall_cycles(),
+        preemption: CheckpointPreemption::Held,
+    };
+    elapse(live, open_step(fault.at, true, None), entry, ctx, mem);
+    park_host_scheduled_exception(Some(live), fault, ctx, mem);
+    unreachable!("a stopped thread does not resume at its fault")
+}
+
+/// Where a word or a span leaves the CPU: at the next word, unless it calls the
+/// host or the thread returned.
+pub(super) fn destination(
     live: &CanonicalLiveBlockProgramV1,
     exit: BlockExit,
     ctx: &mut RsContext,
@@ -194,20 +250,28 @@ fn destination(
 ) -> BlockExit {
     BlockExit::Checkpoint(match exit {
         BlockExit::ThreadReturn => return exit,
-        BlockExit::Checkpoint(next) => next,
+        BlockExit::Checkpoint(next) | BlockExit::Yield(next) => next,
         BlockExit::ExecutableWrite {
             source_bank,
             resume,
         } => ExecutionKey::new(source_bank, resume.pc),
+        BlockExit::HostCall { .. } => return exit,
         BlockExit::ResolveCall {
             source_bank,
             target_pc,
-            ..
+            resume,
+        }
+        | BlockExit::ExecutableWriteResolveCall {
+            source_bank,
+            target_pc,
+            resume,
         } => match resolve_unified_catalog_call(live, source_bank, target_pc, ctx, mem) {
             Ok(UnifiedCatalogCallV1::Guest(next)) => next.key(),
-            // Host calls come with the lanes.
             Ok(UnifiedCatalogCallV1::Host) => {
-                recompiled_gap_panic(format!("the stepper cannot call the host at {target_pc}"))
+                return BlockExit::HostCall {
+                    vram: target_pc,
+                    resume,
+                }
             }
             Err(error) => recompiled_gap_panic(error.to_string()),
         },
@@ -216,7 +280,7 @@ fn destination(
                 .unwrap_or_else(|| recompiled_gap_panic(format!("stepped into {fault:?}")));
             ExecutionKey::new(fault.at.bank, vector)
         }
-        other => unreachable!("one word does not end in {other:?}"),
+        other => unreachable!("neither a word nor a span ends in {other:?}"),
     })
 }
 
@@ -265,25 +329,34 @@ impl Ran {
 }
 
 /// Let `cycles` pass before a word, visiting each event on its own cycle.
-fn wait(live: &CanonicalLiveBlockProgramV1, cycles: u32, ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+fn wait(
+    live: &CanonicalLiveBlockProgramV1,
+    open: OpenStep,
+    cycles: u32,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) {
     if cycles != 0 {
         let stall = Yield::InstructionCheckpoint {
             instructions: 0,
             stall_cycles: cycles,
             preemption: CheckpointPreemption::Held,
         };
-        elapse(live, stall, ctx, mem);
+        elapse(live, open, stall, ctx, mem);
     }
 }
 
 /// Let time pass inside the step, where no save can come in between.
 fn elapse(
     live: &CanonicalLiveBlockProgramV1,
+    open: OpenStep,
     time: Yield,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) {
-    crate::suspend_active_coroutine(time);
+    crate::save_state::leave_open(open, || {
+        crate::suspend_active_coroutine(time);
+    });
     reenter(live, ctx, mem);
 }
 
@@ -295,23 +368,19 @@ fn reenter(live: &CanonicalLiveBlockProgramV1, ctx: &mut RsContext, mem: &mut Rd
     live.publish_retargeted_running_thread(mem);
 }
 
-/// Pay the last base cycle and leave the CPU, where a save can be taken.
-fn leave(
+/// Pay `time` and leave the CPU, where a save can be taken. A load can replace
+/// the exit.
+pub(super) fn leave(
     live: &CanonicalLiveBlockProgramV1,
-    ran: &Ran,
-    mut exit: BlockExit,
+    run: &mut DispatchRun,
     ctx: &mut RsContext,
-) -> Option<ExecutionKey> {
-    live.publish_checkpoint(ran.instructions, exit, None, ctx);
-    let checkpoint = ran.time();
-    crate::save_state::park(ctx, &mut exit, || {
+    time: impl FnOnce(u32) -> Yield,
+) {
+    live.publish_checkpoint(run.instructions, run.exit, None, ctx);
+    let checkpoint = time(run.instructions);
+    crate::save_state::park(ctx, &mut run.exit, || {
         crate::suspend_active_coroutine(checkpoint);
     });
     // The caller translates the next address.
     load_shared_tlb(ctx);
-    match exit {
-        BlockExit::Checkpoint(next) => Some(next),
-        BlockExit::ThreadReturn => None,
-        _ => unreachable!("a load resumes at a block boundary, not {exit:?}"),
-    }
 }

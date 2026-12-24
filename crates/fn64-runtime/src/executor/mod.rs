@@ -2226,9 +2226,7 @@ impl Executor {
         thread: ThreadId,
         host_skips_idle: bool,
     ) -> Option<crate::EmulatedInstant> {
-        if self.peripherals.retrace_armed() {
-            return None;
-        }
+        let horizon = self.event_horizon()?;
         let priority = self.thread_pri(thread);
         if host_skips_idle
             && crate::is_idle_drain_priority(priority, self.has_started_guest_thread())
@@ -2240,6 +2238,16 @@ impl Executor {
             .iter()
             .any(|other| *other != thread && self.threads[other].priority > priority)
         {
+            return None;
+        }
+        Some(horizon)
+    }
+
+    /// The earliest instant the executor's own state changes by itself: an OS
+    /// timer, a HostKernel completion or the Compare match. `None` while the
+    /// compatibility retrace ticker is armed, which cannot name its next tick.
+    pub fn event_horizon(&self) -> Option<crate::EmulatedInstant> {
+        if self.peripherals.retrace_armed() {
             return None;
         }
         [

@@ -2513,3 +2513,25 @@
             );
         }
     }
+
+    /// A slot's address is not known before its branch has written the link.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[test]
+    fn a_slot_based_on_its_own_link_is_not_plain() {
+        use crate::dynamic_store::{DecodedDynamicInstr, PhysicalWordAddr};
+        let mut storage = vec![0; 0x1000];
+        let mem = Rdram::new(&mut storage);
+        let mut ctx = RecompContext::new();
+        for register in [29, 31] {
+            ctx.set_r32(register, 0x8000_0100_u32 as i32);
+        }
+        let item = |word| {
+            DecodedDynamicInstr::new(PhysicalWordAddr::try_new(0).unwrap(), word, decode(word))
+        };
+        let (jal, j) = (decode(0x0c00_0040), decode(0x0800_0040));
+        let (on_ra, on_sp, or_ra) = (item(0x8fe8_0000), item(0x8fa8_0000), item(0x03e0_4025));
+        assert!(!is_plain_pair(jal, &on_ra, &ctx, &mem));
+        assert!(is_plain_pair(j, &on_ra, &ctx, &mem));
+        assert!(is_plain_pair(jal, &on_sp, &ctx, &mem));
+        assert!(is_plain_pair(jal, &or_ra, &ctx, &mem));
+    }

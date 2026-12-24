@@ -83,8 +83,19 @@ fn next_central_deadline() -> Option<u64> {
 pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
     let executor =
         with_executor(|exec| exec.idle_spin_horizon(thread, !crate::pi::issue_clock()))?.get();
-    let device = device_deadline();
-    Some(device.map_or(executor, |device| device.min(executor)))
+    Some(with_device_deadline(executor))
+}
+
+/// The first instant anything outside the CPU changes by itself, or `None`
+/// when that cannot be named. See [`fn64_runtime::Executor::event_horizon`].
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn event_horizon() -> Option<u64> {
+    let executor = with_executor(|exec| exec.event_horizon())?.get();
+    Some(with_device_deadline(executor))
+}
+
+fn with_device_deadline(executor: u64) -> u64 {
+    device_deadline().map_or(executor, |device| device.min(executor))
 }
 
 /// Passes one cycle may take before the event loop traps. A cycle's work is a
@@ -2393,6 +2404,15 @@ mod simulation_digest {
         if fn64_cpu_runtime::cpi::issue_timing() {
             state.field(&fn64_cpu_runtime::cpi::icache_tags());
             state.field(&fn64_cpu_runtime::cpi::predecessor());
+            // Peers can stop inside a step. The field exists only then.
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            if let Some(step) = crate::save_state::open_step() {
+                let crate::save_state::OpenStep { pc, ran, slot } = step;
+                state.field(&pc);
+                state.field(&ran);
+                state.field(&slot.map(|(target, _)| target));
+                state.field(&slot.map(|(_, annulled)| annulled));
+            }
         }
 
         let mut sha = Sha256::new();

@@ -14,7 +14,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_on_a_slot_names_the_branch_dynamic,
     s7_an_interrupt_on_a_slot_names_the_branch_native,
     sweep(
@@ -32,7 +32,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_compare_on_a_slot_names_the_branch_dynamic,
     s7_compare_on_a_slot_names_the_branch_native,
     sweep(
@@ -50,7 +50,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_on_a_jal_slot_keeps_the_link_dynamic,
     s7_an_interrupt_on_a_jal_slot_keeps_the_link_native,
     sweep(
@@ -68,7 +68,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_at_an_annulled_slot_waits_one_word_dynamic,
     s7_an_interrupt_at_an_annulled_slot_waits_one_word_native,
     sweep(
@@ -184,11 +184,10 @@ fn s5b_a_branch_on_a_disabled_fpu_faults_in_the_dynamic_lane() {
     });
 }
 
-/// A branch in the last word of a mapped page, with the next page invalid. An
-/// annulled slot drops its fetch fault, and the word after it faults instead.
-fn slot_on_an_invalid_page(lane: Lane, report: &mut Report) {
+/// `branch` in the last word of a mapped page, with the next page invalid.
+/// The code runs into it.
+pub(super) fn at_the_end_of_a_page(lane: Lane, branch: u32, setup: &Setup) -> Option<Guest> {
     const FRAME: u32 = 0x7000;
-    const TLB_LOAD: u32 = 2;
     // t0 = the frame, valid and global / EntryLo0 / t0 = global / EntryLo1 /
     // EntryHi, PageMask, Index = 0 / tlbwi / nops / jr to the page's last word
     let enter = [
@@ -206,19 +205,29 @@ fn slot_on_an_invalid_page(lane: Lane, report: &mut Report) {
         0x0100_0008,
         0,
     ];
+    let guest = Guest::boot(lane, &stepped_words(&enter), setup)?;
+    guest.put(0x8000_0000 | FRAME | 0xffc, branch);
+    Some(guest)
+}
+
+/// An annulled slot drops its fetch fault, and the word after it faults
+/// instead.
+fn slot_on_an_invalid_page(lane: Lane, report: &mut Report) {
+    const TLB_LOAD: u32 = 2;
     for (name, branch, want) in [
         ("BNE", 0x1400_0002, (0xffc, true, TLB_LOAD)),
         // The word after the slot faults, not the slot.
         ("BNEL", 0x5400_0002, (0x1004, false, TLB_LOAD)),
+        // The branch faults before its slot is fetched.
+        ("BC1T with COP1 disabled", 0x4501_0002, (0xffc, false, 11)),
     ] {
         let setup = Setup {
             status: 0,
             ..Setup::default()
         };
-        let Some(guest) = Guest::boot(lane, &stepped_words(&enter), &setup) else {
+        let Some(guest) = at_the_end_of_a_page(lane, branch, &setup) else {
             return;
         };
-        guest.put(0x8000_0000 | FRAME | 0xffc, branch);
         let seen = guest.taken().map(|t| (t.epc, t.slot, t.code));
         report.check(name, seen, Some(want));
     }

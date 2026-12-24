@@ -1877,7 +1877,7 @@ pub fn boot_thread0_validated_catalog_generation_program_with_exact_static_key_w
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn boot_thread0_catalog_live_v1(
+pub(super) unsafe fn boot_thread0_catalog_live_v1(
     rdram: *mut u8,
     rdram_len: usize,
     live: CanonicalLiveBlockProgramV1,
@@ -2051,6 +2051,13 @@ unsafe fn boot_thread0_block_program_config(
     });
 }
 
+/// Whether HostKernel created the running thread and schedules it.
+pub(super) fn host_schedules_running_thread() -> bool {
+    crate::ACTIVE_THREAD_ID
+        .with(|active| active.get())
+        .is_some_and(|thread| with_host(|host| host.thread_handle_vrams.contains_key(&thread)))
+}
+
 pub(super) fn park_host_scheduled_exception(
     canonical_live: Option<&CanonicalLiveBlockProgramV1>,
     fault: CpuFault,
@@ -2060,9 +2067,7 @@ pub(super) fn park_host_scheduled_exception(
     let CpuFaultKind::Exception { exception, .. } = fault.kind else {
         return false;
     };
-    let host_scheduled = crate::ACTIVE_THREAD_ID
-        .with(|active| active.get())
-        .is_some_and(|thread| with_host(|host| host.thread_handle_vrams.contains_key(&thread)));
+    let host_scheduled = host_schedules_running_thread();
     if crate::diag_env::diag_env_present("FN64_PROFILE_EXCEPTIONS") {
         let active = crate::ACTIVE_THREAD_ID.with(|active| active.get());
         let handles = with_host(|host| host.thread_handle_vrams.clone());

@@ -782,7 +782,8 @@ pub fn set_dynamic_mapped_execution_telemetry_enabled(enabled: bool) {
 /// Copy bounded source-bound dynamic execution hotness in full-identity order.
 /// Saturation is retained explicitly in the dropped counters. This is
 /// operational promotion input only; it is never merged into static
-/// destination evidence or writer/release authority.
+/// destination evidence or writer/release authority. On the issue clock only
+/// spans are counted, not the words that the stepper runs one at a time.
 ///
 /// Panics unless [`set_dynamic_mapped_execution_telemetry_enabled`] turned
 /// recording on, rather than return counts that mean "not measured".

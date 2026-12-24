@@ -1,6 +1,8 @@
 use super::*;
 
-#[cfg(all(test, feature = "dynamic-mapped-runtime"))]
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod exact_turns;
+#[cfg(feature = "dynamic-mapped-runtime")]
 pub(super) mod stepper;
 
 /// Catalog-resolution and unified-dispatch failures raised while running a
@@ -847,8 +849,23 @@ fn checked_add_unified_work(
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub(super) fn dispatch_unified_catalog_slice(
     live: &CanonicalLiveBlockProgramV1,
+    target: UnifiedCatalogTargetV1,
+    budget: InstructionBudget,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> Result<fn64_cpu_runtime::DispatchRun, RunnersDispatchError> {
+    dispatch_unified_catalog_slice_within(live, target, budget, None, ctx, mem)
+}
+
+/// [`dispatch_unified_catalog_slice`], or with `room` one span of the issue
+/// clock: plain dynamic words that all end within so many cycles from now. A
+/// span may run nothing. It never faults and never reaches a static target.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn dispatch_unified_catalog_slice_within(
+    live: &CanonicalLiveBlockProgramV1,
     mut target: UnifiedCatalogTargetV1,
     budget: InstructionBudget,
+    room: Option<u32>,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Result<fn64_cpu_runtime::DispatchRun, RunnersDispatchError> {
@@ -857,6 +874,9 @@ pub(super) fn dispatch_unified_catalog_slice(
     let mut blocks = 0u32;
     let mut zero_progress_image_changed_pending = false;
     let census = dispatch_census::enabled();
+    // On the issue clock a dynamic word belongs to a span or to the stepper.
+    let leave_at_dynamic = fn64_cpu_runtime::cpi::issue_timing()
+        && matches!(target, UnifiedCatalogTargetV1::Static(_));
     // While this thread was suspended or in a host call, writers holding a raw
     // RDRAM pointer could run without declaring anything.
     fn64_cpu_runtime::note_external_rdram_writer();
@@ -894,6 +914,10 @@ pub(super) fn dispatch_unified_catalog_slice(
         // every way the loop picks its next block (resolved transfer, guest call, generation retry, dynamic fallback) passes here.
         if remaining < InstructionBudget::MIN
             || (instructions > 0 && fn64_cpu_runtime::take_interrupt_window_boundary())
+            || (room.is_some() && matches!(target, UnifiedCatalogTargetV1::Static(_)))
+            || (leave_at_dynamic
+                && instructions > 0
+                && matches!(target, UnifiedCatalogTargetV1::Dynamic { .. }))
         {
             finish_slice!(fn64_cpu_runtime::DispatchRun {
                 exit: BlockExit::Checkpoint(target.key()),
@@ -951,17 +975,37 @@ pub(super) fn dispatch_unified_catalog_slice(
                     ctx,
                     mem,
                 );
+                let room = room.map(|room| {
+                    room.saturating_sub(instructions + fn64_cpu_runtime::mmio_stall_cycles())
+                });
                 let result = fn64_cpu_runtime::with_mmio_turn(instructions, || {
                     let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
-                    catalog.activate_and_run_basic_block_view_at_revision(
-                        attempted,
-                        turn_budget,
-                        ctx,
-                        mem,
-                        live.static_catalog_revision(),
-                        |va| live.ends_dynamic_block(source_bank, va.to_guest_pc()),
-                        |bank| live.reserves_bank(bank),
-                    )
+                    let revision = live.static_catalog_revision();
+                    let ends_block = |va: fn64_cpu_runtime::GuestVAddr| {
+                        live.ends_dynamic_block(source_bank, va.to_guest_pc())
+                    };
+                    let reserved = |bank| live.reserves_bank(bank);
+                    match room {
+                        None => catalog.activate_and_run_basic_block_view_at_revision(
+                            attempted,
+                            turn_budget,
+                            ctx,
+                            mem,
+                            revision,
+                            ends_block,
+                            reserved,
+                        ),
+                        Some(room) => catalog.activate_and_run_span_view_at_revision(
+                            attempted,
+                            turn_budget,
+                            room,
+                            ctx,
+                            mem,
+                            revision,
+                            ends_block,
+                            reserved,
+                        ),
+                    }
                 });
                 #[cfg(feature = "turn-check")]
                 turn_tap::leave(
@@ -974,6 +1018,21 @@ pub(super) fn dispatch_unified_catalog_slice(
                     mem,
                 );
                 match result {
+                    // The stepper takes the first word a span refuses.
+                    Ok(ref refused) if room.is_some() && refused.run.instructions == 0 => {
+                        finish_slice!(fn64_cpu_runtime::DispatchRun {
+                            exit: BlockExit::Checkpoint(attempted),
+                            instructions,
+                            blocks,
+                        });
+                    }
+                    Err(fn64_cpu_runtime::DynamicMappedErrorV1::Fetch { .. }) if room.is_some() => {
+                        finish_slice!(fn64_cpu_runtime::DispatchRun {
+                            exit: BlockExit::Checkpoint(attempted),
+                            instructions,
+                            blocks,
+                        });
+                    }
                     // Keep the activation view in the result slot through evidence recording.
                     Ok(ref dynamic) => {
                         if dynamic.run.instructions > remaining {
@@ -1528,6 +1587,95 @@ pub fn dispatch_census_turns() -> Option<u64> {
         .then(|| dispatch_census::CENSUS.with(|census| census.borrow().total_blocks))
 }
 
+/// One slice of blocks from `target`, or from the vector of an interrupt that is
+/// due there, charged and checkpointed.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn run_block_slice(
+    live: &CanonicalLiveBlockProgramV1,
+    target: &mut UnifiedCatalogTargetV1,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+    phase: &mut crate::task_dispatch::ResumePhaseClock,
+) -> fn64_cpu_runtime::DispatchRun {
+    let current = target.key();
+    if let Some(vector) = sample_authorized_pending_interrupt(ctx, current.pc) {
+        *target = resolve_unified_catalog_target(live, current.bank, vector, ctx, mem)
+            .unwrap_or_else(|error| {
+                recompiled_gap_panic(format!(
+                    "unified catalog interrupt vector {vector} from {current} does not resolve: {error}"
+                ))
+            });
+    }
+    phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
+
+    clean_handoff::clear_proven_clean_for_next_reconcile();
+    // After interrupt sampling, which can suspend this coroutine.
+    let tlb_at_start = load_shared_tlb(ctx);
+    // IP7 is sampled between slices. Leave room for an indivisible
+    // branch and delay slot without widening the canonical work limit.
+    let budget = live.next_dispatch_budget();
+    let until_compare =
+        with_executor(|executor| executor.cp0_compare_match_instant().get() - executor.sim_time());
+    let horizon = u32::try_from(until_compare)
+        .unwrap_or(u32::MAX)
+        .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
+    let budget = InstructionBudget::new(budget.get().min(horizon))
+        .expect("both dispatch limits are positive");
+    let mut dispatched = dispatch_unified_catalog_slice(live, *target, budget, ctx, mem)
+        .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+    // Every slice, not only one whose final TLB differs: a slice can map
+    // the global, install it, and restore the entry before it ends.
+    publish_shared_tlb(ctx, &tlb_at_start);
+    live.revalidate_running_thread_global(ctx, mem.as_slice().len());
+    // `dispatch_unified_catalog_slice` records its own census slice.
+    phase.lap(
+        &crate::task_dispatch::RESUME_DISPATCH_NS,
+        Some(&crate::task_dispatch::RESUME_DISPATCH_CALLS),
+    );
+    live.invalidate_pending_physical_writes(mem);
+    phase.lap(&crate::task_dispatch::RESUME_INVALIDATE_NS, None);
+
+    if !defer_timing_write(ctx, dispatched.instructions) {
+        retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
+        retire_admitted_counter_loop(live, *target, &mut dispatched, budget, ctx, mem);
+    }
+    if dispatched.instructions > 0 {
+        live.charge_canonical_instructions(dispatched.instructions);
+        live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
+        phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+        if live.mutation_state.is_some() {
+            clean_handoff::set_post_yield_executor_clean(true);
+        }
+        let checkpoint = fn64_runtime::Yield::InstructionCheckpoint {
+            instructions: dispatched.instructions,
+            stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
+            preemption: checkpoint_preemption(ctx),
+        };
+        crate::save_state::park(ctx, &mut dispatched.exit, || {
+            crate::suspend_active_coroutine(checkpoint);
+        });
+        // Resolution below translates through the TLB other threads
+        // may have changed while this one was parked.
+        load_shared_tlb(ctx);
+        phase.lap(&crate::task_dispatch::RESUME_SUSPEND_NS, None);
+    } else {
+        phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+        if live.mutation_state.is_some() {
+            clean_handoff::arm_proven_clean_for_next_reconcile();
+        }
+    }
+    assert!(
+        dispatched.instructions > 0
+            || !matches!(
+                dispatched.exit,
+                BlockExit::Checkpoint(_) | BlockExit::Yield(_)
+            ),
+        "unified catalog returned {:?} without guest progress",
+        dispatched.exit
+    );
+    dispatched
+}
+
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn run_catalog_block_program_dynamic(
     live: &CanonicalLiveBlockProgramV1,
@@ -1548,92 +1696,14 @@ fn run_catalog_block_program_dynamic(
             &crate::task_dispatch::RESUME_RECONCILE_NS,
             Some(&crate::task_dispatch::RESUME_RECONCILE_CALLS),
         );
-        let current = target.key();
-        #[cfg(test)]
-        if stepper::selected() {
-            let Some(next) = stepper::step(live, target, ctx, mem) else {
-                live.publish_returned(ctx);
-                return;
-            };
-            target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)
-                .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
-            continue;
-        }
-        if let Some(vector) = sample_authorized_pending_interrupt(ctx, current.pc) {
-            target = resolve_unified_catalog_target(live, current.bank, vector, ctx, mem)
-                .unwrap_or_else(|error| {
-                    recompiled_gap_panic(format!(
-                        "unified catalog interrupt vector {vector} from {current} does not resolve: {error}"
-                    ))
-                });
-        }
-        phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
-
-        clean_handoff::clear_proven_clean_for_next_reconcile();
-        // After interrupt sampling, which can suspend this coroutine.
-        let tlb_at_start = load_shared_tlb(ctx);
-        // IP7 is sampled between slices. Leave room for an indivisible
-        // branch and delay slot without widening the canonical work limit.
-        let budget = live.next_dispatch_budget();
-        let until_compare = with_executor(|executor| {
-            executor.cp0_compare_match_instant().get() - executor.sim_time()
-        });
-        let horizon = u32::try_from(until_compare)
-            .unwrap_or(u32::MAX)
-            .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
-        let budget = InstructionBudget::new(budget.get().min(horizon))
-            .expect("both dispatch limits are positive");
-        let mut dispatched = dispatch_unified_catalog_slice(live, target, budget, ctx, mem)
-                .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
-        // Every slice, not only one whose final TLB differs: a slice can map
-        // the global, install it, and restore the entry before it ends.
-        publish_shared_tlb(ctx, &tlb_at_start);
-        live.revalidate_running_thread_global(ctx, mem.as_slice().len());
-        // `dispatch_unified_catalog_slice` records its own census slice.
-        phase.lap(
-            &crate::task_dispatch::RESUME_DISPATCH_NS,
-            Some(&crate::task_dispatch::RESUME_DISPATCH_CALLS),
-        );
-        live.invalidate_pending_physical_writes(mem);
-        phase.lap(&crate::task_dispatch::RESUME_INVALIDATE_NS, None);
-
-        if !defer_timing_write(ctx, dispatched.instructions) {
-            retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
-            retire_admitted_counter_loop(live, target, &mut dispatched, budget, ctx, mem);
-        }
-        if dispatched.instructions > 0 {
-            live.charge_canonical_instructions(dispatched.instructions);
-            live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
-            phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
-            if live.mutation_state.is_some() {
-                clean_handoff::set_post_yield_executor_clean(true);
-            }
-            let checkpoint = fn64_runtime::Yield::InstructionCheckpoint {
-                instructions: dispatched.instructions,
-                stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles(),
-                preemption: checkpoint_preemption(ctx),
-            };
-            crate::save_state::park(ctx, &mut dispatched.exit, || {
-                crate::suspend_active_coroutine(checkpoint);
-            });
-            // Resolution below translates through the TLB other threads
-            // may have changed while this one was parked.
-            load_shared_tlb(ctx);
-            phase.lap(&crate::task_dispatch::RESUME_SUSPEND_NS, None);
+        let dispatched = if exact_turns::takes(live, target) {
+            exact_turns::run(live, target, ctx, mem)
         } else {
-            phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
-            if live.mutation_state.is_some() {
-                clean_handoff::arm_proven_clean_for_next_reconcile();
-            }
-        }
+            run_block_slice(live, &mut target, ctx, mem, &mut phase)
+        };
 
         match dispatched.exit {
             BlockExit::Checkpoint(next) | BlockExit::Yield(next) => {
-                assert!(
-                    dispatched.instructions > 0,
-                    "unified catalog returned {:?} without guest progress",
-                    dispatched.exit
-                );
                 target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }

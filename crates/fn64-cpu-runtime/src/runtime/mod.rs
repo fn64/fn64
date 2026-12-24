@@ -555,6 +555,15 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub thread_return_pc: Option<u32>,
 }
 
+/// See [`RecompContext::before_attempt`].
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy)]
+pub(crate) struct BeforeAttempt {
+    random_phase: u64,
+    fcsr: u32,
+    link: (u8, u64),
+}
+
 /// [`Default`] constructs architecture-only zero state with host experiments
 /// disabled. Production execution enters through [`Self::new`], which seals
 /// process configuration once; evidence reconstruction must remain immune to
@@ -1254,6 +1263,25 @@ impl RecompContext {
     pub fn thread_switch_admissible(&self) -> bool {
         crate::execution::CpuInterruptLine::RCP.enabled_by_status(self)
             || crate::execution::CpuInterruptLine::TIMER.enabled_by_status(self)
+    }
+
+    /// Everything a word that raises, or a branch whose slot raises, may have
+    /// changed before it did. `link` is the register the branch writes.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline]
+    pub(crate) fn before_attempt(&self, link: u8) -> BeforeAttempt {
+        BeforeAttempt {
+            random_phase: self.cop0_random_phase,
+            fcsr: self.fcsr,
+            link: (link, self.r(link)),
+        }
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    pub(crate) fn undo_attempt(&mut self, before: BeforeAttempt) {
+        self.cop0_random_phase = before.random_phase;
+        self.fcsr = before.fcsr;
+        self.set_r(before.link.0, before.link.1);
     }
 
     /// A Status/Cause write or ERET that opens the gate on a latched interrupt,

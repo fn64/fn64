@@ -98,6 +98,50 @@ fn with_parked<R>(f: impl FnOnce(&mut RecompContext, &mut BlockExit) -> R) -> Op
     Some(unsafe { f(&mut *ctx, &mut *exit) })
 }
 
+/// Where the stepper stands while time passes inside a step. No save can be
+/// taken there, but peers can compare their states.
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenStep {
+    /// The word, or the branch of a pending slot.
+    pub pc: u32,
+    /// The word there has run. Its own time or an exception's entry is left.
+    pub ran: bool,
+    /// Where the pending slot leads and whether it is annulled.
+    pub slot: Option<(u32, bool)>,
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+thread_local! {
+    static OPEN_STEP: Cell<Option<OpenStep>> = const { Cell::new(None) };
+}
+
+/// Say where the step stands for as long as `suspend` keeps this coroutine off
+/// the CPU. Withdrawn on unwind too.
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn leave_open(step: OpenStep, suspend: impl FnOnce()) {
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            OPEN_STEP.set(None);
+        }
+    }
+    OPEN_STEP.set(Some(step));
+    let _open = Open;
+    suspend();
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) fn open_step() -> Option<OpenStep> {
+    OPEN_STEP.get()
+}
+
+/// The parked runner's CPU and exit, or `None` inside a step.
+#[cfg(all(test, feature = "dynamic-mapped-runtime"))]
+pub(crate) fn parked_cpu() -> Option<(RecompContextEvidenceSnapshotV1, BlockExit)> {
+    with_parked(|ctx, exit| (ctx.evidence_snapshot_v1(), *exit))
+}
+
 #[derive(Clone, Copy)]
 struct SavedTlb(TlbEntries);
 

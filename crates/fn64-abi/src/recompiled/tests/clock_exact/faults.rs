@@ -32,7 +32,7 @@ stepped!(
     fault_against_interrupt
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_data_tlb_miss_beats_only_a_simultaneous_interrupt_dynamic,
     s7_a_data_tlb_miss_beats_only_a_simultaneous_interrupt_native,
     fault_against_interrupt
@@ -66,7 +66,6 @@ fn exception_entry_cost(lane: Lane, report: &mut Report) {
 }
 stepped!(s5c_exception_entry_costs_two_cycles, exception_entry_cost);
 #[test]
-#[ignore = "#1087 step 6: the lane does not step yet"]
 fn s6_exception_entry_costs_two_cycles_dynamic() {
     verify(DYNAMIC, exception_entry_cost);
 }

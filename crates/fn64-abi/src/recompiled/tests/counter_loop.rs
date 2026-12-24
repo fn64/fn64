@@ -195,6 +195,17 @@ impl Guest {
         self.checkpoint()
     }
 
+    /// Step until cycle `at`. On the issue clock the dynamic lane ends a turn at
+    /// its entry stub and at every word that a span may not run.
+    fn step_to(&self, at: u64) -> Checkpoint {
+        loop {
+            let checkpoint = self.step();
+            if checkpoint.at >= at {
+                return checkpoint;
+            }
+        }
+    }
+
     fn t0(&self) -> u64 {
         self.checkpoint().cpu.gprs[T0]
     }
@@ -609,11 +620,15 @@ fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
         );
         super::super::execution::select_clock(revision);
         warm_icache(&[GuestPc::new(LOOP_PC)]);
-        let mut end = guest.step();
-        if budget == 2 {
-            end = guest.step();
-        }
-        assert_eq!((end.at, end.count), (4, 2));
+        let end = guest.step_to(4);
+        // Only the issue clock ends a turn after the EPC write whatever the
+        // budget is, so the longer one runs on.
+        let at = if (budget, revision) == (4, Issue) {
+            6
+        } else {
+            4
+        };
+        assert_eq!((end.at, u64::from(end.count)), (at, at / 2));
         // Known block-clock counterexample. Two cycles precede this
         // instruction in either case, so the issue clock must read one.
         assert_eq!(
@@ -641,10 +656,11 @@ fn clock_oracle_uncached_inert_spin_charges_each_repeated_fetch() {
     // After the first real pair, legacy spends the remaining 240 cycles
     // on 120 more pairs. Random exposes the over-retirement.
     assert_eq!(legacy[0].cpu.cop0_random_phase, 242 % 32);
-    let batched = run(Issue, 400);
-    assert_eq!(batched.len(), 1);
-    assert_eq!(batched[0].cpu.cop0_random_phase, 8);
-    assert_eq!(batched[0], *single.last().unwrap());
+    // The stub is a turn of its own.
+    let batched = run(Issue, 321);
+    assert_eq!(batched.len(), 2);
+    assert_eq!(batched[1].cpu.cop0_random_phase, 8);
+    assert_eq!(batched[1], *single.last().unwrap());
 }
 
 #[test]
@@ -682,14 +698,16 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
                 let old = fn64_cpu_runtime::set_guest_write_boundary_observer(
                     boundary.then_some(executable),
                 );
-                let first = guest.step();
+                let first = guest.step_to(2);
                 fn64_cpu_runtime::set_guest_write_boundary_observer(old);
-                assert_eq!(first.at, if boundary { 2 } else { 4 });
                 let issue = revision == Issue;
+                // There the stub does not use up the span's allowance.
+                let whole = 4 + u64::from(issue && runner.is_none());
+                assert_eq!(first.at, if boundary { 2 } else { whole });
                 assert_eq!(first.cpu.gprs[9], u64::from(issue && !boundary));
                 let end = if boundary { guest.step() } else { first };
                 assert_eq!(end.cpu.gprs[9], u64::from(issue || boundary));
-                assert_eq!(end.at, if boundary { 6 } else { 4 });
+                assert_eq!(end.at, if boundary { 6 } else { whole });
                 assert_eq!(
                     copy_dynamic_mapped_execution_telemetry_v1()
                         .aggregates
@@ -704,7 +722,9 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
 #[test]
 fn clock_oracle_load_interlock_survives_a_real_resume() {
     use fn64_runtime::TimingRevision::{Block, Issue};
-    for revision in [Block, Issue] {
+    // Each budget suspends right after the load. The next turn is two words on
+    // the block clock, and one word with its stall on the issue clock.
+    for (revision, budget) in [(Block, 2), (Issue, 1)] {
         let guest = Guest::boot(
             &[
                 (LOOP_PC, 0x8d09_0000),
@@ -713,12 +733,14 @@ fn clock_oracle_load_interlock_survives_a_real_resume() {
             ],
             LOOP_PC,
             0x8000_4000,
-            2,
+            budget,
         );
+        guest.put(0x8000_4000, 3);
         super::super::execution::select_clock(revision);
         warm_icache(&[GuestPc::new(LOOP_PC)]);
-        assert_eq!(guest.step().at, 2);
-        assert_eq!(guest.step().at, if revision == Issue { 5 } else { 4 });
+        assert_eq!(guest.step_to(2).at, 2);
+        let next = guest.step();
+        assert_eq!((next.at, next.cpu.gprs[10]), (4, 6));
     }
 }
 
@@ -735,11 +757,11 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
         ],
         LOOP_PC - 8,
         0x8000_4000,
-        4,
+        1,
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
     warm_icache(&[GuestPc::new(LOOP_PC - 8), GuestPc::new(LOOP_PC)]);
-    assert_eq!(guest.step().at, 4);
+    assert_eq!(guest.step_to(4).at, 4);
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
     with_executor(|e| {
         e.create_thread(THREAD + 1, 11, |_, _| {
@@ -751,7 +773,7 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
     assert!(crate::run_one_step());
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
     let before = crate::sim_time();
-    assert_eq!(guest.step().at - before, 4);
+    assert_eq!(guest.step().at - before, 1);
 }
 
 #[test]
@@ -765,6 +787,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         Some(code::trap as fn64_cpu_runtime::GeneratedBankFn),
         Some(code::trap_sparse),
     ] {
+        let exact = runner.is_none();
         let guest = Guest::boot_with_static(
             &[
                 (pc, code::TRAP[0]),     // lw t1,0(t0)
@@ -774,16 +797,22 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
             ],
             pc,
             0x8000_4000,
-            2,
+            if exact { 1 } else { 2 },
             runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::TRAP.to_vec(), run)),
         );
         guest.put(0x8000_4000, 41);
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
         warm_icache(&[pc, vector].map(GuestPc::new));
-        assert_eq!(guest.step().at, 2); // Entry stub and load.
+        assert_eq!(guest.step_to(2).at, 2); // Entry stub and load.
         assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
-        assert_eq!(guest.step().at, 3); // The fault parks before exception entry.
-        assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
+        if exact {
+            // The step enters the exception and pays its two cycles.
+            assert_eq!(guest.step().at, 5);
+            assert_eq!(cpi::predecessor(), None);
+        } else {
+            assert_eq!(guest.step().at, 3); // The fault parks before exception entry.
+            assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
+        }
         assert_eq!(
             copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
             runner.is_some()
@@ -792,7 +821,8 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         assert_eq!(delivered.cpu.cop0_epc, GuestPc::new(pc + 4).sign_extended());
         assert_eq!(delivered.cpu.cop0_cause & 0x8000_007c, 8 << 2);
         assert_eq!(delivered.cpu.gprs[T3], 42);
-        assert_eq!(delivered.at, 5); // No load interlock in the handler.
+        // No load interlock in the handler.
+        assert_eq!(delivered.at, if exact { 6 } else { 5 });
     }
 }
 
@@ -813,15 +843,16 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
         ],
         LOOP_PC - 8,
         0x8000_4000,
-        4,
+        1,
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
     with_executor(|e| e.restore_cp0_clock(0, 2, false));
     warm_icache(&[LOOP_PC - 8, LOOP_PC, vector].map(GuestPc::new));
-    assert_eq!(guest.step().at, 4);
+    assert_eq!(guest.step_to(4).at, 4);
     assert!(with_executor(|e| e.cp0_timer_pending()));
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
-    let delivered = guest.step();
+    // The consumer's cycle, two for the exception, and one word without a stall.
+    let delivered = guest.step_to(8);
     assert_eq!(delivered.cpu.cop0_epc, GuestPc::new(LOOP_PC + 4).sign_extended());
     assert_eq!(delivered.cpu.cop0_cause & 0x8000_807c, 0x8000);
     assert_eq!(delivered.cpu.gprs[T3], 1);
@@ -899,27 +930,39 @@ fn quit_during_input_wait(revision: fn64_runtime::TimingRevision) {
     assert!(write_raw_mmio_word(0xa480_0000, 0x4000));
     assert!(write_raw_mmio_word(0xa480_0004, 0x1fc0_07c0));
     let poll = crate::next_device_deadline().unwrap();
-    crate::advance_virtual_time(poll - 2);
+    // The issue clock takes the stub, two NOPs and then the write, whose cycle ends
+    // at the missing poll. The four-cycle checkpoint of the block clock straddles it.
+    let (turns, lead) = match revision {
+        TimingRevision::Issue => (3, 4),
+        TimingRevision::Block => (1, 2),
+    };
+    crate::advance_virtual_time(poll - lead);
     with_executor(|exec| exec.restore_cp0_clock(0, 77, false));
 
-    // The four-cycle checkpoint straddles the missing poll. Its time target
-    // has passed to the ABI, but the executor still owes the Compare write.
-    assert!(crate::run_one_step());
+    // The time target has passed to the ABI, but the executor still owes the write.
+    for _ in 0..turns {
+        assert_eq!(crate::controller_input_wait(), None);
+        assert!(crate::run_one_step());
+    }
     let wait = ControllerInputWait { ordinal };
     assert_eq!(crate::controller_input_wait(), Some(wait));
-    assert_eq!(crate::si::held_controller_time_target(), Some(poll + 2));
-    assert_eq!(crate::sim_time(), poll - 2);
+    let (stopped, target) = match revision {
+        TimingRevision::Issue => (poll - 1, poll),
+        TimingRevision::Block => (poll - 2, poll + 2),
+    };
+    assert_eq!(crate::si::held_controller_time_target(), Some(target));
+    assert_eq!(crate::sim_time(), stopped);
     with_executor(|exec| {
         // The block clock has the new Compare already, and its place.
-        let (compare, held) = match revision {
-            TimingRevision::Issue => (77, poll + 2),
-            TimingRevision::Block => (4, poll),
+        let compare = match revision {
+            TimingRevision::Issue => 77,
+            TimingRevision::Block => 4,
         };
         assert_eq!(exec.cp0_compare(), compare);
         assert_eq!(
             exec.validate_control_evidence_invariants(),
             Err(ExecutorControlInvariantError::UncommittedTimeTarget(
-                EmulatedInstant::new(held)
+                EmulatedInstant::new(poll)
             ))
         );
     });
@@ -950,10 +993,10 @@ fn clock_oracle_count_write_resets_phase_only_at_completion() {
         for (revision, budget) in [(Block, 3), (Issue, 3), (Issue, 6), (Issue, 2)] {
             let guest = timing_writer(code::SET_COUNT, runner, 41, budget, revision);
             if budget == 2 {
-                let pause = guest.step();
+                let pause = guest.step_to(2);
                 assert_eq!((pause.at, pause.count), (2, 1));
             }
-            let end = guest.step();
+            let end = guest.step_to(3);
             let phase = with_executor(|e| e.cp0_count_phase());
             if revision == Block {
                 assert_eq!((end.at, end.count, phase), (3, 42, 1));
@@ -987,7 +1030,7 @@ fn clock_oracle_compare_acknowledges_even_a_match_on_the_last_cycle() {
         for revision in [Block, Issue] {
             let guest = timing_writer(code::ACK, runner, 2, 8, revision);
             with_executor(|e| e.restore_cp0_clock(0, 2, false));
-            let end = guest.step();
+            let end = guest.step_to(4);
             assert_eq!((end.at, end.count), (4, 2));
             with_executor(|e| {
                 assert_eq!(e.cp0_compare(), 2);
@@ -1000,7 +1043,7 @@ fn clock_oracle_compare_acknowledges_even_a_match_on_the_last_cycle() {
         // with the new deadline constraining the following dispatch.
         let guest = timing_writer(code::ACK, runner, 3, 8, Issue);
         with_executor(|e| e.restore_cp0_clock(0, 77, true));
-        assert_eq!(guest.step().at, 4);
+        assert_eq!(guest.step_to(4).at, 4);
         assert_eq!(
             copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
             runner.is_some()
@@ -1009,7 +1052,7 @@ fn clock_oracle_compare_acknowledges_even_a_match_on_the_last_cycle() {
             assert_eq!(e.cp0_compare_match_instant().get(), 6);
             assert!(!e.cp0_timer_pending());
         });
-        let next = guest.step();
+        let next = guest.step_to(6);
         assert_eq!((next.at, next.cpu.gprs[9]), (6, 2));
         assert!(with_executor(|e| e.cp0_timer_pending()));
     }
@@ -1037,7 +1080,7 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                 with_executor(|e| e.restore_cp0_clock(0, 77, false));
                 // All seven words fit, including the stub and trailing guard
                 // pair. Neither a cold fetch nor the old Compare can cut early.
-                let end = guest.step();
+                let end = guest.step_to(3);
                 let clock = with_executor(|e| {
                     (end.count, e.cp0_count_phase(), e.cp0_compare(), e.cp0_timer_pending())
                 });
@@ -1051,15 +1094,17 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                     continue;
                 }
                 assert_eq!((end.at, end.cpu.gprs[9]), (3, 0));
-                assert_eq!(
-                    copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
-                    runner.is_some()
-                );
                 let expected = match write {
                     Count(_) => ((41, 0, 77, false), 41),
                     Compare(_) => ((1, 1, 3, false), 1),
                 };
                 assert_eq!((clock, guest.step().cpu.gprs[9]), expected);
+                assert_eq!(
+                    copy_dynamic_mapped_execution_telemetry_v1()
+                        .aggregates
+                        .is_empty(),
+                    runner.is_some()
+                );
             }
         }
     }
@@ -1090,17 +1135,20 @@ fn clock_oracle_slot_count_write_lands_one_cycle_late_on_a_misaligned_target() {
         );
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
         warm_icache(&[pc, vector].map(GuestPc::new));
-        let fault = guest.step();
+        let fault = guest.step_to(if runner.is_none() { 6 } else { 2 });
         let phase = with_executor(|e| e.cp0_count_phase());
         let handler = guest.step();
         assert_eq!(handler.cpu.cop0_epc, GuestPc::new(pc + 1).sign_extended());
         assert_eq!(handler.cpu.cop0_cause & 0x8000_007c, 4 << 2);
         observations.push((fault.at, fault.count, phase, handler.cpu.gprs[9]));
     }
-    // #1057: expect (4, 0, 1, 1). The slot finishes at 3, leaving one
-    // fault cycle and the handler's NOP for Count to tick. Pin the late
-    // write at 4 until the fault and slot have separate clock boundaries.
-    assert_eq!(observations, [(4, 0, 0, 0); 3]);
+    // The slot writes Count at the end of cycle 3. Without a native bank the
+    // fault then has a cycle of its own and two for the exception, and Count
+    // reads after one more word: four cycles in all.
+    //
+    // #1057: a native bank charges the fault with the slot, so its write lands
+    // at 4. Pinned until that lane steps as well (#1087 step 7).
+    assert_eq!(observations, [(6, 1, 1, 2), (4, 0, 0, 0), (4, 0, 0, 0)]);
 }
 
 #[test]
@@ -1122,15 +1170,15 @@ fn clock_oracle_slot_count_write_keeps_the_old_wrap_match() {
         with_executor(|e| e.restore_cp0_clock(u32::MAX - 1, 0, false));
         // Cold branch pair costs 51 cycles. The old Count wraps on cycle
         // four, before the slot writes Count at the end of cycle 52.
-        let end = guest.step();
+        let end = guest.step_to(52);
         assert_eq!(end.at, 52);
+        assert!(with_executor(|e| e.cp0_timer_pending()));
+        assert_eq!(end.count, 7);
+        assert_eq!(guest.step().cpu.gprs[9], 7);
         assert_eq!(
             copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
             runner.is_some()
         );
-        assert!(with_executor(|e| e.cp0_timer_pending()));
-        assert_eq!(end.count, 7);
-        assert_eq!(guest.step().cpu.gprs[9], 7);
     }
 }
 
@@ -1169,7 +1217,12 @@ impl CompareWriter<'_> {
         };
         let mut twin = self.words.to_vec();
         *twin.iter_mut().find(|word| **word == probed).unwrap() = MFC0_T4_COUNT;
-        let cpu = first_in_loop(&self.boot(&twin, None)).cpu;
+        // A longer turn of the issue clock runs into the loop's next read.
+        let budget = match self.revision {
+            fn64_runtime::TimingRevision::Block => self.budget,
+            fn64_runtime::TimingRevision::Issue => 2,
+        };
+        let cpu = first_in_loop(&Self { budget, ..*self }.boot(&twin, None)).cpu;
         (cpu.gprs[9] as u32).wrapping_sub(cpu.gprs[12] as u32) as i32
     }
 

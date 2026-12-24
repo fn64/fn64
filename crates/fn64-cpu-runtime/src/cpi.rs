@@ -257,6 +257,16 @@ pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
     })
 }
 
+/// What fetching `line` would cost now. Changes no tag.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn line_cost(line: ICacheLine) -> u32 {
+    if lines_resident(&[line]) {
+        0
+    } else {
+        ICACHE_MISS_CYCLES
+    }
+}
+
 /// Book one AOT runner turn: the static `stall` its arms added, plus the
 /// fetch cost of the `fetched` instructions it ran in order from `entry_pc`.
 /// AOT banks are KSEG0 or KSEG1 code, whose physical address is
@@ -289,6 +299,11 @@ pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
     })
 }
 
+/// Whether a `CACHE` operation works on the instruction cache.
+pub(crate) const fn is_icache_op(op: u8) -> bool {
+    op & 3 == 0
+}
+
 /// Apply a `CACHE` instruction to the I-cache model. `op` is the instruction's
 /// 5-bit operation field, `va` its effective address and `pa` the translated
 /// address when one exists (the model indexes by it, see [`ICacheLine::new`]).
@@ -297,7 +312,7 @@ pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
 /// libultra uses with TagLo = 0) clear the indexed line; Hit Invalidate (4)
 /// clears it only when the tag matches, so it does nothing without `pa`.
 pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
-    if op & 3 != 0 {
+    if !is_icache_op(op) {
         return;
     }
     let index = (pa.unwrap_or(va) >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES;

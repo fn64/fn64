@@ -54,6 +54,11 @@ impl PendingSlot {
         self.at
     }
 
+    /// Where the branch goes once its slot has passed.
+    pub fn target(&self) -> GuestPc {
+        self.target
+    }
+
     /// A branch-likely that was not taken. Its slot passes without running.
     pub fn annulled(&self) -> bool {
         self.annulled

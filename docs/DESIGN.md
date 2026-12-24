@@ -3882,9 +3882,40 @@ in the slot, which names the branch in EPC with BD set. A save waits for both.
 A word's own exception comes before an interrupt due in the same cycle (UM Table
 6-5). An exception of the EX stage never serves the word's load-use or
 multicycle stall (UM 4.7.7). Entering a handler costs two cycles (UM 4.7).
-Only tests select the stepper so far, and no lane uses it. It cannot call the
-host yet, and the peer digest does not cover an open step. Both have to be
-settled before a lane steps.
+A step can end in a host call. A thread that HostKernel schedules stops at its
+own exception, once the entry is paid. The peer digest names the open step:
+the word, whether it has run, and where a pending slot leads.
+
+The dynamic lane runs on this clock in turns of one span or one step
+(`fn64-abi/src/recompiled/runners/exact_turns.rs`). The native lane does not
+yet. A span takes plain words from the dynamic blocks while nothing outside
+the CPU can happen or be seen, so it may end after any word and nothing
+changes. Before a span the lane samples the interrupt lines, and steps if one
+can be taken or a thread switch is due. The span then ends strictly before the
+next event (`host::event_horizon`): Compare, an OS timer, HostKernel work, a
+device deadline or an RSP wait. While the compatibility retrace ticker is armed
+that instant is unknown, and every word is stepped. Whether a word still fits
+is decided from the static stalls and the lines resident now
+(`DynamicBasicBlockRef::fitting`). A branch and its slot run together or not at
+all.
+
+Not plain (`is_plain` in `fn64-cpu-runtime/src/semantic/mod.rs`) are
+- a data access that does not land in RDRAM,
+- MTC0, DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
+- CACHE on the instruction cache, COP2, SYSCALL and BREAK,
+- a jump to a misaligned target, and a word that cannot be fetched.
+
+A plain word that turns out to raise an exception is undone: Random, FCSR, the
+link and the fetched tags are as before, and the stepper runs it. A store into
+executable memory is plain, but it is the last word of its span. Devices write
+RDRAM only when an event commits or in a device access, so a span sees no
+write but its own. A drawing batch on the renderer's worker is no exception,
+because its result is published when an event joins it.
+
+An idle or counting loop is batched after a span, up to the same instant, and
+its last partial pass is stepped. The clock-exact tests run random programs in
+both ways and compare every state a turn ends in with the stepper's
+(`tests/clock_exact/spans.rs`).
 The choices no source settles are in
 [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
 

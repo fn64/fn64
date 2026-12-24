@@ -7,7 +7,9 @@
 //!
 //! fn64's modelled cycle: a word runs one cycle after the word before it, plus
 //! its own refill, load-use and multicycle stalls. The entry stub runs at 0.
-use super::super::execution::select_clock;
+use super::super::execution::{
+    boot_thread0_catalog_live_v1, select_clock, set_catalog_block_program,
+};
 use super::super::runners::stepper::select as select_stepper;
 use super::*;
 use fn64_clock_fixtures as code;
@@ -101,10 +103,10 @@ const DYNAMIC: &[Lane] = &[Lane::Dynamic];
 const NATIVE: &[Lane] = &[Lane::Dense, Lane::Sparse, Lane::Fixed];
 
 /// One test per lane family, since the dynamic lane is fixed a step earlier.
+/// An attribute belongs to the native one.
 macro_rules! lanes {
     ($(#[$attr:meta])* $dynamic:ident, $native:ident, $check:expr) => {
         #[test]
-        $(#[$attr])*
         fn $dynamic() {
             verify(DYNAMIC, $check);
         }
@@ -116,22 +118,22 @@ macro_rules! lanes {
     };
 }
 
-/// The stepper on its own, before a lane uses it.
+/// The stepper on its own, and the dynamic lane, which uses it with spans.
 macro_rules! stepped {
     ($name:ident, $check:expr) => {
         #[test]
         fn $name() {
-            verify(STEPPED, $check);
+            verify(&[Lane::Stepped, Lane::SteppedDense, Lane::Dynamic], $check);
         }
     };
 }
 
-/// [`stepped!`] for programs that have no native bank.
+/// [`stepped!`] for programs without a native bank.
 macro_rules! stepped_alone {
     ($name:ident, $check:expr) => {
         #[test]
         fn $name() {
-            verify(&[Lane::Stepped], $check);
+            verify(&[Lane::Stepped, Lane::Dynamic], $check);
         }
     };
 }
@@ -184,6 +186,9 @@ struct Setup {
     host_kernel: bool,
     clock: TimingRevision,
     priority: fn64_runtime::Priority,
+    hosts: Vec<(u32, fn64_cpu_runtime::RecompFunc)>,
+    /// Enter the native bank at once, and run its first turn dynamically.
+    withheld: bool,
 }
 
 impl Default for Setup {
@@ -200,6 +205,8 @@ impl Default for Setup {
             host_kernel: false,
             clock: TimingRevision::Issue,
             priority: 10,
+            hosts: Vec::new(),
+            withheld: false,
         }
     }
 }
@@ -219,6 +226,7 @@ struct Guest {
     _clock: super::clock_oracle::ClockGuard,
     // Accessed only through the pointer the booted thread also holds.
     ram: *mut [u8],
+    withheld: Option<std::rc::Rc<Cell<Option<ExecutionKey>>>>,
 }
 
 impl Drop for Guest {
@@ -258,9 +266,10 @@ impl Guest {
         // Before boot: the thread resumes with the mask it was created under.
         crate::pi::set_mi_interrupt_mask(setup.mi_mask);
         ENTRY.with(|slot| slot.set(program.at + 4 * setup.entry));
-        let guest = Self {
+        let mut guest = Self {
             _clock: super::clock_oracle::ClockGuard::capture(),
             ram: Box::into_raw(vec![0u8; RAM].into_boxed_slice()),
+            withheld: None,
         };
         for (i, &word) in program.words.iter().enumerate() {
             guest.put(program.at + 4 * i as u32, word);
@@ -295,17 +304,18 @@ impl Guest {
                 )
                 .unwrap();
         }
+        let start = if setup.withheld {
+            ExecutionKey::new(INSTALL_BANK, GuestPc::new(program.at))
+        } else {
+            ExecutionKey::new(STUB_BANK, STUB_PC)
+        };
         let install = CatalogResolverInstallV1::new(
-            CatalogBlockProgramV1::new(
-                blocks,
-                ExecutionKey::new(STUB_BANK, STUB_PC),
-                InstructionBudget::new(budget).unwrap(),
-            )
-            .unwrap(),
-            HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+            CatalogBlockProgramV1::new(blocks, start, InstructionBudget::new(budget).unwrap())
+                .unwrap(),
+            HostFunctionCatalogV1::new(setup.hosts.clone()).unwrap(),
             ProgramArtifactIdentity::new([0x10; 32]),
         );
-        let mut context = test_boot_context(STUB_PC);
+        let mut context = test_boot_context(start.pc);
         context.cp0.registers[12] = setup.status;
         context.cp0.registers[14] = setup.epc;
         for (register, value) in [
@@ -322,16 +332,35 @@ impl Guest {
         ] {
             context.gprs[register] = value;
         }
-        // SAFETY: the allocation outlives the thread; see `Drop`.
-        unsafe {
-            boot_thread0_catalog_program_with_dynamic_mapped_v1(
-                guest.ram.cast(),
-                RAM,
-                install,
-                context,
-                THREAD,
-                setup.priority,
-            );
+        let ram = guest.ram.cast();
+        if setup.withheld {
+            let live = set_catalog_block_program(install, RAM);
+            live.enable_dynamic_mapped_execution_with_exact_static_key_withheld(start);
+            guest.withheld = Some(live.dynamic_withheld_static_key.clone());
+            // SAFETY: the allocation outlives the thread; see `Drop`.
+            unsafe {
+                boot_thread0_catalog_live_v1(
+                    ram,
+                    RAM,
+                    live,
+                    start,
+                    context,
+                    THREAD,
+                    setup.priority,
+                );
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                boot_thread0_catalog_program_with_dynamic_mapped_v1(
+                    ram,
+                    RAM,
+                    install,
+                    context,
+                    THREAD,
+                    setup.priority,
+                );
+            }
         }
         select_clock(setup.clock);
         with_executor(|e| e.restore_cp0_clock(0, u32::MAX, false));
@@ -379,7 +408,7 @@ impl Guest {
 
     fn run_to_handler(&self) -> bool {
         // Counted in steps: one idle batch can cross any span of guest time.
-        for _ in 0..2_000 {
+        for _ in 0..10_000 {
             if self.get(RECORD + 0x1c) != 0 {
                 return true;
             }
@@ -558,5 +587,6 @@ mod cuts;
 mod faults;
 mod saves;
 mod slots;
+mod spans;
 mod stepper;
 mod waits;

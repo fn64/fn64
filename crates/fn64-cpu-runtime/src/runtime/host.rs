@@ -2293,6 +2293,23 @@ impl<'a> Rdram<'a> {
             .is_ok_and(|address| width == 4 || self.dword_backed(address))
     }
 
+    /// Whether an access of `width` bytes at `vaddr` translates and lands
+    /// wholly in RDRAM, where no device sees it. Alignment is not checked.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline]
+    pub(crate) fn is_rdram_access(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        access: DataAccessKind,
+        width: u64,
+    ) -> bool {
+        Self::translated_backing_address(ctx, vaddr & !(width - 1), access).is_ok_and(|address| {
+            Self::physical_rdram_offset(address)
+                .is_some_and(|offset| self.storage_range_backed(offset as usize, width as usize))
+        })
+    }
+
     #[inline]
     fn translated_load_address(ctx: &RecompContext, vaddr: u64) -> Result<u64, DataAccessError> {
         Self::translated_backing_address(ctx, vaddr, DataAccessKind::Load)

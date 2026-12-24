@@ -671,6 +671,67 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
 pub(crate) struct IssuePrefix<'a> {
     pub static_stalls: &'a [u32],
     pub extra: u32,
+    /// Stop before a word that is not plain or that raises an exception, and
+    /// leave everything as that word would find it.
+    pub span: bool,
+}
+
+/// Whether a span may try `item`: nothing outside the CPU and RDRAM sees it,
+/// and it changes nothing that a span is checked against when it starts. It
+/// may still raise an exception.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline]
+fn is_plain(
+    item: &crate::dynamic_store::DecodedDynamicInstr,
+    ctx: &RecompContext,
+    mem: &Rdram<'_>,
+) -> bool {
+    use Instruction::*;
+    if item.register_only {
+        return true;
+    }
+    if let Some((access, width)) = data_access(item.instr) {
+        return mem.is_rdram_access(ctx, encoded_address(item.word, ctx), access, width);
+    }
+    match item.instr {
+        // CTC1 can select another rounding mode and then raise.
+        Mtc0 { .. } | Dmtc0 { .. } | Tlbwi | Tlbwr | Tlbr | Eret | Ctc1 { .. } => false,
+        Syscall { .. } | Break { .. } | Unknown { .. } => false,
+        Cache { op, .. } => !crate::cpi::is_icache_op(op),
+        instr => instr.optional_coprocessor() != Some(2),
+    }
+}
+
+/// Whether a span may try `branch` with its slot. The two complete together or
+/// neither starts.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+fn is_plain_pair(
+    branch: Instruction,
+    slot: &crate::dynamic_store::DecodedDynamicInstr,
+    ctx: &RecompContext,
+    mem: &Rdram<'_>,
+) -> bool {
+    // A target that cannot be fetched faults as a word of its own.
+    if let Instruction::Jr { rs } | Instruction::Jalr { rs, .. } = branch {
+        if ctx.r_u32(rs) & 3 != 0 {
+            return false;
+        }
+    }
+    // The slot sees the new link, so no address based on it is known yet.
+    let on_link =
+        data_access(slot.instr).is_some() && link_register(branch) == Some(encoded_base(slot.word));
+    !on_link && is_plain(slot, ctx, mem)
+}
+
+/// The register `branch` writes its return address to.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+fn link_register(branch: Instruction) -> Option<u8> {
+    use Instruction::*;
+    match branch {
+        Jalr { rd, .. } => Some(rd),
+        Jal { .. } | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. } => Some(31),
+        _ => None,
+    }
 }
 
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
@@ -737,15 +798,22 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     };
     let mut pc = entry.get();
     let mut retired: u32 = 0;
+    let span = timing.as_deref().is_some_and(|clock| clock.span);
+    let stop_before = |pc, retired| {
+        Ok(BlockRun::new(
+            BlockExit::Checkpoint(interp.key(pc)),
+            retired,
+        ))
+    };
 
     for i in 0..straight_count {
         if retired >= budget.get() {
-            return Ok(BlockRun::new(
-                BlockExit::Checkpoint(interp.key(pc)),
-                retired,
-            ));
+            return stop_before(pc, retired);
         }
         let item = &instrs[i];
+        if span && !is_plain(item, ctx, mem) {
+            return stop_before(pc, retired);
+        }
         if let Some(clock) = timing.as_deref_mut() {
             fetch.begin(&mut clock.extra, pc, item.pa.get());
         }
@@ -767,6 +835,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
             continue;
         }
         let writes = crate::runtime::GuestWriteMark::now();
+        let before = span.then(|| ctx.before_attempt(0));
         match interp.straight(
             FaultSite {
                 pc,
@@ -821,6 +890,13 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     retired.saturating_add(step_retired),
                 ));
             }
+            Err(_) if span => {
+                if let (Some(clock), Some(before)) = (timing, before) {
+                    clock.extra = fetch.rollback();
+                    ctx.undo_attempt(before);
+                }
+                return stop_before(pc, retired);
+            }
             Err(StepFault::Cpu { fault, attempted }) => {
                 if let Some(clock) = timing.filter(|_| attempted == 0) {
                     clock.extra = fetch.rollback();
@@ -849,13 +925,14 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
 
     if terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot {
         if !budget.can_fit(retired, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-            return Ok(BlockRun::new(
-                BlockExit::Checkpoint(interp.key(pc)),
-                retired,
-            ));
+            return stop_before(pc, retired);
         }
         let branch = instrs[straight_count];
         let delay = instrs[straight_count + 1];
+        if span && !is_plain_pair(branch.instr, &delay, ctx, mem) {
+            return stop_before(pc, retired);
+        }
+        let before = span.then(|| ctx.before_attempt(link_register(branch.instr).unwrap_or(0)));
         let delay_pc = pc.wrapping_add(4);
         let attempt_runtime_fetch = retired.saturating_add(2) < budget.get();
         // Resolve a likely condition before a link write or the slot can
@@ -905,6 +982,13 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
             }
             Ok(Step::Fallthrough { .. }) => {
                 unreachable!("a control transfer never falls through")
+            }
+            Err(_) if span => {
+                if let (Some(clock), Some(before)) = (timing, before) {
+                    clock.extra = fetch.rollback();
+                    ctx.undo_attempt(before);
+                }
+                stop_before(pc, retired)
             }
             Err(StepFault::Cpu { fault, attempted }) => {
                 if let Some(clock) = timing.filter(|_| attempted == 0) {
@@ -1056,6 +1140,16 @@ fn data_access(instr: Instruction) -> Option<(DataAccessKind, u64)> {
     })
 }
 
+/// The base register of a load or store. All of them encode it alike.
+fn encoded_base(word: u32) -> u8 {
+    (word >> 21 & 31) as u8
+}
+
+/// The address of a load or store.
+fn encoded_address(word: u32, ctx: &RecompContext) -> u64 {
+    Rdram::eff_addr(ctx.r(encoded_base(word)), word as u16 as i16)
+}
+
 /// Whether the word raises its exception in the EX stage, ahead of the
 /// load-use and multicycle stalls (UM 4.7.7).
 pub(crate) fn raises_before_stalls(instr: Instruction, ctx: &RecompContext) -> bool {
@@ -1087,8 +1181,7 @@ pub(crate) fn raises(word: u32, ctx: &RecompContext, mem: &mut Rdram<'_>) -> boo
                 | Sdl { .. }
                 | Sdr { .. }
         );
-        // Every load and store encodes its base and offset alike.
-        let addr = Rdram::eff_addr(ctx.r((word >> 21 & 31) as u8), word as u16 as i16);
+        let addr = encoded_address(word, ctx);
         return (!any_alignment && addr & (width - 1) != 0)
             || ctx
                 .translate_data_address(addr, access)

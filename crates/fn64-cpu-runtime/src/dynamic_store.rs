@@ -202,6 +202,45 @@ pub struct DynamicBasicBlockRef<'a> {
     pub lines_spanned: &'a [u8],
 }
 
+impl DynamicBasicBlockRef<'_> {
+    /// How many instructions from `entry` on end within `room` cycles.
+    /// `incoming` is the interlock of the first with the word before the block.
+    pub(crate) fn fitting(&self, entry: u32, incoming: u32, room: u32) -> u32 {
+        use crate::cpi::{fetch_is_uncached, ICACHE_MISS_CYCLES, UNCACHED_FETCH_EXTRA_CYCLES};
+        let len = self.instrs.len() as u32;
+        let uncached = fetch_is_uncached(entry);
+        // Most blocks fit even if every line has to be fetched.
+        let slowest_fetch = if uncached {
+            len * UNCACHED_FETCH_EXTRA_CYCLES
+        } else {
+            self.icache_lines.len() as u32 * ICACHE_MISS_CYCLES
+        };
+        let stalls = incoming + self.static_stalls[self.static_stalls.len() - 1];
+        if len + stalls + slowest_fetch <= room {
+            return len;
+        }
+        let (mut fetch, mut lines) = (0, 0);
+        let mut fitting = 0;
+        for (&stalls, &spanned) in self.static_stalls.iter().zip(self.lines_spanned) {
+            if uncached {
+                fetch += UNCACHED_FETCH_EXTRA_CYCLES;
+            } else {
+                // The lines of one block never displace each other: a block and
+                // its slot span less than the cache.
+                while lines < usize::from(spanned) {
+                    fetch += crate::cpi::line_cost(self.icache_lines[lines]);
+                    lines += 1;
+                }
+            }
+            if fitting + 1 + incoming + stalls + fetch > room {
+                break;
+            }
+            fitting += 1;
+        }
+        fitting
+    }
+}
+
 /// Identifies one state of the static program and its precompiled generations.
 /// While it is unchanged, `stop_before_pc` and `reserved_by_static_program`
 /// must answer the same for the same argument.

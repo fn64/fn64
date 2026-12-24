@@ -2,7 +2,7 @@
 use super::*;
 
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: a cut changes where an interrupt lands"]
+    #[ignore = "#1087 step 7: a cut changes where an interrupt lands"]
     s6_every_slice_budget_gives_the_same_interrupt_dynamic,
     s7_every_slice_budget_gives_the_same_interrupt_native,
     sweep(
@@ -38,13 +38,13 @@ fn spin(program: Program, word: u64, from: u64) -> impl Fn(Lane, &mut Report) {
     }
 }
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: a batch's last pass is not stepped"]
+    #[ignore = "#1087 step 7: a batch's last pass is not stepped"]
     s6_an_event_lands_exactly_in_an_idle_batch_dynamic,
     s7_an_event_lands_exactly_in_an_idle_batch_native,
     spin(program!(XSPIN, xspin, xspin_sparse, xspin_fixed), 1, 3_000)
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: a batch's last pass is not stepped"]
+    #[ignore = "#1087 step 7: a batch's last pass is not stepped"]
     s6_an_event_lands_exactly_in_an_uncached_idle_batch_dynamic,
     s7_an_event_lands_exactly_in_an_uncached_idle_batch_native,
     spin(

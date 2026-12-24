@@ -11,7 +11,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_lands_on_its_own_word_dynamic,
     s7_an_interrupt_lands_on_its_own_word_native,
     sweep(
@@ -29,7 +29,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_in_a_load_use_stall_lands_on_the_consumer_dynamic,
     s7_an_interrupt_in_a_load_use_stall_lands_on_the_consumer_native,
     sweep(
@@ -47,7 +47,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_in_a_multiply_lands_on_the_multiply_dynamic,
     s7_an_interrupt_in_a_multiply_lands_on_the_multiply_native,
     sweep(
@@ -65,7 +65,7 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_compare_in_a_multiply_lands_on_the_multiply_dynamic,
     s7_compare_in_a_multiply_lands_on_the_multiply_native,
     sweep(
@@ -125,7 +125,7 @@ stepped!(
     dma_started_inside_a_slice
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_dma_completes_its_latency_after_its_own_store_dynamic,
     s7_a_dma_completes_its_latency_after_its_own_store_native,
     dma_started_inside_a_slice
@@ -154,7 +154,7 @@ stepped!(
     cold_read_across_an_event
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_cold_read_sees_the_event_due_in_its_refill_dynamic,
     s7_a_cold_read_sees_the_event_due_in_its_refill_native,
     cold_read_across_an_event
@@ -191,7 +191,7 @@ stepped!(
     cold_vi_current
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_cold_vi_current_read_sees_its_own_line_dynamic,
     s7_a_cold_vi_current_read_sees_its_own_line_native,
     cold_vi_current
@@ -225,7 +225,7 @@ stepped!(
     masked_vi_in_cause
 );
 lanes!(
-    #[ignore = "#1087 steps 6 and 7: the lane does not step yet"]
+    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_cause_drops_ip2_when_the_guest_acknowledges_a_masked_vi_dynamic,
     s7_cause_drops_ip2_when_the_guest_acknowledges_a_masked_vi_native,
     masked_vi_in_cause
@@ -299,6 +299,7 @@ fn cold_vi_current_of_a_later_field(lane: Lane, report: &mut Report) {
         .unwrap();
     for epoch in 1..=9 {
         let setup = Setup {
+            budget: 1,
             status: 0,
             warm: 8,
             ..Setup::default()
@@ -494,7 +495,8 @@ stepped!(
 );
 
 /// A save falls between steps, never inside one, and changes nothing.
-/// `inside` of the first twelve scheduling turns end inside a step.
+/// `inside` of the stepper's first twelve scheduling turns end inside a step.
+/// Where a lane's own turns end is free.
 pub(super) fn save_between_steps(
     program: Program,
     warm: u32,
@@ -530,7 +532,9 @@ pub(super) fn save_between_steps(
             LoadableState::decode(&state).unwrap().restore().unwrap();
             report.check(format_args!("saved after {steps}"), guest.taken(), want);
         }
-        report.check("saves refused", refused, inside);
+        if STEPPED.contains(&lane) {
+            report.check("saves refused", refused, inside);
+        }
     }
 }
 stepped!(
@@ -565,6 +569,7 @@ fn late_input_inside_a_step(lane: Lane, report: &mut Report) {
     let program = program!(XCOLD_MI, xcold_mi, xcold_mi_sparse, xcold_mi_fixed);
     let run = |input: Input, lead: u64| {
         let setup = Setup {
+            budget: 1,
             status: 0,
             warm: 8,
             ..Setup::default()
