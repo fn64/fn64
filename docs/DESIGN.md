@@ -1716,12 +1716,17 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   formats are refused as before; in-game saves are untouched. Online peers
   compare the cache tags and that word as well, on the issue clock only, so
   digests recorded on the block clock keep their value.
+- **A state that can never fit is refused first.** `LoadableState::check` reads
+  the clock, cache size, CPU registers and clock, RDRAM size, accessories, save
+  chip and whether there is a renderer. Load, Undo and Redo ask it before the
+  guest runs on, a hook runs or a history entry gets another number, and again
+  once the session has settled. The renderer checks its own part only when the
+  state is applied, because it may still be drawing.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on
   one side is the host's business unless the other side holds a Controller Pak.
-  `restore_session` checks this first, before the guest runs on, a history entry
-  is written or a save file is touched, so Load, Undo and Redo all obey it.
+  `LoadableState::check` covers this too.
 - **Player saves are never lost to Undo and Load.** A loaded state's in-game
   save (cartridge save and Controller Pak) becomes the active one and stays
   active after a restart. The in-game save it displaces stays in the history and

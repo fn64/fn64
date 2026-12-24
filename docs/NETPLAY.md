@@ -217,6 +217,10 @@ metadata, and program compatibility policy. The digest compares the exposed
 runtime state after commitment, including guest-visible renderer or audio
 writes already published to RDRAM.
 
+**Known limit:** a parked program's general registers and PC live in its
+coroutine, so two sessions that differ only there have equal digests until the
+difference reaches memory or a device. That holds on both clocks (#1087).
+
 ## Loopback delayed lockstep
 
 Start one `LoopbackLockstepSession` per peer with a `LockstepSessionConfig`.

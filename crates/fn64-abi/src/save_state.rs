@@ -468,11 +468,21 @@ impl LoadableState {
         self.0.executor.controller_pak_image(port)
     }
 
-    /// Refuse a session whose controllers hold another accessory, or which
-    /// charges for RDP work by another policy, than the one this state was made
-    /// with. The host decides both, so running the guest does not change the
-    /// answer.
-    pub fn check_session(&self) -> Result<(), SaveStateError> {
+    /// Refuse a state this session can never take, such as one another clock,
+    /// save chip, accessory or RDP policy made. The host decides all of that, so running
+    /// the guest does not change the answer. Changes nothing, so ask before
+    /// anything that does. [`Self::restore`] asks again.
+    pub fn check(&self) -> Result<(), SaveStateError> {
+        if let Some(blocker @ SaveBlocker::Unsupported(_)) = load_blocker() {
+            return Err(blocker.into());
+        }
+        self.check_session()?;
+        check_state(&self.0)
+    }
+
+    /// The controllers must hold the accessories the state was made with, and
+    /// RDP work must be charged by the same policy.
+    fn check_session(&self) -> Result<(), SaveStateError> {
         if self.0.rdp_work.policy != rdp_policy_name() {
             return Err(SaveStateError::Incompatible(
                 "it was made under another FN64_RDP_RETIREMENT_POLICY",
@@ -592,8 +602,41 @@ fn read_session() -> Result<SessionState, SaveStateError> {
     })
 }
 
+/// Whether `state` can belong to this session. Reads only. The renderer may
+/// still be at work, so what it says of its own part waits for [`apply`].
+fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
+    let SessionState { runner, executor, fabric, renderer, rdram, .. } = state;
+    let refuse = |reason| Err(SaveStateError::Incompatible(reason));
+    if runner.clock != live_clock() {
+        return refuse("another CPU clock made it");
+    }
+    if runner.icache_tags.len() != fn64_cpu_runtime::cpi::icache_tags().len() {
+        return refuse("the instruction cache has another size");
+    }
+    if !RecompContext::accepts_evidence_snapshot_v1(&runner.cpu.0) {
+        return refuse("the CPU registers are impossible");
+    }
+    if rdram.0.len() != DEFAULT_RDRAM_SIZE {
+        return refuse("RDRAM has another size");
+    }
+    if !executor.is_possible() {
+        return refuse("the CPU clock is impossible");
+    }
+    if !with_executor(|live| live.accepts_state(executor)) {
+        return refuse("the CPU thread differs");
+    }
+    if !with_host(|live| live.device_fabric.accepts_cartridge_save(&fabric.cartridge)) {
+        return refuse("the cartridge save type differs");
+    }
+    if task_dispatch::RENDER_BACKEND.with_borrow(Option::is_some) != renderer.is_some() {
+        return refuse("the renderer differs");
+    }
+    Ok(())
+}
+
 /// Every check that can fail runs before the first owner changes.
 fn apply(state: SessionState) -> Result<(), SaveStateError> {
+    check_state(&state)?;
     let SessionState {
         runner,
         executor,
@@ -605,32 +648,13 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
         renderer,
         rdram,
     } = state;
-    let refuse = |reason| Err(SaveStateError::Incompatible(reason));
-    if runner.clock != live_clock() {
-        return refuse("another CPU clock made it");
-    }
-    let Ok(icache_tags) = runner.icache_tags.try_into() else {
-        return refuse("the instruction cache has another size");
-    };
-    if !RecompContext::accepts_evidence_snapshot_v1(&runner.cpu.0) {
-        return refuse("the CPU registers are impossible");
-    }
-    if rdram.0.len() != DEFAULT_RDRAM_SIZE {
-        return refuse("RDRAM has another size");
-    }
-    if !with_executor(|live| live.accepts_state(&executor)) {
-        return refuse("the CPU thread differs");
-    }
-    if !with_host(|live| live.device_fabric.accepts_cartridge_save(&fabric.cartridge)) {
-        return refuse("the cartridge save type differs");
-    }
+    let icache_tags = runner.icache_tags.try_into().expect("counted by check_state");
     task_dispatch::RENDER_BACKEND.with_borrow_mut(|backend| match (backend, &renderer) {
         (Some(backend), Some(state)) => backend
             .backend_mut("load state")
             .load_renderer_state(&state.0)
             .map_err(SaveStateError::from),
-        (None, None) => Ok(()),
-        _ => refuse("the renderer differs"),
+        _ => Ok(()),
     })?;
 
     task_dispatch::clear_gpu_resident_ranges();

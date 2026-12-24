@@ -10,7 +10,8 @@
 //!
 //! **Steps.** Safety capture runs inside [`super::restore_session`]'s
 //! `before_apply` hook, strictly after `settle(load_blocker)` and right before
-//! the target state applies.
+//! the target state applies. A target this session can never take is refused
+//! first: the guest has not run, no hook was called and no file has moved.
 //!
 //! - `Load` captures the live state onto the undo stack. Undone states still on
 //!   the redo stack move below it, the most recently played one on top, so
@@ -44,7 +45,8 @@ use super::meta::{
     verify_file_integrity_and_meta, SlotMeta, MASTER_CLOCK_HZ,
 };
 use super::{
-    files, restore_session, LoadableState, SaveStateError, StateFileError, MAX_FILE_BYTES,
+    files, restore_session, settle_for, LoadableState, SaveStateError, StateFileError,
+    MAX_FILE_BYTES,
 };
 use fn64_runtime::multiplayer::CONTROLLER_PORT_COUNT;
 use sha2::{Digest, Sha256};
@@ -484,6 +486,7 @@ impl UndoRing {
         capture_safety: impl FnOnce() -> Result<Vec<u8>, SaveStateError>,
         before_apply_backup: impl FnOnce(&LoadableState) -> Result<(), E>,
     ) -> Result<UndoEntry, UndoLoadError<E>> {
+        settle_for(&target).map_err(UndoLoadError::Restore)?;
         self.renumber_if_needed();
         let staged = self.run_restore_transaction(
             target,
@@ -541,8 +544,8 @@ impl UndoRing {
     }
 
     /// Step along `source` (`Undo` -> store replaced on `Redo`, or `Redo` ->
-    /// store replaced on `Undo`). An error leaves the session and every file as
-    /// they were.
+    /// store replaced on `Undo`). An error leaves the session and the contents of
+    /// every file as they were; if no entry fits, their names too.
     fn step_history<E>(
         &mut self,
         source: StackKind,
@@ -560,13 +563,14 @@ impl UndoRing {
                 StackKind::Redo => UndoLoadError::NothingToRedo,
             });
         }
-        self.renumber_if_needed();
 
         let mut damaged = 0;
         let mut unrestorable = 0;
         let mut reason = String::new();
-        for idx in (0..self.stack(source).len()).rev() {
-            let seq = self.stack(source)[idx].entry.seq;
+        let mut older = self.stack(source).len();
+        while let Some(idx) = older.checked_sub(1) {
+            older = idx;
+            let mut seq = self.stack(source)[idx].entry.seq;
             let (target, checksum) = match self.read_state(source, seq) {
                 Ok(read) => read,
                 Err(error) => {
@@ -580,10 +584,25 @@ impl UndoRing {
             };
             let restored_saves = InGameSaves::of(&target);
             let ready = target
-                .check_session()
+                .check()
                 .map_err(UndoLoadError::Restore)
-                .and_then(|()| save_files.check(&target).map_err(UndoLoadError::BeforeApply));
+                .and_then(|()| {
+                    save_files
+                        .check(&target)
+                        .map_err(UndoLoadError::BeforeApply)
+                })
+                .and_then(|()| settle_for(&target).map_err(UndoLoadError::Restore));
             let attempt = ready.and_then(|()| {
+                for (old, new) in self.renumber_if_needed() {
+                    if (old.kind, old.seq) == (source, seq) {
+                        seq = new.seq;
+                        break;
+                    }
+                }
+                // Renumbering also drops entries that went bad.
+                older = self
+                    .stack(source)
+                    .partition_point(|held| held.entry.seq < seq);
                 self.run_restore_transaction(
                     target,
                     dest,
@@ -610,7 +629,7 @@ impl UndoRing {
             // restored file is the only durable copy of its saves until
             // `persist` succeeds.
             let not_persisted = save_files.persist(&restored_saves).err();
-            self.stack_mut(source).truncate(idx);
+            self.stack_mut(source).truncate(older);
             let restored = SeenFile {
                 kind: source,
                 seq,
@@ -745,10 +764,10 @@ impl UndoRing {
     /// If an entry's number leaves no room above it, give every entry the
     /// lowest free number that keeps the order. A stop part way loses no entry,
     /// but some then have both their old and new number, so the next run offers
-    /// those steps twice.
-    fn renumber_if_needed(&mut self) {
+    /// those steps twice. Returns the moves that lasted.
+    fn renumber_if_needed(&mut self) -> Vec<(SeenFile, SeenFile)> {
         if self.next_seq <= RENUMBER_ABOVE {
-            return;
+            return Vec::new();
         }
         let mut all: Vec<SeenFile> = Vec::new();
         for kind in [StackKind::Undo, StackKind::Redo] {
@@ -781,10 +800,13 @@ impl UndoRing {
                 free = old.seq + 1;
             }
         }
-        for (old, new) in self.finish_moves(moves) {
-            self.renumber(&new, &old);
+        let undone = self.finish_moves(moves.clone());
+        for (old, new) in &undone {
+            self.renumber(new, old);
         }
         self.next_seq = self.highest_seq() + 1;
+        moves.retain(|moved| !undone.contains(moved));
+        moves
     }
 
     fn renumber(&mut self, from: &SeenFile, to: &SeenFile) {

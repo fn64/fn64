@@ -88,16 +88,90 @@ fn s2_a_save_from_another_clock_is_refused() {
     }
 }
 
-/// Peers whose next word would cost differently are not in the same state.
-/// Digests recorded on the block clock keep their value.
+/// A load replaces the tags and the last word whatever the running session
+/// holds, and an absent last word replaces a present one.
 #[test]
-fn s2_peers_compare_the_last_word_and_the_cache_tags() {
+fn s2_a_load_replaces_the_cache_tags_and_the_last_word() {
+    let program = program!(XSAVE, xsave, xsave_sparse, xsave_fixed);
+    let _guest = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
+    assert!(crate::run_one_step());
+    let load = 0x8fa8_0000;
+    let set = |last: Option<u32>, tag: u32| {
+        cpi::restore_icache_tags(&std::array::from_fn(|line| tag + line as u32));
+        cpi::restore_predecessor(last);
+    };
+    for (saved, live) in [(None, Some(load)), (Some(load), None)] {
+        set(saved, 0x20);
+        let tags = cpi::icache_tags();
+        let state = LoadableState::decode(&capture().unwrap()).unwrap();
+        set(live, 0x40);
+        assert_ne!(cpi::icache_tags(), tags);
+        state.restore().unwrap();
+        assert_eq!(cpi::predecessor(), saved);
+        assert_eq!(cpi::icache_tags(), tags);
+    }
+}
+
+/// Fields that decode but that no session of this build can hold.
+#[test]
+fn s2_an_impossible_save_is_refused_before_anything_changes() {
+    let program = program!(XSAVE, xsave, xsave_sparse, xsave_fixed);
+    let setup = Setup {
+        budget: 4,
+        ..Setup::default()
+    };
+    let _guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+    assert!(crate::run_one_step());
+    let state = capture().unwrap();
+    let name = state.windows(8).position(|at| at == b"issue-v2").unwrap();
+    let tags = name + 8;
+    assert_eq!(state[tags..tags + 8], 512u64.to_le_bytes());
+    let last_word = tags + 8 + 4 * 512;
+    assert_eq!(state[last_word], 1);
+
+    // The executor's clocks follow: the running thread, the flag, the last
+    // thread, the time, its bias, Count and then the phase.
+    let mut time = last_word + 5;
+    time += 1 + 4 * usize::from(state[time]) + 1;
+    time += 1 + 4 * usize::from(state[time]);
+    assert_eq!(state[time..time + 8], crate::sim_time().to_le_bytes());
+    let phase = time + 20;
+    assert!(state[phase] <= 1);
+
+    let mut older_revision = state.clone();
+    older_revision[tags - 1] = b'1';
+    let mut short_cache = state.clone();
+    short_cache[tags..tags + 8].copy_from_slice(&511u64.to_le_bytes());
+    short_cache.drain(last_word - 4..last_word);
+    let mut late_phase = state.clone();
+    late_phase[phase] = 2;
+    for (altered, reason) in [
+        (older_revision, "another CPU clock"),
+        (short_cache, "instruction cache"),
+        (late_phase, "CPU clock is impossible"),
+    ] {
+        let refused = LoadableState::decode(&altered).unwrap().restore();
+        let refused = refused.expect_err(reason).to_string();
+        assert!(refused.contains(reason), "{refused}");
+        assert!(capture().unwrap() == state, "{reason}: the session changed");
+    }
+    // The last word's presence byte is checked while decoding.
+    let mut damaged = state;
+    damaged[last_word] = 2;
+    assert!(matches!(
+        LoadableState::decode(&damaged).err(),
+        Some(SaveStateError::Malformed(_))
+    ));
+}
+
+/// The digest two peers compare, after an authoritative input is installed.
+fn with_peer_digest(check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStateDigest)) {
     use fn64_runtime::{
         bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
         NetplaySessionId,
     };
     let program = program!(XLINE, xline, xline_sparse, xline_fixed);
-    let guest = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
+    let _guest = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
     let session = NetplaySessionId::from_bytes([0x87; 16]);
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
     let first = ControllerPollOrdinal::new(0);
@@ -106,20 +180,43 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
     let _input =
         crate::AuthoritativeControllerInput::install(Box::new(source), session, ports, first)
             .unwrap();
-    let digest = || crate::simulation_state_digest().unwrap();
+    check(&|| crate::simulation_state_digest().unwrap());
+}
 
-    let base = digest();
-    cpi::retire_straight(0x8fa8_0000);
-    let after_load = digest();
-    assert_ne!(base, after_load);
-    cpi::flush_predecessor();
-    assert_eq!(base, digest());
-    cpi::icache_op(0, PC, None);
-    assert_ne!(base, digest());
+/// The value is the one the code before #1087 gives. It may change only with
+/// the digest's domain, because recordings hold such digests.
+#[test]
+fn s2_a_block_clock_digest_keeps_its_value() {
+    with_peer_digest(|digest| {
+        select_clock(TimingRevision::Block);
+        let hex: String = digest()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "76ca5b999ed6074b2bfd9f9d0b8214b9990bd463bd7232794db77d3435304ad9"
+        );
+    });
+}
 
-    select_clock(TimingRevision::Block);
-    let block = digest();
-    cpi::reset_icache();
-    assert_eq!(block, digest());
-    drop(guest);
+/// Peers whose next word would cost differently are not in the same state.
+#[test]
+fn s2_peers_compare_the_last_word_and_the_cache_tags() {
+    with_peer_digest(|digest| {
+        let base = digest();
+        cpi::retire_straight(0x8fa8_0000);
+        let after_load = digest();
+        assert_ne!(base, after_load);
+        cpi::flush_predecessor();
+        assert_eq!(base, digest());
+        cpi::icache_op(0, PC, None);
+        assert_ne!(base, digest());
+
+        select_clock(TimingRevision::Block);
+        let block = digest();
+        cpi::reset_icache();
+        assert_eq!(block, digest());
+    });
 }

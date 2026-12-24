@@ -267,18 +267,26 @@ pub fn capture_session() -> Result<Vec<u8>, SaveStateError> {
     fn64_abi::save_state::capture()
 }
 
+/// Step the session to an instant `state` can replace it at. A state that does
+/// not fit is refused before the guest runs, and again if the host has changed
+/// the session since.
+fn settle_for(state: &LoadableState) -> Result<(), SaveStateError> {
+    state.check()?;
+    settle(load_blocker)?;
+    state.check()
+}
+
 /// Replace this thread's session. An error leaves it running where it was.
 ///
 /// Settling runs the guest, which can still write the player's saves.
 /// `before_apply` runs after that and right before the state replaces them, so
 /// back them up there and nowhere earlier. Its error cancels the load. A state
-/// made with another controller accessory or RDP policy is refused before any of that.
+/// this session can never take is refused before any of that.
 pub fn restore_session<E: From<SaveStateError>>(
     state: LoadableState,
     before_apply: impl FnOnce(&LoadableState) -> Result<(), E>,
 ) -> Result<(), E> {
-    state.check_session()?;
-    settle(load_blocker)?;
+    settle_for(&state)?;
     before_apply(&state)?;
     Ok(state.restore()?)
 }

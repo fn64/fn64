@@ -451,6 +451,144 @@ fn a_state_holds_what_the_rdp_policy_charges_by_and_loads_only_under_it() {
     });
 }
 
+/// States of this session, made on the issue clock and then altered so that
+/// they decode but can never load, each with part of the reason.
+fn states_that_cannot_fit() -> [(Vec<u8>, &'static str); 3] {
+    use fn64_cpu_runtime::cpi;
+    let other_clock = capture_session().expect("capture");
+    cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+    let state = capture_session().expect("capture");
+    let name = state
+        .windows(8)
+        .position(|at| at == b"issue-v2")
+        .expect("clock name");
+    let tags = name + 8;
+    assert_eq!(state[tags..tags + 8], 512u64.to_le_bytes());
+    let mut older_revision = state.clone();
+    older_revision[tags - 1] = b'1';
+    let mut short_cache = state;
+    short_cache[tags..tags + 8].copy_from_slice(&511u64.to_le_bytes());
+    short_cache.drain(tags + 8..tags + 12);
+    [
+        (other_clock, "another CPU clock"),
+        (older_revision, "another CPU clock"),
+        (short_cache, "instruction cache"),
+    ]
+}
+
+/// Settling would commit the pending save, and making room for a new entry
+/// would rename the old ones, so the refusal has to come before both.
+fn a_state_that_cannot_fit_changes_nothing(route: &'static str) {
+    on_session_thread(move || {
+        let root = tempfile::tempdir().expect("temp dir");
+        let save = root.path().join("game.sav");
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(
+            fn64_runtime::FileSaveStorage::open_for_device(&save, fn64_runtime::SaveType::Eeprom4k)
+                .expect("save file"),
+        ));
+        let states = states_that_cannot_fit();
+        write_eeprom_block(*b"progress");
+        for (case, (state, reason)) in states.iter().enumerate() {
+            let dir = root.path().join(format!("history-{case}"));
+            let names = UndoRing::new(dir.clone(), ROM);
+            let file = encode_file_with_meta(ROM, &SlotMeta::default(), state);
+            let highest = u64::MAX / 2;
+            for path in [names.path_for(highest), names.redo_path_for(highest - 1)] {
+                write_atomically(&path, &file).expect("write entry");
+            }
+            let everything = || {
+                let history: std::collections::BTreeMap<_, _> = std::fs::read_dir(&dir)
+                    .expect("history")
+                    .map(|entry| entry.expect("entry").path())
+                    .map(|path| (path.clone(), std::fs::read(path).expect("read")))
+                    .collect();
+                (
+                    fn64_abi::sim_time(),
+                    std::fs::read(&save).expect("save file"),
+                    history,
+                )
+            };
+            let mut ring = UndoRing::open(dir.clone(), ROM);
+            assert_eq!((ring.len(), ring.redo_len()), (1, 1));
+            let before = everything();
+            let mut hooks = 0;
+            let hook = |_: &LoadableState| {
+                hooks += 1;
+                Ok::<(), io::Error>(())
+            };
+            let meta = SlotMeta::default();
+            let refused = match route {
+                "load" => {
+                    let state = LoadableState::decode(state).expect("decode");
+                    ring.load_with_undo(state, meta, hook).map(drop)
+                }
+                "undo" => ring.undo_load(meta, hook).map(drop),
+                _ => ring.redo_load(meta, hook).map(drop),
+            }
+            .expect_err("nothing may load")
+            .to_string();
+            let after = everything();
+            assert_eq!(after.0, before.0, "{route}: the guest ran");
+            assert!(after.1 == before.1, "{route}: the save file changed");
+            assert!(after.2.keys().eq(before.2.keys()), "{route}: {:?}", after.2.keys());
+            assert!(after.2 == before.2, "{route}: the history changed");
+            assert_eq!(hooks, 0, "{route}");
+            assert!(refused.contains(reason), "{route}: {refused}");
+            assert!(load_blocker().is_some(), "the chip is still at it");
+        }
+    });
+}
+
+#[test]
+fn a_load_that_cannot_fit_is_refused_before_the_guest_runs_or_a_file_moves() {
+    a_state_that_cannot_fit_changes_nothing("load");
+}
+
+#[test]
+fn an_undo_that_cannot_fit_is_refused_before_the_guest_runs_or_a_file_moves() {
+    a_state_that_cannot_fit_changes_nothing("undo");
+}
+
+#[test]
+fn a_redo_that_cannot_fit_is_refused_before_the_guest_runs_or_a_file_moves() {
+    a_state_that_cannot_fit_changes_nothing("redo");
+}
+
+/// The entry an undo restores can get a new number on the way, and the ones
+/// above it that do not fit are passed over under either number.
+#[test]
+fn an_undo_past_an_entry_that_does_not_fit_can_renumber_both() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let [_, (misfit, _), _] = states_that_cannot_fit();
+        let [oldest, target] = [1, 2].map(|n| next_state_with_save([n; 8]));
+        run_field();
+        let live = capture_session().expect("capture");
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("undo");
+        let highest = u64::MAX / 2;
+        let names = UndoRing::new(dir.clone(), ROM);
+        let file = |state: &[u8]| encode_file_with_meta(ROM, &SlotMeta::default(), state);
+        for (seq, state) in [(5, &oldest), (highest - 1, &target), (highest, &misfit)] {
+            write_atomically(&names.path_for(seq), &file(state)).expect("write entry");
+        }
+        let mut ring = UndoRing::open(dir.clone(), ROM);
+        let ok = |_: &LoadableState| Ok::<(), io::Error>(());
+        let done = ring.undo_load(SlotMeta::default(), ok).expect("undo");
+        assert_eq!((done.skipped_unrestorable, done.not_persisted), (1, None));
+        assert!(capture_session().expect("capture") == target);
+        assert_eq!((ring.len(), ring.redo_len()), (1, 1));
+        let kept: Vec<Vec<u8>> = UndoRing::open(dir, ROM)
+            .entries()
+            .map(|entry| ring.read_seq(entry.seq).expect("read"))
+            .collect();
+        assert!(kept == [oldest, misfit], "only the restored entry is gone");
+        ring.redo_load(SlotMeta::default(), ok).expect("redo");
+        assert!(capture_session().expect("capture") == live);
+    });
+}
+
 const ROM: [u8; 32] = [7; 32];
 
 #[test]

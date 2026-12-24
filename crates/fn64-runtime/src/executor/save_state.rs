@@ -68,6 +68,12 @@ impl ExecutorState {
         self.clocks.sim_time.get()
     }
 
+    /// Whether the clocks hold values the CPU can. `Count` advances every
+    /// second cycle, so its phase is zero or one.
+    pub fn is_possible(&self) -> bool {
+        self.clocks.cp0_count_phase <= 1
+    }
+
     /// Raw bank image of the Controller Pak that was mounted in `port`.
     pub fn controller_pak_image(&self, port: usize) -> Option<&[u8]> {
         self.peripherals.controller_pak_image(port)

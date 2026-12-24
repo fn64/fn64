@@ -718,7 +718,7 @@ mod session {
             let state = LoadableState::decode(&self.slots.read(session_slot(slot))?)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
-            state.check_session()?;
+            state.check()?;
             files.check(&state)?;
             self.undo
                 .load_with_undo(state, safety_meta(safety_thumbnail), |next| {
@@ -1452,9 +1452,8 @@ mod session {
                 states.save(StateSlot::One, None);
                 states.finish();
 
-                // Switch live save device to EEPROM 16K so `state.restore()` fails
-                // with `Incompatible` AFTER `stage_write` has already written
-                // `undo-1.fn64state` inside `before_apply`.
+                // Switch live save device to EEPROM 16K: the state no longer fits
+                // and is refused before anything is staged.
                 fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
                     fn64_runtime::SaveType::Eeprom16k,
                 )));
