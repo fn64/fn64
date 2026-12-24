@@ -200,11 +200,21 @@ itself.
 
 A cartridge save file that cannot be created, written or synced does not end the
 game (`cartridge_file.rs`). What it refuses stays in memory, the game goes on
-with it, and every later save, and every request to leave, tries again with a
-complete new file that takes the old one's place. The usual write goes straight
-into the file, as before; if it fails half way, fn64 puts the old bytes back,
-which works unless the disk refuses that too. A file of another size, which
-something else put there, is never replaced.
+with it, and every later save, and every request to leave, tries again. fn64
+never replaces that file. It creates one only if there is none, never over one
+that another window made meanwhile, and otherwise writes the changed bytes in
+place; if that fails half way, it puts the old bytes back, which works unless
+the disk refuses that too. A retry writes only what was refused, or what a
+failed sync left in doubt. If another window has changed any of those bytes in
+the meantime, the retry writes nothing: the file keeps that window's save, this
+game keeps its own in memory, and the warning stays until the game itself saves
+to the same place again.
+
+Links in the path of the save are followed once, when the game starts, and the
+save stays at that place. A link that is changed later does not move it. If that
+place itself leads elsewhere later, or its folder is gone, nothing is written
+until it is back. If a link leads to a folder that is not there when the game
+starts, the game plays with a save in memory, and says so.
 
 "Has read" means that exactly this message was on screen for a second when the
 player asked (`leave.rs`). Time while the window is minimized or covered does not

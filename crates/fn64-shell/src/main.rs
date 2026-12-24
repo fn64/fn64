@@ -923,9 +923,13 @@ mod game {
             .parent()
             .map(std::fs::create_dir_all)
             .unwrap_or(Ok(()))
-            // Creates it, and fills up a shorter one.
-            .and_then(|()| fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type))
-            .and_then(|_| crate::cartridge_file::CartridgeFile::open(&save_path, save_type));
+            // Fills up a shorter file. `CartridgeFile` makes one that is missing.
+            .and_then(|()| {
+                if save_path.exists() {
+                    fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type)?;
+                }
+                crate::cartridge_file::CartridgeFile::open(&save_path, save_type)
+            });
         match open_result {
             Ok(storage) => {
                 println!(

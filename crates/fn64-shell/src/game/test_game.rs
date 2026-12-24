@@ -725,17 +725,22 @@ fn a_first_save_whose_file_cannot_be_created_keeps_the_player() {
 #[cfg(unix)]
 #[test]
 fn a_disk_that_is_full_when_the_player_leaves_harms_neither_save() {
-    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
-    let file = game.save_file(&dir);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let mut chip = vec![0xff; SaveType::FlashRam.byte_len()];
-    chip[0x4000..].fill(0x5a);
-    std::fs::write(&file, &chip).unwrap();
-    let output = game.play_in(&dir, "leave, full disk");
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(said.contains("STAYED, THEN STORED"), "{output:?}");
-    chip[..4].copy_from_slice(&RED.to_be_bytes().repeat(2));
-    assert!(std::fs::read(&file).unwrap() == chip);
+    let mut old = vec![0xff; SaveType::FlashRam.byte_len()];
+    old[0x4000..].fill(0x5a);
+    for before in [Some(old), None] {
+        let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+        let file = game.save_file(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if let Some(chip) = &before {
+            std::fs::write(&file, chip).unwrap();
+        }
+        let output = game.play_in(&dir, "leave, full disk");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("STAYED, THEN STORED"), "{output:?}");
+        let mut chip = before.unwrap_or(vec![0xff; SaveType::FlashRam.byte_len()]);
+        chip[..4].copy_from_slice(&RED.to_be_bytes().repeat(2));
+        assert!(std::fs::read(&file).unwrap() == chip);
+    }
 }
 
 /// The last report of a trial that ended well.
