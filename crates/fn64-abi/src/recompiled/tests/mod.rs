@@ -1579,6 +1579,8 @@ mod bootstrap_writers;
 mod c_adapter;
 mod canonical_install;
 #[cfg(feature = "dynamic-mapped-runtime")]
+mod clock_exact;
+#[cfg(feature = "dynamic-mapped-runtime")]
 mod clock_oracle;
 #[cfg(feature = "dynamic-mapped-runtime")]
 mod counter_loop;
