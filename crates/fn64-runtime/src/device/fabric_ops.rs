@@ -852,23 +852,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     && resume_start < self.dpc.end
                     && (self.stalled_dpc.is_none() || self.stalled_dpc_can_resume())
                 {
-                    let source = if self.dpc.status & DPC_STATUS_XBUS_DMEM_DMA != 0 {
-                        DpcSubmissionSource::Dmem
-                    } else {
-                        DpcSubmissionSource::Rdram
-                    };
-                    let retained_tail = match self.stalled_dpc.as_ref() {
-                        Some(stalled) if stalled.source != source => {
-                            return Err(DeviceFault::InvalidStalledDpcContinuation {
-                                expected_source: stalled.source,
-                                received_source: source,
-                                exposed_end: stalled.exposed_end,
-                                received_end: self.dpc.end,
-                                start_valid: self.dpc.status & DPC_STATUS_START_VALID != 0,
-                            });
+                    // The END that exposed the rest of a parked command was
+                    // accepted on that command's bus. A bus change since then,
+                    // even in this write, belongs to the next END.
+                    let (source, retained_tail) = match self.stalled_dpc.as_ref() {
+                        Some(stalled) => (stalled.source, stalled.retained_words.clone()),
+                        None if self.dpc.status & DPC_STATUS_XBUS_DMEM_DMA != 0 => {
+                            (DpcSubmissionSource::Dmem, Vec::new())
                         }
-                        Some(stalled) => stalled.retained_words.clone(),
-                        None => Vec::new(),
+                        None => (DpcSubmissionSource::Rdram, Vec::new()),
                     };
                     Self::validate_dpc_range(source, resume_start, self.dpc.end)?;
                     let rollback = self.dpc;

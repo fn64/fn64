@@ -1065,3 +1065,32 @@ that path.
 - **Capture.** On a console, run the four instructions with a zero divisor and
   dividends 0, 1, -1 and the two extremes, and store all 64 bits of `LO` and
   `HI`. Running n64-systemtest's `DIV` test on a console answers the same.
+
+## 24. A cut RDP command and a new START or bus
+
+- **Decision.** Two choices in `crates/fn64-runtime/src/device/fabric_ops.rs`,
+  for a command whose first bytes are fetched and whose rest is not:
+  1. A CPU START drops it at once when no END has exposed the rest. CURRENT
+     moves to END in the START write, and the busy bits clear.
+  2. When an END has exposed the rest under FREEZE, CLR_FREEZE fetches it from
+     the bus that END was accepted on. An XBUS change since then, even in the
+     same STATUS write, applies to the next END.
+
+  A whole list latched under FREEZE has no fetched bytes. fn64 still picks its
+  bus when CLR_FREEZE releases it.
+- **Sources.** n64brew "Reality Display Processor/Interface" (revision 5765)
+  says CURRENT refers to the running or last finished transfer and equals END
+  once that finishes. It says STATUS bit 0 selects the source, and that FREEZE
+  pauses a transfer. It does not say what happens to a cut command, or when
+  the bus bit is sampled.
+- **Alternatives.** CURRENT could move only when the new END starts its
+  transfer. The bus bit could be read at each fetch, so the rest of the command
+  would come from the new bus. It could also be sampled at END for every list,
+  which would change the whole-list case.
+- **Affected ROMs.** None known. The list that showed the #1026 stall stays in
+  RDRAM, and its START comes from the RSP. The corpus was not searched for a
+  bus change under FREEZE.
+- **Capture.** On hardware, expose half a command and read CURRENT and STATUS
+  before a START, after it and after CLR_FREEZE. Then latch the rest under
+  FREEZE and change XBUS in the write that clears it, with a different fill
+  color at the same offset in RDRAM and DMEM. Repeat with a whole latched list.

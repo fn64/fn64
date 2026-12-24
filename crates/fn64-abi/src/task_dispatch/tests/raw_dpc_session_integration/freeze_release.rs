@@ -20,6 +20,7 @@ const CLR_FREEZE: u32 = 0x04;
 const START_RSP: u32 = 0x125;
 const CLR_SP_INTERRUPT: u32 = 0x08;
 const SET_XBUS: u32 = 0x02;
+const CLR_XBUS: u32 = 0x01;
 const RING_BASE: u32 = 0x0800;
 const RING_END: u32 = 0x1000;
 const M_GFXTASK: u32 = 1;
@@ -591,4 +592,87 @@ fn an_empty_rsp_list_after_a_parked_command_leaves_the_dp_idle() {
     );
     assert!(!with_host(|host| host.device_fabric.snapshot().dp_busy));
     teardown();
+}
+
+/// When the guest changes the command bus, relative to CLR_FREEZE.
+#[derive(Clone, Copy, Debug)]
+enum BusChange {
+    BeforeRelease,
+    WithRelease,
+    AfterRelease,
+}
+
+/// The rest of a parked command was accepted on the old bus. A release that
+/// also changes the bus finishes it from there, and the new bus serves the
+/// START that waits for its END.
+#[test]
+fn a_bus_change_at_the_release_leaves_the_parked_command_on_its_own_bus() {
+    const NEW_LIST: u32 = 0x400;
+    for (old_bus, new_bus, change_bus) in [
+        (Bus::Rdram, Bus::Xbus, SET_XBUS),
+        (Bus::Xbus, Bus::Rdram, CLR_XBUS),
+    ] {
+        for order in [
+            BusChange::AfterRelease,
+            BusChange::BeforeRelease,
+            BusChange::WithRelease,
+        ] {
+            let case = format!("{old_bus:?} to {new_bus:?}, {order:?}");
+            crate::load_rom(Vec::new());
+            let mut rdram = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+            let lists = CapturedLists::default();
+            set_render_backend(
+                Box::new(CommandLog(std::rc::Rc::clone(&lists))),
+                rdram.len(),
+            );
+            register_process_rdram(&mut rdram);
+            let mut old_list = texrect_words_at(7, 0, 0, 3, 3).to_vec();
+            old_list.extend([word(FULL_SYNC, 0), 0]);
+            old_bus.write(&mut rdram, RING_BASE, &old_list);
+            new_bus.write(&mut rdram, NEW_LIST, &load_sync());
+
+            old_bus.select();
+            dpc_write(DPC_START, RING_BASE);
+            dpc_write(DPC_END, RING_BASE + 8);
+            settle();
+            assert_eq!(parked(), Some(RING_BASE), "{case}");
+            dpc_write(DPC_STATUS, SET_FREEZE);
+            dpc_write(DPC_END, RING_BASE + 4 * old_list.len() as u32);
+            dpc_write(DPC_START, NEW_LIST);
+            match order {
+                BusChange::BeforeRelease => {
+                    dpc_write(DPC_STATUS, change_bus);
+                    dpc_write(DPC_STATUS, CLR_FREEZE);
+                }
+                BusChange::WithRelease => dpc_write(DPC_STATUS, change_bus | CLR_FREEZE),
+                BusChange::AfterRelease => {
+                    dpc_write(DPC_STATUS, CLR_FREEZE);
+                    settle();
+                    dpc_write(DPC_STATUS, change_bus);
+                }
+            }
+            settle();
+            assert!(dp_pending(), "{case}: the released FullSync must raise DP");
+            let new_mode = match new_bus {
+                Bus::Rdram => 0,
+                Bus::Xbus => fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA,
+            };
+            assert_eq!(
+                (parked(), dpc().status),
+                (None, new_mode | fn64_runtime::DPC_STATUS_START_VALID),
+                "{case}"
+            );
+
+            dpc_write(DPC_END, NEW_LIST + 8);
+            settle();
+            let done = dpc();
+            assert_eq!(
+                (done.current, done.end, done.status),
+                (NEW_LIST + 8, NEW_LIST + 8, new_mode),
+                "{case}"
+            );
+            assert_eq!(*lists.borrow(), [old_list, load_sync().to_vec()], "{case}");
+            teardown();
+        }
+    }
 }

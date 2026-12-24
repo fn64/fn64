@@ -1037,6 +1037,8 @@ later END. It keeps the bytes it was exposed with, whatever the guest writes
 over them. If a ring wraps inside a command, its two parts are not joined.
 A CPU START takes effect at its END: a freeze released between the two runs
 what was latched before that START and leaves the START pending.
+A cut command's latched rest comes from the bus its END was accepted on, even
+if the release also changes XBUS (docs/HARDWARE-AMBIGUITY.md, entry 24).
 RSP END writes also
 leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
 latched range once. A stable RSP loop reading frozen CURRENT or STATUS can

@@ -1187,6 +1187,70 @@ use super::*;
         assert!(tail.is_empty());
     }
 
+    /// The END that latched the rest was accepted on the parked command's bus.
+    /// Changing the bus in the write that clears FREEZE moves only the waiting
+    /// START to the new one (#1026).
+    #[test]
+    fn a_release_that_changes_the_bus_completes_the_parked_command_on_its_own() {
+        const SET_XBUS: u32 = 2;
+        const CLR_XBUS: u32 = 1;
+        for (before, change, old, new) in [
+            (
+                CLR_XBUS,
+                SET_XBUS,
+                DpcSubmissionSource::Rdram,
+                DpcSubmissionSource::Dmem,
+            ),
+            (
+                SET_XBUS,
+                CLR_XBUS,
+                DpcSubmissionSource::Dmem,
+                DpcSubmissionSource::Rdram,
+            ),
+        ] {
+            let mut fabric = fabric();
+            fabric.write_mmio(DPC_STATUS_REG, before).unwrap();
+            park_half_triangle(&mut fabric, 0x100);
+            fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+            fabric.write_mmio(DPC_END_REG, 0x120).unwrap();
+            fabric.write_mmio(DPC_START_REG, 0x400).unwrap();
+            let (rest, tail) = requested(fabric.write_mmio(DPC_STATUS_REG, change | 4).unwrap());
+            assert_eq!((rest.source, rest.start, rest.end), (old, 0x100, 0x120));
+            assert_eq!(tail, [0x0800_0000, 0]);
+            fabric.commit_dpc_submission(rest.token).unwrap();
+            let new_mode = match new {
+                DpcSubmissionSource::Rdram => 0,
+                DpcSubmissionSource::Dmem => DPC_STATUS_XBUS_DMEM_DMA,
+            };
+            assert_eq!(
+                fabric.read_mmio(DPC_STATUS_REG).unwrap(),
+                new_mode | DPC_STATUS_START_VALID
+            );
+            let (next, tail) = requested(fabric.write_mmio(DPC_END_REG, 0x410).unwrap());
+            assert_eq!((next.source, next.start, next.end), (new, 0x400, 0x410));
+            assert!(tail.is_empty());
+        }
+    }
+
+    /// An END on the other bus never extends a parked command, frozen or not.
+    #[test]
+    fn an_end_on_the_other_bus_does_not_continue_a_parked_command() {
+        for freeze in [0, 8] {
+            let mut fabric = fabric();
+            park_half_triangle(&mut fabric, 0x100);
+            fabric.write_mmio(DPC_STATUS_REG, 2 | freeze).unwrap();
+            assert!(matches!(
+                fabric.write_mmio(DPC_END_REG, 0x120),
+                Err(DeviceFault::InvalidStalledDpcContinuation {
+                    expected_source: DpcSubmissionSource::Rdram,
+                    received_source: DpcSubmissionSource::Dmem,
+                    ..
+                })
+            ));
+            assert!(fabric.stalled_dpc().is_some());
+        }
+    }
+
     /// The END of a new list replaces a parked command whose latched rest was
     /// never released.
     #[test]
