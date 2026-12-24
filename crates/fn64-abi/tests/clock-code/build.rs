@@ -81,10 +81,7 @@ fn sparse(out: &mut String, name: &str, words: &[u32]) {
         &SparseBankInput {
             name,
             bank: BANK,
-            blocks: &[BankBlockInput {
-                vram: START,
-                words,
-            }],
+            blocks: &[BankBlockInput { vram: START, words }],
         },
         LinkCallLowering::RuntimeResolved,
     );
@@ -93,13 +90,13 @@ fn sparse(out: &mut String, name: &str, words: &[u32]) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut out = String::new();
-    emit(&mut out, "slip", &slip());
+    let slip = slip();
+    emit(&mut out, "slip", &slip);
+    sparse(&mut out, "slip_sparse", &slip);
     // b +1 / lw t0,0(sp) / addu t1,t0,t0 / guard
-    emit(
-        &mut out,
-        "pair",
-        &[0x1000_0001, 0x8fa8_0000, 0x0108_4821, 0x1000_0001, 0],
-    );
+    let pair = [0x1000_0001, 0x8fa8_0000, 0x0108_4821, 0x1000_0001, 0];
+    emit(&mut out, "pair", &pair);
+    sparse(&mut out, "pair_sparse", &pair);
     // sw t0,0(t0) / mfc0 t1,Count / padding / guard pair
     emit(
         &mut out,

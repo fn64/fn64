@@ -103,8 +103,12 @@ pub fn set_issue_timing(policy: Option<TransferPolicy>) {
     flush_predecessor();
 }
 
+pub fn transfer_policy() -> Option<TransferPolicy> {
+    ISSUE_TIMING.get()
+}
+
 pub fn issue_timing() -> bool {
-    ISSUE_TIMING.get().is_some()
+    transfer_policy().is_some()
 }
 
 pub fn predecessor() -> Option<u32> {
@@ -231,6 +235,8 @@ pub fn icache_tags() -> [u32; ICACHE_LINES] {
 }
 
 pub fn restore_icache_tags(saved: &[u32; ICACHE_LINES]) {
+    // A legacy snapshot does not carry the dependency from the abandoned timeline.
+    flush_predecessor();
     ICACHE.with(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
 }
 

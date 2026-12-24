@@ -11,12 +11,30 @@ const SIZE: usize = 0x10000;
 enum Lane {
     Dynamic,
     Resident,
+    Sparse,
     Fixed,
 }
 
 const LANES: [Lane; 3] = [Lane::Dynamic, Lane::Resident, Lane::Fixed];
 
+const DEPENDENCY_LANES: [Lane; 4] = [Lane::Dynamic, Lane::Resident, Lane::Sparse, Lane::Fixed];
+
+pub(super) struct ClockGuard(Option<cpi::TransferPolicy>);
+
+impl ClockGuard {
+    pub(super) fn capture() -> Self {
+        Self(cpi::transfer_policy())
+    }
+}
+
+impl Drop for ClockGuard {
+    fn drop(&mut self) {
+        cpi::set_issue_timing(self.0);
+    }
+}
+
 struct Machine {
+    _clock: ClockGuard,
     lane: Lane,
     live: CanonicalLiveBlockProgramV1,
     cpu: RsContext,
@@ -27,7 +45,17 @@ struct Machine {
 }
 
 impl Machine {
+    fn slip(lane: Lane) -> Self {
+        let run = if lane == Lane::Sparse {
+            code::slip_sparse
+        } else {
+            code::slip
+        };
+        Self::new(lane, code::SLIP, run, code::slip_fixed)
+    }
+
     fn new(lane: Lane, words: &[u32], resident: GeneratedBankFn, fixed: GeneratedBankFn) -> Self {
+        let clock = ClockGuard::capture();
         with_host(|host| *host = crate::HostState::default());
         with_executor(|e| {
             *e = fn64_runtime::Executor::new();
@@ -40,11 +68,7 @@ impl Machine {
             install_test_program(INSTALL_BANK, 0xd1)
         } else {
             let mut p = BlockProgram::new();
-            let runner = if lane == Lane::Resident {
-                resident
-            } else {
-                fixed
-            };
+            let runner = if lane != Lane::Fixed { resident } else { fixed };
             p.register(
                 CodeBank::new(INSTALL_BANK, entry.pc, words.to_vec()).unwrap(),
                 GeneratedBankRunner::new_with_artifact_identity(
@@ -72,6 +96,7 @@ impl Machine {
         let mut cpu = RsContext::new();
         cpu.set_r(29, 0xffff_ffff_8000_4000);
         Self {
+            _clock: clock,
             lane,
             live,
             cpu,
@@ -159,8 +184,8 @@ fn m5_status_cut_moves_a_checkpoint_into_ld_mthi_or_lw_mtc0_epc() {
     // 49 and 51 reproduce the two observed partitions. The intervening
     // allowances reverse the error. Earlier neutral cuts are controls.
     for budget in [49, 51, 50, 52, 19, 25, 32, 35] {
-        for lane in LANES {
-            let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+        for lane in DEPENDENCY_LANES {
+            let mut m = Machine::slip(lane);
             m.warm(55);
             let first = m.slice(budget);
             // Enough cycles to finish. A one-cycle surplus cannot admit the
@@ -169,7 +194,7 @@ fn m5_status_cut_moves_a_checkpoint_into_ld_mthi_or_lw_mtc0_epc() {
             assert_eq!(m.index, 55);
             let expected = slip_cycles(&[first.0], true);
             assert_eq!(expected, 60);
-            let resident = lane == Lane::Resident;
+            let resident = matches!(lane, Lane::Resident | Lane::Sparse);
             let prefix = budget - u32::from(!resident);
             let lost = matches!(prefix, 49 | 51);
             let stalls = match prefix {
@@ -200,17 +225,24 @@ fn m5_status_cut_moves_a_checkpoint_into_ld_mthi_or_lw_mtc0_epc() {
 }
 
 #[test]
-fn m5_without_the_pre_status_stall_all_three_lanes_split_the_same_dependency() {
+fn m5_without_the_pre_status_stall_all_lanes_split_the_same_dependency() {
     for prefix in [49, 51] {
-        for lane in LANES {
-            let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+        for lane in DEPENDENCY_LANES {
+            let mut m = Machine::slip(lane);
             m.warm(55);
             // Start immediately after the first producer and consumer.
             m.start = 4;
             m.index = 4;
             let first = m.slice(prefix - 4);
             assert_eq!(m.index, prefix, "{lane:?}");
-            assert_eq!(first.2, if lane == Lane::Resident { 1 } else { 2 });
+            assert_eq!(
+                first.2,
+                if matches!(lane, Lane::Resident | Lane::Sparse) {
+                    1
+                } else {
+                    2
+                }
+            );
             m.slice(55 - m.cycles);
             assert_eq!((m.index, m.cycles), (55, 54));
         }
@@ -410,9 +442,9 @@ fn cache_in_a_slot_only_invalidates_when_executed() {
 #[test]
 fn m5_retains_each_dependency_across_cuts_and_reversals() {
     for policy in [cpi::TransferPolicy::Carry, cpi::TransferPolicy::Clear] {
-        for lane in LANES {
+        for lane in DEPENDENCY_LANES {
             for budget in [19, 25, 32, 35, 48, 49, 50, 51, 52, 53] {
-                let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+                let mut m = Machine::slip(lane);
                 cpi::set_issue_timing(Some(policy));
                 m.warm(55);
                 let first = m.slice(budget);
@@ -426,7 +458,7 @@ fn m5_retains_each_dependency_across_cuts_and_reversals() {
                 assert_eq!(with_executor(|e| e.cp0_count()), 30);
             }
             for prefix in [49, 51] {
-                let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+                let mut m = Machine::slip(lane);
                 cpi::set_issue_timing(Some(policy));
                 m.warm(55);
                 m.start = 4;
@@ -443,9 +475,18 @@ fn m5_retains_each_dependency_across_cuts_and_reversals() {
 #[test]
 fn transfer_policy_changes_only_the_slot_to_target_dependency() {
     use cpi::TransferPolicy::{Carry, Clear};
-    for lane in LANES {
+    for lane in DEPENDENCY_LANES {
         for policy in [Carry, Clear] {
-            let mut m = Machine::new(lane, code::PAIR, code::pair, code::pair_fixed);
+            let mut m = Machine::new(
+                lane,
+                code::PAIR,
+                if lane == Lane::Sparse {
+                    code::pair_sparse
+                } else {
+                    code::pair
+                },
+                code::pair_fixed,
+            );
             cpi::set_issue_timing(Some(policy));
             m.warm(3);
             m.slice(2);
@@ -466,10 +507,10 @@ fn transfer_policy_changes_only_the_slot_to_target_dependency() {
 
 #[test]
 fn lane_changes_keep_a_load_interlock_on_the_same_cpu() {
-    for source in LANES {
-        for destination in LANES {
-            let next = Machine::new(destination, code::SLIP, code::slip, code::slip_fixed);
-            let mut m = Machine::new(source, code::SLIP, code::slip, code::slip_fixed);
+    for source in DEPENDENCY_LANES {
+        for destination in DEPENDENCY_LANES {
+            let next = Machine::slip(destination);
+            let mut m = Machine::slip(source);
             super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
             m.warm(4);
             m.slice(3);
@@ -522,5 +563,32 @@ fn flushes_at_architectural_entries_return_reset_and_opaque_calls() {
         &mut Rdram::new(&mut m.ram),
     );
     BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.set(enabled);
+    assert_eq!(cpi::predecessor(), None);
+}
+
+#[test]
+fn restoring_tags_drops_the_abandoned_load() {
+    let mut m = Machine::new(Lane::Dynamic, code::SLIP, code::slip, code::slip_fixed);
+    cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+    m.warm(4);
+    let saved = cpi::icache_tags();
+    m.slice(3);
+    assert_eq!(cpi::predecessor(), Some(code::SLIP[2]));
+    cpi::restore_icache_tags(&saved);
+    assert_eq!(cpi::predecessor(), None);
+    assert_eq!(m.slice(1), (1, 0, 1));
+    assert_eq!(m.cycles, 4);
+}
+
+#[test]
+fn nested_oracle_install_restores_the_previous_clock() {
+    let _outer = Machine::new(Lane::Dynamic, code::SLIP, code::slip, code::slip_fixed);
+    cpi::set_issue_timing(Some(cpi::TransferPolicy::Clear));
+    {
+        let _inner = Machine::new(Lane::Dynamic, code::SLIP, code::slip, code::slip_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+    }
+    assert!(cpi::issue_timing());
+    cpi::retire_transfer(0);
     assert_eq!(cpi::predecessor(), None);
 }

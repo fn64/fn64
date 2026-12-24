@@ -51,6 +51,7 @@ struct Checkpoint {
 }
 
 struct Guest {
+    _clock: super::clock_oracle::ClockGuard,
     // Accessed only through the pointer the booted thread also holds.
     rdram: *mut [u8],
 }
@@ -82,6 +83,7 @@ impl Guest {
         fn64_cpu_runtime::take_mmio_stall_cycles();
         GUEST_ENTRY.with(|slot| slot.set(entry));
         let guest = Self {
+            _clock: super::clock_oracle::ClockGuard::capture(),
             rdram: Box::into_raw(vec![0u8; RDRAM_LEN].into_boxed_slice()),
         };
         for &(pc, word) in code {
@@ -731,4 +733,36 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
     let before = crate::sim_time();
     assert_eq!(guest.step().at - before, 4);
+}
+
+#[test]
+fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
+    use fn64_cpu_runtime::cpi;
+    let vector = 0x8000_0180;
+    let guest = Guest::boot(
+        &[
+            (LOOP_PC - 8, 0x340a_8001), // ori t2,zero,IM7|IE
+            (LOOP_PC - 4, 0x408a_6000), // mtc0 t2,Status
+            (LOOP_PC, 0x8d09_0000),     // lw t1,0(t0)
+            (LOOP_PC + 4, ADDIU_T0),
+            (vector, 0x252b_0001), // addiu t3,t1,1
+            (vector + 4, 0),
+            (vector + 8, 0),
+            (vector + 12, 0),
+        ],
+        LOOP_PC - 8,
+        0x8000_4000,
+        4,
+    );
+    super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+    with_executor(|e| e.restore_cp0_clock(0, 2, false));
+    warm_icache(&[LOOP_PC - 8, LOOP_PC, vector].map(GuestPc::new));
+    assert_eq!(guest.step().at, 4);
+    assert!(with_executor(|e| e.cp0_timer_pending()));
+    assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
+    let delivered = guest.step();
+    assert_eq!(delivered.cpu.cop0_epc, LOOP_PC + 4);
+    assert_eq!(delivered.cpu.cop0_cause & 0x8000_807c, 0x8000);
+    assert_eq!(delivered.cpu.gprs[T3], 1);
+    assert_eq!(delivered.at, 8);
 }
