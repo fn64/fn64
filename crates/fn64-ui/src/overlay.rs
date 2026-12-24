@@ -954,7 +954,7 @@ fn draw_input_tab(
     ui.horizontal(|ui| {
         if *reset_armed {
             ui.label(
-                RichText::new("Replace every binding?")
+                RichText::new("Reset bindings and calibration?")
                     .color(START_RED)
                     .small(),
             );
@@ -1962,6 +1962,45 @@ fn stick_scope(ui: &mut egui::Ui, input: &InputSnapshot<'_>, commands: &mut Vec<
     if slider.changed() || commit {
         commands.push(UiCommand::SetDeadzone { deadzone, commit });
     }
+    ui.set_max_width(190.0);
+    match input.calibration {
+        crate::StickCalibration::Hidden => {}
+        crate::StickCalibration::Idle {
+            suggest,
+            saved,
+            failed,
+            centered,
+        } => {
+            if failed {
+                ui.label("Could not save. Check your settings folder and try again.");
+            } else if saved {
+                ui.label("Saved for the next game.");
+            } else if suggest {
+                ui.label("Short stick travel detected. Calibrate if full tilt feels slow.");
+            }
+            ui.label(
+                "Release the stick before starting. Identical controllers share this setting.",
+            );
+            if ui
+                .add_enabled(centered, egui::Button::new("Calibrate stick"))
+                .clicked()
+            {
+                commands.push(UiCommand::CalibrateStick);
+            }
+        }
+        crate::StickCalibration::Measuring { ready } => {
+            ui.label("Circle the stick along the edge, then hold each direction briefly.");
+            if ui
+                .add_enabled(ready, egui::Button::new("Save for next game"))
+                .clicked()
+            {
+                commands.push(UiCommand::SaveStick);
+            }
+            if ui.button("Cancel").clicked() {
+                commands.push(UiCommand::CancelStick);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1989,6 +2028,52 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn stick_calibration_buttons_require_center_and_complete_sweep() {
+        use crate::StickCalibration::{Idle, Measuring};
+        let press = |calibration, label| {
+            let overlay = Overlay::new();
+            let input = InputSnapshot {
+                calibration,
+                ..Default::default()
+            };
+            let mut commands = Vec::new();
+            let mut draw = |events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320., 700.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = overlay
+                    .ctx
+                    .run_ui(raw, |ui| stick_scope(ui, &input, &mut commands));
+                output.textures_delta.clear();
+                output
+            };
+            let button = label_center(&draw(Vec::new()), label).expect("stick button");
+            let _ = draw(click(button));
+            commands
+        };
+        let idle = |centered| Idle {
+            suggest: true,
+            saved: false,
+            failed: false,
+            centered,
+        };
+        assert!(press(idle(false), "Calibrate stick").is_empty());
+        assert_eq!(
+            press(idle(true), "Calibrate stick"),
+            [UiCommand::CalibrateStick]
+        );
+        let sweep = Measuring { ready: false };
+        assert!(press(sweep, "Save for next game").is_empty());
+        assert_eq!(press(sweep, "Cancel"), [UiCommand::CancelStick]);
+        assert_eq!(
+            press(Measuring { ready: true }, "Save for next game"),
+            [UiCommand::SaveStick]
+        );
     }
 
     #[test]

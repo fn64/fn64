@@ -1,7 +1,7 @@
 //! Per-model calibration in gilrs axis coordinates, before both dead zones.
 use gilrs::{Axis, Event, EventType, Filter, Gilrs};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct AxisRange {
     center: f32,
     negative: f32,
@@ -21,7 +21,7 @@ impl AxisRange {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Calibration {
     x: AxisRange,
     y: AxisRange,
@@ -51,6 +51,210 @@ const NSO_RANGE: Calibration = Calibration {
         positive: y(8655),
     },
 };
+
+use crate::input_map::InputConfig;
+use fn64_ui::{StickCalibration as Status, UiCommand};
+
+use serde::{Deserialize, Serialize};
+
+type Guid = [u8; 16];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Profile {
+    id: Guid,
+    range: Calibration,
+}
+
+impl Calibration {
+    fn valid(self) -> bool {
+        [self.x, self.y].into_iter().all(|axis| {
+            axis.center.abs() <= 0.2
+                && axis.negative >= -1.
+                && axis.positive <= 1.
+                && axis.center - axis.negative >= 0.5
+                && axis.positive - axis.center >= 0.5
+        })
+    }
+}
+
+// Use the least extreme of three consecutive reports, never repeated reads
+// of the same cached value. One spike cannot reduce next session's sensitivity.
+#[derive(Default)]
+struct Travel {
+    recent: [[f32; 3]; 2],
+    lows: [f32; 2],
+    highs: [f32; 2],
+    samples: u32,
+}
+
+impl Travel {
+    fn observe(&mut self, axis: usize, sample: f32) {
+        let last = &mut self.recent[axis];
+        last.rotate_left(1);
+        last[2] = sample;
+        let [a, b, c] = *last;
+        self.lows[axis] = self.lows[axis].min(a.max(b).max(c));
+        self.highs[axis] = self.highs[axis].max(a.min(b).min(c));
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn range(&self, center: [f32; 2]) -> Calibration {
+        let axis = |i: usize| AxisRange {
+            center: center[i],
+            negative: self.lows[i],
+            positive: self.highs[i],
+        };
+        Calibration {
+            x: axis(0),
+            y: axis(1),
+        }
+    }
+
+    fn widen(&self, mut range: Calibration) -> Calibration {
+        for (i, axis) in [&mut range.x, &mut range.y].into_iter().enumerate() {
+            axis.negative = axis.negative.min(self.lows[i]);
+            axis.positive = axis.positive.max(self.highs[i]);
+        }
+        range
+    }
+}
+
+#[derive(Default)]
+struct Device {
+    raw: [f32; 2],
+    observed: Travel,
+    sweep: Option<([f32; 2], Travel)>,
+    saved: bool,
+    failed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    frozen: Vec<Profile>,
+    enabled: bool,
+    reset: bool,
+    player: Option<(usize, Guid)>,
+    device: Device,
+}
+
+impl Session {
+    pub(crate) fn start(&mut self, config: &InputConfig, enabled: bool) {
+        self.enabled = enabled && config.persist;
+        self.frozen = config
+            .stick_calibrations
+            .iter()
+            .copied()
+            .filter(|p| p.range.valid())
+            .collect();
+    }
+
+    pub(super) fn select(&mut self, player: Option<(usize, Guid)>) {
+        if self.player != player {
+            self.player = player;
+            self.device = Device::default();
+        }
+    }
+
+    fn profile(&self, id: Guid) -> Option<Calibration> {
+        self.frozen
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.range)
+            .or_else(|| seed(id).filter(|_| cfg!(target_os = "macos")))
+    }
+
+    fn observe(&mut self, pad: usize, id: Guid, axis: Axis, value: f32) {
+        if self.enabled && self.player == Some((pad, id)) && value.is_finite() {
+            let i = usize::from(axis == Axis::LeftStickY);
+            self.device.raw[i] = value;
+            self.device.observed.observe(i, value);
+            if let Some((_, ref mut travel)) = self.device.sweep {
+                travel.observe(i, value);
+            }
+        }
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let Some((_, id)) = self.player else {
+            return Status::Hidden;
+        };
+        if !self.enabled || id == [0; 16] {
+            return Status::Hidden;
+        }
+        if let Some((center, ref travel)) = self.device.sweep {
+            let range = travel.range(center);
+            return Status::Measuring {
+                ready: range.valid(),
+            };
+        }
+        let observed = &self.device.observed;
+        let largest = observed
+            .highs
+            .into_iter()
+            .chain(observed.lows)
+            .map(f32::abs)
+            .fold(0., f32::max);
+        let suggest =
+            self.profile(id).is_none() && observed.samples >= 20 && (0.4..0.8).contains(&largest);
+        Status::Idle {
+            suggest,
+            saved: self.device.saved,
+            failed: self.device.failed,
+            centered: self.device.raw.iter().all(|v| v.abs() <= 0.2),
+        }
+    }
+
+    pub(crate) fn command(&mut self, command: &UiCommand, config: &mut InputConfig) {
+        let Some((_, id)) = self.player else { return };
+        match (command, self.status()) {
+            (UiCommand::RestoreInputDefaults, _) => {
+                self.device = Device::default();
+                self.reset = true;
+            }
+            (UiCommand::CalibrateStick, Status::Idle { centered: true, .. }) => {
+                self.device.sweep = Some((self.device.raw, Travel::default()));
+            }
+            (UiCommand::CancelStick, _) => self.device.sweep = None,
+            (UiCommand::SaveStick, Status::Measuring { ready: true }) => {
+                let (center, travel) = self.device.sweep.take().unwrap();
+                let range = travel.range(center);
+                self.device.saved = save(config, Profile { id, range });
+                self.device.failed = !self.device.saved;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(&self, config: &mut InputConfig) {
+        if !self.enabled || self.reset || self.device.saved || self.device.failed {
+            return;
+        }
+        let Some((_, id)) = self.player else { return };
+        // An explicit save followed by unplug/replug must win over this session's observations.
+        if config.stick_calibrations.iter().find(|p| p.id == id)
+            != self.frozen.iter().find(|p| p.id == id)
+        {
+            return;
+        }
+        let Some(old) = self.profile(id) else { return };
+        let range = self.device.observed.widen(old);
+        if range != old && range.valid() {
+            save(config, Profile { id, range });
+        }
+    }
+}
+
+fn save(config: &mut InputConfig, profile: Profile) -> bool {
+    let mut next = config.clone();
+    next.stick_calibrations.retain(|p| p.id != profile.id);
+    next.stick_calibrations.push(profile);
+    if next.try_save() {
+        *config = next;
+        true
+    } else {
+        false
+    }
+}
 
 fn seed(id: [u8; 16]) -> Option<Calibration> {
     (id == NSO_N64).then_some(NSO_RANGE)
@@ -95,7 +299,7 @@ impl Calibration {
     }
 }
 
-pub(super) fn next_event(gilrs: &mut Gilrs) -> Option<Event> {
+pub(super) fn next_event(gilrs: &mut Gilrs, session: &mut Session) -> Option<Event> {
     use gilrs::ev::filter::{axis_dpad_to_button, deadzone, Jitter};
     loop {
         let mut ev = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs)?;
@@ -103,7 +307,8 @@ pub(super) fn next_event(gilrs: &mut Gilrs) -> Option<Event> {
             ev.event
         {
             let pad = gilrs.gamepad(ev.id);
-            if let Some(range) = seed(pad.uuid()).filter(|_| cfg!(target_os = "macos")) {
+            session.observe(ev.id.into(), pad.uuid(), axis, raw);
+            if let Some(range) = session.profile(pad.uuid()) {
                 let previous = pad.state().axis_data(code).map(|d| d.value());
                 let other = axis.second_axis().unwrap();
                 let pair = pad.axis_code(other);
@@ -243,5 +448,94 @@ mod tests {
             );
         }
         assert_eq!(sample(42120, 31471), before);
+    }
+
+    impl Session {
+        fn process(&mut self, pad: usize, id: Guid, axis: Axis, value: f32) -> f32 {
+            self.observe(pad, id, axis, value);
+            self.profile(id).map_or(value, |c| {
+                c.next_event(axis, value, None, 0., None, || unreachable!())
+                    .unwrap()
+            })
+        }
+    }
+
+    #[test]
+    fn calibration_round_trip_is_frozen_until_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = InputConfig::load_in(Some(dir.path()));
+        let mut s = Session::default();
+        let id = [3; 16];
+        s.start(&config, true);
+        s.select(Some((1, id)));
+        for _ in 0..20 {
+            s.process(1, id, Axis::LeftStickX, 0.7);
+        }
+        assert!(matches!(
+            s.status(),
+            Status::Idle {
+                suggest: true,
+                centered: false,
+                ..
+            }
+        ));
+        s.command(&UiCommand::CalibrateStick, &mut config);
+        assert!(s.device.sweep.is_none());
+        s.process(1, id, Axis::LeftStickX, 0.03);
+        s.process(1, id, Axis::LeftStickY, -0.02);
+        s.command(&UiCommand::CalibrateStick, &mut config);
+        for axis in [Axis::LeftStickX, Axis::LeftStickY] {
+            for v in [-0.65, 0.71] {
+                for _ in 0..3 {
+                    s.process(1, id, axis, v);
+                }
+            }
+        }
+        assert!(matches!(s.status(), Status::Measuring { ready: true }));
+        s.command(&UiCommand::SaveStick, &mut config);
+        assert!(matches!(s.status(), Status::Idle { saved: true, .. }));
+        assert_eq!(s.process(1, id, Axis::LeftStickX, 0.71), 0.71);
+        s.finish(&mut config);
+        let mut loaded = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(loaded.stick_calibrations.len(), 1);
+        let mut next = Session::default();
+        next.start(&loaded, true);
+        next.select(Some((7, id)));
+        assert_eq!(next.process(7, id, Axis::LeftStickX, 0.03), 0.);
+        assert_eq!(next.process(7, id, Axis::LeftStickX, 0.71), 1.);
+        assert_eq!(next.process(5, [4; 16], Axis::LeftStickX, 0.71), 0.71);
+        for v in [1., 0., 0.] {
+            next.process(7, id, Axis::LeftStickX, v);
+        }
+        next.finish(&mut loaded);
+        assert_eq!(loaded.stick_calibrations[0].range.x.positive, 0.71);
+        for v in [0.86, 0.91, 0.87] {
+            next.process(7, id, Axis::LeftStickX, v);
+        }
+        next.finish(&mut loaded);
+        assert_eq!(loaded.stick_calibrations[0].range.x.positive, 0.86);
+        assert_eq!(next.process(7, id, Axis::LeftStickX, 0.71), 1.);
+    }
+
+    #[test]
+    fn disable_cancel_and_hotplug_discard_partial_sweeps() {
+        let mut config = InputConfig::default();
+        let mut s = Session::default();
+        let id = [4; 16];
+        s.start(&config, false);
+        s.select(Some((1, id)));
+        s.command(&UiCommand::CalibrateStick, &mut config);
+        assert!(matches!(s.status(), Status::Hidden));
+        s.start(&config, true);
+        s.command(&UiCommand::CalibrateStick, &mut config);
+        s.command(&UiCommand::SaveStick, &mut config);
+        assert!(matches!(s.status(), Status::Measuring { ready: false }));
+        s.command(&UiCommand::CancelStick, &mut config);
+        assert!(matches!(s.status(), Status::Idle { .. }));
+        s.command(&UiCommand::CalibrateStick, &mut config);
+        s.select(None);
+        s.select(Some((2, id)));
+        assert!(matches!(s.status(), Status::Idle { .. }));
+        assert!(config.stick_calibrations.is_empty());
     }
 }

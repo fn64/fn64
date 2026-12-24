@@ -463,6 +463,8 @@ SDL_GameControllerDB shipped with gilrs 0.11.2 (see the accompanying
 to see missing controls per entry. This checks routing, not hardware.
 Twenty-eight stock entries use signed right-stick halves for digital C
 buttons. gilrs drops the sign, so these need a digital SDL override.
+Settings cannot rebind those physical C buttons because they arrive as
+axes. Other buttons can be bound to C directions.
 Two Android Admiral mappings lack D-pad entries, four combined Raphnet
 mappings lack L and one Windows Mayflash mapping lacks R.
 
@@ -488,6 +490,15 @@ their usual input range. macOS cannot distinguish USB from Bluetooth by
 this GUID. A USB unit with wider travel can reach full speed early. A
 second controller with the same GUID shares the measured center, while a
 different firmware GUID can miss the calibration entirely.
+
+To calibrate P1, open **Input**, release the stick and select **Calibrate
+stick**. Circle the edge slowly and hold each direction briefly, then select
+**Save for next game**. Identical controllers share a calibration. The input
+settings suggest calibration after repeated short travel. A sustained larger
+range on a calibrated pad can widen the next game's range. This takes at
+least three consecutive axis reports. Calibration never changes mid-game.
+Recording and netplay cannot update it. Restore defaults clears saved
+calibrations for the next game.
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /

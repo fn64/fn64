@@ -546,11 +546,27 @@ pub struct HudReadout {
     pub alarm: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum StickCalibration {
+    #[default]
+    Hidden,
+    Idle {
+        suggest: bool,
+        saved: bool,
+        failed: bool,
+        centered: bool,
+    },
+    Measuring {
+        ready: bool,
+    },
+}
+
 /// Immutable input state shown in the Input settings tab.
 #[derive(Debug, Clone, Default)]
 pub struct InputSnapshot<'a> {
     pub active_pad_name: Option<&'a str>,
     pub raw_stick: (f32, f32),
+    pub calibration: StickCalibration,
     pub deadzone: f32,
     /// Formatted keyboard binding labels indexed by [`StickDir::index`].
     pub key_stick_labels: [Option<String>; 4],
@@ -811,6 +827,9 @@ pub enum UiCommand {
         commit: bool,
     },
     RestoreInputDefaults,
+    CalibrateStick,
+    CancelStick,
+    SaveStick,
     SetHudVisible(bool),
     SetInputVisualizerVisible(bool),
     SetGameCamera {

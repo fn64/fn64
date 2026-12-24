@@ -200,6 +200,8 @@ pub struct InputConfig {
     /// Radial deadzone on the gamepad left stick, as a fraction of full
     /// deflection (0.0..=0.5).
     pub deadzone: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stick_calibrations: Vec<crate::gamepad::calibration::Profile>,
     /// Stick response sensitivity (`0.5..=2.0`, `1.0` = linear, `> 1.0` = more
     /// responsive near center via `norm.powf(1.0 / sensitivity)`, `< 1.0` =
     /// finer precision near center).
@@ -286,6 +288,7 @@ impl Default for InputConfig {
             gamepad,
             port_gamepads: BTreeMap::new(),
             deadzone: 0.15,
+            stick_calibrations: Vec::new(),
             stick_sensitivity: default_stick_sensitivity(),
             octagonal_gate: default_octagonal_gate(),
             persist: true,
@@ -379,14 +382,18 @@ impl InputConfig {
     /// Persist to disk. Failures are logged, never fatal -- the in-memory
     /// config stays live for this session either way.
     pub fn save(&self) {
+        self.try_save();
+    }
+
+    pub(crate) fn try_save(&self) -> bool {
         if !self.persist {
-            return;
+            return false;
         }
         let Some(path) = self.effective_path() else {
             eprintln!(
                 "[fn64-shell] no config directory on this platform -- input config not saved"
             );
-            return;
+            return false;
         };
         let text = toml::to_string_pretty(self).expect("InputConfig serializes to TOML");
         let result = std::fs::create_dir_all(path.parent().expect("config path has a parent"))
@@ -396,7 +403,9 @@ impl InputConfig {
                 "[fn64-shell] failed to save input config {}: {e}",
                 path.display()
             );
+            return false;
         }
+        true
     }
 
     /// The N64 button a keyboard key drives, or `None` if the key is a

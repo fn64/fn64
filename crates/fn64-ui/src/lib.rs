@@ -38,8 +38,8 @@ pub use model::{
     DisplayFilter, FrameRateCompatibility, FrameRateCompatibilityWarning, FrameRateTarget,
     GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, InputVisualizerPosition,
     InputVisualizerSnapshot, MsaaMode, N64Button, NativeMotionLimitReason, NetplayMode,
-    NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
-    UiSnapshot, UpscaleStyle, VideoSnapshot,
+    NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickCalibration, StickDir,
+    Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};

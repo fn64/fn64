@@ -27,7 +27,7 @@ use crate::input_map::{
 /// are digital, 0.5 is the conventional half-travel threshold.
 const C_STICK_THRESHOLD: f32 = 0.5;
 
-mod calibration;
+pub(crate) mod calibration;
 #[cfg(test)]
 mod database;
 
@@ -300,6 +300,7 @@ pub struct Gamepads {
     /// `None` when gilrs failed to initialize (headless CI, missing OS
     /// backend) -- the shell stays keyboard-only, loudly, not fatally.
     gilrs: Option<Gilrs>,
+    pub(crate) sticks: calibration::Session,
     /// Connected gamepads assigned to N64 controller ports P1..P4 (`0..4`).
     ports: PortSlots<GamepadId>,
     /// Most recent button press drained by `poll`, for the overlay's
@@ -350,6 +351,7 @@ impl Gamepads {
         };
         Gamepads {
             gilrs,
+            sticks: calibration::Session::default(),
             ports,
             last_pressed: None,
             pending_nav: Vec::new(),
@@ -379,7 +381,13 @@ impl Gamepads {
         let Some(gilrs) = self.gilrs.as_mut() else {
             return;
         };
-        while let Some(Event { id, event, .. }) = calibration::next_event(gilrs) {
+        let player = self.ports.effective_p1().and_then(|id| {
+            gilrs
+                .connected_gamepad(id)
+                .map(|pad| (id.into(), pad.uuid()))
+        });
+        self.sticks.select(player);
+        while let Some(Event { id, event, .. }) = calibration::next_event(gilrs, &mut self.sticks) {
             match event {
                 EventType::ButtonPressed(button, _) => {
                     let (_, swapped_from) = self.ports.note_input(id);
@@ -429,6 +437,8 @@ impl Gamepads {
                 _ => {}
             }
         }
+        let current = self.p1_pad().map(|pad| (pad.id().into(), pad.uuid()));
+        self.sticks.select(current);
         if self.suppress_p1_until_nav_release {
             let nav_still_held = self.p1_pad().is_some_and(|pad| {
                 pad.is_pressed(Button::South)
@@ -463,7 +473,12 @@ impl Gamepads {
         }
         if overlay_open {
             out.append(&mut self.pending_nav);
-            self.nav_tracker.update_stick(sx, sy, &mut out);
+            if !matches!(
+                self.sticks.status(),
+                fn64_ui::StickCalibration::Measuring { .. }
+            ) {
+                self.nav_tracker.update_stick(sx, sy, &mut out);
+            }
         } else {
             self.pending_nav.clear();
             let _ = self.nav_tracker.update_stick(0.0, 0.0, &mut Vec::new());

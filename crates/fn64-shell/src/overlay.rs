@@ -304,7 +304,7 @@ impl Overlay {
         audio: &mut crate::audio_config::AudioConfig,
         audio_controls: Option<&fn64_audio::AudioPresentationControls>,
         window_focused: bool,
-        gamepads: &Gamepads,
+        gamepads: &mut Gamepads,
         hud: Option<&HudReadout>,
         input_visualizer: Option<InputVisualizerSnapshot>,
         title_settings: Option<&mut crate::title::TitleSettingsState>,
@@ -355,7 +355,7 @@ impl Overlay {
             ),
         };
         let netplay_snapshot = self.netplay_lobby.snapshot();
-        let snapshot = build_snapshot(
+        let mut snapshot = build_snapshot(
             config,
             video,
             presenter.hdr_active(),
@@ -369,11 +369,13 @@ impl Overlay {
             restart_pending,
             debug,
         );
+        snapshot.input.calibration = gamepads.sticks.status();
         let frame = self
             .inner
             .run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
         for cmd in &frame.commands {
+            gamepads.sticks.command(cmd, config);
             self.netplay_lobby.apply_ui_command(cmd);
             match cmd {
                 fn64_ui::UiCommand::ToggleFlightRecording => {
@@ -538,6 +540,7 @@ fn build_snapshot<'a>(
         input: fn64_ui::InputSnapshot {
             active_pad_name,
             raw_stick,
+            calibration: Default::default(),
             deadzone: config.deadzone,
             key_stick_labels,
             key_button_labels,
@@ -792,7 +795,10 @@ pub fn apply_commands_with_lock(
                 }
                 restart_requested = true;
             }
-            fn64_ui::UiCommand::ToggleFlightRecording
+            fn64_ui::UiCommand::CalibrateStick
+            | fn64_ui::UiCommand::CancelStick
+            | fn64_ui::UiCommand::SaveStick
+            | fn64_ui::UiCommand::ToggleFlightRecording
             | fn64_ui::UiCommand::CaptureStateDigest
             | fn64_ui::UiCommand::ExportBugReportBundle
             | fn64_ui::UiCommand::ToggleTextureDump

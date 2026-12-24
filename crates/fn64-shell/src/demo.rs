@@ -305,7 +305,7 @@ impl ApplicationHandler for Demo {
                         &mut self.audio,
                         None,
                         true,
-                        &self.gamepads,
+                        &mut self.gamepads,
                         // The demo drives a synthetic field with no render
                         // backend and no pump, so it has no stack to report
                         // and no framerate that would mean anything.

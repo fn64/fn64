@@ -158,6 +158,15 @@ impl WindowApp {
         if let Some(controls) = ready.audio_controls.as_ref() {
             audio.apply_to(controls, true);
         }
+        let config = InputConfig::load_in(ready.config_dir_override.as_deref());
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        let recording = checked_pads.is_some();
+        #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+        let (checked_pads, recording): (Option<Gamepads>, bool) = (None, false);
+        let mut gamepads = checked_pads.unwrap_or_else(Gamepads::new);
+        gamepads
+            .sticks
+            .start(&config, !ready.netplay_active && !recording);
         Self {
             session: Some(session),
             joined: None,
@@ -167,7 +176,7 @@ impl WindowApp {
             census_armed: ready.census_armed,
             needs_every_presentation: ready.needs_every_presentation,
             pad: PadState::new(),
-            config: InputConfig::load_in(ready.config_dir_override.as_deref()),
+            config,
             video: ready.video,
             audio,
             audio_controls: ready.audio_controls,
@@ -177,10 +186,7 @@ impl WindowApp {
             debug_telemetry: ready.debug_telemetry,
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             recording: ready.recording,
-            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-            gamepads: checked_pads.unwrap_or_else(Gamepads::new),
-            #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
-            gamepads: Gamepads::new(),
+            gamepads,
             overlay,
             window: None,
             surface_occluded: false,
@@ -741,7 +747,7 @@ impl WindowApp {
                 &mut self.audio,
                 self.audio_controls.as_ref(),
                 self.window_focused,
-                &self.gamepads,
+                &mut self.gamepads,
                 hud.as_ref(),
                 input_visualizer,
                 self.title_settings.as_mut(),
@@ -1315,7 +1321,7 @@ impl WindowApp {
                         &mut self.audio,
                         self.audio_controls.as_ref(),
                         self.window_focused,
-                        &self.gamepads,
+                        &mut self.gamepads,
                         None,
                         None,
                         self.title_settings.as_mut(),
@@ -1697,6 +1703,7 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         // panic, if any, is kept for `finish`: unwinding from here would cross
         // AppKit frames.
         self.join_session();
+        self.gamepads.sticks.finish(&mut self.config);
     }
 }
 
