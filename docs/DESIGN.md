@@ -1150,9 +1150,12 @@ write, lasts only until the process that saw it ends.
   built.
 - **Disk.** No build starts with less than 5 GB free. A shard averages 6 MB (820
   of them in a development cache, 4.7 GB) and the largest games have around 100,
-  so a build with its final link may take 1 GB; up to four run at once, and 1 GB
-  is left for saves and everything else. The peak of a real build was not
-  measured. A game keeps one build. The old engine's is replaced by the new one
+  so a build with its final link may take 1 GB; up to four run at once, which
+  should leave 1 GB for saves and everything else. That reserve is an estimate,
+  not an enforced bound: the peak of a real build was not measured, builds in
+  several windows check the same free space without counting each other, and
+  nothing stops a build as space runs out.
+  A game keeps one build. The old engine's is replaced by the new one
   once that is finished. An unfinished build's shards stay in the game's
   `scratch` folder until it is published or fails. Leftovers of dead builds and
   other engines' shards are removed when the home window opens. Only `aot-cache`

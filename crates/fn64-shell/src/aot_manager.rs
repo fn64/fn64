@@ -65,8 +65,9 @@ const PROFILE: &str = "play-native";
 const SHARD_CACHE: &str = "fn64-rom-recompile-rlib-cache-v1";
 /// No build starts with less than this many bytes free. A shard averages 6 MB
 /// (820 in a development cache) and the largest games have around 100, so a
-/// build with its final link can take 1 GB. Up to four run at once, and 1 GB
-/// has to be left for saves and everything else on the machine.
+/// build with its final link may take 1 GB. Up to four run at once, which
+/// should leave 1 GB for saves and everything else. That is an estimate:
+/// nothing reserves the space or stops a build that takes more.
 const FREE_SPACE_FLOOR: u64 = 5_000_000_000;
 
 /// The engine this process belongs to; `None` for a build nothing stamped,
