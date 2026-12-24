@@ -951,7 +951,9 @@ copying it to `osMemSize`; the 6102/7101 build never writes `osCicId`. The
 stores `osCicId = 6104`. The shared corpus boot retains measured stage 2
 bytes and SP exit banks. For 6101, 7102 and unrecognized IPL3 builds,
 CIC-specific global stores remain unmeasured. Installation reports this
-on stderr (`CicIdStore::Unmeasured`). Every measured build also stores the
+on stderr (`CicIdStore::Unmeasured`). A ROM whose unknown IPL3 would load an
+ELF executable boots through fn64's own loader instead
+([what it finds](HARDWARE-AMBIGUITY.md#26-state-an-elf-program-finds-at-its-entry-point)). Every measured build also stores the
 PIF hand-off `s7` as `osVersion` at `0x8000_0314`; fn64 does not seed that word
 yet, so it stays zero until a public source fixes the retail `s7` value. Titles read `osCicId` directly:
 one 6105 title starts its main thread only when `osCicId == 6105`.

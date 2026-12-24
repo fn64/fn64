@@ -381,6 +381,14 @@ impl IplBootGlobals {
             view.write_u32(address, value);
         }
     }
+
+    /// Zero every word [`Self::install`] can write.
+    pub fn clear(storage: &mut [u8]) {
+        let mut view = RdramViewMut::from_storage(storage);
+        for at in (OS_TV_TYPE_ADDR.offset()..IPL_BOOT_GLOBAL_STORAGE_END as u32).step_by(4) {
+            view.write_u32(RdramAddr::from_offset(at), 0);
+        }
+    }
 }
 
 #[cfg(test)]

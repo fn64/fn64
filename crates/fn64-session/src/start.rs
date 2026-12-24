@@ -4,6 +4,7 @@
 use crate::bindings::KernelPlan;
 use crate::context::derive_cic_boot_context;
 use crate::discover::{PreparedRom, SessionError};
+use crate::elf_boot::ElfBoot;
 use fn64_abi::recompiled::{CatalogGenerationInstallV1, CatalogResolverInstallV1};
 use fn64_cpu_runtime::{
     BackedPrecompiledGenerationCatalogV1, BankId, BlockExit, BlockProgram, BlockRun,
@@ -115,11 +116,13 @@ impl InstalledRom {
             diag_entry_count,
             diag_ipl3_stage2,
         } = options;
+        let entry_pc = self.rom.entry_pc();
+        let entry_word = self.rom.entry_word();
         let PreparedRom {
             rom,
             sha256,
             bank,
-            entry_word,
+            elf,
             tv_type,
             kernel,
             log_tag,
@@ -140,8 +143,12 @@ impl InstalledRom {
         if diag_ipl3_stage2 {
             log(format_args!("diag_ipl3_stage2 sp_exit={sp}"));
         }
-        let entry_pc = bank.va_start;
-        let boot_context = derive_cic_boot_context(&rom, entry_pc, diag_entry_count, tv_type);
+        let mut boot_context = derive_cic_boot_context(&rom, entry_pc, diag_entry_count, tv_type);
+        if let Some(elf) = &elf {
+            fn64_abi::install_sp_dmem(&elf.sp_dmem(tv_type));
+            boot_context.gprs = [0; 32];
+            boot_context.gprs[29] = ElfBoot::STACK;
+        }
 
         let with_static_entry = generated.is_some();
         let (code, runner, artifact): (_, fn64_cpu_runtime::GeneratedBankFn, _) = match generated {
@@ -208,7 +215,18 @@ impl InstalledRom {
             }
         }
         let bank_len = bank.rom_end - bank.rom_start;
-        if (bank.va_start, bank.rom_start, bank_len)
+        if let Some(elf) = elf {
+            bootstrap.clear_ipl_globals();
+            for segment in elf.segments {
+                bootstrap
+                    .publish_resident_rom_image(
+                        segment.rom_start,
+                        segment.va_start,
+                        segment.rom_end - segment.rom_start,
+                    )
+                    .map_err(at("publish ELF segment"))?;
+            }
+        } else if (bank.va_start, bank.rom_start, bank_len)
             == (IPL3_COPY_VA_START, IPL3_COPY_ROM_START, IPL3_COPY_LEN)
         {
             bootstrap

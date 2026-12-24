@@ -2,8 +2,9 @@
 
 use crate::bindings::{discover_bindings, DiscoveredBindings, KernelPlan};
 use crate::context::tv_type_of;
+use crate::elf_boot::{ElfBoot, ElfBootError};
 use fn64_abi::recompiled::BootstrapImportErrorV1;
-use fn64_discover_core::banks::{BootBankDiscovery, BOOT_BANK};
+use fn64_discover_core::banks::{BootBankDiscovery, BootBankOpenReason, BOOT_BANK};
 use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{
     discover_guest_thread_globals, guest_only_kernel_routines,
@@ -20,6 +21,9 @@ pub enum SessionError {
     /// The image's IPL3 or boot copy is not one discovery can prove.
     #[error("boot bank open: {0}")]
     BootBankOpen(String),
+    /// The IPL3 is unknown and the ELF executable in the ROM cannot be booted.
+    #[error("ELF boot: {0}")]
+    Elf(#[from] ElfBootError),
     #[error("generated runner belongs to another ROM")]
     GeneratedProgramMismatch,
     #[error("{stage}: {source}")]
@@ -50,8 +54,10 @@ pub(crate) struct BootBank {
 pub struct PreparedRom {
     pub(crate) rom: Vec<u8>,
     pub(crate) sha256: [u8; 32],
+    /// The boot copy, or the ELF segment that holds the entry point.
     pub(crate) bank: BootBank,
-    pub(crate) entry_word: u32,
+    /// Set when an ELF executable boots instead of the IPL3 copy.
+    pub(crate) elf: Option<ElfBoot>,
     pub(crate) tv_type: TvType,
     pub(crate) kernel: KernelPlan,
     pub(crate) flash_handle_vram: Option<u32>,
@@ -69,6 +75,15 @@ impl PreparedRom {
         if let BootBankDiscovery::Open { reason } =
             fn64_discover_core::banks::discover_boot_bank(&rom, &mut db)
         {
+            if let BootBankOpenReason::UnrecognizedIpl3 { .. } = reason {
+                if let Some(elf) = ElfBoot::find(&rom.bytes) {
+                    let elf = elf?;
+                    let bank = elf.entry_segment;
+                    let mut prepared = Self::from_boot_bank(rom.bytes, bank, options);
+                    prepared.elf = Some(elf);
+                    return Ok(prepared);
+                }
+            }
             return Err(SessionError::BootBankOpen(format!("{reason:?}")));
         }
         let bank = db
@@ -153,9 +168,9 @@ impl PreparedRom {
         }
         Self {
             sha256: Sha256::digest(&rom).into(),
-            entry_word: boot_words[0],
             rom,
             bank,
+            elf: None,
             tv_type,
             kernel,
             flash_handle_vram,
@@ -165,6 +180,15 @@ impl PreparedRom {
             profile: fn64_abi::BootDeviceProfile::neutral_v1(!has_flash),
             log_tag,
         }
+    }
+
+    pub(crate) fn entry_pc(&self) -> u32 {
+        self.elf.as_ref().map_or(self.bank.va_start, |elf| elf.entry)
+    }
+
+    pub(crate) fn entry_word(&self) -> u32 {
+        let at = (self.bank.rom_start + (self.entry_pc() - self.bank.va_start)) as usize;
+        u32::from_be_bytes(self.rom[at..at + 4].try_into().expect("four bytes"))
     }
 
     pub fn tv_type(&self) -> TvType {

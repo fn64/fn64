@@ -1113,3 +1113,28 @@ that path.
   codes 0x20 and 0x2C at start-up to look for an emulator.
 - **Capture.** Run that test on a console. Nothing here has measured bits 6 to
   24, which the test always leaves zero.
+
+## 26. State an ELF program finds at its entry point
+
+- **Decision.** When a ROM's IPL3 is unknown and the ROM holds an ELF
+  executable, fn64 loads the ELF itself (`crates/fn64-session/src/elf_boot.rs`)
+  and never runs the IPL3. The program finds:
+  1. Every loadable segment copied to RDRAM, and zeros in the rest of RDRAM.
+     The words a retail IPL3 leaves at `0x8000_0300` are zero too.
+  2. SP DMEM zero except the 16 boot-flag bytes: 8 MiB, a fixed entropy word,
+     cartridge, television type, cold reset, retail console and the ELF's place
+     in the ROM. SP IMEM is zero.
+  3. `$sp` at the top of RDRAM less 16 bytes, and zero in every other register.
+     COP0 is as for other boots, with Count 0.
+- **Sources.** libdragon's open IPL3 (Unlicense,
+  [`boot/`](https://github.com/DragonMinded/libdragon/tree/12b2a0780bdf57899001c7fa2297dae6c5069f0e/boot))
+  sets the segments, the clearing, the flags and `$sp`. It leaves the other registers to chance and fills the
+  entropy word from hardware noise. fn64 uses one fixed word so that two runs
+  match.
+- **Alternatives.** Run the real IPL3. That needs RDRAM calibration, the PIF
+  handshake and the ROM's own decompressor, so a compressed segment is refused.
+- **Affected ROMs.** Only homebrew. fn64 refused all of these before.
+- **Limits.** A test that checks boot state (nemu64-test's start-up tests)
+  checks this loader, not the hardware model.
+- **Capture.** Dump SP memory, the registers and low RDRAM at an ELF entry
+  point on a console.

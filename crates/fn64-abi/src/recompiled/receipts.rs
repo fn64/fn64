@@ -868,6 +868,16 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         fn64_runtime::install_ipl3_stage2(self.rom, self.tv_type, &mut self.storage)
     }
 
+    /// Zero the low RDRAM words a retail IPL3 fills, for a boot whose loader
+    /// does not write them. Must run before any ROM publication.
+    pub fn clear_ipl_globals(&mut self) {
+        assert!(
+            self.publications.is_empty(),
+            "clear_ipl_globals must run before any ROM publication"
+        );
+        fn64_runtime::IplBootGlobals::clear(&mut self.storage);
+    }
+
     pub fn publish_ipl3_cartridge_dma(&mut self) -> Result<(), BootstrapImportErrorV1> {
         self.publish_rom_slice(
             BootstrapPublicationKindV1::Ipl3CartridgeDma,

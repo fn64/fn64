@@ -130,6 +130,17 @@ pub fn install_ipl3_sp_exit(rom: &[u8]) -> bool {
     true
 }
 
+/// Leave SP DMEM as a loader other than a measured IPL3 leaves it. Call after
+/// [`load_rom`].
+pub fn install_sp_dmem(bank: &[u8; 0x1000]) {
+    with_host(|host| {
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_bytes(fn64_runtime::RspMemAddr::from_register(0), bank)
+            .expect("SP DMEM write");
+    });
+}
+
 /// Install the real ROM bytes the PI/EPI DMA shims read from. Must be
 /// called once before any `osEPiStartDma_recomp`/`osCartRomInit_recomp`
 /// call, per `README.md`'s "no game content ships in this repo" rule --

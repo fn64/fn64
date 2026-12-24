@@ -5,7 +5,8 @@
 //! renderer, audio and save store between them:
 //!
 //! 1. [`PreparedRom::discover`] is pure: it normalizes the image, proves the
-//!    IPL3 boot bank, and infers the device profile. It touches no ABI state,
+//!    IPL3 boot bank or finds the ELF executable an open IPL3 would load, and
+//!    infers the device profile. It touches no ABI state,
 //!    so a launcher can vet a dropped file before committing to it.
 //! 2. [`PreparedRom::install`] configures this thread's ABI owners.
 //! 3. [`InstalledRom::start`] imports the bootstrap image and creates thread 0.
@@ -20,6 +21,7 @@ mod bindings;
 mod boot_clock;
 mod context;
 mod discover;
+mod elf_boot;
 pub mod headless;
 pub mod save_states;
 mod start;
@@ -28,6 +30,7 @@ mod synthetic_kernel;
 
 pub use context::default_entry_count;
 pub use discover::{DiscoverOptions, PreparedRom, SessionError};
+pub use elf_boot::ElfBootError;
 pub use start::{configure_interactive_observation, GeneratedProgram, InstalledRom, StartOptions};
 
 /// Length of the guest RDRAM allocation the ABI owns after
