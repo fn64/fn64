@@ -11,7 +11,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_lands_on_its_own_word_dynamic,
     s7_an_interrupt_lands_on_its_own_word_native,
     sweep(
@@ -29,7 +28,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_in_a_load_use_stall_lands_on_the_consumer_dynamic,
     s7_an_interrupt_in_a_load_use_stall_lands_on_the_consumer_native,
     sweep(
@@ -47,7 +45,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_in_a_multiply_lands_on_the_multiply_dynamic,
     s7_an_interrupt_in_a_multiply_lands_on_the_multiply_native,
     sweep(
@@ -65,7 +62,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_compare_in_a_multiply_lands_on_the_multiply_dynamic,
     s7_compare_in_a_multiply_lands_on_the_multiply_native,
     sweep(
@@ -125,7 +121,6 @@ stepped!(
     dma_started_inside_a_slice
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_dma_completes_its_latency_after_its_own_store_dynamic,
     s7_a_dma_completes_its_latency_after_its_own_store_native,
     dma_started_inside_a_slice
@@ -154,7 +149,6 @@ stepped!(
     cold_read_across_an_event
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_cold_read_sees_the_event_due_in_its_refill_dynamic,
     s7_a_cold_read_sees_the_event_due_in_its_refill_native,
     cold_read_across_an_event
@@ -191,7 +185,6 @@ stepped!(
     cold_vi_current
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_cold_vi_current_read_sees_its_own_line_dynamic,
     s7_a_cold_vi_current_read_sees_its_own_line_native,
     cold_vi_current
@@ -225,7 +218,6 @@ stepped!(
     masked_vi_in_cause
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_cause_drops_ip2_when_the_guest_acknowledges_a_masked_vi_dynamic,
     s7_cause_drops_ip2_when_the_guest_acknowledges_a_masked_vi_native,
     masked_vi_in_cause
@@ -408,7 +400,9 @@ fn eret_opens_an_interrupt(lane: Lane, report: &mut Report) {
             pi_latency: due,
             ..Setup::default()
         };
-        let guest = Guest::boot(lane, &program, &setup).unwrap();
+        let Some(guest) = Guest::boot(lane, &program, &setup) else {
+            return;
+        };
         guest.arm_pi();
         let want = program.at + 4 * (due.max(3) as u32 + 1);
         report.check(

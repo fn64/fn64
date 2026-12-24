@@ -1,26 +1,22 @@
-//! Turns of the dynamic lane on the exact issue clock (#1087).
+//! Turns of the exact issue clock (#1087), in both lanes.
 //!
-//! A turn is one span or one step. A span runs plain words from the dynamic
-//! blocks. Nothing outside the CPU can happen or be seen while it lasts, so it
-//! may end after any word and nothing changes. Every other word is the
-//! stepper's.
+//! A turn is one span or one step. A span runs plain words from native code and
+//! dynamic blocks, whichever holds them. Nothing outside the CPU can happen or
+//! be seen while it lasts, so it may end after any word and nothing changes.
+//! Every other word is the stepper's.
 use super::*;
 use fn64_cpu_runtime::DispatchRun;
 use fn64_runtime::{CheckpointPreemption, Yield};
 
-/// Whether the word at `target` belongs to this clock and this lane.
-pub(super) fn takes(live: &CanonicalLiveBlockProgramV1, target: UnifiedCatalogTargetV1) -> bool {
+/// Whether this clock runs the program. It then runs every word of it, also the
+/// ones an interrupt vector or a refused native entry leads to.
+pub(super) fn selected() -> bool {
     #[cfg(test)]
-    if stepper::selected() {
-        return true;
+    match stepper::selected() {
+        stepper::Turns::OfTheClock => (),
+        turns => return turns == stepper::Turns::Steps,
     }
     fn64_cpu_runtime::cpi::issue_timing()
-        && match target {
-            UnifiedCatalogTargetV1::Dynamic { .. } => true,
-            UnifiedCatalogTargetV1::Static(entry) => {
-                live.dynamic_withheld_static_key.get() == Some(entry)
-            }
-        }
 }
 
 /// Run from `target` and pay for it. The exit is a checkpoint, a host call or
@@ -32,7 +28,7 @@ pub(super) fn run(
     mem: &mut Rdram<'_>,
 ) -> DispatchRun {
     #[cfg(test)]
-    if stepper::selected() {
+    if stepper::selected() == stepper::Turns::Steps {
         return stepper::step(live, target, ctx, mem);
     }
     super::super::machine_snapshot::checkpoint(ctx, target.key().pc);
@@ -81,11 +77,19 @@ fn span(
     }
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
+    // The slice did this after each turn that wrote, for the code the next one
+    // enters. This one proves memory clean for the boundary below.
     live.invalidate_pending_physical_writes(mem);
     retire_inert_idle_spin(&mut run, budget, ctx, mem);
     retire_admitted_counter_loop(live, target, &mut run, budget, ctx, mem);
     live.charge_canonical_instructions(run.instructions);
+    if let BlockExit::Fault(fault) = run.exit {
+        recompiled_gap_panic(format!("a span ended in {fault:?}"));
+    }
     run.exit = stepper::destination(live, run.exit, ctx, mem);
+    if live.mutation_state.is_some() {
+        clean_handoff::set_post_yield_executor_clean(true);
+    }
     stepper::leave(live, &mut run, ctx, |instructions| {
         Yield::InstructionCheckpoint {
             instructions,

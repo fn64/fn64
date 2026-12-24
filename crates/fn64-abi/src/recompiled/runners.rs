@@ -858,8 +858,8 @@ pub(super) fn dispatch_unified_catalog_slice(
 }
 
 /// [`dispatch_unified_catalog_slice`], or with `room` one span of the issue
-/// clock: plain dynamic words that all end within so many cycles from now. A
-/// span may run nothing. It never faults and never reaches a static target.
+/// clock: plain words that all end within so many cycles from now. A span may
+/// run nothing, and it never raises an exception.
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn dispatch_unified_catalog_slice_within(
     live: &CanonicalLiveBlockProgramV1,
@@ -874,9 +874,6 @@ fn dispatch_unified_catalog_slice_within(
     let mut blocks = 0u32;
     let mut zero_progress_image_changed_pending = false;
     let census = dispatch_census::enabled();
-    // On the issue clock a dynamic word belongs to a span or to the stepper.
-    let leave_at_dynamic = fn64_cpu_runtime::cpi::issue_timing()
-        && matches!(target, UnifiedCatalogTargetV1::Static(_));
     // While this thread was suspended or in a host call, writers holding a raw
     // RDRAM pointer could run without declaring anything.
     fn64_cpu_runtime::note_external_rdram_writer();
@@ -914,10 +911,10 @@ fn dispatch_unified_catalog_slice_within(
         // every way the loop picks its next block (resolved transfer, guest call, generation retry, dynamic fallback) passes here.
         if remaining < InstructionBudget::MIN
             || (instructions > 0 && fn64_cpu_runtime::take_interrupt_window_boundary())
-            || (room.is_some() && matches!(target, UnifiedCatalogTargetV1::Static(_)))
-            || (leave_at_dynamic
-                && instructions > 0
-                && matches!(target, UnifiedCatalogTargetV1::Dynamic { .. }))
+            // Outside kernel mode the fetch of a native word raises.
+            || (room.is_some()
+                && matches!(target, UnifiedCatalogTargetV1::Static(_))
+                && !ctx.in_kernel_mode())
         {
             finish_slice!(fn64_cpu_runtime::DispatchRun {
                 exit: BlockExit::Checkpoint(target.key()),
@@ -936,7 +933,9 @@ fn dispatch_unified_catalog_slice_within(
         let run = match target {
             UnifiedCatalogTargetV1::Static(entry) => {
                 let dispatched = fn64_cpu_runtime::with_mmio_turn(instructions, || {
-                    live.dispatch_exposing_exceptions_at_budget(entry, turn_budget, ctx, mem)
+                    fn64_cpu_runtime::span::within(room, || {
+                        live.dispatch_exposing_exceptions_at_budget(entry, turn_budget, ctx, mem)
+                    })
                 })
                 .map_err(|error| RunnersDispatchError::StaticCatalogDispatchFailed {
                     entry,
@@ -1587,8 +1586,8 @@ pub fn dispatch_census_turns() -> Option<u64> {
         .then(|| dispatch_census::CENSUS.with(|census| census.borrow().total_blocks))
 }
 
-/// One slice of blocks from `target`, or from the vector of an interrupt that is
-/// due there, charged and checkpointed.
+/// One slice of blocks on the block clock from `target`, or from the vector of
+/// an interrupt that is due there, charged and checkpointed.
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn run_block_slice(
     live: &CanonicalLiveBlockProgramV1,
@@ -1696,7 +1695,7 @@ fn run_catalog_block_program_dynamic(
             &crate::task_dispatch::RESUME_RECONCILE_NS,
             Some(&crate::task_dispatch::RESUME_RECONCILE_CALLS),
         );
-        let dispatched = if exact_turns::takes(live, target) {
+        let dispatched = if exact_turns::selected() {
             exact_turns::run(live, target, ctx, mem)
         } else {
             run_block_slice(live, &mut target, ctx, mem, &mut phase)
@@ -1853,6 +1852,10 @@ pub(super) fn run_catalog_block_program(
         #[cfg(not(feature = "dynamic-mapped-runtime"))]
         unreachable!("dynamic execution cannot be installed without its feature");
     }
+    assert!(
+        !fn64_cpu_runtime::cpi::issue_timing(),
+        "the exact clock steps through words that no native bank may run, so it needs dynamic execution"
+    );
     live.reconcile_before_dispatch(mem);
     entry = resolve_catalog_transfer_with_activation(live, entry.bank, entry.pc, mem)
         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));

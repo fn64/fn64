@@ -1,11 +1,36 @@
 //! Programs for the #1087 exactness tests. Synthetic words only.
+use super::random::i_type;
 use super::{emit, emit_at, resident, sparse, sparse_at, START};
 
 const B_SELF: u32 = 0x1000_FFFF;
+const ADDIU_T1: u32 = 0x2529_0001; // addiu t1,t1,1
+const LW_T0: u32 = 0x8fa8_0000; // lw t0,0(sp)
+const DDIV: u32 = 0x0108_001e; // ddiv t0,t0
 
 /// `words`, then `b self / nop`.
 fn spin_after(words: &[u32]) -> Vec<u32> {
     [words, &[B_SELF, 0]].concat()
+}
+
+/// Code that a span may have to leave in the middle of a long wait.
+fn slow() -> [(&'static str, Vec<u32>); 4] {
+    // b +12 into the middle of the next line, and on into the one after it.
+    let mut jump = vec![ADDIU_T1; 20];
+    (jump[0], jump[1], jump[15]) = (0x1000_000c, 0, DDIV);
+    // cache Hit_Invalidate_I on the next line, 0x2000 - 0x20 below sp.
+    let mut drop_line = vec![ADDIU_T1; 12];
+    drop_line[2] = i_type(0x2f, 29, 0x10, 0u32.wrapping_sub(0x2000 - 0x20));
+    [
+        // mflo t1 behind the division
+        (
+            "xdivide",
+            vec![LW_T0, DDIV, 0x0000_4812, ADDIU_T1, 0, 0, 0, 0, ADDIU_T1],
+        ),
+        ("xland", jump),
+        ("xdrop", drop_line),
+        // A loop of its own, ahead of the closing one.
+        ("xcounting", vec![B_SELF, ADDIU_T1]),
+    ]
 }
 
 pub fn emit_all(out: &mut String) {
@@ -92,10 +117,24 @@ pub fn emit_all(out: &mut String) {
     all("xmiss", spin_after(&[0, 0, 0, 0x8de9_0000, 0, 0]));
     // sw a1,16(s1): SP_STATUS
     all("xsignal", spin_after(&[0, 0, 0, 0xae25_0010, 0, 0]));
+    // Plain words that call 0x80007000, with a NOP or a PI_STATUS load in the
+    // slot.
+    for (name, slot) in [("xcall", 0), ("xcall_bus", 0x8c88_0010)] {
+        let jal = 0x0c00_0000 | (0x8000_7000 >> 2) & 0x03ff_ffff;
+        all(name, spin_after(&[0, jal, slot, ADDIU_T1]));
+    }
+    for (name, words) in slow() {
+        all(name, spin_after(&words));
+    }
     // b self / nop, cached and uncached
     all("xspin", vec![B_SELF, 0]);
     emit_at(out, "xspin_uncached", &[B_SELF, 0], 0xa000_2000);
     sparse_at(out, "xspin_uncached_sparse", &[B_SELF, 0], 0xa000_2000);
+    for (name, words) in slow() {
+        let (name, words) = (format!("{name}_uncached"), spin_after(&words));
+        emit_at(out, &name, &words, 0xa000_2000);
+        sparse_at(out, &format!("{name}_sparse"), &words, 0xa000_2000);
+    }
     // mfc0 t1,Count / syscall. Then eret to the fifth word, over two that must
     // not run: addiu t1,t1,1
     out.push_str("#[allow(unreachable_code)]\nmod xentry_words { use super::*;\n");

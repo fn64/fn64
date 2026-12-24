@@ -14,7 +14,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_on_a_slot_names_the_branch_dynamic,
     s7_an_interrupt_on_a_slot_names_the_branch_native,
     sweep(
@@ -32,7 +31,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_compare_on_a_slot_names_the_branch_dynamic,
     s7_compare_on_a_slot_names_the_branch_native,
     sweep(
@@ -50,7 +48,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_on_a_jal_slot_keeps_the_link_dynamic,
     s7_an_interrupt_on_a_jal_slot_keeps_the_link_native,
     sweep(
@@ -68,7 +65,6 @@ stepped!(
     )
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_an_interrupt_at_an_annulled_slot_waits_one_word_dynamic,
     s7_an_interrupt_at_an_annulled_slot_waits_one_word_native,
     sweep(

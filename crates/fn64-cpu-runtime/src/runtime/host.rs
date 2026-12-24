@@ -2295,9 +2295,8 @@ impl<'a> Rdram<'a> {
 
     /// Whether an access of `width` bytes at `vaddr` translates and lands
     /// wholly in RDRAM, where no device sees it. Alignment is not checked.
-    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
-    pub(crate) fn is_rdram_access(
+    pub fn is_rdram_access(
         &self,
         ctx: &RecompContext,
         vaddr: u64,

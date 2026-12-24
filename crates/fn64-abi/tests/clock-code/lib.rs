@@ -9,4 +9,5 @@
 )]
 
 use fn64_cpu_runtime::*;
+pub mod random;
 include!(concat!(env!("OUT_DIR"), "/runners.rs"));

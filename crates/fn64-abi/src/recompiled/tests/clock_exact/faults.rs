@@ -32,10 +32,36 @@ stepped!(
     fault_against_interrupt
 );
 lanes!(
-    #[ignore = "#1087 step 7: the lane does not step yet"]
     s6_a_data_tlb_miss_beats_only_a_simultaneous_interrupt_dynamic,
     s7_a_data_tlb_miss_beats_only_a_simultaneous_interrupt_native,
     fault_against_interrupt
+);
+
+/// User mode cannot fetch from KSEG0, compiled or not.
+fn user_mode_in_kernel_code(lane: Lane, report: &mut Report) {
+    const USER: u64 = 2 << 3;
+    const ADDRESS_LOAD: u32 = 4;
+    let program = program!(XLINE, xline, xline_sparse, xline_fixed);
+    for budget in [1, 2, 4096] {
+        let setup = Setup {
+            status: USER,
+            budget,
+            ..Setup::default()
+        };
+        let Some(guest) = Guest::boot(lane, &program, &setup) else {
+            return;
+        };
+        let taken = guest.taken().map(|t| (t.epc, t.code));
+        report.check(
+            format_args!("budget {budget}"),
+            taken,
+            Some((PC, ADDRESS_LOAD)),
+        );
+    }
+}
+stepped!(
+    s7_user_mode_faults_at_a_compiled_kernel_word,
+    user_mode_in_kernel_code
 );
 
 /// Count is read one word before SYSCALL and by the handler's first word.
@@ -70,7 +96,6 @@ fn s6_exception_entry_costs_two_cycles_dynamic() {
     verify(DYNAMIC, exception_entry_cost);
 }
 #[test]
-#[ignore = "#1087 step 7: the lane does not step yet"]
 fn s7_exception_entry_costs_two_cycles_native() {
     verify(&[Lane::Dense, Lane::Sparse], exception_entry_cost);
 }

@@ -44,6 +44,7 @@ pub const ICACHE_MISS_CYCLES: u32 = ICACHE_REFILL_FIXED_CYCLES + RDRAM_ACCESS_CY
 pub const UNCACHED_FETCH_EXTRA_CYCLES: u32 = 9 + RDRAM_ACCESS_CYCLES;
 
 const ICACHE_LINE_SHIFT: u32 = 5;
+pub(crate) const ICACHE_LINE_BYTES: u32 = 1 << ICACHE_LINE_SHIFT;
 const ICACHE_LINES: usize = 512;
 const ICACHE_TAG_VALID: u32 = 1 << 31;
 
@@ -258,7 +259,6 @@ pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
 }
 
 /// What fetching `line` would cost now. Changes no tag.
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub(crate) fn line_cost(line: ICacheLine) -> u32 {
     if lines_resident(&[line]) {
         0

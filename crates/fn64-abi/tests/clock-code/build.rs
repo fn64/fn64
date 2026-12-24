@@ -7,6 +7,9 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 
 #[path = "exact.rs"]
 mod exact;
+#[allow(dead_code)]
+#[path = "random.rs"]
+mod random;
 
 const START: u32 = 0x8000_2000;
 const BANK: BankId = BankId::new(0xb007);
@@ -86,27 +89,28 @@ fn resident_at(out: &mut String, name: &str, words: &[u32], start: u32) {
         name.to_uppercase()
     )
     .unwrap();
+    variants(out, name, |clock| dense_source(clock, name, words, start));
+}
+
+fn dense_source(clock: TurnClock, name: &str, words: &[u32], start: u32) -> String {
     let end = start + words.len() as u32 * 4;
-    let calls = LinkCallLowering::RuntimeResolved;
-    variants(out, name, |clock| {
-        clock
-            .dense(
-                &DenseBankShardInput {
-                    name,
-                    bank: BANK,
-                    image_vram_start: start,
-                    image_vram_end: end,
-                    artifact_vram_start: start,
-                    artifact_vram_end: end,
-                    shard_vram_start: start,
-                    words,
-                    delay_lookahead: None,
-                    verify_live_words: true,
-                },
-                calls,
-            )
-            .unwrap()
-    });
+    clock
+        .dense(
+            &DenseBankShardInput {
+                name,
+                bank: BANK,
+                image_vram_start: start,
+                image_vram_end: end,
+                artifact_vram_start: start,
+                artifact_vram_end: end,
+                shard_vram_start: start,
+                words,
+                delay_lookahead: None,
+                verify_live_words: true,
+            },
+            LinkCallLowering::RuntimeResolved,
+        )
+        .unwrap()
 }
 
 fn emit(out: &mut String, name: &str, words: &[u32]) {
@@ -115,6 +119,13 @@ fn emit(out: &mut String, name: &str, words: &[u32]) {
 
 fn emit_at(out: &mut String, name: &str, words: &[u32], start: u32) {
     resident_at(out, name, words, start);
+    let fixed = format!("{name}_fixed");
+    variants(out, &fixed, |clock| {
+        fixed_source(clock, &fixed, words, start)
+    });
+}
+
+fn fixed_source(clock: TurnClock, name: &str, words: &[u32], start: u32) -> String {
     let calls = LinkCallLowering::RuntimeResolved;
     let end = start + words.len() as u32 * 4;
     let block = TurnBlock {
@@ -128,14 +139,11 @@ fn emit_at(out: &mut String, name: &str, words: &[u32], start: u32) {
         extent: start..end,
         calls,
     };
-    let fixed = format!("{name}_fixed");
-    variants(out, &fixed, |clock| {
-        let mut shards = block
-            .emit_for_clock(clock, &bank, 128, |_| fixed.clone())
-            .unwrap();
-        assert_eq!(shards.len(), 1);
-        shards.remove(0).source
-    });
+    let mut shards = block
+        .emit_for_clock(clock, &bank, 128, |_| name.to_owned())
+        .unwrap();
+    assert_eq!(shards.len(), 1);
+    shards.remove(0).source
 }
 
 fn sparse(out: &mut String, name: &str, words: &[u32]) {
@@ -143,26 +151,61 @@ fn sparse(out: &mut String, name: &str, words: &[u32]) {
 }
 
 fn sparse_at(out: &mut String, name: &str, words: &[u32], start: u32) {
-    variants(out, name, |clock| {
-        clock.sparse(
-            &SparseBankInput {
-                name,
-                bank: BANK,
-                blocks: &[BankBlockInput { vram: start, words }],
-            },
-            LinkCallLowering::RuntimeResolved,
-        )
-    });
+    let blocks = [BankBlockInput { vram: start, words }];
+    variants(out, name, |clock| sparse_source(clock, name, &blocks));
+}
+
+fn sparse_source(clock: TurnClock, name: &str, blocks: &[BankBlockInput]) -> String {
+    let bank = SparseBankInput {
+        name,
+        bank: BANK,
+        blocks,
+    };
+    clock.sparse(&bank, LinkCallLowering::RuntimeResolved)
+}
+
+/// Random programs, in the three shapes of a native bank and only on the issue
+/// clock. The sparse one has a gap and no program that writes over itself, which
+/// it could not notice.
+fn random_banks(out: &mut String) {
+    let clock = TurnClock::fixture(Some(TransferPolicy::Carry));
+    let mut table = String::new();
+    // Some of them hold SYSCALL or BREAK.
+    out.push_str("#[allow(unreachable_code)]\nmod random_banks { use super::*;\n");
+    for seed in 0..random::BANKS {
+        let name = |shape: &str| format!("random_{seed}_{shape}");
+        let program = random::random(seed, true);
+        let words = &program.words[..random::NATIVE_WORDS];
+        out.push_str(&dense_source(clock, &name("dense"), words, program.at));
+        out.push_str(&fixed_source(clock, &name("fixed"), words, program.at));
+        let program = random::random(seed, false);
+        let blocks = [0..30, 34..random::NATIVE_WORDS].map(|part| BankBlockInput {
+            vram: program.at + 4 * part.start as u32,
+            words: &program.words[part],
+        });
+        out.push_str(&sparse_source(clock, &name("sparse"), &blocks));
+        let shapes = ["dense", "sparse", "fixed"].map(name).join(", ");
+        writeln!(table, "[{shapes}],").unwrap();
+    }
+    writeln!(out, "/// Dense, sparse, fixed turns, by seed.").unwrap();
+    writeln!(
+        out,
+        "pub const RANDOM: &[[GeneratedBankFn; 3]] = &[{table}];"
+    )
+    .unwrap();
+    out.push_str("}\npub use random_banks::RANDOM;\n");
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=exact.rs");
+    println!("cargo:rerun-if-changed=random.rs");
     let mut out = String::new();
     let cu1 = [0x4501_0001, 0, 0x03e0_0008, 0]; // bc1t +1 / nop / jr ra / nop
     emit(&mut out, "cu1", &cu1);
     sparse(&mut out, "cu1_sparse", &cu1);
     exact::emit_all(&mut out);
+    random_banks(&mut out);
     let slip = slip();
     emit(&mut out, "slip", &slip);
     sparse(&mut out, "slip_sparse", &slip);

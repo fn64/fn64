@@ -86,6 +86,9 @@ use crate::runtime::{
     Cop0ReadSource, DataAccessError, DataAccessKind, FpuException, Rdram, RecompContext,
     TranslatedDataAddress,
 };
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::span::link_register;
+use crate::span::{data_access, encoded_base, takes_any_alignment};
 
 /// A hardware-register (KSEG1 MMIO) access the interpreter recognizes as
 /// *not* backed RDRAM and routes to a modeled device instead of faulting.
@@ -686,20 +689,13 @@ fn is_plain(
     ctx: &RecompContext,
     mem: &Rdram<'_>,
 ) -> bool {
-    use Instruction::*;
     if item.register_only {
         return true;
     }
     if let Some((access, width)) = data_access(item.instr) {
         return mem.is_rdram_access(ctx, encoded_address(item.word, ctx), access, width);
     }
-    match item.instr {
-        // CTC1 can select another rounding mode and then raise.
-        Mtc0 { .. } | Dmtc0 { .. } | Tlbwi | Tlbwr | Tlbr | Eret | Ctc1 { .. } => false,
-        Syscall { .. } | Break { .. } | Unknown { .. } => false,
-        Cache { op, .. } => !crate::cpi::is_icache_op(op),
-        instr => instr.optional_coprocessor() != Some(2),
-    }
+    !crate::span::never_runs(item.instr)
 }
 
 /// Whether a span may try `branch` with its slot. The two complete together or
@@ -721,17 +717,6 @@ fn is_plain_pair(
     let on_link =
         data_access(slot.instr).is_some() && link_register(branch) == Some(encoded_base(slot.word));
     !on_link && is_plain(slot, ctx, mem)
-}
-
-/// The register `branch` writes its return address to.
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-fn link_register(branch: Instruction) -> Option<u8> {
-    use Instruction::*;
-    match branch {
-        Jalr { rd, .. } => Some(rd),
-        Jal { .. } | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. } => Some(31),
-        _ => None,
-    }
 }
 
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
@@ -1123,28 +1108,6 @@ pub(crate) fn report_memory_fault(
     );
 }
 
-/// The kind and width in bytes of the data access `instr` makes.
-fn data_access(instr: Instruction) -> Option<(DataAccessKind, u64)> {
-    use DataAccessKind::{Load, Store};
-    use Instruction::*;
-    Some(match instr {
-        Lb { .. } | Lbu { .. } => (Load, 1),
-        Lh { .. } | Lhu { .. } => (Load, 2),
-        Lw { .. } | Lwu { .. } | Lwl { .. } | Lwr { .. } | Ll { .. } | Lwc1 { .. } => (Load, 4),
-        Ld { .. } | Ldl { .. } | Ldr { .. } | Lld { .. } | Ldc1 { .. } => (Load, 8),
-        Sb { .. } => (Store, 1),
-        Sh { .. } => (Store, 2),
-        Sw { .. } | Swl { .. } | Swr { .. } | Sc { .. } | Swc1 { .. } => (Store, 4),
-        Sd { .. } | Sdl { .. } | Sdr { .. } | Scd { .. } | Sdc1 { .. } => (Store, 8),
-        _ => return None,
-    })
-}
-
-/// The base register of a load or store. All of them encode it alike.
-fn encoded_base(word: u32) -> u8 {
-    (word >> 21 & 31) as u8
-}
-
 /// The address of a load or store.
 fn encoded_address(word: u32, ctx: &RecompContext) -> u64 {
     Rdram::eff_addr(ctx.r(encoded_base(word)), word as u16 as i16)
@@ -1170,19 +1133,8 @@ pub(crate) fn raises(word: u32, ctx: &RecompContext, mem: &mut Rdram<'_>) -> boo
         return taken;
     }
     if let Some((access, width)) = data_access(instr) {
-        let any_alignment = matches!(
-            instr,
-            Lwl { .. }
-                | Lwr { .. }
-                | Swl { .. }
-                | Swr { .. }
-                | Ldl { .. }
-                | Ldr { .. }
-                | Sdl { .. }
-                | Sdr { .. }
-        );
         let addr = encoded_address(word, ctx);
-        return (!any_alignment && addr & (width - 1) != 0)
+        return (!takes_any_alignment(instr) && addr & (width - 1) != 0)
             || ctx
                 .translate_data_address(addr, access)
                 .is_err_and(DataAccessError::is_architectural_exception);

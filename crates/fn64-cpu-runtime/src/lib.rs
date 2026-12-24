@@ -153,6 +153,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ),
     ("src/semantic/mod.rs", include_bytes!("semantic/mod.rs")),
     ("src/semantic/tests.rs", include_bytes!("semantic/tests.rs")),
+    ("src/span.rs", include_bytes!("span.rs")),
     (
         "src/static_micro_op.rs",
         include_bytes!("static_micro_op.rs"),
@@ -358,6 +359,7 @@ mod run_evidence;
 pub use run_evidence::{measure_cpu_run, CpuRunCounts, CpuRunMode, CpuRunReceipt};
 pub mod runtime;
 mod semantic;
+pub mod span;
 pub mod static_micro_op;
 pub mod static_micro_op_exec;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]

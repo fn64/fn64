@@ -1376,6 +1376,10 @@ impl BlockProgram {
         #[cfg(not(feature = "dev-interpreter"))] _port: Option<()>,
     ) -> BlockRun {
         if self.physical_code.contains_bank(entry.bank) {
+            // These runners derive a word's cache line from its virtual address.
+            if crate::span::room().is_some() {
+                return BlockRun::new(BlockExit::Checkpoint(entry), 0);
+            }
             if let Some(block) = self.mapped_aot.get(&entry) {
                 if let Err(run) = block.preflight(&self.physical_code, ctx) {
                     return crate::run_evidence::rejected(ctx, run);
@@ -1605,8 +1609,11 @@ impl BlockProgram {
             }
             if run.instructions == 0
                 && run.exit == BlockExit::Checkpoint(entry)
-                && !turn_budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+                && (crate::span::room().is_some()
+                    || !turn_budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS))
             {
+                // A span leaves before the first word that the stepper has to run.
+                //
                 // The slice has budget left, but not enough for an indivisible
                 // unit: a branch and its delay slot are two instructions that
                 // must retire together, and the runner correctly refuses to

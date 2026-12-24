@@ -664,6 +664,11 @@ use crate::{measure_cpu_run, CpuRunCounts};
         assert_missing_aot(&program, uncompiled, &mut ctx, &mut mem);
 
         let compiled = ExecutionKey::new(bank, direct_aot_entry);
+        // A span of the issue clock leaves mapped code to the stepper.
+        let refused = crate::span::within(Some(1000), || {
+            program.run(compiled, budget, &mut ctx, &mut mem)
+        });
+        assert_eq!(refused, BlockRun::new(BlockExit::Checkpoint(compiled), 0));
         let (run, receipt) = measure_cpu_run(|| program.run(compiled, budget, &mut ctx, &mut mem));
         assert_eq!(run, BlockRun::new(BlockExit::Yield(compiled), 1));
         assert_eq!(

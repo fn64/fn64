@@ -3886,35 +3886,56 @@ A step can end in a host call. A thread that HostKernel schedules stops at its
 own exception, once the entry is paid. The peer digest names the open step:
 the word, whether it has run, and where a pending slot leads.
 
-The dynamic lane runs on this clock in turns of one span or one step
-(`fn64-abi/src/recompiled/runners/exact_turns.rs`). The native lane does not
-yet. A span takes plain words from the dynamic blocks while nothing outside
-the CPU can happen or be seen, so it may end after any word and nothing
+Both lanes run on this clock in turns of one span or one step
+(`fn64-abi/src/recompiled/runners/exact_turns.rs`). A span takes plain words
+from native code and dynamic blocks, whichever holds them, while nothing
+outside the CPU can happen or be seen. So it may end after any word and nothing
 changes. Before a span the lane samples the interrupt lines, and steps if one
 can be taken or a thread switch is due. The span then ends strictly before the
 next event (`host::event_horizon`): Compare, an OS timer, HostKernel work, a
 device deadline or an RSP wait. While the compatibility retrace ticker is armed
-that instant is unknown, and every word is stepped. Whether a word still fits
-is decided from the static stalls and the lines resident now
-(`DynamicBasicBlockRef::fitting`). A branch and its slot run together or not at
-all.
+that instant is unknown, and every word is stepped. A branch and its slot run
+together or not at all.
 
-Not plain (`is_plain` in `fn64-cpu-runtime/src/semantic/mod.rs`) are
-- a data access that does not land in RDRAM,
+Not plain (`fn64-cpu-runtime/src/span.rs`) are
+- a data access that is misaligned or does not land in RDRAM,
 - MTC0, DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
 - CACHE on the instruction cache, COP2, SYSCALL and BREAK,
 - a jump to a misaligned target, and a word that cannot be fetched.
 
+Whether a word still fits is decided from the static stalls and the lines
+resident now. A dynamic block asks `DynamicBasicBlockRef::fitting`. A native turn
+carries `TURN_COST`, the most that it can take from each entry with every line
+cold. Only when that is more than the span has left does it add up the real cost
+(`span::turn_budget`). A linked native entry asks again, with what the slice has
+spent by then. Native code is not entered in a span outside kernel mode, where
+its fetch would raise. A mapped native turn is left to the stepper, because its
+runner derives the cache line from the virtual address.
+
 A plain word that turns out to raise an exception is undone: Random, FCSR, the
-link and the fetched tags are as before, and the stepper runs it. A store into
-executable memory is plain, but it is the last word of its span. Devices write
-RDRAM only when an event commits or in a device access, so a span sees no
-write but its own. A drawing batch on the renderer's worker is no exception,
-because its result is published when an event joins it.
+link and the fetched tags are as before, and the stepper runs it. In a native
+turn that is `span::abandon_word`. A static transfer to an address that holds no
+code is no fault of the jump on this clock. The target faults as a word of its
+own.
+
+A store into executable memory is plain, but it is the last word of its span.
+Design v3 of #1087 has the stepper run it. That gives the same result: the
+store has no effect that waits for the word after it, the span ends before that
+word is fetched, and the changed image is retired at the end of the turn, as
+after a step.
+
+Devices write RDRAM only when an event commits or in a device access, so a span
+sees no write but its own. A drawing batch on the renderer's worker is no
+exception, because its result is published when an event joins it. When a device
+*reads* RDRAM that the CPU may still change is not settled here (#1132).
+
+Execution telemetry counts the words of spans on this clock, not the stepped
+ones.
 
 An idle or counting loop is batched after a span, up to the same instant, and
 its last partial pass is stepped. The clock-exact tests run random programs in
-both ways and compare every state a turn ends in with the stepper's
+both ways, in dynamic blocks and in the three shapes of a native bank, and
+compare every state a turn ends in with the stepper's
 (`tests/clock_exact/spans.rs`).
 The choices no source settles are in
 [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
@@ -3986,9 +4007,7 @@ A Count write resets the half-rate phase and preserves IP7. A Compare write clea
 IP7 even if the old Compare matched on the final cycle or the value is
 unchanged. The block clock still applies writes before charging the slice.
 These are the experimental ordering rules for the executor clock described
-in “Clock and event authority” (#1096). The separate cycle allowance and
-earliest-deadline stop rule remain open for step 9. An issue turn can
-still cross a deadline before its next checkpoint.
+in “Clock and event authority” (#1096).
 
 The experimental issue clock keeps one previous instruction beside the
 CPU's cache tags. A turn adds only its incoming interlock to the precomputed

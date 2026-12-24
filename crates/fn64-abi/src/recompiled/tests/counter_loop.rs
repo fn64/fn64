@@ -34,13 +34,17 @@ fn stub_runner(
     _ctx: &mut RsContext,
     _mem: &mut Rdram<'_>,
 ) -> BlockRun {
-    BlockRun::new(
+    let target_pc = GuestPc::new(GUEST_ENTRY.with(Cell::get));
+    // On the issue clock the stub is a turn of its own.
+    let exit = if fn64_cpu_runtime::cpi::issue_timing() {
+        BlockExit::Checkpoint(ExecutionKey::new(entry.bank, target_pc))
+    } else {
         BlockExit::ResolveTransfer {
             source_bank: entry.bank,
-            target_pc: GuestPc::new(GUEST_ENTRY.with(Cell::get)),
-        },
-        1,
-    )
+            target_pc,
+        }
+    };
+    BlockRun::new(exit, 1)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -702,7 +706,7 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
                 fn64_cpu_runtime::set_guest_write_boundary_observer(old);
                 let issue = revision == Issue;
                 // There the stub does not use up the span's allowance.
-                let whole = 4 + u64::from(issue && runner.is_none());
+                let whole = 4 + u64::from(issue);
                 assert_eq!(first.at, if boundary { 2 } else { whole });
                 assert_eq!(first.cpu.gprs[9], u64::from(issue && !boundary));
                 let end = if boundary { guest.step() } else { first };
@@ -787,7 +791,6 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         Some(code::trap as fn64_cpu_runtime::GeneratedBankFn),
         Some(code::trap_sparse),
     ] {
-        let exact = runner.is_none();
         let guest = Guest::boot_with_static(
             &[
                 (pc, code::TRAP[0]),     // lw t1,0(t0)
@@ -797,7 +800,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
             ],
             pc,
             0x8000_4000,
-            if exact { 1 } else { 2 },
+            1,
             runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::TRAP.to_vec(), run)),
         );
         guest.put(0x8000_4000, 41);
@@ -805,14 +808,9 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         warm_icache(&[pc, vector].map(GuestPc::new));
         assert_eq!(guest.step_to(2).at, 2); // Entry stub and load.
         assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
-        if exact {
-            // The step enters the exception and pays its two cycles.
-            assert_eq!(guest.step().at, 5);
-            assert_eq!(cpi::predecessor(), None);
-        } else {
-            assert_eq!(guest.step().at, 3); // The fault parks before exception entry.
-            assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
-        }
+        // The step enters the exception and pays its two cycles.
+        assert_eq!(guest.step().at, 5);
+        assert_eq!(cpi::predecessor(), None);
         assert_eq!(
             copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
             runner.is_some()
@@ -822,7 +820,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         assert_eq!(delivered.cpu.cop0_cause & 0x8000_007c, 8 << 2);
         assert_eq!(delivered.cpu.gprs[T3], 42);
         // No load interlock in the handler.
-        assert_eq!(delivered.at, if exact { 6 } else { 5 });
+        assert_eq!(delivered.at, 6);
     }
 }
 
@@ -857,6 +855,16 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
     assert_eq!(delivered.cpu.cop0_cause & 0x8000_807c, 0x8000);
     assert_eq!(delivered.cpu.gprs[T3], 1);
     assert_eq!(delivered.at, 8);
+}
+
+/// Whether the dynamic lane ran any of `words`, the program of
+/// [`timing_writer`].
+fn ran_dynamically(words: &[u32]) -> bool {
+    let program = 0x8000_2000..0x8000_2000 + 4 * words.len() as u32;
+    let units = copy_dynamic_mapped_execution_telemetry_v1().aggregates;
+    units
+        .iter()
+        .any(|unit| program.contains(&unit.admitted_entry.pc.get()))
 }
 
 fn timing_writer(
@@ -1099,12 +1107,7 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                     Compare(_) => ((1, 1, 3, false), 1),
                 };
                 assert_eq!((clock, guest.step().cpu.gprs[9]), expected);
-                assert_eq!(
-                    copy_dynamic_mapped_execution_telemetry_v1()
-                        .aggregates
-                        .is_empty(),
-                    runner.is_some()
-                );
+                assert_eq!(ran_dynamically(words), runner.is_none());
             }
         }
     }
@@ -1135,20 +1138,17 @@ fn clock_oracle_slot_count_write_lands_one_cycle_late_on_a_misaligned_target() {
         );
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
         warm_icache(&[pc, vector].map(GuestPc::new));
-        let fault = guest.step_to(if runner.is_none() { 6 } else { 2 });
+        let fault = guest.step_to(6);
         let phase = with_executor(|e| e.cp0_count_phase());
         let handler = guest.step();
         assert_eq!(handler.cpu.cop0_epc, GuestPc::new(pc + 1).sign_extended());
         assert_eq!(handler.cpu.cop0_cause & 0x8000_007c, 4 << 2);
         observations.push((fault.at, fault.count, phase, handler.cpu.gprs[9]));
     }
-    // The slot writes Count at the end of cycle 3. Without a native bank the
-    // fault then has a cycle of its own and two for the exception, and Count
-    // reads after one more word: four cycles in all.
-    //
-    // #1057: a native bank charges the fault with the slot, so its write lands
-    // at 4. Pinned until that lane steps as well (#1087 step 7).
-    assert_eq!(observations, [(6, 1, 1, 2), (4, 0, 0, 0), (4, 0, 0, 0)]);
+    // The slot writes Count at the end of cycle 3. The fault then has a cycle of
+    // its own and two for the exception, and Count reads after one more word:
+    // four cycles in all (#1057).
+    assert_eq!(observations, [(6, 1, 1, 2); 3]);
 }
 
 #[test]
@@ -1175,10 +1175,7 @@ fn clock_oracle_slot_count_write_keeps_the_old_wrap_match() {
         assert!(with_executor(|e| e.cp0_timer_pending()));
         assert_eq!(end.count, 7);
         assert_eq!(guest.step().cpu.gprs[9], 7);
-        assert_eq!(
-            copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
-            runner.is_some()
-        );
+        assert_eq!(ran_dynamically(code::SET_SLOT), runner.is_none());
     }
 }
 

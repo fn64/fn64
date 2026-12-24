@@ -10,7 +10,7 @@
 use super::super::execution::{
     boot_thread0_catalog_live_v1, select_clock, set_catalog_block_program,
 };
-use super::super::runners::stepper::select as select_stepper;
+use super::super::runners::stepper::{select as select_turns, Turns};
 use super::*;
 use fn64_clock_fixtures as code;
 use fn64_cpu_runtime::{cpi, GeneratedBankFn};
@@ -51,13 +51,23 @@ const T1: usize = 9;
 
 thread_local! {
     static ENTRY: Cell<u32> = const { Cell::new(PC) };
-    static STEP_FROM_ENTRY: Cell<bool> = const { Cell::new(false) };
+    static TURNS_FROM_ENTRY: Cell<Turns> = const { Cell::new(Turns::OfTheClock) };
 }
 
+/// On the issue clock a slice of its own, at cycle 0. The turns under test begin
+/// behind it.
 fn stub(e: ExecutionKey, _: InstructionBudget, _: &mut RsContext, _: &mut Rdram<'_>) -> BlockRun {
     let target_pc = GuestPc::new(ENTRY.with(Cell::get));
-    select_stepper(STEP_FROM_ENTRY.get());
-    BlockRun::new(BlockExit::ResolveTransfer { source_bank: e.bank, target_pc }, 1)
+    select_turns(TURNS_FROM_ENTRY.get());
+    let exit = if cpi::issue_timing() {
+        BlockExit::Checkpoint(ExecutionKey::new(e.bank, target_pc))
+    } else {
+        BlockExit::ResolveTransfer {
+            source_bank: e.bank,
+            target_pc,
+        }
+    };
+    BlockRun::new(exit, 1)
 }
 
 struct Program {
@@ -118,12 +128,14 @@ macro_rules! lanes {
     };
 }
 
-/// The stepper on its own, and the dynamic lane, which uses it with spans.
+/// The stepper on its own, and every lane, which uses it with spans.
 macro_rules! stepped {
     ($name:ident, $check:expr) => {
         #[test]
         fn $name() {
-            verify(&[Lane::Stepped, Lane::SteppedDense, Lane::Dynamic], $check);
+            for lanes in [STEPPED, DYNAMIC, NATIVE] {
+                verify(lanes, $check);
+            }
         }
     };
 }
@@ -144,7 +156,8 @@ fn verify(lanes: &[Lane], check: impl Fn(Lane, &mut Report)) {
     for &lane in lanes {
         let mut report = Report::default();
         check(lane, &mut report);
-        assert_ne!(report.cases, 0);
+        // A few programs hold nothing that a fixed turn may run.
+        assert!(report.cases != 0 || lane == Lane::Fixed);
         if !report.wrong.is_empty() {
             let shown = report.wrong.iter().take(3).cloned().collect::<Vec<_>>().join("\n    ");
             failed.push(format!(
@@ -164,6 +177,11 @@ struct Report {
 }
 
 impl Report {
+    fn finish(self) {
+        let shown = &self.wrong[..self.wrong.len().min(6)];
+        assert!(shown.is_empty(), "{} wrong: {shown:#?}", self.wrong.len());
+    }
+
     fn check<T: PartialEq + std::fmt::Debug>(&mut self, case: impl std::fmt::Display, seen: T, want: T) {
         self.cases += 1;
         if seen != want {
@@ -235,7 +253,7 @@ impl Drop for Guest {
         with_host(|host| *host = crate::HostState::default());
         // SAFETY: `boot` leaked this box, and the thread that shared it is gone.
         drop(unsafe { Box::from_raw(self.ram) });
-        select_stepper(false);
+        select_turns(Turns::OfTheClock);
     }
 }
 
@@ -247,11 +265,13 @@ impl Guest {
             Lane::Sparse => Some(program.native[1]?),
             Lane::Fixed => Some(program.native[2]?),
         };
-        let stepped = STEPPED.contains(&lane);
-        // The stub is not guest code: one slice runs it alone, then steps begin.
-        let budget = if stepped { 1 } else { setup.budget };
-        STEP_FROM_ENTRY.set(stepped);
-        select_stepper(false);
+        let turns = if STEPPED.contains(&lane) {
+            Turns::Steps
+        } else {
+            Turns::OfTheClock
+        };
+        TURNS_FROM_ENTRY.set(turns);
+        select_turns(if setup.withheld { turns } else { Turns::Slices });
         with_executor(|e| {
             *e = if setup.host_kernel {
                 fn64_runtime::Executor::new()
@@ -310,8 +330,12 @@ impl Guest {
             ExecutionKey::new(STUB_BANK, STUB_PC)
         };
         let install = CatalogResolverInstallV1::new(
-            CatalogBlockProgramV1::new(blocks, start, InstructionBudget::new(budget).unwrap())
-                .unwrap(),
+            CatalogBlockProgramV1::new(
+                blocks,
+                start,
+                InstructionBudget::new(setup.budget).unwrap(),
+            )
+            .unwrap(),
             HostFunctionCatalogV1::new(setup.hosts.clone()).unwrap(),
             ProgramArtifactIdentity::new([0x10; 32]),
         );

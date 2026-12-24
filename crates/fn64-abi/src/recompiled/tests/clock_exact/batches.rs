@@ -2,11 +2,11 @@
 //! fn64-boot-harness and fn64-shell.
 use super::*;
 
-/// Run into the program's own code. The dynamic lane leaves its entry stub in a
-/// turn of its own on the issue clock.
-fn run_first_turn(lane: Lane) {
+/// Run into the program's own code. On the issue clock the entry stub is a turn
+/// of its own.
+fn run_first_turn() {
     assert!(crate::run_one_step());
-    if lane == Lane::Dynamic {
+    if cpi::issue_timing() {
         assert!(crate::run_one_step());
     }
 }
@@ -24,7 +24,7 @@ fn batch_ends_before(program: Program, pass: u64, from: u64) -> impl Fn(Lane, &m
                 return;
             };
             guest.arm_pi();
-            run_first_turn(lane);
+            run_first_turn();
             let end = crate::sim_time();
             assert!(end + 2 * pass >= due, "nothing was batched: {end} of {due}");
             report.check(format_args!("due {due}, ended {end}"), end < due, true);
@@ -55,7 +55,7 @@ fn an_idle_thread_batches_up_to_compare(lane: Lane, report: &mut Report) {
         };
         let guest = Guest::boot(lane, &program, &setup).expect("every lane has a runner");
         guest.arm_compare(DUE);
-        run_first_turn(if batched { lane } else { Lane::Dense });
+        run_first_turn();
         let end = crate::sim_time();
         report.check(format_args!("{clock:?}, ended {end}"), end >= DUE - 4, batched);
         report.check(format_args!("{clock:?} before Compare, ended {end}"), end < DUE, true);

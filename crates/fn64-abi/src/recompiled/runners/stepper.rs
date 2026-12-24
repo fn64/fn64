@@ -1,6 +1,6 @@
 //! The exact issue clock's stepper (#1087): one word at a time, with every
-//! event committed on its own cycle. The dynamic lane hands it every word that
-//! no span may run; the native lane does not use it yet.
+//! event committed on its own cycle. Both lanes hand it every word that no span
+//! may run.
 //!
 //! A word pays its stalls, then runs in its base cycle, then pays the bus
 //! stall it caused. In the base cycle the order is fixed: due events,
@@ -14,20 +14,30 @@ use fn64_cpu_runtime::step::{PendingSlot, Stepped, SteppedWord};
 use fn64_cpu_runtime::{BlockRun, DispatchRun};
 use fn64_runtime::{CheckpointPreemption, Yield};
 
+/// What runs a turn. Only a test asks for more than the clock does.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::recompiled) enum Turns {
+    OfTheClock,
+    /// Every word through the stepper, in either lane.
+    Steps,
+    /// Block slices, for an entry stub that is no guest code.
+    Slices,
+}
+
 #[cfg(test)]
 thread_local! {
-    static SELECTED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Send every word through the stepper, in either lane.
-#[cfg(test)]
-pub(in crate::recompiled) fn select(on: bool) {
-    SELECTED.set(on);
+    static TURNS: Cell<Turns> = const { Cell::new(Turns::OfTheClock) };
 }
 
 #[cfg(test)]
-pub(super) fn selected() -> bool {
-    SELECTED.get()
+pub(in crate::recompiled) fn select(turns: Turns) {
+    TURNS.set(turns);
+}
+
+#[cfg(test)]
+pub(super) fn selected() -> Turns {
+    TURNS.get()
 }
 
 /// What the base cycle decided before its word could run.
