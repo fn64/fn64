@@ -182,8 +182,20 @@ feature.
 
 Keep the default DPC readback mode. With `deferred-gpu-resident`, a
 sound DMA can include a GPU readback. Leave `--perf-probe` unset.
-Use `FN64_PUMP_CENSUS=1`, `FN64_PUMP_CENSUS_WARMUP=120` and
-`FN64_PUMP_CENSUS_PUMPS=3600` for a bounded measurement. On exit, each
+For each comparison run, collect the report and phase breakdowns in
+one session. Use the same settings in every arm and a fresh output file
+for `--perf-report <FILE>`. Set all seven environment variables together.
+
+```sh
+export FN64_PUMP_CENSUS=1 FN64_PUMP_CENSUS_WARMUP=120
+export FN64_PUMP_CENSUS_PUMPS=3600 FN64_PUMP_CENSUS_SEQUENCE=3600
+export FN64_PHASE_TIMING=1 FN64_TASK_BATCH_PHASE_CENSUS=1
+export FN64_SESSION_PHASE_CENSUS=1
+```
+
+Match `[pump-seq]` and, when present, `[raw-dpc-seq]` to the lab rows
+by scored index. The performance report includes warm-up and retains
+only the most recent 512 pumps in `recent`. On exit, each
 `[field-cost-v1] ` line contains one JSON object. A positive pump limit
 is required. Every scored pump has a zero-based `index`, even when no VI
 image or sound task completed. Output is independent of the sequence dump
@@ -193,10 +205,13 @@ logs. Only the separate `--perf-report` file is intended for sharing.
 - `end_ns` and `deadline_ns` share the census wall origin. Pair the later
   of them with `deadline_cycle` for progress. `pump_ns` and `budget_ns`
   are the completed pump work and live field budget.
-- `executor_join_ns` and `deadline_join_ns` cover drawing worker waits
-  during execution and at retirement deadlines, including waits outside
-  sound. They are null when pump stage timing is off. Sum the two for
-  drawing waits. The executor figure already includes `sound.*.join`.
+- `executor_join_ns` and `deadline_join_ns` cover drawing worker joins
+  during execution and at retirement deadlines, including joins outside
+  sound. Both include the drawing commit and copyback after the wait.
+  Their sum measures the whole join cost. Use the phase breakdowns to
+  distinguish commit and copyback from waiting. Both figures are null
+  when pump stage timing is off. The executor figure already includes
+  `sound.*.join`.
   Subtract each sound join from its enclosing sound total before comparing
   sound with drawing waits.
 - `vi` covers emulation-thread VI presentation attempts. `prepare` covers
