@@ -41,7 +41,7 @@ out = pathlib.Path(given["--out-dir"]); out.mkdir()
 pages = json.loads(pathlib.Path(given["--rom"]).read_text())
 if not pages: sys.exit(8)
 wire = socket.socket(socket.AF_UNIX); wire.connect(given["--pad-from"]); answers = wire.makefile("r")
-field, page, code = 60, 0, 0
+field, page, code, holds = 60, 0, 0, []
 run = {{"schema": "fn64.stage-d.recipe-run.v1", "rom_sha256": "{rom}", "crash": None, "timed_out": False,
        "stopped_at_divergence": None, "target_fields": 600}}
 while field < 600:
@@ -56,10 +56,12 @@ while field < 600:
     [(kind, said)] = said.items()
     assert said["field"] == field
     if kind == "stop": run["stopped_by_reader"] = field; break
+    if kind == "pad" and said["hold"]:
+        holds.append({{"from": field, "to": field + said["hold"], "buttons": said["pad"][0], "stick": said["pad"][1:], "reason": "recipe"}})
     if kind == "pad": page = min(page + (said["pad"][0] == 0x4000), len(pages) - 1)
     field += said["look"]
 field = min(field, 600)
-run |= {{"vi_fields": field, "trace": {{"frame": [""] * field}}}}
+run |= {{"vi_fields": field, "trace": {{"frame": [""] * field, "holds": holds}}}}
 {end}
 (out / "run.json").write_text(json.dumps(run))
 sys.exit(code)
@@ -171,6 +173,37 @@ class Lab(unittest.TestCase):
                 self.assertIn(outcome, (result["outcome"], f"{result['outcome']}: {result['detail']}"), result)
                 self.assertNotIn(str(self.tmp), json.dumps(result))
                 self.assertNotIn({"text": None}, [line for look in looks for line in look["lines"]])
+
+    def test_the_recorded_pad_is_at_rest_while_a_step_waits(self):
+        legal, clock = "All bells reserved", "page += field in (60, 120)"
+        result, looks = self.play([legal, self.HALL, self.LAMP, self.HALL], look=clock)
+        self.assertEqual((result["outcome"], result["presses"], [look["field"] for look in looks[:4]]), ("finished", 1, [60, 120, 180, 210]))
+        result, _ = self.play([legal, self.LAMP, self.HALL], look=clock, out="before")
+        self.assertEqual((result["outcome"], result["presses"]), ("dangerous words", 0))
+        # Buttons or stick, whoever held them; and the press itself, longer, another or not there.
+        for number, end in enumerate((
+                "holds.insert(0, dict(holds[0], **{'from': 62, 'to': 63}))", "holds.insert(0, {'from': 5, 'to': 7, 'buttons': 4096, 'stick': [0, 0], 'reason': 'nudge'})",
+                "holds.insert(0, {'from': 130, 'to': 170, 'buttons': 0, 'stick': [0, -70], 'reason': 'wander'})",
+                "holds.append({'from': 216, 'to': 217, 'buttons': 0, 'stick': [1, 0], 'reason': 'wander'})",
+                "holds[0]['to'] += 1", "holds[0]['buttons'] = 32768", "holds[0]['stick'] = [0, 1]", "holds.clear()", "del run['trace']['holds']")):
+            with self.subTest(end=end):
+                result, _ = self.play([legal, self.HALL, self.LAMP, self.HALL], look=clock, out=f"pad-{number}", end=end, fails=True)
+                self.assertEqual((result["outcome"], result["detail"]), ("probe failed", "the pad it recorded is not the one it was told to hold"))
+
+    def test_the_recorded_pad_is_the_generic_players_only_while_it_was_handed_over(self):
+        def pad(buttons, hold, look): return {"pad": {"pad": [buttons, 0, 0], "hold": hold, "look": look}}
+        def held(since, until, buttons, reason): return {"from": since, "to": until, "buttons": buttons, "stick": [0, 0], "reason": reason, "reads": 1}
+        play = {"play": {"look": 60}}
+        replies = [(60, pad(0, 0, 60)), (120, play), (180, play), (240, pad(16384, 6, 36)), (276, play), (336, {"stop": {}})]
+        press = held(240, 246, 16384, "recipe")
+        for holds, right in (
+                ([press], True), ([held(120, 240, 4096, "wander"), press, held(276, 336, 4096, "nudge")], True), ([], False),
+                ([held(119, 125, 4096, "nudge"), press], False), ([held(230, 241, 4096, "nudge"), press], False),
+                ([press, held(250, 260, 4096, "wander")], False), ([press, held(330, 337, 4096, "wander")], False),
+                ([held(240, 246, 16384, "wander")], False)):
+            self.assertEqual(recipe_lab.pad_as_told(holds, replies, 336), right, holds)
+        # The run may end during a press.
+        self.assertTrue(recipe_lab.pad_as_told([held(240, 243, 16384, "recipe")], replies[:4], 243))
 
     def test_a_failure_keeps_how_far_the_recipe_got(self):
         result, _ = self.play([self.LAMP, self.HALL], fails=True, end="code = 4")

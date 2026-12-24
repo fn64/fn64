@@ -287,6 +287,8 @@ class Player:
         self.recipe, self.note = recipe, note
         self.look, self.screen = Look(0, []), None
         self.before: set[str] = set()
+        # While a step only waits: nothing is pressed, and `passed` has what would have stopped a press.
+        self.waiting, self.passed = bool(recipe.steps), set()
         # The entry it is at, for a stop's report.
         self.at: str | None = recipe.steps[0].name if recipe.steps else None
         self.returned: collections.Counter = collections.Counter()
@@ -294,6 +296,8 @@ class Player:
     def see(self, reply: dict | None, held: bool = True) -> Looks:
         """The next look, and the one screen of the whole recipe it shows. Only that screen's `allow`
         counts. When the pad was not `held` for the recipe, only a `whenever` screen can be dangerous.
+        While a step only waits, a screen the recipe does not name may be: the pad is at rest, and what
+        was dangerous stops the run at a named screen, if no other text came between.
         "Are you sure?" says nothing of what it is about, so a yes and no also has the dangerous words
         of the last screen with text before it."""
         self.look = yield reply
@@ -304,9 +308,14 @@ class Player:
         shown = dangers(self.look.lines)
         if CHOICE in shown:
             shown |= self.before
-        if self.look.lines:
-            self.before = shown
         found = shown - (self.screen.allow if self.screen else set())
+        rests = self.waiting and not self.screen
+        if self.screen:
+            found |= self.passed
+        if self.look.lines:
+            self.before, self.passed = shown, found if rests else set()
+        if rests:
+            return
         if found and (held or self.screen in self.recipe.whenever):
             raise Stopped("dangerous words", self.at, ", ".join(sorted(found)))
 
@@ -358,7 +367,12 @@ class Player:
 
     def wait_for(self, step: Screen) -> Looks:
         until = self.look.field + step.wait
-        while (found := (yield from self.twice(one_of([step, *self.recipe.whenever]), until))) is not step:
+        while True:
+            self.waiting = True
+            found = yield from self.twice(one_of([step, *self.recipe.whenever]), until)
+            self.waiting = False
+            if found is step:
+                return
             if not found:
                 raise Stopped("screen not seen", step.name)
             began = self.look.field - AGAIN

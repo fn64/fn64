@@ -446,8 +446,9 @@ read the controller between the two looks.
 **Every look is checked the same way** before anything is pressed or the pad is
 handed over. The picture is compared with every screen of the recipe. If two match,
 the run stops. If one does, only that screen's `allow` counts; if none does, no
-dangerous word is allowed, unless the generic player has the pad or is about to get
-it in a recipe without steps. Then come the time limits, and then the step.
+dangerous word is allowed, unless a step only waits, or the generic player has the pad
+or is about to get it in a recipe without steps. Then come the time limits, and then
+the step.
 
 **A screen is recognised** when every phrase of `words` is on a line of its own,
 no `not` words are there, and a second look 30 fields later says the same. The
@@ -491,6 +492,11 @@ did not foresee.
   nothing of what it is about, so the dangerous words of the last screen with text
   before it count too, and that screen's `allow` does not cover them. The lab cannot
   see which answer the cursor is on: `answer` says what `press` is meant to choose.
+  **While a step only waits**, dangerous words on a screen the recipe does not name do
+  not stop it: nothing is pressed there, and a legal screen ("All rights reserved")
+  would end most runs. But if they are the last words before a named screen, that
+  screen stops it, whatever it allows. From a press until two looks agree that its
+  screen has gone, or that the one named by `then` is there, they stop it anywhere.
   While the generic player has the pad, all this holds only for the `whenever` screens.
 
 After the last step the looks go on, once a second, so `looks.jsonl` holds the
@@ -501,6 +507,10 @@ A stop says something about the recipe, never about the game. `finished` means
 that every step was done and the probe's own record says the run went to its end,
 not that the game is being played: look at the pictures. `run ended first` means
 the run was too short.
+
+**At the end the lab compares the pad the probe recorded with its own answers**: the
+recipe's presses, what the generic player held while it had the pad, and otherwise no
+button and no stick. Any difference is `probe failed`.
 
 When the lab itself went wrong, the outcome is `reader failed`, `probe failed`,
 `picture encoder failed` or `wrong game` (the ROM is not the recipe's), and the

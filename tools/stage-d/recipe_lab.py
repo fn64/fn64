@@ -187,16 +187,17 @@ def look_of(line: bytes, due: int, rom: str) -> dict:
     return look
 
 
-def answer(conn, recipe: recipes.Recipe, reader: Reader, log, result: dict, limit: float) -> None:
+def answer(conn, recipe: recipes.Recipe, reader: Reader, log, result: dict, limit: float) -> list[tuple[int, dict]]:
     """Play `recipe` against a probe's looks until the run or the recipe ends, and keep in `result` how
-    far it got. Every look is logged with what was read, which screens that is, and the reply."""
+    far it got. Every look is logged with what was read, which screens that is, and the reply. Returns
+    the replies, each with the field of its look."""
     def note(what: str, screen: str | None) -> None:
         if what == "finished":
             result["steps_done"] = True
         else:
             notes.append(screen)
 
-    playing, looks, due = recipes.play(recipe, note), Lines(conn.fileno()), stage_d.FPS
+    playing, looks, due, replies = recipes.play(recipe, note), Lines(conn.fileno()), stage_d.FPS, []
     next(playing)
     while True:
         conn.settimeout(max(limit - time.monotonic(), 0.001))
@@ -208,7 +209,7 @@ def answer(conn, recipe: recipes.Recipe, reader: Reader, log, result: dict, limi
         except ConnectionError:
             line = None
         if line is None:
-            return  # The run is over, or the probe is gone; its record, or its exit code, says which.
+            return replies  # The run is over, or the probe is gone; its record, or its exit code, says which.
         lines, reply, failure = [], {"stop": {}}, None
         look = {"field": due, "picture": None}
         try:
@@ -221,6 +222,7 @@ def answer(conn, recipe: recipes.Recipe, reader: Reader, log, result: dict, limi
         except Failed as e:
             failure = e
         [(kind, body)] = reply.items()
+        replies.append((look["field"], reply))
         result["field"] = look["field"]
         result["presses"] += body.get("hold", 0) > 0
         log.write(json.dumps(look | {
@@ -234,11 +236,26 @@ def answer(conn, recipe: recipes.Recipe, reader: Reader, log, result: dict, limi
         if failure:
             raise failure
         if kind == "stop":
-            return
+            return replies
         due = look["field"] + body["look"]
 
 
-def outcome_of(run, result: dict, fields: int) -> str:
+def pad_as_told(holds: list[dict], replies: list[tuple[int, dict]], played: int) -> bool:
+    """Whether the pad the probe recorded, buttons and stick, is what the replies say: the recipe's
+    presses, whatever the generic player did while it had the pad, and otherwise at rest."""
+    presses, handed = [], []
+    for field, reply in replies:
+        [(kind, body)] = reply.items()
+        if kind == "play":
+            since = handed.pop()[0] if handed and handed[-1][1] == field else field
+            handed.append((since, field + body["look"]))
+        elif body.get("hold"):
+            presses.append((field, min(field + body["hold"], played), body["pad"], "recipe"))
+    recorded = [(hold["from"], hold["to"], [hold["buttons"], *hold["stick"]], hold["reason"]) for hold in holds]
+    return presses == [hold for hold in recorded if not any(since <= hold[0] and hold[1] <= until for since, until in handed)]
+
+
+def outcome_of(run, result: dict, fields: int, replies: list[tuple[int, dict]]) -> str:
     """What the recipe came to, if the probe's own record says the same. Raises `Failed` otherwise."""
     if isinstance(run, dict) and isinstance(why := run.get(stage_d.HARNESS_FAILURE), str):
         raise Failed(ENCODER if why.startswith(NO_PICTURE) else PROBE, why)
@@ -252,6 +269,8 @@ def outcome_of(run, result: dict, fields: int) -> str:
     if run.get("target_fields") != fields or not isinstance(trace, dict) or len(trace.get("frame", [])) != played \
             or played != (result["field"] if stopped else fields) or run.get("stopped_by_reader") != (played if stopped else None):
         raise Failed(PROBE, "its record does not end where this recipe did")
+    if not isinstance(trace.get("holds"), list) or not pad_as_told(trace["holds"], replies, played):
+        raise Failed(PROBE, "the pad it recorded is not the one it was told to hold")
     return stopped or ("finished" if result["steps_done"] else "run ended first")
 
 
@@ -288,7 +307,7 @@ def cmd_run(args) -> None:
 def play(args, recipe: recipes.Recipe, result: dict, out: Path, cap: int, slot: list[str]) -> None:
     """One run in `out`. The probe and all it started are gone when this returns."""
     shutil.copyfile(args.recipe, out / "recipe.toml")
-    run_dir, proc, reader, failure = out / "run", None, None, None
+    run_dir, proc, reader, failure, replies = out / "run", None, None, None, []
     # For everything: the wait for a slot, the whole conversation, and the end of the probe.
     limit = time.monotonic() + stage_d.capture_wall_secs(cap) + (2 * stage_d.RUN_SLOT_WAIT_SECS if slot else 0)
     # A socket's path must be short, which --out may not be.
@@ -315,7 +334,7 @@ def play(args, recipe: recipes.Recipe, result: dict, out: Path, cap: int, slot: 
             if conn is not None:
                 with conn:
                     try:
-                        answer(conn, recipe, reader, log, result, limit)
+                        replies = answer(conn, recipe, reader, log, result, limit)
                     except Failed as e:
                         failure = e
             # The probe was told to stop, or lost its reader; either way it still writes its record.
@@ -339,7 +358,7 @@ def play(args, recipe: recipes.Recipe, result: dict, out: Path, cap: int, slot: 
     if isinstance(run, dict):
         result["run"] = {key: run.get(key) for key in ("schema", "vi_fields", "stopped_by_reader", "crash", "timed_out",
                                                        stage_d.HARNESS_FAILURE)}
-    result["outcome"] = outcome_of(run, result, args.seconds * stage_d.FPS)
+    result["outcome"] = outcome_of(run, result, args.seconds * stage_d.FPS, replies)
 
 
 def cmd_read(args) -> None:

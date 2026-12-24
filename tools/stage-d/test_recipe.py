@@ -253,10 +253,7 @@ class Playing(unittest.TestCase):
             game.shows["lamp"] = risky
             self.assertEqual(game.play(recipe(table(allow=allow))), stop)
             self.assertEqual(game.buttons, presses)
-        # Also while it waits, between two looks, and after a press.
-        game = Pretend("only", {"only": ["Quit?"]}, {})
-        self.assertEqual(game.play(recipe(table())), ("dangerous words", "lamp"))
-        self.assertEqual(game.field, 60)
+        # Also between two looks, and after a press.
         game = Pretend("only", {"only": lambda field: LAMP if field == 60 else risky}, {})
         self.assertEqual(game.play(recipe(table())), ("dangerous words", "lamp"))
         self.assertEqual(game.pressed, [])
@@ -284,7 +281,6 @@ class Playing(unittest.TestCase):
             self.assertEqual(shown(recipe(*tables, last=ONWARD), ["Quit"], HALL), [(60, "plays on"), (120, "plays on")])
             self.assertEqual(shown(recipe(*tables), ["Quit"], HALL), [(60, "-"), (120, "-")])
         self.assertEqual(shown(recipe(table("whenever", **GUARD), last=ONWARD), nap), [(60, "dangerous words")])
-        self.assertEqual(shown(recipe(table(), last=ONWARD), ["Quit"]), [(60, "dangerous words")])
         # What the last step allows counts only on its own screen.
         game = two_rooms()
         game.shows["doors"] = nap
@@ -297,7 +293,7 @@ class Playing(unittest.TestCase):
         self.assertIsNone(game.play(recipe(table(), table("whenever", **GUARD))))
         self.assertEqual(game.buttons, ["START", "B"])
         # A stop after it names the step that waits again.
-        game = Pretend("nap", {"nap": NAP, "hall": lambda field: ["Quit"] if field > 200 else HALL}, {("nap", "START"): "hall"})
+        game = Pretend("nap", {"nap": NAP, "hall": lambda field: LAMP + ERASE if field > 200 else HALL}, {("nap", "START"): "hall"})
         self.assertEqual(game.play(recipe(table(), table("whenever", **GUARD))), ("dangerous words", "lamp"))
         # While the generic player has the pad, and no more often than allowed.
         game = Pretend("hall", {"hall": lambda field: NAP if field % 600 < 200 else HALL}, {})
@@ -367,10 +363,36 @@ class EveryLook(unittest.TestCase):
         # Nor does a screen that was there a moment ago.
         self.assertEqual(shown(recipe(table(allow=["erase"])), LAMP + ERASE, LAMP + ERASE, ERASE)[-1], (126, "dangerous words"))
 
+    def test_a_step_that_only_waits_passes_dangerous_words_by_until_a_named_screen(self):
+        lamp = recipe(table(), table(**DOOR), table("whenever", **GUARD))
+        quiet = lambda *fields: [(field, "-") for field in fields]  # noqa: E731
+        for risky in (ERASE, ["All bells reserved"], ["Wake him?", "Yes", "No"]):
+            self.assertEqual(shown(lamp, risky, HALL, LAMP, LAMP), [*quiet(60, 120, 180), (210, "B")])
+            # The last words before the screen count, over an empty picture and whichever screen it is, at either look.
+            for there in (LAMP, NAP, DOORS):
+                self.assertEqual(shown(lamp, HALL, risky, there), [*quiet(60, 120), (180, "dangerous words")])
+            self.assertEqual(shown(lamp, risky, [], [], LAMP), [*quiet(60, 120, 180), (240, "dangerous words")])
+            self.assertEqual(shown(lamp, LAMP, risky, LAMP), [*quiet(60, 90), (150, "dangerous words")])
+            self.assertEqual(shown(lamp, LAMP, LAMP + risky), [(60, "-"), (90, "dangerous words")])
+            # A press ends the waiting until two looks agree that its screen has gone; then the next step only waits.
+            pressed = [(60, "-"), (90, "B")]
+            self.assertEqual(shown(lamp, *SAFE, risky), [*pressed, (126, "dangerous words")])
+            self.assertEqual(shown(lamp, *SAFE, HALL, risky), [*pressed, (126, "-"), (156, "dangerous words")])
+            self.assertEqual(shown(lamp, *SAFE, HALL, HALL, risky, HALL, DOORS, DOORS)[2:], [*quiet(126, 156, 216, 276, 336), (366, "A")])
+            self.assertEqual(shown(lamp, NAP, NAP, risky), [(60, "-"), (90, "START"), (126, "dangerous words")])
+            self.assertEqual(shown(lamp, NAP, NAP, HALL, HALL, risky, HALL)[2:], quiet(126, 156, 216, 276))
+        # What a screen allows on itself says nothing of the words before it.
+        self.assertEqual(shown(recipe(table(allow=["erase"])), ERASE, LAMP + ERASE), [(60, "-"), (120, "dangerous words")])
+        # A named next screen is not waited for in this sense: it follows a press.
+        named = recipe(table(then="doors"), table(**DOOR))
+        self.assertEqual(shown(named, *SAFE, HALL, ERASE, DOORS)[-1], (156, "dangerous words"))
+        # It waits no longer than it did, and never presses there.
+        self.assertEqual(shown(recipe(table(wait=100)), ERASE, ERASE, ERASE), [*quiet(60, 120), (160, "screen not seen")])
+
     def test_only_a_screen_that_names_question_and_answer_may_be_answered(self):
         asked, menu = [*NAP, "Yes", "No"], ["The guard's menu", "Quit the hall"]
         named = {**GUARD, "question": "Wake him?", "answer": "no"}
-        for tables in ([table()], [table(**GUARD)], [table(), table("whenever", **named)]):
+        for tables in ([table()], [table(), table("whenever", **named)]):
             self.assertEqual(shown(recipe(*tables), [*LAMP, "VES", "NO"]), [(60, "dangerous words")])
         self.assertEqual(shown(recipe(table(**GUARD)), asked), [(60, "dangerous words")])
         self.assertEqual(shown(recipe(table(**named)), asked, asked, HALL), [(60, "-"), (90, "START"), (126, "-")])
