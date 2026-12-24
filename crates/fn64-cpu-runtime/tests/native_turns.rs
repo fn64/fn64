@@ -685,7 +685,7 @@ const LONG_RUN: [u32; 102] = {
     (code[100], code[101]) = (JR_RA, NOP);
     code
 };
-const RESIDENT_CASES: [ResidentCase; 30] = {
+const RESIDENT_CASES: [ResidentCase; 35] = {
     const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
         ResidentCase {
             name,
@@ -864,6 +864,36 @@ const RESIDENT_CASES: [ResidentCase; 30] = {
                 OLD_T1,
             )
         },
+        // bnel t0, t0, +2; mfc0 t1, Count
+        case(
+            "Count in an annulled slot",
+            &[0x5508_0002, 0x4009_4800, JR_RA, NOP],
+            OLD_T1,
+        ),
+        case(
+            "a write to Count in an annulled slot",
+            // nop; mtc0 s1, EPC; bnel zero, zero, +2; mtc0 t0, Count
+            &[NOP, 0x4091_7000, 0x5400_0002, 0x4088_4800, JR_RA, NOP],
+            OLD_T1,
+        ),
+        ResidentCase {
+            instructions: 3,
+            ..case(
+                "a budget that ends in front of a branch",
+                &[LW_T0, ADDU_T1, JR_RA, NOP],
+                14,
+            )
+        },
+        ResidentCase {
+            instructions: 8,
+            ..case("a budget of eight", &[ADDIU_T1; 10], OLD_T1 + 40)
+        },
+        // ra is not behind the call before.
+        case(
+            "a call to no device that links",
+            &[NOP, JAL_NOWHERE, NOP],
+            OLD_T1,
+        ),
         case("a run past the dynamic limit", &LONG_RUN, OLD_T1 + 5 * 100),
         // bnel zero, zero, +2; teq zero, t0
         case(
@@ -965,6 +995,7 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
         ),
         ("a jump to no device", "NoDeviceTarget"),
         ("a call to no device", "NoDeviceTarget"),
+        ("a call to no device that links", "NoDeviceTarget"),
     ]
     .map(|(case, cause)| format!("({case:?}, Known::{cause})"));
     let main = format!("    run_resident_cases({cases}, &[{}]);", known.join(", "));

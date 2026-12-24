@@ -25,9 +25,11 @@ struct Machine {
     count_phase: u8,
 }
 
-/// What one lane left behind.
+/// What one lane left behind. Nothing is applied to it or taken away before it
+/// is compared, except the move of Count that `Start::dynamic` made itself.
 struct Left {
-    /// After the exception the turn raised, if any, was entered.
+    /// In front of the exception that the turn raised, if any. Entering it would
+    /// overwrite what a lane did to EPC, Cause and BadVAddr.
     machine: Machine,
     retired: u32,
     stall: u32,
@@ -37,9 +39,19 @@ struct Left {
     exit: String,
     next: Option<u32>,
     devices: Vec<(char, u64, u32)>,
+    /// Every store into memory: channel, offset and length. A store that is undone
+    /// leaves the bytes as they were.
+    writes: Vec<GuestWriteEvent>,
+    /// How far the epoch of guest writes moved.
+    epoch: u64,
+    /// Whether Count is half a step ahead. The snapshot leaves that out.
+    half_count: bool,
     /// Whether it asked for an interrupt window. A checkpoint serves the request,
     /// and does not tell where the budget ends too.
     window: Option<bool>,
+    /// Requests left open that nothing here serves: an executable write, another
+    /// lookup of native images, and an interrupt window behind a checkpoint.
+    requests: [bool; 3],
 }
 
 impl Left {
@@ -47,6 +59,18 @@ impl Left {
         match self.raw {
             Ok(BlockExit::Fault(fault)) => Some(fault),
             _ => None,
+        }
+    }
+
+    /// The same state with an exception, which is not entered.
+    fn raising(self, fault: CpuFault, retired: u32) -> Self {
+        let raw = BlockExit::Fault(fault);
+        Self {
+            exit: left_through(&raw),
+            next: None,
+            raw: Ok(raw),
+            retired,
+            ..self
         }
     }
 
@@ -61,9 +85,11 @@ impl Left {
 thread_local! {
     static DEVICES: std::cell::RefCell<Vec<(char, u64, u32)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static WRITES: std::cell::RefCell<Vec<GuestWriteEvent>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-use fn64_cpu_runtime::{execution::UnbackedFetchRegion, run_bank, CodeCatalog};
+use fn64_cpu_runtime::{execution::UnbackedFetchRegion, run_bank, CodeCatalog, GuestWriteEvent};
 
 const ERET: u32 = 0x4200_0018;
 const DEVICE: std::ops::Range<u64> = 0xffff_ffff_a400_0000..0xffff_ffff_a500_0000;
@@ -111,6 +137,10 @@ fn goes_on_at(exit: &BlockExit) -> Option<u32> {
     }
 }
 
+fn note_write(event: GuestWriteEvent) {
+    WRITES.with_borrow_mut(|log| log.push(event));
+}
+
 impl Machine {
     /// Run `turn` from this state. Nothing of the other lane is left over.
     fn lane(
@@ -121,41 +151,55 @@ impl Machine {
         take_mmio_stall_cycles();
         fn64_cpu_runtime::discard_executable_write_boundary();
         fn64_cpu_runtime::take_interrupt_window_boundary();
+        fn64_cpu_runtime::take_native_image_lookup();
         DEVICES.with_borrow_mut(Vec::clear);
+        WRITES.with_borrow_mut(Vec::clear);
         let (count, compare) = (self.ctx.cop0_count, self.ctx.cop0_compare);
         self.ctx
             .synchronize_cop0_timing(count, self.count_phase, compare);
+        let epoch = fn64_cpu_runtime::guest_write_epoch();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             turn(&mut self.ctx, &mut Rdram::new(&mut self.storage))
         }));
+        let epoch = fn64_cpu_runtime::guest_write_epoch() - epoch;
         let window = Some(fn64_cpu_runtime::take_interrupt_window_boundary());
+        let requests = [
+            fn64_cpu_runtime::take_executable_write_boundary(),
+            fn64_cpu_runtime::take_native_image_lookup(),
+            false,
+        ];
+        let owed = take_mmio_stall_cycles();
         self.icache = cpi::icache_tags().to_vec();
         let (raw, retired, stall, blocks) = match ran {
-            Ok((exit, retired, stall, blocks)) => (Ok(exit), retired, stall, blocks),
+            Ok((exit, retired, stall, blocks)) => (Ok(exit), retired, stall + owed, blocks),
             Err(payload) => {
                 let text = payload.downcast_ref::<String>().cloned();
                 let text =
                     text.unwrap_or_else(|| (*payload.downcast::<&str>().unwrap()).to_owned());
-                (Err(text), 0, 0, 0)
+                (Err(text), 0, owed, 0)
             }
         };
-        let mut exit = (raw.as_ref()).map_or_else(|panic| format!("panic: {panic}"), left_through);
-        if let Ok(BlockExit::Fault(fault)) = raw {
-            let vector = fault.enter_exception(&mut self.ctx);
-            exit = format!("{exit} vector {vector:x?}");
-        }
         Left {
-            machine: self,
             retired,
             stall,
             blocks,
+            exit: (raw.as_ref()).map_or_else(|panic| format!("panic: {panic}"), left_through),
             next: raw.as_ref().ok().and_then(goes_on_at),
             raw,
-            exit,
             devices: DEVICES.take(),
+            writes: WRITES.take(),
+            epoch,
+            half_count: half_count(&self.ctx),
             window,
+            requests,
+            machine: self,
         }
     }
+}
+
+/// Whether one more cycle steps Count. No stall may be open.
+fn half_count(ctx: &RecompContext) -> bool {
+    ctx.read_cop0_count_interior(1) != ctx.read_cop0_count_interior(0)
 }
 
 /// One turn: where it starts, and how much it may retire.
@@ -192,6 +236,12 @@ impl Start<'_> {
         self.in_slot(last) || self.word(last) == ERET
     }
 
+    /// The state in which the turn starts, as if a lane had stopped at once.
+    fn untouched(&self) -> Left {
+        let stay = BlockExit::Checkpoint(self.key(self.pc));
+        self.machine.clone().lane(|_, _| (stay, 0, 0, 1))
+    }
+
     fn native(&self, shard: &Shard) -> Left {
         let left = self.machine.clone().lane(|ctx, mem| {
             let budget = InstructionBudget::new(self.budget).unwrap();
@@ -204,11 +254,16 @@ impl Start<'_> {
     /// `left` with the request that its checkpoint served, given `limit`.
     fn served(&self, mut left: Left, limit: u32) -> Left {
         if let Ok(BlockExit::Checkpoint(_)) = left.raw {
-            let pair = self.has_slot(self.pc + 4 * left.retired);
-            let room = left.retired + 1 + u32::from(pair) <= limit;
-            left.window = room.then_some(true);
+            left.requests[2] = left.window == Some(true);
+            left.window = self.room(left.retired, limit).then_some(true);
         }
         left
+    }
+
+    /// Whether the next instruction, with its slot, fits behind `retired`.
+    fn room(&self, retired: u32, limit: u32) -> bool {
+        let pair = self.has_slot(self.pc + 4 * retired);
+        retired + 1 + u32::from(pair) <= limit
     }
 
     /// Dynamic blocks as long as the code runs straight on, within the budget of
@@ -218,9 +273,17 @@ impl Start<'_> {
     /// (#1096).
     fn dynamic(&self, catalog: &mut DynamicMappedUnitCatalogV1, until: Option<u32>) -> Left {
         let limit = until.unwrap_or(self.budget);
-        let phase = u32::from(self.machine.count_phase);
-        let count = std::cell::Cell::new(self.machine.ctx.cop0_count);
+        // How Count was moved for the block that runs: steps, and half a step.
+        let moved = std::cell::Cell::new((0, false));
         let window = std::cell::Cell::new(false);
+        // Takes away that move and nothing else.
+        let undo = |ctx: &mut RecompContext, wrote_count: bool| {
+            let (steps, half) = moved.take();
+            let steps = if wrote_count { 0 } else { steps };
+            let phase = u8::from(half_count(ctx) ^ half);
+            let count = ctx.cop0_count.wrapping_sub(steps);
+            ctx.synchronize_cop0_timing(count, phase, ctx.cop0_compare);
+        };
         let mut left = self.machine.clone().lane(|ctx, mem| {
             let (mut pc, mut done, mut stall, mut blocks) = (self.pc, 0, 0, 0);
             loop {
@@ -246,10 +309,11 @@ impl Start<'_> {
                 let stayed = run.instructions == 0 && matches!(run.exit, BlockExit::Checkpoint(_));
                 blocks += u32::from(!stayed);
                 window.set(fn64_cpu_runtime::take_interrupt_window_boundary());
-                // The base of Count was moved for this block, unless it wrote it.
-                if let Some(written) = ctx.evidence_snapshot_v1().cop0_count_write {
-                    count.set(written);
-                }
+                let last = self.word(self.pc + 4 * done.max(1) - 4);
+                let ran = run.instructions > 0 && !matches!(run.exit, BlockExit::Fault(_));
+                // In a slot that was skipped it wrote nothing.
+                let written = ctx.evidence_snapshot_v1().cop0_count_write.is_some();
+                undo(ctx, ran && written && last & 0xffe0_f800 == 0x4080_4800);
                 let straight_on = matches!(
                     run.exit,
                     BlockExit::Transfer(_)
@@ -262,15 +326,15 @@ impl Start<'_> {
                     return (run.exit, done, stall, blocks);
                 }
                 pc = self.pc + 4 * done;
-                let elapsed = phase + done;
-                ctx.synchronize_cop0_timing(
-                    count.get().wrapping_add(elapsed / 2),
-                    (elapsed % 2) as u8,
-                    ctx.cop0_compare,
-                );
+                let elapsed = u32::from(half_count(ctx)) + done;
+                moved.set((elapsed / 2, done % 2 == 1));
+                let count = ctx.cop0_count.wrapping_add(elapsed / 2);
+                ctx.synchronize_cop0_timing(count, (elapsed % 2) as u8, ctx.cop0_compare);
             }
         });
-        left.machine.ctx.cop0_count = count.get();
+        // Left over if the last block panicked.
+        undo(&mut left.machine.ctx, false);
+        left.half_count = half_count(&left.machine.ctx);
         left.window = Some(window.get());
         left
     }
@@ -298,8 +362,7 @@ impl Start<'_> {
     /// The state after the first `retired` instructions, which run straight on.
     fn after(&self, catalog: &mut DynamicMappedUnitCatalogV1, retired: u32) -> Left {
         if retired == 0 {
-            let stay = BlockExit::Checkpoint(self.key(self.pc));
-            return self.machine.clone().lane(|_, _| (stay, 0, 0, 1));
+            return self.untouched();
         }
         if self.machine.ctx.in_kernel_mode() {
             self.dynamic(catalog, Some(retired))
@@ -313,12 +376,29 @@ impl Start<'_> {
         (pc - self.pc) / 4 - u32::from(self.in_slot(pc))
     }
 
-    /// How far the dynamic lane has to go for a turn that only native code ends
-    /// there. It is an error if the reason does not hold.
-    fn cut(&self, left: &Left, shard: &Shard) -> Result<Option<u32>, String> {
+    /// Whether the resident program holds `pc`.
+    fn compiled(&self, pc: u32) -> bool {
+        let (first, last) = (&self.program.shards[0], self.program.shards.last().unwrap());
+        (first.start..last.end).contains(&pc)
+    }
+
+    /// Whether a resident turn may end like `left`, seen without the dynamic lane.
+    /// Returns how far that lane has to go where only native code ends the turn.
+    /// The comparison itself takes all exits that go on at one address as equal.
+    fn native_end(&self, left: &Left, shard: &Shard) -> Result<Option<u32>, String> {
+        let Ok(exit) = &left.raw else {
+            return Ok(None);
+        };
         let next = self.pc + 4 * left.retired;
-        let holds = match left.raw {
-            Ok(BlockExit::ImageChanged { at, miss }) => {
+        let straight = left.retired == 0 || !self.ends_in_transfer(left.retired);
+        // A target inside the program is proven. ERET proves none.
+        let proven = |pc: GuestPc| {
+            let eret = left.retired > 0 && self.word(next - 4) == ERET;
+            pc.is_instruction_aligned() && self.compiled(pc.get()) && !eret
+        };
+        let shard_ends = straight && left.retired > 0 && next == shard.end;
+        let (holds, until) = match *exit {
+            BlockExit::ImageChanged { at, miss } => {
                 let mut storage = left.machine.storage.clone();
                 let mem = Rdram::new(&mut storage);
                 let changed = |pc: u32| {
@@ -328,23 +408,72 @@ impl Start<'_> {
                 };
                 let runs_slot = self.has_slot(next) && !self.annuls_slot(next, &left.machine.ctx);
                 let found = changed(next).or_else(|| changed(next + 4).filter(|_| runs_slot));
-                at == self.key(next) && found == Some(miss)
+                let holds = straight && at == self.key(next) && found == Some(miss);
+                (holds, Some(left.retired))
             }
-            Ok(BlockExit::Transfer(_) | BlockExit::ResolveTransfer { .. })
-                if left.retired > 0
-                    && left.next == Some(next)
-                    && next == shard.end
-                    && !self.ends_in_transfer(left.retired) =>
-            {
-                true
+            // The budget is spent, or a request is served. Where the target of JR
+            // is no instruction address, the budget has no room to fetch it.
+            BlockExit::Checkpoint(at) if straight => {
+                let served = left.window == Some(true) && left.retired > 0;
+                let spent = !self.room(left.retired, self.budget);
+                (at == self.key(next) && (served || spent), None)
             }
-            _ => return Ok(None),
+            BlockExit::Checkpoint(at) => {
+                let jumps = matches!(self.word(next - 8) & 0xfc00_003f, 8 | 9);
+                let spent = left.retired == self.budget;
+                (
+                    at.bank == BANK && !at.pc.is_instruction_aligned() && jumps && spent,
+                    None,
+                )
+            }
+            BlockExit::Transfer(to) => {
+                let holds = to.bank == BANK && proven(to.pc) && (!straight || shard_ends);
+                (holds, shard_ends.then_some(left.retired))
+            }
+            BlockExit::ResolveTransfer {
+                source_bank,
+                target_pc,
+            } => {
+                let holds = source_bank == BANK && !proven(target_pc) && (!straight || shard_ends);
+                (holds, shard_ends.then_some(left.retired))
+            }
+            BlockExit::ResolveCall {
+                source_bank,
+                resume,
+                ..
+            } => (
+                source_bank == BANK && resume.bank == BANK && !straight,
+                None,
+            ),
+            BlockExit::Yield(at) => (at.bank == BANK && !straight, None),
+            BlockExit::Fault(fault) => (fault.at.bank == BANK, None),
+            _ => (false, None),
         };
         if holds && left.retired <= self.budget {
-            Ok(Some(left.retired))
+            Ok(until)
         } else {
-            Err(format!("no reason to stop: {}", left.brief()))
+            Err(format!("no reason to stop: {} {exit:?}", left.brief()))
         }
+    }
+
+    /// The time of the instructions that `left` ran, booked at once from the cost
+    /// tables, as a resident turn does it. CACHE costs nothing else there.
+    fn timed(&self, left: &Left) -> Left {
+        let unfetched = left
+            .fault()
+            .is_some_and(|fault| !fault.at.pc.is_instruction_aligned());
+        let fetched = left.retired - u32::from(unfetched);
+        let words: Vec<_> = (0..fetched).map(|n| self.word(self.pc + 4 * n)).collect();
+        let stall = words.iter().map(|&word| cpi::own_stall(word)).sum::<u32>()
+            + words
+                .windows(2)
+                .map(|pair| cpi::interlock_stall(pair[0], pair[1]))
+                .sum::<u32>();
+        let stay = BlockExit::Checkpoint(self.key(self.pc));
+        self.machine.clone().lane(|_, _| {
+            cpi::charge_turn(self.pc, fetched, stall);
+            (stay, 0, 0, 1)
+        })
     }
 
     /// Whether the likely branch at `pc` skips its slot.
@@ -384,7 +513,12 @@ fn state_that_differs(a: &Left, b: &Left) -> std::collections::BTreeSet<String> 
     let [x, y] = [a, b].map(|left| left.machine.ctx.evidence_snapshot_v1());
     let mut names = registers_that_differ(&x, &y);
     for (name, differs) in [
+        ("count phase", a.half_count != b.half_count),
         ("devices", a.devices != b.devices),
+        ("writes", a.writes != b.writes || a.epoch != b.epoch),
+        ("executable write", a.requests[0] != b.requests[0]),
+        ("image lookup", a.requests[1] != b.requests[1]),
+        ("open window", a.requests[2] != b.requests[2]),
         ("memory", a.machine.storage != b.machine.storage),
     ] {
         if differs {
@@ -479,30 +613,16 @@ fn known(
     }
     // The dynamic lane raises the address error and does nothing else.
     let refusal = CpuFault::instruction_address_error(start.key(start.pc));
-    let refused = (start.machine.clone()).lane(|_, _| (BlockExit::Fault(refusal), 1, 0, 1));
+    let refused = start.untouched().raising(refusal, 1);
     if !compare_turn(dynamic, &refused, false).is_empty() {
         return None;
     }
     // The native lane does what the instructions do in that mode.
     let reference = start.unfetched(until);
-    let mut ran = compare_turn(native, &reference, true);
+    let ran = compare_turn(native, &reference, true);
     let instructions =
         ran.is_empty() || known_instruction(start, catalog, native, &reference, &ran).is_some();
-    // It takes the time of the same instructions in kernel mode.
-    let mut kernel = start.machine.clone();
-    kernel.ctx.cop0_status |= 1 << 1;
-    let kernel = Start {
-        machine: &kernel,
-        ..*start
-    };
-    ran.time.clear();
-    if native.retired > 0 {
-        let timed = kernel.dynamic(catalog, Some(native.retired));
-        if timed.retired == native.retired {
-            ran.compare_time(native, &timed);
-        }
-    }
-    (instructions && ran.time.is_empty()).then_some(Known::UserMode)
+    instructions.then_some(Known::UserMode)
 }
 
 /// The same for the instructions of a turn that both lanes ran.
@@ -515,7 +635,7 @@ fn known_instruction(
 ) -> Option<Known> {
     if let Err(panic) = &native.raw {
         return known_panic(start, native, dynamic, panic)
-            .or_else(|| eret_in_slot(start, native, dynamic, panic));
+            .or_else(|| eret_in_slot(start, catalog, native, dynamic, panic));
     }
     if !found.time.is_empty() {
         return None;
@@ -538,10 +658,19 @@ fn known_instruction(
     }
     let slot = start.word(end - 4);
     if slot & 0xffe0_ffff == 0x4000_4800 {
+        let before = start.after(catalog, native.retired - 2);
+        let ctx = &before.machine.ctx;
+        // Both values follow from the state in front of the pair.
+        let count = |retired: u32| {
+            let elapsed = u32::from(before.half_count) + retired;
+            ctx.cop0_count.wrapping_add(elapsed / 2) as i32 as i64 as u64
+        };
         let rt = (slot >> 16 & 31) as usize;
-        let counted = (b.gprs[rt] as i32).wrapping_add(1) as i64 as u64;
-        return (only(&format!("r{rt}")) && a.gprs[rt] == counted)
-            .then_some(Known::CountInDelaySlot);
+        return (only(&format!("r{rt}"))
+            && !start.annuls_slot(end - 8, ctx)
+            && a.gprs[rt] == count(native.retired)
+            && b.gprs[rt] == count(native.retired - 2))
+        .then_some(Known::CountInDelaySlot);
     }
     let CpuFault {
         at,
@@ -611,9 +740,7 @@ fn branch_without_cop1(
         at: start.key(pc),
         kind: unusable(1, pc, false),
     };
-    let (retired, devices) = (native.retired, before.devices);
-    let mut raised = (before.machine).lane(|_, _| (BlockExit::Fault(fault), retired, 0, 1));
-    raised.devices = devices;
+    let raised = before.raising(fault, native.retired);
     !usable && went_on && compare_turn(native, &raised, true).is_empty()
 }
 
@@ -625,37 +752,55 @@ fn transfer_in_slot(pc: u32) -> String {
     )
 }
 
-/// Whether both lanes panicked at ERET in a delay slot, the dynamic one after it.
-fn eret_in_slot(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Option<Known> {
+/// Whether both lanes panicked at ERET in a delay slot, the native one in front of
+/// it and the dynamic one after it. Both follow from the state before the pair.
+fn eret_in_slot(
+    start: &Start,
+    catalog: &mut DynamicMappedUnitCatalogV1,
+    native: &Left,
+    dynamic: &Left,
+    panic: &str,
+) -> Option<Known> {
     let behind = "internal error: entered unreachable code: a delay-slot instruction is never \
                   itself a control transfer";
     let end = start.pc + 4 * start.program.code.len() as u32;
-    let slot = (start.pc + 4..end)
-        .step_by(4)
-        .find(|&pc| start.has_slot(pc - 4))?;
-    let mut returned = native.machine.clone();
-    returned.ctx.exception_return_pc();
-    returned.ctx.advance_cop0_random(1);
-    let mut returned = returned.lane(|_, _| (BlockExit::ThreadReturn, 0, 0, 1));
-    returned.devices.clone_from(&native.devices);
-    (start.word(slot) == ERET
-        && panic == transfer_in_slot(slot)
+    let branch = (start.pc..end).step_by(4).find(|&pc| start.has_slot(pc))?;
+    let mut state = start.after(catalog, (branch - start.pc) / 4);
+    let ctx = &mut state.machine.ctx;
+    ctx.advance_cop0_random(1);
+    if let Some(link) = link_register(start.word(branch)) {
+        ctx.set_r32(link, (branch + 8) as i32);
+    }
+    let stopped = state_that_differs(native, &state).is_empty();
+    let ctx = &mut state.machine.ctx;
+    ctx.exception_return_pc();
+    ctx.advance_cop0_random(1);
+    (start.word(branch + 4) == ERET
+        && panic == transfer_in_slot(branch + 4)
         && dynamic.raw == Err(behind.to_owned())
-        && state_that_differs(&returned, dynamic).is_empty())
+        && stopped
+        && state_that_differs(dynamic, &state).is_empty())
     .then_some(Known::EretInDelaySlot)
 }
 
+/// The register that the transfer `word` links into, taken or not.
+fn link_register(word: u32) -> Option<u8> {
+    match word >> 26 {
+        0 if word & 0x3f == 9 => Some((word >> 11 & 31) as u8),
+        1 if word >> 20 & 1 == 1 => Some(31),
+        3 => Some(31),
+        _ => None,
+    }
+}
+
 /// The native lane panicked. Until then it did what the dynamic lane did, which
-/// has a typed fault for the same instruction.
+/// has a typed fault for the same instruction. A turn books its time at its end.
 fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Option<Known> {
     let fault = dynamic.fault()?;
     let pc = fault.at.pc.get();
     let word = start.word(pc);
-    let mut entered = native.machine.clone();
-    fault.enter_exception(&mut entered.ctx);
-    let mut entered = entered.lane(|_, _| (BlockExit::ThreadReturn, 0, 0, 1));
-    entered.devices.clone_from(&native.devices);
-    if !state_that_differs(&entered, dynamic).is_empty() {
+    let unbooked = native.stall == 0 && native.machine.icache == start.machine.icache;
+    if !unbooked || !state_that_differs(native, dynamic).is_empty() {
         return None;
     }
     let before = start.retired_before(pc);
@@ -766,6 +911,54 @@ impl TurnDifference {
     }
 }
 
+/// Whether entering `fault` from `ctx` sets what the manual says and nothing else
+/// (U10504EJ7V0UM00, 6.3). The runtime does that for both lanes alike.
+fn enters_rightly(ctx: &RecompContext, fault: CpuFault) -> bool {
+    let CpuFaultKind::Exception {
+        exception,
+        epc,
+        branch_delay,
+        bad_vaddr,
+        coprocessor,
+        ..
+    } = fault.kind
+    else {
+        return true;
+    };
+    let code = match exception {
+        CpuException::AddressErrorLoad => 4,
+        CpuException::AddressErrorStore => 5,
+        CpuException::Syscall => 8,
+        CpuException::Breakpoint => 9,
+        CpuException::ReservedInstruction => 10,
+        CpuException::CoprocessorUnusable => 11,
+        CpuException::IntegerOverflow => 12,
+        CpuException::Trap => 13,
+        CpuException::FloatingPoint => 15,
+        other => panic!("no script maps memory, but {other:?}"),
+    };
+    let mut entered = ctx.clone();
+    let vector = fault.enter_exception(&mut entered);
+    let mut expected = ctx.evidence_snapshot_v1();
+    let nested = expected.cop0_status & 1 << 1 != 0;
+    if !nested {
+        expected.cop0_epc = epc.get();
+        expected.cop0_cause = expected.cop0_cause & !(1 << 31) | u32::from(branch_delay) << 31;
+    }
+    expected.cop0_cause = expected.cop0_cause & !(0x1f << 2) | code << 2;
+    if let Some(unit) = coprocessor {
+        expected.cop0_cause = expected.cop0_cause & !(3 << 28) | u32::from(unit) << 28;
+    }
+    expected.cop0_badvaddr = bad_vaddr.unwrap_or(expected.cop0_badvaddr);
+    expected.cop0_status |= 1 << 1;
+    let base = if expected.cop0_status & 1 << 22 == 0 {
+        0x8000_0180
+    } else {
+        0xbfc0_0380
+    };
+    vector == Some(GuestPc::new(base)) && entered.evidence_snapshot_v1() == expected
+}
+
 /// Everything that differs. `untimed` leaves time out.
 fn compare_turn(native: &Left, dynamic: &Left, untimed: bool) -> TurnDifference {
     let mut found = TurnDifference {
@@ -845,7 +1038,7 @@ fn compare_resident(
         let mut native = shard.map(|shard| start.native(shard));
         let mut until = None;
         if let (Some(shard), Some(left)) = (shard, &native) {
-            until = start.cut(left, shard).map_err(&stop)?;
+            until = start.native_end(left, shard).map_err(&stop)?;
         }
         if until == Some(0) {
             // The dynamic lane takes the entry, from the same state.
@@ -866,6 +1059,21 @@ fn compare_resident(
                 let words = &program.code[first..end];
                 let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
                 let mut found = compare_turn(&native, &dynamic, cache_op);
+                let mut own = TurnDifference::default();
+                if native.raw.is_ok() {
+                    own.compare_time(&native, &start.timed(&native));
+                }
+                for left in [&native, &dynamic] {
+                    let mut faults = left.fault().into_iter();
+                    if faults.any(|fault| !enters_rightly(&left.machine.ctx, fault)) {
+                        own.machine.insert("exception entry".to_owned());
+                    }
+                }
+                if !own.is_empty() {
+                    let (machine, time) = (&own.machine, &own.time);
+                    let report = format!("{at}: by itself machine {machine:?} time {time:?}");
+                    return Err((report, own));
+                }
                 if !found.is_empty() {
                     found.known = known(&start, catalog, &native, &dynamic, &found, until);
                     let report = format!(
@@ -898,6 +1106,9 @@ fn compare_resident(
         turn += 1;
         done += left.retired;
         machine = left.machine;
+        if let Ok(BlockExit::Fault(fault)) = left.raw {
+            fault.enter_exception(&mut machine.ctx);
+        }
         // A live runner charges Count between slices.
         let elapsed = u32::from(machine.count_phase) + left.retired;
         machine.ctx.cop0_count = machine.ctx.cop0_count.wrapping_add(elapsed / 2);
@@ -913,6 +1124,7 @@ fn compare_resident(
 fn cold_catalog() -> DynamicMappedUnitCatalogV1 {
     cpi::reset_icache();
     fn64_cpu_runtime::set_mmio_hooks(Some(device_read), Some(device_write));
+    fn64_cpu_runtime::set_write_observer(Some(note_write));
     DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap()
 }
 

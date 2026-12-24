@@ -90,7 +90,8 @@ struct Turn {
     retired: u32,
     stall: u32,
     exit: String,
-    /// After the exception the turn raised, if any, was entered.
+    /// In front of the exception that the turn raised, if any: entering it would
+    /// overwrite what a lane did to EPC and Cause.
     registers: RecompContextEvidenceSnapshotV1,
     icache: Vec<u32>,
 }
@@ -377,6 +378,7 @@ fn run(
             }
         });
         done += run.instructions;
+        let registers = ctx.evidence_snapshot_v1();
         if let BlockExit::Fault(fault) = run.exit {
             fault.enter_exception(&mut ctx);
         }
@@ -392,7 +394,7 @@ fn run(
             retired: run.instructions,
             stall: take_mmio_stall_cycles(),
             exit: exit_name(&run, budget),
-            registers: ctx.evidence_snapshot_v1(),
+            registers,
             icache: cpi::icache_tags().to_vec(),
         });
         // A live runner charges Count between slices.
