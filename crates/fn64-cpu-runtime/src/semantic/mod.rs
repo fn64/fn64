@@ -1624,11 +1624,14 @@ impl Interp<'_> {
         // identical architectural exception for the same word. A conditional
         // trap whose condition is false retires as an ordinary no-op.
         if let Some((taken, exception, code)) = classify_trap(instr, ctx) {
-            return if taken {
-                Err(trap_exception(exception, code))
-            } else {
-                ok
-            };
+            if taken {
+                return Err(trap_exception(exception, code));
+            }
+            // The block clock's recordings depend on the missing step.
+            if crate::cpi::issue_timing() {
+                ctx.advance_cop0_random(1);
+            }
+            return ok;
         }
 
         crate::runtime::set_mmio_turn_retired(retired_before);

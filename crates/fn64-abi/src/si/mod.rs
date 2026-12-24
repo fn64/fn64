@@ -1137,6 +1137,7 @@ pub(crate) fn reset_for_session() {
     });
     CONTROLLER_READ_SOURCE.with_borrow_mut(|source| *source = None);
     AUTHORITATIVE_POLLS.with_borrow_mut(|state| *state = None);
+    HELD_TIME_TARGET.set(None);
 }
 
 /// Overrides input only at successful standard-controller Joybus reads. Queries,
@@ -1211,9 +1212,6 @@ struct AuthoritativePollState {
     /// Typed reason the last device advance stopped at a poll, until a later
     /// admission of that poll succeeds.
     wait: Option<fn64_runtime::ControllerInputWait>,
-    /// Latest device-time target the host asked for and has not yet reached;
-    /// survives shorter advances until simulated time actually reaches it.
-    held_target: Option<u64>,
     /// Set by the SI-turn gate for the device advance in progress and consumed
     /// by the central time commit.
     gate_hold: Option<fn64_runtime::ControllerInputWait>,
@@ -1226,6 +1224,11 @@ struct AuthoritativePollState {
 thread_local! {
     static AUTHORITATIVE_POLLS: std::cell::RefCell<Option<AuthoritativePollState>> =
         const { std::cell::RefCell::new(None) };
+    /// Latest device-time target the host asked for and has not yet reached
+    /// because a poll's input was missing. It survives shorter advances until
+    /// simulated time reaches it, and also the source that was late: the guest
+    /// has spent that time already.
+    static HELD_TIME_TARGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -1252,7 +1255,9 @@ pub enum AuthoritativeInputInstallError {
 /// consulted. The source runs inside device-time commit and must not call back
 /// into the ABI.
 ///
-/// Dropping the guard restores live input and the original port identities.
+/// Dropping the guard restores live input and the original port identities. If
+/// an advance is waiting for input then, the next [`run_one_step`] finishes it
+/// with live input before any guest runs.
 ///
 /// [`InputBundle`]: fn64_runtime::InputBundle
 #[must_use = "dropping this guard restores live input and the original port configuration"]
@@ -1283,7 +1288,6 @@ impl AuthoritativeControllerInput {
             *state = Some(AuthoritativePollState {
                 polls,
                 wait: None,
-                held_target: None,
                 gate_hold: None,
                 hle_stepped_before_wait: false,
             });
@@ -1375,23 +1379,20 @@ pub(crate) fn hold_controller_input_wait(wait: fn64_runtime::ControllerInputWait
             .as_mut()
             .expect("a controller input wait requires an installed authoritative source");
         state.wait = Some(wait);
-        state.held_target = Some(state.held_target.map_or(target, |held| held.max(target)));
     });
+    let held = HELD_TIME_TARGET.get();
+    HELD_TIME_TARGET.set(Some(held.map_or(target, |held| held.max(target))));
 }
 
 /// The held target is discharged only once simulated time has reached it.
 pub(crate) fn release_reached_controller_time_target(now: u64) {
-    AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
-        if let Some(state) = state {
-            if state.held_target.is_some_and(|target| target <= now) {
-                state.held_target = None;
-            }
-        }
-    });
+    if HELD_TIME_TARGET.get().is_some_and(|target| target <= now) {
+        HELD_TIME_TARGET.set(None);
+    }
 }
 
 pub(crate) fn held_controller_time_target() -> Option<u64> {
-    with_authoritative_polls(|state| state.held_target).flatten()
+    HELD_TIME_TARGET.get()
 }
 
 /// Record that `advance_virtual_time` already stepped its HLE render chunk
@@ -2348,7 +2349,6 @@ pub(crate) fn with_committed_poll_gate<R>(
         let AuthoritativePollState {
             polls,
             wait,
-            held_target,
             gate_hold,
             hle_stepped_before_wait,
         } = state.as_ref().ok_or(NoAuthoritativeInput)?;
@@ -2359,7 +2359,7 @@ pub(crate) fn with_committed_poll_gate<R>(
             return Err(Waiting(*wait));
         }
         if polls.is_latched()
-            || held_target.is_some()
+            || held_controller_time_target().is_some()
             || gate_hold.is_some()
             || *hle_stepped_before_wait
         {

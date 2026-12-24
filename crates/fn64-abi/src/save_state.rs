@@ -399,6 +399,9 @@ pub fn blocker() -> Option<SaveBlocker> {
     if si::authoritative_controller_input_installed() {
         return Some(SaveBlocker::Unsupported("a netplay session is running"));
     }
+    if si::held_controller_time_target().is_some() {
+        return Some(SaveBlocker::Busy("the last step waited for controller input"));
+    }
     if with_host(|host| host.runtime_rdram_len != DEFAULT_RDRAM_SIZE) {
         return Some(SaveBlocker::Unsupported("this program does not run in the catalog lane"));
     }

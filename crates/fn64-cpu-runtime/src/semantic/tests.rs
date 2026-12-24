@@ -199,6 +199,22 @@
         assert_eq!(ctx.read_cop0(1), 29);
     }
 
+    /// The block clock's recordings depend on the missing step.
+    #[test]
+    fn an_untaken_trap_steps_random_on_the_issue_clock_only() {
+        const TNE_ZERO_ZERO: u32 = 0x0000_0036;
+        for (clock, random) in [(None, 31), (Some(crate::cpi::TransferPolicy::Clear), 30)] {
+            crate::cpi::set_issue_timing(clock);
+            let mut storage = [0u8; 8];
+            let mut mem = Rdram::new(&mut storage);
+            let mut ctx = RecompContext::new();
+            let ran = execute_straight_word(BANK, VA, TNE_ZERO_ZERO, 0, &mut ctx, &mut mem);
+            crate::cpi::set_issue_timing(None);
+            assert!(matches!(ran, Ok(Step::Fallthrough { retired: 1, .. })));
+            assert_eq!(ctx.read_cop0(1), random, "{clock:?}");
+        }
+    }
+
     #[test]
     fn annulled_likely_slot_consumes_the_runners_second_random_unit() {
         let words = [

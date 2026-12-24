@@ -3866,8 +3866,9 @@ follows, due events commit, the interrupt lines are sampled, one decision is
 made, and then the word runs. The bus stall it causes comes last. The word
 keeps the CPU through its stalls (`CheckpointPreemption::Held`) and gives way to
 another thread only at that decision, where an interrupt would be taken. An
-interrupted word has paid its base cycle and starts again later. A save waits
-for the end of a step. MTC0 to Count or Compare lands at the end of its own
+interrupted word has paid its base cycle and starts again later. An interrupt
+HostKernel serves costs only its service time, which covers that cycle. A save
+waits for the end of a step. MTC0 to Count or Compare lands at the end of its own
 base cycle.
 Only tests select the stepper so far, and no lane uses it. A branch and its
 slot still run as one slice with the decision before it, and a fault enters

@@ -27,8 +27,11 @@ enum Decision {
     Run,
     /// Taken as an exception.
     Vector(GuestPc),
-    /// The scheduler or HostKernel takes over. The word starts again after it.
+    /// The scheduler takes over. The word starts again after it.
     GiveWay,
+    /// HostKernel has served an interrupt here. Its service time covers the
+    /// base cycle, so the word starts again with nothing to pay.
+    Served,
 }
 
 /// Run the instruction at `target` and return the next one, or `None` once the
@@ -55,6 +58,11 @@ pub(super) fn step(
         }
         Decision::GiveWay => {
             return finish(live, at, 0, CheckpointPreemption::Interruptible, ctx);
+        }
+        Decision::Served => {
+            // The caller translates the address again.
+            load_shared_tlb(ctx);
+            return Some(at);
         }
     }
 
@@ -122,8 +130,10 @@ fn decide(ctx: &mut RsContext, pc: GuestPc) -> Decision {
     if let Some(vector) = sample_authorized_pending_interrupt(ctx, pc) {
         return Decision::Vector(vector);
     }
-    let outranked = with_executor(|executor| executor.switch_due(ctx.thread_switch_admissible()));
-    if host_accepts || outranked {
+    if host_accepts {
+        return Decision::Served;
+    }
+    if with_executor(|executor| executor.switch_due(ctx.thread_switch_admissible())) {
         return Decision::GiveWay;
     }
     Decision::Run

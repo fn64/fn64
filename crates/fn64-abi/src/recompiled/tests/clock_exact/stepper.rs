@@ -422,14 +422,36 @@ stepped!(
     eret_opens_an_interrupt
 );
 
+thread_local! {
+    static WOKEN_AT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A thread of higher priority that notes when a timer due at `due` gave it
+/// the CPU, and then stops.
+fn wake_a_waiter_at(due: u64) {
+    WOKEN_AT.set(None);
+    let queue = fn64_runtime::RdramAddr::from_offset(0x3000);
+    with_executor(|e| {
+        e.create_mesg_queue(queue, 1);
+        e.create_thread(3, 20, move |yielder, _| {
+            let _ = yielder.suspend(fn64_runtime::Yield::BlockOnRecv {
+                mq_addr: queue,
+                may_block: true,
+            });
+            WOKEN_AT.set(Some(crate::sim_time()));
+            let _ = yielder.suspend(fn64_runtime::Yield::StopSelf);
+        });
+        e.start_thread(3);
+    });
+    assert!(crate::run_one_step(), "the waiter parks first");
+    with_executor(|e| e.set_timer(due, 0, queue, 7, 3));
+}
+
 /// Under HostKernel no guest handler runs: a readied thread of higher priority
 /// takes the CPU at the word that would have taken the interrupt, and not in
 /// the middle of its refill or of the read's bus stall. The word pays its base
 /// cycle and runs later.
 fn a_readied_thread_waits_for_the_word(lane: Lane, report: &mut Report) {
-    thread_local! {
-        static WOKEN_AT: Cell<Option<u64>> = const { Cell::new(None) };
-    }
     let program = program!(XCOLD_MI, xcold_mi, xcold_mi_sparse, xcold_mi_fixed);
     let read_at = 9 + REFILL;
     let next_at = read_at
@@ -451,22 +473,7 @@ fn a_readied_thread_waits_for_the_word(lane: Lane, report: &mut Report) {
             ..Setup::default()
         };
         let guest = Guest::boot(lane, &program, &setup).unwrap();
-        WOKEN_AT.set(None);
-        let queue = fn64_runtime::RdramAddr::from_offset(0x3000);
-        with_executor(|e| {
-            e.create_mesg_queue(queue, 1);
-            e.create_thread(3, 20, move |yielder, _| {
-                let _ = yielder.suspend(fn64_runtime::Yield::BlockOnRecv {
-                    mq_addr: queue,
-                    may_block: true,
-                });
-                WOKEN_AT.set(Some(crate::sim_time()));
-                let _ = yielder.suspend(fn64_runtime::Yield::StopSelf);
-            });
-            e.start_thread(3);
-        });
-        assert!(crate::run_one_step(), "the waiter parks first");
-        with_executor(|e| e.set_timer(due, 0, queue, 7, 3));
+        wake_a_waiter_at(due);
         guest.run_to(next_at + 4);
         let word = match due {
             ..=8 => due,
@@ -524,16 +531,27 @@ fn save_between_steps(lane: Lane, report: &mut Report) {
 }
 stepped!(s5a_a_save_never_splits_a_step, save_between_steps);
 
-/// A controller poll falls due inside the refill and its input is late. The
-/// step waits, then goes on exactly once.
+/// When the input of a poll that falls due inside a step arrives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Input {
+    Early,
+    Late,
+    /// Never: the session goes back to live input while the step waits.
+    Dropped,
+}
+
+/// A controller poll falls due inside the refill or the bus stall and its
+/// input is late. The step waits, then goes on exactly once. Its time passes
+/// even if the input source goes away, and no save falls before that.
 fn late_input_inside_a_step(lane: Lane, report: &mut Report) {
     use fn64_runtime::{
         bounded_input_loopback, ContInput, ControllerPollOrdinal, ControllerPort,
         ControllerPortSet, InputBundle, NetplaySessionId,
     };
+    use crate::save_state::SaveBlocker;
     const SI: u64 = 0xffff_ffff_a480_0000;
     let program = program!(XCOLD_MI, xcold_mi, xcold_mi_sparse, xcold_mi_fixed);
-    let run = |late: bool, lead: u64| {
+    let run = |input: Input, lead: u64| {
         let setup = Setup {
             status: 0,
             warm: 8,
@@ -545,9 +563,10 @@ fn late_input_inside_a_step(lane: Lane, report: &mut Report) {
         let first = ControllerPollOrdinal::new(0);
         let one = std::num::NonZeroUsize::new(1).unwrap();
         let (ingress, source) = bounded_input_loopback(session, ports, one, first).unwrap();
-        let _input =
+        let mut guard = Some(
             crate::AuthoritativeControllerInput::install(Box::new(source), session, ports, first)
-                .unwrap();
+                .unwrap(),
+        );
         let submit = || {
             let input = ContInput {
                 button: 0x10,
@@ -578,34 +597,148 @@ fn late_input_inside_a_step(lane: Lane, report: &mut Report) {
         // The guest's cycle 0 is `lead` cycles before the poll.
         crate::advance_virtual_time(due - lead);
         let start = crate::sim_time();
-        if !late {
+        if input == Input::Early {
             submit();
         }
         let mut waits = 0;
-        while crate::sim_time() < start + 9 + REFILL + 1 {
+        let mut save = None;
+        // Two plain words past the read.
+        let bus = u64::from(crate::pi::mmio_access_cycles(
+            MI + 8,
+            fn64_runtime::device::access_cost::MmioAccess::Read,
+        ));
+        let end = start + 9 + REFILL + 1 + bus + 2;
+        while crate::sim_time() < end {
             if !crate::run_one_step() {
                 assert!(crate::controller_input_wait().is_some());
                 waits += 1;
-                if waits == 3 {
+                if waits == 3 && input == Input::Late {
                     submit();
+                } else if waits == 3 {
+                    drop(guard.take());
+                    save = Some(crate::save_state::blocker());
                 }
                 assert!(waits < 10);
             }
         }
-        (t1_of_parked_guest(), crate::sim_time() - start, waits != 0)
+        assert_eq!(crate::sim_time(), end);
+        let parked = parked_guest();
+        let seen = parked.cpu.gprs[T1] as u32;
+        ((seen, parked.pending_exit, waits != 0), save)
     };
     let si = InterruptSource::Si.bit();
-    for lead in [10, 20, 9 + REFILL] {
-        let (seen, end, _) = run(false, lead);
-        report.check(format_args!("lead {lead}, SI seen"), seen & si, si);
-        report.check(
-            format_args!("lead {lead}, late input"),
-            run(true, lead),
-            (seen, end, true),
-        );
+    let read_at = 9 + REFILL;
+    // The last poll falls due in the read's bus stall, too late to be seen.
+    for lead in [10, 20, read_at, read_at + 1] {
+        let ((seen, next, _), _) = run(Input::Early, lead);
+        let on_time = if lead <= read_at { si } else { 0 };
+        report.check(format_args!("lead {lead}, SI seen"), seen & si, on_time);
+        for input in [Input::Late, Input::Dropped] {
+            let (end, save) = run(input, lead);
+            let case = format!("lead {lead}, {input:?} input");
+            report.check(&case, end, (seen, next, true));
+            let refused = matches!(save, None | Some(Some(SaveBlocker::Busy(_))));
+            report.check(format_args!("{case}, save refused"), refused, true);
+        }
     }
 }
 stepped!(
     s5a_late_input_holds_a_step_and_resumes_it_once,
     late_input_inside_a_step
+);
+
+/// Under HostKernel the interrupted word's base cycle lies inside the service.
+/// Nothing is left to pay when a thread readied meanwhile gets the CPU first.
+fn host_service_covers_the_interrupted_word(lane: Lane, report: &mut Report) {
+    const PIF_CONTROL: u64 = 0xffff_ffff_bfc0_07fc;
+    for waiter in [false, true] {
+        let setup = Setup {
+            mi_mask: InterruptSource::Si.bit(),
+            host_kernel: true,
+            ..Setup::default()
+        };
+        let words = [0, 0, ADDIU_T1, 0];
+        let Some(guest) = Guest::boot(lane, &stepped_words(&words), &setup) else {
+            return;
+        };
+        WOKEN_AT.set(None);
+        if waiter {
+            wake_a_waiter_at(3);
+        }
+        with_host(|host| {
+            let latency = fn64_runtime::Cycles::new(3);
+            host.device_fabric.set_pif_control_latency(latency);
+        });
+        assert!(crate::pi::write_raw_mmio_word(PIF_CONTROL, 8));
+        guest.run_to(3);
+        assert!(crate::run_one_step());
+        let accepted = with_executor(|e| e.host_kernel_work_deadline()).map(|at| at.get());
+        let done = accepted.expect("the interrupt is accepted at 3");
+        assert!(crate::sim_time() == 3 && done > 4);
+        while t1_of_parked_guest() == 0 && crate::sim_time() < done + 10 {
+            assert!(crate::run_one_step());
+        }
+        report.check(
+            format_args!("waiter {waiter}: the word ends"),
+            (t1_of_parked_guest(), crate::sim_time()),
+            (1, done + 1),
+        );
+        let woken = waiter.then_some(done);
+        report.check("the waiter runs", WOKEN_AT.get(), woken);
+    }
+}
+stepped_alone!(
+    s5a_host_service_covers_the_interrupted_word,
+    host_service_covers_the_interrupted_word
+);
+
+/// Random steps once for a trap that is not taken, so TLBWR picks the same
+/// entry as after a NOP.
+fn untaken_trap_steps_random(lane: Lane, report: &mut Report) {
+    // nop / tne zero,zero / teqi zero,1. The TLB outlives the guest, so each
+    // case has its own page.
+    for (page, word) in [(1, 0), (2, 0x0000_0036), (3, 0x040c_0001)] {
+        // lui t0,page / mtc0 t0,EntryHi / the word / tlbwr / tlbp / mfc0 t1,Index
+        let words = [
+            0x3c08_0000 | page,
+            0x4088_5000,
+            word,
+            0x4200_0006,
+            0x4200_0008,
+            0x4009_0000,
+        ];
+        let Some(guest) = Guest::boot(lane, &stepped_words(&words), &Setup::default()) else {
+            return;
+        };
+        guest.run_to(9);
+        // From 31, one down for each of the three words before it.
+        report.check(format_args!("{word:#010x}"), t1_of_parked_guest(), 28);
+    }
+}
+stepped_alone!(s5a_an_untaken_trap_steps_random, untaken_trap_steps_random);
+
+/// A word keeps the value it was fetched with, even if a DMA zeroes its memory
+/// while the step waits for the refill.
+fn word_overwritten_during_its_refill(lane: Lane, report: &mut Report) {
+    let setup = Setup {
+        status: 0,
+        warm: 0,
+        pi_latency: 25,
+        ..Setup::default()
+    };
+    let words = [0x2529_0007, 0];
+    let Some(guest) = Guest::boot(lane, &stepped_words(&words), &setup) else {
+        return;
+    };
+    assert!(crate::pi::write_raw_mmio_word(PI, u32::from(PC as u16)));
+    assert!(crate::pi::write_raw_mmio_word(PI + 4, 0x1000_0000));
+    assert!(crate::pi::write_raw_mmio_word(PI + 0xc, 7));
+    guest.run_to(1 + REFILL);
+    report.check("memory at the end of the refill", guest.get(PC), 0);
+    guest.run_to(1 + REFILL + 1);
+    report.check("t1", t1_of_parked_guest(), 7);
+}
+stepped_alone!(
+    s5a_a_word_overwritten_during_its_refill_still_runs,
+    word_overwritten_during_its_refill
 );

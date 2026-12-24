@@ -140,7 +140,9 @@ state machine in `fn64-runtime::multiplayer::AuthoritativeControllerPolls`:
   and one that reaches the poll after input arrives keeps the remainder until
   simulated time reaches the target. `run_one_step` retries the held target
   first and returns `false` without running any guest while the input is
-  missing, so no guest can observe an instant a replay never shows.
+  missing, so no guest can observe an instant a replay never shows. If the
+  input source is dropped during a wait, the target stays: the next step
+  reaches it with live input, and no save is taken before that.
 - Any other source error is a loud trap with the exact typed error (wrong
   session, wrong ports, and wrong ordinal are each preserved, not folded into
   one), and the gate refuses every later admission, latched read, and commit

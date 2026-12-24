@@ -23,6 +23,7 @@ const EXCEPTION_ENTRY_STALL: u32 = 2;
 const REFILL: u64 = cpi::ICACHE_MISS_CYCLES as u64;
 
 const PC: u32 = 0x8000_2000;
+const ADDIU_T1: u32 = 0x2529_0001; // addiu t1,t1,1
 const STUB_BANK: BankId = BankId::new(0x1087);
 const STUB_PC: GuestPc = GuestPc::new(0x8000_6000);
 const THREAD: ThreadId = 0x1087;
@@ -74,6 +75,16 @@ macro_rules! program {
     };
 }
 
+/// `words`, then `b self / nop`, for the stepper without a native bank.
+fn stepped_words(words: &[u32]) -> Program {
+    let words = [words, &[0x1000_ffff, 0]].concat();
+    Program {
+        words: words.leak(),
+        at: PC,
+        native: [None; 3],
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Lane {
     Dynamic,
@@ -111,6 +122,16 @@ macro_rules! stepped {
         #[test]
         fn $name() {
             verify(STEPPED, $check);
+        }
+    };
+}
+
+/// [`stepped!`] for programs that have no native bank.
+macro_rules! stepped_alone {
+    ($name:ident, $check:expr) => {
+        #[test]
+        fn $name() {
+            verify(&[Lane::Stepped], $check);
         }
     };
 }
@@ -514,11 +535,15 @@ fn uncached_spin() -> Program {
 }
 
 fn t1_of_parked_guest() -> u32 {
-    let publications = copy_canonical_thread_publications_v1();
-    let [CanonicalThreadPublicationV1::Exact(evidence)] = publications.as_slice() else {
-        panic!("expected one published checkpoint, got {publications:?}");
-    };
-    evidence.cpu.gprs[T1] as u32
+    parked_guest().cpu.gprs[T1] as u32
+}
+
+fn parked_guest() -> CanonicalThreadCheckpointEvidenceV1 {
+    let mut publications = copy_canonical_thread_publications_v1();
+    match (publications.pop(), publications.as_slice()) {
+        (Some(CanonicalThreadPublicationV1::Exact(evidence)), []) => evidence,
+        other => panic!("expected one published checkpoint, got {other:?}"),
+    }
 }
 
 // After the macros they use.
