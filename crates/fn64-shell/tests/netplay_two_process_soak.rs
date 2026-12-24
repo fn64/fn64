@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 #[path = "../src/netplay.rs"]
 mod netplay;
+#[cfg(feature = "runtime-rom")]
 #[allow(dead_code)]
 #[path = "../src/native_program.rs"]
 mod native_program;
@@ -82,6 +83,14 @@ const BUILDS: [Build; 6] = [
 const LEGACY_POLICY: &str = "0d63cd0e3d66b82943f4a5b22ed5d301cb3b1e84e4c288fad5da6138eacddc14";
 
 impl Build {
+    /// There are no native builds without `runtime-rom`.
+    #[cfg(not(feature = "runtime-rom"))]
+    fn lane(self) -> netplay::ExecutionLane {
+        assert_eq!(self, Self::Nothing);
+        netplay::ExecutionLane::Dynamic
+    }
+
+    #[cfg(feature = "runtime-rom")]
     fn lane(self) -> netplay::ExecutionLane {
         use native_program::NativeCode;
         let (code, digest) = match self {
@@ -105,6 +114,7 @@ impl Build {
     }
 }
 
+#[cfg(feature = "runtime-rom")]
 fn synthetic_program() -> fn64_session::GeneratedProgram {
     use fn64_cpu_runtime::{BankId, CodeBank, GuestPc, ProgramArtifactIdentity};
     fn64_session::GeneratedProgram {
@@ -577,6 +587,7 @@ fn two_process_loopback_handshake_mismatch_fails_loudly() {
     assert_refused(Scenario::HandshakeMismatch);
 }
 
+#[cfg(feature = "runtime-rom")]
 #[test]
 fn only_players_with_the_same_native_code_are_matched() {
     use Build::{Legacy, Nothing, Overlays, OverlaysOfAnotherRom, OverlaysRefused, Resident};
