@@ -279,6 +279,9 @@ jobs:
       # gate-canaries.py: loud failure on a missing or malformed canary set.
       # local-gate: light
       - run: python3 scripts/test-gate-canaries.py
+      # compare-aot-fields.py: which K10 records it compares, and the verdict it gives (#1139).
+      # local-gate: light
+      - run: python3 scripts/test-compare-aot-fields.py
       # Corpus ledger and reel: one failure-signature normalizer feeds both, so
       # run both suites. The ledger's tests read git history (fetch-depth 0 above).
       # local-gate: light
