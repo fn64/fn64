@@ -255,8 +255,9 @@ struct Issue {
     count: u32,
 }
 
-fn observations(lane: Lane, split: bool) -> Vec<Issue> {
+fn observations(lane: Lane, split: bool, revision: fn64_runtime::TimingRevision) -> Vec<Issue> {
     let mut m = Machine::new(lane, code::PROBES, code::probes, code::probes_fixed);
+    super::super::execution::select_clock(revision);
     with_executor(|e| e.advance_clock_to(1));
     m.warm(25);
     if split {
@@ -291,7 +292,17 @@ fn m1_extra_slice_exposes_missing_interior_offset() {
                 assert_eq!(legacy[0].count, 0);
                 assert_eq!(expected[0].count, 1);
             }
-            assert_eq!(observations(lane, split), legacy, "{lane:?} split={split}");
+            use fn64_runtime::TimingRevision::{Block, Issue as IssueClock};
+            assert_eq!(
+                observations(lane, split, Block),
+                legacy,
+                "{lane:?} split={split}"
+            );
+            assert_eq!(
+                observations(lane, split, IssueClock),
+                expected,
+                "{lane:?} split={split}"
+            );
         }
     }
 }
@@ -333,8 +344,13 @@ fn hot_count_streams_are_invariant_under_independent_allowances_and_extra_ends()
                 count: base.wrapping_add((phase + i - start) / 2),
             })
             .collect();
-        for lane in LANES {
+        use fn64_runtime::TimingRevision;
+        for (lane, revision) in LANES
+            .into_iter()
+            .flat_map(|lane| [TimingRevision::Block, TimingRevision::Issue].map(|r| (lane, r)))
+        {
             let mut m = Machine::new(lane, code::PROBES, code::probes, code::probes_fixed);
+            super::super::execution::select_clock(revision);
             m.start = start;
             m.index = start;
             m.warm(end);
@@ -648,5 +664,51 @@ fn refused_native_pair_keeps_the_interlock_for_retry() {
         assert_eq!(retried.instructions, 2);
         assert_eq!(take_mmio_stall_cycles(), 1);
         assert_eq!(cpi::predecessor(), Some(0));
+    }
+}
+
+#[test]
+fn a_count_read_in_a_slot_sees_the_branch_and_the_multiply_stall() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::slot_count as GeneratedBankFn),
+        (Lane::Resident, code::slot_count),
+        (Lane::Resident, code::slot_count_sparse),
+    ] {
+        let mut m = Machine::new(lane, code::SLOT_COUNT, runner, runner);
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        m.warm(4);
+        with_executor(|e| e.advance_clock_to(1));
+        m.slice(4);
+        assert_eq!(m.cycles, 8);
+        assert_eq!(m.cpu.r_u32(8), 4, "{lane:?}");
+    }
+}
+
+#[test]
+fn bus_samples_precede_their_own_stall_and_include_prior_interlocks() {
+    use fn64_cpu_runtime::{charge_mmio_stall_cycles, mmio_elapsed_cycles, set_mmio_hooks};
+    thread_local! { static SAMPLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) }; }
+    fn read(_: u64) -> Option<u32> {
+        SAMPLES.with(|samples| samples.borrow_mut().push(mmio_elapsed_cycles()));
+        charge_mmio_stall_cycles(5);
+        Some(17)
+    }
+    fn write(_: u64, _: u32) -> bool {
+        SAMPLES.with(|samples| samples.borrow_mut().push(mmio_elapsed_cycles()));
+        charge_mmio_stall_cycles(3);
+        true
+    }
+    for lane in LANES {
+        let mut m = Machine::new(lane, code::BUS, code::bus, code::bus_fixed);
+        let old = set_mmio_hooks(Some(read), Some(write));
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        m.cpu.set_r32(4, 0xa460_0010u32 as i32);
+        m.warm(6);
+        m.slice(6);
+        set_mmio_hooks(old.0, old.1);
+        assert_eq!(SAMPLES.take(), [5, 10, 18], "{lane:?}");
+        assert_eq!(m.cpu.r_u32(8), 17);
+        assert_eq!(m.cpu.r_u32(9), 8);
+        assert_eq!(m.cycles, 22);
     }
 }

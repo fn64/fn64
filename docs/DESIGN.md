@@ -3805,6 +3805,13 @@ executed delay slots. Fetch is still charged at turn exit in this stage,
 so invalidation of a line fetched by that same turn can be undone by the
 exit charge. The separate fetch-at-issue change owns that ordering.
 
+The issue clock samples Count and device accesses from the same elapsed
+cycle offset. It includes completed turns in the slice, booked stalls, the
+current turn's static prefix through the incoming interlock and one base
+cycle for each prior word. A slot sees the branch's cycle. A device access
+sees its own issue instant before its bus stall. Only the executor commits
+time. The block clock retains its turn-local Count calculation.
+
 The experimental issue clock keeps one previous instruction beside the
 CPU's cache tags. A turn adds only its incoming interlock to the precomputed
 stalls inside that turn. Generated code computes the entry charge once,

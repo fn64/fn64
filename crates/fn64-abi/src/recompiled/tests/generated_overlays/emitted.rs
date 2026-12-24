@@ -18,6 +18,9 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -67,6 +70,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         match pc {
         0x80009000 => {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -150,6 +154,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed - 1);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 finish!(address_error(FaultSite::delay(expected_bank, 0x80009024, 0x80009020), DataAccessKind::Store, effective_address));
@@ -161,6 +166,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009024 => {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -177,6 +183,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         0x80009028 => {
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
             if executed != 0 { stall += 1; }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -212,6 +219,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009034 => {
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -233,6 +241,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(issue executed - 1);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), DataAccessKind::Store, effective_address));
@@ -244,6 +253,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x8000903C => {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -288,6 +298,9 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -337,6 +350,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         match pc {
         0x80009000 => {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -420,6 +434,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed - 1);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 finish!(address_error(FaultSite::delay(expected_bank, 0x80009024, 0x80009020), DataAccessKind::Store, effective_address));
@@ -431,6 +446,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009024 => {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -447,6 +463,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         0x80009028 => {
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
             if executed != 0 { stall += 1; }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -482,6 +499,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009034 => {
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -503,6 +521,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(issue executed - 1);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), DataAccessKind::Store, effective_address));
@@ -514,6 +533,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x8000903C => {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -558,6 +578,9 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -607,6 +630,7 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         match pc {
         0x800091F0 => {
             // 0x800091F0: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -629,6 +653,7 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         }
         0x800091F8 => {
             // 0x800091F8: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -667,6 +692,9 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -716,6 +744,7 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         match pc {
         0x8000AFF0 => {
             // 0x8000AFF0: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -753,6 +782,7 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             ctx.advance_cop0_random(1);
             let take = 0i64 as u64 == 0i64 as u64;
             // delay: 0x8000B000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed - 1);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000B000, 0x8000AFFC), DataAccessKind::Load, effective_address));
@@ -764,6 +794,7 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x8000B000 => {
             // 0x8000B000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -822,6 +853,9 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -871,6 +905,7 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         match pc {
         0x8000B100 => {
             // 0x8000B100: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -887,6 +922,7 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         0x8000B104 => {
             // 0x8000B104: Sw { rt: 8, base: 4, off: 0 }
             if executed != 0 { stall += 1; }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -945,6 +981,9 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -1001,6 +1040,7 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000BFFC => {
             // 0x8000BFFC: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
@@ -1050,6 +1090,9 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -1093,6 +1136,7 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         match pc {
         0x80009200 => {
             // 0x80009200: Lw { rt: 8, base: 29, off: 0 }
+            clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;

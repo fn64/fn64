@@ -117,6 +117,13 @@ fn main() {
     let slots = [0x1000_0001, cache[0], 0x5400_0001, cache[0], 0x1000_0001, 0];
     resident(&mut out, "slots", &slots);
     sparse(&mut out, "slots_sparse", &slots);
+    // MULT / NOP / b +1 / mfc0 t0,Count. COUNT slots stay dynamic in fixed turns.
+    let slot_count = [0x18, 0, 0x1000_0001, 0x4008_4800, 0x1000_0001, 0];
+    resident(&mut out, "slot_count", &slot_count);
+    sparse(&mut out, "slot_count_sparse", &slot_count);
+    // MULT / sw / lw / mfc0 t1,Count / b +1 / sw
+    let bus = [0x18, 0xac80_0000, 0x8c88_0000, 0x4009_4800, 0x1000_0001, 0xac80_0000, 0x1000_0001, 0];
+    emit(&mut out, "bus", &bus);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
         out,

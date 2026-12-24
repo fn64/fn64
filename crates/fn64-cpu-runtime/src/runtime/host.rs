@@ -728,8 +728,9 @@ pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
     run()
 }
 
-/// Publish the offset before the next access. A branch and delay slot
-/// share the start of their indivisible retirement unit.
+/// Publish the turn-local offset before the next access. The block clock
+/// uses retired instructions. Issue timing adds unbooked prefix stalls and
+/// gives an executed slot its own offset one cycle after the branch.
 #[inline]
 pub(crate) fn set_mmio_turn_retired(retired: u32) {
     EXECUTION.with(|execution| execution.retired_in_turn.set(retired));

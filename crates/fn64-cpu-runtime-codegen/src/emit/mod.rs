@@ -1284,6 +1284,9 @@ const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
     let mut tail = TurnTail::Empty;
     #[allow(unused_macros)]
     macro_rules! clock {
+        (issue $retired:expr) => { if policy.is_some() {
+            fn64_cpu_runtime::cpi::issue_at($retired, stall);
+        } };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
@@ -1306,18 +1309,28 @@ const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
 /// ([`fn64_cpu_runtime::cpi`]).
 const CHARGE_CPI: &str = "tail.finish(policy, entry.pc.get(), executed - unfetched, stall);";
 
+// Only these operations observe the elapsed prefix. Keep it local across
+// register-only instructions, including the branch ahead of a slot.
+fn samples_issue_time(word: u32) -> bool {
+    fn64_cpu_runtime::cpi::is_memory_op(word)
+        || matches!(decode(word), Instruction::Mfc0 { cop0d: 9, .. })
+}
+
 /// Charge an arm's own static stall, and the interlock with the instruction
 /// before it when the turn arrived from there. A turn reaches an arm other
 /// than its entry only by falling through from `vram - 4`, so `executed != 0`
 /// means it did. The dynamic lane counts both for every attempted
 /// instruction, including one that faults.
 fn emit_arm_stall(out: &mut String, own: u32, previous: Option<u32>, word: u32) {
-    if own != 0 {
-        let _ = writeln!(out, "            stall += {own};");
-    }
     let interlock = previous.map_or(0, |previous| fn64_cpu_runtime::cpi::interlock_stall(previous, word));
     if interlock != 0 {
         let _ = writeln!(out, "            if executed != 0 {{ stall += {interlock}; }}");
+    }
+    if samples_issue_time(word) {
+        out.push_str("            clock!(issue executed);\n");
+    }
+    if own != 0 {
+        let _ = writeln!(out, "            stall += {own};");
     }
 }
 
@@ -1475,6 +1488,10 @@ fn emit_bank_control_transfer(
             if delay.is_prohibited_in_delay_slot() {
                 emit_data_control_word(out, delay_vram);
             } else {
+                if samples_issue_time(slot_word) {
+                    debug_assert_eq!(fn64_cpu_runtime::cpi::own_stall(slot_word), 0);
+                    out.push_str("            clock!(issue executed - 1);\n");
+                }
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
                 emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
                 if !emit_cache_model(out, delay, domain.dynamic_turns)

@@ -647,6 +647,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
     bank: BankId,
     entry: GuestPc,
     instrs: &[crate::dynamic_store::DecodedDynamicInstr],
+    timing: Option<(&[u32], u32)>,
     terminator: crate::dynamic_store::BlockTerminatorKind,
     budget: InstructionBudget,
     ctx: &mut RecompContext,
@@ -690,6 +691,12 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
         }
     };
 
+    let offset = |retired: u32, i: usize| {
+        timing.map_or(retired, |(prefix, incoming)| {
+            let prior = prefix[i] - crate::cpi::own_stall(instrs[i].word);
+            retired + incoming + prior
+        })
+    };
     let mut pc = entry.get();
     let mut retired: u32 = 0;
 
@@ -730,7 +737,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             ctx,
             mem,
             port,
-            retired,
+            offset(retired, i),
         ) {
             Ok(Step::Fallthrough {
                 next,
@@ -820,7 +827,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             ctx,
             mem,
             port,
-            retired,
+            offset(retired + u32::from(issue), straight_count + 1),
         ) {
             Ok(Step::Exit {
                 exit,
@@ -1233,7 +1240,8 @@ impl Interp<'_> {
     /// delay-slot [`CpuFault`] surfaces as `Err(StepFault::Cpu)` and the caller
     /// charges 0 (the branch is annulled).
     ///
-    /// `retired_before` is this turn's retired-instruction count immediately
+    /// Under the issue clock the caller supplies the slot’s elapsed-cycle offset.
+    /// Otherwise `retired_before` is this turn’s retired-instruction count immediately
     /// before `instr` (the caller's `executed`) — forwarded to the delay
     /// slot's `straight` call for `MFC0 $9` interior Count visibility (see
     /// `exec_straight`'s doc comment). The branch/delay pair's own charge is

@@ -4,8 +4,8 @@
 //! The model has two parts. Each lane charges both when a block exits, into
 //! the same per-thread stall account as device accesses
 //! (`charge_mmio_stall_cycles`), so the slice budget and the executor
-//! checkpoint see them. An interior CP0 Count read sees only what earlier
-//! blocks charged, in every lane.
+//! checkpoint see them. The issue clock also exposes static prefix costs
+//! before each Count read or bus operation, without booking them twice.
 //!
 //! - **Static stalls**, a pure function of the instruction words: the
 //!   dynamic lane precomputes them per admitted block
@@ -117,6 +117,16 @@ pub fn predecessor() -> Option<u32> {
 
 pub fn flush_predecessor() {
     PREDECESSOR.set(None);
+}
+
+/// Publish elapsed cycles within this turn. Enclosing turns and already
+/// booked stalls live in the shared MMIO account. The current turn's
+/// static stalls are booked at exit and must appear here only as an offset.
+#[inline]
+pub fn issue_at(retired: u32, prior_stalls: u32) {
+    crate::runtime::set_mmio_turn_retired(
+        retired.checked_add(prior_stalls).expect("issue offset overflow"),
+    );
 }
 
 /// Static prefixes already contain every interlock except the one at entry.

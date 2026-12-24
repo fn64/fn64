@@ -1129,6 +1129,7 @@ impl DynamicMappedUnitCatalogV1 {
             bank,
             attempted_entry.pc,
             block.instrs,
+            issue.then_some((block.static_stalls, incoming)),
             block.terminator,
             budget,
             ctx,

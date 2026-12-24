@@ -1824,40 +1824,17 @@ impl RecompContext {
         }
     }
 
-    /// `MFC0 $9` (Count) with in-block interior visibility.
-    ///
-    /// # The boundary-authority contract this must not violate
-    ///
-    /// `self.cop0_count` is refreshed ONLY at block/checkpoint boundaries,
-    /// from the live `fn64-runtime` `Executor`'s authoritative Count
-    /// (`run_block_program`'s `ctx.synchronize_cop0_timing` call in
-    /// `fn64-abi`, BEFORE that block's instructions run). The executor's own
-    /// advance for the instructions THIS block is about to retire happens
-    /// strictly AFTER the block returns, driven by its retired-instruction
-    /// count (`Yield::InstructionCheckpoint` -> `Executor::advance_time`,
-    /// which adds `retired_total / 2` — respecting an odd-cycle carry
-    /// (the executor-owned `cp0_count_phase`). So a plain
-    /// `self.cop0_count` read mid-block sees the value from block ENTRY,
-    /// stale by however many instructions have already retired THIS turn.
-    ///
-    /// This method adds that missing interior delta to the RETURNED value
-    /// only: `retired_since_entry / 2`, at the same half-CPU-rate the
-    /// executor uses. It never mutates `self.cop0_count` — the boundary sync
-    /// remains the sole writer, so the authoritative post-block advance
-    /// (computed independently by the executor from the SAME retired count)
-    /// is applied exactly once, at the boundary, regardless of what this
-    /// method returned meanwhile. No cycle is double-counted because this
-    /// method counts nothing into persistent state; it only offsets a read.
-    ///
-    /// The live executor supplies its retained half-rate phase at every
-    /// boundary. This view therefore agrees with the authoritative clock for
-    /// every interior instruction count while remaining a read-only offset;
-    /// the executor still performs the sole persistent post-block advance.
+    /// Sample Count at half the CPU rate without advancing the executor.
+    /// The block clock uses its local retired count plus booked stalls.
+    /// The issue clock uses the same slice-relative instant as the bus,
+    /// including enclosing turns, the current interlock and the branch
+    /// preceding a delay slot. Only the checkpoint advances persistent time.
     #[inline]
-    ///
-    /// Device-access stalls not yet charged ([`host::mmio_stall_cycles`])
-    /// advance the clock the same way retired instructions do.
     pub fn read_cop0_count_interior(&self, retired_since_entry: u32) -> u32 {
+        if crate::cpi::issue_timing() {
+            let elapsed = host::mmio_elapsed_cycles() + u64::from(self.cop0_count_phase);
+            return self.cop0_count.wrapping_add((elapsed / 2) as u32);
+        }
         let cycles = u32::from(self.cop0_count_phase)
             .wrapping_add(retired_since_entry)
             .wrapping_add(host::mmio_stall_cycles());
