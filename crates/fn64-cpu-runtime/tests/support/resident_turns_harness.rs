@@ -120,13 +120,21 @@ struct Access {
 #[derive(Clone, Debug, Default)]
 struct Log {
     accesses: Vec<Access>,
-    /// The interrupt line or a held switch, each time a lane asked for one.
-    levels: Vec<bool>,
+    levels: Vec<Level>,
+}
+
+/// What a lane saw when it asked for the interrupt line or for a held switch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Level {
+    held: bool,
+    /// The device accesses in front of the question.
+    accesses: usize,
+    up: bool,
 }
 
 thread_local! {
-    static LEVELS: std::cell::RefCell<std::collections::VecDeque<bool>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static LEVELS: std::cell::RefCell<Vec<Level>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static ACCESSES: std::cell::RefCell<Vec<Access>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// What the made-up device charges.

@@ -350,22 +350,23 @@ fn logged_store(event: GuestWriteEvent) {
     (live().stored)(event);
 }
 
-fn logged_level(probe: Option<fn() -> bool>) -> bool {
-    let level = probe.is_some_and(|probe| probe());
+fn logged_level(held: bool, probe: Option<fn() -> bool>) -> bool {
+    let up = probe.is_some_and(|probe| probe());
     LOG.with_borrow_mut(|log| {
         if let Some(log) = log {
-            log.levels.push(level);
+            let accesses = log.accesses.len();
+            log.levels.push(Level { held, accesses, up });
         }
     });
-    level
+    up
 }
 
 fn logged_line() -> bool {
-    logged_level(live().line)
+    logged_level(false, live().line)
 }
 
 fn logged_held() -> bool {
-    logged_level(live().held)
+    logged_level(true, live().held)
 }
 
 /// Put the logging hooks in front of those of the live program. Installing device
@@ -798,6 +799,15 @@ impl Game {
             save_entry_state(folder, &turn);
         }
         let ran = self.forms_of(&turn, fixed);
+        // The other lane has no device that could write memory.
+        let by_cpu = |write: &GuestWriteEvent| {
+            write.channel() == fn64_cpu_runtime::WriterChannel::CpuInstructionStore
+        };
+        if !turn.native.writes.iter().all(by_cpu) {
+            self.skip("another writer in the turn", ran);
+            self.write(format_args!("{} skipped", turn.at));
+            return;
+        }
         self.worker.cases.send(turn).expect("the worker lives");
         let (verdict, turn) = (self.worker.verdicts.recv())
             .expect("turn-check: the worker failed outside guest code, so this run has no verdict");
@@ -819,14 +829,6 @@ impl Game {
                 *self.report.known.entry(known.clone()).or_default() += 1;
                 self.covered(&turn, ran);
                 known
-            }
-            // The device had memory changed, which the other lane cannot do.
-            Verdict::Found(text)
-                if text.contains("\"undeclared write\"")
-                    && turn.native.accesses.iter().any(|access| access.write) =>
-            {
-                self.skip("a device wrote memory in the turn", ran);
-                "skipped".to_owned()
             }
             Verdict::Found(text) => {
                 eprintln!("[turn-check] FOUND {text}");
@@ -929,12 +931,22 @@ struct DynamicLane {
     seen: Seen,
 }
 
-fn replayed_level() -> bool {
+/// The level that the live turn saw behind the same device access. A lane may ask
+/// more often than the other one: the dynamic lane does so twice on either side of
+/// a store. The last level seen there holds.
+fn replayed_level(held: bool) -> bool {
+    let accesses = ACCESSES.with_borrow(Vec::len);
     LEVELS.with_borrow_mut(|levels| {
-        levels.pop_front().unwrap_or_else(|| {
+        let here = |level: &Level| (level.held, level.accesses) == (held, accesses);
+        let Some(first) = levels.iter().position(here) else {
             DEVICES.with_borrow_mut(|seen| seen.push(('?', 0, 0)));
-            false
-        })
+            return false;
+        };
+        let up = levels[first].up;
+        if levels[first + 1..].iter().any(here) {
+            levels.remove(first);
+        }
+        up
     })
 }
 
@@ -945,8 +957,8 @@ fn never(_: ExecutionKey, _: InstructionBudget, _: &mut RecompContext, _: &mut R
 impl DynamicLane {
     fn new(tables: &'static [BankTable]) -> Self {
         let catalog = cold_catalog();
-        fn64_cpu_runtime::set_rcp_interrupt_line(Some(replayed_level));
-        fn64_cpu_runtime::set_held_thread_switch(Some(replayed_level));
+        fn64_cpu_runtime::set_rcp_interrupt_line(Some(|| replayed_level(false)));
+        fn64_cpu_runtime::set_held_thread_switch(Some(|| replayed_level(true)));
         Self {
             tables,
             catalog,

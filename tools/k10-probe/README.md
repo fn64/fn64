@@ -111,9 +111,9 @@ program without native code the dynamic turns are the cases, which checks the ch
 | 4 | more than 1% of the cases were skipped, or a form every time |
 | 101 | void |
 
-Not compared: turns in mapped code or outside kernel mode, turns in which a device wrote
-RDRAM, requests that a turn leaves open, and iterations that the dispatcher retires in
-batches.
+Not compared: turns in mapped code or outside kernel mode, turns in which another writer
+than the CPU stored into RDRAM, requests that a turn leaves open, and iterations that
+the dispatcher retires in batches.
 
 ## Output
 
