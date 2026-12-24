@@ -845,6 +845,14 @@ pub fn emit_block_program_source_with_facts(
         pack.normalized_rom_sha256
     )
     .unwrap();
+    let clock = fn64_runtime::TimingRevision::PLAY;
+    writeln!(
+        source,
+        "pub const FN64_BLOCK_PROGRAM_CLOCK: ::fn64_runtime::TimingRevision = ::fn64_runtime::TimingRevision::{clock:?};\n\
+         const _: () = assert!(matches!(::fn64_runtime::TimingRevision::PLAY, ::fn64_runtime::TimingRevision::{clock:?}), \
+         \"block program was generated for another clock\");"
+    )
+    .unwrap();
     writeln!(
         source,
         "use fn64_cpu_runtime::{{BankId, BlockExit, BlockProgram, BlockRun, CodeBank, CodeSpan, CpuException, CpuFault, CpuFaultKind, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget, ProgramArtifactIdentity, Rdram, RecompContext}};\n"

@@ -1734,7 +1734,9 @@ deterministic Rust implementing the boot-harness block contract. Its typed
 configuration requires an admitted bank-qualified entry and instruction
 budget, every runner is bound to the host-supplied source artifact identity,
 and bankless overlapping-VA lookup returns typed ambiguity instead of
-guessing; same-bank transfer resolution retains priority. A synthetic
+guessing; same-bank transfer resolution retains priority. The source names the
+guest clock its runners charge, and an engine on another clock refuses to
+compile it (`FN64_BLOCK_PROGRAM_CLOCK`). A synthetic
 two-bank test compiles and executes the source while proving sparse-hole
 faults and runner identity evidence.
 

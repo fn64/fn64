@@ -591,7 +591,9 @@ block contract (`build_block_program`, `entry`, `entry_lookup`,
 `transfer_lookup`, and `instruction_budget`), preserves every disjoint span,
 and binds every generated runner to the artifact identity supplied by the
 compiling host. There is no identity-free registration helper in this
-artifact.
+artifact. `FN64_BLOCK_PROGRAM_CLOCK` names the guest clock the runners were
+emitted for, and a compile-time assertion refuses an engine whose play clock
+is another one. A file from before the stamp has no such check.
 
 Virtual addresses remain bank-qualified. `transfer_lookup` first keeps an
 admitted target in its source bank; otherwise it accepts exactly one admitted

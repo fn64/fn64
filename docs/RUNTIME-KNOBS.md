@@ -34,7 +34,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-303 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+304 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -191,6 +191,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 6 | runtime | test-only | Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit. |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 3 | runtime | test-only | Recompile gate: output path for the recompilation report. |
 | fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
+| fn64-discover-core | `FN64_BLOCK_PROGRAM_CLOCK` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | Constant in an emitted block program, not read from the environment: the guest clock its runners charge. |
 | fn64-discover-core | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |
 | fn64-discover-core | `FN64_DISCOVER_REPORT_PROJECTION_STATS` | `crates/fn64-discover-core/src/snapshot/mod.rs` | 1 | unknown | test-only | Discovery gate: reports projection statistics for the snapshot module. |
 | fn64-release-harness | `FN64_BOOT_CONTEXT` | `crates/fn64-release-harness/src/generated_runner_build/build.rs` | 7 | unknown | user | Names the boot-context/title being run; a normal harness invocation sets this to select which game boots. |

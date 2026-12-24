@@ -619,52 +619,99 @@ fn main() {{
         compile_and_run(&wrapper);
     }
 
+    /// Its runners have one clock's timing baked in, so an engine on the other
+    /// clock must refuse the file.
+    #[test]
+    fn block_program_source_compiles_only_against_its_own_clock() {
+        use fn64_runtime::TimingRevision::{self, Block, Issue};
+        const PLAY: TimingRevision = TimingRevision::PLAY;
+        let (pack, rom) = synthetic_pack();
+        let source = emit_block_program_source(&pack, &rom, source_config()).unwrap();
+        let stamp = |clock| {
+            format!(
+                "pub const FN64_BLOCK_PROGRAM_CLOCK: ::fn64_runtime::TimingRevision = \
+                 ::fn64_runtime::TimingRevision::{clock:?};\n"
+            )
+        };
+        assert!(source.contains(&stamp(PLAY)), "{source}");
+
+        let other = if PLAY == Block { Issue } else { Block };
+        let foreign = source.replace(
+            &format!("TimingRevision::{PLAY:?}"),
+            &format!("TimingRevision::{other:?}"),
+        );
+        assert!(foreign.contains(&stamp(other)));
+        let (compile, _) = compile(&format!("{foreign}\nfn main() {{}}\n"));
+        assert!(!compile.status.success());
+        let errors = String::from_utf8_lossy(&compile.stderr);
+        assert!(
+            errors.contains("block program was generated for another clock"),
+            "{errors}"
+        );
+    }
+
     fn compile_and_run(source: &str) {
-        let (rlib, dependency_dirs) = cpu_runtime_link_inputs();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp = std::env::temp_dir().join(format!(
-            "fn64-block-program-source-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&temp).unwrap();
-        let source_path = temp.join("main.rs");
-        let binary_path = temp.join("generated-block-program");
-        std::fs::write(&source_path, source).unwrap();
-        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-        rustc
-            .arg("--edition=2021")
-            .arg(&source_path)
-            .arg("--extern")
-            .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-            .arg("-o")
-            .arg(&binary_path);
-        for dir in &dependency_dirs {
-            rustc.arg("-L").arg(format!("dependency={}", dir.display()));
-        }
-        let compile = rustc.output().unwrap();
+        let (compile, temp) = compile(source);
         assert!(
             compile.status.success(),
-            "generated source failed to compile with {rlib:?} and dependency search paths \
-             {dependency_dirs:?}:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
+            "generated source failed to compile:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
             String::from_utf8_lossy(&compile.stdout),
             String::from_utf8_lossy(&compile.stderr),
             source
         );
-        let run = Command::new(&binary_path).output().unwrap();
+        let run = Command::new(temp.0.join("generated-block-program"))
+            .output()
+            .unwrap();
         assert!(
             run.status.success(),
             "generated source failed to execute:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
-        std::fs::remove_dir_all(temp).unwrap();
     }
 
-    fn cpu_runtime_link_inputs() -> (PathBuf, BTreeSet<PathBuf>) {
-        // Cargo reports fresh artifacts too. Its messages bind the runtime and
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn compile(source: &str) -> (std::process::Output, TempDir) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (rlibs, dependency_dirs) = generated_source_link_inputs();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "fn64-block-program-source-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        let temp = TempDir(temp);
+        let source_path = temp.0.join("main.rs");
+        let binary_path = temp.0.join("generated-block-program");
+        std::fs::write(&source_path, source).unwrap();
+        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc
+            .arg("--edition=2021")
+            .arg(&source_path)
+            .arg("-o")
+            .arg(&binary_path);
+        for (name, rlib) in &rlibs {
+            rustc.arg("--extern").arg(format!("{name}={}", rlib.display()));
+        }
+        for dir in &dependency_dirs {
+            rustc.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        (rustc.output().unwrap(), temp)
+    }
+
+    fn generated_source_link_inputs() -> (BTreeMap<String, PathBuf>, BTreeSet<PathBuf>) {
+        // Cargo reports fresh artifacts too. Its messages bind the runtimes and
         // transitive dependencies to one build, even when each unit has its own directory.
         let cargo = Command::new(env!("CARGO"))
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -677,16 +724,16 @@ fn main() {{
                 "--message-format=json",
             ])
             .output()
-            .expect("run Cargo to locate fn64-cpu-runtime and its dependencies");
+            .expect("run Cargo to locate the engine crates and their dependencies");
         let stdout = String::from_utf8(cargo.stdout).expect("UTF-8 Cargo JSON messages");
         assert!(
             cargo.status.success(),
-            "Cargo could not locate fn64-cpu-runtime artifacts:\n{}\n{stdout}",
+            "Cargo could not locate the engine artifacts:\n{}\n{stdout}",
             String::from_utf8_lossy(&cargo.stderr),
         );
 
         let mut dependency_dirs = BTreeSet::new();
-        let mut rlibs = BTreeSet::new();
+        let mut rlibs = BTreeMap::new();
         for line in stdout.lines() {
             let message: serde_json::Value = serde_json::from_str(line).expect("Cargo JSON message");
             if message["reason"] != "compiler-artifact" {
@@ -695,24 +742,18 @@ fn main() {{
             for filename in message["filenames"].as_array().expect("Cargo artifact paths") {
                 let filename = PathBuf::from(filename.as_str().expect("Cargo artifact path"));
                 dependency_dirs.insert(filename.parent().expect("artifact directory").to_owned());
-                if message["target"]["name"] == "fn64_cpu_runtime"
+                let name = message["target"]["name"].as_str().expect("Cargo target name");
+                if ["fn64_cpu_runtime", "fn64_runtime"].contains(&name)
                     && filename.extension().is_some_and(|ext| ext == "rlib")
                 {
-                    rlibs.insert(filename);
+                    assert!(filename.is_file(), "Cargo reported a missing artifact: {filename:?}");
+                    let earlier = rlibs.insert(name.to_owned(), filename);
+                    assert_eq!(earlier, None, "two {name} rlibs in one build");
                 }
             }
         }
-        assert_eq!(
-            rlibs.len(), 1,
-            "expected one fn64-cpu-runtime rlib, found {rlibs:?} in Cargo artifacts from \
-             {dependency_dirs:?}",
-        );
-        let rlib = rlibs.into_iter().next().unwrap();
-        assert!(
-            rlib.is_file(),
-            "Cargo reported a missing artifact: {rlib:?}"
-        );
-        (rlib, dependency_dirs)
+        assert_eq!(rlibs.len(), 2, "engine rlibs in {dependency_dirs:?}: {rlibs:?}");
+        (rlibs, dependency_dirs)
     }
 
     #[test]

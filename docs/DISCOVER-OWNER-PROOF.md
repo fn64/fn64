@@ -209,7 +209,7 @@ images because their artifact contracts require ROM coordinates.
 `block_pack::emit_block_program_source` is the typed executable boundary over
 that serialization format. It re-materializes and validates the pack before
 emission, requires a bank-qualified entry and instruction budget, binds every
-generated runner to the compiling host's artifact identity, and preserves
-bank ambiguity as a typed fault. The companion `fn64-discover
+generated runner to the compiling host's artifact identity and guest clock,
+and preserves bank ambiguity as a typed fault. The companion `fn64-discover
 emit-block-program` command requires an explicit no-clobber output path because
 its generated Rust contains user-owned ROM-derived instruction words.

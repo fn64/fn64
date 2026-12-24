@@ -605,6 +605,10 @@ note = "recompile_rom CLI: input ROM path; a normal invocation sets this."
 class = "test-only"
 note = "block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries."
 
+[FN64_BLOCK_PROGRAM_CLOCK]
+class = "test-only"
+note = "Constant in an emitted block program, not read from the environment: the guest clock its runners charge."
+
 [FN64_BLOCK_PROGRAM_SOURCE_SCHEMA]
 class = "test-only"
 note = "block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries."
