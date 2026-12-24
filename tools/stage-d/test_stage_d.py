@@ -739,6 +739,9 @@ class FieldScripts(unittest.TestCase):
             self.assertEqual(run["crash"]["location"], f"exit:{rc}")
 
     def test_a_probe_stopped_from_outside_is_a_harness_failure_and_a_fault_is_a_crash(self):
+        # A background job or nohup ignores some of these, and a child would inherit that.
+        for number in (1, 2, 15):
+            self.addCleanup(stage_d.signal.signal, number, stage_d.signal.signal(number, lambda *_: None))
         # As the slot wrapper reports a signal, and as an unwrapped probe does.
         for name, number in (("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)):
             for end in (128 + number, f"kill -{name} $$"):
