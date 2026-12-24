@@ -177,6 +177,10 @@ fn main() {
     let slots = [0x1000_0001, cache[0], 0x5400_0001, cache[0], 0x1000_0001, 0];
     resident(&mut out, "slots", &slots);
     sparse(&mut out, "slots_sparse", &slots);
+    // MULT / NOP / dmfc0 t0,Count / guard pair
+    let wide_count = [0x18, 0, 0x4028_4800, 0x1000_0001, 0];
+    emit(&mut out, "wide_count", &wide_count);
+    sparse(&mut out, "wide_count_sparse", &wide_count);
     // MULT / NOP / b +1 / mfc0 t0,Count. COUNT slots stay dynamic in fixed turns.
     let slot_count = [0x18, 0, 0x1000_0001, 0x4008_4800, 0x1000_0001, 0];
     resident(&mut out, "slot_count", &slot_count);

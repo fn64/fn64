@@ -3860,14 +3860,15 @@ turns still charge fetch at exit and can immediately refill it. Legacy
 resident dense and sparse turns still omit CACHE effects. See
 `fn64-cpu-runtime/src/cpi.rs` for the experimental instruction-cache rules.
 
-The issue clock samples Count and device accesses from the same elapsed
-cycle offset. It includes completed turns in the slice, booked stalls, the
-current turn's static prefix through the incoming interlock and one base
-cycle for each prior word. A slot sees the branch's cycle. A device access
-sees its own issue instant before its bus stall. Only the executor commits
-time. The block clock retains its turn-local Count calculation.
+The issue clock samples Count (MFC0 and DMFC0) and device accesses from
+the same elapsed cycle offset. It includes completed turns in the slice,
+booked stalls, the current turn's static prefix through the incoming
+interlock and one base cycle for each prior word. A slot sees the branch's
+cycle. A device access sees its own issue instant before its bus stall.
+Only the executor commits time. The block clock retains its turn-local
+Count calculation.
 
-Under issue timing an MTC0 to Count or Compare ends the slice, including
+Under issue timing MTC0 or DMTC0 to Count or Compare ends the slice, including
 when it executes in a delay slot. The executor advances the old clock through
 the entire checkpoint, including stalls, before applying the write once.
 Deadlines and input waits before completion leave the write pending.

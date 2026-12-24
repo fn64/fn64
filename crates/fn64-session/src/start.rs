@@ -373,7 +373,7 @@ mod tests {
                 code: CodeBank::new(
                     BankId::new(1),
                     GuestPc::new(IPL3_COPY_VA_START),
-                    vec![prepared.entry_word],
+                    vec![prepared.entry_word()],
                 )
                 .unwrap(),
                 runner: withheld_entry_runner,

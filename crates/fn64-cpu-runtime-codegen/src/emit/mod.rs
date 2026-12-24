@@ -1392,7 +1392,11 @@ const ISSUE_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
 // register-only instructions, including the branch ahead of a slot.
 fn samples_issue_time(word: u32) -> bool {
     fn64_cpu_runtime::cpi::is_memory_op(word)
-        || matches!(decode(word), Instruction::Mfc0 { cop0d: 9, .. })
+        || matches!(
+            decode(word),
+            Instruction::Mfc0 { cop0d, .. } | Instruction::Dmfc0 { cop0d, .. }
+                if Cop0ReadSource::of(cop0d) == Cop0ReadSource::Count
+        )
 }
 
 /// Charge an arm's own static stall, and the interlock with the instruction

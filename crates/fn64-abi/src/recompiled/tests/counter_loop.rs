@@ -789,7 +789,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
             runner.is_some()
         );
         let delivered = guest.step();
-        assert_eq!(delivered.cpu.cop0_epc, pc + 4);
+        assert_eq!(delivered.cpu.cop0_epc, GuestPc::new(pc + 4).sign_extended());
         assert_eq!(delivered.cpu.cop0_cause & 0x8000_007c, 8 << 2);
         assert_eq!(delivered.cpu.gprs[T3], 42);
         assert_eq!(delivered.at, 5); // No load interlock in the handler.
@@ -822,7 +822,7 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
     assert!(with_executor(|e| e.cp0_timer_pending()));
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
     let delivered = guest.step();
-    assert_eq!(delivered.cpu.cop0_epc, LOOP_PC + 4);
+    assert_eq!(delivered.cpu.cop0_epc, GuestPc::new(LOOP_PC + 4).sign_extended());
     assert_eq!(delivered.cpu.cop0_cause & 0x8000_807c, 0x8000);
     assert_eq!(delivered.cpu.gprs[T3], 1);
     assert_eq!(delivered.at, 8);
@@ -1083,7 +1083,7 @@ fn clock_oracle_slot_count_write_lands_one_cycle_late_on_a_misaligned_target() {
         let fault = guest.step();
         let phase = with_executor(|e| e.cp0_count_phase());
         let handler = guest.step();
-        assert_eq!(handler.cpu.cop0_epc, pc + 1);
+        assert_eq!(handler.cpu.cop0_epc, GuestPc::new(pc + 1).sign_extended());
         assert_eq!(handler.cpu.cop0_cause & 0x8000_007c, 4 << 2);
         observations.push((fault.at, fault.count, phase, handler.cpu.gprs[9]));
     }

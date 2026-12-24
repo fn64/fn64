@@ -668,6 +668,28 @@ fn refused_native_pair_keeps_the_interlock_for_retry() {
 }
 
 #[test]
+fn dmfc0_count_includes_the_multiply_stall_only_at_issue() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for (clock, expected) in [(Block, 1), (Issue, 3)] {
+        for lane in DEPENDENCY_LANES {
+            let runner = if lane == Lane::Sparse {
+                code::wide_count_sparse
+            } else {
+                code::wide_count
+            };
+            let mut m = Machine::new(lane, code::WIDE_COUNT, runner, code::wide_count_fixed);
+            super::super::execution::select_clock(clock);
+            m.warm(3);
+            m.slice(3);
+            // MULT and NOP precede Count. Only issue includes the four
+            // multiply stalls in the interior sample. Both pay them at exit.
+            assert_eq!(m.cpu.r(8), expected, "{clock:?} {lane:?}");
+            assert_eq!(m.cycles, 7, "{clock:?} {lane:?}");
+        }
+    }
+}
+
+#[test]
 fn a_count_read_in_a_slot_sees_the_branch_and_the_multiply_stall() {
     for (lane, runner) in [
         (Lane::Dynamic, code::slot_count as GeneratedBankFn),
@@ -917,7 +939,7 @@ fn eret_does_not_republish_the_preceding_load_at_turn_exit() {
         cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
         cpi::retire_straight(code::SLIP[2]);
         m.cpu.cop0_status = 2;
-        m.cpu.cop0_epc = PC + 64;
+        m.cpu.cop0_epc = GuestPc::new(PC + 64).sign_extended();
         m.warm(2);
         let run = run_attempt(&mut m, runner, 0, 2);
         assert!(
