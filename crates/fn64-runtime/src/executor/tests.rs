@@ -1837,6 +1837,59 @@ fn compare_match_instant_is_the_first_instant_that_latches_ip7() {
     }
 }
 
+/// A CP0 clock that moves one cycle at a time. The write lands behind `write_at`
+/// cycles, and Count can match it from the next step on.
+fn stepped_match(count: u32, phase: u8, compare: u32, write_at: u32, end: u32) -> bool {
+    let (mut count, mut phase, mut pending) = (count, phase, false);
+    for cycle in 1..=end {
+        phase ^= 1;
+        if phase == 0 {
+            count = count.wrapping_add(1);
+            pending |= cycle > write_at && count == compare;
+        }
+    }
+    pending
+}
+
+#[test]
+fn a_compare_write_matches_only_behind_its_place_in_the_checkpoint() {
+    const END: u32 = 12;
+    for base in [100u32, u32::MAX - 2] {
+        for phase in [0u8, 1] {
+            for write_at in 0..END {
+                for ahead in -3i32..=8 {
+                    let compare = base.wrapping_add_signed(ahead);
+                    for deadline in 0..=END {
+                        let mut exec = Executor::new();
+                        exec.advance_time(u64::from(phase));
+                        exec.restore_cp0_clock(base, 0, true);
+                        exec.cp0_count_phase = phase;
+                        let start = exec.sim_time();
+                        exec.write_cp0_compare_within_checkpoint(compare, write_at);
+                        assert!(!exec.cp0_timer_pending(), "the write acknowledges IP7");
+                        let first = exec.cp0_compare_match_instant().get() - start;
+                        let at = format!(
+                            "Count {base:#x} phase {phase} Compare {ahead} written after {write_at}"
+                        );
+                        for now in [deadline, END] {
+                            exec.advance_clock_to(start + u64::from(now));
+                            let want = stepped_match(base, phase, compare, write_at, now);
+                            assert_eq!(exec.cp0_timer_pending(), want, "{at}, at {now}");
+                            assert_eq!(first <= u64::from(now), want, "{at}, first {first}");
+                            // Nothing may resume or save in front of the write.
+                            let open = now < write_at;
+                            assert_eq!(exec.validate_control_evidence_invariants().is_err(), open);
+                        }
+                        let next = exec.cp0_compare_match_instant().get() - start;
+                        let wrap = 1u64 << 33;
+                        assert!(next == first || next == first + wrap, "{at}, next {next}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn spinning_executor(priority: Priority) -> Executor {
     let mut exec = Executor::new();
     exec.set_cp0_count(0);

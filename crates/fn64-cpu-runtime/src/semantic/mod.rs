@@ -2287,7 +2287,9 @@ fn exec_straight(
             ctx.set_r32(rt, read_cop0(ctx, cop0d, retired_before) as i32);
         }
         Dmfc0 { rt, cop0d } => ctx.set_r(rt, read_cop0(ctx, cop0d, retired_before)),
-        Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => ctx.write_cop0_64(cop0d, ctx.r(rt)),
+        Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => {
+            ctx.write_cop0_64_interior(cop0d, ctx.r(rt), retired_before);
+        }
         Tlbwi => ctx.tlbwi_record(),
         Tlbwr => ctx.tlbwr_record(),
         Tlbr => ctx.tlbr_read(),

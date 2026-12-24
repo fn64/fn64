@@ -1369,7 +1369,13 @@ pub(super) fn emit_straight(
         },
         Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => line(
             out,
-            format!("ctx.write_cop0_64({cop0d}, {});", r(rt)),
+            match mem_fault {
+                // Compare is the one register whose write the CPU clock times.
+                MemFault::Fault { retired, .. } if cop0d == 11 => {
+                    format!("ctx.write_cop0_64_interior(11, {}, {retired});", r(rt))
+                }
+                _ => format!("ctx.write_cop0_64({cop0d}, {});", r(rt)),
+            },
         ),
         Eret => unsupported(
             out,

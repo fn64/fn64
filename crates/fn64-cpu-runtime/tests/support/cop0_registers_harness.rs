@@ -56,10 +56,24 @@ fn report<E: std::fmt::Debug>(
         )
     }));
     let registers = format!("{:?}", ctx.evidence_snapshot_v1());
+    let written = match ctx.take_cop0_timing_writes() {
+        (_, Some(compare)) if compare.cycles != 0 => {
+            format!(
+                " with Compare {:#x} after {}",
+                compare.value, compare.cycles
+            )
+        }
+        _ => String::new(),
+    };
     let end = match ended {
         Ok(Ok(run)) => match run.exit {
             BlockExit::ResolveTransfer { target_pc, .. } => {
-                format!("{:#x} {:#x} to {:#x}", ctx.r(2), ctx.r(3), target_pc.get())
+                format!(
+                    "{:#x} {:#x} to {:#x}{written}",
+                    ctx.r(2),
+                    ctx.r(3),
+                    target_pc.get()
+                )
             }
             BlockExit::Fault(
                 fault @ CpuFault {

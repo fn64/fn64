@@ -3772,6 +3772,19 @@ Compare match, using the half-rate Count phase (VR4300 User’s Manual,
 Count and Compare registers). It samples IP7 before the next dispatch.
 Only deadlines armed at dispatch are covered. Mid-slice guest MTC0 writes
 to Count or Compare affect the next dispatch budget (#979).
+
+Only a Count that reaches Compare behind the MTC0 is a match (#1146). A Compare
+behind Count, or equal to it, waits for Count to wrap. The issue clock ends the
+slice at the MTC0 and applies the write when the slice is charged. The block
+clock charges the slice after the write, so its Count still passes the values in
+front of it. The context therefore keeps how many cycles into the slice the
+write is, and the executor leaves out a match up to there. The place is the one
+that an interior Count read has. It leaves out the slice's earlier turns, so a deadline ahead of the Count the guest read is never taken for a
+past one. A Compare a little behind a Count read in an earlier turn of the same
+slice still matches at once. A Count write takes effect at the start of its
+slice. The boot capture tool has its own clock, and there a Compare behind Count
+still matches at once.
+
 The cap leaves room for a branch and its delay slot within the existing
 instruction limit. With one cycle per instruction this puts the checkpoint
 at most one cycle past the match. Fetch, execution and device stalls charged

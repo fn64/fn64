@@ -518,8 +518,10 @@ impl Start<'_> {
 fn state_that_differs(a: &Left, b: &Left) -> std::collections::BTreeSet<String> {
     let [x, y] = [a, b].map(|left| left.machine.ctx.evidence_snapshot_v1());
     let mut names = registers_that_differ(&x, &y);
+    let [x, y] = [a, b].map(|left| left.machine.ctx.clone().take_cop0_timing_writes());
     for (name, differs) in [
         ("count phase", a.half_count != b.half_count),
+        ("timing writes", x != y),
         ("devices", a.devices != b.devices),
         ("writes", a.writes != b.writes || a.epoch != b.epoch),
         ("executable write", a.requests[0] != b.requests[0]),

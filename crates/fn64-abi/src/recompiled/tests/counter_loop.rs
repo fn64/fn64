@@ -855,6 +855,11 @@ fn timing_writer(
 
 #[test]
 fn clock_oracle_quit_during_input_wait_discards_the_held_compare_write() {
+    quit_during_input_wait(fn64_runtime::TimingRevision::Issue);
+    quit_during_input_wait(fn64_runtime::TimingRevision::Block);
+}
+
+fn quit_during_input_wait(revision: fn64_runtime::TimingRevision) {
     use crate::pi::write_raw_mmio_word;
     use fn64_runtime::{
         bounded_input_loopback, ControllerInputWait, ControllerPollOrdinal, ControllerPort,
@@ -869,7 +874,7 @@ fn clock_oracle_quit_during_input_wait_discards_the_held_compare_write() {
         None,
         KernelAuthority::guest_kernel(),
     );
-    super::super::execution::select_clock(TimingRevision::Issue);
+    super::super::execution::select_clock(revision);
     warm_icache(&[GuestPc::new(LOOP_PC)]);
     let session = NetplaySessionId::from_bytes([0x41; 16]);
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
@@ -905,11 +910,16 @@ fn clock_oracle_quit_during_input_wait_discards_the_held_compare_write() {
     assert_eq!(crate::si::held_controller_time_target(), Some(poll + 2));
     assert_eq!(crate::sim_time(), poll - 2);
     with_executor(|exec| {
-        assert_eq!(exec.cp0_compare(), 77);
+        // The block clock has the new Compare already, and its place.
+        let (compare, held) = match revision {
+            TimingRevision::Issue => (77, poll + 2),
+            TimingRevision::Block => (4, poll),
+        };
+        assert_eq!(exec.cp0_compare(), compare);
         assert_eq!(
             exec.validate_control_evidence_invariants(),
             Err(ExecutorControlInvariantError::UncommittedTimeTarget(
-                EmulatedInstant::new(poll + 2)
+                EmulatedInstant::new(held)
             ))
         );
     });
@@ -1121,5 +1131,160 @@ fn clock_oracle_slot_count_write_keeps_the_old_wrap_match() {
         assert!(with_executor(|e| e.cp0_timer_pending()));
         assert_eq!(end.count, 7);
         assert_eq!(guest.step().cpu.gprs[9], 7);
+    }
+}
+
+/// A program that writes Compare t1, t0 ahead of a Count it reads, and then
+/// polls Cause in a loop that counts in t3.
+struct CompareWriter<'a> {
+    words: &'a [u32],
+    runner: Option<fn64_cpu_runtime::GeneratedBankFn>,
+    offset: i32,
+    budget: u32,
+    revision: fn64_runtime::TimingRevision,
+}
+
+impl CompareWriter<'_> {
+    const PC: u32 = 0x8000_2000;
+
+    fn boot(&self, words: &[u32], runner: Option<fn64_cpu_runtime::GeneratedBankFn>) -> Guest {
+        let code: Vec<_> = (Self::PC..).step_by(4).zip(words.iter().copied()).collect();
+        let bank = runner.map(|run| (INSTALL_BANK, GuestPc::new(Self::PC), words.to_vec(), run));
+        let offset = i64::from(self.offset) as u64;
+        let guest = Guest::boot_with_static(&code, Self::PC, offset, self.budget, bank);
+        super::super::execution::select_clock(self.revision);
+        guest
+    }
+
+    /// How far Compare is ahead of Count when the write takes effect. The same
+    /// program tells, with a Count read in place of one instruction: of the
+    /// MTC0 under the block clock, of the one behind it under the issue clock.
+    fn ahead(&self) -> i32 {
+        const MTC0_T1_COMPARE: u32 = 0x4089_5800;
+        const MFC0_T2_CAUSE: u32 = 0x400A_6800;
+        const MFC0_T4_COUNT: u32 = 0x400C_4800;
+        let probed = match self.revision {
+            fn64_runtime::TimingRevision::Block => MTC0_T1_COMPARE,
+            fn64_runtime::TimingRevision::Issue => MFC0_T2_CAUSE,
+        };
+        let mut twin = self.words.to_vec();
+        *twin.iter_mut().find(|word| **word == probed).unwrap() = MFC0_T4_COUNT;
+        let cpu = first_in_loop(&self.boot(&twin, None)).cpu;
+        (cpu.gprs[9] as u32).wrapping_sub(cpu.gprs[12] as u32) as i32
+    }
+
+    /// IP7 must be pending if and only if Compare was ahead of Count when the
+    /// guest wrote it, and Count has reached it since.
+    fn check(&self, name: &str) -> i32 {
+        let ahead = self.ahead();
+        let at = format!(
+            "{name}, native {}, {:?}, budget {}, {} ahead of the read, {ahead} of the write",
+            self.runner.is_some(),
+            self.revision,
+            self.budget,
+            self.offset
+        );
+        let guest = self.boot(self.words, self.runner);
+        let mut now = first_in_loop(&guest);
+        for _ in 0..40 {
+            let target = now.cpu.gprs[9] as u32;
+            let past = now.count.wrapping_sub(target) as i32;
+            let (compare, pending) = with_executor(|e| (e.cp0_compare(), e.cp0_timer_pending()));
+            assert_eq!(compare, target, "{at}");
+            assert_eq!(pending, ahead > 0 && past >= 0, "{at}, Count {past} past");
+            now = guest.step();
+        }
+        // A small budget ends a slice where native code has no entry.
+        if self.budget == 4096 {
+            let telemetry = copy_dynamic_mapped_execution_telemetry_v1();
+            assert_eq!(
+                telemetry.aggregates.is_empty(),
+                self.runner.is_some(),
+                "{at}"
+            );
+        }
+        ahead
+    }
+}
+
+/// The first checkpoint in a loop that counts in t3.
+fn first_in_loop(guest: &Guest) -> Checkpoint {
+    loop {
+        let now = guest.step();
+        if now.cpu.gprs[T3] != 0 {
+            return now;
+        }
+    }
+}
+
+#[test]
+fn compare_matches_only_behind_the_instruction_that_writes_it() {
+    use fn64_clock_fixtures as code;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    let programs: [(&str, &[u32], &[fn64_cpu_runtime::GeneratedBankFn]); 3] = [
+        (
+            "one block",
+            code::COMPARE,
+            &[code::compare, code::compare_fixed, code::compare_sparse],
+        ),
+        // Fixed turns leave a branch with this slot to the dynamic lane.
+        (
+            "slot",
+            code::COMPARE_IN_SLOT,
+            &[code::compare_in_slot, code::compare_in_slot_sparse],
+        ),
+        (
+            "second block",
+            code::COMPARE_SECOND_BLOCK,
+            &[
+                code::compare_second_block,
+                code::compare_second_block_fixed,
+                code::compare_second_block_sparse,
+            ],
+        ),
+    ];
+    for revision in [Block, Issue] {
+        let mut near = std::collections::BTreeSet::new();
+        for (name, words, runners) in programs {
+            for runner in std::iter::once(None).chain(runners.iter().copied().map(Some)) {
+                for offset in (-5..=8).chain([-1000, -20, 25, 60, 500, 3000]) {
+                    for budget in [2, 7, 44, 45, 64, 4096] {
+                        near.insert(
+                            CompareWriter {
+                                words,
+                                runner,
+                                offset,
+                                budget,
+                                revision,
+                            }
+                            .check(name),
+                        );
+                    }
+                }
+            }
+        }
+        assert!((-2..=2).all(|ahead| near.contains(&ahead)), "{near:?}");
+    }
+}
+
+/// The idle loop behind the write is batched up to the match, which has to be
+/// one behind the write.
+#[test]
+fn an_idle_batch_ends_at_the_compare_that_its_own_slice_wrote() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    let mut words = vec![0; 40];
+    words.extend([0x4009_4800, 0x0128_4821, 0x4089_5800, 0x400A_6800]);
+    words.extend([B_SELF, 0x256B_0001]); // b . / addiu t3,t3,1
+    for revision in [Block, Issue] {
+        for offset in (-5..=8).chain([25, 500, 100_000]) {
+            CompareWriter {
+                words: &words,
+                runner: None,
+                offset,
+                budget: 4096,
+                revision,
+            }
+            .check("idle");
+        }
     }
 }

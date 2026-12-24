@@ -612,7 +612,7 @@ pub struct RecompContext {
     /// boundary. Options retain same-value writes, which are observable for
     /// Compare because every write acknowledges IP7.
     cop0_count_write: Option<u32>,
-    cop0_compare_write: Option<u32>,
+    cop0_compare_write: Option<CompareWrite>,
     /// COP0 condition bit used by BC0*. On VR4300 this reflects Status.CH.
     /// CACHE tag operations are host-modeled, so callers that exercise BC0
     /// explicitly supply the observed condition through this field.
@@ -736,7 +736,7 @@ impl RecompContext {
             cop0_count: self.cop0_count,
             cop0_compare: self.cop0_compare,
             cop0_count_write: self.cop0_count_write,
-            cop0_compare_write: self.cop0_compare_write,
+            cop0_compare_write: self.cop0_compare_write.map(|write| write.value),
             cop0_cond: self.cop0_cond,
             cop0_status: self.cop0_status,
             cop0_cause: self.cop0_cause,
@@ -824,7 +824,8 @@ impl RecompContext {
         self.cop0_count = cop0_count;
         self.cop0_compare = cop0_compare;
         self.cop0_count_write = cop0_count_write;
-        self.cop0_compare_write = cop0_compare_write;
+        // A snapshot leaves out how far into its slice the write is.
+        self.cop0_compare_write = cop0_compare_write.map(|value| CompareWrite { value, cycles: 0 });
         self.cop0_cond = cop0_cond;
         self.cop0_status = cop0_status;
         self.cop0_cause = cop0_cause;
@@ -993,7 +994,7 @@ impl RecompContext {
     }
 
     /// Drain MTC0 Count/Compare writes for the live CPU clock authority.
-    pub fn take_cop0_timing_writes(&mut self) -> (Option<u32>, Option<u32>) {
+    pub fn take_cop0_timing_writes(&mut self) -> (Option<u32>, Option<CompareWrite>) {
         (self.cop0_count_write.take(), self.cop0_compare_write.take())
     }
 
@@ -1871,7 +1872,7 @@ mod fpu_ops;
 mod host;
 mod tlb;
 mod write_watch;
-pub use cop0::Cop0ReadSource;
+pub use cop0::{CompareWrite, Cop0ReadSource};
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
 use tlb::FetchAddress;

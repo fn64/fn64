@@ -461,6 +461,9 @@ pub struct Executor {
     // Survives consumption of the target while the ABI walks earlier deadlines
     // or waits for authoritative controller input.
     pending_cp0_write: Option<(crate::EmulatedInstant, Cp0TimingWrite)>,
+    /// Where in the open checkpoint the guest wrote Compare, until the clock is
+    /// there. Count reaching Compare before that is not a match.
+    cp0_compare_write_at: Option<crate::EmulatedInstant>,
     /// Wrapping offset applied to the half-rate master clock for libultra
     /// `OSTime`. This is the only state `osSetTime` changes.
     os_time_bias: u64,
@@ -631,7 +634,8 @@ impl Executor {
         &self,
     ) -> Result<(), ExecutorControlInvariantError> {
         self.validate_teardown_invariants()?;
-        if let Some((target, _)) = self.pending_cp0_write {
+        let held = self.pending_cp0_write.map(|(at, _)| at);
+        if let Some(target) = held.or(self.cp0_compare_write_at) {
             return Err(ExecutorControlInvariantError::UncommittedTimeTarget(target));
         }
         Ok(())
@@ -1227,6 +1231,7 @@ impl Executor {
         self.cp0_count = count;
         self.cp0_count_phase = 0;
         self.cp0_compare = compare;
+        self.cp0_compare_write_at = None;
         self.cp0_timer_pending = timer_pending;
     }
 
@@ -1237,7 +1242,18 @@ impl Executor {
     /// MTC0 Compare both replaces the threshold and acknowledges IP7.
     pub fn write_cp0_compare(&mut self, compare: u32) {
         self.cp0_compare = compare;
+        self.cp0_compare_write_at = None;
         self.cp0_timer_pending = false;
+    }
+
+    /// [`Self::write_cp0_compare`] `cycles` into the checkpoint that the
+    /// coroutine is about to yield. Count gets there only when the checkpoint
+    /// is charged, and passes the values in front of the write on its way. A
+    /// Compare among those has to wait for Count to wrap.
+    pub fn write_cp0_compare_within_checkpoint(&mut self, compare: u32, cycles: u32) {
+        self.write_cp0_compare(compare);
+        let at = self.sim_time.checked_add(Cycles::new(cycles.into()));
+        self.cp0_compare_write_at = Some(at.expect("a CP0 Compare write overflows virtual time"));
     }
 
     pub fn cp0_timer_pending(&self) -> bool {
@@ -2108,10 +2124,11 @@ impl Executor {
             .checked_add(elapsed)
             .expect("CP0 Count phase overflow");
         let increments = total_cycles / 2;
+        // From the state before this advance, the Count phase included.
+        let to_first_match = self.cp0_increments_to_compare_match();
         let prior_phase = self.cp0_count_phase;
         self.cp0_count_phase = (total_cycles & 1) as u8;
         if increments != 0 {
-            let to_first_match = self.cp0_increments_to_compare_match();
             if increments >= to_first_match {
                 self.cp0_timer_pending = true;
                 if crate::timing_census::armed() {
@@ -2127,6 +2144,7 @@ impl Executor {
             }
             self.cp0_count = self.cp0_count.wrapping_add(increments as u32);
         }
+        self.cp0_compare_write_at = self.cp0_compare_write_at.filter(|at| *at > now);
         // Advance through the last cycle with the old registers. An IP7 match
         // on that cycle survives a Count write and is cleared by a Compare write.
         if let Some((at, write)) = self.pending_cp0_write {
@@ -2145,12 +2163,23 @@ impl Executor {
     }
 
     /// Count increments until Count equals Compare; a full wrap when they
-    /// are already equal, since the match is an edge.
+    /// are already equal, since the match is an edge, and when Count gets there
+    /// before the instruction that wrote Compare.
     fn cp0_increments_to_compare_match(&self) -> u64 {
-        match self.cp0_compare.wrapping_sub(self.cp0_count) {
-            0 => 1u64 << 32,
+        const WRAP: u64 = 1 << 32;
+        let distance = match self.cp0_compare.wrapping_sub(self.cp0_count) {
+            0 => WRAP,
             distance => u64::from(distance),
+        };
+        match self.cp0_compare_write_at {
+            Some(at) if self.cp0_count_increments_by(at) >= distance => distance + WRAP,
+            _ => distance,
         }
+    }
+
+    fn cp0_count_increments_by(&self, at: crate::EmulatedInstant) -> u64 {
+        let cycles = at.get().saturating_sub(self.sim_time.get());
+        (u64::from(self.cp0_count_phase) + cycles) / 2
     }
 
     /// The earliest instant at which [`Self::advance_clock_to`] would latch
@@ -2811,7 +2840,9 @@ impl Executor {
         on_switch: impl FnOnce(LogicalThreadSwitch),
     ) -> bool {
         assert!(
-            self.pending_time_target.is_none() && self.pending_cp0_write.is_none(),
+            self.pending_time_target.is_none()
+                && self.pending_cp0_write.is_none()
+                && self.cp0_compare_write_at.is_none(),
             "a translated time target must be committed before another coroutine resumes"
         );
         assert!(
@@ -2933,6 +2964,7 @@ impl Executor {
                 self.pending_resume.clear();
                 self.pending_time_target = None;
                 self.pending_cp0_write = None;
+                self.cp0_compare_write_at = None;
                 self.host_kernel_work = None;
                 if self.running == Some(id) {
                     self.running = None;

@@ -29,6 +29,32 @@ fn slip() -> Vec<u32> {
     words
 }
 
+/// Write Compare t0 ahead of the Count just read, late in a slice, then poll
+/// Cause. The write is in the read's block, in the slot of the branch behind it,
+/// or in a second block together with the read.
+fn compare_writes() -> [(&'static str, Vec<u32>); 3] {
+    const MFC0_T1_COUNT: u32 = 0x4009_4800;
+    const ADDU_T1_T0: u32 = 0x0128_4821;
+    const MTC0_T1_COMPARE: u32 = 0x4089_5800;
+    const B_NEXT: u32 = 0x1000_0001;
+    const POLL: [u32; 4] = [0x400a_6800, 0x256b_0001, 0x1000_fffd, 0]; // mfc0 t2,Cause / addiu t3,1 / b
+    let after = |code: &[u32]| [&[0; 40][..], code, &POLL].concat();
+    [
+        (
+            "compare",
+            after(&[MFC0_T1_COUNT, ADDU_T1_T0, MTC0_T1_COMPARE]),
+        ),
+        (
+            "compare_in_slot",
+            after(&[MFC0_T1_COUNT, ADDU_T1_T0, B_NEXT, MTC0_T1_COMPARE]),
+        ),
+        (
+            "compare_second_block",
+            after(&[B_NEXT, 0, MFC0_T1_COUNT, ADDU_T1_T0, MTC0_T1_COMPARE]),
+        ),
+    ]
+}
+
 // Only the synthetic oracle dispatches between clocks at run time. Each arm
 // contains a real runner with a single clock baked into its turn macros.
 fn variants(out: &mut String, name: &str, emit: impl Fn(TurnClock) -> String) {
@@ -254,6 +280,10 @@ fn main() {
     jump[8] = 0x1000_0001;
     emit(&mut out, "misaligned", &jump);
     sparse(&mut out, "misaligned_sparse", &jump);
+    for (name, words) in compare_writes() {
+        emit(&mut out, name, &words);
+        sparse(&mut out, &format!("{name}_sparse"), &words);
+    }
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
         out,

@@ -1263,3 +1263,31 @@ that path.
   the coprocessor of the instruction behind the faulting one. ares also has 2 for
   a reserved COP2 instruction. fn64 gives zero for both.
 - **Capture.** Run the suite's exception tests on a console.
+
+## 31. Compare written behind Count, or equal to it
+
+- **Decision** (`write_cop0_64_interior` in
+  `crates/fn64-cpu-runtime/src/runtime/cop0.rs`,
+  `Executor::write_cp0_compare_within_checkpoint` in
+  `crates/fn64-runtime/src/executor/mod.rs`; the issue clock defers the write to
+  the end of its slice instead). Only a step of Count onto Compare
+  behind the MTC0 sets IP7. A Compare that Count has passed, or is at, waits
+  for Count to wrap.
+- **Sources.** The *VR4300 User's Manual* (6.3.4, p. 165) sets IP7 when Count
+  equals Compare and clears it on a Compare write. It does not say what a write
+  of the present Count does. MIT nemu64-test 3.0.0
+  ([compare.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/compare.rs),
+  "Compare (past)") expects no interrupt from a Compare in the past before the
+  overflow. ISC `ares` (`n64/cpu/cpu.cpp`, `stepCount`, read 2026-12-24) has no
+  match on a write of the present Count.
+- **Alternatives.** Match at once when Compare is between the Count at the start
+  of the slice and the Count at the write, as fn64 did. That is an artefact of
+  charging a slice after it has run.
+- **Affected ROMs.** Every ROM that sets Compare from a Count it read. The
+  timing changes only for a Compare that is already behind Count.
+- **Not modelled.** Under block timing a Count read leaves out the slice's
+  earlier turns, and the place of the write does too. A Compare between that
+  Count and the real one still matches at once. The boot capture tool still
+  matches at once for any Compare behind Count.
+- **Capture.** Write Compare from a Count read, with offsets from -4 to 4, and
+  poll Cause for a few hundred instructions.

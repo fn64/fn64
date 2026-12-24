@@ -21,6 +21,20 @@ const WATCH_HI_WRITABLE: u32 = 0xf;
 const XCONTEXT_PTE_BASE: u64 = !0x0000_0001_ffff_ffff;
 const PERR_WRITABLE: u32 = 0xff;
 
+const COMPARE: u8 = 11;
+
+/// A Compare write that the live CPU clock has not seen yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompareWrite {
+    pub value: u32,
+    /// CPU cycles of the open slice in front of the write, as an interior Count
+    /// read there has them: without those of the slice's earlier turns. Every
+    /// deadline ahead of the Count the guest sees so stays ahead of the write.
+    /// Zero from code that has no instruction clock. The issue clock ends the
+    /// slice at the write and does not need it.
+    pub cycles: u32,
+}
+
 /// Where the value of a COP0 register read comes from. The interpreter, the
 /// emitter and the trap classifier share it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +106,21 @@ impl RecompContext {
         self.write_cop0_64(reg, value as i32 as i64 as u64);
     }
 
+    /// [`Self::write_cop0_64`] by the instruction behind `retired_since_entry`
+    /// others of its turn. Compare matches only from there on.
+    #[inline]
+    pub fn write_cop0_64_interior(&mut self, reg: u8, value: u64, retired_since_entry: u32) {
+        self.write_cop0_64(reg, value);
+        if reg == COMPARE {
+            // The cycles that a Count read by this instruction would add.
+            let cycles = retired_since_entry.wrapping_add(super::host::mmio_stall_cycles());
+            self.cop0_compare_write = Some(CompareWrite {
+                value: value as u32,
+                cycles,
+            });
+        }
+    }
+
     /// Write COP0 register `reg`. MTC0 and DMTC0 both move the whole GPR.
     ///
     /// A Status write takes effect at the next block boundary. The device and
@@ -126,9 +155,12 @@ impl RecompContext {
                 }
             }
             10 => self.cop0_entry_hi = value & ENTRY_HI_WRITABLE,
-            11 => {
+            COMPARE => {
                 self.cop0_compare = word;
-                self.cop0_compare_write = Some(word);
+                self.cop0_compare_write = Some(CompareWrite {
+                    value: word,
+                    cycles: 0,
+                });
                 if crate::cpi::issue_timing() {
                     super::request_interrupt_window_boundary();
                 }

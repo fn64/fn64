@@ -99,7 +99,9 @@ fn context_from_evidence_for_test(
         cop0_count_phase: 0,
         cop0_compare: snapshot.cop0_compare,
         cop0_count_write: snapshot.cop0_count_write,
-        cop0_compare_write: snapshot.cop0_compare_write,
+        cop0_compare_write: snapshot
+            .cop0_compare_write
+            .map(|value| super::CompareWrite { value, cycles: 0 }),
         cop0_cond: snapshot.cop0_cond,
         cop0_status: snapshot.cop0_status,
         cop0_cause: snapshot.cop0_cause,
@@ -145,7 +147,10 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_count = 0x1111_1111;
     context.cop0_compare = 0x2222_2222;
     context.cop0_count_write = Some(0x3333_3333);
-    context.cop0_compare_write = Some(0x4444_4444);
+    context.cop0_compare_write = Some(super::CompareWrite {
+        value: 0x4444_4444,
+        cycles: 0,
+    });
     context.cop0_cond = true;
     context.cop0_status = 0x5555_5555;
     context.cop0_cause = 0x6666_6666;
@@ -419,8 +424,21 @@ fn cop0_timing_writes_retain_same_value_compare_acknowledgements() {
     ctx.write_cop0(11, 9);
 
     assert_eq!(ctx.cop0_cause & (1 << 15), 0);
-    assert_eq!(ctx.take_cop0_timing_writes(), (Some(7), Some(9)));
+    let compare = |value, cycles| Some(super::CompareWrite { value, cycles });
+    assert_eq!(ctx.take_cop0_timing_writes(), (Some(7), compare(9, 0)));
     assert_eq!(ctx.take_cop0_timing_writes(), (None, None));
+
+    // Only a Compare write carries its place in the slice, stalls included.
+    crate::take_mmio_stall_cycles();
+    crate::charge_mmio_stall_cycles(5);
+    ctx.write_cop0_64_interior(9, 7, 20);
+    ctx.write_cop0_64_interior(11, 0xffff_ffff_8000_0009, 21);
+    assert_eq!(ctx.read_cop0(11), 0x8000_0009);
+    assert_eq!(
+        ctx.take_cop0_timing_writes(),
+        (Some(7), compare(0x8000_0009, 26))
+    );
+    crate::take_mmio_stall_cycles();
 }
 
 #[test]

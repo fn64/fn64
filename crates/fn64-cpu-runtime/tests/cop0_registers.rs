@@ -441,12 +441,42 @@ fn cause_cases() -> Vec<Case> {
     cases
 }
 
+/// A Compare write is timed as a Count read is: by the instructions in front of
+/// it, where a slot counts from its branch.
+fn compare_cases() -> Vec<Case> {
+    const COMPARE: u32 = 11;
+    const COMPARE_VALUE: u64 = 0xffff_ffff_8765_4321;
+    let mut cases = Vec::new();
+    for (name, write) in MOVES {
+        for (before, in_slot) in [(1, false), (7, false), (7, true)] {
+            let mut words = vec![NOP; before];
+            if in_slot {
+                words.extend([JR_RA, write(A0, COMPARE)]);
+            } else {
+                words.extend([write(A0, COMPARE), JR_RA, NOP]);
+            }
+            cases.push(Case {
+                name: format!("{name} to Compare after {before}, slot {in_slot}"),
+                words,
+                status: 0,
+                args: [COMPARE_VALUE, 0, 0, 0],
+                want: format!(
+                    "{} with Compare 0x87654321 after {before}",
+                    returns(0x2222_2222_2222_2222, 0x3333_3333_3333_3333)
+                ),
+            });
+        }
+    }
+    cases
+}
+
 fn cases() -> Vec<Case> {
     let mut cases = register_cases();
     cases.extend(ll_addr_cases());
     cases.extend(tlb_cases());
     cases.extend(mode_cases());
     cases.extend(cause_cases());
+    cases.extend(compare_cases());
     cases
 }
 
