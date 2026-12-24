@@ -327,7 +327,7 @@ decision reference in `COS_DECISION`. The command prints the private path.
 ```sh
 base=$(git rev-parse refs/remotes/origin/main)
 head=$(git rev-parse HEAD)
-git show "$base:scripts/runtime_main.py" |
+git show "${base}:scripts/runtime_main.py" |
   python3 -I -S - "$base" "$head" --request "$COS_DECISION"
 ```
 
@@ -355,10 +355,14 @@ active path, retain the spent record and obtain a fresh decision.
 
 ### First adoption only
 
-Keep enforcement off for the first landing. The launcher always fetches
-its runner from origin/main. Before landing, use a private origin whose
-main is the reviewed, rebased tip. Reserve Studio replay windows for the
-two benchmarks. Start from the clean reviewed branch.
+The first landing of #1079 left enforcement off. Use normal `scripts/land.sh`
+once main contains `scripts/runtime_main.py`. The transition script below
+is only for a main that lacks the verifier.
+
+Complete both replay benchmarks and the independent build comparison
+before enabling enforcement. Reserve Studio replay windows. The launcher
+always fetches its runner from origin/main. To benchmark a reviewed tip
+before it lands, use a private origin from the clean reviewed branch.
 
 ```sh
 set -eu
@@ -385,10 +389,11 @@ verify complete panels and both specified crash witnesses, including
 and no inconclusive results on the same-commit run. Both arms of that
 run share one binary. Verify two independent builds separately.
 
-Rehearse the transition with a real full gate against a separate isolated
-origin starting at old main. After independent review and authorization,
+For #1079, CoS accepted the reviewer's isolated rehearsal with a stub
+launcher and waived a separate full-gate rehearsal. The live landing
+still required the full gate. After independent review and authorization,
 reserve the train for this lane alone. Old main has no verifier. Its train
-will check no runtime receipts or approvals for any lane in that batch.
+checks no runtime receipts or approvals for any lane in that batch.
 If the branch is rebased after review, the reviewer of the rebased tip
 compares the two series with
 `git range-diff "$old_base..$reviewed_tip" "$new_base..$rebased_tip"`.
@@ -396,8 +401,11 @@ Once the reviewer confirms the changes match, set `REVIEWED_SHA` to the
 new full commit ID. Otherwise keep the landing on hold. With no rebase,
 use the full commit ID from the final review.
 
-From the clean reviewed branch, run old main's launcher with its re-exec
-disabled for this transition only. The following commands can push main.
+**Save this block as a bash script** outside the tracked files. From the
+clean reviewed branch, export `REVIEWED_SHA` and run the script with
+`bash`. Pasting the block into an interactive shell can close the shell
+on refusal. The script disables the old launcher's re-exec for this
+transition only and can push main.
 
 ```sh
 set -eu
@@ -408,9 +416,20 @@ if [ "$tip" != "${REVIEWED_SHA:-}" ]; then
   echo "First landing refused because REVIEWED_SHA is unset or differs from HEAD ($tip)." >&2
   exit 1
 fi
-git merge-base --is-ancestor "$base" "$tip"
-test -z "$(git status --porcelain)"
-test -z "$(git ls-tree "$base" -- scripts/runtime_main.py)"
+if ! git merge-base --is-ancestor "$base" "$tip"; then
+  echo "First landing refused because the reviewed tip is behind fetched main ($base)." >&2
+  exit 1
+fi
+changes=$(git status --porcelain)
+if [ -n "$changes" ]; then
+  echo "First landing refused because the worktree has uncommitted files." >&2
+  exit 1
+fi
+verifier=$(git ls-tree "$base" -- scripts/runtime_main.py)
+if [ -n "$verifier" ]; then
+  echo "First landing refused because main already has the verifier. Use scripts/land.sh." >&2
+  exit 1
+fi
 launcher=$(mktemp)
 trap 'rm -f "$launcher"' EXIT
 git show "${base}:scripts/land.sh" > "$launcher"
@@ -419,17 +438,83 @@ git fetch -q origin +refs/heads/main:refs/remotes/origin/main
 test "$(git rev-parse refs/remotes/origin/main)" = "$tip"
 ```
 
-If main moves while the launcher waits, the train can rebase and land the
-change under a different SHA. The final comparison then exits 1. Fetch
-and inspect main before retrying to see whether the change already landed.
+#### If the first landing stops partway
 
-Resume normal `scripts/land.sh` immediately after adoption. Never use
-the transition procedure to bypass a screen once main has the verifier.
+The train can land under a different SHA if main moves while it waits.
+The final comparison then exits 1. A stop just after the push can also
+leave a successful landing. Fetch again before attempting a retry.
+
+```sh
+git fetch -q origin +refs/heads/main:refs/remotes/origin/main &&
+  git rev-parse refs/remotes/origin/main &&
+  git ls-tree refs/remotes/origin/main -- scripts/runtime_main.py
+```
+
+After a successful fetch and inspection, compare the printed main SHA
+with main immediately before the attempt.
+
+* **Verifier present.** It landed. Do not rerun the script. Compare
+  main's commits with the reviewed series and resume normal `scripts/land.sh`.
+* **Verifier absent, main unchanged.** Diagnose the first failure. If
+  the reviewed change needs a fix, get the new tip reviewed. Once the
+  cause is resolved, retry the script with the reviewed tip.
+* **Verifier absent, main moved.** Stop and rebase. Have the reviewer
+  confirm the range-diff, update `REVIEWED_SHA` and reserve the train
+  again before retrying.
+
+#### Enabling enforcement
+
 Before enabling enforcement, confirm the frozen queue is ready, the
-two real builds match and the replay budget fits six hours per day.
+two benchmarks meet the criteria above, the two real builds match
+and the replay budget fits six hours per day.
 Have CoS provision the signer and trust file. Verify the operator owns
 `runtime-screen` with mode 700. Land the switch edit with the exact
 signed approval above. The new rule applies to the next train.
+
+#### Emergency rollback of #1079
+
+If adoption breaks landing, reverting the switch and verifier through
+`scripts/land.sh` still needs a CoS signature even with enforcement off.
+The automatic revert by main-watch uses the same path. If that path is
+unavailable, **only CoS can authorize the direct push below**. The
+original landing authorization does not cover rollback.
+
+Get separate CoS authorization before starting. Use a clean worktree.
+These boundaries cover the 22 commits that landed alone. Check main's
+log first. If the IDs differ, identify the actual
+boundaries. If other lanes are interleaved, revert only the 22 adoption
+commits, newest first. Keep separate revert commits so the stale-copy
+check can recognize them.
+
+```sh
+set -eu
+OLD=155d6d8830befa1b8ebc7b01eef8a3f83a2826d0  # main commit before adoption
+NEW=4cc33a10545a2ffeac85abc685d5d7c16dc494e5  # last commit in the adoption train
+git fetch -q origin +refs/heads/main:refs/remotes/origin/main
+git merge-base --is-ancestor "$NEW" refs/remotes/origin/main
+git switch -c way-back-1079 refs/remotes/origin/main
+git revert --no-edit "${OLD}..${NEW}"
+git diff --stat "$OLD" HEAD
+```
+
+Stop on a conflict. Check that the diff from `OLD` contains only later
+landings. Run the full gate and push under the ship lock from that same
+clean branch. Run each block as a bash script.
+
+```sh
+set -eu
+test "$(git branch --show-current)" = way-back-1079
+scripts/local-gate.sh --full
+node /Volumes/External/Code/pm/scripts/ship-lock.mjs exec --repo /Volumes/External/Code/fn64 \
+  --holder way-back-1079 --wait-sec 3600 --ttl-sec 1800 -- \
+  git push origin HEAD:refs/heads/main
+```
+
+If main advances and rejects the push, fetch again and repeat on a fresh
+branch, updating the branch name in both blocks. Never force the push.
+After rollback, lanes carrying the new launcher must sync with main
+before landing because main lacks `scripts/runtime_main.py`. To restore
+#1079 later, revert the reverts. Git already has the original commits.
 
 ## Patch receipts: a rebase keeps its full gate
 
