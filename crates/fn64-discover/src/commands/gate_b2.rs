@@ -873,7 +873,7 @@ fn run_nwxe_function_gate() -> Result<(), String> {
 /// excluded here; [`derive_leaf_interior_pc`] treats them as window
 /// terminators, and the emitted runner exits typed at every one of them.
 fn is_register_only_word(word: u32) -> bool {
-    if matches!(decode(word), Instruction::Unknown { .. }) {
+    if decode(word).is_unassigned_encoding() {
         return false;
     }
     let op = word >> 26;

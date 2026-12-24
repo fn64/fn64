@@ -923,7 +923,7 @@ impl CodeCatalog {
         let resolved = self.resolve(key)?;
         let instruction = crate::decode(resolved.word);
         Ok(
-            if matches!(instruction, crate::decoder::Instruction::Unknown { .. }) {
+            if instruction.is_unassigned_encoding() {
                 BankWordKind::Unknown
             } else if instruction.has_delay_slot() {
                 BankWordKind::ControlTransfer

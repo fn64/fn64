@@ -1094,3 +1094,22 @@ that path.
   before a START, after it and after CLR_FREEZE. Then latch the rest under
   FREEZE and change XBUS in the write that clears it, with a different fill
   color at the same offset in RDRAM and DMEM. Repeat with a whole latched list.
+
+## 25. Reserved COP0 function codes
+
+- **Decision.** A COP0 word with the CO bit set and a function code other than
+  TLBR, TLBWI, TLBWR, TLBP and ERET needs COP0 access and then does nothing.
+  Code 0x10, the R3000's `RFE`, raises Reserved Instruction. The decoder
+  (`crates/fn64-cpu-runtime/src/decoder/dispatch.rs`) ignores bits 6 to 24, as
+  it does for the five real functions.
+- **Sources.** MIT nemu64-test 3.0.0
+  ([reserved.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/exception_instructions/reserved.rs))
+  expects this for all 59 codes and calls it VR4300 behaviour. ISC `ares`
+  (`n64/cpu/decoder.cpp`, read 2026-12-24) does the same. The *VR4300 User's
+  Manual* does not say what a reserved code does. It leaves the encodings
+  undefined.
+- **Alternatives.** Raise Reserved Instruction for every code, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. nemu64-test uses
+  codes 0x20 and 0x2C at start-up to look for an emulator.
+- **Capture.** Run that test on a console. Nothing here has measured bits 6 to
+  24, which the test always leaves zero.

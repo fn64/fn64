@@ -1417,6 +1417,7 @@ pub(super) fn emit_straight(
         },
         Tlbp => line(out, "ctx.tlbp_probe();".to_string()),
         Tlbr => line(out, "ctx.tlbr_read();".to_string()),
+        ReservedCop0 { word } => line(out, format!("// reserved COP0 function {word:#010X}: no-op")),
 
         // --- Cache / sync: no-ops on a coherent host rdram ---
         Cache { op, .. } => {

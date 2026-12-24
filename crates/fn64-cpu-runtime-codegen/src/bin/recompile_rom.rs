@@ -431,7 +431,7 @@ fn run(cfg: &RecompConfig, rom: &[u8], force_recompile: &HashSet<String>) -> Rep
                 let mut decoded = words.iter().map(|&word| decode(word));
                 decoded
                     .all(|instr| {
-                        !matches!(instr, Instruction::Unknown { .. })
+                        !instr.is_unassigned_encoding()
                             && (forced && matches!(instr, Instruction::Break { .. })
                                 || trap_kind(&instr).is_none())
                     })
@@ -482,12 +482,10 @@ fn run(cfg: &RecompConfig, rom: &[u8], force_recompile: &HashSet<String>) -> Rep
 
             // Classify from decoded instructions.
             let instrs: Vec<Instruction> = words.iter().map(|&w| decode(w)).collect();
-            let unknown_words: Vec<u32> = instrs
+            let unknown_words: Vec<u32> = words
                 .iter()
-                .filter_map(|instr| match instr {
-                    Instruction::Unknown { word } => Some(*word),
-                    _ => None,
-                })
+                .copied()
+                .filter(|&word| decode(word).is_unassigned_encoding())
                 .collect();
             // Profile-vetted force-recompile entries are compiler-generated
             // divide guards: retain their BREAK as a loud path-local panic,
@@ -688,7 +686,7 @@ fn render_generated_lib(symbols: &SymbolTable, sections: &[Section]) -> String {
 fn compiler_div_guards_only(instrs: &[Instruction]) -> bool {
     let mut saw_break = false;
     for (i, instr) in instrs.iter().enumerate() {
-        if matches!(instr, Instruction::Unknown { .. }) {
+        if instr.is_unassigned_encoding() {
             return false;
         }
         let Some(kind) = trap_kind(instr) else {

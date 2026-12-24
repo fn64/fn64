@@ -1058,6 +1058,11 @@ pub enum Instruction {
     Tlbp,
     /// Read indexed TLB entry. `TLBR` — privileged MMU op.
     Tlbr,
+    /// A CO=1 function code the VR4300 does not assign. It needs COP0 access
+    /// and then does nothing (docs/HARDWARE-AMBIGUITY.md, entry 25).
+    ReservedCop0 {
+        word: u32,
+    },
 
     // --- Cache / synchronization ---
     /// Cache operation. `CACHE op, off(base)`. On a recompiled title the host
@@ -1231,6 +1236,17 @@ impl Instruction {
                 | Tlbwr
                 | Tlbp
                 | Tlbr
+                | ReservedCop0 { .. }
+        )
+    }
+
+    /// Whether this word is an encoding no toolchain emits. The CPU executes
+    /// `ReservedCop0` as a no-op, but its words are also the floats 32.0 to
+    /// 256.0, so code discovery must keep reading both kinds as data.
+    pub const fn is_unassigned_encoding(&self) -> bool {
+        matches!(
+            self,
+            Instruction::Unknown { .. } | Instruction::ReservedCop0 { .. }
         )
     }
 

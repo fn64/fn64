@@ -1058,6 +1058,17 @@ fn programs() -> Vec<Program> {
             init_mem: &[],
         },
         Program {
+            name: "p_cop0_reserved_function",
+            bank: 0x58,
+            vram: BASE,
+            words: &[0x4200_0020, 0x2402_0007, 0x03E0_0008, 0], // reserved; addiu $v0,7; jr
+            entry: BASE,
+            budget: 4,
+            init_regs: &[],
+            rdram_len: 0,
+            init_mem: &[],
+        },
+        Program {
             name: "p_cop0_user_eret",
             bank: 0x37,
             vram: BASE,

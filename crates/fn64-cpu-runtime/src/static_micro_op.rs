@@ -22,6 +22,7 @@ pub const STATIC_MICRO_OP_SPAN_HEADER_V1_BYTES: usize = 8 + 4 + 4;
 pub const STATIC_MICRO_OP_SPAN_HEADER_V2_BYTES: usize = 8 + 4 + 4 + 1;
 
 pub const STATIC_MICRO_OP_OPCODE_RESERVED_INSTRUCTION_V1: u16 = 205;
+const STATIC_MICRO_OP_OPCODE_RESERVED_COP0_V1: u16 = 206;
 
 const FLAG_DELAY_SLOT: u8 = 1 << 0;
 const FLAG_BRANCH_LIKELY: u8 = 1 << 1;
@@ -438,6 +439,7 @@ fn opcode_v1(instruction: Instruction) -> u16 {
         Instruction::Syscall { .. } => 203,
         Instruction::Break { .. } => 204,
         Instruction::Unknown { .. } => STATIC_MICRO_OP_OPCODE_RESERVED_INSTRUCTION_V1,
+        Instruction::ReservedCop0 { .. } => STATIC_MICRO_OP_OPCODE_RESERVED_COP0_V1,
     }
 }
 

@@ -123,7 +123,7 @@ pub fn classify_control(word: u32) -> ControlOp {
         },
         Syscall { .. } | Break { .. } => ControlOp::Trap,
         Eret => ControlOp::Eret,
-        Unknown { word } => ControlOp::Invalid { word },
+        Unknown { word } | ReservedCop0 { word } => ControlOp::Invalid { word },
         _ => ControlOp::Plain,
     }
 }
@@ -1194,6 +1194,19 @@ mod tests {
 
     fn jal(target: u32) -> u32 {
         0x0c00_0000 | (target >> 2 & 0x03ff_ffff)
+    }
+
+    #[test]
+    fn a_float_that_the_cpu_would_skip_is_still_data() {
+        let hundred = 100.0f32.to_bits();
+        assert_eq!(
+            fn64_cpu_runtime::decode(hundred),
+            fn64_cpu_runtime::Instruction::ReservedCop0 { word: hundred }
+        );
+        assert_eq!(
+            classify_control(hundred),
+            ControlOp::Invalid { word: hundred }
+        );
     }
 
     #[test]

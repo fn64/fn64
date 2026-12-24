@@ -2243,6 +2243,7 @@ fn exec_straight(
         Tlbwr => ctx.tlbwr_record(),
         Tlbr => ctx.tlbr_read(),
         Tlbp => ctx.tlbp_probe(),
+        ReservedCop0 { .. } => {}
 
         // --- Cache / sync: no-ops on a coherent host rdram (as the AOT lane) ---
         Cache { op, base, off } => {

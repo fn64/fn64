@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use fn64_cpu_runtime::{decode, Instruction};
+use fn64_cpu_runtime::decode;
 
 /// Pinned ceiling on the aggregate `Unknown` rate. Measured 0.0012% across the
 /// full 287-ROM corpus; 0.01% leaves ~8x headroom for corpus composition while
@@ -152,7 +152,7 @@ fn sweep(words: &[u32], histogram: &mut BTreeMap<u32, usize>) -> (usize, usize) 
         let body_end = (index + offset + 2).min(words.len());
         for &word in &words[index..body_end] {
             decoded += 1;
-            if matches!(decode(word), Instruction::Unknown { .. }) {
+            if decode(word).is_unassigned_encoding() {
                 unknown += 1;
                 *histogram.entry(word >> 26).or_default() += 1;
             }

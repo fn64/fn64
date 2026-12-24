@@ -171,7 +171,11 @@ write and honors an encoded `rd=0`.
 ## COP0
 
 MFC0, DMFC0, MTC0, DMTC0, BC0F/T/FL/TL, TLBR, TLBWI, TLBWR, TLBP, and ERET
-all decode. Index (0), Random (1), EntryLo0/1 (2/3), Context (4), PageMask (5), Wired (6),
+all decode. The other CO=1 function codes decode as `ReservedCop0`: they need
+COP0 access and then do nothing, except code 0x10, which raises Reserved
+Instruction (`docs/HARDWARE-AMBIGUITY.md`, entry 25). Code discovery and the
+whole-ROM recompiler still count both kinds as undecodable, because compilers
+never emit them and their words are also the floats 32.0 to 256.0. Index (0), Random (1), EntryLo0/1 (2/3), Context (4), PageMask (5), Wired (6),
 BadVAddr (8), Count (9), EntryHi (10), Compare (11), Status (12), Cause (13), EPC (14),
 WatchLo/Hi (18/19), XContext (20), and ErrorEPC (30) have typed 32-bit reads; writable
 registers other than BadVAddr/Random have modeled typed writes. Cause accepts

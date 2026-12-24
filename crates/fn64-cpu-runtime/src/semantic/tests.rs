@@ -111,6 +111,37 @@
     }
 
     #[test]
+    fn reserved_cop0_functions_execute_as_no_ops() {
+        for function in (0..64u32).filter(|f| !matches!(f, 1 | 2 | 6 | 8 | 0x10 | 0x18)) {
+            let [reserved, nop] = [0x4200_0000 | function, 0].map(|word| {
+                let catalog = catalog_of(&[word, 0x03E0_0008, 0]);
+                let mut ctx = RecompContext::new();
+                ctx.set_r(31, u64::from(VA) + 0x100);
+                let run = run(&catalog, VA, 3, &mut ctx).unwrap();
+                (run, ctx.evidence_snapshot_v1())
+            });
+            assert_eq!(reserved, nop, "{function:#04x}");
+            assert_eq!(reserved.0.instructions, 3, "{function:#04x}");
+        }
+    }
+
+    #[test]
+    fn the_old_rfe_slot_raises_reserved_instruction() {
+        let catalog = catalog_of(&[0x4200_0010, 0]);
+        let run = run(&catalog, VA, 8, &mut RecompContext::new()).unwrap();
+        assert!(matches!(
+            run.exit,
+            BlockExit::Fault(CpuFault {
+                kind: CpuFaultKind::Exception {
+                    exception: CpuException::ReservedInstruction,
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn reserved_encoding_raises_precise_ri_exception() {
         let reserved = 0x4c00_0000; // reserved primary opcode 0x13
         let catalog = catalog_of(&[reserved, 0x0000_0000]);

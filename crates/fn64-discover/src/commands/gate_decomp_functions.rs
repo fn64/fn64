@@ -968,10 +968,7 @@ pub fn run(_args: Vec<std::ffi::OsString>) -> Result<(), crate::CommandError> {
                 || is_ascii
                 || (0x10..=0x13).contains(&opcode)
                 || opcode == 0x08
-                || matches!(
-                    fn64_cpu_runtime::decode(first),
-                    fn64_cpu_runtime::Instruction::Unknown { .. }
-                )
+                || fn64_cpu_runtime::decode(first).is_unassigned_encoding()
             {
                 continue;
             }

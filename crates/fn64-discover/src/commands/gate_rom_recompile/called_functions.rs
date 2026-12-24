@@ -130,7 +130,7 @@ fn is_direct_call(instr: &Instruction) -> bool {
 fn function_at(instrs: &[Instruction], kinds: &[Word], entry: usize) -> Option<Range<usize>> {
     let instr_at = |at: usize| {
         let instr = instrs.get(at)?;
-        let usable = kinds[at] != Word::Closed && !matches!(instr, Instruction::Unknown { .. });
+        let usable = kinds[at] != Word::Closed && !instr.is_unassigned_encoding();
         usable.then_some(instr)
     };
     let mut reached = entry;

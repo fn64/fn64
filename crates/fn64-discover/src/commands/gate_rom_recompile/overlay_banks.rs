@@ -11,7 +11,7 @@
 
 use super::called_functions::{CallTally, CalledFunctions, follow_calls};
 use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
-use fn64_cpu_runtime::{BankId, Instruction, MAX_DYNAMIC_BLOCK_INSTRUCTIONS};
+use fn64_cpu_runtime::{BankId, MAX_DYNAMIC_BLOCK_INSTRUCTIONS};
 use fn64_cpu_runtime_codegen::{TurnBank, TurnBlock};
 use fn64_discover::NormalizedRom;
 use fn64_discover::block_pack::{MaterializedPackedBank, MaterializedPackedBlock};
@@ -503,7 +503,7 @@ fn page_runs(
 fn undecodable(words: &[u32]) -> usize {
     words
         .iter()
-        .filter(|&&word| matches!(fn64_cpu_runtime::decode(word), Instruction::Unknown { .. }))
+        .filter(|&&word| fn64_cpu_runtime::decode(word).is_unassigned_encoding())
         .count()
 }
 

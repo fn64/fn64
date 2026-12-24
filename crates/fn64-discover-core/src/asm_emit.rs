@@ -636,7 +636,7 @@ fn emit_instruction(
         // decoder retains for these encodings. Numeric emission preserves
         // all source bits without pretending the operand was representable.
         Syscall { .. } | Break { .. } => emit_raw(out, word),
-        Unknown { .. } => emit_raw(out, word),
+        Unknown { .. } | ReservedCop0 { .. } => emit_raw(out, word),
     }
 }
 

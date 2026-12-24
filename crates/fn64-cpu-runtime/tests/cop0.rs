@@ -262,6 +262,28 @@ fn decode_cop0_privileged() {
 }
 
 #[test]
+fn reserved_cop0_functions_decode_as_no_ops_except_the_old_rfe_slot() {
+    for function in 0..64u32 {
+        let word = 0x4200_0000 | function;
+        let reserved = !matches!(function, 0x01 | 0x02 | 0x06 | 0x08 | 0x10 | 0x18);
+        assert_eq!(
+            decode(word) == Instruction::ReservedCop0 { word },
+            reserved,
+            "{word:#010x}"
+        );
+        assert_eq!(
+            decode(word).is_unassigned_encoding(),
+            reserved || function == 0x10,
+            "{word:#010x}"
+        );
+    }
+    assert_eq!(
+        decode(0x4200_0010),
+        Instruction::Unknown { word: 0x4200_0010 }
+    );
+}
+
+#[test]
 fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
     let cop0_words = [
         0x4002_4800, // MFC0
@@ -277,6 +299,7 @@ fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
         0x4200_0006, // TLBWR
         0x4200_0008, // TLBP
         0x4200_0018, // ERET
+        0x4200_0020, // reserved CO=1 function
     ];
     for word in cop0_words {
         let instruction = decode(word);

@@ -22,7 +22,7 @@ use crate::resolve::build_cfg_value_set_closed;
 use crate::snapshot::derive_boot_authority_roots;
 use crate::NormalizedRom;
 use rsp_task_model::{RspModelFault, SpDmaDirection, SpRegisterFile, SpScratchpad};
-use fn64_cpu_runtime::decoder::{decode, Instruction};
+use fn64_cpu_runtime::decoder::decode;
 use fn64_cpu_runtime::{
     notify_pi_dma_write, notify_sp_dma_write, set_mmio_hooks, set_write_observer, AlignedDirectWordAddress,
     BankId as RuntimeBankId, BlockExit, CartridgeReadOutcome, CartridgeStoreOutcome,
@@ -2512,7 +2512,7 @@ fn promoted_target_has_nonzero_valid_code(
             break;
         };
         let inst = decode(word);
-        if matches!(inst, Instruction::Unknown { .. }) {
+        if inst.is_unassigned_encoding() {
             return false;
         }
         if word != 0 {
@@ -2541,7 +2541,7 @@ fn promoted_target_has_nonzero_valid_code(
                     return false;
                 };
                 let delay_inst = decode(delay_word);
-                if matches!(delay_inst, Instruction::Unknown { .. })
+                if delay_inst.is_unassigned_encoding()
                     || delay_inst.is_prohibited_in_delay_slot()
                 {
                     return false;

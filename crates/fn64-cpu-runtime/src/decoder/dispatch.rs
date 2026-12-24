@@ -406,7 +406,9 @@ pub fn decode(w: u32) -> Instruction {
                     0x06 => Tlbwr,
                     0x08 => Tlbp,
                     0x18 => Eret,
-                    _ => Unknown { word: w },
+                    // The R3000's RFE, which the VR4300 dropped.
+                    0x10 => Unknown { word: w },
+                    _ => ReservedCop0 { word: w },
                 }
             } else {
                 match fmt {

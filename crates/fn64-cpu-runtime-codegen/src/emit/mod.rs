@@ -219,7 +219,7 @@ pub fn classify_bank_words(words: &[u32]) -> Vec<BankWordKind> {
         .copied()
         .map(decode)
         .map(|instruction| {
-            if matches!(instruction, Instruction::Unknown { .. }) {
+            if instruction.is_unassigned_encoding() {
                 BankWordKind::Unknown
             } else if instruction.has_delay_slot() {
                 BankWordKind::ControlTransfer
