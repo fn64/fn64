@@ -7,6 +7,8 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -412,6 +414,67 @@ class RunSlotPrefix(unittest.TestCase):
             got = stage_d.capture(args, stage_d.Gate(1, 1e9), Path(tmp) / "rom.z64", out_dir, 1.0, None, False)
             self.assertIsNone(got)
             self.assertFalse((out_dir / "run.json").exists())
+
+
+@unittest.skipUnless(os.name == "posix", "process groups")
+class StopCapture(unittest.TestCase):
+    def start(self, code):
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_a_capture_that_ended_before_the_signal(self):
+        # The end of the process, not the end of the wait for it, is the moment
+        # in which macOS refuses a signal to the group.
+        for drain in (False, True):
+            with self.subTest(drain=drain):
+                proc = self.start("raise SystemExit(3)")
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                self.assertIsNone(proc.returncode)
+                stage_d.stop_capture(proc, drain_group=drain)
+                self.assertEqual(proc.returncode, 3)
+
+    def test_a_capture_that_is_still_ending(self):
+        proc = self.start("import time; time.sleep(.3); raise SystemExit(3)")
+        with mock.patch.object(os, "killpg", side_effect=PermissionError):
+            stage_d.stop_capture(proc, drain_group=True)
+        self.assertEqual(proc.returncode, 3)
+
+    def test_a_child_that_ended_during_the_drain(self):
+        proc = self.start("raise SystemExit(0)")
+        sent = []
+
+        def killpg(pid, sig):
+            sent.append(sig)
+            if sig == 0:
+                raise PermissionError
+        with mock.patch.object(os, "killpg", killpg):
+            stage_d.stop_capture(proc, drain_group=True)
+        self.assertEqual(sent, [signal.SIGTERM, 0])
+
+    def test_a_refused_signal_to_a_running_capture_is_reported(self):
+        proc = self.start("import time; time.sleep(60)")
+        with mock.patch.object(os, "killpg", side_effect=PermissionError) as killpg, \
+                mock.patch.object(stage_d, "ENDING_SECS", .1), self.assertRaises(PermissionError):
+            stage_d.stop_capture(proc, drain_group=True)
+        self.assertIsNone(proc.poll())
+        # The wait for its end is spent once.
+        killpg.assert_called_once_with(proc.pid, signal.SIGTERM)
+
+    def test_a_capture_that_hangs_is_killed_after_the_grace(self):
+        proc = self.start("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); "
+                          "time.sleep(60)")
+        self.assertEqual(proc.stdout.readline(), b"up\n")
+        with mock.patch.object(stage_d, "STOP_GRACE_SECS", .2):
+            stage_d.stop_capture(proc, drain_group=True)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+    def test_a_running_capture_is_stopped(self):
+        proc = self.start("import time; time.sleep(60)")
+        stage_d.stop_capture(proc, drain_group=True)
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
 
 
 class SaveManifest(unittest.TestCase):

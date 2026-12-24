@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 from collections.abc import Callable
+import contextlib
 import hashlib
 import json
 import math
@@ -55,6 +56,7 @@ RUN_SLOT_WAIT_SECS = 7200
 CAP_SECS = 900
 CAP_SECS_PER_GAME_SECOND = 5
 STOP_GRACE_SECS = 10
+ENDING_SECS = 1
 # build-slot.mjs exits 75 when it gave up waiting (load admission or a slot)
 # without starting the capture.
 RUN_SLOT_BUSY_EXIT = 75
@@ -687,6 +689,16 @@ def stop_capture(proc: subprocess.Popen, *, drain_group: bool = False) -> None:
                 os.killpg(proc.pid, 0)
                 time.sleep(.05)
         except ProcessLookupError:
+            break
+        except PermissionError:
+            # macOS answers EPERM, not ESRCH, for a group whose last process is
+            # ending or has ended and is still to be waited for: the capture
+            # ended between the caller's last look and this signal, or a child
+            # did during the drain. A capture that goes on was really refused.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=ENDING_SECS)
+            if proc.returncode is None:
+                raise
             break
         except subprocess.TimeoutExpired:
             continue
