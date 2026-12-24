@@ -22,6 +22,7 @@ import collections
 from collections.abc import Callable
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -50,6 +51,9 @@ STAGE_C_OUTCOMES = {"live_vi_gfx", "live_vi_gfx_audio"}
 # Every capture holds one Studio `run` slot (FIFO, shared cap, load-gated) for
 # its whole life; the local Gate below only bounds this driver's own fan-out.
 RUN_SLOT_WAIT_SECS = 7200
+# Emulation-thread CPU seconds a capture gets when `--cap-secs` is not given.
+CAP_SECS = 900
+CAP_SECS_PER_GAME_SECOND = 5
 STOP_GRACE_SECS = 10
 # build-slot.mjs exits 75 when it gave up waiting (load admission or a slot)
 # without starting the capture.
@@ -496,6 +500,11 @@ class Gate:
         self.sem.release()
 
 
+def default_cap_secs(seconds: float) -> int:
+    """The three-minute run's allowance, kept in proportion for a longer one."""
+    return max(CAP_SECS, math.ceil(CAP_SECS_PER_GAME_SECOND * seconds))
+
+
 def capture_wall_secs(cap_secs: int) -> int:
     return 4 * cap_secs
 
@@ -663,6 +672,8 @@ def capture_role(args, gate: Gate, rom: Path, root: Path, role: str, seconds: fl
                  mute_from_s: float | None) -> dict | None:
     # D1 needs only the control's first divergence, so it stops there.
     stop_from = root / "driven" / "run.json" if role == "control" else None
+    if args.cap_secs is None:
+        args = argparse.Namespace(**vars(args) | {"cap_secs": default_cap_secs(seconds)})
     return capture(args, gate, rom, root / role, seconds, mute_from_s, role == "driven", stop_from)
 
 
@@ -976,7 +987,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--max-parallel", type=int, default=6)
     r.add_argument("--load-ceiling", type=float, default=20.0)
     r.add_argument("--nice", type=int, default=10)
-    r.add_argument("--cap-secs", type=int, default=900, help="emulation-thread CPU seconds per run")
+    r.add_argument("--cap-secs", type=int, help="emulation-thread CPU seconds per run (default "
+                   f"{CAP_SECS}, or {CAP_SECS_PER_GAME_SECOND} per game second for a longer script)")
     r.add_argument("--ffmpeg", default=os.environ.get("FN64_STAGE_D_FFMPEG") or shutil.which("ffmpeg"))
     r.add_argument("--no-diag-census", dest="diag_census", action="store_false",
                    help="skip the per-second timing census on driven runs (docs/TIMING-FIDELITY.md)")

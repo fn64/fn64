@@ -224,7 +224,9 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
     }}}
 
 `fields` is the row count. The driven run is as long as the script, which must be
-a whole number of 60-field seconds, at least `driven_s` (180) of them.
+a whole number of 60-field seconds, at least `driven_s` (180) of them. Without
+`--cap-secs`, a longer script's driven run gets 5 s of emulation-thread CPU per
+game second, the same allowance as 900 s for 180. The other runs keep 900 s.
 Write a long script as compact JSON, without spaces, as `script_from_run.py`
 does: with them, 54,000 rows can pass the 1 MiB limit.
 `stage-d` is the only field clock. A script recorded by K10 or the shell counts

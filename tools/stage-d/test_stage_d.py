@@ -964,6 +964,34 @@ class FieldScripts(unittest.TestCase):
                 stage_d.main(["--out", str(other), "run"])
         self.assertEqual(pipeline.call_args.args[2], CRIT)
 
+    def test_a_longer_run_gets_a_processor_limit_in_proportion(self):
+        def limits(fields, *argv):
+            """What each role is captured with, from the command line on. No fields: a generic run."""
+            out = Path(tempfile.mkdtemp(dir=self.tmp))
+            shutil.copy(self.out / "selection.json", out)
+            if fields is not None:
+                argv = ("--field-scripts", str(self.long_table(fields)), *argv)
+            roles = dict(zip(stage_d.ROLES, Verdicts().full_play(fields or N)))
+            seen = {}
+
+            def capture(args, _gate, _rom, root, *_):
+                seen[root.name] = args.cap_secs
+                return roles[root.name]
+            with mock.patch.object(stage_d, "capture", side_effect=capture), \
+                    mock.patch.object(stage_d, "run_slot_prefix", return_value=[]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(out), "run", *argv])
+            return [seen[role] for role in ("driven", "control", "probe")]
+        self.assertEqual(limits(None), [900, 900, 900])
+        self.assertEqual(limits(10_800), [900, 900, 900])
+        self.assertEqual(limits(10_860), [905, 900, 900])
+        self.assertEqual(limits(43_200), [3600, 900, 900])
+        self.assertEqual(limits(54_000), [4500, 900, 900])
+        # Given, it is the limit of every run, even when it is the usual number.
+        self.assertEqual(limits(43_200, "--cap-secs", "1200"), [1200, 1200, 1200])
+        self.assertEqual(limits(43_200, "--cap-secs", "900"), [900, 900, 900])
+        self.assertEqual(limits(None, "--cap-secs", "1200"), [1200, 1200, 1200])
+
     def test_a_script_may_be_15_minutes_long_and_no_longer(self):
         for fields in (54_001, 54_060):
             self.assertIn("fields", self.refuse_run("--field-scripts", str(self.long_table(fields))))
