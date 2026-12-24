@@ -145,9 +145,19 @@ impl SteppedWord {
 
     /// Bring the word's line in and return the cycles it waits before it
     /// runs: refill, interlock with the last executed word, own latency.
-    /// They are added up; UM 4.7.3 lets some of them overlap.
-    pub fn issue(&self) -> u32 {
-        self.refill() + cpi::instruction_stall(cpi::predecessor(), self.word)
+    /// They are added up; UM 4.7.3 lets some of them overlap. An exception of
+    /// the EX stage comes before the last two (UM 4.7.7).
+    pub fn issue(&self, ctx: &RecompContext) -> u32 {
+        let refill = self.refill();
+        if semantic::raises_before_stalls(self.instruction, ctx) {
+            return refill;
+        }
+        refill + cpi::instruction_stall(cpi::predecessor(), self.word)
+    }
+
+    /// Whether the word would raise an exception of its own. Changes nothing.
+    pub fn raises(&self, ctx: &RecompContext, mem: &mut Rdram<'_>) -> bool {
+        semantic::raises(self.word, ctx, mem)
     }
 
     fn refill(&self) -> u32 {

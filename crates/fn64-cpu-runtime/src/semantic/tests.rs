@@ -783,6 +783,121 @@
         assert_eq!(run.instructions, 0);
     }
 
+    /// `raises` decides the stepper's fault against an interrupt before the word
+    /// runs, so it has to agree with every fault `execute_word_at` can produce.
+    #[test]
+    fn raises_foretells_every_architectural_exception() {
+        use Instruction::{Cfc1, Ctc1};
+        const POOL: [u64; 16] = [
+            0,
+            1,
+            0x7fff_ffff,
+            0xffff_ffff_8000_0000,
+            i64::MIN as u64,
+            i64::MAX as u64,
+            u64::MAX,
+            0xffff_ffff_8000_0010,
+            0xffff_ffff_8000_0013,
+            // Mapped below: valid but not writable, and invalid.
+            0x2010,
+            0x3010,
+            0x9000,
+            0x0123_4567_89ab_cdef,
+            0x7f80_0000_7f80_0000,
+            0x7ff0_0000_0000_0001,
+            0x3ff8_0000_3fc0_0000,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut storage = vec![0u8; 64];
+        let mut raised = std::collections::BTreeSet::new();
+        for shape in 0..(1u32 << 17) {
+            // Every opcode with every rs and function field.
+            let fields = (random() as u32) & 0x001f_ffc0;
+            let mut word = (shape >> 11) << 26 | (shape >> 6 & 31) << 21 | fields | (shape & 63);
+            // Kernel or user mode, with any coprocessors and either FR.
+            let status = (random() as u32) & 0x7400_0010;
+            // fn64 traps on odd registers in FR=0 doubleword arithmetic.
+            if word >> 25 == 0x23 && status & (1 << 26) == 0 {
+                word &= !(1 << 16 | 1 << 11 | 1 << 6);
+            }
+            let reserved_register =
+                matches!(decode(word), Cfc1 { fs, .. } | Ctc1 { fs, .. } if fs != 31);
+            if decode(word).has_delay_slot() || reserved_register {
+                continue;
+            }
+            let mut ctx = RecompContext::new();
+            // Entries that match nothing here: equal ones would trap in fn64.
+            for index in 1..32 {
+                ctx.cop0_index = index;
+                ctx.cop0_entry_hi = 0x4000_0000 + u64::from(index) * 0x2000;
+                ctx.tlbwi_record();
+            }
+            ctx.cop0_entry_hi = 0x2000;
+            ctx.cop0_entry_lo0 = 0x3;
+            ctx.cop0_entry_lo1 = 0x1;
+            ctx.cop0_index = 0;
+            ctx.tlbwi_record();
+            for register in 1..32 {
+                ctx.set_r(register, POOL[random() as usize & 15]);
+            }
+            ctx.cop0_status = 1 << 26;
+            for register in 0..32 {
+                ctx.set_d_bits(register, POOL[random() as usize & 15]);
+            }
+            ctx.cop0_status = status;
+            // Any enable bits and rounding mode, no cause pending.
+            ctx.write_fcr(31, (random() as u32) & 0xf83);
+
+            storage.fill(0x5a);
+            let foretold = raises(word, &ctx, &mut Rdram::new(&mut storage));
+            assert!(storage.iter().all(|byte| *byte == 0x5a), "{word:#010x}");
+            // With COP0 usable these raise nothing. A random operand can trap in
+            // fn64 instead, such as a Wired above 31.
+            if decode(word).requires_cop0() && ctx.cop0_usable() {
+                assert!(!foretold, "{word:#010x}");
+                continue;
+            }
+            let before = ctx.clone();
+            let mut mem = Rdram::new(&mut storage);
+            let site = FaultSite::straight(VA);
+            let ran = execute_word_at(BANK, site, word, 0, &mut ctx, &mut mem);
+            let own = match ran {
+                Err(StepFault::Cpu { fault, .. }) => match fault.kind {
+                    CpuFaultKind::Exception { exception, .. } => Some(exception),
+                    _ => None,
+                },
+                _ => None,
+            };
+            assert_eq!(foretold, own.is_some(), "{word:#010x}: {own:?}\n{before:?}");
+            raised.extend(own.map(|exception| format!("{exception:?}")));
+        }
+        let expected = [
+            "AddressErrorLoad",
+            "AddressErrorStore",
+            "Breakpoint",
+            "CoprocessorUnusable",
+            "FloatingPoint",
+            "IntegerOverflow",
+            "ReservedInstruction",
+            "Syscall",
+            "TlbInvalidLoad",
+            "TlbInvalidStore",
+            "TlbModified",
+            "TlbRefillLoad",
+            "TlbRefillStore",
+            "Trap",
+        ];
+        for exception in expected {
+            assert!(raised.contains(exception), "no word raised {exception}");
+        }
+    }
+
     /// Generated code raises the same exceptions (`emit_bank_address_exception`).
     #[test]
     fn a_misaligned_cop1_transfer_raises_an_address_error() {

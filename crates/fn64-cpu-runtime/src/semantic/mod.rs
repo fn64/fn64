@@ -1004,29 +1004,17 @@ pub(crate) fn report_memory_fault(
     branch: Option<u32>,
 ) {
     use std::io::Write;
-    use DataAccessKind::{Load, Store};
-    use Instruction::*;
 
     let CpuFaultKind::MemoryFault { addr } = fault.kind else {
         return;
     };
-    let (access, width) = match instr {
-        Lb { .. } | Lbu { .. } => (Load, 1),
-        Lh { .. } | Lhu { .. } => (Load, 2),
-        Lw { .. } | Lwu { .. } | Lwl { .. } | Lwr { .. } | Ll { .. } | Lwc1 { .. } => (Load, 4),
-        Ld { .. } | Ldl { .. } | Ldr { .. } | Lld { .. } | Ldc1 { .. } => (Load, 8),
-        Sb { .. } => (Store, 1),
-        Sh { .. } => (Store, 2),
-        Sw { .. } | Swl { .. } | Swr { .. } | Sc { .. } | Swc1 { .. } => (Store, 4),
-        Sd { .. } | Sdl { .. } | Sdr { .. } | Scd { .. } | Sdc1 { .. } => (Store, 8),
-        _ => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "MemoryFault {} access=unknown addr={addr:#018X}",
-                fault.at
-            );
-            return;
-        }
+    let Some((access, width)) = data_access(instr) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "MemoryFault {} access=unknown addr={addr:#018X}",
+            fault.at
+        );
+        return;
     };
     // The fault still owns this CP0 state. Inspect its route without replaying
     // the access or reading guest code after the runner reconciles writes.
@@ -1049,6 +1037,73 @@ pub(crate) fn report_memory_fault(
         "MemoryFault {} access={access:?} width_bytes={width} addr={addr:#018X} mapping={mapping} physical={physical:#010X} backing=unbacked epc={epc:#010X} bd={}",
         fault.at, branch.is_some(),
     );
+}
+
+/// The kind and width in bytes of the data access `instr` makes.
+fn data_access(instr: Instruction) -> Option<(DataAccessKind, u64)> {
+    use DataAccessKind::{Load, Store};
+    use Instruction::*;
+    Some(match instr {
+        Lb { .. } | Lbu { .. } => (Load, 1),
+        Lh { .. } | Lhu { .. } => (Load, 2),
+        Lw { .. } | Lwu { .. } | Lwl { .. } | Lwr { .. } | Ll { .. } | Lwc1 { .. } => (Load, 4),
+        Ld { .. } | Ldl { .. } | Ldr { .. } | Lld { .. } | Ldc1 { .. } => (Load, 8),
+        Sb { .. } => (Store, 1),
+        Sh { .. } => (Store, 2),
+        Sw { .. } | Swl { .. } | Swr { .. } | Sc { .. } | Swc1 { .. } => (Store, 4),
+        Sd { .. } | Sdl { .. } | Sdr { .. } | Scd { .. } | Sdc1 { .. } => (Store, 8),
+        _ => return None,
+    })
+}
+
+/// Whether the word raises its exception in the EX stage, ahead of the
+/// load-use and multicycle stalls (UM 4.7.7).
+pub(crate) fn raises_before_stalls(instr: Instruction, ctx: &RecompContext) -> bool {
+    use Instruction::*;
+    matches!(instr, Syscall { .. } | Break { .. } | Unknown { .. })
+        || unusable_coprocessor(instr, ctx).is_some()
+}
+
+/// Whether the word would raise an exception of its own now. Changes nothing.
+pub(crate) fn raises(word: u32, ctx: &RecompContext, mem: &mut Rdram<'_>) -> bool {
+    use Instruction::*;
+    let instr = decode(word);
+    if raises_before_stalls(instr, ctx) {
+        return true;
+    }
+    if let Some((taken, ..)) = classify_trap(instr, ctx) {
+        return taken;
+    }
+    if let Some((access, width)) = data_access(instr) {
+        let any_alignment = matches!(
+            instr,
+            Lwl { .. }
+                | Lwr { .. }
+                | Swl { .. }
+                | Swr { .. }
+                | Ldl { .. }
+                | Ldr { .. }
+                | Sdl { .. }
+                | Sdr { .. }
+        );
+        // Every load and store encodes its base and offset alike.
+        let addr = Rdram::eff_addr(ctx.r((word >> 21 & 31) as u8), word as u16 as i16);
+        return (!any_alignment && addr & (width - 1) != 0)
+            || ctx
+                .translate_data_address(addr, access)
+                .is_err_and(DataAccessError::is_architectural_exception);
+    }
+    let by_its_result = matches!(
+        instr,
+        Add { .. } | Addi { .. } | Sub { .. } | Dadd { .. } | Daddi { .. } | Dsub { .. }
+    ) || (instr.requires_cop1() && !instr.has_delay_slot());
+    if !by_its_result {
+        return false;
+    }
+    // Only registers can change, and those are a copy.
+    let site = FaultSite::straight(0);
+    let run = execute_word_at(BankId::new(0), site, word, 0, &mut ctx.clone(), mem);
+    matches!(run, Err(StepFault::Cpu { .. }))
 }
 
 impl Interp<'_> {

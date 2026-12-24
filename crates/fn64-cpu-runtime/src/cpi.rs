@@ -32,6 +32,10 @@ pub const ICACHE_REFILL_FIXED_CYCLES: u32 = 19;
 /// time" in MasterClocks. This takes the 20-MasterClock end: 30 PCycles.
 pub const RDRAM_ACCESS_CYCLES: u32 = 30;
 
+/// An exception stalls the pipeline two PCycles before its vector (UM 4.7,
+/// p.114).
+pub const EXCEPTION_ENTRY_STALL: u32 = 2;
+
 /// Total PCycles one instruction-cache miss stalls the pipeline.
 pub const ICACHE_MISS_CYCLES: u32 = ICACHE_REFILL_FIXED_CYCLES + RDRAM_ACCESS_CYCLES;
 

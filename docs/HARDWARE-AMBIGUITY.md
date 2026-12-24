@@ -1316,7 +1316,7 @@ that path.
 
 ## 33. When the CPU sees an event under the exact issue clock
 
-- **Decision (#1087).** Nine choices, each made once in
+- **Decision (#1087).** Ten choices, each made once in
   `crates/fn64-abi/src/recompiled/runners/stepper.rs` (functions named below)
   or `SteppedWord::issue` in `crates/fn64-cpu-runtime/src/step.rs`. Only the
   experimental issue clock uses them; play stays on the block clock.
@@ -1336,6 +1336,8 @@ that path.
      an interrupt due there is taken at the next word, with BD clear (`annul`).
   9. That slot still pays its cache refill, and a fault of its fetch is
      dropped (`PendingSlot::annulled_refill`).
+  10. An interrupt due one word before a word that cannot be fetched wins, and
+      the fetch fault comes after the handler (`decide`).
 - **Evidence.** NEC VR4300 User's Manual (U10504EJ7V0UM00). Section 4.7.1 lets
   an interrupt in only after a run cycle, and Figures 4-15 and 4-16 show it in
   front of a stall and after one. They leave choice 2's mapping onto fn64's

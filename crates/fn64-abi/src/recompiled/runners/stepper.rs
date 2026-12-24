@@ -5,8 +5,10 @@
 //! A word pays its stalls, then runs in its base cycle, then pays the bus
 //! stall it caused. In the base cycle the order is fixed: due events,
 //! interrupt lines, one decision, the word. An event the word causes can
-//! interrupt the next word, never this one.
+//! interrupt the next word, never this one. An exception ends the step with the
+//! cycles of its entry.
 use super::*;
+use fn64_cpu_runtime::cpi::EXCEPTION_ENTRY_STALL;
 use fn64_cpu_runtime::step::{PendingSlot, Stepped, SteppedWord};
 use fn64_cpu_runtime::BlockRun;
 use fn64_runtime::{CheckpointPreemption, Yield};
@@ -39,6 +41,8 @@ enum Decision {
 struct Ran {
     /// 0 if something else took the word's place.
     instructions: u32,
+    /// Cycles the word took beside its instruction and its bus stall.
+    stalls: u32,
     preemption: CheckpointPreemption,
     then: Then,
 }
@@ -83,9 +87,9 @@ pub(super) fn step(
             Then::Exit(BlockExit::Checkpoint(next)) if !next.pc.is_instruction_aligned() => {
                 (at, slot) = (next, None);
             }
-            Then::Exit(exit) => return leave(live, ran.instructions, ran.preemption, exit, ctx),
+            Then::Exit(exit) => return leave(live, &ran, exit, ctx),
         }
-        elapse(live, cost(ran.instructions, ran.preemption), ctx, mem);
+        elapse(live, ran.time(), ctx, mem);
     }
 }
 
@@ -102,23 +106,27 @@ fn run_word(
         None => SteppedWord::fetch(ctx, mem, at),
     };
     if let Ok(word) = &word {
-        wait(live, word.issue(), ctx, mem);
+        wait(live, word.issue(ctx), ctx, mem);
     }
-    let replaced = |next, preemption| Ran {
+    // A word that does not run still pays its base cycle.
+    let replaced = |next, entry, preemption| Ran {
         instructions: 0,
+        stalls: 1 + entry,
         preemption,
         then: Then::Exit(BlockExit::Checkpoint(next)),
     };
-    match decide(ctx, at.pc, slot.is_some()) {
+    let raises = |ctx: &RsContext| word.as_ref().map_or(true, |word| word.raises(ctx, mem));
+    match decide(ctx, at.pc, slot.is_some(), raises) {
         Decision::Run => (),
         Decision::Vector(vector) => {
             let next = ExecutionKey::new(at.bank, vector);
-            return replaced(next, CheckpointPreemption::Held);
+            return replaced(next, EXCEPTION_ENTRY_STALL, CheckpointPreemption::Held);
         }
-        Decision::GiveWay => return replaced(at, CheckpointPreemption::Interruptible),
+        Decision::GiveWay => return replaced(at, 0, CheckpointPreemption::Interruptible),
         Decision::Served => {
             return Ran {
                 instructions: 0,
+                stalls: 0,
                 preemption: CheckpointPreemption::Held,
                 then: Then::Again,
             }
@@ -137,17 +145,22 @@ fn run_word(
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
     live.invalidate_pending_physical_writes(mem);
-    let (then, instructions) = match ran {
-        Stepped::Branch(pending) => (Then::Slot(pending), 1),
+    let (then, instructions, stalls) = match ran {
+        Stepped::Branch(pending) => (Then::Slot(pending), 1, 0),
         Stepped::Done(run) => {
+            let entry = match run.exit {
+                BlockExit::Fault(_) => EXCEPTION_ENTRY_STALL,
+                _ => 0,
+            };
             let exit = destination(live, run.exit, ctx, mem);
-            (Then::Exit(exit), run.instructions)
+            (Then::Exit(exit), run.instructions, entry)
         }
     };
     defer_timing_write(ctx, instructions);
     live.charge_canonical_instructions(instructions);
     Ran {
         instructions,
+        stalls,
         preemption: CheckpointPreemption::Held,
         then,
     }
@@ -166,6 +179,7 @@ fn annul(
     live.charge_canonical_instructions(run.instructions);
     Ran {
         instructions: run.instructions,
+        stalls: 0,
         preemption: CheckpointPreemption::Held,
         then: Then::Exit(run.exit),
     }
@@ -206,12 +220,24 @@ fn destination(
     })
 }
 
-/// The one decision of a base cycle. Everything due by now is committed. An
-/// interrupt in a slot returns to `pc`, its branch.
-fn decide(ctx: &mut RsContext, pc: GuestPc, in_slot: bool) -> Decision {
+/// The one decision of a base cycle. Everything due by now is committed. The
+/// word's own exception comes before all else (UM Table 6-5). An interrupt in
+/// a slot returns to `pc`, its branch.
+fn decide(
+    ctx: &mut RsContext,
+    pc: GuestPc,
+    in_slot: bool,
+    raises: impl FnOnce(&RsContext) -> bool,
+) -> Decision {
     const CAUSE_BD: u32 = 1 << 31;
+    const CAUSE_IP: u32 = 0xff << 8;
     let guest_owns_rcp = latch_authorized_interrupt_lines(ctx);
     let host_accepts = !guest_owns_rcp && host_interrupt_acceptable(ctx).is_some();
+    let outranked = with_executor(|executor| executor.switch_due(ctx.thread_switch_admissible()));
+    let requested = ctx.cop0_status & ctx.cop0_cause & CAUSE_IP != 0;
+    if (requested || host_accepts || outranked) && raises(ctx) {
+        return Decision::Run;
+    }
     if let Some(vector) = sample_authorized_pending_interrupt(ctx, pc) {
         if in_slot {
             ctx.cop0_cause |= CAUSE_BD;
@@ -221,19 +247,20 @@ fn decide(ctx: &mut RsContext, pc: GuestPc, in_slot: bool) -> Decision {
     if host_accepts {
         return Decision::Served;
     }
-    if with_executor(|executor| executor.switch_due(ctx.thread_switch_admissible())) {
+    if outranked {
         return Decision::GiveWay;
     }
     Decision::Run
 }
 
-/// A base cycle with the bus stall it caused. A word that did not run still
-/// paid its base cycle.
-fn cost(instructions: u32, preemption: CheckpointPreemption) -> Yield {
-    Yield::InstructionCheckpoint {
-        instructions,
-        stall_cycles: fn64_cpu_runtime::take_mmio_stall_cycles() + u32::from(instructions == 0),
-        preemption,
+impl Ran {
+    /// The time it takes, with the bus stall it caused.
+    fn time(&self) -> Yield {
+        Yield::InstructionCheckpoint {
+            instructions: self.instructions,
+            stall_cycles: self.stalls + fn64_cpu_runtime::take_mmio_stall_cycles(),
+            preemption: self.preemption,
+        }
     }
 }
 
@@ -271,13 +298,12 @@ fn reenter(live: &CanonicalLiveBlockProgramV1, ctx: &mut RsContext, mem: &mut Rd
 /// Pay the last base cycle and leave the CPU, where a save can be taken.
 fn leave(
     live: &CanonicalLiveBlockProgramV1,
-    instructions: u32,
-    preemption: CheckpointPreemption,
+    ran: &Ran,
     mut exit: BlockExit,
     ctx: &mut RsContext,
 ) -> Option<ExecutionKey> {
-    live.publish_checkpoint(instructions, exit, None, ctx);
-    let checkpoint = cost(instructions, preemption);
+    live.publish_checkpoint(ran.instructions, exit, None, ctx);
+    let checkpoint = ran.time();
     crate::save_state::park(ctx, &mut exit, || {
         crate::suspend_active_coroutine(checkpoint);
     });

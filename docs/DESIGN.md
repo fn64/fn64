@@ -3872,10 +3872,12 @@ waits for the end of a step. MTC0 to Count or Compare lands at the end of its ow
 base cycle. A branch and its slot are two words, each with its own cycles and
 decision. The branch retires first, so its link survives a fault or interrupt
 in the slot, which names the branch in EPC with BD set. A save waits for both.
+A word's own exception comes before an interrupt due in the same cycle (UM Table
+6-5). An exception of the EX stage never serves the word's load-use or
+multicycle stall (UM 4.7.7). Entering a handler costs two cycles (UM 4.7).
 Only tests select the stepper so far, and no lane uses it. It cannot call the
-host yet, and an exception enters its handler without entry cycles. The peer
-digest does not cover an open step. All of that has to be settled before a lane
-steps.
+host yet, and the peer digest does not cover an open step. Both have to be
+settled before a lane steps.
 The choices no source settles are in
 [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
 
