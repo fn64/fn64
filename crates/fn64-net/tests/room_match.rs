@@ -467,8 +467,15 @@ fn four_members_play_3600_polls_in_lockstep_over_a_lossy_internet() {
     let (party, proxy) = party(POLLS, &[1; 4], INTERNET);
     party.start();
     party.everyone_chats("during the match");
-    let link = party.members[3].view().link.expect("a player has a link");
-    assert!(link.ping_ms >= 160, "{link:?}");
+    // The host can have a ping for every member before this player receives a pong.
+    until("the fourth player's first ping", SOON, || {
+        let link = party.members[3].view().link.expect("a player has a link");
+        if link.ping_ms == 0 {
+            return false;
+        }
+        assert!(link.ping_ms >= 160, "{link:?}");
+        true
+    });
     let played = party.results(&[0, 1, 2, 3], Duration::from_secs(240));
     for result in &played {
         assert_eq!(result.matched_polls, POLLS);
