@@ -1138,3 +1138,29 @@ that path.
   checks this loader, not the hardware model.
 - **Capture.** Dump SP memory, the registers and low RDRAM at an ELF entry
   point on a console.
+
+## 27. COP0 moves the manual leaves open
+
+- **Decision** (`crates/fn64-cpu-runtime/src/runtime/cop0.rs`, for both lanes).
+  1. MTC0 moves the whole 64-bit GPR, as DMTC0 does. So MTC0 also sets the
+     upper half of Context, EntryHi, EPC, XContext and ErrorEPC.
+  2. DMFC0 from a 32-bit register zero-extends it. DMTC0 to one writes the low
+     word.
+  3. Registers 7, 21 to 25 and 31 all read the last 64-bit value that MTC0 or
+     DMTC0 moved to any COP0 register, even to a read-only one.
+  4. TagLo keeps all 32 bits, and PErr keeps its low eight.
+  5. Bits of a read-only field ignore a write.
+- **Sources.** The *VR4300 User's Manual* (U10504EJ7V0UM00) gives the fields of
+  each register (5.4 and 6.3). It calls DMFC0 and DMTC0 of a 32-bit register
+  undefined (pp. 419 and 420) and registers 7, 21 to 25 and 31 reserved. Its
+  drawing of TagLo has zero fields. MIT nemu64-test 3.0.0
+  ([cop0/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/mod.rs))
+  expects all of the above. ISC `ares` (`n64/cpu/interpreter-scc.cpp`, read
+  2026-12-24) also moves the whole GPR and has the latch.
+- **Alternatives.** MTC0 could sign-extend the low word, as the R4000 does.
+  An unassigned register could read zero or stop fn64, as it did before.
+- **Affected ROMs.** None known; the corpus was not searched. Compiled 32-bit
+  code keeps its GPRs sign-extended, so choice 1 changes nothing there.
+- **Not modelled.** A Wired value above 31 still stops fn64. A move takes effect
+  at once, without the CP0 hazards of the manual's chapter 19.
+- **Capture.** Run the suite's COP0 tests on a console.

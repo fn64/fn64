@@ -862,7 +862,7 @@ fn sample(sampled: Sampled, ctx: &RsContext, mem: &Rdram<'_>) -> String {
         sampled.epc.get(),
         u8::from(sampled.branch_delay),
         u8::from(status & STATUS_EXL != 0),
-        ctx.cop0_epc,
+        ctx.cop0_epc as u32,
         u8::from(status & super::STATUS_FR != 0),
         ctx.read_fcr(31),
     );

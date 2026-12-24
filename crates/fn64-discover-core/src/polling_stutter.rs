@@ -815,6 +815,9 @@ fn hash_state_snapshot(
     digest.update(snapshot.cop0_watch_hi.to_be_bytes());
     digest.update(snapshot.cop0_config.to_be_bytes());
     digest.update(snapshot.cop0_tag_lo.to_be_bytes());
+    digest.update(snapshot.cop0_ll_addr.to_be_bytes());
+    digest.update(snapshot.cop0_perr.to_be_bytes());
+    digest.update(snapshot.cop0_write_latch.to_be_bytes());
     digest.update(snapshot.os_interrupt_mask.to_be_bytes());
     update_option_u32(&mut digest, snapshot.thread_return_pc);
     hex(digest.finalize().into())

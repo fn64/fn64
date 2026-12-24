@@ -83,7 +83,8 @@ use crate::execution::{
     GuestPc, InstructionBudget,
 };
 use crate::runtime::{
-    DataAccessError, DataAccessKind, FpuException, Rdram, RecompContext, TranslatedDataAddress,
+    Cop0ReadSource, DataAccessError, DataAccessKind, FpuException, Rdram, RecompContext,
+    TranslatedDataAddress,
 };
 
 /// A hardware-register (KSEG1 MMIO) access the interpreter recognizes as
@@ -1520,6 +1521,9 @@ impl Interp<'_> {
                 attempted: if site.branch_delay { 2 } else { 1 },
             });
         }
+        if instr.is_doubleword_cop0_move() && ctx.doubleword_cop0_move_reserved() {
+            return Err(trap_exception(CpuException::ReservedInstruction, 0));
+        }
 
         // VR4300 §6, Coprocessor Unusable precedes memory access and
         // unsupported-operation handling, including in a delay slot.
@@ -1963,6 +1967,15 @@ fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
     }
 }
 
+/// COP0 register `reg` as DMFC0 reads it, with the instructions this turn has
+/// retired counted into Count.
+fn read_cop0(ctx: &RecompContext, reg: u8, retired_before: u32) -> u64 {
+    match Cop0ReadSource::of(reg) {
+        Cop0ReadSource::Count => ctx.read_cop0_count_interior(retired_before).into(),
+        Cop0ReadSource::Random | Cop0ReadSource::Register => ctx.read_cop0_64(reg),
+    }
+}
+
 /// Execute one straight-line instruction, driving `ctx`/`mem` through the SAME
 /// typed accessors the AOT emitter open-codes. `mem_fault(addr)` builds the
 /// typed fault for an out-of-bounds effective address; `unsupported()` builds
@@ -1976,7 +1989,7 @@ fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
 /// immediately BEFORE `instr` (never including `instr` itself, and never
 /// including an in-flight, not-yet-committed branch/delay pair — see
 /// `Interp::run`'s `executed` accumulator, which is exactly this value at
-/// every call site). `MFC0 $9` (Count) is the only arm that reads it, to
+/// every call site). MFC0 and DMFC0 are the only arms that read it, to
 /// give a mid-block Count read the interior visibility
 /// `RecompContext::read_cop0_count_interior` documents; every other arm
 /// ignores it, matching the AOT lane exactly (see that method's doc comment
@@ -2215,30 +2228,11 @@ fn exec_straight(
         }
 
         // --- Modeled COP0/TLB management ---
-        Mfc0 { rt, cop0d } => match crate::runtime::Cop0ReadSupport::classify(cop0d) {
-            // Count (9): interior visibility — see
-            // `RecompContext::read_cop0_count_interior`'s doc comment for
-            // the exact boundary-sync contract this must not violate.
-            crate::runtime::Cop0ReadSupport::Count => {
-                ctx.set_r32(rt, ctx.read_cop0_count_interior(retired_before) as i32);
-            }
-            crate::runtime::Cop0ReadSupport::Random | crate::runtime::Cop0ReadSupport::Direct => {
-                ctx.set_r32(rt, ctx.read_cop0(cop0d) as i32);
-            }
-            crate::runtime::Cop0ReadSupport::Unsupported => return Err(unsupported()),
-        },
-        Mtc0 { rt, cop0d } => match crate::runtime::Cop0WriteSupport::classify(cop0d) {
-            crate::runtime::Cop0WriteSupport::Direct => {
-                ctx.write_cop0(cop0d, ctx.r_u32(rt));
-            }
-            crate::runtime::Cop0WriteSupport::Unsupported => return Err(unsupported()),
-        },
-        Dmfc0 { rt, cop0d } if matches!(cop0d, 8 | 10 | 20) => {
-            ctx.set_r(rt, ctx.read_cop0_64(cop0d));
+        Mfc0 { rt, cop0d } => {
+            ctx.set_r32(rt, read_cop0(ctx, cop0d, retired_before) as i32);
         }
-        Dmtc0 { rt, cop0d } if matches!(cop0d, 10 | 20) => {
-            ctx.write_cop0_64(cop0d, ctx.r_u64(rt));
-        }
+        Dmfc0 { rt, cop0d } => ctx.set_r(rt, read_cop0(ctx, cop0d, retired_before)),
+        Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => ctx.write_cop0_64(cop0d, ctx.r(rt)),
         Tlbwi => ctx.tlbwi_record(),
         Tlbwr => ctx.tlbwr_record(),
         Tlbr => ctx.tlbr_read(),

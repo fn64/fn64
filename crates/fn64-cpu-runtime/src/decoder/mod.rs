@@ -1240,9 +1240,15 @@ impl Instruction {
         )
     }
 
+    /// Whether this is DMFC0 or DMTC0, which 32-bit User and Supervisor mode
+    /// do not have.
+    pub const fn is_doubleword_cop0_move(&self) -> bool {
+        matches!(self, Instruction::Dmfc0 { .. } | Instruction::Dmtc0 { .. })
+    }
+
     /// Whether this word is an encoding no toolchain emits. The CPU executes
     /// `ReservedCop0` as a no-op, but its words are also the floats 32.0 to
-    /// 256.0, so code discovery must keep reading both kinds as data.
+    /// 512.0, so code discovery must keep reading both kinds as data.
     pub const fn is_unassigned_encoding(&self) -> bool {
         matches!(
             self,

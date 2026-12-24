@@ -347,7 +347,7 @@ pub(super) fn checkpoint(ctx: &RsContext, pc: GuestPc) {
             pc: pc.get(),
             status: ctx.cop0_status,
             cause: ctx.cop0_cause,
-            epc: ctx.cop0_epc,
+            epc: ctx.cop0_epc as u32,
             sp: ctx.r_u32(29),
             ra: ctx.r_u32(31),
         });

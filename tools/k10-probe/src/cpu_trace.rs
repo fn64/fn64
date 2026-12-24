@@ -229,6 +229,9 @@ impl Columns {
             cop0_watch_hi,
             cop0_config,
             cop0_tag_lo,
+            cop0_ll_addr,
+            cop0_perr,
+            cop0_write_latch,
             os_interrupt_mask,
             thread_return_pc,
         } = *cpu;
@@ -248,6 +251,7 @@ impl Columns {
         (cop0_page_mask, cop0_entry_hi).encode(&mut self.sys);
         (cop0_watch_lo, cop0_watch_hi).encode(&mut self.sys);
         (cop0_config, cop0_tag_lo).encode(&mut self.sys);
+        (cop0_ll_addr, cop0_perr, cop0_write_latch).encode(&mut self.sys);
         (os_interrupt_mask, thread_return_pc).encode(&mut self.sys);
         for TlbEntryRaw {
             page_mask,
@@ -390,20 +394,14 @@ mod tests {
                 &[|cpu, bits| cpu.hi ^= bits, |cpu, bits| cpu.lo ^= bits],
             ),
             ("cpu_fpu", 32, &[|cpu, bits| cpu.fcsr ^= bits as u32]),
-            (
-                "cpu_exc",
-                32,
-                &[
-                    |cpu, bits| cpu.cop0_status ^= bits as u32,
-                    |cpu, bits| cpu.cop0_epc ^= bits as u32,
-                    |cpu, bits| cpu.cop0_error_epc ^= bits as u32,
-                    |cpu, bits| cpu.cop0_context ^= bits as u32,
-                ],
-            ),
+            ("cpu_exc", 32, &[|cpu, bits| cpu.cop0_status ^= bits as u32]),
             (
                 "cpu_exc",
                 64,
                 &[
+                    |cpu, bits| cpu.cop0_epc ^= bits,
+                    |cpu, bits| cpu.cop0_error_epc ^= bits,
+                    |cpu, bits| cpu.cop0_context ^= bits,
                     |cpu, bits| cpu.cop0_badvaddr ^= bits,
                     |cpu, bits| cpu.cop0_xcontext ^= bits,
                 ],
@@ -423,11 +421,20 @@ mod tests {
                     |cpu, bits| cpu.cop0_watch_hi ^= bits as u32,
                     |cpu, bits| cpu.cop0_config ^= bits as u32,
                     |cpu, bits| cpu.cop0_tag_lo ^= bits as u32,
+                    |cpu, bits| cpu.cop0_ll_addr ^= bits as u32,
+                    |cpu, bits| cpu.cop0_perr ^= bits as u32,
                     |cpu, bits| cpu.os_interrupt_mask ^= bits as u32,
                     |cpu, bits| cpu.thread_return_pc = Some(bits as u32),
                 ],
             ),
-            ("cpu_sys", 64, &[|cpu, bits| cpu.cop0_entry_hi ^= bits]),
+            (
+                "cpu_sys",
+                64,
+                &[
+                    |cpu, bits| cpu.cop0_entry_hi ^= bits,
+                    |cpu, bits| cpu.cop0_write_latch ^= bits,
+                ],
+            ),
             (
                 "cpu_random",
                 32,

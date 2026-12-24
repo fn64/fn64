@@ -472,57 +472,6 @@ impl SingleFpuCause {
 /// §5.3.12 / ISC ares): implementation `0x0B`, revision `0x22`. Read-only.
 pub const VR4300_PRID: u32 = 0x0000_0B22;
 
-/// Single authoritative classification for 32-bit `MFC0` register support,
-/// shared by the interpreter (`semantic/mod.rs`), codegen emitter
-/// (`emit/ops.rs`), and AOT trap classifier (`recompile_rom.rs`) so their
-/// register tables cannot drift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cop0ReadSupport {
-    /// Modeled register read directly via `RecompContext::read_cop0`.
-    Direct,
-    /// COP0 Count (register 9), requiring interior retired-instruction offset
-    /// when executing inside a faultable block.
-    Count,
-    /// COP0 Random (register 1), requiring an instruction clock.
-    Random,
-    /// Unimplemented / reserved COP0 register slot.
-    Unsupported,
-}
-
-impl Cop0ReadSupport {
-    #[inline]
-    pub const fn classify(cop0d: u8) -> Self {
-        match cop0d {
-            9 => Self::Count,
-            1 => Self::Random,
-            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 28
-            | 29 | 30 => Self::Direct,
-            _ => Self::Unsupported,
-        }
-    }
-}
-
-/// Single authoritative classification for 32-bit `MTC0` register support,
-/// shared by the interpreter, codegen emitter, and AOT trap classifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cop0WriteSupport {
-    /// Modeled register written via `RecompContext::write_cop0`.
-    Direct,
-    /// Unimplemented / read-only-trapped COP0 register slot.
-    Unsupported,
-}
-
-impl Cop0WriteSupport {
-    #[inline]
-    pub const fn classify(cop0d: u8) -> Self {
-        match cop0d {
-            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
-            | 30 => Self::Direct,
-            _ => Self::Unsupported,
-        }
-    }
-}
-
 /// VR4300 COP0 Config register (register 16, User's Manual §5.3.13 / ISC ares).
 /// Fixed read-only bits (`0x7006_6460`: `EC=7`, `IB=0`, `DB=0`, `DC=1`, `IC=1`,
 /// `EW=0`, etc.) are always preserved across `MTC0`; only `EP` (27:24), `BE`
@@ -582,10 +531,10 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub cop0_cond: bool,
     pub cop0_status: u32,
     pub cop0_cause: u32,
-    pub cop0_epc: u32,
-    pub cop0_error_epc: u32,
+    pub cop0_epc: u64,
+    pub cop0_error_epc: u64,
     pub cop0_badvaddr: u64,
-    pub cop0_context: u32,
+    pub cop0_context: u64,
     pub cop0_xcontext: u64,
     pub cop0_index: u32,
     pub tlb_entries: [TlbEntryRaw; 32],
@@ -599,6 +548,9 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub cop0_watch_hi: u32,
     pub cop0_config: u32,
     pub cop0_tag_lo: u32,
+    pub cop0_ll_addr: u32,
+    pub cop0_perr: u32,
+    pub cop0_write_latch: u64,
     pub os_interrupt_mask: u32,
     pub thread_return_pc: Option<u32>,
 }
@@ -676,16 +628,16 @@ pub struct RecompContext {
     pub cop0_cause: u32,
     /// COP0 EPC (register 14), written on precise exception entry when EXL was
     /// clear. Branch-delay exceptions hold the branch PC, not the delay PC.
-    pub cop0_epc: u32,
+    pub cop0_epc: u64,
     /// COP0 ErrorEPC (register 30), selected by ERET while Status.ERL is set.
-    pub cop0_error_epc: u32,
+    pub cop0_error_epc: u64,
     /// COP0 BadVAddr (register 8). The arbitrary-PC lane populates the complete
     /// effective address for instruction-fetch AdEL, aligned-memory AdEL/AdES,
     /// and typed data TLB exceptions.
     pub cop0_badvaddr: u64,
-    /// Low 32 bits of COP0 Context (register 4). TLB exceptions replace
-    /// BadVPN2 while retaining the software-owned PTEBase field.
-    pub cop0_context: u32,
+    /// COP0 Context (register 4). TLB exceptions replace BadVPN2 while
+    /// retaining the software-owned PTEBase field.
+    pub cop0_context: u64,
     /// COP0 XContext (register 20). TLB exceptions replace Region/BadVPN2
     /// while retaining the software-owned 31-bit PTEBase field.
     pub cop0_xcontext: u64,
@@ -722,6 +674,14 @@ pub struct RecompContext {
     /// round-trip state for boot/cache-init routines (`TagHi` register 29 is
     /// hardwired to zero on VR4300).
     pub cop0_tag_lo: u32,
+    /// COP0 LLAddr (register 17): bits 31:4 of the physical address that the
+    /// last LL or LLD read. SC and SCD do not look at it.
+    cop0_ll_addr: u32,
+    /// COP0 PErr (register 26). Only software uses its eight bits.
+    cop0_perr: u32,
+    /// The last value moved to any COP0 register. The unassigned registers
+    /// (7, 21 to 25 and 31) read it back.
+    cop0_write_latch: u64,
     /// Libultra's combined CPU/RCP interrupt mask associated with this
     /// OSThread. CPU gating is mirrored into `cop0_status`; the packed value
     /// is retained so `osSetIntMask` returns this context's prior mask rather
@@ -797,6 +757,9 @@ impl RecompContext {
             cop0_watch_hi: self.cop0_watch_hi,
             cop0_config: self.cop0_config.raw(),
             cop0_tag_lo: self.cop0_tag_lo,
+            cop0_ll_addr: self.cop0_ll_addr,
+            cop0_perr: self.cop0_perr,
+            cop0_write_latch: self.cop0_write_latch,
             os_interrupt_mask: self.os_interrupt_mask,
             thread_return_pc: self.thread_return_pc.map(core::num::NonZeroU32::get),
         }
@@ -844,6 +807,9 @@ impl RecompContext {
             cop0_watch_hi,
             cop0_config,
             cop0_tag_lo,
+            cop0_ll_addr,
+            cop0_perr,
+            cop0_write_latch,
             os_interrupt_mask,
             thread_return_pc,
         } = *snapshot;
@@ -879,6 +845,9 @@ impl RecompContext {
         self.cop0_watch_hi = cop0_watch_hi;
         self.cop0_config = Vr4300ConfigReg::from_mtc0(cop0_config);
         self.cop0_tag_lo = cop0_tag_lo;
+        self.cop0_ll_addr = cop0_ll_addr;
+        self.cop0_perr = cop0_perr;
+        self.cop0_write_latch = cop0_write_latch;
         self.os_interrupt_mask = os_interrupt_mask;
         self.thread_return_pc = thread_return_pc.and_then(core::num::NonZeroU32::new);
     }
@@ -900,11 +869,13 @@ impl RecompContext {
         self.hi = boot.hi;
         self.lo = boot.lo;
 
+        // Schema v1 records only the low word of Context, EPC and ErrorEPC.
+        let sign_extended = |word: u64| word as i32 as i64 as u64;
         let cp0 = &boot.cp0.registers;
         self.cop0_index = cp0[0] as u32;
         self.cop0_entry_lo0 = cp0[2] as u32;
         self.cop0_entry_lo1 = cp0[3] as u32;
-        self.cop0_context = cp0[4] as u32;
+        self.cop0_context = sign_extended(cp0[4]);
         self.cop0_page_mask = cp0[5] as u32;
         self.cop0_wired = cp0[6] as u32;
         self.cop0_random_phase = 31 - u64::from(cp0[1] as u32);
@@ -914,7 +885,7 @@ impl RecompContext {
         self.cop0_compare = cp0[11] as u32;
         self.cop0_status = cp0[12] as u32;
         self.cop0_cause = cp0[13] as u32;
-        self.cop0_epc = cp0[14] as u32;
+        self.cop0_epc = sign_extended(cp0[14]);
         self.cop0_cond = self.cop0_status & (1 << 18) != 0;
         if cp0[16] != 0 {
             self.cop0_config = Vr4300ConfigReg::from_mtc0(cp0[16] as u32);
@@ -924,8 +895,11 @@ impl RecompContext {
         self.cop0_watch_lo = cp0[18] as u32;
         self.cop0_watch_hi = cp0[19] as u32;
         self.cop0_xcontext = cp0[20];
+        self.cop0_ll_addr = cp0[17] as u32;
+        self.cop0_perr = cp0[26] as u32;
         self.cop0_tag_lo = cp0[28] as u32;
-        self.cop0_error_epc = cp0[30] as u32;
+        self.cop0_write_latch = 0;
+        self.cop0_error_epc = sign_extended(cp0[30]);
         self.cop0_count_write = None;
         self.cop0_compare_write = None;
         self.ll_reservation = None;
@@ -970,7 +944,7 @@ impl RecompContext {
             (1, u64::from(self.cop0_random())),
             (2, u64::from(self.cop0_entry_lo0)),
             (3, u64::from(self.cop0_entry_lo1)),
-            (4, u64::from(self.cop0_context)),
+            (4, u64::from(self.cop0_context as u32)),
             (5, u64::from(self.cop0_page_mask)),
             (6, u64::from(self.cop0_wired)),
             (8, self.cop0_badvaddr),
@@ -979,11 +953,11 @@ impl RecompContext {
             (11, u64::from(self.cop0_compare)),
             (12, u64::from(self.cop0_status)),
             (13, u64::from(self.cop0_cause)),
-            (14, u64::from(self.cop0_epc)),
+            (14, u64::from(self.cop0_epc as u32)),
             (18, u64::from(self.cop0_watch_lo)),
             (19, u64::from(self.cop0_watch_hi)),
             (20, self.cop0_xcontext),
-            (30, u64::from(self.cop0_error_epc)),
+            (30, u64::from(self.cop0_error_epc as u32)),
         ] {
             compare(Field::Cop0(register), cp0[register as usize], actual);
         }
@@ -1106,7 +1080,7 @@ impl RecompContext {
             lo: self.lo,
             cop0_status: self.cop0_status,
             cop0_cause: self.cop0_cause,
-            cop0_epc: self.cop0_epc,
+            cop0_epc: self.cop0_epc as u32,
         };
         if self.indirect_transfers.len() < Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
             self.indirect_transfers.push_back(observation);
@@ -1190,7 +1164,8 @@ impl RecompContext {
         self.fcsr & CAUSE_E != 0 || ieee_causes & enables != 0
     }
 
-    /// Establish the single architectural LLbit reservation.
+    /// Establish the single architectural LLbit reservation and record the
+    /// address in LLAddr, after a load from `vaddr` that succeeded.
     ///
     /// VR4300 User's Manual "Load Linked Address (LLAddr) Register" identifies
     /// LLAddr as diagnostic-only. Chapter 16's SC (pp. 486-488) and SCD
@@ -1201,6 +1176,12 @@ impl RecompContext {
     #[inline]
     pub fn set_ll_reservation(&mut self, vaddr: u64, width: u8) {
         self.ll_reservation = Some((vaddr, width));
+        let Some(physical) = self.translate_load_address_diagnostic_v1(vaddr) else {
+            trap_unsupported(format!(
+                "LL read {vaddr:#018x}, which has no physical address for LLAddr"
+            ));
+        };
+        self.cop0_ll_addr = physical >> 4;
     }
 
     /// Test and clear the LLbit for SC/SCD under fn64's bounded policy above.
@@ -1212,6 +1193,7 @@ impl RecompContext {
     /// Apply the VR4300 ERET state transition and return its virtual target.
     /// User's Manual section 6.3 specifies ErrorEPC/ERL precedence over
     /// EPC/EXL and clearing the architectural LLbit on exception return.
+    /// fn64's PC is 32 bits wide, so the target is the register's low word.
     #[inline]
     pub fn exception_return_pc(&mut self) -> u32 {
         const STATUS_EXL: u32 = 1 << 1;
@@ -1222,14 +1204,14 @@ impl RecompContext {
             self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;
             self.note_interrupt_window();
-            self.cop0_error_epc
+            self.cop0_error_epc as u32
         } else {
             if self.cop0_status & STATUS_EXL != 0 {
-                self.provenance.return_to_epc(self.cop0_epc);
+                self.provenance.return_to_epc(self.cop0_epc as u32);
             }
             self.cop0_status &= !STATUS_EXL;
             self.note_interrupt_window();
-            self.cop0_epc
+            self.cop0_epc as u32
         };
         notify_exception_return(self, target);
         target
@@ -1836,35 +1818,6 @@ impl RecompContext {
         }
     }
 
-    #[inline]
-    pub fn read_cop0(&self, reg: u8) -> u32 {
-        match reg {
-            1 => self.cop0_random(),
-            4 => self.cop0_context,
-            8 => self.cop0_badvaddr as u32,
-            9 => self.cop0_count,
-            11 => self.cop0_compare,
-            12 => self.cop0_status,
-            13 => self.cop0_cause,
-            14 => self.cop0_epc,
-            0 => self.cop0_index,
-            2 => self.cop0_entry_lo0,
-            3 => self.cop0_entry_lo1,
-            5 => self.cop0_page_mask,
-            6 => self.cop0_wired,
-            10 => self.cop0_entry_hi as u32,
-            15 => VR4300_PRID,
-            16 => self.cop0_config.raw(),
-            18 => self.cop0_watch_lo,
-            19 => self.cop0_watch_hi,
-            20 => self.cop0_xcontext as u32,
-            28 => self.cop0_tag_lo,
-            29 => 0,
-            30 => self.cop0_error_epc,
-            _ => trap_unsupported(format!("unsupported MFC0 from COP0 register {reg}")),
-        }
-    }
-
     /// `MFC0 $9` (Count) with in-block interior visibility.
     ///
     /// # The boundary-authority contract this must not violate
@@ -1905,83 +1858,6 @@ impl RecompContext {
         self.cop0_count.wrapping_add(cycles / 2)
     }
 
-    /// Read one architecturally 64-bit COP0 address register for DMFC0.
-    #[inline]
-    pub fn read_cop0_64(&self, reg: u8) -> u64 {
-        match reg {
-            8 => self.cop0_badvaddr,
-            10 => self.cop0_entry_hi,
-            20 => self.cop0_xcontext,
-            _ => trap_unsupported(format!("unsupported DMFC0 from COP0 register {reg}")),
-        }
-    }
-
-    /// Write a modeled 32-bit COP0 register for MTC0. Cause permits only the
-    /// two software-pending bits; hardware pending lines remain owned by the
-    /// device/clock layer. Status is context state and is replaced as one
-    /// architectural register so interrupt gating changes at the next block
-    /// boundary.
-    #[inline]
-    pub fn write_cop0(&mut self, reg: u8, value: u32) {
-        match reg {
-            9 => {
-                self.cop0_count = value;
-                self.cop0_count_write = Some(value);
-            }
-            11 => {
-                self.cop0_compare = value;
-                self.cop0_compare_write = Some(value);
-                self.cop0_cause &= !crate::execution::CpuInterruptLine::TIMER.cause_bit();
-            }
-            12 => {
-                if value & (1 << 1) == 0 {
-                    self.provenance.abandon_interrupt();
-                }
-                self.cop0_status = value;
-                self.note_interrupt_window();
-            }
-            13 => {
-                const SOFTWARE_IP: u32 = 0b11 << 8;
-                self.cop0_cause = (self.cop0_cause & !SOFTWARE_IP) | (value & SOFTWARE_IP);
-                self.note_interrupt_window();
-            }
-            14 => self.cop0_epc = value,
-            0 => self.cop0_index = value,
-            2 => self.cop0_entry_lo0 = value,
-            3 => self.cop0_entry_lo1 = value,
-            4 => self.cop0_context = value,
-            5 => self.cop0_page_mask = value,
-            6 => {
-                if value > 31 {
-                    trap_unsupported(format!(
-                        "COP0 Wired value {value} exceeds the 32-entry VR4300 TLB"
-                    ));
-                }
-                self.cop0_wired = value;
-                self.cop0_random_phase = 0;
-            }
-            10 => self.cop0_entry_hi = u64::from(value),
-            15 => {} // VR4300 PRId is read-only.
-            16 => self.cop0_config = Vr4300ConfigReg::from_mtc0(value),
-            18 => self.cop0_watch_lo = value,
-            19 => self.cop0_watch_hi = value,
-            28 => self.cop0_tag_lo = value,
-            29 => {} // VR4300 TagHi is hardwired to zero.
-            30 => self.cop0_error_epc = value,
-            _ => trap_unsupported(format!("unsupported MTC0 to COP0 register {reg}")),
-        }
-    }
-
-    /// Write one architecturally 64-bit COP0 address register for DMTC0.
-    #[inline]
-    pub fn write_cop0_64(&mut self, reg: u8, value: u64) {
-        match reg {
-            10 => self.cop0_entry_hi = value,
-            20 => self.cop0_xcontext = value,
-            _ => trap_unsupported(format!("unsupported DMTC0 to COP0 register {reg}")),
-        }
-    }
-
     /// Signed word division (`DIV`). The zero-divisor results are not the VR4300
     /// manual's: `docs/HARDWARE-AMBIGUITY.md`, "Integer division by zero".
     pub fn div_s32(&mut self, dividend: i32, divisor: i32) {
@@ -2007,10 +1883,12 @@ impl RecompContext {
     }
 }
 
+mod cop0;
 mod fpu_ops;
 mod host;
 mod tlb;
 mod write_watch;
+pub use cop0::Cop0ReadSource;
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
 use tlb::FetchAddress;

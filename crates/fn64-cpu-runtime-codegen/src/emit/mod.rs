@@ -35,6 +35,7 @@
 
 use fn64_cpu_runtime::decoder::{decode, Instruction, Reg};
 use fn64_cpu_runtime::execution::{BankId, BankWordKind, UnbackedFetchRegion};
+use fn64_cpu_runtime::runtime::Cop0ReadSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 

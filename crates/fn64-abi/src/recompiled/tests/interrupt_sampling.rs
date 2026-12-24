@@ -35,7 +35,7 @@ fn runner(
         // The tail of a dispatcher: restore an enabled context, then ERET.
         DISPATCH => {
             ctx.cop0_status = STATUS_IE | STATUS_IM2 | STATUS_EXL;
-            ctx.cop0_epc = THREAD.get();
+            ctx.cop0_epc = THREAD.sign_extended();
             let target = ctx.exception_return_pc();
             BlockRun::new(
                 BlockExit::ResolveTransfer {
@@ -62,7 +62,7 @@ fn runner(
             BlockRun::new(BlockExit::ThreadReturn, 1)
         }
         VECTOR => {
-            VECTORED.with(|at| at.set(Some((THREAD_RAN.with(Cell::get), ctx.cop0_epc))));
+            VECTORED.with(|at| at.set(Some((THREAD_RAN.with(Cell::get), ctx.cop0_epc as u32))));
             BlockRun::new(BlockExit::ThreadReturn, 1)
         }
         pc => panic!("interrupt-sampling program has no block at {pc}"),

@@ -100,14 +100,15 @@
 
     #[test]
     fn unsupported_opcode_is_a_loud_typed_fault_not_a_panic_or_nop() {
-        // DMFC0 remains outside this slice: decoded, then a typed unsupported
+        // MFC2 remains outside this slice: decoded, then a typed unsupported
         // fault naming the op, exactly where the AOT lane traps.
-        let dmfc0 = 0x4022_4800;
-        let catalog = catalog_of(&[dmfc0, 0x03E0_0008, 0x0000_0000]);
+        let mfc2 = 0x4802_4800;
+        let catalog = catalog_of(&[mfc2, 0x03E0_0008, 0x0000_0000]);
         let mut ctx = RecompContext::new();
+        ctx.cop0_status = 1 << 30;
         let err = run(&catalog, VA, 8, &mut ctx).unwrap_err();
         assert_eq!(err.at, ExecutionKey::new(BANK, GuestPc::new(VA)));
-        assert_eq!(err.instruction, Instruction::Dmfc0 { rt: 2, cop0d: 9 });
+        assert!(matches!(err.instruction, Instruction::Mfc2 { rt: 2, .. }));
     }
 
     #[test]
@@ -449,7 +450,7 @@
         let catalog = catalog_of(&[ERET, 0x0000_0000]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = 0;
-        ctx.cop0_epc = VA; // in-bank, but must still be ResolveTransfer
+        ctx.cop0_epc = VA.into(); // in-bank, but must still be ResolveTransfer
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
         assert_eq!(
@@ -1831,9 +1832,9 @@
     fn every_decoded_cop0_family_checks_authority_before_shape_or_effect() {
         for word in [
             0x4002_4800, // MFC0
-            0x4022_3800, // DMFC0 unsupported register shape
+            0x4022_3800, // DMFC0
             0x4084_6000, // MTC0 Status
-            0x40A2_3800, // DMTC0 unsupported register shape
+            0x40A2_3800, // DMTC0
             0x4100_0001, // BC0F
             0x4101_0001, // BC0T
             0x4102_0001, // BC0FL
@@ -1852,6 +1853,7 @@
             };
             let catalog = catalog_of(&words);
             let mut ctx = RecompContext::new();
+            ctx.set_ll_reservation(0x8000_0040, 4);
             ctx.cop0_status = 2 << 3;
             ctx.set_r(2, 0x1122_3344_5566_7788);
             ctx.cop0_epc = 0x8000_2000;
@@ -1859,7 +1861,6 @@
             ctx.cop0_index = 7;
             ctx.cop0_page_mask = 0x6000;
             ctx.cop0_entry_hi = 0x1234_500A;
-            ctx.set_ll_reservation(0x8000_0040, 4);
             let random = ctx.read_cop0(1);
 
             let run = run(&catalog, VA, 4, &mut ctx).unwrap();

@@ -46,10 +46,11 @@ const BC1T: u32 = 0x4501_0001;
 const J_NOWHERE: u32 = 0x0820_0000; // j 0x80800000
 const JAL_NOWHERE: u32 = 0x0C20_0000;
 const J_LIMIT: u32 = 0x0800_0800; // j 0x80002000
-const DMFC0_COUNT: u32 = 0x4028_4800;
-const MFC0_R7: u32 = 0x4008_3800;
+const DMFC2: u32 = 0x4828_4800;
+const MFC2: u32 = 0x4808_3800;
 const LINE_MISS: u32 = 19 + 30;
 const CU1: u32 = 0x2000_0000;
+const CU2: u32 = 0x4000_0000;
 const FR: u32 = 0x0400_0000;
 
 /// Code to run, and the part of it that is compiled.
@@ -307,8 +308,8 @@ fn scenarios() -> (Vec<Program>, String) {
     let bc1 = short("bc1", &[BC1T, ADDIU_T1]);
     let jump_nowhere = short("jump_nowhere", &[J_NOWHERE, NOP]);
     let call_nowhere = short("call_nowhere", &[JAL_NOWHERE, NOP]);
-    let dmfc0 = short("dmfc0", &[DMFC0_COUNT, JR_RA, NOP]);
-    let mfc0 = short("mfc0", &[MFC0_R7, JR_RA, NOP]);
+    let dmfc2 = short("dmfc2", &[DMFC2, JR_RA, NOP]);
+    let mfc2 = short("mfc2", &[MFC2, JR_RA, NOP]);
     let full = |program,
                 name,
                 entry: u32,
@@ -615,20 +616,24 @@ fn scenarios() -> (Vec<Program>, String) {
             &[],
             (LINE_MISS, old_t1, 0),
         ),
-        case(
+        full(
             11,
-            "an unsupported dmfc0",
+            "an unsupported dmfc2",
             0x8000_2000,
             3,
             &[],
+            &[],
+            CU2,
             (0, old_t1, 0),
         ),
-        case(
+        full(
             12,
-            "an unsupported mfc0",
+            "an unsupported mfc2",
             0x8000_2000,
             3,
             &[],
+            &[],
+            CU2,
             (0, old_t1, 0),
         ),
     ];
@@ -644,8 +649,8 @@ fn scenarios() -> (Vec<Program>, String) {
         bc1,
         jump_nowhere,
         call_nowhere,
-        dmfc0,
-        mfc0,
+        dmfc2,
+        mfc2,
         loop_branch,
         loop_use,
         store_next,
@@ -1034,8 +1039,8 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
         ),
         ("a turn in user mode", "UserMode"),
         ("Count in a delay slot", "CountInDelaySlot"),
-        ("an unsupported dmfc0", "Unsupported"),
-        ("an unsupported mfc0", "Unsupported"),
+        ("an unsupported dmfc2", "Unsupported"),
+        ("an unsupported mfc2", "Unsupported"),
         ("a jump in a delay slot", "TransferInDelaySlot"),
         ("ERET in a delay slot", "EretInDelaySlot"),
         (
@@ -1343,7 +1348,7 @@ fn straight(rng: &mut Rng, fr: bool) -> u32 {
             // mfc0 rt, Random and Status
             2 | 3 => 0x4000_0800 | rt << 16,
             4 => 0x4000_6000 | rt << 16,
-            // Any other COP0 move, supported or not.
+            // Any other COP0 move.
             5 => 0x4000_0000 | rng.pick(&[0, 1, 4, 5]) << 21 | rt << 16 | rng.below(32) << 11,
             _ => 0x4400_0000 | rng.pick(&[0, 4]) << 21 | rt << 16 | rng.below(32) << 11,
         },

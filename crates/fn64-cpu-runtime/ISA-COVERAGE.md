@@ -175,13 +175,19 @@ all decode. The other CO=1 function codes decode as `ReservedCop0`: they need
 COP0 access and then do nothing, except code 0x10, which raises Reserved
 Instruction (`docs/HARDWARE-AMBIGUITY.md`, entry 25). Code discovery and the
 whole-ROM recompiler still count both kinds as undecodable, because compilers
-never emit them and their words are also the floats 32.0 to 256.0. Index (0), Random (1), EntryLo0/1 (2/3), Context (4), PageMask (5), Wired (6),
+never emit them and their words are also the floats 32.0 to 512.0.
+
+MFC0, DMFC0, MTC0 and DMTC0 reach all 32 registers in the generated and the
+interpreted lanes, from one table (`src/runtime/cop0.rs`) with the field widths
+of the manual's sections 5.4 and 6.3. Index (0), Random (1), EntryLo0/1 (2/3), Context (4), PageMask (5), Wired (6),
 BadVAddr (8), Count (9), EntryHi (10), Compare (11), Status (12), Cause (13), EPC (14),
-WatchLo/Hi (18/19), XContext (20), and ErrorEPC (30) have typed 32-bit reads; writable
-registers other than BadVAddr/Random have modeled typed writes. Cause accepts
-its two writable software-pending bits while preserving hardware-pending lines.
-The arbitrary-PC lanes also implement DMFC0 for BadVAddr, EntryHi, and XContext
-and DMTC0 for EntryHi and XContext, retaining the full 64-bit address fields.
+PRId (15), Config (16), LLAddr (17), WatchLo/Hi (18/19), XContext (20), PErr
+(26), CacheErr (27), TagLo/Hi (28/29) and ErrorEPC (30) are the assigned ones.
+Context, BadVAddr, EntryHi, EPC, XContext and ErrorEPC hold 64 bits. Cause
+accepts its two writable software-pending bits while preserving hardware-pending
+lines. LL and LLD set LLAddr. `docs/HARDWARE-AMBIGUITY.md`, entry 27, covers the
+unassigned registers and what the manual leaves undefined. DMFC0 and DMTC0 raise
+Reserved Instruction in 32-bit User and Supervisor mode, once COP0 is usable.
 Indexed TLB
 write/read/probe and random-indexed write share one 32-entry raw management
 array in both arbitrary-PC generated and interpreted lanes. The public manual supplies
@@ -214,21 +220,19 @@ retaining both PTEBase fields and ASID, and selects the first-level XTLB vector;
 nested misses still use the common vector. Multiple matches and unsupported
 PageMask encodings trap loudly. Full 64-bit instruction-PC admission remains
 open because GuestPc, ExecutionKey, and code-catalog identity are still u32;
-generated-lane translated physical device routing is also open. Other
-doubleword COP0 register moves remain host-boundary traps. In the arbitrary-PC
-bank lane, ERET selects ErrorEPC/ERL or EPC/EXL, clears the LL reservation, and
+generated-lane translated physical device routing is also open. In the arbitrary-PC
+bank lane, ERET selects the low word of ErrorEPC/ERL or EPC/EXL, clears the LL reservation, and
 returns a typed resolved transfer; the historical whole-function lane still
 traps because its callable ABI cannot return a transfer. BC0 uses a typed
 condition input, but CACHE does not synthesize Status.CH. Privileged-
 instruction admission is shared and exhaustive across the two arbitrary-PC
 lanes: every decoded MFC0/DMFC0/MTC0/DMTC0, BC0*, TLB management, and ERET
-shape checks kernel-or-Status.CU0 before register-shape validation, condition
+shape checks kernel-or-Status.CU0 before its register, condition
 sampling, Random advancement, TLB mutation, LLbit clearing, or a delay-slot
 effect. Unauthorized User/Supervisor execution returns Coprocessor Unusable
 (ExcCode 11) with Cause.CE=0 and precise PC/EPC/BD/accounting; kernel execution
 remains authorized with CU0 clear, while User/Supervisor execution is
-authorized with CU0 set. Authorized but unsupported register shapes remain
-loud. Reserved Instruction behavior is not yet a complete VR4300 model, so
+authorized with CU0 set. Reserved Instruction behavior is not yet a complete VR4300 model, so
 COP0 is encoding-complete but not a complete privileged CPU/MMU model. These
 boundaries follow the VR4300 User's Manual chapters 3 and 6 already cited
 above; no runtime implementation is an authority for them.

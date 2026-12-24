@@ -55,7 +55,7 @@ impl GuestThread {
     fn dispatch_to(self, resumed: u32, bytes: &mut [u8]) -> BlockRun {
         let mut ctx = RsContext::new();
         ctx.cop0_status = 1 << 1;
-        ctx.cop0_epc = resumed;
+        ctx.cop0_epc = resumed.into();
         ctx.set_r(4, BASE | u64::from(self.at));
         ctx.set_r(8, 4);
         ctx.set_r(29, i64::from(self.sp as i32) as u64);

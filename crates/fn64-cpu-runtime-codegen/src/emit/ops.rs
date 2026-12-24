@@ -182,7 +182,8 @@ pub(super) fn emit_fpu_compare(
     }
 }
 
-/// Emit the shared kernel-or-Status.CU0 check before any COP0-visible effect.
+/// Emit the shared kernel-or-Status.CU0 check before any COP0-visible effect,
+/// and the 32-bit-mode check for DMFC0 and DMTC0 behind it.
 /// A COP0 branch is guarded before its delay slot; a COP0 instruction in
 /// another branch's delay slot retains the branch EPC and sets Cause.BD.
 pub(super) fn emit_bank_cop0_guard(
@@ -194,31 +195,55 @@ pub(super) fn emit_bank_cop0_guard(
     bank: BankId,
     already_counted: bool,
 ) {
-    if !instr.requires_cop0() {
-        return;
+    let mut guard = |refused: &str, exception: &str, coprocessor: &str| {
+        let _ = writeln!(out, "            if {refused} {{");
+        if !already_counted {
+            let _ = writeln!(out, "                executed += 1;");
+        }
+        let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
+        let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
+        let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
+        let _ = writeln!(
+            out,
+            "                        exception: CpuException::{exception},"
+        );
+        let _ = writeln!(
+            out,
+            "                        epc: GuestPc::new({epc:#010X}),"
+        );
+        let _ = writeln!(out, "                        branch_delay: {branch_delay},");
+        let _ = writeln!(out, "                        instruction_code: 0,");
+        let _ = writeln!(out, "                        bad_vaddr: None,");
+        let _ = writeln!(out, "                        coprocessor: {coprocessor},");
+        let _ = writeln!(out, "                    }},");
+        let _ = writeln!(out, "                }}));");
+        let _ = writeln!(out, "            }}");
+    };
+    if instr.requires_cop0() {
+        guard("!ctx.cop0_usable()", "CoprocessorUnusable", "Some(0)");
     }
-    let _ = writeln!(out, "            if !ctx.cop0_usable() {{");
-    if !already_counted {
-        let _ = writeln!(out, "                executed += 1;");
+    if instr.is_doubleword_cop0_move() {
+        guard(
+            "ctx.doubleword_cop0_move_reserved()",
+            "ReservedInstruction",
+            "None",
+        );
     }
-    let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
-    let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-    let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
-    let _ = writeln!(
-        out,
-        "                        exception: CpuException::CoprocessorUnusable,"
-    );
-    let _ = writeln!(
-        out,
-        "                        epc: GuestPc::new({epc:#010X}),"
-    );
-    let _ = writeln!(out, "                        branch_delay: {branch_delay},");
-    let _ = writeln!(out, "                        instruction_code: 0,");
-    let _ = writeln!(out, "                        bad_vaddr: None,");
-    let _ = writeln!(out, "                        coprocessor: Some(0),");
-    let _ = writeln!(out, "                    }},");
-    let _ = writeln!(out, "                }}));");
-    let _ = writeln!(out, "            }}");
+}
+
+/// The value of COP0 register `reg` as emitted code reads it. `None` where the
+/// lane has no instruction clock to run Random.
+fn cop0_read(mem_fault: &MemFault, reg: u8) -> Option<String> {
+    Some(match (Cop0ReadSource::of(reg), mem_fault) {
+        (Cop0ReadSource::Count, MemFault::Panic) => "ctx.cop0_count".to_owned(),
+        (Cop0ReadSource::Count, MemFault::Fault { .. }) => {
+            "ctx.read_cop0_count_interior(executed)".to_owned()
+        }
+        (Cop0ReadSource::Random, MemFault::Panic) => return None,
+        (Cop0ReadSource::Random | Cop0ReadSource::Register, _) => {
+            format!("ctx.read_cop0_64({reg})")
+        }
+    })
 }
 
 /// Guard optional coprocessors before any visible effect. A branch checks
@@ -1325,82 +1350,19 @@ pub(super) fn emit_straight(
 
         // --- COP0 system control ---
         //
-        // The typed context owns the modeled COP0 state. Unsupported
-        // registers remain loud; the block lane separately expresses ERET as
-        // a typed arbitrary-PC transfer.
-        Mfc0 { rt, cop0d } => match fn64_cpu_runtime::runtime::Cop0ReadSupport::classify(cop0d) {
-            fn64_cpu_runtime::runtime::Cop0ReadSupport::Count => match mem_fault {
-                MemFault::Panic => {
-                    line(out, format!("ctx.set_r32({}, ctx.cop0_count as i32);", rt))
-                }
-                MemFault::Fault { .. } => line(
-                    out,
-                    format!(
-                        "ctx.set_r32({}, ctx.read_cop0_count_interior(executed) as i32);",
-                        rt
-                    ),
-                ),
-            },
-            fn64_cpu_runtime::runtime::Cop0ReadSupport::Random
-                if matches!(mem_fault, MemFault::Fault { .. }) =>
-            {
-                line(
-                    out,
-                    format!("ctx.set_r32({}, ctx.read_cop0(1) as i32);", rt),
-                )
-            }
-            fn64_cpu_runtime::runtime::Cop0ReadSupport::Direct => {
-                if cop0d == 11 {
-                    line(
-                        out,
-                        format!("ctx.set_r32({}, ctx.cop0_compare as i32);", rt),
-                    )
-                } else {
-                    line(
-                        out,
-                        format!("ctx.set_r32({}, ctx.read_cop0({}) as i32);", rt, cop0d),
-                    )
-                }
-            }
-            fn64_cpu_runtime::runtime::Cop0ReadSupport::Random
-            | fn64_cpu_runtime::runtime::Cop0ReadSupport::Unsupported => unsupported(
-                out,
-                format!("unsupported mfc0 from COP0 register {cop0d}"),
-            ),
+        // The typed context owns the modeled COP0 state. The block lane
+        // separately expresses ERET as a typed arbitrary-PC transfer.
+        Mfc0 { rt, cop0d } => match cop0_read(mem_fault, cop0d) {
+            Some(value) => line(out, format!("ctx.set_r32({rt}, {value} as i32);")),
+            None => unsupported(out, "mfc0 from Random requires an instruction clock".to_owned()),
         },
-        Mtc0 { rt, cop0d } => match fn64_cpu_runtime::runtime::Cop0WriteSupport::classify(cop0d) {
-            fn64_cpu_runtime::runtime::Cop0WriteSupport::Direct => line(
-                out,
-                format!("ctx.write_cop0({}, {});", cop0d, ru32(rt)),
-            ),
-            fn64_cpu_runtime::runtime::Cop0WriteSupport::Unsupported => unsupported(
-                out,
-                format!("unsupported mtc0 to COP0 register {cop0d}"),
-            ),
+        Dmfc0 { rt, cop0d } => match cop0_read(mem_fault, cop0d) {
+            Some(value) => line(out, format!("ctx.set_r({rt}, {value} as u64);")),
+            None => unsupported(out, "dmfc0 from Random requires an instruction clock".to_owned()),
         },
-        Dmfc0 { rt, cop0d }
-            if matches!(mem_fault, MemFault::Fault { .. }) && matches!(cop0d, 8 | 10 | 20) =>
-        {
-            line(
-                out,
-                format!("ctx.set_r({}, ctx.read_cop0_64({}));", rt, cop0d),
-            )
-        }
-        Dmtc0 { rt, cop0d }
-            if matches!(mem_fault, MemFault::Fault { .. }) && matches!(cop0d, 10 | 20) =>
-        {
-            line(
-                out,
-                format!("ctx.write_cop0_64({}, {});", cop0d, r(rt)),
-            )
-        }
-        Dmfc0 { cop0d, .. } => unsupported(
+        Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => line(
             out,
-            format!("unsupported dmfc0 from COP0 register {cop0d}"),
-        ),
-        Dmtc0 { cop0d, .. } => unsupported(
-            out,
-            format!("unsupported dmtc0 to COP0 register {cop0d}"),
+            format!("ctx.write_cop0_64({cop0d}, {});", r(rt)),
         ),
         Eret => unsupported(
             out,

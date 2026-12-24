@@ -577,7 +577,7 @@ mod tests {
             program.code().resolve_transfer(next.bank, vector),
             Ok(VECTOR)
         );
-        assert_eq!(ctx.cop0_epc, target.pc.get());
+        assert_eq!(ctx.cop0_epc, target.pc.sign_extended());
         timer.set_level(ctx, false);
     }
 

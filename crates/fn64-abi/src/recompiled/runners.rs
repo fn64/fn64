@@ -2781,7 +2781,7 @@ fn format_non_architectural_fault_telemetry(
     // contiguous).
     let cop0_status = ctx.cop0_status;
     let cop0_cause = ctx.cop0_cause;
-    let cop0_epc = ctx.cop0_epc;
+    let cop0_epc = ctx.cop0_epc as u32;
     let cop0_badvaddr = ctx.cop0_badvaddr;
     let indirect = ctx.indirect_transfer_observations();
     let indirect_start = indirect.len().saturating_sub(8);

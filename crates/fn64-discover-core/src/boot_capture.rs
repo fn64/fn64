@@ -1862,7 +1862,7 @@ fn execute_boot_capture_run_isolated(
             && (ctx.cop0_status & (STATUS_IE | STATUS_EXL | STATUS_ERL)) == STATUS_IE
             && vector_installed(0x8000_0180)
         {
-            ctx.cop0_epc = pc;
+            ctx.cop0_epc = pc as i32 as i64 as u64;
             ctx.cop0_cause &= !((1u32 << 31) | (0x1fu32 << 2));
             ctx.cop0_status |= STATUS_EXL;
             last_was_call = false;

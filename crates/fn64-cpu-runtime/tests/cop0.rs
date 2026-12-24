@@ -200,7 +200,7 @@ fn mtc0_compare_round_trips() {
     };
     let emitted = emit_function(&input);
     assert!(
-        emitted.contains("ctx.write_cop0(11, ctx.r_u32(4));"),
+        emitted.contains("ctx.write_cop0_64(11, ctx.r(4));"),
         "mtc0 $a0,$11 should write cop0_compare from $a0; emitted:\n{emitted}"
     );
 
@@ -217,14 +217,14 @@ fn mtc0_status_and_cause_use_the_typed_interrupt_state() {
         vram: 0x8000_1000,
         words: &[0x4084_6000, 0x03E0_0008, 0],
     });
-    assert!(status.contains("ctx.write_cop0(12, ctx.r_u32(4));"));
+    assert!(status.contains("ctx.write_cop0_64(12, ctx.r(4));"));
 
     let cause = emit_function(&FuncInput {
         name: "set_cause",
         vram: 0x8000_1000,
         words: &[0x4084_6800, 0x03E0_0008, 0],
     });
-    assert!(cause.contains("ctx.write_cop0(13, ctx.r_u32(4));"));
+    assert!(cause.contains("ctx.write_cop0_64(13, ctx.r(4));"));
 }
 
 // --- Decoder unit tests (known word -> right op), fail-against-bug. ---
@@ -287,9 +287,9 @@ fn reserved_cop0_functions_decode_as_no_ops_except_the_old_rfe_slot() {
 fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
     let cop0_words = [
         0x4002_4800, // MFC0
-        0x4022_3800, // DMFC0, deliberately unsupported register shape
+        0x4022_3800, // DMFC0
         0x4084_5800, // MTC0
-        0x40A2_3800, // DMTC0, deliberately unsupported register shape
+        0x40A2_3800, // DMTC0
         0x4100_0001, // BC0F
         0x4101_0001, // BC0T
         0x4102_0001, // BC0FL
@@ -510,13 +510,9 @@ fn privileged_ops_emit_loud_traps() {
     }
     let cases = [
         Case {
-            word: 0x40224800,
-            needle: "unsupported dmfc0",
+            word: 0x40220800,
+            needle: "dmfc0 from Random requires an instruction clock",
         }, // dmfc0
-        Case {
-            word: 0x40A24800,
-            needle: "unsupported dmtc0",
-        }, // dmtc0
         Case {
             word: 0x42000018,
             needle: "eret executed in recompiled code",
@@ -614,30 +610,11 @@ fn cache_and_sync_emit_noops() {
     );
 }
 
-/// A `mfc0` from an unsupported register decodes fine but
-/// its emitted body traps at runtime. Prove the emitted panic message names the
-/// register, so a game hitting it fails audibly with a diagnosable cause.
-#[test]
-fn unsupported_cop0_read_names_the_register() {
-    // mfc0 $t0, $7 : rt=8, rd=7 -> 0x40083800
-    assert_eq!(decode(0x40083800), Instruction::Mfc0 { rt: 8, cop0d: 7 });
-    let words = [0x40083800u32, 0x03E00008, 0x00000000];
-    let input = FuncInput {
-        name: "t",
-        vram: 0x80001000,
-        words: &words,
-    };
-    let emitted = emit_function(&input);
-    assert!(
-        emitted.contains("unsupported mfc0 from COP0 register 7"),
-        "unsupported read should name register 7:\n{emitted}"
-    );
-}
-
 #[test]
 fn modeled_exception_register_reads_emit_typed_accesses() {
     for (word, reg) in [
-        (0x4008_4000, 8u8),
+        (0x4008_3800, 7u8),
+        (0x4008_4000, 8),
         (0x4008_6000, 12),
         (0x4008_6800, 13),
         (0x4008_7000, 14),
@@ -649,7 +626,7 @@ fn modeled_exception_register_reads_emit_typed_accesses() {
             words: &[word, 0x03E0_0008, 0],
         });
         assert!(
-            emitted.contains(&format!("ctx.read_cop0({reg})")),
+            emitted.contains(&format!("ctx.read_cop0_64({reg})")),
             "COP0 register {reg} should use typed state:\n{emitted}"
         );
         assert!(!emitted.contains("panic!"));
@@ -702,11 +679,14 @@ fn arbitrary_pc_emission_models_random_and_tlbwr_but_legacy_functions_stay_loud(
         },
         LinkCallLowering::Pinned(&[]),
     );
-    assert!(emitted.contains("ctx.set_r32(2, ctx.read_cop0(1) as i32);"));
+    assert!(emitted.contains("ctx.set_r32(2, ctx.read_cop0_64(1) as i32);"));
     assert!(emitted.contains("ctx.tlbwr_record();"));
 
     for (word, needle) in [
-        (0x4002_0800, "unsupported mfc0 from COP0 register 1"),
+        (
+            0x4002_0800,
+            "mfc0 from Random requires an instruction clock",
+        ),
         (
             0x4200_0006,
             "tlbwr in whole-function code requires an instruction clock",
@@ -1010,12 +990,12 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
     });
     for reg in [15u8, 16, 28, 29] {
         assert!(
-            emitted.contains(&format!("ctx.read_cop0({reg})")),
-            "codegen must emit typed read_cop0({reg}):\n{emitted}"
+            emitted.contains(&format!("ctx.read_cop0_64({reg})")),
+            "codegen must emit typed read_cop0_64({reg}):\n{emitted}"
         );
         assert!(
-            emitted.contains(&format!("ctx.write_cop0({reg},")),
-            "codegen must emit typed write_cop0({reg}):\n{emitted}"
+            emitted.contains(&format!("ctx.write_cop0_64({reg},")),
+            "codegen must emit typed write_cop0_64({reg}):\n{emitted}"
         );
     }
     assert!(
@@ -1062,17 +1042,6 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
     );
     assert_eq!(ctx.r_u32(10), 0x1234_5678, "TagLo round-trips 32-bit value");
     assert_eq!(ctx.r_u32(11), 0, "TagHi is hardwired zero on VR4300");
-
-    // Verify the single shared COP0 classification table matches every modeled slot.
-    use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
-    for reg in [15u8, 16, 20, 28, 29] {
-        assert_eq!(Cop0ReadSupport::classify(reg), Cop0ReadSupport::Direct);
-    }
-    for reg in [15u8, 16, 28, 29] {
-        assert_eq!(Cop0WriteSupport::classify(reg), Cop0WriteSupport::Direct);
-    }
-    assert_eq!(Cop0ReadSupport::classify(7), Cop0ReadSupport::Unsupported);
-    assert_eq!(Cop0WriteSupport::classify(7), Cop0WriteSupport::Unsupported);
 }
 
 /// Retiring instructions one at a time or together moves Random identically

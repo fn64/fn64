@@ -141,7 +141,7 @@ fn guest_exception_census_child() {
         RsContext::new,
     );
     assert_eq!(
-        delay_slot.cop0_epc, 0x8000_4000,
+        delay_slot.cop0_epc, 0xffff_ffff_8000_4000,
         "delay-slot fault: EPC names the branch"
     );
     let host_defect = CpuFault {

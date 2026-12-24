@@ -1307,7 +1307,7 @@ fn irq_runner(
             )
         }
         IRQ_VECTOR => {
-            mem.store_w(0xFFFF_FFFF_8000_0000, ctx.cop0_epc);
+            mem.store_w(0xFFFF_FFFF_8000_0000, ctx.cop0_epc as u32);
             mem.store_w(0xFFFF_FFFF_8000_0004, ctx.cop0_cause);
             mem.store_w(0xFFFF_FFFF_8000_0008, ctx.cop0_status);
             mem.store_w(0xFFFF_FFFF_A460_0010, 1 << 1); // clear PI interrupt
@@ -1371,7 +1371,7 @@ fn timer_runner(
             )
         }
         IRQ_VECTOR => {
-            mem.store_w(0xFFFF_FFFF_8000_0020, ctx.cop0_epc);
+            mem.store_w(0xFFFF_FFFF_8000_0020, ctx.cop0_epc as u32);
             mem.store_w(0xFFFF_FFFF_8000_0024, ctx.cop0_cause);
             mem.store_w(0xFFFF_FFFF_8000_0028, ctx.cop0_count);
             ctx.write_cop0(11, ctx.cop0_compare);
@@ -1464,7 +1464,7 @@ fn brk_runner(
         BRK_VECTOR => {
             // Record the architectural state the vectoring produced so the
             // test can prove we reached the handler with a real BREAK frame.
-            mem.store_w(0xFFFF_FFFF_8000_0000, ctx.cop0_epc);
+            mem.store_w(0xFFFF_FFFF_8000_0000, ctx.cop0_epc as u32);
             mem.store_w(0xFFFF_FFFF_8000_0004, ctx.cop0_cause);
             BlockRun::new(BlockExit::ThreadReturn, 1)
         }
@@ -1556,7 +1556,7 @@ fn assert_canonical_break_parks_with_post_exception_publication(thread_id: Threa
     };
     assert_eq!(*thread, thread_id);
     assert_eq!(*canonical_charged_instructions_at_publication, 1);
-    assert_eq!(post_exception_cpu.cop0_epc, BRK_ENTRY.get());
+    assert_eq!(post_exception_cpu.cop0_epc, BRK_ENTRY.sign_extended());
     assert_eq!((post_exception_cpu.cop0_cause >> 2) & 0x1f, 9);
     assert!(matches!(
         fault,

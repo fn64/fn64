@@ -247,7 +247,7 @@ fn context(program: &Program, script: &Script) -> RecompContext {
         if rng.below(2) == 0 {
             snapshot.fcsr |= 1 << 24;
         }
-        snapshot.cop0_epc = rng.next();
+        snapshot.cop0_epc = rng.next().into();
         snapshot.cop0_badvaddr = u64::from(rng.next());
         snapshot.cop0_entry_hi = u64::from(rng.next()) & 0xe0ff;
     }

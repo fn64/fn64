@@ -12,7 +12,6 @@ use crate::emit::{
     emit_dense_bank_shard_runner_function_with_turns,
 };
 use fn64_cpu_runtime::execution::UnbackedFetchRegion;
-use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
 use fn64_cpu_runtime::{BankId, Instruction, MAX_DYNAMIC_BLOCK_INSTRUCTIONS, decode};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -80,15 +79,9 @@ fn native_form(instr: &Instruction, va: u32) -> Option<NativeForm> {
         | CEqS { .. } | CLtS { .. } | CLeS { .. } | CCondS { .. }
         | CEqD { .. } | CLtD { .. } | CLeD { .. } | CCondD { .. } => NativeForm::Straight,
 
-        Mfc0 { cop0d, .. } if Cop0ReadSupport::classify(*cop0d) != Cop0ReadSupport::Unsupported => {
+        Mfc0 { .. } | Dmfc0 { .. } | Mtc0 { .. } | Dmtc0 { .. } | Cache { .. } => {
             NativeForm::OutsideDelaySlot
         }
-        Mtc0 { cop0d, .. }
-            if Cop0WriteSupport::classify(*cop0d) != Cop0WriteSupport::Unsupported =>
-        {
-            NativeForm::OutsideDelaySlot
-        }
-        Cache { .. } => NativeForm::OutsideDelaySlot,
 
         Beq { .. } | Bne { .. } | Blez { .. } | Bgtz { .. } | Bltz { .. } | Bgez { .. }
         | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. }

@@ -1025,10 +1025,10 @@ fn programs() -> Vec<Program> {
             init_mem: &[],
         },
         Program {
-            name: "p_cop0_user_invalid_dmfc0",
+            name: "p_cop0_user_dmfc0",
             bank: 0x34,
             vram: BASE,
-            words: &[0x4022_3800], // dmfc0 $v0,$7 -- unsupported shape after guard
+            words: &[0x4022_3800], // dmfc0 $v0,$7
             entry: BASE,
             budget: 2,
             init_regs: &[],
@@ -1321,8 +1321,8 @@ struct State {{
     cop0_count: u32,
     cop0_compare: u32,
     cop0_random: u32,
-    cop0_epc: u32,
-    cop0_error_epc: u32,
+    cop0_epc: u64,
+    cop0_error_epc: u64,
     cop0_index: u32,
     cop0_page_mask: u32,
     cop0_entry_hi: u64,
@@ -1547,7 +1547,7 @@ fn assert_cop0_authority_case(
     let unauthorized = matches!(
         name,
         "p_cop0_user_mfc0"
-            | "p_cop0_user_invalid_dmfc0"
+            | "p_cop0_user_dmfc0"
             | "p_cop0_user_mtc0"
             | "p_cop0_user_tlbwi"
             | "p_cop0_user_eret"

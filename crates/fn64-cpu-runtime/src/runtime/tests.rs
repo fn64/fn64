@@ -120,6 +120,9 @@ fn context_from_evidence_for_test(
         cop0_watch_hi: snapshot.cop0_watch_hi,
         cop0_config: super::Vr4300ConfigReg::from_raw(snapshot.cop0_config),
         cop0_tag_lo: snapshot.cop0_tag_lo,
+        cop0_ll_addr: snapshot.cop0_ll_addr,
+        cop0_perr: snapshot.cop0_perr,
+        cop0_write_latch: snapshot.cop0_write_latch,
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
         indirect_transfers: std::collections::VecDeque::new(),
@@ -146,10 +149,10 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_cond = true;
     context.cop0_status = 0x5555_5555;
     context.cop0_cause = 0x6666_6666;
-    context.cop0_epc = 0x7777_7777;
-    context.cop0_error_epc = 0x8888_8888;
+    context.cop0_epc = 0x7070_7070_7777_7777;
+    context.cop0_error_epc = 0x8080_8080_8888_8888;
     context.cop0_badvaddr = 0x9999_9999_aaaa_aaaa;
-    context.cop0_context = 0xbbbb_bbbb;
+    context.cop0_context = 0xb0b0_b0b0_bbbb_bbbb;
     context.cop0_xcontext = 0xcccc_cccc_dddd_dddd;
     context.cop0_index = 17;
     context.tlb_entries.replace(std::array::from_fn(|index| TlbEntryRaw {
@@ -168,11 +171,17 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_watch_hi = 0x9abc_def0;
     context.write_cop0(16, 0x0f00_8003);
     context.cop0_tag_lo = 0x55aa_1234;
+    context.cop0_ll_addr = 0x0246_8ace;
+    context.cop0_perr = 0x5a;
+    context.cop0_write_latch = 0x1357_9bdf_0246_8ace;
     context.os_interrupt_mask = 0x1357_9bdf;
     context.set_thread_return_pc(Some(0xffff_fffc));
 
     let baseline = context.evidence_snapshot_v1();
     let restored = context_from_evidence_for_test(&baseline);
+    assert_eq!(restored.evidence_snapshot_v1(), baseline);
+    let mut restored = RecompContext::new();
+    restored.restore_evidence_snapshot_v1(&baseline);
     assert_eq!(restored.evidence_snapshot_v1(), baseline);
 
     macro_rules! changed {
@@ -216,6 +225,9 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_watch_hi ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_config ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_tag_lo ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_ll_addr ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_perr ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_write_latch ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.os_interrupt_mask ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.thread_return_pc = None);
 
@@ -297,7 +309,11 @@ fn boot_context_restores_gpr_hilo_and_modeled_cp0_state() {
     cp0[11] = 0x0506_0708;
     cp0[12] = 0x3404_0000;
     cp0[13] = 0x0000_0300;
+    cp0[14] = 0x8000_1234;
+    cp0[17] = 0x0246_8ace;
     cp0[20] = 0x1111_2222_3333_4444;
+    cp0[26] = 0x5a;
+    cp0[30] = 0xbfc0_0200;
     let boot = BootContext {
         schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
         producer: "synthetic debugger".to_string(),
@@ -332,6 +348,10 @@ fn boot_context_restores_gpr_hilo_and_modeled_cp0_state() {
     assert_eq!(ctx.cop0_status, 0x3404_0000);
     assert_eq!(ctx.cop0_cause, 0x0000_0300);
     assert_eq!(ctx.cop0_xcontext, 0x1111_2222_3333_4444);
+    assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_1234);
+    assert_eq!(ctx.read_cop0_64(17), 0x0246_8ace);
+    assert_eq!(ctx.read_cop0_64(26), 0x5a);
+    assert_eq!(ctx.cop0_error_epc, 0xffff_ffff_bfc0_0200);
     assert!(ctx.cop0_cond);
     assert!(ctx.boot_context_state_mismatches(&boot).unwrap().is_empty());
 
@@ -1053,13 +1073,14 @@ fn diagnostic_instruction_translation_sign_extends_a_32_bit_kseg_address() {
 }
 
 #[test]
-fn doubleword_cop0_moves_round_trip_entry_hi_and_xcontext() {
+fn doubleword_cop0_moves_keep_entry_hi_and_the_software_half_of_xcontext() {
     let mut ctx = RecompContext::new();
-    ctx.write_cop0_64(10, 0xc000_0088_7654_3051);
-    ctx.write_cop0_64(20, 0x1234_5679_0abc_def0);
-    assert_eq!(ctx.read_cop0_64(10), 0xc000_0088_7654_3051);
-    assert_eq!(ctx.read_cop0_64(20), 0x1234_5679_0abc_def0);
-    assert_eq!(ctx.read_cop0(10), 0x7654_3051);
+    ctx.write_cop0_64(10, 0xc000_0088_7654_3f51);
+    ctx.cop0_xcontext = 0x0abc_def0;
+    ctx.write_cop0_64(20, 0x1234_5679_7fff_ffff);
+    assert_eq!(ctx.read_cop0_64(10), 0xc000_0088_7654_2051);
+    assert_eq!(ctx.read_cop0_64(20), 0x1234_5678_0abc_def0);
+    assert_eq!(ctx.read_cop0(10), 0x7654_2051);
     assert_eq!(ctx.read_cop0(20), 0x0abc_def0);
 }
 

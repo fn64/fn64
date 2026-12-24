@@ -1,0 +1,431 @@
+//! Moves to and from every COP0 register, in the interpreter and in compiled
+//! native code.
+//!
+//! Both lanes are held to one table of values, because comparing them with each
+//! other cannot find a wrong result that they share. The fields are those of the
+//! VR4300 User's Manual (5.4, 6.3). What the manual leaves open is as
+//! n64-systemtest (MIT) `src/tests/cop0/mod.rs` and
+//! `src/tests/arithmetic/ll_sc.rs` at `747bf57c` have it, and
+//! `docs/HARDWARE-AMBIGUITY.md`, entry 27, says so.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+
+mod support;
+use support::current_dev_interpreter_link_spec;
+
+use fn64_cpu_runtime::{
+    run_bank, BankId, BlockExit, BlockRun, CodeBank, CodeCatalog, CpuFault, CpuFaultKind,
+    ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext, TlbEntryRaw,
+};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
+
+include!("support/cop0_registers_harness.rs");
+
+const BANK: u64 = 0x1145;
+const JR_RA: u32 = 0x03E0_0008;
+const NOP: u32 = 0;
+const ERET: u32 = 0x4200_0018;
+
+const V0: u32 = 2;
+const V1: u32 = 3;
+const A0: u32 = 4;
+const A1: u32 = 5;
+
+const EPC: u32 = 14;
+const LL_ADDR: u32 = 17;
+
+const fn mfc0(rt: u32, reg: u32) -> u32 {
+    0x4000_0000 | rt << 16 | reg << 11
+}
+const fn dmfc0(rt: u32, reg: u32) -> u32 {
+    0x4020_0000 | rt << 16 | reg << 11
+}
+const fn mtc0(rt: u32, reg: u32) -> u32 {
+    0x4080_0000 | rt << 16 | reg << 11
+}
+const fn dmtc0(rt: u32, reg: u32) -> u32 {
+    0x40A0_0000 | rt << 16 | reg << 11
+}
+
+struct Case {
+    name: String,
+    words: Vec<u32>,
+    status: u32,
+    args: [u64; 2],
+    want: String,
+}
+
+fn sign_extended(word: u64) -> u64 {
+    word as i32 as i64 as u64
+}
+
+/// `v0` and `v1` at the return.
+fn returns(v0: u64, v1: u64) -> String {
+    format!("{v0:#x} {v1:#x} to 0x80009000")
+}
+
+/// `(register, the bits software can write, the value of the others)`. Random,
+/// Wired and Count have their own cases.
+const FIELDS: [(u32, u64, u64); 22] = [
+    (0, 0x8000_003f, 0),                                // Index
+    (2, 0x3fff_ffff, 0),                                // EntryLo0
+    (3, 0x3fff_ffff, 0),                                // EntryLo1
+    (4, 0xffff_ffff_ff80_0000, 0x0055_5550),            // Context
+    (5, 0x01ff_e000, 0),                                // PageMask
+    (8, 0, 0x4444_3333_2222_1111),                      // BadVAddr
+    (10, 0xc000_00ff_ffff_e0ff, 0),                     // EntryHi
+    (11, 0xffff_ffff, 0),                               // Compare
+    (12, 0xff57_ffff, 1 << 21),                         // Status, with TS set
+    (13, 0x300, 0xb000_fc7c),                           // Cause
+    (14, u64::MAX, 0),                                  // EPC
+    (15, 0, 0xb22),                                     // PRId
+    (16, 0x0f00_800f, 0x7006_6460),                     // Config
+    (17, 0xffff_ffff, 0),                               // LLAddr
+    (18, 0xffff_fffb, 0),                               // WatchLo
+    (19, 0xf, 0),                                       // WatchHi
+    (20, 0xffff_fffe_0000_0000, 0x0000_0001_5555_5550), // XContext
+    (26, 0xff, 0),                                      // PErr
+    (27, 0, 0),                                         // CacheErr
+    (28, 0xffff_ffff, 0),                               // TagLo
+    (29, 0, 0),                                         // TagHi
+    (30, u64::MAX, 0),                                  // ErrorEPC
+];
+
+const UNASSIGNED: [u32; 7] = [7, 21, 22, 23, 24, 25, 31];
+
+/// Each leaves Status in kernel mode, where it is written there.
+const VALUES: [u64; 5] = [
+    0,
+    u64::MAX,
+    0x0123_4567_89ab_cdef,
+    0xfedc_ba98_7654_3212,
+    0xffff_ffff_0000_0000,
+];
+
+const MOVES: [(&str, fn(u32, u32) -> u32); 2] = [("mtc0", mtc0), ("dmtc0", dmtc0)];
+
+fn register_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let mut case = |name: String, words: &[u32], args, want| {
+        let mut words = words.to_vec();
+        words.extend([JR_RA, NOP]);
+        cases.push(Case {
+            name,
+            words,
+            status: 1 << 21,
+            args,
+            want,
+        });
+    };
+    for (name, write) in MOVES {
+        for value in VALUES {
+            for (reg, writable, fixed) in FIELDS {
+                let read = value & writable | fixed & !writable;
+                // The write to register 7 changes the latch.
+                case(
+                    format!("{name} {value:#x} to {reg}"),
+                    &[write(A0, reg), dmtc0(A1, 7), dmfc0(V0, reg), mfc0(V1, reg)],
+                    [value, 0x5a5a_5a5a_a5a5_a5a5],
+                    returns(read, sign_extended(read)),
+                );
+            }
+            // They read the last value written to any register, even to a
+            // read-only one.
+            for reg in UNASSIGNED {
+                for written in [reg, EPC, 8, 9, 15, 7] {
+                    case(
+                        format!("{name} {value:#x} to {written}, read from {reg}"),
+                        &[
+                            dmtc0(A1, reg),
+                            write(A0, written),
+                            dmfc0(V0, reg),
+                            mfc0(V1, reg),
+                        ],
+                        [value, 0x5a5a_5a5a_a5a5_a5a5],
+                        returns(value, sign_extended(value)),
+                    );
+                }
+            }
+        }
+        for value in [5, 31, 0xffff_ffff_0000_0011] {
+            let wired = value & 0xffff_ffff;
+            case(
+                format!("{name} {value:#x} to Wired"),
+                &[write(A0, 6), NOP, dmfc0(V0, 6), mfc0(V1, 6)],
+                [value, 0],
+                returns(wired, wired),
+            );
+        }
+        // A write leaves Random alone, which steps down from 31.
+        case(
+            format!("{name} to Random"),
+            &[write(A0, 1), NOP, dmfc0(V0, 1), mfc0(V1, 1)],
+            [7, 0],
+            returns(29, 28),
+        );
+        // Only the write itself is behind the first read, so Count has not
+        // moved. MFC0 sees one more tick.
+        case(
+            format!("{name} to Count"),
+            &[write(A0, 9), dmfc0(V0, 9), NOP, mfc0(V1, 9)],
+            [0x1234_5678_8765_4321, 0],
+            returns(0x8765_4321, sign_extended(0x8765_4322)),
+        );
+        // The PC is 32 bits wide.
+        case(
+            format!("{name} to EPC, then eret"),
+            &[write(A0, EPC), dmfc0(V0, EPC), mfc0(V1, EPC), ERET],
+            [0x1234_5678_8000_4000, 0],
+            "0x1234567880004000 0xffffffff80004000 to 0x80004000".to_owned(),
+        );
+    }
+    cases
+}
+
+/// LL and LLD leave bits 31:4 of the physical address in LLAddr.
+fn ll_addr_cases() -> Vec<Case> {
+    let ll = 0xC085_0000; // ll a1, 0(a0)
+    let lld = 0xD085_0000; // lld a1, 0(a0)
+    let sc = 0xE085_0008; // sc a1, 8(a0)
+    let scd = 0xF085_0008; // scd a1, 8(a0)
+    let read = |access: &[u32]| {
+        let mut words = access.to_vec();
+        words.extend([dmfc0(V0, LL_ADDR), mfc0(V1, LL_ADDR), JR_RA, NOP]);
+        words
+    };
+    [
+        ("ll from KSEG0", 0xffff_ffff_8000_0040, &[ll][..], 0x4),
+        ("ll from KSEG1", 0xffff_ffff_a000_1238, &[ll], 0x123),
+        ("lld from KSEG0", 0xffff_ffff_8000_0130, &[lld], 0x13),
+        ("ll from a mapped page", MAPPED + 0x140, &[ll], 0x214),
+        ("lld from a mapped page", MAPPED + 0x1040, &[lld], 0x304),
+        ("ll, then sc", 0xffff_ffff_8000_0040, &[ll, sc], 0x4),
+        ("lld, then scd", 0xffff_ffff_8000_0040, &[lld, scd], 0x4),
+    ]
+    .map(|(name, address, access, want)| Case {
+        name: name.to_owned(),
+        words: read(access),
+        status: 0,
+        args: [address, 0],
+        want: returns(want, want),
+    })
+    .into()
+}
+
+const EXL: u32 = 1 << 1;
+const ERL: u32 = 1 << 2;
+const SUPERVISOR: u32 = 1 << 3;
+const USER: u32 = 2 << 3;
+const UX: u32 = 1 << 5;
+const SX: u32 = 1 << 6;
+const KX: u32 = 1 << 7;
+const CU0: u32 = 1 << 28;
+
+/// What a mode makes of a word move, and of a doubleword move.
+const MODES: [(&str, u32, [Option<&str>; 2]); 15] = {
+    const UNUSABLE: Option<&str> = Some("CoprocessorUnusable Some(0)");
+    const RESERVED: Option<&str> = Some("ReservedInstruction None");
+    [
+        ("kernel", 0, [None, None]),
+        ("user", USER, [UNUSABLE, UNUSABLE]),
+        ("64-bit user", USER | UX, [UNUSABLE, UNUSABLE]),
+        ("user with CU0", USER | CU0, [None, RESERVED]),
+        ("64-bit user with CU0", USER | CU0 | UX, [None, None]),
+        ("user with CU0 and SX", USER | CU0 | SX, [None, RESERVED]),
+        ("user with CU0 and KX", USER | CU0 | KX, [None, RESERVED]),
+        ("user under EXL", USER | EXL, [None, None]),
+        ("user under ERL", USER | ERL, [None, None]),
+        ("supervisor", SUPERVISOR, [UNUSABLE, UNUSABLE]),
+        ("supervisor with CU0", SUPERVISOR | CU0, [None, RESERVED]),
+        (
+            "64-bit supervisor with CU0",
+            SUPERVISOR | CU0 | SX,
+            [None, None],
+        ),
+        (
+            "supervisor with CU0 and UX",
+            SUPERVISOR | CU0 | UX,
+            [None, RESERVED],
+        ),
+        (
+            "supervisor with CU0 and KX",
+            SUPERVISOR | CU0 | KX,
+            [None, RESERVED],
+        ),
+        ("supervisor under EXL", SUPERVISOR | EXL, [None, None]),
+    ]
+};
+
+fn mode_cases() -> Vec<Case> {
+    const INITIAL: [u64; 2] = [0x2222_2222_2222_2222, 0x3333_3333_3333_3333];
+    let mut cases = Vec::new();
+    for (mode, status, refusals) in MODES {
+        for (name, word, refused, v0) in [
+            ("mfc0", mfc0(V0, EPC), refusals[0], 0),
+            ("mtc0", mtc0(A0, EPC), refusals[0], INITIAL[0]),
+            ("dmfc0", dmfc0(V0, EPC), refusals[1], 0),
+            ("dmtc0", dmtc0(A0, EPC), refusals[1], INITIAL[0]),
+            // The mode decides before the register does.
+            (
+                "dmfc0 of an unassigned register",
+                dmfc0(V0, 7),
+                refusals[1],
+                0,
+            ),
+            (
+                "dmtc0 of an unassigned register",
+                dmtc0(A0, 7),
+                refusals[1],
+                INITIAL[0],
+            ),
+        ] {
+            let done = returns(v0, INITIAL[1]);
+            cases.push(Case {
+                name: format!("{name} in {mode} mode"),
+                words: vec![word, JR_RA, NOP],
+                status,
+                args: [0xffff_ffff_8765_4321, 0],
+                want: refused.map_or(done.clone(), |exception| {
+                    format!("{exception} at 0x80001000 epc 0x80001000 bd false after 1")
+                }),
+            });
+            cases.push(Case {
+                name: format!("{name} in a delay slot in {mode} mode"),
+                words: vec![JR_RA, word],
+                status,
+                args: [0xffff_ffff_8765_4321, 0],
+                want: refused.map_or(done, |exception| {
+                    format!("{exception} at 0x80001004 epc 0x80001000 bd true after 2")
+                }),
+            });
+        }
+    }
+    cases
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases = register_cases();
+    cases.extend(ll_addr_cases());
+    cases.extend(mode_cases());
+    cases
+}
+
+fn in_the_interpreter(case: &Case) -> (String, String) {
+    let bank = BankId::new(BANK);
+    let mut catalog = CodeCatalog::new();
+    catalog
+        .register(CodeBank::new(bank, GuestPc::new(VRAM), case.words.clone()).unwrap())
+        .unwrap();
+    report(case.status, case.args, |key, budget, ctx, mem| {
+        run_bank(&catalog, bank, key, budget, ctx, mem)
+    })
+}
+
+/// Every case that ends otherwise than its table says, so one run shows them all.
+fn mismatches<'a>(ends: impl Iterator<Item = (&'a Case, String)>) -> String {
+    let mut wrong = String::new();
+    for (case, end) in ends {
+        if end != case.want {
+            writeln!(wrong, "{}: got {end}, want {}", case.name, case.want).unwrap();
+        }
+    }
+    wrong
+}
+
+#[test]
+fn the_interpreter_moves_cop0_registers_like_the_hardware() {
+    let cases = cases();
+    let wrong = mismatches(cases.iter().map(|case| (case, in_the_interpreter(case).0)));
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn native_code_moves_cop0_registers_like_the_hardware_and_the_interpreter() {
+    let cases = cases();
+    let mut programs: Vec<&[u32]> = cases.iter().map(|case| &case.words[..]).collect();
+    programs.sort_unstable();
+    programs.dedup();
+
+    let mut source = format!(
+        "#![allow(unused_imports)]\nuse fn64_cpu_runtime::*;\nconst BANK: u64 = {BANK:#x};\n{}",
+        include_str!("support/cop0_registers_harness.rs")
+    );
+    for (index, words) in programs.iter().enumerate() {
+        source.push_str(&emit_bank_runner(
+            &BankInput {
+                name: &format!("program_{index}"),
+                bank: BankId::new(BANK),
+                vram: VRAM,
+                words,
+            },
+            LinkCallLowering::RuntimeResolved,
+        ));
+    }
+    source.push_str(
+        "type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\
+         const CASES: &[(Runner, u32, [u64; 2])] = &[\n",
+    );
+    for case in &cases {
+        let program = programs.binary_search(&&case.words[..]).unwrap();
+        writeln!(
+            source,
+            "(program_{program}, {}, {:?}),",
+            case.status, case.args
+        )
+        .unwrap();
+    }
+    source.push_str(
+        "];\nfn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    for &(runner, status, args) in CASES {
+        let (end, registers) = report(status, args, |key, budget, ctx, mem| {
+            Ok::<_, ()>(runner(key, budget, ctx, mem))
+        });
+        println!(\"{end}\\n{registers}\");
+    }
+}\n",
+    );
+
+    let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let source_path = out_dir.join("fn64_cop0_registers.rs");
+    let binary_path = out_dir.join("fn64_cop0_registers");
+    std::fs::write(&source_path, source).expect("write the native COP0 source");
+    let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    compile.arg("--edition=2021").arg(&source_path);
+    current_dev_interpreter_link_spec().apply_to_rustc(&mut compile);
+    let compiled = compile
+        .arg("-o")
+        .arg(&binary_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary_path)
+        .output()
+        .expect("run the native COP0 cases");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2 * cases.len());
+    let native = || cases.iter().zip(lines.chunks_exact(2));
+    let wrong = mismatches(native().map(|(case, lines)| (case, lines[0].to_owned())));
+    assert!(wrong.is_empty(), "\n{wrong}");
+    for (case, lines) in native() {
+        assert_eq!(
+            lines[1],
+            in_the_interpreter(case).1,
+            "registers after {}",
+            case.name
+        );
+    }
+}

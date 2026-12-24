@@ -1,0 +1,84 @@
+// Runs one program in one lane. The interpreter test includes this file, and so
+// does the source that the native test compiles.
+
+const VRAM: u32 = 0x8000_1000;
+/// A page of KUSEG that entry 0 maps to physical 0x2000.
+const MAPPED: u64 = 0x0040_0000;
+
+/// A context whose read-only and hardware-owned bits are not zero.
+fn context(status: u32, args: [u64; 2]) -> RecompContext {
+    let mut ctx = RecompContext::new();
+    ctx.set_r(2, 0x2222_2222_2222_2222);
+    ctx.set_r(3, 0x3333_3333_3333_3333);
+    ctx.set_r(4, args[0]);
+    ctx.set_r(5, args[1]);
+    ctx.set_r(31, 0xffff_ffff_8000_9000);
+    ctx.cop0_status = status;
+    ctx.cop0_context = 0x0055_5550;
+    ctx.cop0_badvaddr = 0x4444_3333_2222_1111;
+    ctx.cop0_cause = 0xb000_fc7c;
+    ctx.cop0_xcontext = 0x0000_0001_5555_5550;
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: MAPPED,
+            entry_lo0: 0x2 << 6 | 0b111,
+            entry_lo1: 0x3 << 6 | 0b111,
+        },
+    );
+    ctx
+}
+
+/// How the run ended, then all registers, on one line each.
+fn report<E: std::fmt::Debug>(
+    status: u32,
+    args: [u64; 2],
+    run: impl FnOnce(
+        ExecutionKey,
+        InstructionBudget,
+        &mut RecompContext,
+        &mut Rdram,
+    ) -> Result<BlockRun, E>,
+) -> (String, String) {
+    let mut ctx = context(status, args);
+    let mut storage = vec![0u8; 0x4000];
+    // A read of Count sees the stalls that earlier runs in this thread booked.
+    fn64_cpu_runtime::runtime::take_mmio_stall_cycles();
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(
+            ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),
+            InstructionBudget::new(16).unwrap(),
+            &mut ctx,
+            &mut Rdram::new(&mut storage),
+        )
+    }));
+    let end = match ended {
+        Ok(Ok(run)) => match run.exit {
+            BlockExit::ResolveTransfer { target_pc, .. } => {
+                format!("{:#x} {:#x} to {:#x}", ctx.r(2), ctx.r(3), target_pc.get())
+            }
+            BlockExit::Fault(CpuFault {
+                at,
+                kind:
+                    CpuFaultKind::Exception {
+                        exception,
+                        epc,
+                        branch_delay,
+                        bad_vaddr: None,
+                        coprocessor,
+                        ..
+                    },
+            }) => format!(
+                "{exception:?} {coprocessor:?} at {:#x} epc {:#x} bd {branch_delay} after {}",
+                at.pc.get(),
+                epc.get(),
+                run.instructions
+            ),
+            exit => format!("{exit:?}"),
+        },
+        Ok(Err(error)) => format!("{error:?}"),
+        Err(_) => "host panic".to_owned(),
+    };
+    (end, format!("{:?}", ctx.evidence_snapshot_v1()))
+}

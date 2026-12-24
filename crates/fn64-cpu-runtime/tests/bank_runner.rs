@@ -818,7 +818,7 @@ fn emitted_and_interpreted_doubleword_translation_register_moves_are_identical()
     let mut ictx = RecompContext::new();
     let mut actx = RecompContext::new();
     for ctx in [&mut ictx, &mut actx] {
-        ctx.set_r(4, 0x4000_0088_7654_205a);
+        ctx.set_r(4, 0x4000_0088_7654_3f5a);
         ctx.set_r(5, 0x1234_5678_9abc_def0);
         ctx.set_r(31, 0x8000_9000);
     }
@@ -841,7 +841,7 @@ fn emitted_and_interpreted_doubleword_translation_register_moves_are_identical()
     assert_eq!(irun, arun);
     assert_eq!(ictx.gprs(), actx.gprs());
     assert_eq!(ictx.cop0_entry_hi, 0x4000_0088_7654_205a);
-    assert_eq!(ictx.cop0_xcontext, 0x1234_5678_9abc_def0);
+    assert_eq!(ictx.cop0_xcontext, 0x1234_5678_0000_0000);
     assert_eq!(ictx.r_u64(2), ictx.cop0_entry_hi);
     assert_eq!(ictx.r_u64(3), ictx.cop0_xcontext);
     println!("doubleword-cop0-differential-ok");

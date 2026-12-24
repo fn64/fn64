@@ -327,7 +327,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
         PhysicalCodeBank::from_spans(
             bank,
             vec![
-                crate::fetch::PhysicalCodeSpan::new(bank, 0x0000_0040, vec![0x4022_4800]).unwrap(),
+                crate::fetch::PhysicalCodeSpan::new(bank, 0x0000_0040, vec![0x4802_4800]).unwrap(),
                 crate::fetch::PhysicalCodeSpan::new(bank, 0x0010_0000, vec![0x2402_0001]).unwrap(),
                 crate::fetch::PhysicalCodeSpan::new(bank, 0x0010_0ffc, vec![0x1000_0001]).unwrap(),
                 crate::fetch::PhysicalCodeSpan::new(bank, 0x0020_0000, vec![0x2402_0002]).unwrap(),
@@ -636,6 +636,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
         let mut mem = Rdram::new(&mut storage);
         let budget = InstructionBudget::new(2).unwrap();
         let mut ctx = RecompContext::new();
+        ctx.cop0_status = 1 << 30;
         let uncompiled = ExecutionKey::new(bank, GuestPc::new(0x8000_0040));
         #[cfg(feature = "dev-interpreter")]
         {
@@ -646,7 +647,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
                 BlockRun::new(
                     BlockExit::Fault(CpuFault {
                         at: uncompiled,
-                        kind: CpuFaultKind::UnsupportedInstruction { word: 0x4022_4800 },
+                        kind: CpuFaultKind::UnsupportedInstruction { word: 0x4802_4800 },
                     }),
                     0,
                 )

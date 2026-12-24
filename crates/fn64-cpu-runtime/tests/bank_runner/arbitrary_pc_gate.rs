@@ -718,7 +718,7 @@ fn main() {{
         &mut resolve_exception,
     ).unwrap();
     assert_eq!(dispatched_ctx.r_u32(8), 0x8000_6004);
-    assert_eq!(dispatched_ctx.cop0_epc, 0x8000_6004);
+    assert_eq!(dispatched_ctx.cop0_epc, 0xffff_ffff_8000_6004);
     assert_eq!((dispatched_ctx.cop0_cause >> 2) & 0x1F, 8);
     assert_eq!(dispatched_ctx.cop0_status & (1 << 1), 0);
     assert_eq!(dispatched.instructions, 5);
@@ -771,7 +771,7 @@ fn main() {{
         &mut resolve_address,
     ).unwrap();
     assert_eq!(address_dispatch_ctx.cop0_badvaddr, 0xffff_ffff_8000_0001);
-    assert_eq!(address_dispatch_ctx.cop0_epc, 0x8000_B004);
+    assert_eq!(address_dispatch_ctx.cop0_epc, 0xffff_ffff_8000_B004);
     assert_eq!((address_dispatch_ctx.cop0_cause >> 2) & 0x1F, 4);
     assert_eq!(address_dispatch_ctx.cop0_cause & (1 << 31), 0);
     assert_eq!(address_dispatch_ctx.cop0_status & (1 << 1), 0);
@@ -823,7 +823,7 @@ fn main() {{
     ).unwrap();
     assert_eq!((cop1_dispatch_ctx.cop0_cause >> 2) & 0x1F, 11);
     assert_eq!((cop1_dispatch_ctx.cop0_cause >> 28) & 0b11, 1);
-    assert_eq!(cop1_dispatch_ctx.cop0_epc, 0x8000_D004);
+    assert_eq!(cop1_dispatch_ctx.cop0_epc, 0xffff_ffff_8000_D004);
     assert_eq!(cop1_dispatch_ctx.cop0_status & (1 << 1), 0);
     assert_eq!(cop1_dispatched.instructions, 5);
     assert_eq!(cop1_dispatched.blocks, 2);
@@ -882,7 +882,7 @@ fn main() {{
     ).unwrap();
     assert_eq!((fp_dispatch_ctx.cop0_cause >> 2) & 0x1F, 15, "ExcCode 15 (FPE)");
     assert_eq!((fp_dispatch_ctx.cop0_cause >> 28) & 0b11, 0, "Cause.CE not set for FPE");
-    assert_eq!(fp_dispatch_ctx.cop0_epc, 0x8000_E004, "EPC advanced by the handler");
+    assert_eq!(fp_dispatch_ctx.cop0_epc, 0xffff_ffff_8000_E004, "EPC advanced by the handler");
     assert_eq!(fp_dispatch_ctx.cop0_cause & (1 << 31), 0, "Cause.BD clear (straight-line)");
     assert_eq!(fp_dispatch_ctx.cop0_status & (1 << 1), 0, "EXL cleared by ERET");
     assert_eq!(fp_dispatch_ctx.f_bits(0), 0xDEAD_BEEF, "trapping sqrt never wrote $f0");
@@ -1119,7 +1119,7 @@ fn main() {{
         &mut resolve_fetch,
     ).unwrap();
     assert_eq!(fetch_dispatch_ctx.cop0_badvaddr, 0xffff_ffff_8000_1002);
-    assert_eq!(fetch_dispatch_ctx.cop0_epc, 0x8000_1004);
+    assert_eq!(fetch_dispatch_ctx.cop0_epc, 0xffff_ffff_8000_1004);
     assert_eq!((fetch_dispatch_ctx.cop0_cause >> 2) & 0x1F, 4);
     assert_eq!(fetch_dispatch_ctx.cop0_cause & (1 << 31), 0);
     assert_eq!(fetch_dispatch_ctx.cop0_status & (1 << 1), 0);

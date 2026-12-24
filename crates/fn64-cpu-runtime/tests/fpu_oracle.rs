@@ -1640,7 +1640,10 @@ fn floating_point_exception_vectors_to_exccode_15() {
         Some(GuestPc::new(0x8000_0180)),
         "general vector, BEV=0"
     );
-    assert_eq!(ctx.cop0_epc, 0x8000_2000, "EPC = faulting instruction");
+    assert_eq!(
+        ctx.cop0_epc, 0xffff_ffff_8000_2000,
+        "EPC = faulting instruction"
+    );
     assert_eq!((ctx.cop0_cause >> 2) & 0x1F, 15, "Cause.ExcCode = 15");
     assert_eq!(
         ctx.cop0_cause & (1 << 31),
@@ -1665,7 +1668,7 @@ fn floating_point_exception_vectors_to_exccode_15() {
     };
     delay_fault.enter_exception(&mut delay_ctx);
     assert_eq!(
-        delay_ctx.cop0_epc, 0x8000_2004,
+        delay_ctx.cop0_epc, 0xffff_ffff_8000_2004,
         "EPC = the branch, not the slot"
     );
     assert_ne!(

@@ -1692,7 +1692,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
   Format 4 records the accessory in each controller port. A Controller Pak that
-  is not in its controller is not in the state.
+  is not in its controller is not in the state. Format 6 stores COP0 Context,
+  EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
+  COP0.
 - **A state records an accessory swap at any point.** Format 5 adds, per port,
   whether the slot is empty for a swap (since when, and what goes in next),
   whether the game has yet to see the new accessory, and whether its motor is

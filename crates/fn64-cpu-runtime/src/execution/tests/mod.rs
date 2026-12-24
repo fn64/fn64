@@ -248,7 +248,7 @@ use programs::mapped_observation_bank;
             fault.enter_exception(&mut ctx),
             Some(GuestPc::new(0x8000_0180))
         );
-        assert_eq!(ctx.cop0_epc, 0x8000_1000);
+        assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_1000);
         assert_ne!(ctx.cop0_status & (1 << 1), 0);
         assert_ne!(ctx.cop0_cause & (1 << 31), 0);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1F, 9);
@@ -275,7 +275,7 @@ use programs::mapped_observation_bank;
             fault.enter_exception(&mut ctx),
             Some(GuestPc::new(0x8000_0180))
         );
-        assert_eq!(ctx.cop0_epc, 0x8000_1800);
+        assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_1800);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1f, 15);
         assert_ne!(ctx.cop0_cause & (1 << 31), 0);
         assert_ne!(ctx.cop0_status & (1 << 1), 0);
@@ -330,7 +330,7 @@ use programs::mapped_observation_bank;
             Some(GuestPc::new(0x8000_0180))
         );
         assert_eq!(ctx.cop0_badvaddr, 0x8000_0001);
-        assert_eq!(ctx.cop0_epc, 0x8000_4000);
+        assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_4000);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1F, 4);
         assert_eq!(ctx.cop0_cause & (1 << 31), 0);
     }
@@ -339,7 +339,7 @@ use programs::mapped_observation_bank;
     fn tlb_refill_commits_translation_registers_and_selects_refill_vector() {
         let bank = BankId::new(0x71);
         let mut ctx = RecompContext::new();
-        ctx.cop0_context = 0xab80_0000;
+        ctx.cop0_context = 0x1234_5678_ab80_0000;
         ctx.cop0_entry_hi = 0x0000_0042;
         let fault = CpuFault {
             at: ExecutionKey::new(bank, GuestPc::new(0x8000_4000)),
@@ -358,7 +358,7 @@ use programs::mapped_observation_bank;
             Some(GuestPc::new(0x8000_0000))
         );
         assert_eq!(ctx.cop0_badvaddr, 0x1234_5678);
-        assert_eq!(ctx.cop0_context, 0xab89_1a20);
+        assert_eq!(ctx.cop0_context, 0x1234_5678_ab89_1a20);
         assert_eq!(ctx.cop0_entry_hi, 0x1234_4042);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1f, 2);
 
@@ -426,7 +426,7 @@ use programs::mapped_observation_bank;
         let mut ctx = RecompContext::new();
         assert_eq!(fault.enter_exception(&mut ctx), Some(GuestPc::new(0x8000_0180)));
         assert_eq!(ctx.cop0_badvaddr, 0xffff_ffff_8000_0402);
-        assert_eq!(ctx.cop0_epc, 0x8000_0402);
+        assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_0402);
     }
 
     /// In 32-bit kernel mode (KX=0) a TLB miss on a kseg2 PC commits the
@@ -451,7 +451,7 @@ use programs::mapped_observation_bank;
         ));
         assert_eq!(fault.enter_exception(&mut ctx), Some(GuestPc::new(0x8000_0000)));
         assert_eq!(ctx.cop0_badvaddr, 0xffff_ffff_c000_4000);
-        assert_eq!(ctx.cop0_epc, 0xc000_4000);
+        assert_eq!(ctx.cop0_epc, 0xffff_ffff_c000_4000);
         assert_eq!(ctx.cop0_entry_hi, 0xc000_00ff_c000_4051);
         assert_eq!(ctx.cop0_context, 0x0060_0020);
         assert_eq!(ctx.cop0_xcontext, 0x0000_0001_ffe0_0020);
@@ -492,7 +492,7 @@ use programs::mapped_observation_bank;
         };
 
         let mut ctx = RecompContext::new();
-        ctx.cop0_context = 0xab80_0000;
+        ctx.cop0_context = 0x1234_5678_ab80_0000;
         ctx.cop0_xcontext = 0x1234_5678_0000_0000;
         ctx.cop0_entry_hi = 0x51;
         assert_eq!(
@@ -500,10 +500,10 @@ use programs::mapped_observation_bank;
             Some(GuestPc::new(0x8000_0080))
         );
         assert_eq!(ctx.cop0_badvaddr, BAD_VADDR);
-        assert_eq!(ctx.cop0_context & 0xff80_0000, 0xab80_0000);
+        assert_eq!(ctx.cop0_context & !0x007f_ffff, 0x1234_5678_ab80_0000);
         assert_eq!(
             ctx.cop0_context & 0x007f_fff0,
-            ((BAD_VADDR as u32) >> 9) & 0x007f_fff0
+            (BAD_VADDR >> 9) & 0x007f_fff0
         );
         assert_eq!(
             ctx.cop0_xcontext & 0xffff_fffe_0000_0000,
@@ -670,7 +670,7 @@ use programs::mapped_observation_bank;
             );
             assert_eq!((ctx.cop0_cause >> 2) & 0x1F, 11);
             assert_eq!((ctx.cop0_cause >> 28) & 0b11, u32::from(coprocessor));
-            assert_eq!(ctx.cop0_epc, 0x8000_7000);
+            assert_eq!(ctx.cop0_epc, 0xffff_ffff_8000_7000);
         }
     }
 
@@ -688,7 +688,7 @@ use programs::mapped_observation_bank;
             enter_pending_interrupt(&mut ctx, interrupted),
             Some(GuestPc::new(0x8000_0180))
         );
-        assert_eq!(ctx.cop0_epc, interrupted.get());
+        assert_eq!(ctx.cop0_epc, interrupted.sign_extended());
         assert_ne!(ctx.cop0_status & (1 << 1), 0);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1F, 0);
         assert_eq!(ctx.cop0_cause & (1 << 31), 0);

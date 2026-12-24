@@ -917,7 +917,7 @@ fn observe_block_host_boundary(
             cop0_compare: ctx.cop0_compare,
             cop0_status: ctx.cop0_status,
             cop0_cause: ctx.cop0_cause,
-            cop0_epc: ctx.cop0_epc,
+            cop0_epc: ctx.cop0_epc as u32,
         });
         BLOCK_HOST_BOUNDARY_HISTORY_LIMIT.with(|limit| {
             if let Some(limit) = limit.get() {

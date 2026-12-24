@@ -106,7 +106,7 @@ fn build_catalog() -> PhysicalCodeCatalog {{
     catalog
 }}
 
-fn state(ctx: &RecompContext) -> ([u64; 32], u32, u32, u32, u64, u32, u64) {{
+fn state(ctx: &RecompContext) -> ([u64; 32], u32, u32, u64, u64, u64, u64) {{
     (
         ctx.gprs(), ctx.cop0_status, ctx.cop0_cause, ctx.cop0_epc,
         ctx.cop0_badvaddr, ctx.cop0_context, ctx.cop0_entry_hi,

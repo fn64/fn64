@@ -735,23 +735,14 @@ impl FuncResult {
 /// Which runtime-trap class an instruction emits, if any (mirrors emit.rs's
 /// `panic!(...)` arms). `None` for ordinary instructions.
 fn trap_kind(instr: &Instruction) -> Option<&'static str> {
-    use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
+    use fn64_cpu_runtime::runtime::Cop0ReadSource;
     use Instruction::*;
     Some(match instr {
-        Mfc0 { cop0d, .. }
-            if matches!(
-                Cop0ReadSupport::classify(*cop0d),
-                Cop0ReadSupport::Direct | Cop0ReadSupport::Count
-            ) =>
+        Mfc0 { cop0d, .. } | Dmfc0 { cop0d, .. }
+            if Cop0ReadSource::of(*cop0d) == Cop0ReadSource::Random =>
         {
-            return None;
+            "cop0-move"
         }
-        Mtc0 { cop0d, .. } if Cop0WriteSupport::classify(*cop0d) == Cop0WriteSupport::Direct => {
-            return None;
-        }
-        Tlbwi | Tlbp | Tlbr => return None,
-        Mfc0 { .. } | Mtc0 { .. } => "cop0-move",
-        Dmfc0 { .. } | Dmtc0 { .. } => "cop0-dmove",
         Eret => "eret",
         Tlbwr => "tlb",
         Mfc2 { .. } | Mtc2 { .. } | Cfc2 { .. } | Ctc2 { .. } => "cop2",
@@ -1392,6 +1383,9 @@ mod tests {
             Instruction::Mtc0 { rt: 2, cop0d: 11 },
             Instruction::Mfc0 { rt: 2, cop0d: 12 },
             Instruction::Mtc0 { rt: 2, cop0d: 12 },
+            Instruction::Dmfc0 { rt: 2, cop0d: 9 },
+            Instruction::Dmfc0 { rt: 2, cop0d: 14 },
+            Instruction::Dmtc0 { rt: 2, cop0d: 14 },
             Instruction::Tlbwi,
             Instruction::Tlbp,
             Instruction::Tlbr,

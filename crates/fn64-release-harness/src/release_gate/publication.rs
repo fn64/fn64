@@ -44,10 +44,10 @@ pub(super) fn encode_publication_cpu_snapshot(
                 | fn64_cpu_runtime::CpuInterruptLine::TIMER.cause_bit())
     };
     push_u32(out, cop0_cause);
-    push_u32(out, snapshot.cop0_epc);
-    push_u32(out, snapshot.cop0_error_epc);
+    push_u32(out, snapshot.cop0_epc as u32);
+    push_u32(out, snapshot.cop0_error_epc as u32);
     push_u64(out, snapshot.cop0_badvaddr);
-    push_u32(out, snapshot.cop0_context);
+    push_u32(out, snapshot.cop0_context as u32);
     push_u64(out, snapshot.cop0_xcontext);
     push_u32(out, snapshot.cop0_index);
     for entry in snapshot.tlb_entries {
@@ -65,9 +65,16 @@ pub(super) fn encode_publication_cpu_snapshot(
     push_u32(out, snapshot.cop0_watch_lo);
     push_u32(out, snapshot.cop0_watch_hi);
     // operational-thread-publication-digests v1/v2 pin this wire layout;
-    // `cop0_config` and `cop0_tag_lo` are bound in `RecompContextEvidenceSnapshotV1`
-    // and `polling_stutter` digests pending a versioned publication-wire bump.
-    let _ = (snapshot.cop0_config, snapshot.cop0_tag_lo);
+    // these registers and the upper halves of EPC, ErrorEPC and Context are bound
+    // in `RecompContextEvidenceSnapshotV1` and `polling_stutter` digests pending a
+    // versioned publication-wire bump.
+    let _ = (
+        snapshot.cop0_config,
+        snapshot.cop0_tag_lo,
+        snapshot.cop0_ll_addr,
+        snapshot.cop0_perr,
+        snapshot.cop0_write_latch,
+    );
     push_u32(out, snapshot.os_interrupt_mask);
     push_option_u32(out, snapshot.thread_return_pc);
     Ok(())

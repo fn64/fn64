@@ -614,12 +614,22 @@ fn known(
     found: &TurnDifference,
     until: Option<u32>,
 ) -> Option<Known> {
-    if start.machine.ctx.in_kernel_mode() {
+    // The turn starts outside kernel mode, or a write to Status leaves it.
+    let left_at = if start.machine.ctx.in_kernel_mode() {
+        let at = dynamic.fault().map(|fault| fault.at.pc.get());
+        at.filter(|&pc| pc > start.pc && writes_status(start.word(pc - 4)))
+    } else {
+        Some(start.pc)
+    };
+    let refused = left_at
+        .map(|pc| (pc, start.after(catalog, (pc - start.pc) / 4)))
+        .filter(|(_, before)| !before.machine.ctx.in_kernel_mode());
+    let Some((pc, before)) = refused else {
         return known_instruction(start, catalog, native, dynamic, found);
-    }
+    };
     // The dynamic lane raises the address error and does nothing else.
-    let refusal = CpuFault::instruction_address_error(start.key(start.pc));
-    let refused = start.untouched().raising(refusal, 1);
+    let refusal = CpuFault::instruction_address_error(start.key(pc));
+    let refused = before.raising(refusal, (pc - start.pc) / 4 + 1);
     if !compare_turn(dynamic, &refused, false).is_empty() {
         return None;
     }
@@ -663,13 +673,19 @@ fn known_instruction(
         return None;
     }
     let slot = start.word(end - 4);
-    if slot & 0xffe0_ffff == 0x4000_4800 {
+    // MFC0 or DMFC0 of Count.
+    if slot & 0xffc0_ffff == 0x4000_4800 {
         let before = start.after(catalog, native.retired - 2);
         let ctx = &before.machine.ctx;
         // Both values follow from the state in front of the pair.
         let count = |retired: u32| {
             let elapsed = u32::from(before.half_count) + retired;
-            ctx.cop0_count.wrapping_add(elapsed / 2) as i32 as i64 as u64
+            let count = ctx.cop0_count.wrapping_add(elapsed / 2);
+            if slot >> 21 & 1 == 1 {
+                count.into()
+            } else {
+                count as i32 as i64 as u64
+            }
         };
         let rt = (slot >> 16 & 31) as usize;
         return (only(&format!("r{rt}"))
@@ -849,16 +865,8 @@ fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Opt
 
 /// What the resident lane says of an instruction that neither lane models.
 fn unsupported(word: u32) -> Option<String> {
-    let reg = word >> 11 & 31;
-    Some(match (word >> 26, word >> 21 & 31) {
-        (0x10, 0) => format!("unsupported mfc0 from COP0 register {reg}"),
-        (0x10, 1) => format!("unsupported dmfc0 from COP0 register {reg}"),
-        (0x10, 4) => format!("unsupported mtc0 to COP0 register {reg}"),
-        (0x10, 5) => format!("unsupported dmtc0 to COP0 register {reg}"),
-        (0x12 | 0x32 | 0x36 | 0x3a | 0x3e, _) => {
-            "COP2 access in recompiled code: COP2 is unused on the N64 and not modeled".to_owned()
-        }
-        _ => return None,
+    matches!(word >> 26, 0x12 | 0x32 | 0x36 | 0x3a | 0x3e).then(|| {
+        "COP2 access in recompiled code: COP2 is unused on the N64 and not modeled".to_owned()
     })
 }
 
@@ -887,6 +895,11 @@ fn taken(word: u32, ctx: &RecompContext) -> bool {
         0x11 => ctx.fpu_cond == when,
         _ => true,
     }
+}
+
+/// Whether `word` is MTC0 or DMTC0 to Status.
+fn writes_status(word: u32) -> bool {
+    word & 0xffc0_f800 == 0x4080_6000
 }
 
 fn is_conditional_trap(word: u32) -> bool {
@@ -947,7 +960,7 @@ fn enters_rightly(ctx: &RecompContext, fault: CpuFault) -> bool {
     let mut expected = ctx.evidence_snapshot_v1();
     let nested = expected.cop0_status & 1 << 1 != 0;
     if !nested {
-        expected.cop0_epc = epc.get();
+        expected.cop0_epc = epc.sign_extended();
         expected.cop0_cause = expected.cop0_cause & !(1 << 31) | u32::from(branch_delay) << 31;
     }
     expected.cop0_cause = expected.cop0_cause & !(0x1f << 2) | code << 2;

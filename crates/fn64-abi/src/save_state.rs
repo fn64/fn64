@@ -34,7 +34,9 @@ use std::collections::HashMap;
 /// Version 3 adds reserved RDP image format tags 5–7.
 /// Version 4 records the accessory in each port.
 /// Version 5 adds how far a swap of that accessory has got.
-pub const FORMAT_VERSION: u32 = 5;
+/// Version 6 stores Context, EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr
+/// and the last value written to COP0.
+pub const FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -138,7 +140,8 @@ cpu_codec!(
     cop0_count_write, cop0_compare_write, cop0_cond, cop0_status, cop0_cause, cop0_epc,
     cop0_error_epc, cop0_badvaddr, cop0_context, cop0_xcontext, cop0_index, cop0_entry_lo0,
     cop0_entry_lo1, cop0_page_mask, cop0_wired, cop0_entry_hi, cop0_random_phase, cop0_watch_lo,
-    cop0_watch_hi, cop0_config, cop0_tag_lo, os_interrupt_mask, thread_return_pc,
+    cop0_watch_hi, cop0_config, cop0_tag_lo, cop0_ll_addr, cop0_perr,
+    cop0_write_latch, os_interrupt_mask, thread_return_pc,
 );
 
 /// The parked runner: its CPU and where the next slice starts. The bank that

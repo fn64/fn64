@@ -592,7 +592,7 @@ pub fn enter_pending_interrupt(
     }
 
     ctx.provenance.interrupt(interrupted_pc);
-    ctx.cop0_epc = interrupted_pc.get();
+    ctx.cop0_epc = interrupted_pc.sign_extended();
     ctx.cop0_cause &= !(CAUSE_BD | CAUSE_EXCCODE_MASK);
     ctx.cop0_status |= STATUS_EXL;
     Some(GuestPc::new(if ctx.cop0_status & STATUS_BEV != 0 {
@@ -780,7 +780,7 @@ impl CpuFault {
 
         let was_exl = ctx.cop0_status & STATUS_EXL != 0;
         if !was_exl {
-            ctx.cop0_epc = epc.get();
+            ctx.cop0_epc = epc.sign_extended();
             if branch_delay {
                 ctx.cop0_cause |= CAUSE_BD;
             } else {
@@ -794,8 +794,8 @@ impl CpuFault {
                 // VA[31:13] as BadVPN2, XContext gets Region plus VA[39:13],
                 // and EntryHi gets Region/VPN2. Both context registers retain
                 // their software-owned PTEBase and EntryHi retains ASID.
-                let low = bad_vaddr as u32;
-                ctx.cop0_context = (ctx.cop0_context & 0xff80_0000) | ((low >> 9) & 0x007f_fff0);
+                ctx.cop0_context =
+                    (ctx.cop0_context & !0x007f_ffff) | ((bad_vaddr >> 9) & 0x007f_fff0);
                 ctx.cop0_xcontext = (ctx.cop0_xcontext & 0xffff_fffe_0000_0000)
                     | ((bad_vaddr >> 31) & 0x0000_0001_8000_0000)
                     | ((bad_vaddr >> 9) & 0x0000_0000_7fff_fff0);

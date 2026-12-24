@@ -138,6 +138,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/lib.rs", include_bytes!("lib.rs")),
     ("src/rom_image.rs", include_bytes!("rom_image.rs")),
     ("src/run_evidence.rs", include_bytes!("run_evidence.rs")),
+    ("src/runtime/cop0.rs", include_bytes!("runtime/cop0.rs")),
     (
         "src/runtime/fpu_ops.rs",
         include_bytes!("runtime/fpu_ops.rs"),
