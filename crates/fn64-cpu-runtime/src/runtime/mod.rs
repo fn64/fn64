@@ -662,8 +662,8 @@ pub struct RecompContext {
     pub cop0_page_mask: u32,
     cop0_wired: u32,
     pub cop0_entry_hi: u64,
-    /// Instruction-coupled position in the inclusive Random countdown
-    /// `[31, Wired]`, not yet reduced to its span: it advances at every guest
+    /// Instruction-coupled position in the inclusive Random countdown from 31
+    /// to Wired (see [`random_span`]), not yet reduced to its span: it advances at every guest
     /// instruction and is read almost never. Zero denotes Random=31, including
     /// after reset and every Wired write. Keeping the phase rather than a
     /// second writable register makes the lower bound structural.
@@ -712,6 +712,16 @@ pub struct RecompContext {
     indirect_transfers: std::collections::VecDeque<IndirectTransferObservation>,
     /// Run identity prevents an earlier measurement leaking into a later one.
     pub(crate) provenance: crate::run_evidence::Provenance,
+}
+
+/// How many values Random takes. It counts down from 31 to Wired, and passes
+/// from 0 to 63 on the way to a Wired above 31.
+const fn random_span(wired: u32) -> u32 {
+    if wired < 32 {
+        32 - wired
+    } else {
+        96 - wired
+    }
 }
 
 impl RecompContext {
@@ -776,7 +786,7 @@ impl RecompContext {
     /// Whether [`Self::restore_evidence_snapshot_v1`] accepts `snapshot`:
     /// Wired and Random must be in the range every live context keeps.
     pub fn accepts_evidence_snapshot_v1(snapshot: &RecompContextEvidenceSnapshotV1) -> bool {
-        snapshot.cop0_wired < 32 && snapshot.cop0_random_phase < 32 - snapshot.cop0_wired
+        snapshot.cop0_wired < 64 && snapshot.cop0_random_phase < random_span(snapshot.cop0_wired)
     }
 
     /// Replace every field [`Self::evidence_snapshot_v1`] captures, keeping
@@ -1356,13 +1366,11 @@ impl RecompContext {
     /// 31. Wired=31 therefore denotes the stable one-entry range containing 31.
     #[inline]
     pub fn cop0_random(&self) -> u32 {
-        31 - self.reduced_cop0_random_phase()
+        31u32.wrapping_sub(self.reduced_cop0_random_phase()) & 63
     }
 
     fn reduced_cop0_random_phase(&self) -> u32 {
-        // Boot validation and the MTC0 Wired trap both bound Wired at 31.
-        let span = u64::from(32 - self.cop0_wired);
-        (self.cop0_random_phase % span) as u32
+        (self.cop0_random_phase % u64::from(random_span(self.cop0_wired))) as u32
     }
 
     /// Advance Random by fn64's charged guest-instruction units.
@@ -1384,10 +1392,12 @@ impl RecompContext {
     ///
     /// Random is sampled before the TLBWR instruction itself advances the
     /// instruction clock, matching the ordinary read-before-retire ordering
-    /// used by the arbitrary-PC lanes.
+    /// used by the arbitrary-PC lanes. Bit 5 of Random is ignored (VR4300
+    /// User's Manual, 5.4.2).
     pub fn tlbwr_record(&mut self) {
-        let index = self.cop0_random() as usize;
-        self.tlb_entries.write(index, self.staged_tlb_entry());
+        let index = self.cop0_random() & 31;
+        self.tlb_entries
+            .write(index as usize, self.staged_tlb_entry());
     }
 
     /// `tlbr`: load the staged COP0 registers from the indexed TLB entry.

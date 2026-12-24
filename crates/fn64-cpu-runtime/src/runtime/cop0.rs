@@ -5,7 +5,7 @@
 //! unassigned register holds. `docs/HARDWARE-AMBIGUITY.md`, entry 27, says what
 //! fn64 does there and why.
 
-use super::{trap_unsupported, RecompContext, Vr4300ConfigReg, VR4300_PRID};
+use super::{RecompContext, Vr4300ConfigReg, VR4300_PRID};
 use crate::execution::CpuInterruptLine;
 
 const INDEX_WRITABLE: u32 = 1 << 31 | 0x3f;
@@ -17,6 +17,7 @@ const ENTRY_HI_WRITABLE: u64 = 0xc000_00ff_ffff_e0ff;
 const STATUS_WRITABLE: u32 = !(1 << 19 | 1 << 21 | 1 << 23);
 const CAUSE_WRITABLE: u32 = 0b11 << 8;
 const WATCH_LO_WRITABLE: u32 = !(1 << 2);
+const WIRED_WRITABLE: u32 = 0x3f;
 const WATCH_HI_WRITABLE: u32 = 0xf;
 const XCONTEXT_PTE_BASE: u64 = !0x0000_0001_ffff_ffff;
 const PERR_WRITABLE: u32 = 0xff;
@@ -139,12 +140,7 @@ impl RecompContext {
             }
             5 => self.cop0_page_mask = word & PAGE_MASK_WRITABLE,
             6 => {
-                if word > 31 {
-                    trap_unsupported(format!(
-                        "COP0 Wired value {word} exceeds the 32-entry VR4300 TLB"
-                    ));
-                }
-                self.cop0_wired = word;
+                self.cop0_wired = word & WIRED_WRITABLE;
                 self.cop0_random_phase = 0;
             }
             9 => {

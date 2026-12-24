@@ -167,8 +167,8 @@ fn register_cases() -> Vec<Case> {
                 }
             }
         }
-        for value in [5, 31, 0xffff_ffff_0000_0011] {
-            let wired = value & 0xffff_ffff;
+        for value in [5, 31, 32, 0xffff_ffff_0000_0011, 64, u64::MAX] {
+            let wired = value & 0x3f;
             case(
                 format!("{name} {value:#x} to Wired"),
                 &[write(A0, 6), NOP, dmfc0(V0, 6), mfc0(V1, 6)],
@@ -183,6 +183,25 @@ fn register_cases() -> Vec<Case> {
             [7, 0],
             returns(29, 28),
         );
+        // Random counts from 0 to 63 on its way to a Wired above 31.
+        for (wired, passed, [first, second]) in [
+            (32, 31, [0, 63]),
+            (32, 62, [33, 32]),
+            (32, 63, [32, 31]),
+            (62, 32, [63, 62]),
+            (62, 33, [62, 31]),
+            (63, 32, [63, 31]),
+        ] {
+            let mut words = vec![write(A0, 6)];
+            words.resize(passed, NOP);
+            words.extend([mfc0(V0, 1), mfc0(V1, 1)]);
+            case(
+                format!("Random {passed} after {name} {wired} to Wired"),
+                &words,
+                [wired, 0],
+                returns(first, second),
+            );
+        }
         // Only the write itself is behind the first read, so Count has not
         // moved. MFC0 sees one more tick.
         case(

@@ -1186,8 +1186,8 @@ that path.
   An unassigned register could read zero or stop fn64, as it did before.
 - **Affected ROMs.** None known; the corpus was not searched. Compiled 32-bit
   code keeps its GPRs sign-extended, so choice 1 changes nothing there.
-- **Not modelled.** A Wired value above 31 still stops fn64. A move takes effect
-  at once, without the CP0 hazards of the manual's chapter 19.
+- **Not modelled.** A move takes effect at once, without the CP0 hazards of the
+  manual's chapter 19.
 - **Capture.** Run the suite's COP0 tests on a console.
 
 ## 28. What TLBWI and TLBWR store
@@ -1435,3 +1435,20 @@ that path.
 - **Not modelled.** CFC1 from FCR1 to FCR30 still stops fn64. The suite's notes
   call what it reads garbage.
 - **Capture.** Run the suite's "CFC1 / CTC1" tests on a console.
+
+## 37. Random with a Wired value above 31
+
+- **Decision** (`random_span` and `RecompContext::tlbwr_record` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). Random counts down from 31 to 0,
+  goes on at 63, and starts again at 31 behind Wired. TLBWR ignores bit 5 of it.
+- **Sources.** The *VR4300 User's Manual* gives Wired and Random six bits, of
+  which TLB operations use the low five (5.4.2, p. 147; 5.4.4, p. 150). It does
+  not say how Random counts to a bound above its upper one. MIT nemu64-test 3.0.0
+  ([cop0/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/mod.rs),
+  `RandomDecrement`) expects this order. ISC `ares`
+  (`n64/cpu/interpreter-scc.cpp`, read 2026-12-24) reads any value of six bits,
+  and its TLBWR drops a write above 31, against the manual.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** Write Wired 40, then TLBWR after 36 instructions, and see whether
+  entry 27 changes.

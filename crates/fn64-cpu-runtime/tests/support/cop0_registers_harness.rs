@@ -50,7 +50,7 @@ fn report<E: std::fmt::Debug>(
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run(
             ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),
-            InstructionBudget::new(16).unwrap(),
+            InstructionBudget::new(128).unwrap(),
             &mut ctx,
             &mut Rdram::new(&mut storage),
         )

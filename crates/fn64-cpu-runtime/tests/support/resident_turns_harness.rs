@@ -667,7 +667,11 @@ fn known_instruction(
     let [a, b] = [native, dynamic].map(|left| left.machine.ctx.evidence_snapshot_v1());
     if only("random") {
         let steps = start.untaken_traps(catalog, native);
-        let span = 32 - b.cop0_wired;
+        let span = if b.cop0_wired < 32 {
+            32 - b.cop0_wired
+        } else {
+            96 - b.cop0_wired
+        };
         let stepped = (b.cop0_random_phase + steps) % span;
         return (a.cop0_random_phase == stepped).then_some(Known::RandomAfterUntakenTrap);
     }
@@ -874,13 +878,7 @@ fn unsupported(word: u32) -> Option<String> {
 
 /// Where the runtime has no model, whichever lane calls it.
 fn neither_lane_models(panic: &str) -> bool {
-    [
-        "FR=0 doubleword ",
-        "COP0 Wired value ",
-        "TLBP found multiple matching entries;",
-    ]
-    .iter()
-    .any(|cause| panic.starts_with(cause))
+    panic.starts_with("TLBP found multiple matching entries;")
 }
 
 /// Whether the conditional branch `word` is taken. Any other transfer is.

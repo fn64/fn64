@@ -745,22 +745,16 @@ fn random_counts_down_through_wired_and_tlbwr_samples_before_advancing() {
     );
 }
 
+/// TLBWR ignores bit 5 of Random (VR4300 User's Manual, 5.4.2).
 #[test]
-fn wired_outside_the_physical_tlb_stays_loud() {
+fn tlbwr_wraps_a_random_above_31_into_the_tlb() {
     let mut ctx = RecompContext::new();
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ctx.write_cop0(6, 32);
-    }))
-    .expect_err("Wired > 31 is architecturally undefined and must not be masked");
-    let message = panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .expect("Wired panic must be text");
-    assert_eq!(
-        message,
-        "COP0 Wired value 32 exceeds the 32-entry VR4300 TLB"
-    );
+    ctx.write_cop0(6, 40);
+    ctx.advance_cop0_random(36);
+    assert_eq!(ctx.read_cop0(1), 59);
+    ctx.cop0_entry_lo0 = 0x46;
+    ctx.tlbwr_record();
+    assert_eq!(ctx.tlb_entries[27].entry_lo0, 0x46);
 }
 
 #[test]
@@ -1048,7 +1042,7 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
 /// for every Wired bound, whichever arithmetic path a step takes.
 #[test]
 fn random_advance_is_additive_for_every_wired_bound() {
-    for wired in 0..32 {
+    for wired in 0..64 {
         let mut single = RecompContext::new();
         single.write_cop0(6, wired);
         for total in 0..100u32 {
@@ -1060,7 +1054,12 @@ fn random_advance_is_additive_for_every_wired_bound() {
                 single.cop0_random(),
                 "wired {wired}, {total} instructions"
             );
-            assert!((wired..32).contains(&together.cop0_random()));
+            let random = together.cop0_random();
+            assert!(if wired < 32 {
+                (wired..32).contains(&random)
+            } else {
+                random < 32 || (wired..64).contains(&random)
+            });
             single.advance_cop0_random(1);
         }
     }

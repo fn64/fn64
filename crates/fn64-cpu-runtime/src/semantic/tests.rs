@@ -854,7 +854,7 @@
             let foretold = raises(word, &ctx, &mut Rdram::new(&mut storage));
             assert!(storage.iter().all(|byte| *byte == 0x5a), "{word:#010x}");
             // With COP0 usable these raise nothing. A random operand can trap in
-            // fn64 instead, such as a Wired above 31.
+            // fn64 instead, such as a TLB entry that equals another.
             if decode(word).requires_cop0() && ctx.cop0_usable() {
                 assert!(!foretold, "{word:#010x}");
                 continue;

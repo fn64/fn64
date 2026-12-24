@@ -194,8 +194,9 @@ array in both arbitrary-PC generated and interpreted lanes. The public manual su
 Random's inclusive 31-through-Wired range and Wired-write reset to 31. Fn64's
 bounded clock policy advances once per charged block-runner instruction unit,
 including the existing second unit for an annulled likely slot; TLBWR samples
-before its own unit advances. This is not silicon cycle-timing evidence. Wired
-values outside the physical 32-entry TLB trap rather than being masked. Probe
+before its own unit advances. This is not silicon cycle-timing evidence. With
+Wired above 31, Random also passes through 63 down to Wired, and TLBWR uses its
+low five bits (`docs/HARDWARE-AMBIGUITY.md`, entry 37). Probe
 applies each entry's PageMask plus the paired Global-bit/ASID rule and traps the
 architecturally undefined multiple-match case. A failed probe sets `Index.P`
 and deterministically clears the architecturally unpredictable low Index field;
