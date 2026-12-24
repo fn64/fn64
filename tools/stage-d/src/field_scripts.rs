@@ -39,6 +39,7 @@ pub enum Source {
     Save(String),
     Pak(String),
     Rom,
+    Output,
 }
 
 impl Source {
@@ -63,6 +64,7 @@ impl fmt::Display for Source {
             Self::Save(rom) => write!(f, "starting save {rom}"),
             Self::Pak(rom) => write!(f, "Controller Pak {rom}"),
             Self::Rom => f.write_str("ROM"),
+            Self::Output => f.write_str("the run's output directory"),
         }
     }
 }
@@ -93,6 +95,7 @@ pub enum Rejection {
     RunLength { run: u64, script: u64 },
     Mute { from: u64, run: u64 },
     Start(Source, start::Problem),
+    OutputPath,
 }
 
 impl fmt::Display for Rejection {
@@ -126,6 +129,7 @@ impl fmt::Display for Rejection {
             Self::RowCount { declared, found } => write!(f, "the table says {declared} fields, the script has {found}"),
             Self::RunLength { run, script } => write!(f, "a run of {run} fields cannot use a script of {script}"),
             Self::Start(source, problem) => write!(f, "{source}: {problem}"),
+            Self::OutputPath => write!(f, "{} does not exist and its path has a \"..\"", Source::Output),
             Self::Mute { from, run } => write!(f, "muting from field {from} is at or past the last of {run} fields"),
         }
     }
@@ -324,8 +328,8 @@ pub struct Bound {
 }
 
 /// Resolve `rom`'s script for a run of `run_fields`. Reads files only. The driven run must use
-/// the whole script; the shorter muted runs use its opening rows. All begin with the same save,
-/// which the run must not overwrite when it writes to `out_dir`.
+/// the whole script; the shorter muted runs use its opening rows. All begin with the same save.
+/// A run that would write over a starting file of any entry when it writes to `out_dir` is refused.
 pub fn bind(
     table: &Path,
     rom: &Path,
@@ -356,7 +360,9 @@ pub fn bind(
     if let Some(from) = mute_from.filter(|&from| from >= run_fields.saturating_sub(1)) {
         return Err(Rejection::Mute { from, run: run_fields });
     }
-    entry.start.0.check_apart_from(out_dir, &rom)?;
+    for (rom, Object(entry)) in &table.scripts {
+        entry.start.0.check_apart_from(out_dir, rom)?;
+    }
     let start = entry.start.0.load(&rom)?;
     let binding = Binding {
         table_sha256: table.sha256,

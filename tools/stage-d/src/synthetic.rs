@@ -725,9 +725,6 @@ fn a_run_from_a_short_save_says_what_the_guest_found() {
 
 #[test]
 fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
-    let bytes = vec![1; fn64_runtime::SaveType::SramBanked.byte_len()];
-    let mut pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
-    *pak.last_mut().unwrap() ^= 0x5a;
     type Place = fn(&std::path::Path, &std::path::Path);
     let places: [(&str, &str, Place); 5] = [
         ("named", "out/run.json", |_, _| {}),
@@ -737,16 +734,13 @@ fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
         ("apart", "kept", |_, out| std::fs::write(out.join("run.json.tmp"), "left over").unwrap()),
     ];
     for (name, at, place) in places {
-        for (key, bytes) in [("save", &bytes), ("controller_pak", &pak)] {
+        for (key, bytes) in &starting_files() {
             let lab = Lab::new(&format!("output-{name}-{key}"));
             let (file, out) = (lab.dir.join(at), lab.dir.join("out"));
             std::fs::create_dir_all(out.join("deeper")).unwrap();
             std::fs::write(&file, bytes).unwrap();
             place(&file, &out);
-            let table = lab.changed_table("t", &rows(2, &[]), |entry| {
-                entry["start"] = json!({"save_type": "sram", "save": "blank", "controller_pak": "none"});
-                entry["start"][key] = json!({"path": file, "sha256": save_manifest::sha256_hex(bytes)});
-            });
+            let table = lab.changed_table("t", &rows(2, &[]), |entry| entry["start"] = start_from(key, &file, bytes));
             let (code, _, stderr) = lab.probe("out", 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
             assert_eq!(&std::fs::read(&file).unwrap(), bytes, "{name} {key}");
             if name == "apart" {
@@ -756,6 +750,61 @@ fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
             assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{name} {key}: {stderr}");
             assert!(stderr.contains("the run's output directory") && !stderr.contains("kept"), "{stderr}");
         }
+    }
+}
+
+/// A save and a pak, each a valid starting file.
+fn starting_files() -> [(&'static str, Vec<u8>); 2] {
+    let mut pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
+    *pak.last_mut().unwrap() ^= 0x5a;
+    [("save", vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]), ("controller_pak", pak)]
+}
+
+fn start_from(key: &str, file: &std::path::Path, bytes: &[u8]) -> Value {
+    let mut start = json!({"save_type": "sram", "save": "blank", "controller_pak": "none"});
+    start[key] = json!({"path": file, "sha256": save_manifest::sha256_hex(bytes)});
+    start
+}
+
+#[test]
+fn an_output_path_that_only_resolves_once_made_is_refused_for_a_starting_file() {
+    for (key, bytes) in starting_files() {
+        let lab = Lab::new(&format!("output-parent-{key}"));
+        let file = lab.dir.join("run.json");
+        std::fs::write(&file, &bytes).unwrap();
+        let table = lab.changed_table("t", &rows(2, &[]), |entry| entry["start"] = start_from(key, &file, &bytes));
+        let given = ["--field-scripts", &table, "--diag-unchecked-stamp"];
+        for (out, why) in [("new/..", "does not exist and its path has a"), ("run.json/out", "directory is unreadable")] {
+            let (code, _, stderr) = lab.probe(out, 2, &given);
+            assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{key} {out}: {stderr}");
+            assert!(stderr.contains(why), "{key} {out}: {stderr}");
+            assert_eq!(std::fs::read(&file).unwrap(), bytes, "{key} {out}");
+            assert!(!lab.dir.join("new").exists());
+        }
+        // Any other new directory is fine, and so is `..` for a run that starts from no file.
+        assert_eq!(lab.probe("new/out", 2, &given).0, 0);
+        let blank = lab.changed_table("blank", &rows(2, &[]), |_| ());
+        assert_eq!(lab.probe("other/../out", 2, &["--field-scripts", &blank]).0, 0);
+    }
+}
+
+#[test]
+fn another_entrys_starting_file_is_kept_too() {
+    for (key, bytes) in starting_files() {
+        let lab = Lab::new(&format!("output-other-{key}"));
+        let file = lab.dir.join("out/run.json");
+        std::fs::create_dir_all(lab.dir.join("out")).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let table = lab.table("t", &rows(2, &[]));
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
+        let mut other = doc["scripts"].as_object().unwrap().values().next().unwrap().clone();
+        other["start"] = start_from(key, &file, &bytes);
+        doc["scripts"]["c".repeat(64)] = other;
+        std::fs::write(&table, doc.to_string()).unwrap();
+        let (code, _, stderr) = lab.probe("out", 2, &["--field-scripts", &table]);
+        assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{key}: {stderr}");
+        assert!(stderr.contains("cccccccccccc: the file is in the run's output directory"), "{key}: {stderr}");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{key}");
     }
 }
 

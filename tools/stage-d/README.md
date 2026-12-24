@@ -268,7 +268,9 @@ The files are the app's own `.sav` and `.mpk` contents and must have exactly the
 device's size (a pak: 32 KiB). A file that is a blank device is refused; write
 `"blank"`. Every run of the game starts with the same contents, held in memory,
 and none writes to the files. A file in the output directory, or one that a name
-there leads to, is refused, because the run's own files would write over it. Use saves that test runs made, never a player's.
+there leads to, is refused for every game in the table, because the run's own files
+would write over it. So is an output path with a `..` that does not exist yet.
+Use saves that test runs made, never a player's.
 
 `timing_stamp` is the one in the `run.json` the script was made from. The probe
 compares it with the run's own once the game has booted, before the first field,
@@ -293,7 +295,7 @@ a pak image and knows its build's stamp; what it refuses is recorded as a
 `harness_failure`.
 
 Refusals say `table`, `script`, `starting save`, `Controller Pak` or `ROM` with
-the first 12 digits of the ROM's key, never a path or file name.
+the first 12 digits of the ROM's key, or name the output directory, never a path or file name.
 
 The probe exits 8 when it did not play its script. `stage_d.py` records that as
 `harness_failure`, never as a result for the game. It does the same for a probe

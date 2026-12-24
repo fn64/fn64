@@ -1056,6 +1056,21 @@ class FieldScripts(unittest.TestCase):
                     for made in ("runs", "kept"):
                         shutil.rmtree(self.out / made, ignore_errors=True)
 
+    def test_a_starting_file_that_cannot_be_looked_up_is_refused_without_its_path(self):
+        start = self.saved()
+        blocked = {"path": str(Path(start["save"]["path"]) / "a.sav"), "sha256": start["save"]["sha256"]}
+        for key, what in (("save", "starting save"), ("controller_pak", "Controller Pak")):
+            with self.subTest(key=key):
+                table = self.write_table("t.json", start=(start if key == "save" else self.BLANK) | {key: blocked})
+                refused = f"{what} {self.ROM[:12]} is unreadable: "
+                self.assertIn(refused, self.refuse_run("--field-scripts", str(table)))
+                shutil.copy(table, self.out / stage_d.FIELD_SCRIPTS_PIN)
+                with self.assertRaises(SystemExit) as why:
+                    self.main("analyze")
+                self.assertIn(refused, str(why.exception))
+                self.assertNotIn(self.PRIVATE, str(why.exception))
+                (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink()
+
     @unittest.skipIf(os.name == "nt", "needs hard links")
     def test_a_scratch_file_left_there_is_replaced_not_written_into(self):
         kept = self.tmp / "kept"

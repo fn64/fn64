@@ -11,7 +11,8 @@ use crate::save_manifest::{sha256_hex, Object};
 use fn64_runtime::{ControllerPak, InMemorySaveStorage, SaveStorage, SaveType};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 /// Why a file cannot be what the device holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -171,9 +172,13 @@ impl File {
     }
 }
 
+/// `dir` is canonical. A file that is not there cannot be lost; loading it reports that.
 fn is_in(file: &Path, dir: &Path) -> std::io::Result<bool> {
-    let (file, dir) = (file.canonicalize()?, dir.canonicalize()?);
-    if file.starts_with(&dir) {
+    let file = match file.canonicalize() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        found => found?,
+    };
+    if file.starts_with(dir) {
         return Ok(true);
     }
     for entry in dir.read_dir()? {
@@ -247,13 +252,23 @@ impl Start {
 
     /// Refuse a file the run could write over: one in `out_dir`, or one that a name there leads to.
     pub fn check_apart_from(&self, out_dir: &Path, rom: &str) -> Result<(), Rejection> {
-        if !out_dir.exists() {
-            return Ok(());
-        }
         let save = if let Save::File(file) = &self.save { Some((file, Source::save(rom))) } else { None };
         let pak = if let Pak::File(file) = &self.controller_pak { Some((file, Source::pak(rom))) } else { None };
-        for (file, source) in save.into_iter().chain(pak) {
-            if is_in(&file.path, out_dir).map_err(|e| Rejection::Unreadable(source.clone(), e.kind()))? {
+        let files: Vec<_> = save.into_iter().chain(pak).collect();
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = match out_dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(Rejection::Unreadable(Source::Output, e.kind())),
+            // Making the missing directories can turn a path with `..` into one that is there already.
+            Err(_) if out_dir.components().any(|part| part == Component::ParentDir) => {
+                return Err(Rejection::OutputPath)
+            }
+            Err(_) => return Ok(()),
+        };
+        for (file, source) in files {
+            if is_in(&file.path, &dir).map_err(|e| Rejection::Unreadable(source.clone(), e.kind()))? {
                 return Err(Rejection::Start(source, Problem::Output));
             }
         }

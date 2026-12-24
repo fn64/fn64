@@ -188,9 +188,13 @@ class Start:
 
     def check_apart_from(self, out: Path, folders: list[Path]) -> None:
         for key, what in (("save", "starting save"), ("controller_pak", "Controller Pak")):
-            if isinstance(self.start[key], dict):
-                need(not is_output(Path(self.start[key]["path"]), out, folders),
-                     f"{what} {self.rom}: the file is in --out, or is the same file as one there")
+            if not isinstance(self.start[key], dict):
+                continue
+            try:
+                found = is_output(Path(self.start[key]["path"]), out, folders)
+            except OSError as e:
+                raise TableError(f"{what} {self.rom} is unreadable: {e.strerror}") from None
+            need(not found, f"{what} {self.rom}: the file is in --out, or is the same file as one there")
 
     def check_files(self) -> None:
         """Each file is the one named and fits its device. The probe checks this again on the bytes
