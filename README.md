@@ -450,9 +450,21 @@ soft peak compression), and `audio-pack` (custom soundtrack packs indexed from
 custom audio packs and Music/Game-audio balance run on the host side only and
 never alter guest AI timing or simulation digests.
 
-Gamepads use the right stick for C directions. For SDL mappings with an
-`N64` name token, the shell also accepts North, East, LeftThumb and RightThumb
-as C up, down, left and right. Explicit bindings take priority.
+Gamepads use the right stick for C directions and South and West for A and B.
+On an SDL mapping named with an `N64` token and no West button, East
+substitutes for the missing West binding. With West and all four spare
+digital controls present, North, East, LeftThumb and RightThumb give C up,
+down, left and right. Explicit bindings take priority.
+
+The `gamepad::database::stock_database_reachability` test checks 52 N64
+and 28 ordinary gamepad mappings. The fixture is a selection from
+SDL_GameControllerDB shipped with gilrs 0.11.2 (see the accompanying
+[license](crates/fn64-shell/src/gamepad/LICENSE)). Run with `--nocapture`
+to see missing controls per entry. This checks routing, not hardware.
+Twenty-eight stock entries use signed right-stick halves for digital C
+buttons. gilrs drops the sign, so these need a digital SDL override.
+Two Android Admiral mappings lack D-pad entries, four combined Raphnet
+mappings lack L and one Windows Mayflash mapping lacks R.
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /

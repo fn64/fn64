@@ -27,23 +27,83 @@ use crate::input_map::{
 /// are digital, 0.5 is the conventional half-travel threshold.
 const C_STICK_THRESHOLD: f32 = 0.5;
 
-// SDL mappings for digital C buttons can use four otherwise unbound controls.
-// Only trust the mapping name, never the OS device name.
+#[cfg(test)]
+mod database;
+
+fn stick_buttons(cx: f32, cy: f32) -> u16 {
+    let mut buttons = 0;
+    if cy > C_STICK_THRESHOLD {
+        buttons |= BTN_CUP;
+    }
+    if cy < -C_STICK_THRESHOLD {
+        buttons |= BTN_CDOWN;
+    }
+    if cx < -C_STICK_THRESHOLD {
+        buttons |= BTN_CLEFT;
+    }
+    if cx > C_STICK_THRESHOLD {
+        buttons |= BTN_CRIGHT;
+    }
+
+    buttons
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Standard,
+    N64,
+    DigitalC,
+}
+
+impl Layout {
+    fn detect(mapping: Option<&str>, has: impl Fn(Button) -> bool) -> Self {
+        let n64 = mapping.is_some_and(|name| {
+            name.split_ascii_whitespace()
+                .any(|s| s.eq_ignore_ascii_case("N64"))
+        });
+        if !n64 {
+            return Self::Standard;
+        }
+        if !has(Button::West) {
+            return Self::N64;
+        }
+        if [
+            Button::North,
+            Button::East,
+            Button::LeftThumb,
+            Button::RightThumb,
+        ]
+        .into_iter()
+        .all(has)
+        {
+            return Self::DigitalC;
+        }
+        Self::Standard
+    }
+}
+
 fn mapped_buttons(
-    mapping: Option<&str>,
+    layout: Layout,
     bindings: &std::collections::BTreeMap<N64Button, Button>,
     pressed: impl Fn(Button) -> bool,
 ) -> u16 {
     let mut bits = 0;
     for (&n64, &host) in bindings {
-        if pressed(host) {
+        // A two-face-button N64 mapping has no West. Respect a custom use of East.
+        let button = if layout == Layout::N64
+            && n64 == N64Button::B
+            && host == Button::West
+            && !bindings.values().any(|b| *b == Button::East)
+        {
+            Button::East
+        } else {
+            host
+        };
+        if pressed(button) {
             bits |= n64.bit();
         }
     }
-    if mapping.is_some_and(|name| {
-        name.split_ascii_whitespace()
-            .any(|s| s.eq_ignore_ascii_case("N64"))
-    }) {
+    if layout == Layout::DigitalC {
         for (n64, host) in [
             (N64Button::CUp, Button::North),
             (N64Button::CDown, Button::East),
@@ -528,7 +588,8 @@ impl Gamepads {
         };
 
         let suppress_start = port == 0 && pad.is_pressed(Button::Select);
-        let mut buttons = mapped_buttons(pad.map_name(), config.gamepad_map_for_port(port), |b| {
+        let layout = Layout::detect(pad.map_name(), |b| pad.button_code(b).is_some());
+        let mut buttons = mapped_buttons(layout, config.gamepad_map_for_port(port), |b| {
             pad.is_pressed(b)
         });
         if suppress_start {
@@ -539,18 +600,7 @@ impl Gamepads {
         // any C bindings in the map, same as keyboard/gamepad merging.
         let cx = pad.value(Axis::RightStickX);
         let cy = pad.value(Axis::RightStickY);
-        if cy > C_STICK_THRESHOLD {
-            buttons |= BTN_CUP;
-        }
-        if cy < -C_STICK_THRESHOLD {
-            buttons |= BTN_CDOWN;
-        }
-        if cx < -C_STICK_THRESHOLD {
-            buttons |= BTN_CLEFT;
-        }
-        if cx > C_STICK_THRESHOLD {
-            buttons |= BTN_CRIGHT;
-        }
+        buttons |= stick_buttons(cx, cy);
 
         let (sx, sy) = map_n64_stick(
             pad.value(Axis::LeftStickX),
@@ -692,7 +742,7 @@ mod tests {
     fn digital_c_buttons_follow_only_an_n64_mapping() {
         use crate::input_map::{BTN_A, BTN_B, BTN_Z};
         let line = "030000007e0500001920000001000000,NSO N64 Controller,a:b1,x:b0,y:b2,b:b7,leftstick:b3,rightstick:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,righttrigger:b10,start:b9,platform:Mac OS X,";
-        let name = line.split(',').nth(1);
+        let layout = Layout::detect(line.split(',').nth(1), |_| true);
         let mut map = InputConfig::default().gamepad;
         for (entry, host, bit) in [
             ("y:b2", Button::North, BTN_CUP),
@@ -704,19 +754,34 @@ mod tests {
             ("lefttrigger:b6", Button::LeftTrigger2, BTN_Z),
         ] {
             assert!(line.split(',').any(|pair| pair == entry));
-            assert_eq!(mapped_buttons(name, &map, |b| b == host), bit);
+            assert_eq!(mapped_buttons(layout, &map, |b| b == host), bit);
             if bit & 15 != 0 {
                 for other in [None, Some("Standard Controller"), Some("XN64")] {
-                    assert_eq!(mapped_buttons(other, &map, |b| b == host), 0);
+                    assert_eq!(
+                        mapped_buttons(Layout::detect(other, |_| true), &map, |b| b == host),
+                        0
+                    );
                 }
             }
         }
         map.insert(N64Button::CLeft, Button::North);
         assert_eq!(
-            mapped_buttons(name, &map, |b| b == Button::North),
+            mapped_buttons(layout, &map, |b| b == Button::North),
             BTN_CLEFT
         );
-        assert_eq!(mapped_buttons(name, &map, |b| b == Button::LeftThumb), 0);
+        assert_eq!(mapped_buttons(layout, &map, |b| b == Button::LeftThumb), 0);
+    }
+
+    #[test]
+    fn stock_east_only_substitutes_for_an_unavailable_west() {
+        use crate::input_map::BTN_B;
+        let mut map = InputConfig::default().gamepad;
+        let layout = Layout::detect(Some("NSO N64 Controller"), |b| b != Button::West);
+        assert_eq!(mapped_buttons(layout, &map, |b| b == Button::East), BTN_B);
+        map.insert(N64Button::CUp, Button::East);
+        assert_eq!(mapped_buttons(layout, &map, |b| b == Button::East), BTN_CUP);
+        map.insert(N64Button::B, Button::North);
+        assert_eq!(mapped_buttons(layout, &map, |b| b == Button::North), BTN_B);
     }
 
     #[test]
