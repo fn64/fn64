@@ -38,7 +38,8 @@ use std::collections::HashMap;
 /// Version 6 stores Context, EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr
 /// and the last value written to COP0.
 /// Version 7 adds the RDP drawing state and the policy that charges for it.
-pub const FORMAT_VERSION: u32 = 7;
+/// Version 8 adds the CPU clock and the last executed word.
+pub const FORMAT_VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -153,9 +154,14 @@ struct SavedRunner {
     cpu: SavedCpu,
     pc: u32,
     shared_tlb: Option<SavedTlb>,
+    /// The clock that counted this session, by name, so that a later version
+    /// of the same clock refuses it too.
+    clock: StateBytes,
     icache_tags: Vec<u32>,
+    /// The next word can stall on it.
+    predecessor: Option<u32>,
 }
-state_struct!(SavedRunner { cpu, pc, shared_tlb, icache_tags });
+state_struct!(SavedRunner { cpu, pc, shared_tlb, clock, icache_tags, predecessor });
 
 struct SavedPiCompletion {
     request: PiDmaRequest,
@@ -538,6 +544,10 @@ fn restart_audio() {
     }
 }
 
+fn live_clock() -> StateBytes {
+    StateBytes(recompiled::selected_clock().name().into())
+}
+
 fn read_session() -> Result<SessionState, SaveStateError> {
     if let Some(blocker) = blocker() {
         return Err(blocker.into());
@@ -560,7 +570,9 @@ fn read_session() -> Result<SessionState, SaveStateError> {
             cpu: SavedCpu(ctx.evidence_snapshot_v1()),
             pc: next.pc.get(),
             shared_tlb: shared_tlb().map(SavedTlb),
+            clock: live_clock(),
             icache_tags: fn64_cpu_runtime::cpi::icache_tags().to_vec(),
+            predecessor: fn64_cpu_runtime::cpi::predecessor(),
         }
     })
     .expect("checked by blocker");
@@ -594,6 +606,9 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
         rdram,
     } = state;
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
+    if runner.clock != live_clock() {
+        return refuse("another CPU clock made it");
+    }
     let Ok(icache_tags) = runner.icache_tags.try_into() else {
         return refuse("the instruction cache has another size");
     };
@@ -631,6 +646,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     ai::MMIO.set(mmio);
     set_shared_tlb(runner.shared_tlb.map(|tlb| tlb.0));
     fn64_cpu_runtime::cpi::restore_icache_tags(&icache_tags);
+    fn64_cpu_runtime::cpi::restore_predecessor(runner.predecessor);
     fn64_cpu_runtime::discard_executable_write_boundary();
     fn64_cpu_runtime::discard_interrupt_window_boundary();
     with_parked(|ctx, exit| {

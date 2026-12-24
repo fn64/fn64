@@ -1709,6 +1709,13 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   scissor and image commands, which decide what a later draw costs
   (`docs/HARDWARE-AMBIGUITY.md` section 29), and the policy that charged for
   them. A state loads only under that policy.
+- **A state belongs to one CPU clock.** Format 8 names the clock that made it
+  (`TimingRevision::name`) and keeps the last executed word, on which the next
+  word can stall under the issue clock. Saving alone used to drop that stall
+  (#1087). Another clock's state is refused before the session changes. Older
+  formats are refused as before; in-game saves are untouched. Online peers
+  compare the cache tags and that word as well, on the issue clock only, so
+  digests recorded on the block clock keep their value.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on
@@ -3912,10 +3919,10 @@ The experimental issue clock keeps one previous instruction beside the
 CPU's cache tags. A turn adds only its incoming interlock to the precomputed
 stalls inside that turn. Generated code computes the entry charge once,
 discards it on a refused entry and keeps the last retirement local until
-turn exit. This state survives a checkpoint, same-thread
+turn exit. This state survives a checkpoint, a save and its load, same-thread
 resume or lane change. A taken exception or interrupt, ERET, thread switch,
-opaque host call or reset clears it. Restoring legacy cache tags also
-clears it because those snapshots contain no predecessor. The two
+opaque host call or reset clears it. Restoring cache tags alone also
+clears it. The two
 experimental transfer policies either retain the last executed word (the
 branch for an annul, otherwise the slot) or clear it after the pair. The
 block clock keeps neither history nor an incoming charge. The choice of

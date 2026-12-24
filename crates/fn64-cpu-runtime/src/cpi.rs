@@ -115,6 +115,10 @@ pub fn predecessor() -> Option<u32> {
     PREDECESSOR.get()
 }
 
+pub fn restore_predecessor(saved: Option<u32>) {
+    PREDECESSOR.set(saved);
+}
+
 pub fn flush_predecessor() {
     PREDECESSOR.set(None);
 }
@@ -322,8 +326,9 @@ pub fn icache_tags() -> [u32; ICACHE_LINES] {
     ICACHE.with(|tags| std::array::from_fn(|line| tags[line].get()))
 }
 
+/// The dependency of the abandoned timeline goes too. A snapshot that carries
+/// its own puts it back with [`restore_predecessor`] afterwards.
 pub fn restore_icache_tags(saved: &[u32; ICACHE_LINES]) {
-    // A legacy snapshot does not carry the dependency from the abandoned timeline.
     flush_predecessor();
     ICACHE.with(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
 }

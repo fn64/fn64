@@ -8,6 +8,14 @@ pub(super) fn select_clock(revision: fn64_runtime::TimingRevision) {
     });
 }
 
+pub(crate) fn selected_clock() -> fn64_runtime::TimingRevision {
+    if fn64_cpu_runtime::cpi::issue_timing() {
+        fn64_runtime::TimingRevision::Issue
+    } else {
+        fn64_runtime::TimingRevision::Block
+    }
+}
+
 /// Return the static link-time vram for a callback pointer relocated into a
 /// currently loaded overlay, if any.
 pub fn canonical_vram(vram: u32) -> Option<u32> {

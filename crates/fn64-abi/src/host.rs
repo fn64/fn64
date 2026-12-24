@@ -2328,6 +2328,13 @@ mod simulation_digest {
         if let Some(drawing) = crate::task_dispatch::rdp_work::charged_drawing_state() {
             state.field(&drawing.registers());
         }
+        // Under issue timing the next word can stall on both. The fields exist
+        // only there, so digests recorded on the block clock still verify.
+        #[cfg(feature = "recomp-rs")]
+        if fn64_cpu_runtime::cpi::issue_timing() {
+            state.field(&fn64_cpu_runtime::cpi::icache_tags());
+            state.field(&fn64_cpu_runtime::cpi::predecessor());
+        }
 
         let mut sha = Sha256::new();
         hash_field(&mut sha, b"fn64-sim-state-digest-v1");
