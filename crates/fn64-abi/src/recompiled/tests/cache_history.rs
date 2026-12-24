@@ -403,3 +403,61 @@ fn replacing_the_branch_before_a_missing_slot_removes_the_cut() {
         assert_eq!(ctx.r(9), 14);
     }
 }
+
+#[test]
+fn clock_oracle_cross_page_fetch_fault_and_remap_charge_only_attempted_words() {
+    let _clock = super::clock_oracle::ClockGuard::capture();
+    let live = setup(None);
+    super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+    let mut bytes = vec![0; SIZE];
+    put_physical_word(&mut bytes, 0x2ffc, 0x1000_0001);
+    put_physical_word(&mut bytes, 0x5000, 0x4008_4800);
+    put_physical_word(&mut bytes, 0x6000, 0x4008_4800);
+    let mut mem = Rdram::new(&mut bytes);
+    let mut ctx = RsContext::new();
+    ctx.initialize_invalid_tlb_entries();
+    let mut mapping = fn64_cpu_runtime::runtime::TlbEntryRaw {
+        page_mask: 0,
+        entry_hi: 0x2000,
+        entry_lo0: (2 << 6) | 3,
+        entry_lo1: (5 << 6) | 1,
+    };
+    ctx.tlb_entries.write(0, mapping);
+    cpi::reset_icache();
+    take_mmio_stall_cycles();
+    let cold = cpi::icache_tags();
+    let mut catalog = DynamicMappedUnitCatalogV1::new_linked();
+    let pc = GuestPc::new(0x2ffc);
+    let entry = ExecutionKey::new(INSTALL_BANK, pc);
+    let refused = catalog
+        .activate_and_run_basic_block_view(
+            entry,
+            InstructionBudget::new(1).unwrap(),
+            &mut ctx,
+            &mut mem,
+            |_| false,
+            |_| false,
+        )
+        .unwrap();
+    assert_eq!(refused.run.instructions, 0);
+    assert_eq!(cpi::icache_tags(), cold);
+    assert_eq!(take_mmio_stall_cycles(), 0);
+    let run = dispatch(&live, &mut ctx, &mut mem, pc.get(), 2);
+    assert_eq!(run.instructions, 2);
+    let BlockExit::Fault(fault) = run.exit else {
+        panic!("{run:?}")
+    };
+    assert!(
+        matches!(fault.kind, CpuFaultKind::Exception { epc, branch_delay: true, bad_vaddr: Some(0x3000), .. } if epc == pc)
+    );
+    assert_eq!(take_mmio_stall_cycles(), 49);
+    assert_eq!(cpi::block_fetch_cost(0x2ffc, 0x2ffc, 1), 0);
+    for (page, stalls) in [(5, 49), (5, 0), (6, 49), (6, 0)] {
+        mapping.entry_lo1 = (page << 6) | 3;
+        ctx.tlb_entries.write(0, mapping);
+        let run = dispatch(&live, &mut ctx, &mut mem, pc.get(), 2);
+        assert_eq!(run.instructions, 2);
+        assert_eq!(ctx.r_u32(8), (1 + stalls) / 2);
+        assert_eq!(take_mmio_stall_cycles(), stalls);
+    }
+}

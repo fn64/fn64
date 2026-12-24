@@ -122,8 +122,55 @@ fn main() {
     resident(&mut out, "slot_count", &slot_count);
     sparse(&mut out, "slot_count_sparse", &slot_count);
     // MULT / sw / lw / mfc0 t1,Count / b +1 / sw
-    let bus = [0x18, 0xac80_0000, 0x8c88_0000, 0x4009_4800, 0x1000_0001, 0xac80_0000, 0x1000_0001, 0];
+    let bus = [
+        0x18,
+        0xac80_0000,
+        0x8c88_0000,
+        0x4009_4800,
+        0x1000_0001,
+        0xac80_0000,
+        0x1000_0001,
+        0,
+    ];
     emit(&mut out, "bus", &bus);
+    let mut count = [0; 66];
+    count[63] = 0x4008_4800;
+    count[64] = 0x1000_0001;
+    emit(&mut out, "cold", &count);
+    sparse(&mut out, "cold_sparse", &count);
+    let mut annul = [0; 11];
+    annul[7..].copy_from_slice(&[0x5400_0001, 0x18, 0x1000_0001, 0]); // bnel false / mult
+    emit(&mut out, "annul", &annul);
+    sparse(&mut out, "annul_sparse", &annul);
+    let mut replace = [0; 11];
+    replace[0] = 0x8fa8_0000; // lw t0,0(sp)
+    replace[1] = 0xac88_0020; // sw t0,32(a0)
+    replace[9] = 0x1000_0001;
+    emit(&mut out, "replace", &replace);
+    // End the prior cache line with a store, then fail a load or its pair.
+    for (name, tail) in [
+        ("bad_load", [0x8c89_0000, 0, 0x1000_0001, 0]),
+        ("bad_pair", [0x1100_0001, 0x8c89_0000, 0x1000_0001, 0]),
+    ] {
+        let mut words = vec![0; 7];
+        words.push(if name == "bad_load" {
+            0xafa0_0000
+        } else {
+            0x8fa8_0000
+        });
+        words.extend(tail);
+        emit(&mut out, name, &words);
+        sparse(&mut out, &format!("{name}_sparse"), &words);
+    }
+    let mut split = [0; 11];
+    split[7..].copy_from_slice(&[0x1100_0001, 0x8c89_0000, 0x1000_0001, 0]);
+    emit(&mut out, "bad_split", &split);
+    sparse(&mut out, "bad_split_sparse", &split);
+    let mut jump = [0; 10];
+    jump[6] = 0x0080_0008; // jr a0 / nop. The next line is not fetched.
+    jump[8] = 0x1000_0001;
+    emit(&mut out, "misaligned", &jump);
+    sparse(&mut out, "misaligned_sparse", &jump);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
         out,

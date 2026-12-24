@@ -3799,11 +3799,24 @@ each). A cached pair batches only when both translated lines are already
 resident. A pair crossing between cache policies runs singly. Play retains
 the block clock's two-cycle repetitions until the timing switch.
 
-Under the issue clock, resident dense and sparse runners apply the same
-instruction-cache operations as dynamic and fixed turns, including in
-executed delay slots. Fetch is still charged at turn exit in this stage,
-so invalidation of a line fetched by that same turn can be undone by the
-exit charge. The separate fetch-at-issue change owns that ordering.
+The experimental issue clock (#1096) fetches only after admission and
+budget checks. Each word uses its translated physical tag. A direct native
+turn uses the KSEG mask. Mapped turns must supply the validated physical
+address, including after a link. A boundary lookahead, a refused entry or
+a misaligned jump target never fetches. A fault translating the delay word
+charges the translated branch alone. An annulled likely slot spends its
+fetch, base cycle and Random step but no execution latency.
+
+Under issue timing a data access with no backing and no architectural
+exception rolls back the attempted word or pair, including displaced tags
+and interlocks. An architectural fault charges the attempted prefix including
+the faulting unit. Earlier turns retain their charges on refusal. CACHE hit
+invalidation has a physical operand only for direct addresses. The issue
+clock fetches before CACHE, so invalidating the current line survives until
+its next fetch. On the block clock, dynamic and fixed turns still charge
+fetch at exit and can immediately refill it. Legacy resident dense and sparse
+turns still omit CACHE effects. These are experimental model choices, with
+the instruction-cache rules sourced in `fn64-cpu-runtime/src/cpi.rs`.
 
 The issue clock samples Count and device accesses from the same elapsed
 cycle offset. It includes completed turns in the slice, booked stalls, the

@@ -637,6 +637,14 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
     }
 }
 
+/// The decoded prefix already includes each instruction's own latency.
+/// Fetch stalls and the incoming dependency are specific to this execution.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) struct IssuePrefix<'a> {
+    pub static_stalls: &'a [u32],
+    pub extra: u32,
+}
+
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
 /// an optional terminating branch+delay-slot pair) directly from flat slab
 /// storage, with zero heap allocation and full SMC/budget/fault parity with
@@ -647,7 +655,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
     bank: BankId,
     entry: GuestPc,
     instrs: &[crate::dynamic_store::DecodedDynamicInstr],
-    timing: Option<(&[u32], u32)>,
+    mut timing: Option<&mut IssuePrefix<'_>>,
     terminator: crate::dynamic_store::BlockTerminatorKind,
     budget: InstructionBudget,
     ctx: &mut RecompContext,
@@ -691,11 +699,10 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
         }
     };
 
-    let offset = |retired: u32, i: usize| {
-        timing.map_or(retired, |(prefix, incoming)| {
-            let prior = prefix[i] - crate::cpi::own_stall(instrs[i].word);
-            retired + incoming + prior
-        })
+    let mut fetch = crate::cpi::FetchUnit::default();
+    let offset = |clock: &IssuePrefix<'_>, retired: u32, i: usize| {
+        let prior = clock.static_stalls[i] - crate::cpi::own_stall(instrs[i].word);
+        retired + clock.extra + prior
     };
     let mut pc = entry.get();
     let mut retired: u32 = 0;
@@ -708,6 +715,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             ));
         }
         let item = &instrs[i];
+        if let Some(clock) = timing.as_deref_mut() {
+            fetch.begin(&mut clock.extra, pc, item.pa.get());
+        }
         if item.register_only {
             exec_register_only(item.instr, ctx);
             ctx.advance_cop0_random(1);
@@ -737,7 +747,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             ctx,
             mem,
             port,
-            offset(retired, i),
+            timing.as_deref().map_or(retired, |clock| offset(clock, retired, i)),
         ) {
             Ok(Step::Fallthrough {
                 next,
@@ -781,6 +791,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 ));
             }
             Err(StepFault::Cpu { fault, attempted }) => {
+                if let Some(clock) = timing.filter(|_| attempted == 0) {
+                    clock.extra = fetch.rollback();
+                }
                 report_memory_fault(ctx, fault, item.instr, None);
                 return Ok(BlockRun::new(
                     BlockExit::Fault(fault),
@@ -788,6 +801,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 ));
             }
             Err(StepFault::Unsupported(op)) => {
+                if let Some(clock) = timing {
+                    clock.extra = fetch.rollback();
+                }
                 return if retired > 0 {
                     Ok(BlockRun::new(
                         BlockExit::Fault(op.into_cpu_fault()),
@@ -813,8 +829,16 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
         let attempt_runtime_fetch = retired.saturating_add(2) < budget.get();
         // Resolve a likely condition before a link write or the slot can
         // overwrite either operand. The target can equal the fallthrough.
-        let issue = crate::cpi::issue_timing();
-        let annulled = issue
+        let slot_offset = if let Some(clock) = timing.as_deref_mut() {
+            fetch.begin(&mut clock.extra, pc, branch.pa.get());
+            if !branch.instr.requires_cop0() || ctx.cop0_usable() {
+                fetch.slot(&mut clock.extra, delay_pc, delay.pa.get());
+            }
+            offset(clock, retired + 1, straight_count + 1)
+        } else {
+            retired
+        };
+        let annulled = timing.is_some()
             && branch.instr.is_branch_likely()
             && branch_condition(&branch.instr, ctx) == Some(false);
         return match interp.control_transfer(
@@ -827,13 +851,16 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             ctx,
             mem,
             port,
-            offset(retired + u32::from(issue), straight_count + 1),
+            slot_offset,
         ) {
             Ok(Step::Exit {
                 exit,
                 retired: step_retired,
             }) => {
-                if issue {
+                if let Some(clock) = timing {
+                    if annulled {
+                        clock.static_stalls = &clock.static_stalls[..straight_count + 1];
+                    }
                     crate::cpi::retire_transfer(if annulled { branch.word } else { delay.word });
                 }
                 Ok(BlockRun::new(
@@ -849,6 +876,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 unreachable!("a control transfer never falls through")
             }
             Err(StepFault::Cpu { fault, attempted }) => {
+                if let Some(clock) = timing.filter(|_| attempted == 0) {
+                    clock.extra = fetch.rollback();
+                }
                 report_memory_fault(ctx, fault, delay.instr, Some(pc));
                 Ok(BlockRun::new(
                     crate::execution::finalize_executable_write_exit(
@@ -859,6 +889,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
                 ))
             }
             Err(StepFault::Unsupported(op)) => {
+                if let Some(clock) = timing {
+                    clock.extra = fetch.rollback();
+                }
                 if retired > 0 {
                     Ok(BlockRun::new(
                         BlockExit::Fault(op.into_cpu_fault()),

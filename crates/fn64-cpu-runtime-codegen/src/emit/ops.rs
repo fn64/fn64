@@ -263,6 +263,12 @@ pub(super) fn emit_bank_optional_coprocessor_guard(
     };
     let bit = 28 + unit;
     let _ = writeln!(out, "            if ctx.cop0_status & (1 << {bit}) == 0 {{");
+    if instr.has_delay_slot() && !already_counted {
+        // The block clock historically probes CU1 before pair admission.
+        out.push_str("                if policy.is_some() {\n");
+        out.push_str("                    if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) { finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc)))); }\n");
+        out.push_str("                    clock!(fetch);\n                }\n");
+    }
     if !already_counted {
         let _ = writeln!(out, "                executed += 1;");
     }
@@ -606,7 +612,7 @@ impl MemFault {
         match self {
             Self::Panic => unreachable!("panicking memory accesses do not emit a typed fault"),
             Self::Fault { retired, .. } => format!(
-                "clock!(fault finish_data_access_error(__fa, {}, executed, {retired}))",
+                "clock!(fault {retired}, finish_data_access_error(__fa, {}, executed, {retired}))",
                 self.site()
             ),
         }

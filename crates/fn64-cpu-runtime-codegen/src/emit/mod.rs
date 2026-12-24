@@ -868,6 +868,7 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
         if !instr.has_delay_slot() {
+            out.push_str("            clock!(fetch);\n");
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(instr_word), dense_prev, instr_word);
         }
         emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank, false);
@@ -918,7 +919,9 @@ fn emit_dense_bank_runner_inner(
                 "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));"
             );
             let _ = writeln!(out, "            }}");
+            out.push_str("            clock!(fetch);\n");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
+            out.push_str("            clock!(slot);\n");
             emit_arm_stall(&mut out, pair_stall(words[index], delay_word), dense_prev, instr_word);
             let _ = writeln!(out, "            executed += 2;");
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), [instr_word, delay_word], bank, &domain);
@@ -1182,6 +1185,7 @@ fn emit_sparse_bank_runner_inner(
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
         if !instr.has_delay_slot() {
+            out.push_str("            clock!(fetch);\n");
             emit_arm_stall(&mut out, fn64_cpu_runtime::cpi::own_stall(raw[&vram]), sparse_prev, raw[&vram]);
         }
         emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank.bank, false);
@@ -1201,7 +1205,9 @@ fn emit_sparse_bank_runner_inner(
                 "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));"
             );
             let _ = writeln!(out, "            }}");
+            out.push_str("            clock!(fetch);\n");
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
+            out.push_str("            clock!(slot);\n");
             emit_arm_stall(&mut out, pair_stall(raw[&vram], raw[&delay_vram]), sparse_prev, raw[&vram]);
             let _ = writeln!(out, "            executed += 2;");
             emit_bank_control_transfer(
@@ -1282,8 +1288,17 @@ fn emit_sparse_bank_runner_inner(
 const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
     let policy = fn64_cpu_runtime::cpi::transfer_policy();
     let mut tail = TurnTail::Empty;
+    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
     #[allow(unused_macros)]
     macro_rules! clock {
+        (fetch) => { if policy.is_some() {
+            let va = entry.pc.get().wrapping_add(4 * executed);
+            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
+        } };
+        (slot) => { if policy.is_some() {
+            let va = entry.pc.get().wrapping_add(4 * executed + 4);
+            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
+        } };
         (issue $retired:expr) => { if policy.is_some() {
             fn64_cpu_runtime::cpi::issue_at($retired, stall);
         } };
@@ -1292,9 +1307,14 @@ const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
-        (fault $run:expr) => {{
+        (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            tail.finish(policy, entry.pc.get(), run.instructions, stall);
+            let owed = if policy.is_some() && run.instructions == $retired {
+                fetch.rollback()
+            } else {
+                stall
+            };
+            tail.finish(policy, entry.pc.get(), run.instructions, owed);
             return run;
         }};
         (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
@@ -1467,6 +1487,14 @@ fn emit_cache_model(out: &mut String, instr: Instruction, dynamic_turns: bool) -
     true
 }
 
+fn emit_annul(out: &mut String, branch: u32, slot: u32) {
+    let cancelled = pair_stall(branch, slot) - fn64_cpu_runtime::cpi::own_stall(branch);
+    if cancelled != 0 {
+        let _ = writeln!(out, "            if policy.is_some() {{ stall -= {cancelled}; }}");
+    }
+    let _ = writeln!(out, "            clock!(transfer {branch:#010X});");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_bank_control_transfer(
     out: &mut String,
@@ -1580,7 +1608,7 @@ fn emit_bank_control_transfer(
                 emit_delay(out);
                 emit_call_transfer(out, bank, target, fallthrough, domain, 16);
                 let _ = writeln!(out, "            }}");
-                let _ = writeln!(out, "            clock!(transfer {branch_word:#010X});");
+                emit_annul(out, branch_word, slot_word);
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
                 emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
             } else {
@@ -1605,7 +1633,7 @@ fn emit_bank_control_transfer(
             let exit = static_target_expression(bank, target, domain);
             let _ = writeln!(out, "                finish!({exit});");
             let _ = writeln!(out, "            }}");
-            let _ = writeln!(out, "            clock!(transfer {branch_word:#010X});");
+            emit_annul(out, branch_word, slot_word);
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
         }

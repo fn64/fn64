@@ -12,8 +12,8 @@
 //!   ([`cumulative_static_stalls`]), and the AOT runners add the same
 //!   per-instruction constants ([`own_stall`], [`interlock_stall`]).
 //! - **Instruction-cache misses**, from a 16 KiB direct-mapped tag model
-//!   checked once per cache line the retired instructions span
-//!   ([`fetch_lines`], [`block_fetch_cost`]).
+//!   checked per line at block exit or per attempted word on the issue
+//!   clock ([`FetchUnit`]).
 //!
 //! Sources: NEC VR4300 User's Manual U10504EJ7V0UM00 ("UM") and the n64brew
 //! VR4300 page. Data-cache misses, uncached data accesses and FPU early-out
@@ -168,9 +168,60 @@ impl TurnTail {
                     PREDECESSOR.set((policy == TransferPolicy::Carry).then_some(word));
                 }
             }
+            if stall != 0 {
+                crate::charge_cpu_stall_cycles(stall);
+            }
+        } else {
+            charge_turn(pc, fetched, stall);
         }
-        charge_turn(pc, fetched, stall);
     }
+}
+
+/// A rejected data access undoes the entire issuing unit. A pair can
+/// displace two unrelated lines, including across a mapped page edge.
+#[derive(Default)]
+pub struct FetchUnit {
+    prior: u32,
+    replaced: [Option<(u16, u32)>; 2],
+}
+
+impl FetchUnit {
+    #[inline]
+    pub fn begin(&mut self, stalls: &mut u32, va: u32, pa: u32) {
+        self.prior = *stalls;
+        self.replaced[1] = None;
+        self.replaced[0] = issue_fetch(stalls, va, pa);
+    }
+
+    #[inline]
+    pub fn slot(&mut self, stalls: &mut u32, va: u32, pa: u32) {
+        self.replaced[1] = issue_fetch(stalls, va, pa);
+    }
+
+    #[cold]
+    pub fn rollback(self) -> u32 {
+        ICACHE.with(|tags| {
+            for (index, old) in self.replaced.into_iter().rev().flatten() {
+                tags[usize::from(index)].set(old);
+            }
+        });
+        self.prior
+    }
+}
+
+#[inline]
+fn issue_fetch(stalls: &mut u32, va: u32, pa: u32) -> Option<(u16, u32)> {
+    if fetch_is_uncached(va) {
+        *stalls += UNCACHED_FETCH_EXTRA_CYCLES;
+        return None;
+    }
+    let line = ICacheLine::new(pa);
+    ICACHE.with(|tags| {
+        let old = tags[usize::from(line.index)].get();
+        let cost = fetch_line(tags, line);
+        *stalls += cost;
+        (cost != 0).then_some((line.index, old))
+    })
 }
 
 fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {

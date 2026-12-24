@@ -712,3 +712,318 @@ fn bus_samples_precede_their_own_stall_and_include_prior_interlocks() {
         assert_eq!(m.cycles, 22);
     }
 }
+
+#[test]
+fn at_index_63_count_includes_the_eight_refills() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::cold as GeneratedBankFn),
+        (Lane::Resident, code::cold),
+        (Lane::Resident, code::cold_sparse),
+        (Lane::Fixed, code::cold),
+    ] {
+        for hot in [true, false] {
+            let mut m = Machine::new(lane, code::COLD, runner, code::cold_fixed);
+            super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+            if hot {
+                m.warm(64);
+            }
+            m.slice(64);
+            assert_eq!(m.cycles, if hot { 64 } else { 456 });
+            assert_eq!(m.cpu.r_u32(8), if hot { 31 } else { 227 }, "{lane:?}");
+        }
+    }
+}
+
+#[test]
+fn self_invalidation_waits_for_the_next_issue_to_refill() {
+    for lane in LANES {
+        for split in [true, false] {
+            let mut m = Machine::new(
+                lane,
+                code::INVALIDATE,
+                code::invalidate,
+                code::invalidate_fixed,
+            );
+            super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+            m.cpu.set_r32(29, PC as i32);
+            m.warm(2);
+            let warm = cpi::icache_tags();
+            if split {
+                m.slice(1);
+                assert_eq!(m.cycles, 1);
+                assert_ne!(cpi::icache_tags(), warm);
+            }
+            m.slice(2 - m.index);
+            assert_eq!(m.cycles, 51, "{lane:?} split={split}");
+            assert_eq!(cpi::icache_tags(), warm);
+        }
+    }
+}
+
+#[test]
+fn annulled_multiply_only_spends_fetch_and_base() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::annul as GeneratedBankFn),
+        (Lane::Resident, code::annul),
+        (Lane::Resident, code::annul_sparse),
+        (Lane::Fixed, code::annul),
+    ] {
+        let mut m = Machine::new(lane, code::ANNUL, runner, code::annul_fixed);
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        m.index = 7;
+        m.start = 7;
+        m.warm(8);
+        m.slice(2);
+        assert_eq!(m.cycles, 51, "{lane:?}");
+        assert_eq!(m.cpu.cop0_random(), 29);
+        assert_eq!(cpi::predecessor(), Some(code::ANNUL[7]));
+        assert_eq!(cpi::block_fetch_cost(PC + 32, 0x2020, 1), 0);
+    }
+}
+
+#[test]
+fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
+    for refused in [true, false] {
+        let mut m = Machine::new(
+            Lane::Fixed,
+            code::REPLACE,
+            code::replace,
+            code::replace_fixed,
+        );
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        m.cpu.set_r32(4, PC as i32);
+        put_physical_word(&mut m.ram, 0x4000, 0x2402_000b);
+        if refused {
+            put_physical_word(&mut m.ram, 0x2020, 1);
+        }
+        let run = code::replace_fixed(
+            ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC)),
+            InstructionBudget::new(11).unwrap(),
+            &mut m.cpu,
+            &mut Rdram::new(&mut m.ram),
+        );
+        assert_eq!(run.instructions, if refused { 0 } else { 2 });
+        assert_eq!(take_mmio_stall_cycles(), if refused { 0 } else { 50 });
+        assert_eq!(cpi::predecessor(), (!refused).then_some(code::REPLACE[1]));
+        assert_eq!(cpi::block_fetch_cost(PC + 32, 0x2020, 1), 49);
+    }
+}
+
+fn run_attempt(m: &mut Machine, runner: GeneratedBankFn, at: u32, budget: u32) -> BlockRun {
+    let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC + at * 4));
+    let budget = InstructionBudget::new(budget).unwrap();
+    let mut mem = Rdram::new(&mut m.ram);
+    if m.lane == Lane::Dynamic {
+        fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked()
+            .activate_and_run_basic_block_view(
+                entry,
+                budget,
+                &mut m.cpu,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap()
+            .run
+    } else {
+        runner(entry, budget, &mut m.cpu, &mut mem)
+    }
+}
+
+#[test]
+fn a_failed_data_access_charges_only_the_attempted_prefix() {
+    for (pair, words, dense, sparse, fixed) in [
+        (
+            false,
+            code::BAD_LOAD,
+            code::bad_load as GeneratedBankFn,
+            code::bad_load_sparse as GeneratedBankFn,
+            code::bad_load_fixed as GeneratedBankFn,
+        ),
+        (
+            true,
+            code::BAD_PAIR,
+            code::bad_pair,
+            code::bad_pair_sparse,
+            code::bad_pair_fixed,
+        ),
+    ] {
+        for (lane, runner) in [
+            (Lane::Dynamic, dense),
+            (Lane::Resident, dense),
+            (Lane::Sparse, sparse),
+            (Lane::Fixed, fixed),
+        ] {
+            for architectural in [false, true] {
+                let mut m = Machine::new(lane, words, runner, fixed);
+                cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+                m.cpu.initialize_invalid_tlb_entries();
+                m.cpu.set_r32(
+                    4,
+                    if architectural {
+                        0x4000
+                    } else {
+                        0x8100_0000u32 as i32
+                    },
+                );
+                // Displace a live tag, so rolling back to an empty line cannot pass.
+                warm_icache(&[GuestPc::new(PC + 0x4020)]);
+                let run = run_attempt(&mut m, runner, 7, 3);
+                let BlockExit::Fault(fault) = run.exit else {
+                    panic!("{lane:?} {run:?}")
+                };
+                assert_eq!(
+                    matches!(fault.kind, CpuFaultKind::Exception { .. }),
+                    architectural,
+                    "{fault:?}"
+                );
+                if architectural {
+                    assert!(
+                        matches!(fault.kind, CpuFaultKind::Exception { epc, branch_delay, .. } if epc.get() == PC + 32 && branch_delay == pair)
+                    );
+                }
+                assert_eq!(
+                    run.instructions,
+                    if architectural {
+                        2 + u32::from(pair)
+                    } else {
+                        1
+                    }
+                );
+                assert_eq!(
+                    take_mmio_stall_cycles(),
+                    if architectural { 99 } else { 49 },
+                    "{lane:?} pair={pair} architectural={architectural}"
+                );
+                assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 0);
+                if !architectural {
+                    assert_eq!(cpi::predecessor(), Some(words[7]));
+                    assert_eq!(cpi::block_fetch_cost(PC + 0x4020, 0x6020, 1), 0);
+                }
+                assert_eq!(
+                    cpi::block_fetch_cost(PC + 32, 0x2020, 1),
+                    if architectural { 0 } else { 49 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_misaligned_jump_counts_the_fault_without_fetching_another_word() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::misaligned as GeneratedBankFn),
+        (Lane::Resident, code::misaligned),
+        (Lane::Sparse, code::misaligned_sparse),
+        (Lane::Fixed, code::misaligned_fixed),
+    ] {
+        let mut m = Machine::new(lane, code::MISALIGNED, runner, code::misaligned_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        m.cpu.set_r32(4, (PC + 33) as i32);
+        let run = run_attempt(&mut m, runner, 6, 3);
+        assert_eq!(run.instructions, 3, "{lane:?} {run:?}");
+        assert!(matches!(run.exit, BlockExit::Fault(f) if f.at.pc.get() == PC + 33));
+        assert_eq!(take_mmio_stall_cycles(), 49);
+        assert_eq!(cpi::block_fetch_cost(PC + 32, 0x2020, 1), 49);
+    }
+}
+
+#[test]
+fn a_refused_fixed_entry_preserves_the_preceding_turns() {
+    let mut m = Machine::slip(Lane::Fixed);
+    cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+    for at in [0, 1, 2] {
+        let run = run_attempt(&mut m, code::slip_fixed, at, 1);
+        assert_eq!(run.instructions, 1);
+    }
+    let before = cpi::icache_tags();
+    put_physical_word(&mut m.ram, 0x200c, 0);
+    let run = run_attempt(&mut m, code::slip_fixed, 3, 8);
+    assert_eq!(run.instructions, 0);
+    assert!(matches!(run.exit, BlockExit::ImageChanged { .. }));
+    assert_eq!(cpi::predecessor(), Some(code::SLIP[2]));
+    assert_eq!(cpi::icache_tags(), before);
+    assert_eq!(take_mmio_stall_cycles(), 49);
+    assert_eq!(m.cpu.cop0_random(), 28);
+}
+
+#[test]
+fn cache_hit_invalidate_uses_a_direct_operand_and_the_selected_fetch_order() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for revision in [Block, Issue] {
+        for (lane, runner) in [
+            (Lane::Dynamic, code::invalidate as GeneratedBankFn),
+            (Lane::Resident, code::invalidate),
+            (Lane::Sparse, code::invalidate_sparse),
+            (Lane::Fixed, code::invalidate_fixed),
+        ] {
+            for va in [PC, 0x2000, 0x4000, 0x8000_4000] {
+                let mut m = Machine::new(lane, code::INVALIDATE, runner, code::invalidate_fixed);
+                super::super::execution::select_clock(revision);
+                m.cpu.set_r32(29, va as i32);
+                m.warm(1);
+                warm_icache(&[GuestPc::new(0x8000_4000)]);
+                let before = cpi::icache_tags();
+                let applies = revision == Issue || matches!(lane, Lane::Dynamic | Lane::Fixed);
+                let refilled = applies && va == PC && revision == Block;
+                let cleared = applies && va >= PC && !refilled;
+                m.slice(1);
+                assert_eq!(
+                    m.cycles,
+                    if refilled { 50 } else { 1 },
+                    "{lane:?} {revision:?} {va:x}"
+                );
+                assert_eq!(cpi::icache_tags() != before, cleared);
+                assert_eq!(
+                    cpi::block_fetch_cost(va, va & 0x1fff_ffff, 1),
+                    if cleared { 49 } else { 0 }
+                );
+                assert_eq!(cpi::icache_tags(), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_excluded_branch_is_verified_but_not_fetched() {
+    for lane in [Lane::Fixed, Lane::Dynamic] {
+        let mut m = Machine::new(lane, code::COLD, code::cold, code::cold_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        let run = run_attempt(&mut m, code::cold_fixed, 1, 64);
+        assert_eq!(run.instructions, 63);
+        assert_eq!(take_mmio_stall_cycles(), 8 * 49);
+        assert_eq!(cpi::block_fetch_cost(PC + 256, 0x2100, 1), 49);
+        if lane == Lane::Fixed {
+            cpi::reset_icache();
+            put_physical_word(&mut m.ram, 0x2100, 0);
+            let refused = run_attempt(&mut m, code::cold_fixed, 1, 64);
+            assert_eq!(refused.instructions, 0);
+            assert!(matches!(refused.exit, BlockExit::ImageChanged { .. }));
+            assert_eq!(take_mmio_stall_cycles(), 0);
+            assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 49);
+        }
+    }
+}
+
+#[test]
+fn failed_slot_restores_both_tags_of_a_cold_pair() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::bad_split as GeneratedBankFn),
+        (Lane::Resident, code::bad_split),
+        (Lane::Sparse, code::bad_split_sparse),
+        (Lane::Fixed, code::bad_split_fixed),
+    ] {
+        let mut m = Machine::new(lane, code::BAD_SPLIT, runner, code::bad_split_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        cpi::retire_straight(code::SLIP[2]);
+        warm_icache(&[GuestPc::new(PC + 0x4000), GuestPc::new(PC + 0x4020)]);
+        let before = cpi::icache_tags();
+        m.cpu.set_r32(4, 0x8100_0000u32 as i32);
+        let run = run_attempt(&mut m, runner, 7, 2);
+        assert!(matches!(run.exit, BlockExit::Fault(_)));
+        assert_eq!(run.instructions, 0);
+        assert_eq!(cpi::icache_tags(), before);
+        assert_eq!(take_mmio_stall_cycles(), 0);
+        assert_eq!(cpi::predecessor(), Some(code::SLIP[2]));
+    }
+}

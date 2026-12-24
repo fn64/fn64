@@ -1103,6 +1103,15 @@ impl DynamicMappedUnitCatalogV1 {
                             run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
                         });
                     }
+                    Err(err @ DynamicMappedErrorV1::Fetch { attempted_instructions: 2, .. })
+                        if crate::cpi::issue_timing() =>
+                    {
+                        // A translated branch issued. Its faulting slot has no PA.
+                        let cost = crate::cpi::block_fetch_cost(attempted_entry.pc.get(), pa0.get(), 1)
+                            + crate::cpi::incoming_stall(primary.word);
+                        crate::charge_cpu_stall_cycles(cost);
+                        return Err(err);
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -1119,17 +1128,15 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
-        let issue = crate::cpi::issue_timing();
-        let incoming = if issue {
-            crate::cpi::incoming_stall(block.instrs[0].word)
-        } else {
-            0
-        };
+        let mut timing = crate::cpi::issue_timing().then(|| crate::semantic::IssuePrefix {
+            static_stalls: block.static_stalls,
+            extra: crate::cpi::incoming_stall(block.instrs[0].word),
+        });
         let run = match run_predecoded_basic_block_with_memory_port(
             bank,
             attempted_entry.pc,
             block.instrs,
-            issue.then_some((block.static_stalls, incoming)),
+            timing.as_mut(),
             block.terminator,
             budget,
             ctx,
@@ -1139,27 +1146,28 @@ impl DynamicMappedUnitCatalogV1 {
             Ok(run) => run,
             Err(unsupported) => BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0),
         };
-        // The block's CPU cycle model, charged at exit for what it retired,
-        // as the AOT runners do (`crate::cpi`).
         if let Some(last) = run.instructions.checked_sub(1) {
-            let last = (last as usize).min(block.static_stalls.len() - 1);
-            let fetch = if crate::cpi::fetch_is_uncached(attempted_entry.pc.get()) {
-                run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
+            // The extra attempted unit of a misaligned JR target has no fetch.
+            let last = (last as usize).min(block.instrs.len() - 1);
+            let stalls = if let Some(clock) = timing {
+                let pair = last + 1 == block.instrs.len()
+                    && block.terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot;
+                if !pair
+                    && !matches!(block.instrs[last].instr, crate::Instruction::Eret)
+                    && !matches!(run.exit, BlockExit::Fault(CpuFault { kind: CpuFaultKind::Exception { .. }, .. }))
+                {
+                    crate::cpi::retire_straight(block.instrs[last].word);
+                }
+                clock.static_stalls[last.min(clock.static_stalls.len() - 1)] + clock.extra
             } else {
-                crate::cpi::fetch_lines(&block.icache_lines[..usize::from(block.lines_spanned[last])])
+                let fetch = if crate::cpi::fetch_is_uncached(attempted_entry.pc.get()) {
+                    run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
+                } else {
+                    crate::cpi::fetch_lines(&block.icache_lines[..usize::from(block.lines_spanned[last])])
+                };
+                block.static_stalls[last] + fetch
             };
-            crate::charge_cpu_stall_cycles(block.static_stalls[last] + fetch + incoming);
-            // The transfer itself knows whether a likely branch annulled its
-            // slot. A budget cut immediately before it still ends straight.
-            let pair = last + 1 == block.instrs.len()
-                && block.terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot;
-            if issue
-                && !pair
-                && !matches!(block.instrs[last].instr, crate::Instruction::Eret)
-                && !matches!(run.exit, BlockExit::Fault(_))
-            {
-                crate::cpi::retire_straight(block.instrs[last].word);
-            }
+            crate::charge_cpu_stall_cycles(stalls);
         }
 
         Ok(DynamicMappedBlockViewV1 {
