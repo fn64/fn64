@@ -4,7 +4,7 @@
 //! two instructions is charged only if one turn retires both. Code that may
 //! run in either lane therefore has to end its turns where the dynamic lane
 //! ends its blocks. An entry stays with the dynamic lane where that end depends
-//! on words the turn does not check, or where the block holds an instruction
+//! on words that are not compiled, or where the block holds an instruction
 //! that is not on the list in [`native_form`].
 
 use crate::emit::{
@@ -121,9 +121,20 @@ pub struct TurnLayout {
     turns: Vec<u8>,
     /// Turns that only stand in for the dynamic block while Status.CU1 is set.
     needs_cop1: Vec<bool>,
+    /// Turns that end before a branch for which the dynamic block has no room.
+    /// They check that word too: any other would belong to the block.
+    checks_next: Vec<bool>,
     /// Words another word of the block branches to.
     targets: BTreeSet<usize>,
     delay_slots: Vec<bool>,
+}
+
+/// The block that the dynamic lane forms at one entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct DynamicBlock {
+    len: usize,
+    needs_cop1: bool,
+    checks_next: bool,
 }
 
 /// One generated runner function and the words of its block that it owns.
@@ -149,15 +160,13 @@ impl TurnBlock<'_> {
             let offset = va.checked_sub(self.start_va)?;
             Some(offset as usize / 4).filter(|&index| index < instrs.len())
         };
-        let (turns, needs_cop1) = (0..instrs.len())
-            .map(|entry| match self.dynamic_block(&instrs, entry) {
-                Some((len, needs_cop1)) => (len as u8, needs_cop1),
-                None => (0, false),
-            })
-            .unzip();
+        let blocks: Vec<_> = (0..instrs.len())
+            .map(|entry| self.dynamic_block(&instrs, entry).unwrap_or_default())
+            .collect();
         TurnLayout {
-            turns,
-            needs_cop1,
+            turns: blocks.iter().map(|block| block.len as u8).collect(),
+            needs_cop1: blocks.iter().map(|block| block.needs_cop1).collect(),
+            checks_next: blocks.iter().map(|block| block.checks_next).collect(),
             targets: instrs
                 .iter()
                 .enumerate()
@@ -171,11 +180,14 @@ impl TurnBlock<'_> {
         }
     }
 
-    /// The length of the block the dynamic lane forms at `entry`
-    /// (`resolve_or_admit_basic_block_slow`), and whether it needs Status.CU1.
-    /// `None` leaves the block to the dynamic lane.
-    fn dynamic_block(&self, instrs: &[Instruction], entry: usize) -> Option<(usize, bool)> {
+    /// The block that `resolve_or_admit_basic_block_slow` forms at `entry`.
+    /// `None` leaves it to the dynamic lane.
+    fn dynamic_block(&self, instrs: &[Instruction], entry: usize) -> Option<DynamicBlock> {
         let next = self.next_word.map(decode);
+        let straight = |len| DynamicBlock {
+            len,
+            ..DynamicBlock::default()
+        };
         let mut len = 0;
         loop {
             let at = entry + len;
@@ -183,24 +195,28 @@ impl TurnBlock<'_> {
             if len > 0
                 && (va.is_multiple_of(PAGE_BYTES) || (at == instrs.len() && self.code_follows))
             {
-                return Some((len, false));
-            }
-            // Word 64 fits alone, but a transfer and its delay slot do not.
-            // The dynamic lane revalidates the excluded word on a cache hit.
-            // A fixed turn checks only words it runs, so decline this entry.
-            if len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
-                return None;
+                return Some(straight(len));
             }
             let instr = instrs.get(at)?;
+            if instr.has_delay_slot() && len + PAIR > MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                return Some(DynamicBlock {
+                    checks_next: true,
+                    ..straight(len)
+                });
+            }
             let form = native_form(instr, va)?;
             if instr.has_delay_slot() {
                 let delay = instrs.get(at + 1).or(next.as_ref())?;
-                return (native_form(delay, va + 4) == Some(NativeForm::Straight))
-                    .then_some((len + PAIR, form == NativeForm::Cop1Transfer));
+                return (native_form(delay, va + 4) == Some(NativeForm::Straight)).then_some(
+                    DynamicBlock {
+                        needs_cop1: form == NativeForm::Cop1Transfer,
+                        ..straight(len + PAIR)
+                    },
+                );
             }
             len += 1;
-            if instr.terminates_dynamic_basic_block() {
-                return Some((len, false));
+            if instr.terminates_dynamic_basic_block() || len == MAX_DYNAMIC_BLOCK_INSTRUCTIONS {
+                return Some(straight(len));
             }
         }
     }
@@ -246,11 +262,16 @@ impl TurnLayout {
         entry + usize::from(self.turns[entry])
     }
 
-    /// Words up to the end of the last turn. No turn runs any word after it.
+    /// The end of the words that the turn checks when it is entered.
+    fn checked_end(&self, entry: usize) -> usize {
+        self.end(entry) + usize::from(self.checks_next[entry])
+    }
+
+    /// Words up to the last one that a turn runs or checks.
     pub fn covered_words(&self) -> usize {
         (0..self.turns.len())
             .filter(|&entry| self.turns[entry] != 0)
-            .map(|entry| self.end(entry))
+            .map(|entry| self.checked_end(entry))
             .max()
             .unwrap_or(0)
             .min(self.turns.len())
@@ -294,7 +315,7 @@ impl TurnLayout {
 
     fn cuts_cleanly(&self, cut: usize) -> bool {
         (cut.saturating_sub(MAX_DYNAMIC_BLOCK_INSTRUCTIONS)..cut)
-            .filter(|&entry| self.end(entry) > cut)
+            .filter(|&entry| self.checked_end(entry) > cut)
             .all(|entry| self.delay_slots[entry] && !self.targets.contains(&entry))
     }
 
@@ -302,12 +323,13 @@ impl TurnLayout {
     fn turns_within(&self, shard: &Range<usize>) -> Vec<FixedTurn> {
         shard
             .clone()
-            .map(|entry| FixedTurn {
-                words: match self.turns[entry] {
-                    _ if self.end(entry) > shard.end && shard.end < self.turns.len() => 0,
-                    words => words,
-                },
-                needs_cop1: self.needs_cop1[entry],
+            .map(|entry| {
+                let cut = self.checked_end(entry) > shard.end && shard.end < self.turns.len();
+                FixedTurn {
+                    words: if cut { 0 } else { self.turns[entry] },
+                    needs_cop1: self.needs_cop1[entry],
+                    checks_next: !cut && self.checks_next[entry],
+                }
             })
             .collect()
     }
@@ -408,10 +430,14 @@ mod tests {
             code_follows: false,
         };
         let turns = block.layout().turns;
-        // From word 8 the pair at 70 would be instructions 63 and 64. Where 63
-        // instructions come before a branch, the next word decides the end.
-        assert_eq!((turns[0], turns[6], turns[7], turns[8]), (0, 0, 0, 64));
+        // From word 8 the pair at 70 is instructions 63 and 64. From word 7 it
+        // would be 64 and 65, and does not fit.
+        assert_eq!((turns[0], turns[6], turns[7], turns[8]), (64, 64, 63, 64));
         assert_eq!((turns[9], turns[70], turns[71]), (63, 2, 0));
+        let checked: Vec<_> = (0..72)
+            .filter(|&at| block.layout().checks_next[at])
+            .collect();
+        assert_eq!(checked, [7]);
         // The page ends 40 words in.
         let block = TurnBlock {
             start_va: 0x8010_1000 - 160,
@@ -419,6 +445,74 @@ mod tests {
         };
         let turns = block.layout().turns;
         assert_eq!((turns[0], turns[39], turns[40]), (40, 1, 32));
+    }
+
+    /// Instruction 64 decides whether the block has 63 or 64, whatever it is.
+    #[test]
+    fn a_long_run_needs_its_64th_word() {
+        const SYNC: u32 = 0x0000_000f;
+        const J_NOWHERE: u32 = 0x0820_0000;
+        let first = |behind: &[u32]| {
+            let layout = layout(&[&[ADDIU; 63], behind].concat());
+            (layout.turns[0], layout.checks_next[0])
+        };
+        assert_eq!(first(&[ADDIU]), (64, false));
+        assert_eq!(first(&[MTC0_COMPARE]), (64, false));
+        assert_eq!(first(&[JR_RA]), (63, true));
+        assert_eq!(first(&[JR_RA, SYNC]), (63, true));
+        // The block ends before a transfer that no turn may run.
+        assert_eq!(first(&[J_NOWHERE]), (63, true));
+        assert_eq!(first(&[SYNC]), (0, false));
+        assert_eq!(first(&[]), (0, false));
+
+        let words = [ADDIU; 63];
+        let block = TurnBlock {
+            start_va: START,
+            words: &words,
+            next_word: Some(JR_RA),
+            code_follows: false,
+        };
+        assert_eq!(block.layout().turns[0], 0, "the word is not compiled");
+        // Proven code or a page behind the run ends it before that word.
+        let block = TurnBlock {
+            code_follows: true,
+            ..block
+        };
+        let layout = block.layout();
+        assert_eq!((layout.turns[0], layout.checks_next[0]), (63, false));
+        let words = [&words[..], &[JR_RA, 0]].concat();
+        let block = TurnBlock {
+            start_va: 0x8010_1000 - 4 * 63,
+            words: &words,
+            ..block
+        };
+        let layout = block.layout();
+        assert_eq!((layout.turns[0], layout.checks_next[0]), (63, false));
+    }
+
+    /// Only the turn at word 0 reaches word 63, and only to check it.
+    #[test]
+    fn a_checked_word_stays_with_its_turn() {
+        const SYNC: u32 = 0x0000_000f;
+        let mut words = vec![ADDIU; 63];
+        words.extend([JR_RA, SYNC, JR_RA, 0]);
+        let block = TurnBlock {
+            start_va: START,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+        let layout = block.layout();
+        assert_eq!(layout.turns[..3], [63, 0, 0]);
+        assert_eq!(layout.shards(63), [0..64, 64..67]);
+        assert_eq!(layout.native_words(63), 65);
+        assert_eq!(layout.turns_within(&(0..64))[0].words, 63);
+        assert!(layout.turns_within(&(0..64))[0].checks_next);
+        assert_eq!(layout.turns_within(&(0..63))[0].words, 0);
+        // An image cut behind its last turn keeps the word.
+        let kept = &words[..65];
+        assert_eq!(self::layout(kept).covered_words(), 64);
+        assert_eq!(self::layout(&kept[..64]).turns[0], 63);
     }
 
     #[test]
@@ -451,7 +545,7 @@ mod tests {
         assert_eq!(start(block.layout().shards(128)), [0, 151]);
         let layout = block.layout();
         let turns = layout.turns_within(&(0..151));
-        assert_eq!(layout.turns[150], 0, "longer than a dynamic block");
+        assert_eq!((layout.turns[150], turns[150].words), (64, 0));
         assert_eq!(turns[149].words, 2);
 
         // A branch into the delay slot makes it an ordinary entry.

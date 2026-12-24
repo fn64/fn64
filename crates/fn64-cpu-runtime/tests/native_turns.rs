@@ -184,7 +184,8 @@ fn a_turn_is_never_split_between_the_lanes() {
         ],
         0..7,
     );
-    // The dynamic block limit is 64, and the pair would be 64 and 65.
+    // The dynamic block limit is 64, and the pair would be 64 and 65. The turn
+    // ends after 63 and checks the branch.
     let mut long = vec![ADDIU_T1; 63];
     long.extend([JR_RA, NOP]);
     let long = Program::new("long", 0x8000_0900, &long, 0..65);
@@ -202,6 +203,29 @@ fn a_turn_is_never_split_between_the_lanes() {
     let branch_at_limit = gap_of("branch_at_limit", &limit);
     limit[63] = ADDU_T1;
     let use_at_limit = gap_of("use_at_limit", &limit);
+    // Loops back whether word 64 is a branch or not.
+    let loop_of = |name: &str, word: u32| {
+        let mut code = vec![NOP; 69];
+        (code[62], code[63], code[65]) = (LW_T0, word, J_LIMIT);
+        Program::new(name, 0x8000_2000, &code, 0..67)
+    };
+    let loop_branch = loop_of("loop_branch", J_LIMIT);
+    let loop_use = loop_of("loop_use", ADDU_T1);
+    // A turn that replaces the branch behind it goes on to its end.
+    let mut store = vec![NOP; 69];
+    (store[10], store[63], store[65]) = (0xAE12_00FC, J_LIMIT, J_LIMIT); // sw s2, 252(s0)
+    let store_next = Program::new("store_next", 0x8000_2000, &store, 0..67);
+    // Runs of 63 that end at a page, at the last compiled word, and at a branch
+    // that is no native form.
+    let mut run = vec![ADDIU_T1; 63];
+    run.extend([JR_RA, NOP, NOP]);
+    let page_edge = Program::new("page_edge", 0x8000_1000 - 4 * 63, &run, 0..65);
+    let image_edge = Program {
+        lookahead: true,
+        ..Program::new("image_edge", 0x8000_2000, &run, 0..63)
+    };
+    run[63] = J_NOWHERE;
+    let nowhere_next = Program::new("nowhere_next", 0x8000_2000, &run, 0..65);
     let short = |name: &str, words: &[u32]| {
         let mut code = words.to_vec();
         code.resize(8, NOP);
@@ -321,7 +345,7 @@ fn a_turn_is_never_split_between_the_lanes() {
             long.va(0),
             65,
             &[],
-            (9 * LINE_MISS, old_t1 + 5 * 63, 1),
+            (9 * LINE_MISS, old_t1 + 5 * 63, 2),
         ),
         // Entered in front of the loop, then twice at the branch.
         case(
@@ -350,7 +374,104 @@ fn a_turn_is_never_split_between_the_lanes() {
             &[(0x8000_20fc, J_LIMIT)],
             &[(2, 0x8000_20fc, ADDU_T1)],
             CU1,
+            (9 * LINE_MISS + 1, 14, 2),
+        ),
+        // Word 64 flipped both ways. In the passes where it is not the compiled
+        // word the first turn is dynamic, from the second time on a cached one.
+        case(
+            13,
+            "a branch at the limit",
+            0x8000_2000,
+            130,
+            &[],
+            (9 * LINE_MISS, old_t1, 4),
+        ),
+        case(
+            13,
+            "a branch at the limit, cold without it",
+            0x8000_2000,
+            67,
+            &[(0x8000_20fc, ADDU_T1)],
             (9 * LINE_MISS + 1, 14, 1),
+        ),
+        full(
+            13,
+            "a branch at the limit, warm without it",
+            0x8000_2000,
+            65 + 67 + 65 + 67 + 65,
+            &[],
+            &[
+                (2, 0x8000_20fc, ADDU_T1),
+                (4, 0x8000_20fc, J_LIMIT),
+                (6, 0x8000_20fc, ADDU_T1),
+                (8, 0x8000_20fc, J_LIMIT),
+            ],
+            CU1,
+            (9 * LINE_MISS + 2, 14, 8),
+        ),
+        case(
+            14,
+            "a run through the limit",
+            0x8000_2000,
+            134,
+            &[],
+            (9 * LINE_MISS + 2, 14, 4),
+        ),
+        case(
+            14,
+            "a run through the limit, cold with a branch",
+            0x8000_2000,
+            65,
+            &[(0x8000_20fc, J_LIMIT)],
+            (9 * LINE_MISS, old_t1, 0),
+        ),
+        full(
+            14,
+            "a run through the limit, warm with a branch",
+            0x8000_2000,
+            67 + 65 + 67 + 65 + 67,
+            &[],
+            &[
+                (2, 0x8000_20fc, J_LIMIT),
+                (4, 0x8000_20fc, ADDU_T1),
+                (6, 0x8000_20fc, J_LIMIT),
+                (8, 0x8000_20fc, ADDU_T1),
+            ],
+            CU1,
+            (9 * LINE_MISS + 3, 14, 6),
+        ),
+        case(
+            15,
+            "a turn that replaces the branch behind it",
+            0x8000_2000,
+            67,
+            &[],
+            (9 * LINE_MISS, old_t1 + 5, 1),
+        ),
+        // The page ends the block first, so the word behind it is not checked.
+        case(
+            16,
+            "a run to the end of a page",
+            page_edge.va(0),
+            63,
+            &[(page_edge.va(63), ADDIU_T1)],
+            (8 * LINE_MISS, old_t1 + 5 * 63, 1),
+        ),
+        case(
+            17,
+            "a run to the last compiled word",
+            0x8000_2000,
+            63,
+            &[],
+            (8 * LINE_MISS, old_t1 + 5 * 63, 0),
+        ),
+        case(
+            18,
+            "a run to a jump to no device",
+            0x8000_2000,
+            63,
+            &[],
+            (8 * LINE_MISS, old_t1 + 5 * 63, 1),
         ),
         full(
             8,
@@ -444,6 +565,12 @@ fn a_turn_is_never_split_between_the_lanes() {
             call_nowhere,
             dmfc0,
             mfc0,
+            loop_branch,
+            loop_use,
+            store_next,
+            page_edge,
+            image_edge,
+            nowhere_next,
         ],
         128,
         &main,

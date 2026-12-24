@@ -7,7 +7,8 @@ use fn64_cpu_runtime::{
     CatalogBlockProgramV1, CodeBank, CpuException, CpuFault, CpuFaultKind, DynamicMappedErrorV1,
     DynamicMappedUnitCatalogV1, ExecutionKey, GeneratedBankRunner, GuestPc, HostFunctionCatalogV1,
     InstructionBudget, NoLateHostBindings, PrecompiledGenerationCatalog, ProgramArtifactIdentity,
-    Rdram, RecompContext, RecompContextEvidenceSnapshotV1, cpi, take_mmio_stall_cycles,
+    Rdram, RecompContext, RecompContextEvidenceSnapshotV1, cpi, mmio_stall_cycles,
+    take_mmio_stall_cycles,
 };
 
 type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;
@@ -293,6 +294,15 @@ fn run(
         let shard = shards
             .iter()
             .find(|shard| (shard.start..shard.end).contains(&pc));
+        // COP0 Random is one of the registers.
+        let cost = |ctx: &RecompContext| {
+            (
+                mmio_stall_cycles(),
+                cpi::icache_tags().to_vec(),
+                ctx.evidence_snapshot_v1(),
+            )
+        };
+        let before = shard.map(|_| cost(&ctx));
         let native = shard.map(|shard| (shard.run)(key, budget, &mut ctx, &mut mem));
         let run = match native {
             Some(BlockRun {
@@ -313,6 +323,10 @@ fn run(
                     (at, instructions),
                     (key, 0),
                     "a refused turn retires nothing"
+                );
+                assert!(
+                    before == Some(cost(&ctx)),
+                    "a refused turn at {pc:#x} charges nothing"
                 );
                 None
             }

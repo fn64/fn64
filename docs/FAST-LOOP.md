@@ -207,8 +207,10 @@ certain:
   not allowed in a delay slot there. `break`, `syscall`, the conditional traps
   and COP2 are not listed. Neither are static jumps to an address without a
   device or COP0 moves the runtime doesn't support.
-- The block has 63 instructions without an end. The next word decides whether it
-  takes one more, and the turn does not check a word it does not run.
+- The block has 63 instructions and the next word is not compiled. That word
+  decides whether the block takes one more. A branch doesn't fit, because its
+  delay slot would be the 65th. Where the word is compiled, a turn of 63 ends
+  before the branch and compares the branch too, at entry only.
 - The block would run past the compiled words.
 - The block ends in a COP1 branch while Status.CU1 is clear, or the CPU is not in
   kernel mode. The runner tests both when it is entered.

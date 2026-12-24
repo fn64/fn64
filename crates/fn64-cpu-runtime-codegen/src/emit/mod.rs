@@ -579,6 +579,8 @@ pub(crate) struct FixedTurn {
     pub words: u8,
     /// Refuse the entry while Status.CU1 is clear.
     pub needs_cop1: bool,
+    /// Refuse the entry unless the word behind the turn is the compiled one.
+    pub checks_next: bool,
 }
 
 impl FixedTurn {
@@ -595,11 +597,12 @@ impl FixedTurn {
 /// lengths are fixed: the turn entered at word `k` retires `turns[k].words`, a
 /// delay slot in `delay_lookahead` included, unless the host interrupts it.
 ///
-/// The runner checks all words before the turn starts. After each load or
-/// store it checks whether a write could have changed the remaining words
-/// and compares them again if needed, as the dynamic lane does. It refuses
-/// an entry without a turn and every entry outside kernel mode, where the
-/// dynamic lane takes an address error on the fetch.
+/// The runner checks all words before the turn starts, with the word behind
+/// them for a turn that `checks_next`. After each load or store it checks
+/// whether a write could have changed the remaining words and compares them
+/// again if needed, as the dynamic lane does. It refuses an entry without a
+/// turn and every entry outside kernel mode, where the dynamic lane takes an
+/// address error on the fetch.
 pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     shard: &DenseBankShardInput<'_>,
     turns: &[FixedTurn],
@@ -804,9 +807,24 @@ fn emit_dense_bank_runner_inner(
             out,
             "    let turn_end = entry.pc.get() + 4 * turn_words as u32;"
         );
+        let before_branch: Vec<usize> = (turns.iter().enumerate())
+            .filter(|(_, turn)| turn.checks_next)
+            .map(|(index, _)| index)
+            .collect();
+        let checked = if before_branch.is_empty() {
+            "turn"
+        } else {
+            let _ = writeln!(out, "    const CHECKS_NEXT: &[usize] = &{before_branch:?};");
+            let _ = writeln!(
+                out,
+                "    let checked_words = turn_words + usize::from(turn_words == {} && CHECKS_NEXT.contains(&first_word));",
+                fn64_cpu_runtime::MAX_DYNAMIC_BLOCK_INSTRUCTIONS - 1
+            );
+            "&EXPECTED_WORDS[first_word..first_word + checked_words]"
+        };
         let _ = writeln!(
             out,
-            "    let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, turn, mem) {{"
+            "    let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, {checked}, mem) {{"
         );
         let _ = writeln!(out, "        Ok(code) => code,");
         let _ = writeln!(
