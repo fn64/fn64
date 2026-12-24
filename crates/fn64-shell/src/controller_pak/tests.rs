@@ -505,6 +505,14 @@ fn a_recovery_copy_goes_to_the_first_folder_that_takes_it() {
     assert!(!rig.pak().exists());
 }
 
+/// A pak whose last change no file has.
+fn unsaved_pak(value: u8) -> fn64_runtime::ControllerPak {
+    let mut pak = fn64_runtime::ControllerPak::from_raw_image(image(1).into()).unwrap();
+    pak.raw_write_block(0x4000, &[value; fn64_runtime::pfs::PFS_BLOCK_SIZE])
+        .unwrap();
+    pak
+}
+
 /// The player is kept once, reads where the copy is, and loses nothing.
 #[test]
 fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
@@ -513,12 +521,7 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
     fs::create_dir(&saves).unwrap();
     let (file, _) = ControllerPakFile::open(&saves, SHA).unwrap();
     file.write_image_at(&image(1), millis(0)).unwrap();
-    fn64_abi::attach_controller_pak(0, {
-        let mut pak = fn64_runtime::ControllerPak::from_raw_image(image(1).into()).unwrap();
-        pak.raw_write_block(0x4000, &[2; fn64_runtime::pfs::PFS_BLOCK_SIZE])
-            .unwrap();
-        pak
-    });
+    fn64_abi::attach_controller_pak(0, unsaved_pak(2));
     let aside = dir.path().join("aside");
     fs::rename(file.path(), &aside).unwrap();
     fs::write(file.path(), image(9)).unwrap();
@@ -544,12 +547,7 @@ fn quitting_with_an_unsaved_pak_puts_a_copy_beside_the_saves_folder() {
     assert!(error.contains(copy.to_str().unwrap()), "{error}");
 
     // The game went on and saved again, and the player had moved the copy.
-    fn64_abi::attach_controller_pak(0, {
-        let mut pak = fn64_runtime::ControllerPak::from_raw_image(image(1).into()).unwrap();
-        pak.raw_write_block(0x4000, &[3; fn64_runtime::pfs::PFS_BLOCK_SIZE])
-            .unwrap();
-        pak
-    });
+    fn64_abi::attach_controller_pak(0, unsaved_pak(3));
     let moved = dir.path().join("moved");
     fs::rename(copy, &moved).unwrap();
     let error = file.flush_or_rescue().unwrap_err();
@@ -734,6 +732,12 @@ fn a_file_with_a_copys_name_in_capitals_is_never_replaced() {
             listed.contains(&OsString::from(name.to_uppercase())),
             "{listed:?}"
         );
+        // Even when it already holds what the copy would.
+        let file = rig.open();
+        let copies = Copies::open(&file.file, &file.copies, Staged::read).unwrap();
+        let published = copies.publish(&image(200), name);
+        let case = format!("{name}: {published:?}");
+        assert_eq!(published.is_err(), capitals_are_the_same(&rig), "{case}");
     }
 }
 
@@ -818,6 +822,113 @@ fn a_pak_another_program_touched_is_left_alone() {
 mod unix {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const QUIT_DIR: &str = "PAK_QUIT_TEST_DIR";
+    const QUIT_HOW: &str = "PAK_QUIT_TEST_HOW";
+
+    /// Not a test of its own: a process that quits with an unsaved pak, for
+    /// [`a_log_that_blocks_does_not_cost_the_recovery_copy`].
+    #[test]
+    #[ignore = "started by a_log_that_blocks_does_not_cost_the_recovery_copy"]
+    fn quits_with_an_unsaved_pak() {
+        let Some(dir) = std::env::var_os(QUIT_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let how = std::env::var(QUIT_HOW).unwrap();
+        let (file, _) = ControllerPakFile::open(&dir.join("saves"), SHA).unwrap();
+        fs::write(file.path(), b"another program's").unwrap();
+        if how == "second copy" {
+            fn64_abi::attach_controller_pak(0, unsaved_pak(9));
+            file.flush_or_rescue().unwrap_err();
+            for copy in fs::read_dir(dir.join("recovered")).unwrap() {
+                fs::write(copy.unwrap().path(), b"another program's").unwrap();
+            }
+        }
+        fn64_abi::attach_controller_pak(0, unsaved_pak(2));
+        if how == "session end" {
+            let error = file.flush_or_rescue().unwrap_err();
+            eprintln!("{error}");
+        } else {
+            FlushWatch::default().before_quit(&file, &SaveStateBoard::default());
+        }
+        fs::write(dir.join("done"), b"").unwrap();
+    }
+
+    fn set_nonblocking(pipe: &std::io::PipeWriter, on: bool) {
+        use std::os::fd::AsRawFd as _;
+        let flags = if on { libc::O_NONBLOCK } else { 0 };
+        // SAFETY: the descriptor is open for as long as `pipe` is borrowed, and
+        // F_SETFL takes an integer.
+        let set = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags) };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// Nobody reads the log and it is full, so the first line of it blocks.
+    #[test]
+    fn a_log_that_blocks_does_not_cost_the_recovery_copy() {
+        use std::io::{Read as _, Write as _};
+        for (how, blocked) in [
+            ("quit", false),
+            ("quit", true),
+            ("second copy", false),
+            ("session end", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let [recovered, temporary] =
+                ["recovered", "temporary"].map(|name| dir.path().join(name));
+            for folder in [&dir.path().join("saves"), &temporary] {
+                fs::create_dir(folder).unwrap();
+            }
+            if blocked {
+                fs::write(&recovered, b"in the way").unwrap();
+            }
+            let (mut log, mut end) = std::io::pipe().unwrap();
+            set_nonblocking(&end, true);
+            // The single bytes leave no room for even the shortest line.
+            for size in [4096, 1] {
+                while end.write(&vec![b'.'; size]).is_ok() {}
+            }
+            set_nonblocking(&end, false);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("controller_pak::tests::unix::quits_with_an_unsaved_pak")
+                .env(QUIT_DIR, dir.path())
+                .env(QUIT_HOW, how)
+                .env("TMPDIR", &temporary)
+                .stdout(std::process::Stdio::null())
+                .stderr(end)
+                .spawn()
+                .unwrap();
+
+            let case = format!("{how}, first folder blocked: {blocked}");
+            let copied = || {
+                let below = fs::read_dir(&temporary).unwrap();
+                let folders = below.map(|entry| entry.unwrap().path());
+                folders
+                    .chain([recovered.clone()])
+                    .filter_map(|folder| fs::read_dir(folder).ok())
+                    .flatten()
+                    .map(|copy| copy.unwrap().path())
+                    // Not one that is still being written.
+                    .filter(|copy| copy.extension() == Some(OsStr::new("mpk")))
+                    .filter_map(|copy| fs::read(copy).ok())
+                    .any(|bytes| bytes == unsaved_pak(2).raw_image())
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !copied() {
+                assert!(std::time::Instant::now() < deadline, "no copy: {case}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // It cannot get past the log until somebody reads that.
+            assert!(!dir.path().join("done").exists(), "{case}");
+            assert!(child.try_wait().unwrap().is_none(), "{case}");
+            let mut text = String::new();
+            log.read_to_string(&mut text).unwrap();
+            assert!(child.wait().unwrap().success(), "{case}");
+            assert!(text.contains(".p1.mpk"), "{case}: {text}");
+            assert!(dir.path().join("done").exists(), "{case}");
+        }
+    }
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();

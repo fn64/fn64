@@ -244,37 +244,41 @@ fn a_load_that_did_not_happen_keeps_the_older_backups() {
         OtherSaveChip,
     }
     type Action = fn(&mut SaveStates) -> bool;
-    let actions: [(&str, Action); 3] = [
-        ("load", |states| states.load(StateSlot::One, None)),
-        ("undo", |states| states.undo_load(None)),
-        ("redo", |states| states.redo_load(None)),
+    let load: Action = |states| states.load(StateSlot::One, None);
+    let undo: Action = |states| states.undo_load(None);
+    let redo: Action = |states| states.redo_load(None);
+    // Each with the one that brings back the session from before it.
+    let actions = [
+        ("load", load, undo),
+        ("undo", undo, redo),
+        ("redo", redo, undo),
     ];
     on_shell_session_thread(move || {
-        for stop in [
-            Stop::FolderInTheWay,
-            Stop::DiskFull,
-            Stop::OtherPak,
-            Stop::OtherSaveChip,
-        ] {
-            for (name, action) in actions {
-                for older in [true, false] {
-                    let case = format!("{name}, {stop:?}, older backups: {older}");
-                    let rig = Rig::new(0xbb);
-                    let mut states = rig.open();
-                    save_slot_one(&rig, &mut states, 1);
-                    for value in [2, 3] {
-                        rig.save_in_game(pair(value));
-                        assert!(states.load(StateSlot::One, None), "{case}");
-                    }
-                    assert!(states.undo_load(None), "{case}");
-                    rig.save_in_game(pair(4));
+        for (name, action, back) in actions {
+            let rig = Rig::new(0xbb);
+            let mut states = rig.open();
+            save_slot_one(&rig, &mut states, 1);
+            for value in [2, 3] {
+                rig.save_in_game(pair(value));
+                assert!(states.load(StateSlot::One, None), "{name}");
+            }
+            assert!(states.undo_load(None), "{name}");
+            rig.save_in_game(pair(4));
 
-                    let backup = |file: &Path| {
-                        let mut name = file.as_os_str().to_owned();
-                        name.push(BACKUP_SUFFIX);
-                        PathBuf::from(name)
-                    };
-                    let (of_pak, of_cartridge) = (backup(rig.pak.path()), backup(&rig.save));
+            let backup = |file: &Path| {
+                let mut name = file.as_os_str().to_owned();
+                name.push(BACKUP_SUFFIX);
+                PathBuf::from(name)
+            };
+            let (of_pak, of_cartridge) = (backup(rig.pak.path()), backup(&rig.save));
+            for older in [true, false] {
+                for stop in [
+                    Stop::FolderInTheWay,
+                    Stop::DiskFull,
+                    Stop::OtherPak,
+                    Stop::OtherSaveChip,
+                ] {
+                    let case = format!("{name}, {stop:?}, older backups: {older}");
                     for (path, bytes) in [(&of_pak, b"older pak"), (&of_cartridge, b"older sav")] {
                         fs::remove_file(path).expect("the setup's own backup");
                         if older {
@@ -325,6 +329,8 @@ fn a_load_that_did_not_happen_keeps_the_older_backups() {
                     assert!(action(&mut states), "{case}");
                     assert_eq!(fs::read(&of_pak).expect("backup")[1], 4, "{case}");
                     assert_eq!(fs::read(&of_cartridge).expect("backup")[0], 4, "{case}");
+                    assert!(back(&mut states), "{case}");
+                    assert_eq!(rig.save_on_disk(), pair(4), "{case}");
                 }
             }
         }
@@ -548,6 +554,12 @@ fn a_file_with_a_backups_name_in_capitals_is_never_replaced() {
             let in_the_way = backup.exists();
             assert_eq!(states.load(StateSlot::One, None), !in_the_way);
             assert_eq!(fs::read(&theirs).expect("theirs"), b"their own");
+            // Even when it already holds what the backup would.
+            rig.save_in_game(pair(2));
+            let same = fs::read(file).expect("save file");
+            fs::write(&theirs, &same).expect("write");
+            assert_eq!(states.load(StateSlot::One, None), !in_the_way);
+            assert!(fs::read(&theirs).expect("theirs") == same);
             fs::remove_file(&theirs).expect("remove");
             rig.save_in_game(pair(2));
         }
