@@ -48,6 +48,21 @@ struct Case {
     backed: usize,
 }
 
+impl Case {
+    fn script(&self) -> Script {
+        Script {
+            entry: self.entry,
+            instructions: self.instructions,
+            patches: self.patches.to_vec(),
+            later: self.later.to_vec(),
+            budgets: None,
+            status: self.status,
+            registers: None,
+            backed: self.backed,
+        }
+    }
+}
+
 const DATA_VA: u32 = 0x8000_6000;
 /// Of the programs `run_forms` runs. Matches `native_turns.rs`.
 const SNIPPET_WORDS: usize = 6;
@@ -653,16 +668,7 @@ fn run_cases(cases: &[Case]) {
     let mut differences = Differences::default();
     for case in cases {
         let program = &PROGRAMS[case.program];
-        let script = Script {
-            entry: case.entry,
-            instructions: case.instructions,
-            patches: case.patches.to_vec(),
-            later: case.later.to_vec(),
-            budgets: None,
-            status: case.status,
-            registers: None,
-            backed: case.backed,
-        };
+        let script = case.script();
         let result = compare(program, &mut Lanes::cold(), &script, case.name, None);
         let Some((dynamic, native_turns)) = differences.check(result) else {
             continue;
@@ -705,6 +711,59 @@ fn status(rng: &mut Rng, usual: u32) -> u32 {
     }
 }
 
+fn generated_rng(index: usize, round: u64) -> Rng {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64) << 32 ^ (round + 1));
+    for _ in 0..4 {
+        rng.next();
+    }
+    rng
+}
+
+fn generated_script(program: &Program, rng: &mut Rng) -> Script {
+    let words = program.code.len() as u32;
+    // Often the start, where some programs loop back to.
+    let entry = match rng.below(3) {
+        0 => 0,
+        _ => rng.below(words),
+    };
+    // Anywhere, or where a block of the longest length ends.
+    let place = |rng: &mut Rng| match rng.below(2) {
+        0 => (entry + 61 + rng.below(5)) % words,
+        _ => rng.below(words),
+    };
+    let word = |rng: &mut Rng| PATCHES[rng.below(PATCHES.len() as u32) as usize];
+    let mut patches = Vec::new();
+    let mut later = Vec::new();
+    for _ in 0..rng.below(4) {
+        let at = place(rng);
+        patches.push((program.code_va + 4 * at, word(rng)));
+        // Often the compiled word comes back, with the block that ran
+        // without it still cached.
+        if rng.below(2) == 0 {
+            let turn = 1 + rng.below(6) as usize;
+            later.push((turn, program.code_va + 4 * at, program.code[at as usize]));
+        }
+    }
+    for _ in 0..rng.below(3) {
+        let at = place(rng);
+        later.push((
+            rng.below(12) as usize,
+            program.code_va + 4 * at,
+            word(rng),
+        ));
+    }
+    Script {
+        entry: program.code_va + 4 * entry,
+        instructions: 300,
+        patches,
+        later,
+        budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+        status: status(rng, program.status),
+        registers: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
+        backed: STORAGE,
+    }
+}
+
 fn run_generated(rounds: u64) {
     let (mut turns, mut native, mut chained) = (0, 0, 0);
     let mut differences = Differences::default();
@@ -712,52 +771,8 @@ fn run_generated(rounds: u64) {
         let mut lanes = Lanes::cold();
         let chain = Chained::new(program);
         for round in 0..rounds {
-            let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64) << 32 ^ (round + 1));
-            for _ in 0..4 {
-                rng.next();
-            }
-            let words = program.code.len() as u32;
-            // Often the start, where some programs loop back to.
-            let entry = match rng.below(3) {
-                0 => 0,
-                _ => rng.below(words),
-            };
-            // Anywhere, or where a block of the longest length ends.
-            let place = |rng: &mut Rng| match rng.below(2) {
-                0 => (entry + 61 + rng.below(5)) % words,
-                _ => rng.below(words),
-            };
-            let word = |rng: &mut Rng| PATCHES[rng.below(PATCHES.len() as u32) as usize];
-            let mut patches = Vec::new();
-            let mut later = Vec::new();
-            for _ in 0..rng.below(4) {
-                let at = place(&mut rng);
-                patches.push((program.code_va + 4 * at, word(&mut rng)));
-                // Often the compiled word comes back, with the block that ran
-                // without it still cached.
-                if rng.below(2) == 0 {
-                    let turn = 1 + rng.below(6) as usize;
-                    later.push((turn, program.code_va + 4 * at, program.code[at as usize]));
-                }
-            }
-            for _ in 0..rng.below(3) {
-                let at = place(&mut rng);
-                later.push((
-                    rng.below(12) as usize,
-                    program.code_va + 4 * at,
-                    word(&mut rng),
-                ));
-            }
-            let script = Script {
-                entry: program.code_va + 4 * entry,
-                instructions: 300,
-                patches,
-                later,
-                budgets: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
-                status: status(&mut rng, program.status),
-                registers: (rng.below(2) == 0).then(|| u64::from(rng.next()) | 1),
-                backed: STORAGE,
-            };
+            let mut rng = generated_rng(index, round);
+            let script = generated_script(program, &mut rng);
             if rng.below(2) == 0 {
                 lanes = Lanes::cold();
             }
@@ -782,6 +797,38 @@ fn run_generated(rounds: u64) {
     differences.finish();
 }
 
+fn form_script(program: &Program, index: usize, entry: usize, round: u64) -> Script {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d
+        ^ ((index * 1000 + entry) as u64) << 32
+        ^ (round + 1));
+    for _ in 0..4 {
+        rng.next();
+    }
+    Script {
+        entry: program.code_va + 4 * entry as u32,
+        instructions: 6,
+        patches: Vec::new(),
+        later: Vec::new(),
+        budgets: None,
+        status: match round {
+            0 => program.status,
+            // The other FR mode.
+            1..=4 => program.status ^ 1 << 26,
+            _ => status(&mut rng, program.status),
+        },
+        registers: (round > 0).then(|| u64::from(rng.next()) | 1),
+        backed: STORAGE,
+    }
+}
+
+fn print_seen(index: usize, seen: &[bool]) {
+    let seen: String = seen
+        .iter()
+        .map(|&seen| if seen { '1' } else { '0' })
+        .collect();
+    println!("seen {index} {seen}");
+}
+
 /// Enter every snippet of every program, and print which words ran natively.
 fn run_forms(rounds: u64) {
     let mut differences = Differences::default();
@@ -790,27 +837,7 @@ fn run_forms(rounds: u64) {
         let mut lanes = Lanes::cold();
         for entry in (0..program.code.len()).step_by(SNIPPET_WORDS) {
             for round in 0..rounds {
-                let mut rng = Rng(0x2545_f491_4f6c_dd1d
-                    ^ ((index * 1000 + entry) as u64) << 32
-                    ^ (round + 1));
-                for _ in 0..4 {
-                    rng.next();
-                }
-                let script = Script {
-                    entry: program.code_va + 4 * entry as u32,
-                    instructions: 6,
-                    patches: Vec::new(),
-                    later: Vec::new(),
-                    budgets: None,
-                    status: match round {
-                        0 => program.status,
-                        // The other FR mode.
-                        1..=4 => program.status ^ 1 << 26,
-                        _ => status(&mut rng, program.status),
-                    },
-                    registers: (round > 0).then(|| u64::from(rng.next()) | 1),
-                    backed: STORAGE,
-                };
+                let script = form_script(program, index, entry, round);
                 let label = format!("snippet {} round {round}", entry / SNIPPET_WORDS);
                 differences.check(compare(
                     program,
@@ -821,11 +848,7 @@ fn run_forms(rounds: u64) {
                 ));
             }
         }
-        let seen: String = seen
-            .iter()
-            .map(|&seen| if seen { '1' } else { '0' })
-            .collect();
-        println!("seen {index} {seen}");
+        print_seen(index, &seen);
     }
     differences.finish();
 }

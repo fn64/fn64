@@ -3,6 +3,10 @@
 //! Real emitted shards run beside the dynamic lane, which takes every entry
 //! they refuse. Each turn must retire the same instructions, book the same
 //! stall, leave through the same exit and leave the same registers and memory.
+//!
+//! Resident code has another form, whose turns run on to the next transfer
+//! (#1122). `support/resident_turns_harness.rs` says how those are compared, and
+//! lists the differences that are known.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -12,9 +16,24 @@ mod support;
 use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::BankId;
-use fn64_cpu_runtime_codegen::{LinkCallLowering, TurnBank, TurnBlock};
+use fn64_cpu_runtime_codegen::{
+    emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
+    LinkCallLowering, TurnBank, TurnBlock,
+};
 
-const HARNESS: &str = include_str!("support/native_turns_harness.rs");
+const HARNESS: &str = concat!(
+    include_str!("support/native_turns_harness.rs"),
+    include_str!("support/resident_turns_harness.rs")
+);
+
+/// How native code stands in for the dynamic lane.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// Overlay images and gaps: every turn is one dynamic block, or is refused.
+    Fixed,
+    /// Proven resident code: a turn runs on to the next transfer.
+    Resident,
+}
 
 const LW_T0: u32 = 0x8FA8_0000; // lw t0, 0(sp)
 const LW_T0_AGAIN: u32 = 0x8FA8_0004; // lw t0, 4(sp)
@@ -64,8 +83,8 @@ impl Program {
         self.code_va + 4 * index as u32
     }
 
-    /// Append the runners to `out` and the table entry to `table`.
-    fn emit(&self, target_words: usize, out: &mut String, table: &mut String) {
+    /// The compiled words of each shard and its source.
+    fn fixed_shards(&self, target_words: usize) -> Vec<(std::ops::Range<usize>, String)> {
         let block = TurnBlock {
             start_va: self.va(self.compiled.start),
             words: &self.code[self.compiled.clone()],
@@ -81,11 +100,56 @@ impl Program {
             extent: self.va(self.compiled.start)..self.va(self.compiled.end),
             calls: LinkCallLowering::RuntimeResolved,
         };
-        let shards = block
+        block
             .emit(&bank, target_words, |shard| {
                 format!("{}_{shard}", self.name)
             })
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|shard| (shard.words, shard.source))
+            .collect()
+    }
+
+    /// Cut as `gate_rom_recompile` cuts a proven block.
+    fn resident_shards(&self, target_words: usize) -> Vec<(std::ops::Range<usize>, String)> {
+        let words = &self.code[self.compiled.clone()];
+        let start = self.va(self.compiled.start);
+        let end = self.va(self.compiled.end);
+        (0..words.len())
+            .step_by(target_words)
+            .enumerate()
+            .map(|(index, first)| {
+                let last = (first + target_words).min(words.len());
+                let shard = DenseBankShardInput {
+                    name: &format!("{}_{index}", self.name),
+                    bank: BankId::new(1),
+                    image_vram_start: start,
+                    image_vram_end: end,
+                    artifact_vram_start: start,
+                    artifact_vram_end: end,
+                    shard_vram_start: start + 4 * first as u32,
+                    words: &words[first..last],
+                    delay_lookahead: self.code.get(self.compiled.start + last).copied(),
+                    verify_live_words: true,
+                };
+                let after_transfer =
+                    first > 0 && fn64_cpu_runtime::decode(words[first - 1]).has_delay_slot();
+                let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
+                    &shard,
+                    after_transfer,
+                    LinkCallLowering::RuntimeResolved,
+                );
+                (first..last, source.unwrap())
+            })
+            .collect()
+    }
+
+    /// Append the runners to `out` and the table entry to `table`.
+    fn emit(&self, form: Form, target_words: usize, out: &mut String, table: &mut String) {
+        let shards = match form {
+            Form::Fixed => self.fixed_shards(target_words),
+            Form::Resident => self.resident_shards(target_words),
+        };
         let proven = self.code_follows.then(|| self.va(self.compiled.end));
         write!(
             table,
@@ -93,13 +157,13 @@ impl Program {
             self.name, self.code_va, self.code, self.status
         )
         .unwrap();
-        for (index, shard) in shards.iter().enumerate() {
-            out.push_str(&shard.source);
+        for (index, (words, source)) in shards.iter().enumerate() {
+            out.push_str(source);
             write!(
                 table,
                 "Shard {{ start: {:#X}, end: {:#X}, run: {}_{index} }}, ",
-                self.va(self.compiled.start + shard.words.start),
-                self.va(self.compiled.start + shard.words.end),
+                self.va(self.compiled.start + words.start),
+                self.va(self.compiled.start + words.end),
                 self.name
             )
             .unwrap();
@@ -108,10 +172,16 @@ impl Program {
     }
 }
 
-fn harness(name: &str, programs: &[Program], target_words: usize, main: &str) -> String {
+fn harness(
+    name: &str,
+    form: Form,
+    programs: &[Program],
+    target_words: usize,
+    main: &str,
+) -> String {
     let (mut runners, mut table) = (String::new(), String::new());
     for program in programs {
-        program.emit(target_words, &mut runners, &mut table);
+        program.emit(form, target_words, &mut runners, &mut table);
     }
     let source = format!(
         "{HARNESS}\n{runners}\nstatic PROGRAMS: &[Program] = &[\n{table}];\n\nfn main() {{\n{main}\n}}\n"
@@ -147,8 +217,8 @@ fn harness(name: &str, programs: &[Program], target_words: usize, main: &str) ->
     stdout
 }
 
-#[test]
-fn a_turn_is_never_split_between_the_lanes() {
+/// Fixed scenarios, and the table of [`Case`]s for the harness.
+fn scenarios() -> (Vec<Program>, String) {
     // An image that ends in a load whose use lies behind it, unproven code with
     // proven code behind it, and code whose branch pair can be patched.
     let image = Program::new(
@@ -562,37 +632,343 @@ fn a_turn_is_never_split_between_the_lanes() {
             (0, old_t1, 0),
         ),
     ];
-    let main = format!(
-        "    run_cases(&[\n        {},\n    ]);",
-        cases.join(",\n        ")
-    );
-    harness(
-        "fn64_native_turns",
-        &[
-            image,
-            gap,
-            pair,
-            fr0,
-            long,
-            spin,
-            branch_at_limit,
-            use_at_limit,
-            bc1,
-            jump_nowhere,
-            call_nowhere,
-            dmfc0,
-            mfc0,
-            loop_branch,
-            loop_use,
-            store_next,
-            page_edge,
-            image_edge,
-            nowhere_next,
-            straight,
-        ],
-        128,
-        &main,
-    );
+    let programs = vec![
+        image,
+        gap,
+        pair,
+        fr0,
+        long,
+        spin,
+        branch_at_limit,
+        use_at_limit,
+        bc1,
+        jump_nowhere,
+        call_nowhere,
+        dmfc0,
+        mfc0,
+        loop_branch,
+        loop_use,
+        store_next,
+        page_edge,
+        image_edge,
+        nowhere_next,
+        straight,
+    ];
+    (
+        programs,
+        format!("&[\n        {},\n    ]", cases.join(",\n        ")),
+    )
+}
+
+#[test]
+fn a_turn_is_never_split_between_the_lanes() {
+    let (programs, cases) = scenarios();
+    let main = format!("    run_cases({cases});");
+    harness("fn64_native_turns", Form::Fixed, &programs, 128, &main);
+}
+
+/// A scenario for the resident form: code from 0x80002000 on, and `t1` after it.
+struct ResidentCase {
+    name: &'static str,
+    code: &'static [u32],
+    /// How many of the words are compiled.
+    compiled: usize,
+    patch: Option<(usize, u32)>,
+    instructions: u32,
+    status: u32,
+    t1: u32,
+}
+
+const OLD_T1: u32 = 9 * 0x0101;
+const LONG_RUN: [u32; 102] = {
+    let mut code = [ADDIU_T1; 102];
+    (code[100], code[101]) = (JR_RA, NOP);
+    code
+};
+const RESIDENT_CASES: [ResidentCase; 30] = {
+    const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
+        ResidentCase {
+            name,
+            code,
+            compiled: code.len(),
+            patch: None,
+            instructions: code.len() as u32,
+            status: CU1,
+            t1,
+        }
+    }
+    [
+        case(
+            "a negative half",
+            // addiu t0, zero, -2; sh t0, 0(sp); lh t1, 0(sp)
+            &[0x2408_FFFE, 0xA7A8_0000, 0x87A9_0000, JR_RA, NOP],
+            0xFFFF_FFFE,
+        ),
+        case(
+            "an unsigned comparison",
+            // addiu t0, zero, -1; sltu t1, zero, t0
+            &[0x2408_FFFF, 0x0008_482B, JR_RA, NOP],
+            1,
+        ),
+        case(
+            "a half in the low part of a word",
+            // sh t0, 2(sp); lw t1, 0(sp)
+            &[0xA7A8_0002, 0x8FA9_0000, JR_RA, NOP],
+            0x0808,
+        ),
+        case(
+            "the left part of an unaligned word",
+            // lwl t1, 1(sp)
+            &[0x8BA9_0001, JR_RA, NOP],
+            0x0000_0709,
+        ),
+        case(
+            "the high half of a product",
+            // lui t0, 0x4000; multu t0, t0; mfhi t1
+            &[0x3C08_4000, 0x0108_0019, 0x0000_4810, JR_RA, NOP],
+            0x1000_0000,
+        ),
+        ResidentCase {
+            instructions: 5,
+            ..case(
+                "a slot that changes the condition",
+                // bne t0, zero, +2; addu t0, zero, zero; nop; addiu t1, t1, 5
+                &[0x1500_0002, 0x0000_4021, NOP, ADDIU_T1, JR_RA, NOP],
+                OLD_T1 + 5,
+            )
+        },
+        case(
+            "a likely branch that is not taken",
+            // bnel zero, zero, +2; addiu t1, t1, 5
+            &[0x5400_0002, ADDIU_T1, JR_RA, NOP],
+            OLD_T1,
+        ),
+        ResidentCase {
+            instructions: 3,
+            ..case(
+                "a budget that ends in straight code",
+                &[ADDIU_T1; 8],
+                OLD_T1 + 15,
+            )
+        },
+        // lw t1, 1(sp)
+        case("a fault in a delay slot", &[JR_RA, 0x8FA9_0001], OLD_T1),
+        case(
+            "a word replaced ahead of the turn",
+            // sw s2, 12(s0) stores addiu t1, t1, 5
+            &[0xAE12_000C, NOP, NOP, NOP, JR_RA, NOP],
+            OLD_T1 + 5,
+        ),
+        case(
+            "a device register",
+            // lui t2, 0xa400; sw t1, 16(t2); lw t1, 20(t2)
+            &[0x3C0A_A400, 0xAD49_0010, 0x8D49_0014, JR_RA, NOP],
+            0x8000_1015,
+        ),
+        ResidentCase {
+            instructions: 5,
+            ..case(
+                "a call that links into its target register",
+                // jalr s1, s1
+                &[0x0220_8809, NOP, ADDIU_T1, ADDIU_T1, JR_RA, NOP],
+                OLD_T1 + 5,
+            )
+        },
+        // jalr ra, s1
+        ResidentCase {
+            instructions: 5,
+            ..case(
+                "a call",
+                &[0x0220_F809, NOP, ADDIU_T1, ADDIU_T1, JR_RA, NOP],
+                OLD_T1 + 5,
+            )
+        },
+        case(
+            "a reservation across eret",
+            // mtc0 s1, EPC; ll t0, 0(sp); eret; nop; nop; sc t1, 0(sp)
+            &[
+                0x4091_7000,
+                0xC3A8_0000,
+                0x4200_0018,
+                NOP,
+                0xE3A9_0000,
+                NOP,
+                JR_RA,
+                NOP,
+            ],
+            0,
+        ),
+        ResidentCase {
+            status: 0,
+            // lwc1 f4, 1(sp)
+            ..case(
+                "a misaligned COP1 load without COP1",
+                &[0xC7A4_0001, JR_RA, NOP],
+                OLD_T1,
+            )
+        },
+        case(
+            "a trapping division",
+            // addiu t0, zero, 0x400; ctc1 t0, fcr31; mtc1 zero, f2;
+            // div.s f4, f0, f2; mfc1 t1, f4
+            &[
+                0x2408_0400,
+                0x44C8_F800,
+                0x4480_1000,
+                0x4602_0103,
+                0x4409_2000,
+                JR_RA,
+                NOP,
+            ],
+            OLD_T1,
+        ),
+        ResidentCase {
+            compiled: 2,
+            patch: Some((2, ADDIU_T1)),
+            ..case(
+                "a patched delay slot behind the shard",
+                &[NOP, JR_RA, NOP],
+                OLD_T1 + 5,
+            )
+        },
+        case(
+            "a jump to an unaligned address",
+            // addiu s1, s1, 2; jr s1
+            &[0x2631_0002, 0x0220_0008, NOP, NOP, NOP],
+            OLD_T1,
+        ),
+        // teq zero, t0
+        case(
+            "a trap in a delay slot that is not taken",
+            &[JR_RA, 0x0008_0034],
+            OLD_T1,
+        ),
+        // mfc0 t1, Count
+        case("Count in a delay slot", &[JR_RA, 0x4009_4800], OLD_T1),
+        ResidentCase {
+            status: 0,
+            // bnel t0, zero, +2
+            ..case(
+                "a branch in a delay slot without COP1",
+                &[0x5500_0002, BC1T, NOP, NOP],
+                OLD_T1,
+            )
+        },
+        case("a jump in a delay slot", &[JR_RA, JR_RA, NOP], OLD_T1),
+        case("ERET in a delay slot", &[JR_RA, 0x4200_0018, NOP], OLD_T1),
+        ResidentCase {
+            instructions: 3,
+            ..case(
+                "a budget that ends in front of an unaligned address",
+                &[0x2631_0002, 0x0220_0008, NOP, NOP, NOP],
+                OLD_T1,
+            )
+        },
+        case("a run past the dynamic limit", &LONG_RUN, OLD_T1 + 5 * 100),
+        // bnel zero, zero, +2; teq zero, t0
+        case(
+            "a trap in an annulled slot",
+            &[0x5400_0002, 0x0008_0034, JR_RA, NOP],
+            OLD_T1,
+        ),
+        ResidentCase {
+            patch: Some((1, ADDU_T1)),
+            ..case(
+                "a patched slot that is annulled",
+                &[0x5400_0002, ADDIU_T1, JR_RA, NOP],
+                OLD_T1,
+            )
+        },
+        case(
+            "a write to Status that lets an interrupt in",
+            // addiu t0, zero, 0x100; mtc0 t0, Cause; lui t0, 0x2000;
+            // ori t0, t0, 0x101; mtc0 t0, Status
+            &[
+                0x2408_0100,
+                0x4088_6800,
+                0x3C08_2000,
+                0x3508_0101,
+                0x4088_6000,
+                ADDIU_T1,
+                JR_RA,
+                NOP,
+            ],
+            OLD_T1 + 5,
+        ),
+        case(
+            "an odd double under FR=0",
+            // add.d f4, f1, f2, which neither lane models
+            &[0x4622_0900, JR_RA, NOP],
+            OLD_T1,
+        ),
+        case(
+            "an odd single under FR=0",
+            // add.s f4, f0, f3; mfc1 t1, f4
+            &[0x4603_0100, 0x4409_2000, JR_RA, NOP],
+            0x4018_0000,
+        ),
+    ]
+};
+
+/// `cases` and [`RESIDENT_CASES`], whose programs go behind the others.
+fn resident_scenarios(programs: &mut Vec<Program>, cases: String) -> String {
+    let mut cases = cases.strip_suffix("]").unwrap().to_owned();
+    for case in &RESIDENT_CASES {
+        let index = programs.len();
+        programs.push(Program::new(
+            &format!("resident_{index}"),
+            0x8000_2000,
+            case.code,
+            0..case.compiled,
+        ));
+        let patches: Vec<_> = (case.patch.iter())
+            .map(|&(at, word)| (programs[index].va(at), word))
+            .collect();
+        write!(
+            cases,
+            "Case {{ program: {index}, name: {:?}, entry: 0x80002000, instructions: {}, patches: &{patches:?}, \
+             later: &[], status: {:#X}, stall: 0, t1: {}, native_turns: 0, backed: STORAGE }}, ",
+            case.name, case.instructions, case.status, case.t1
+        )
+        .unwrap();
+    }
+    cases + "]"
+}
+
+#[test]
+fn resident_turns_match_the_dynamic_lane_where_they_stop() {
+    let (mut programs, cases) = scenarios();
+    let cases = resident_scenarios(&mut programs, cases);
+    let known = [
+        ("a COP1 branch without COP1", "Cop1BranchWithoutCop1"),
+        (
+            "a trap in a delay slot that is not taken",
+            "RandomAfterUntakenTrap",
+        ),
+        ("a turn in user mode", "UserMode"),
+        ("Count in a delay slot", "CountInDelaySlot"),
+        ("an unsupported dmfc0", "Unsupported"),
+        ("an unsupported mfc0", "Unsupported"),
+        ("a jump in a delay slot", "TransferInDelaySlot"),
+        ("ERET in a delay slot", "EretInDelaySlot"),
+        (
+            "a branch in a delay slot without COP1",
+            "TransferInDelaySlot",
+        ),
+        (
+            "a branch at the limit that is not in memory",
+            "CodeOutsideMemory",
+        ),
+        (
+            "a run through the limit that is not in memory",
+            "CodeOutsideMemory",
+        ),
+        ("a jump to no device", "NoDeviceTarget"),
+        ("a call to no device", "NoDeviceTarget"),
+    ]
+    .map(|(case, cause)| format!("({case:?}, Known::{cause})"));
+    let main = format!("    run_resident_cases({cases}, &[{}]);", known.join(", "));
+    harness("fn64_resident_turns", Form::Resident, &programs, 128, &main);
 }
 
 struct Rng(u64);
@@ -779,6 +1155,7 @@ fn generated_programs_take_the_same_turns_in_both_lanes() {
     );
     let stdout = harness(
         "fn64_native_turns_generated",
+        Form::Fixed,
         &programs,
         32,
         "    run_generated(200);",
@@ -794,6 +1171,27 @@ fn generated_programs_take_the_same_turns_in_both_lanes() {
     // Both lanes must have had real work.
     assert!(native > turns / 3 && native < turns, "{native} of {turns}");
     assert!(chained > 5_000, "{chained} linked turns");
+}
+
+#[test]
+fn generated_resident_turns_match_the_dynamic_lane() {
+    let programs: Vec<_> = (0..24).map(generated).collect();
+    let stdout = harness(
+        "fn64_resident_turns_generated",
+        Form::Resident,
+        &programs,
+        32,
+        "    run_resident_generated(200);",
+    );
+    let count = |name: &str| -> u32 {
+        let mut words = stdout.split_whitespace();
+        words.find(|word| *word == name);
+        words.next().unwrap().parse().unwrap()
+    };
+    print!("{stdout}");
+    // Both lanes must have had real work, and turns that dynamic blocks cut.
+    assert!(count("native") > count("turns") / 3 && count("native") < count("turns"));
+    assert!(count("longer") > 1_000);
 }
 
 /// Of the programs in [`every_native_form_runs_natively_and_matches`].
@@ -870,10 +1268,8 @@ fn every_form(rng: &mut Rng) -> Vec<u32> {
     found.into_values().flatten().collect()
 }
 
-/// Every form that may run natively does, both as an ordinary instruction and,
-/// where that is allowed, in a delay slot, and it matches the dynamic lane.
-#[test]
-fn every_native_form_runs_natively_and_matches() {
+/// Every form as an ordinary instruction and in a delay slot.
+fn form_snippets() -> (Vec<[u32; SNIPPET_WORDS]>, Vec<Program>) {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     let mut snippets: Vec<[u32; SNIPPET_WORDS]> = Vec::new();
     for word in every_form(&mut rng) {
@@ -881,7 +1277,7 @@ fn every_native_form_runs_natively_and_matches() {
         let transfer = rng.pick(&[JR_RA, 0x1509_0002, 0x5509_0002, 0x5000_0002]);
         snippets.push([transfer, word, ADDIU_T1, ADDU_T1, JR_RA, NOP]);
     }
-    let programs: Vec<_> = snippets
+    let programs = snippets
         .chunks(60)
         .enumerate()
         .map(|(index, snippets)| {
@@ -889,20 +1285,18 @@ fn every_native_form_runs_natively_and_matches() {
             Program::new(&format!("forms_{index}"), 0x8000_2000, &code, 0..code.len())
         })
         .collect();
-    let stdout = harness("fn64_native_forms", &programs, 128, "    run_forms(16);");
-    let seen: Vec<Vec<bool>> = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("seen "))
-        .map(|line| {
-            line.split(' ')
-                .nth(1)
-                .unwrap()
-                .bytes()
-                .map(|b| b == b'1')
-                .collect()
-        })
-        .collect();
-    assert_eq!(seen.len(), programs.len());
+    (snippets, programs)
+}
+
+type Forms = std::collections::BTreeSet<String>;
+
+/// The forms that a fixed turn allows, straight and in a delay slot, and those
+/// of them that did not run natively. The flag is for a delay slot.
+fn native_forms(
+    snippets: &[[u32; SNIPPET_WORDS]],
+    programs: &[Program],
+    seen: &[Vec<bool>],
+) -> ([Forms; 2], std::collections::BTreeSet<(String, bool)>) {
     let (mut straight, mut delayed) = (
         std::collections::BTreeSet::new(),
         std::collections::BTreeSet::new(),
@@ -930,6 +1324,57 @@ fn every_native_form_runs_natively_and_matches() {
             missing.insert((form(snippet[1]), index % 2 == 1));
         }
     }
+    ([straight, delayed], missing)
+}
+
+/// Which words of each program ran natively.
+fn words_seen(stdout: &str) -> Vec<Vec<bool>> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("seen "))
+        .map(|line| {
+            line.split(' ')
+                .nth(1)
+                .unwrap()
+                .bytes()
+                .map(|b| b == b'1')
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn every_resident_form_matches_the_dynamic_lane() {
+    let (snippets, programs) = form_snippets();
+    let stdout = harness(
+        "fn64_resident_forms",
+        Form::Resident,
+        &programs,
+        128,
+        "    run_resident_forms(16);",
+    );
+    let seen = words_seen(&stdout);
+    assert_eq!(seen.len(), programs.len());
+    println!("{}", stdout.lines().last().unwrap());
+    let (_, missing) = native_forms(&snippets, &programs, &seen);
+    assert!(missing.is_empty(), "never compared: {missing:?}");
+}
+
+/// Every form that may run natively does, both as an ordinary instruction and,
+/// where that is allowed, in a delay slot, and it matches the dynamic lane.
+#[test]
+fn every_native_form_runs_natively_and_matches() {
+    let (snippets, programs) = form_snippets();
+    let stdout = harness(
+        "fn64_native_forms",
+        Form::Fixed,
+        &programs,
+        128,
+        "    run_forms(16);",
+    );
+    let seen = words_seen(&stdout);
+    assert_eq!(seen.len(), programs.len());
+    let ([straight, delayed], missing) = native_forms(&snippets, &programs, &seen);
     println!(
         "native forms: {} straight, {} in a delay slot",
         straight.len(),
