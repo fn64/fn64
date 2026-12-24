@@ -281,6 +281,10 @@ note = "Skip count before the raw-DPC stream dump starts."
 class = "diagnostic"
 note = "Batches raw-DPC tasks for the dump/measurement path."
 
+[FN64_RDP_COST_SHADOW]
+class = "diagnostic"
+note = "Path of a new owner-only file. Records the proposed work-based RDP cost of every RDP task beside the live retirement charge, one tab-separated row per task and a `#` summary per session (#1142 step 0). Never changes a deadline. Costs: docs/HARDWARE-AMBIGUITY.md section 29."
+
 [FN64_RDRAM_DUMP_AT_STEP]
 class = "diagnostic"
 note = "Dumps rdram contents at a named execution step."

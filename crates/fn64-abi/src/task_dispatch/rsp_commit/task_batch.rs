@@ -292,6 +292,8 @@ pub(crate) struct PendingRawDpcTaskBatch {
     /// Exact structural plus declared TMEM/color footprint of every member,
     /// the sole input to the batch's deterministic retirement deadline.
     retirement_workload: fn64_render::RawDpcWorkloadInputs,
+    /// What the proposed cost policy would price, while its shadow is armed.
+    pub(crate) shadow_work: Option<crate::task_dispatch::rdp_cost_shadow::TaskWork>,
 }
 
 struct PendingRawDpcVisualMemberEvidence {
@@ -421,6 +423,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let mut observations = Vec::with_capacity(closed_streams.len());
     // Task 6.2 Step 1: retained only while the join census is armed.
     let mut census_command_words = crate::task_dispatch::render_join_census::armed().then(Vec::new);
+    let mut shadow_work = crate::task_dispatch::rdp_cost_shadow::TaskWork::begin();
     let mut read_epoch_boundaries = Vec::with_capacity(closed_streams.len());
     let mut timing_members = structural_workloads
         .as_ref()
@@ -453,6 +456,9 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             build_task_batch_capture(real, stream, reserved.token);
         if let Some(words) = census_command_words.as_mut() {
             words.extend(capture.submission().command_words());
+        }
+        if let Some(work) = shadow_work.as_mut() {
+            work.count(&capture.submission().command_words());
         }
         full_sync_count = full_sync_count
             .checked_add(sites)
@@ -667,6 +673,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         visual_evidence,
         census_command_words,
         retirement_workload,
+        shadow_work,
     };
     let Some(prepared) = prepared else {
         return RawDpcTaskBatchDispatch::Pending(pending);
@@ -680,6 +687,12 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let prepared = prepared
         .result
         .unwrap_or_else(|error| panic!("execute_raw_dpc_task_batch: {error}"));
+    if let Some(work) = pending.shadow_work.take() {
+        work.finish(
+            crate::task_dispatch::rdp_cost_shadow::Source::RspSync,
+            with_host(|host| host.device_fabric.now().get()),
+        );
+    }
     finish_raw_dpc_task_batch_via_session(prepared, pending)
 }
 

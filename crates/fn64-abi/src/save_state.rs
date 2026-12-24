@@ -571,6 +571,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     })?;
 
     task_dispatch::clear_gpu_resident_ranges();
+    task_dispatch::rdp_cost_shadow::save_state_loaded();
     // SAFETY: no guest runs until this returns; see `live_rdram`.
     track_save_state_load(unsafe { live_rdram() }, &rdram.0);
     with_executor(|live| live.load_state(executor));

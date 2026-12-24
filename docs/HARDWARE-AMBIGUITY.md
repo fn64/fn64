@@ -1188,3 +1188,44 @@ that path.
 - **Not modelled.** A translation while any entry holds a mask with a gap still
   stops fn64.
 - **Capture.** Run the suite's TLB tests on a console.
+
+## 29. Work-based RDP cost
+
+- **Decision.** `RdpWorkModel::PROPOSED` (`crates/fn64-render/src/rdp_work_estimate.rs`)
+  prices RDP work in RDP clocks. No deadline uses it. `FN64_RDP_COST_SHADOW`
+  only records it beside the live `RdpCostModel::COMPATIBILITY_V2`, which
+  charges 5,000 clocks for each triangle and is a policy too.
+- **Documented.** Pro64 Programming Manual chapter 12, Overview, Table 1, gives
+  peak rates: 1 or 2 clocks for a one- or two-cycle pixel, 4 pixels a clock in
+  copy cycle and 64 bits a clock in fill cycle. "Span Buffer Coherency" in the
+  same chapter gives 30 to 40 idle clocks for a primitive in 1PRIMITIVE mode.
+- **Assumed.** No allowed source gives these. The range is the sweep to try
+  before the cost may set a deadline.
+
+  | Work | RDP clocks | Range |
+  |---|---|---|
+  | Z compare, Z update or color image read, each, per pixel | 1/2 | 0 to 1 |
+  | Forced blending without an image read, per pixel | 0 | 0 to 1/2 |
+  | Row with at least one pixel | 8 | 0 to 40 |
+  | Triangle | 16 | 0 to 64 |
+  | 1PRIMITIVE, after a primitive that drew | 35 | 30 to 40 |
+  | 64-bit command word | 1 | 0 to 2 |
+  | Texture load | 8 | 0 to 32 |
+  | Texture source bytes in one clock | 4 | 2 to 8 |
+  | Pipe, tile or load sync | 8 | 0 to 40 |
+  | Full sync | 32 | 0 to 64 |
+
+  Copy and fill clocks round up on each row, and load clocks on each load. The
+  total converts once to CPU cycles at 3:2 and rounds up. A pixel counts even
+  if a depth, alpha or coverage test then rejects it. A triangle row is as wide
+  as its edges are apart at the middle of the height that the scissor leaves.
+- **Alternatives.** The flat triangle charge. Costs fitted to games, which a
+  new game can break. Counting only the pixels that pass their tests, which
+  needs the renderer's answer and ties guest time to it.
+- **Affected ROMs.** None while the cost is only recorded. `fc561fce4430` is
+  known to follow the RDP cost: today's charge meets the one-field limit in
+  1,555 of 5,680 and 2,612 of 6,593 tasks of its two recordings.
+- **Capture.** `docs/RDP-SILICON-VECTORS.md` describes the method. Vary one
+  thing at a time: pixels per cycle type, rows at a fixed area, Z and image
+  read on their own, loads by size, and each sync. Time every list from its
+  start to its DP interrupt, both CPU-started and RSP-fed.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_dispatch::rdp_cost_shadow::{Source, TaskWork};
 
 /// Own the ABI side of an explicitly scheduled raw-DPC renderer transaction.
 ///
@@ -394,6 +395,13 @@ unsafe fn dispatch_whole_dpc_submission(
 ) {
     let start = submission.start;
     let end = submission.end;
+    if let Some(mut work) = TaskWork::begin() {
+        work.count(&words);
+        work.finish(
+            Source::Cpu,
+            with_host(|host| host.device_fabric.now().get()),
+        );
+    }
     // T4 routing decision, made BEFORE `LiveDpcTransaction::new` ever runs:
     // whether a production raw-DPC session is registered is read once, up
     // front, so there is exactly one fabric-owning `LiveDpcTransaction` for

@@ -1244,7 +1244,7 @@ impl Drop for ScheduledRawDpcTaskBatch {
 /// a whole VI field. Without a configured VI field there is no presentation
 /// period to bound, so the estimate stands. The handoff also completes
 /// command fetch, so a following RSP boot never waits on this batch.
-pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
+pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
     let estimate = fn64_render::estimate_rdp_retirement_cycles(
         fn64_render::RdpRetirementPolicyId::DEFAULT.model(),
         &pending.retirement_workload(),
@@ -1252,9 +1252,9 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
     let floor = fn64_audio::rsp::rsp_cycles_to_master(sp_rsp_cycles)
         .checked_add(1)
         .expect("raw-DPC retirement floor overflow");
-    let cap = with_host(|host| host.device_fabric.vi_field_interval())
-        .map_or(u64::MAX, fn64_runtime::Cycles::get)
-        .max(floor);
+    let field =
+        with_host(|host| host.device_fabric.vi_field_interval()).map(fn64_runtime::Cycles::get);
+    let cap = field.unwrap_or(u64::MAX).max(floor);
     let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
     let retirement = crate::pi::hand_off_live_dpc_batch(
@@ -1273,6 +1273,18 @@ pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_rs
             latency,
             completion: pending.retirement_completion(),
         });
+    }
+    if let Some(work) = pending.shadow_work.take() {
+        work.hand_off(
+            scheduled_at.get(),
+            rdp_cost_shadow::LiveDeadline {
+                estimate: estimate.get(),
+                floor,
+                cap,
+                charge: latency,
+                field,
+            },
+        );
     }
     let scheduled = ScheduledRawDpcTaskBatch {
         pending: Some(pending),
@@ -1329,8 +1341,10 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
         "a VI edge before the retirement deadline presents the previous field instead of joining"
     );
     pending.note_join(cause);
-    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline || time_pump_stages())
-        .then(std::time::Instant::now);
+    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline
+        || time_pump_stages()
+        || rdp_cost_shadow::armed())
+    .then(std::time::Instant::now);
     #[cfg(feature = "field-costs")]
     let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
     let result = poll_pending_raw_dpc_task_batch(pending, true);
@@ -1346,6 +1360,7 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
             note_nested_stage(elapsed);
             note_render_join_wait(cause, elapsed);
         }
+        rdp_cost_shadow::joined(cause, std::time::Duration::from_nanos(elapsed));
     }
     let Err((full_sync, render_observation)) = result else {
         unreachable!("a blocking raw-DPC join cannot leave the batch pending")
@@ -2645,6 +2660,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
     super::reset_rsp_writer_trace_for_session();
     super::reset_rsp_commit_diagnostics_for_session();
     super::reset_xbus_dump_index_for_session();
+    rdp_cost_shadow::end_session();
 
     if let Err(payload) = drop_result {
         std::panic::resume_unwind(payload);

@@ -1073,6 +1073,7 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
     // teardown drops the state it counted. A no-op unless armed.
     crate::task_dispatch::render_join_census::report_render_join_census();
     crate::task_dispatch::drop_backends();
+    crate::task_dispatch::rdp_cost_shadow::end_session();
     let summary = EXECUTOR.with(|slot| {
         slot.with(|slot| {
             let ExecutorSlot::Active(executor) = slot else {

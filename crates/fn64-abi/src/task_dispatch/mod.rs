@@ -18,7 +18,8 @@
 //!    the estimate is `fn64_render::RdpRetirementPolicyId::DEFAULT`
 //!    (currently `RdpCostModel::COMPATIBILITY_V2`; compatibility policy, not
 //!    silicon timing), and returns a move-only
-//!    `DpcRetirementTicket`.
+//!    `DpcRetirementTicket`. [`rdp_cost_shadow`] can record what the proposed
+//!    work-based cost would have charged; it never sets a deadline.
 //! 2. The batch is joined (blocking) and its ticket redeemed only when
 //!    that deadline is the next scheduler boundary (`RdpDeadline`), or when a
 //!    later graphics task starts (`LaterGraphics`, which first pulls the
@@ -42,6 +43,7 @@ use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
 
 mod lifecycle;
+pub(crate) mod rdp_cost_shadow;
 pub mod render_join_census;
 mod rsp_commit;
 mod rsp_lineage;
