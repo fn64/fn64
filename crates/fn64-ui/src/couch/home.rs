@@ -5,7 +5,7 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use super::cover::{cover_art, paint_cover};
 use super::logo::paint_controller_port;
 use super::model::{
-    CouchCommand, CouchGame, CouchHomeSnapshot, HomeTab, NativeStatus, PortOccupant,
+    CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab, NativeStatus, PortOccupant,
 };
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
@@ -324,6 +324,20 @@ fn draw_hero(
             commands.push(CouchCommand::StopNative {
                 id: game.id.to_owned(),
             });
+        }
+        // Here too: a native version that crashes leaves no time in the game.
+        let other = match game.native {
+            NativeStatus::Ready => Some(("Use Instant Play", EngineMode::InstantPlay)),
+            NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
+            _ => None,
+        };
+        if let Some((text, mode)) = other {
+            if ui.small_button(text).clicked() {
+                commands.push(CouchCommand::ChooseEngine {
+                    id: game.id.to_owned(),
+                    mode,
+                });
+            }
         }
         native_status(ui, game.native, true);
     });

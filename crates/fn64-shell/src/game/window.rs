@@ -1063,6 +1063,7 @@ impl WindowApp {
             | CouchCommand::PathDropped(_)
             | CouchCommand::CompileNative { .. }
             | CouchCommand::StopNative { .. }
+            | CouchCommand::ChooseEngine { .. }
             | CouchCommand::CompileAllNative
             | CouchCommand::Play { .. }
             | CouchCommand::HostOnline { .. }
@@ -1662,8 +1663,6 @@ impl WindowApp {
                 if self.pending.is_none() {
                     return;
                 }
-                #[cfg(not(fn64_game_linked))]
-                crate::native_start::started();
                 if self.surface_occluded {
                     // Hidden windows can stop receiving RedrawRequested; the
                     // CPU-side diagnostics that need every field already ran

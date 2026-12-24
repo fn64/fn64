@@ -1,11 +1,11 @@
-//! Notices a native game that crashes before it starts.
+//! Notices a native game that crashes at the start or soon after it.
 //!
 //! Each launch of a native game leaves a marker beside the build. It is named
 //! after that build and held by a file lock, which passes from the launcher to
-//! the game it becomes. The first frame removes it, and so does every end that
-//! fn64 or the player chose: an exit, or SIGINT, SIGTERM and SIGHUP from the
-//! terminal. A marker nobody holds is a start that crashed, or hung until it
-//! was killed.
+//! the game it becomes. [`EARLY_PLAY`] survived removes it, and so does every
+//! end that fn64 or the player chose: an exit, or SIGINT, SIGTERM and SIGHUP
+//! from the terminal. A marker nobody holds is a start that crashed, or hung
+//! until it was killed.
 //!
 //! One of those can be a forced quit or a power cut. So the next launch uses
 //! the dynamic engine, the one after that tries the native game once more, and
@@ -17,6 +17,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::aot_manager::{exists, new_file, remove_children, remove_if_there};
+
+/// The fields a game plays before its start was a good one: a minute at 60 Hz.
+/// The trial has played the first ten seconds without input. A minute also
+/// covers what a player does first: leave the title screen, load a save, open
+/// the drawer. A build that breaks later leaves time to choose Instant Play,
+/// and a longer count would take more of the player's own forced quits for
+/// crashes.
+pub const EARLY_PLAY: u32 = 3_600;
 
 const STARTING: &str = "starting-";
 /// A marker whose crash has been answered with the dynamic engine.
@@ -102,8 +110,35 @@ pub fn begin(game: &Path) -> bool {
     }
 }
 
-/// The game started. Costs nothing once called.
-pub fn started() {
+/// Counts a game's fields up to [`EARLY_PLAY`].
+pub struct EarlyPlay {
+    left: u32,
+}
+
+impl Default for EarlyPlay {
+    fn default() -> Self {
+        Self::of(EARLY_PLAY)
+    }
+}
+
+impl EarlyPlay {
+    pub fn of(fields: u32) -> Self {
+        Self { left: fields }
+    }
+
+    /// One more field was played whole.
+    pub fn note_field(&mut self) {
+        if self.left > 0 {
+            self.left -= 1;
+            if self.left == 0 {
+                good_start();
+            }
+        }
+    }
+}
+
+/// Forget this start and the crashes before it.
+fn good_start() {
     #[cfg(unix)]
     if let Some(game) = unix::remove_marker().and_then(Path::parent) {
         if let Err(error) = forget(game) {
@@ -128,7 +163,7 @@ mod unix {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-    /// The marker, until the game starts. Leaked, so a signal handler can
+    /// The marker, until the start is a good one. Leaked, so a signal handler can
     /// never see it freed.
     static MARKER: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
     /// A panic may still end in an orderly exit.

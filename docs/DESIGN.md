@@ -1068,10 +1068,13 @@ with a receipt naming all of these and the executable's digest. Anything else
 or a damaged file is a miss. A finished game is replaced under a lock that a
 launch holds from checking it until it has become it. The launch also leaves a
 marker of its own, named after the build it starts and held by a file lock that
-passes to the game (`native_start.rs`). The first frame removes it, and so does
-any exit without a panic, headless modes and rejected options included, and
-Ctrl-C, SIGTERM or SIGHUP. A marker nobody holds is a start that crashed, or
-hung until it was killed. The launch after it uses the dynamic engine, and the
+passes to the game (`native_start.rs`). Playing 3,600 fields removes it, a
+minute at 60 Hz, and so does any exit without a panic, headless modes and
+rejected options included, and Ctrl-C, SIGTERM or SIGHUP. A minute is six times
+the trial below and covers what a player does first: leave the title screen,
+load a save, open the drawer. A longer count would take more forced quits for
+crashes. A marker nobody holds is a start that crashed, or hung until it was
+killed. The launch after it uses the dynamic engine, and the
 one after that tries the native game once more. If that crashes too, with no
 good start of this build in between, the build is recorded as failed and the
 game stays on the dynamic engine until the player asks for another build or the
@@ -1198,7 +1201,8 @@ first 600 fields, the first picture that is not one flat colour came by field
   from before trials existed has none and is tried like a new one.
 
 **The way back.** Instant Play in the drawer of a native game restarts it on the
-dynamic engine and writes the executable's digest to `declined`. As long as the
+dynamic engine and writes the executable's digest to `declined`. The shelf has
+the same choice for a game that leaves no time to open its drawer. As long as the
 two agree every launch of that game is dynamic; Restart in Native removes the
 file, and another build ends the choice. Both restarts are refused in a match
 by the check that also guards a dropped ROM (`game/restart.rs`), before anything

@@ -359,6 +359,11 @@ pub enum CouchCommand {
     StopNative {
         id: String,
     },
+    /// Play this game, which has a native version, on this engine from now on.
+    ChooseEngine {
+        id: String,
+        mode: EngineMode,
+    },
     /// Compile every listed game that has no native code yet.
     CompileAllNative,
     /// Compile games without being asked, or stop doing so.

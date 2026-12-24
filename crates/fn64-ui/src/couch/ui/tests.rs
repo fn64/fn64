@@ -417,6 +417,47 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
 }
 
 #[test]
+fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
+    let mut ui = CouchUi::new();
+    for (native, button, mode) in [
+        (
+            NativeStatus::Ready,
+            "Use Instant Play",
+            EngineMode::InstantPlay,
+        ),
+        (
+            NativeStatus::Declined,
+            "Use Native",
+            EngineMode::LocalNativeAot,
+        ),
+    ] {
+        let games = with_native([native, NativeStatus::InstantReady]);
+        let shelf = CouchHomeSnapshot {
+            games: &games,
+            ..home()
+        };
+        let frame = home_frame(&mut ui, &shelf);
+        click(&mut ui, &frame, button);
+        let id = "a".into();
+        assert_eq!(
+            home_frame(&mut ui, &shelf).commands,
+            [CouchCommand::ChooseEngine { id, mode }]
+        );
+    }
+    for native in [NativeStatus::InstantReady, NativeStatus::Untried] {
+        let games = with_native([native; 2]);
+        let shelf = CouchHomeSnapshot {
+            games: &games,
+            ..home()
+        };
+        let frame = home_frame(&mut ui, &shelf);
+        for button in ["Use Instant Play", "Use Native"] {
+            assert!(label(&frame, button).is_none(), "{native:?}: {button}");
+        }
+    }
+}
+
+#[test]
 fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
     const SWITCH: &str = "Build native versions automatically";
     let mut ui = CouchUi::new();

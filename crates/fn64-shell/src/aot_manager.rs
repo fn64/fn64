@@ -487,13 +487,13 @@ impl Cache {
             Next::Native(marker) => marker,
             Next::Dynamic => {
                 eprintln!(
-                    "[fn64-shell] the native build crashed before the game started; \
+                    "[fn64-shell] the native build crashed early in the game; \
                      using the dynamic engine this time"
                 );
                 return Ok(None);
             }
             Next::Never => {
-                self.record_failure(sha, "it crashed twice before the game started")?;
+                self.record_failure(sha, "it crashed twice in the first minute of play")?;
                 native_start::forget(&self.dir(sha))?;
                 return Ok(None);
             }
@@ -3735,8 +3735,12 @@ pub(crate) mod tests {
                 child.expect("the game's child");
                 std::process::abort();
             }
-            "start" => {
-                native_start::started();
+            "early" | "start" => {
+                let survived = native_start::EARLY_PLAY - u32::from(end == "early");
+                let mut early = native_start::EarlyPlay::default();
+                for _ in 0..survived {
+                    early.note_field();
+                }
                 std::process::abort();
             }
             "exit" | "unreadable ROM" | "unwritable marker" => std::process::exit(2),
@@ -3827,8 +3831,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_native_game_that_crashes_twice_before_it_starts_is_not_chosen_again() {
-        for crash in ["abort", "panic", "KILL", "abort with a child"] {
+    fn a_native_game_that_crashes_twice_in_early_play_is_not_chosen_again() {
+        for crash in ["abort", "early", "panic", "KILL", "abort with a child"] {
             let (bench, cache, sha) = with_native_game();
             let play = |end| play_until(&bench, end);
             assert!(play(crash));
@@ -3857,7 +3861,7 @@ pub(crate) mod tests {
             assert!(play(end));
             assert!(play("abort"), "{end}");
             assert!(!play("exit"), "{end}");
-            // Quitting before the first frame says nothing either way.
+            // Quitting in early play says nothing either way.
             let failed = cache.standing(&sha) != Standing::Current;
             assert_eq!(failed, end != "start", "{end}");
         }
@@ -3865,7 +3869,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_native_game_that_restarts_itself_crashes_at_most_twice() {
-        for crash in ["abort", "panic", "KILL"] {
+        for crash in ["abort", "early", "panic", "KILL"] {
             let (bench, cache, sha) = with_native_game();
             let again = |end| see_out(&bench, GameProcess::again(&bench, end), end);
             assert!(again("start"), "{crash}: a good start leaves nothing");

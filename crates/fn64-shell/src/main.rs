@@ -177,7 +177,7 @@ mod netplay;
 /// Native code for one ROM, linked in by a generated driver.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_program;
-/// Which native games crash before they start.
+/// Which native games crash at the start or soon after it.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod native_start;
 #[allow(dead_code)]
@@ -1111,6 +1111,8 @@ mod game {
         video_sync_landmark: Option<VideoSyncLandmark>,
         reported_av_sync_pair: bool,
         av_sync_frame_dump_dir: Option<std::path::PathBuf>,
+        #[cfg(not(fn64_game_linked))]
+        early_play: crate::native_start::EarlyPlay,
         perf: crate::perf::Recorder,
         perf_report: Option<std::path::PathBuf>,
         audio_enabled: bool,
@@ -2478,6 +2480,8 @@ mod game {
                 video_sync_landmark: None,
                 reported_av_sync_pair: false,
                 av_sync_frame_dump_dir: knobs.diagnostics.sinks.av_sync_frame_dump.clone(),
+                #[cfg(not(fn64_game_linked))]
+                early_play: Default::default(),
                 perf: crate::perf::Recorder::new(lane, knobs.diagnostics.perf_probe),
                 perf_report: knobs.diagnostics.perf_report.clone(),
                 audio_enabled: knobs.audio.enabled,
@@ -4198,6 +4202,8 @@ mod game {
             if let Some(netplay) = &mut self.netplay {
                 netplay.note_field();
             }
+            #[cfg(not(fn64_game_linked))]
+            self.early_play.note_field();
             self.resume_netplay_clock(std::time::Instant::now());
             let wall_clock = self
                 .emulated_wall_clock

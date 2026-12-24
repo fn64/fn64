@@ -4,11 +4,14 @@
 //! test binary: a test calls [`Game::play`], which starts [`child`] again with
 //! the scene to run there.
 
-use super::trial;
+use super::{trial, ControllerPortMask, EmuSession, PadLatch, RumbleLatch, Shell};
+use crate::emulation_session::PacedEmulator as _;
+use crate::native_start::{self, EarlyPlay};
 use crate::aot_trial::Progress;
 use crate::cli::{Knobs, RenderBackendKind};
 use fn64_session::{DiscoverOptions, PreparedRom, SessionError};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const ENTRY: u32 = 0x8000_0400;
 const ROM_START: u32 = 0x1000;
@@ -153,10 +156,55 @@ fn child() {
     let knobs = knobs(&dir);
     match scene.as_str() {
         "trial" => trial::play(&knobs, 20),
+        "early play" => early_play(&knobs),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
     std::process::exit(0);
+}
+
+/// Plays until this start counts as a good one, which is after three fields.
+fn early_play(knobs: &Knobs) {
+    let game = knobs.profile_dir.as_ref().unwrap().join("build");
+    std::fs::create_dir_all(&game).unwrap();
+    let marker = game.join(format!("starting-build-{}", std::process::id()));
+    std::fs::write(&marker, "").unwrap();
+    assert!(native_start::begin(&game));
+
+    let knobs = knobs.clone();
+    let session = EmuSession::spawn(std::sync::Arc::new(|_| {}), move |endpoint| {
+        let (mut shell, _abi) = Shell::boot(
+            &knobs,
+            false,
+            PadLatch::default(),
+            ControllerPortMask::default(),
+            RumbleLatch::default(),
+        );
+        shell.started = true;
+        shell.early_play = EarlyPlay::of(3);
+        let fields = || fn64_abi::device_trace_summary().vi_interrupts;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while marker.exists() {
+            assert!(fields() <= 3, "the marker outlived early play");
+            assert!(Instant::now() < deadline, "the game does not play");
+            shell.pump(&endpoint);
+        }
+        println!("GOOD START AFTER {}", fields());
+        std::process::exit(0);
+    });
+    session.unwrap().wait_ready();
+    panic!("the game ended early");
+}
+
+#[test]
+fn only_a_game_that_outlives_early_play_had_a_good_start() {
+    let game = Game {
+        colour: 0xf801,
+        spot: None,
+    };
+    let output = game.play("early play");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("GOOD START AFTER 3\n"), "{output:?}");
 }
 
 #[test]
