@@ -121,6 +121,12 @@ def replace_file(path: Path, tmp: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
+def in_checkout(path: Path) -> bool:
+    """Would `path` be in a git checkout, where game data could be committed?"""
+    path = path.expanduser().resolve()
+    return any((folder / ".git").exists() for folder in (path, *path.parents))
+
+
 def normalize_site(location: str | None) -> str | None:
     """Crash site without host prefix or column: crates/x/src/y.rs:123."""
     if not location:

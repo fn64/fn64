@@ -112,9 +112,8 @@ def environment(replay: Replay, base: dict[str, str], snapshots: Path) -> dict[s
 def private_dir(path: Path) -> Path:
     """`path`, created for its owner only; refused inside a git checkout or when others can read it."""
     path = path.resolve()
-    for folder in (path, *path.parents):
-        if (folder / ".git").exists():
-            raise SystemExit(f"forensics_replay: --out {path} is inside a git checkout; samples hold guest data")
+    if stage_d.in_checkout(path):
+        raise SystemExit(f"forensics_replay: --out {path} is inside a git checkout; samples hold guest data")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"forensics_replay: --out {path} is readable by others; chmod 700 it")

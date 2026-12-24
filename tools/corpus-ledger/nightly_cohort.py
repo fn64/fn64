@@ -171,6 +171,18 @@ def play_check(run: dict, target_fields: int) -> tuple[bool, str | None, str]:
     return True, None, f"{len(flags)} fields, no crash, no {STALL_S} s stall"
 
 
+def own_record(record: Path, role: dict) -> dict:
+    """A run of this job: Stage D's own kind of record, for its role, and nothing that ended it early or
+    played it but the generic player. Checks read only the trace, which other kinds of run have too."""
+    run = json.loads(record.read_text())
+    other = ("field_script", "stopped_by_reader", "stopped_at_divergence", "stopped_by")
+    # A crash that could not be recorded in full has no trace, so it passes nothing.
+    if not isinstance(run, dict) or run.get("schema") != N.STAGE_D_RUN_SCHEMA or any(run.get(k) is not None for k in other) \
+            or ("trace" in run and any(run.get(k, "none") != v for k, v in role.items())):
+        raise N.NightlyError(f"{'/'.join(record.parts[-3:])} is not a record of this job's own run, so nothing is measured from it")
+    return run
+
+
 def longest_flat(cumulative: list[int], start: int) -> tuple[int, int]:
     """Longest run of seconds from `start` whose counter did not grow, and the second it began."""
     best, at, run = 0, start, 0
@@ -306,8 +318,9 @@ class CohortJob:
     def capture(self, stage_d: Path, policy: Path, rom: Path, out: Path, seconds: int, muted: bool, src: Path,
                 extra: list = ()) -> dict:
         record = out / "run.json"
+        role = {"target_fields": seconds * FPS, "mute_from": 0 if muted else None}
         if record.exists():
-            return json.loads(record.read_text())
+            return own_record(record, role)
         N.private_dir(out)
         cmd = [stage_d, "--rom", rom, "--out-dir", out, "--policy", policy, "--seconds", str(seconds),
                "--timeout-secs", str(CAP_SECS), "--snap-every-s", str(SNAP_S), "--ffmpeg", self.ffmpeg]
@@ -323,12 +336,13 @@ class CohortJob:
             except subprocess.TimeoutExpired:
                 rc = "wall_timeout"
         if record.exists():
-            return json.loads(record.read_text())
+            return own_record(record, role)
         if rc == "wall_timeout":
             run = {"timed_out": True, "cap_kind": "wall", "crash": None, "trace": {"flags": []}}
         else:
             tail = (out / "stderr.log").read_text(errors="replace").replace(str(rom), "<rom>").strip().splitlines()[-3:]
             run = {"crash": {"location": f"exit:{rc}", "message": " | ".join(tail), "field": None}, "trace": {"flags": []}}
+        run = {"schema": N.STAGE_D_RUN_SCHEMA} | role | run
         N.write_json(record, run)
         return run
 

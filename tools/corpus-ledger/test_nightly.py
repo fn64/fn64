@@ -111,7 +111,7 @@ if "--save-dir" in opt:
     save = {"save_type": "SramBanked", "written_at_start": had, "written_at_end": os.path.exists(cart),
             "reads": 4 if had else 0, "writes": 0 if had or rom != "rom1" else 2, "exit_flush": "ok", "pak": None}
 json.dump({"schema": "fn64.stage-d.run.v1", "policy_sha256": "p" * 64, "target_fields": fields, "vi_fields": end,
-           "timed_out": False, "cap_kind": "thread_cpu", "crash": crash, "save": save, "trace": trace},
+           "mute_from": 0 if muted else None, "timed_out": False, "cap_kind": "thread_cpu", "crash": crash, "save": save, "trace": trace},
           open(os.path.join(out, "run.json"), "w"))
 sys.exit(3 if crash else 0)
 """
@@ -900,6 +900,54 @@ class NightlyTests(NightlyCase):
         self.assertEqual(C.speed_check([16_700_000] * 10, 0, 60)[0], False)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_a_cohort_measures_only_its_own_runs(self):
+        C = nightly_cohort
+        seconds = {"play": C.PLAY_S, "control": C.CONTROL_S, "reload": C.RELOAD_S}
+
+        def ordinary(role):
+            fields = seconds[role] * C.FPS
+            return {"schema": "fn64.stage-d.run.v1", "target_fields": fields, "mute_from": 0 if role == "control" else None,
+                    "stopped_at_divergence": None, "crash": None, "timed_out": False, "trace": {"flags": [3] * fields},
+                    "save": {"save_type": "SramBanked", "written_at_start": False, "written_at_end": True, "reads": 0,
+                             "writes": 1, "exit_flush": "ok", "pak": None}}
+
+        misplaced = {
+            "a reader's run": {"schema": "fn64.stage-d.recipe-run.v1", "stopped_by_reader": 36_000},
+            "a reader's run by its stop": {"stopped_by_reader": 60}, "a shifted run": {"schema": "fn64.stage-d.clock-shifted-run.v1"},
+            "a script's run": {"field_script": {"script_sha256": "s"}}, "one that stopped": {"stopped_at_divergence": 900},
+            "a storm": {"stopped_by": "exception-storm"}, "no kind": {"schema": None}, "another length": {"target_fields": 60}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = object.__new__(C.CohortJob)
+            job.job, job.jdir, job.menu_s, job.ffmpeg = {"id": "cohort"}, root, 60.0, "none"
+            job.night = types.SimpleNamespace(sha="s", dir=root, admit=lambda: None)
+            job.speed = lambda *_: (None, None, None, "no", None)
+            rom = root / "rom.z64"
+            rom.write_bytes(b"\x80\x37\x12\x40" + bytes(60))
+
+            def measure(changed=None, change=None, fresh=False):
+                """`changed` lies there from before, or the probe writes it now."""
+                records = {role: ordinary(role) | (change if role == changed else {}) for role in seconds}
+                for role, record in records.items():
+                    shutil.rmtree(root / ROMS[0][:12] / role, ignore_errors=True)
+                    if not (fresh and role == changed):
+                        nightly.write_json(nightly.private_dir(root / ROMS[0][:12] / role) / "run.json", record)
+                written = root / "fresh.json"
+                nightly.write_json(written, records.get(changed))
+                job.perf = types.SimpleNamespace(slotted=lambda kind, label, cmd, src: [
+                    "cp", str(written), f"{cmd[cmd.index('--out-dir') + 1]}/run.json"])
+                with mock.patch.object(C, "save_chips", return_value={}):
+                    return job.measure({"sha256": ROMS[0], "path": str(rom)}, root, root, None, root)["checks"]
+
+            self.assertEqual({k: measure()[k] for k in ("boots", "play_10min")}, {"boots": True, "play_10min": True})
+            for role in seconds:
+                self.assertTrue(measure(role, {}, fresh=True)["boots"])
+                for why, change in (misplaced | {"another role": {"mute_from": None if role == "control" else 0}}).items():
+                    for fresh in (False, True):
+                        with self.subTest(role=role, why=why, fresh=fresh), \
+                                self.assertRaisesRegex(nightly.NightlyError, f"{role}/run.json is not a record of this job's own"):
+                            measure(role, change, fresh)
+
     def test_cohort_saves_check_from_save_records(self):
         check = nightly_cohort.saves_check
         sram = lambda **kw: {"save_type": "SramBanked", "written_at_start": False, "written_at_end": False,

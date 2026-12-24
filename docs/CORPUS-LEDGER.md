@@ -775,6 +775,11 @@ census, Stage D and the lanes' bulk jobs, off-hours, through the run pool.
       `work_dir`), or on the release dynamic K10 when Stage A refuses the
       ROM.
 
+    A `run.json` that is already there, or that the probe just wrote, counts
+    only if it is this job's own kind of run: Stage D's ordinary schema, the
+    role's length and muting, no field script, and nothing that stopped it
+    early. Any other ends the job with the file's name.
+
     The checks:
     - `boots`: a lit frame.
     - `play_10min`: no crash, no cap, every field, and no 30 s window without

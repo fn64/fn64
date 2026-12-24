@@ -17,6 +17,8 @@ HALL = ["Hall of clocks"]
 NAP = ["The guard naps", "Wake him?"]
 HEAD = f'schema = "{recipes.SCHEMA}"\nrom = "{ROM}"\n'
 WATCH = "[last]\nwatch = true\n"
+ONWARD = '[last]\npolicy = "wander"\n'
+HANDED_OVER = {"play": {"look": recipes.LOOK}}
 
 
 def table(kind="step", **keys):
@@ -86,7 +88,22 @@ class Matching(unittest.TestCase):
         self.assertIsNone(recipes.on_lines(LAMP, LAMP[:2]))
         # The first phrase fits both lines and must leave the first to the second.
         self.assertEqual(recipes.on_lines(["door", "red door"], ["Red door", "Blue door"]), [1, 0])
-        self.assertEqual(recipes.on_lines(["Go on without light", "Pick a door"], ["G0 on wlthout light.", "PICKADOOR"]), [0, 1])
+        self.assertEqual(recipes.on_lines(["Go on without light", "Pick a door"], ["Go on wlth out light.", "Now: PICK A DOOR"]), [0, 1])
+
+    def test_a_short_word_a_number_or_a_button_must_be_read_exactly(self):
+        for phrase, line, found in (
+                ("Press A", "Press B", False), ("Press A", "press a.", True), ("Press A", "PressA", False),
+                ("Press A", "Press B or A", False), ("Slot 1", "Slot 2", False), ("Slot 1", "Slot 1: empty", True),
+                ("Slot 1", "Slot 11", False), ("Slot 1", "Slots 1", False), ("Press START", "Press SMART", False),
+                ("Press START", "Pness START", True), ("Turn right", "Turn light", False), ("File 10234", "File 10235", False),
+                ("Don't save", "Dont save", True), ("Don't save", "Do save", False), ("No lantern", "On lantern", False),
+                # Longer words keep their slack, also for a space too many or too few.
+                ("Lantern menu", "Lanlern menu", True), ("Lantern menu", "Lan tern menu", True),
+                ("Lantern options", "Lanternoptions", True), ("Lantern options", "Lantern", False),
+                ("Lantern", "Lanternoptions", True),
+                ("Lantern menu", "Lantern the menu", False)):
+            with self.subTest(phrase=phrase, line=line):
+                self.assertEqual(recipes.on_lines([phrase], [line]), [0] if found else None)
 
     def test_a_word_that_rules_a_screen_out(self):
         lamp = recipe(table(**{"not": ["Blue door"]}))
@@ -179,17 +196,18 @@ class Playing(unittest.TestCase):
 
     def test_after_the_last_step_only_a_screen_it_would_press_on_is_held_to_them(self):
         nap = [*NAP, "Quit"]
-        for lines, stop, presses in ((["Quit"], None, 0), (nap, ("dangerous words", None), 0)):
-            game = Pretend("only", {"only": lines}, {})
-            self.assertEqual(game.play(recipe(table("whenever", **GUARD))), stop)
-            self.assertEqual(len(game.pressed), presses)
-        game = Pretend("nap", {"nap": NAP, "hall": ["Quit"]}, {("nap", "START"): "hall"})
-        self.assertIsNone(game.play(recipe(table("whenever", **GUARD))))
-        self.assertEqual(game.buttons, ["START"])
-        # What the last step expected no longer counts.
+        for lines, stop in ((["Quit"], None), (nap, ("dangerous words", None))):
+            game = Pretend("only", {"only": lambda field: HALL if field == 60 else lines}, {})
+            self.assertEqual((game.play(recipe(table("whenever", **GUARD))), game.pressed), (stop, []))
+        # The first look, and one that would give the pad back, are checked before it is handed over.
+        for shows in ({"nap": ["Quit"]}, {"nap": NAP, "hall": ["Quit"]}):
+            game = Pretend("nap", shows, {("nap", "START"): "hall"})
+            self.assertEqual(game.play(recipe(table("whenever", **GUARD), last=ONWARD))[0], "dangerous words")
+            self.assertNotIn(HANDED_OVER, game.replies)
+        # What the last step allows counts only on its own screen.
         game = two_rooms()
         game.shows["doors"] = nap
-        self.assertEqual(game.play(recipe(table(allow=["quit"]), table("whenever", **GUARD))), ("dangerous words", None))
+        self.assertEqual(game.play(recipe(table(allow=["quit"]), table("whenever", **GUARD))), ("dangerous words", "lamp"))
 
     def test_a_screen_that_may_come_back(self):
         game = two_rooms()
@@ -197,11 +215,14 @@ class Playing(unittest.TestCase):
         game.moves["nap", "START"] = "lamp"
         self.assertIsNone(game.play(recipe(table(), table("whenever", **GUARD))))
         self.assertEqual(game.buttons, ["START", "B"])
+        # A stop after it names the step that waits again.
+        game = Pretend("nap", {"nap": NAP, "hall": lambda field: ["Quit"] if field > 200 else HALL}, {("nap", "START"): "hall"})
+        self.assertEqual(game.play(recipe(table(), table("whenever", **GUARD))), ("dangerous words", "lamp"))
         # While the generic player has the pad, and no more often than allowed.
         game = Pretend("hall", {"hall": lambda field: NAP if field % 600 < 200 else HALL}, {})
-        stop = game.play(recipe(table("whenever", **GUARD, within=300), last='[last]\npolicy = "wander"\n'))
+        stop = game.play(recipe(table("whenever", **GUARD, within=300), last=ONWARD))
         self.assertEqual((stop, game.buttons), (("screen kept returning", "nap"), ["START"] * 2))
-        self.assertIn({"play": {"look": recipes.LOOK}}, game.replies)
+        self.assertIn(HANDED_OVER, game.replies)
 
     def test_the_time_a_returning_screen_takes_is_given_back(self):
         game = two_rooms()
@@ -219,21 +240,127 @@ class Playing(unittest.TestCase):
 
     def test_a_recipe_without_screens_only_looks(self):
         game = two_rooms()
-        self.assertIsNone(game.play(recipe(last='[last]\npolicy = "wander"\n')))
-        self.assertEqual(game.replies, [{"play": {"look": recipes.LOOK}}] * 49)
+        self.assertIsNone(game.play(recipe(last=ONWARD)))
+        self.assertEqual(game.replies, [HANDED_OVER] * 49)
 
     def test_what_happens_after_the_last_step(self):
         game = two_rooms()
-        self.assertIsNone(game.play(recipe(table(), last='[last]\npolicy = "wander"\n')))
-        self.assertEqual(game.replies[-2:], [{"play": {"look": recipes.LOOK}}] * 2)
+        self.assertIsNone(game.play(recipe(table(), last=ONWARD)))
+        self.assertEqual(game.replies[-2:], [HANDED_OVER] * 2)
         game = two_rooms()
         self.assertIsNone(game.play(recipe(table())))
         self.assertEqual(game.replies[-1]["pad"]["pad"], [0, 0, 0])
 
 
+def shown(recipe, *pages, first=60):
+    """What it does on each of `pages` in turn, looked at when it asks to: [(field, button, "-" for
+    none, "plays on" or why it stopped)]. A page is its lines, or (lines, changes, reads, sound)."""
+    playing, field, done = recipes.play(recipe), first, []
+    next(playing)
+    for page in pages:
+        lines, *signs = page if isinstance(page, tuple) else (page,)
+        try:
+            reply = playing.send(Look(field, lines, *signs))
+        except Stopped as stop:
+            return [*done, (field, stop.reason)]
+        pad = reply.get("pad")
+        done.append((field, "plays on" if pad is None else "-" if not pad["hold"] else next(
+            name for name, value in recipes.PADS.items() if value == pad["pad"])))
+        field += (pad or reply["play"])["look"]
+    return done
+
+
+ERASE = ["Erase it"]
+SAFE = 2 * (LAMP,)
+
+
+class EveryLook(unittest.TestCase):
+    """No press and no hand-over without the whole check, wherever the recipe is."""
+
+    def test_only_the_screen_that_is_there_may_allow_a_dangerous_word(self):
+        for tables in ([table(then="doors"), table(**DOOR, allow=["erase"])], [table(), table("whenever", **GUARD, allow=["erase"])]):
+            self.assertEqual(shown(recipe(*tables), LAMP + ERASE), [(60, "dangerous words")])
+        handed = recipe(table(then="doors", allow=["erase"]), table(**DOOR))
+        self.assertEqual(shown(handed, *SAFE, DOORS + ERASE), [(60, "-"), (90, "B"), (126, "dangerous words")])
+        self.assertEqual(shown(handed, *SAFE, DOORS, DOORS + ERASE)[-1], (156, "dangerous words"))
+        # Nor does a screen that was there a moment ago.
+        self.assertEqual(shown(recipe(table(allow=["erase"])), LAMP + ERASE, LAMP + ERASE, ERASE)[-1], (126, "dangerous words"))
+
+    def test_another_try_needs_two_new_looks_and_the_signs(self):
+        again = recipe(table(tries=2, within=36, moving=True))
+        moving = (LAMP, 1)
+        self.assertEqual(shown(again, LAMP, moving, HALL, LAMP + ERASE), [(60, "-"), (90, "B"), (126, "-"), (156, "dangerous words")])
+        self.assertEqual(shown(again, LAMP, moving, HALL, LAMP, moving), [(60, "-"), (90, "B"), (126, "-"), (156, "-"), (186, "B")])
+        for last in (LAMP, HALL):
+            self.assertEqual(shown(again, LAMP, moving, HALL, LAMP, last)[-2:], [(156, "-"), (186, "unexpected screen")])
+
+    def test_the_pad_is_handed_over_only_after_the_check(self):
+        onward = recipe(table(), table("whenever", **GUARD), last=ONWARD)
+        gone = [(60, "-"), (90, "B"), (126, "-")]
+        self.assertEqual(shown(onward, *SAFE, HALL, HALL), [*gone, (156, "plays on")])
+        self.assertEqual(shown(onward, *SAFE, HALL, ["Delete"]), [*gone, (156, "dangerous words")])
+        self.assertEqual(shown(onward, *SAFE, NAP, NAP, NAP), [*gone, (156, "-"), (186, "START")])
+        self.assertEqual(shown(onward, *SAFE, HALL, NAP, HALL), [*gone, (156, "-"), (186, "plays on")])
+        self.assertEqual(shown(onward, *SAFE, HALL, LAMP + NAP)[-1], (156, "two screens match"))
+        # The generic player has the pad at 156; from the first look at a screen that may come, it does not.
+        played = [*gone, (156, "plays on")]
+        self.assertEqual(shown(onward, *SAFE, HALL, HALL, NAP + ERASE), [*played, (216, "dangerous words")])
+        self.assertEqual(shown(onward, *SAFE, HALL, HALL, NAP, NAP + ERASE)[-2:], [(216, "-"), (246, "dangerous words")])
+        self.assertEqual(shown(onward, *SAFE, HALL, HALL, ERASE, HALL)[-2:], [(216, "plays on"), (276, "plays on")])
+        # One screen that may come right after another is looked at twice too.
+        two = recipe(table("whenever", **GUARD), table("whenever", name="two", words=DOORS, press="A"), last=ONWARD)
+        self.assertEqual(shown(two, NAP, DOORS, DOORS), [(60, "-"), (90, "-"), (120, "A")])
+
+    def test_two_screens_at_any_look_stop_it(self):
+        named = recipe(table(then="doors"), table(**DOOR), table("whenever", **GUARD))
+        self.assertEqual(shown(named, *SAFE, DOORS + NAP)[-1], (126, "two screens match"))
+        self.assertEqual(shown(named, *SAFE, DOORS, DOORS + NAP)[-1], (156, "two screens match"))
+        listed = recipe(table(press=["DOWN", "A"]), table("whenever", **GUARD))
+        self.assertEqual(shown(listed, *SAFE, LAMP + NAP), [(60, "-"), (90, "DOWN"), (126, "two screens match")])
+        # Also one that is a later step's.
+        later = recipe(table(), table(**DOOR), table(name="hall", words=[*HALL, "Midnight"]))
+        self.assertEqual(shown(later, LAMP + HALL + ["Midnight"]), [(60, "two screens match")])
+
+    def test_a_first_look_after_the_time_is_too_late_and_a_second_is_not(self):
+        waiting = recipe(table(wait=50))
+        self.assertEqual(shown(waiting, HALL, LAMP, LAMP), [(60, "-"), (110, "-"), (140, "B")])
+        self.assertEqual(shown(waiting, HALL, HALL), [(60, "-"), (110, "screen not seen")])
+        self.assertEqual(shown(waiting, HALL, LAMP, HALL)[-1], (140, "screen not seen"))
+        self.assertEqual(shown(recipe(table(wait=1)), HALL, LAMP, LAMP), [(60, "-"), (61, "-"), (91, "B")])
+        then = recipe(table(then="doors", within=50), table(**DOOR))
+        pressed = [(60, "-"), (90, "B"), (126, "-")]
+        self.assertEqual(shown(then, *SAFE, HALL, DOORS, DOORS), [*pressed, (140, "-"), (170, "A")])
+        self.assertEqual(shown(then, *SAFE, HALL, HALL), [*pressed, (140, "unexpected screen")])
+        self.assertEqual(shown(then, *SAFE, LAMP, DOORS, HALL)[-1], (170, "unexpected screen"))
+        # `within` counts from the last press, and a screen still there in time but not after it is late.
+        short = recipe(table(within=36))
+        self.assertEqual(shown(short, *SAFE, HALL, HALL)[-1], (156, "-"))
+        self.assertEqual(shown(short, *SAFE, LAMP), [(60, "-"), (90, "B"), (126, "press had no effect")])
+
+    def test_each_sign_is_asked_of_the_second_look(self):
+        still = (LAMP, 0, 0, False)
+        for sign, there in (("moving", (LAMP, 1, 0, False)), ("reading", (LAMP, 0, 1, False)), ("sound", (LAMP, 0, 0, True))):
+            for wanted in (True, False):
+                asked = recipe(table(**{sign: wanted}))
+                with self.subTest(sign=sign, wanted=wanted):
+                    self.assertEqual(shown(asked, still, there)[-1], (90, "B" if wanted else "-"))
+                    self.assertEqual(shown(asked, there, still)[-1], (90, "-" if wanted else "B"))
+
+
 class Forms(unittest.TestCase):
+    def test_the_pads_and_the_length_of_a_press(self):
+        # The controller's own bits, one a button; a press is held six fields and rests thirty.
+        self.assertEqual({name: pad[0] for name, pad in recipes.PADS.items() if pad[0]}, {
+            "A": 1 << 15, "B": 1 << 14, "Z": 1 << 13, "START": 1 << 12, "UP": 1 << 11, "DOWN": 1 << 10, "LEFT": 1 << 9,
+            "RIGHT": 1 << 8, "L": 1 << 5, "R": 1 << 4, "C-UP": 1 << 3, "C-DOWN": 1 << 2, "C-LEFT": 1 << 1, "C-RIGHT": 1})
+        self.assertEqual([recipes.PADS[f"STICK-{way}"] for way in ("UP", "DOWN", "LEFT", "RIGHT")],
+                         [[0, 0, 80], [0, 0, -80], [0, -80, 0], [0, 80, 0]])
+        game = two_rooms()
+        game.play(recipe(table()))
+        self.assertIn({"pad": {"pad": [0x4000, 0, 0], "hold": 6, "look": 36}}, game.replies)
+
     def test_a_recipe_that_could_not_mean_what_it_says_is_refused(self):
-        self.assertEqual(recipe(table(then="doors"), table(**DOOR), last='[last]\npolicy = "wander"\n').policy, "wander")
+        self.assertEqual(recipe(table(then="doors"), table(**DOOR), last=ONWARD).policy, "wander")
         step = table()
         for why, text in {
             "not TOML": "x", "the schema": 'schema = "v0"', "rom is not": HEAD.replace("ab", "AB") + step + WATCH,
@@ -247,13 +374,16 @@ class Forms(unittest.TestCase):
                 Recipe(text)
         for why, change in {
             "2 or more phrases": {"words": ["The lamp is out"]}, "three or more letters": {"words": ["The lamp", "o k"]},
-            "not a button": {"press": "FIRE"}, "or a list": {"press": []}, "whole number up to 3": {"tries": 4},
-            "within is not": {"within": 0}, "wait is not": {"wait": 1.5}, "a needed key": {"wait": None},
+            "not a button": {"press": "FIRE"}, "or a list": {"press": []}, "whole number from 1 to 3": {"tries": 4},
+            "within is not a whole number from 36": {"within": 35}, "wait is not": {"wait": 1.5}, "a needed key": {"wait": None},
             "unknown key": {"limit": 2}, "allow can only": {"allow": ["win"]}, "true or false": {"moving": 1},
             "own words are dangerous": {"words": ["Erase it", "The lamp is out"]}, "usable name": {"name": "The Lamp"},
         }.items():
-            with self.subTest(why=why), self.assertRaisesRegex(RecipeError, why):
+            with self.subTest(why=why), self.assertRaisesRegex(RecipeError, why) as refused:
                 recipe(table(**change))
+            self.assertNotIn("lamp", str(refused.exception).lower())
+        with self.assertRaisesRegex(RecipeError, r"^not TOML \(at line 2, column \d+\)$"):
+            Recipe('schema = "x"\nlamp = lamp\n')
 
 
 if __name__ == "__main__":

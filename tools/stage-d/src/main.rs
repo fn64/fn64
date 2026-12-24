@@ -711,11 +711,11 @@ struct Latest {
 }
 
 impl Latest {
-    fn write_png(&self, args: &Args, path: &std::path::Path) {
+    fn write_png(&self, args: &Args, path: &std::path::Path) -> std::io::Result<()> {
         let mut scaled = Vec::new();
         capture::scale_to_output(&self.rgba, self.size.0, self.size.1, &mut scaled);
         let ffmpeg = args.ffmpeg.as_ref().expect("checked in parse_args");
-        capture::write_png(ffmpeg, &scaled, path).expect("write snapshot");
+        capture::write_png(ffmpeg, &scaled, path)
     }
 
     /// Drain every delivery this field; returns whether the frame changed.
@@ -869,7 +869,7 @@ impl SinceLook {
     fn ask(&mut self, live: &mut live::Live, rom: &str, field: u64, latest: &Latest, args: &Args) -> Result<bool, live::Failure> {
         if let Some(hash) = latest.hash.filter(|&hash| self.picture.as_ref().is_none_or(|(last, _)| *last != hash)) {
             let path = args.out_dir.join(format!("look-{field:05}.png"));
-            latest.write_png(args, &path);
+            latest.write_png(args, &path).map_err(|e| live::Failure::Picture(e.kind()))?;
             self.picture = Some((hash, path));
         }
         let nonzero_samples = fn64_abi::audio_output_stats().nonzero_samples;
@@ -922,6 +922,15 @@ fn refuse_script(why: &dyn std::fmt::Display) -> ! {
     refuse("field-scripts", why)
 }
 
+/// A reader is told where each picture is, so none may be there from another run; and they are the
+/// game's, so only for their owner.
+fn create_private(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut new = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    new.create(dir)
+}
+
 fn refuse(option: &str, why: &dyn std::fmt::Display) -> ! {
     eprintln!("[stage-d] {option} refused: {why}");
     std::process::exit(field_scripts::HARNESS_FAILURE_EXIT)
@@ -955,6 +964,9 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
     };
     let save_type = start.as_ref().map_or(save_type, |start| start.save_type);
     let clock_shift = args.diag_clock_shift.map(|ticks| ClockShift::of(&args.rom, ticks));
+    if args.pad_from.is_some() {
+        create_private(&args.out_dir).unwrap_or_else(|e| refuse("out-dir", &format_args!("no new folder there: {}", e.kind())));
+    }
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
     let policy = args.policy.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).expect("read policy");
@@ -1278,10 +1290,16 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             .saturating_sub(start_vi)
             .max(1)
             .min(args.fields - field);
-        if let Input::Script(player) = &input {
-            if let Some(skipped) = player.skipped_input(field, delta) {
-                stop_for_harness_failure(&args, &skipped);
+        match &input {
+            Input::Script(player) => {
+                if let Some(skipped) = player.skipped_input(field, delta) {
+                    stop_for_harness_failure(&args, &skipped);
+                }
             }
+            Input::Live(live) => {
+                live.passed(field, delta).unwrap_or_else(|failure| stop_for_harness_failure(&args, &failure));
+            }
+            Input::Explore(_) => {}
         }
         let field_reads = reads.get();
         let changed = latest.drain();
@@ -1372,7 +1390,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             break;
         }
         if snap && !latest.rgba.is_empty() {
-            latest.write_png(&args, &args.out_dir.join(format!("snap-{field:05}.png")));
+            latest.write_png(&args, &args.out_dir.join(format!("snap-{field:05}.png"))).expect("write snapshot");
             with_run(|run| run.trace.snaps.push(field));
         }
         if field.is_multiple_of(1800) {

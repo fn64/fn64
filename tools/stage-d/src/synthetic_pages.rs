@@ -37,6 +37,7 @@ pub fn picture(lines: &[&str]) -> Vec<u8> {
 
 /// What a fake reader does with the look it was sent.
 enum Say {
+    /// An answer in the known form, to this look.
     Line(Value),
     Raw(&'static str),
     HangUp,
@@ -46,7 +47,7 @@ fn pad(buttons: u16, hold: u64, look: u64) -> Say {
     Say::Line(json!({"pad": {"pad": [buttons, 0, 0], "hold": hold, "look": look}}))
 }
 
-fn play(look: Option<u64>) -> Say {
+fn play(look: u64) -> Say {
     Say::Line(json!({"play": {"look": look}}))
 }
 
@@ -58,7 +59,11 @@ fn serve(listener: UnixListener, mut say: impl FnMut(&Value) -> Say) -> Vec<Valu
         let Ok(line) = line else { break };
         looks.push(serde_json::from_str(&line).unwrap());
         let text = match say(looks.last().unwrap()) {
-            Say::Line(value) => format!("{value}\n"),
+            Say::Line(mut value) => {
+                let kind = value.as_object_mut().unwrap().values_mut().next().unwrap();
+                kind["field"] = looks.last().unwrap()["field"].clone();
+                format!("{value}\n")
+            }
             Say::Raw(text) => text.to_string(),
             Say::HangUp => break,
         };
@@ -146,8 +151,8 @@ fn played_rows(run: &Value, fields: usize) -> Vec<Row> {
 fn a_reader_leads_the_guest_by_its_pictures_and_the_same_pad_as_a_script_gives_the_same_run() {
     let lab = Lab::with("led", cartridge(None, Seed::Pages));
     let slow = std::time::Duration::from_millis(150);
-    let mut quick = by_picture(|| play(None));
-    let mut late = by_picture(|| play(None));
+    let mut quick = by_picture(|| play(300));
+    let mut late = by_picture(|| play(300));
     let ((code, led, stderr), looks) = run_with(&lab, "led", 330, &[], |look| quick(look));
     assert_eq!(code, 0, "{stderr}");
     let led = led.unwrap();
@@ -220,6 +225,12 @@ fn a_wrong_answer_or_none_is_a_harness_failure() {
         assert!(record["harness_failure"].as_str().unwrap().contains(why), "{record}");
         assert!(record.get("trace").is_none());
     }
+    // The picture cannot be made: not the game's crash either.
+    let ((code, record, stderr), looks) = run_with(&lab, "no-encoder", 330, &["--ffmpeg", "/nowhere/ffmpeg"], |_| pad(0, 0, 60));
+    let record = record.unwrap();
+    assert_eq!((code, &record["crash"]), (field_scripts::HARNESS_FAILURE_EXIT, &Value::Null), "{stderr}");
+    assert_eq!(record["harness_failure"], "the picture was not written: entity not found");
+    assert!(record.get("trace").is_none() && looks.is_empty());
     // Nobody listens.
     std::fs::write(lab.at("nobody"), "").unwrap();
     let (policy, start, ffmpeg, nobody) = (lab.at("policy.toml"), lab.at("start.json"), lab.at("ffmpeg"), lab.at("nobody"));
@@ -227,6 +238,55 @@ fn a_wrong_answer_or_none_is_a_harness_failure() {
     let (code, record, _) = lab.probe("nobody-run", 60, &given);
     assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT);
     assert!(record.unwrap()["harness_failure"].as_str().unwrap().contains("cannot reach the screen reader"));
+}
+
+#[test]
+fn a_pump_that_runs_past_the_end_of_a_press_or_a_look_is_a_harness_failure_not_a_result() {
+    // From field 70 or so one pump covers several fields, so it cannot end at each of two in a row.
+    let lab = Lab::with("live-burst", cartridge(Some(70), Seed::One));
+    for (name, reader) in [
+        ("press", (|due| pad(0x4000, due - 60, 200)) as fn(u64) -> Say),
+        ("look", |due| pad(0, 0, due - 60)),
+        ("play", |due| play(due - 60)),
+    ] {
+        let mut passed = 0;
+        for due in [90, 91] {
+            let out = format!("{name}-{due}");
+            let ((code, record, stderr), looks) = run_with(&lab, &out, 120, &[], |look| {
+                if look["field"] == 60 { reader(due) } else { pad(0, 0, 200) }
+            });
+            let record = record.unwrap();
+            if code == 0 {
+                let ended = looks.get(1).map_or_else(|| record["trace"]["holds"][0]["to"].clone(), |look| look["field"].clone());
+                assert_eq!(ended, due, "{out}: {record}");
+                continue;
+            }
+            assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{out}: {stderr}");
+            let why = record["harness_failure"].as_str().unwrap();
+            assert!(why.contains(&format!("ran past field {due}, where the reader's pad ended or a look was due")), "{why}");
+            assert!(record.get("trace").is_none() && record["crash"].is_null() && looks.len() == 1, "{out}");
+            passed += 1;
+        }
+        assert!(passed > 0, "{name}: no pump ran past either field");
+    }
+}
+
+#[test]
+fn a_reader_needs_a_new_folder_that_is_only_its_owners() {
+    let lab = Lab::with("twice", cartridge(None, Seed::Pages));
+    let ((code, _, stderr), looks) = run_with(&lab, "once", 120, &[], |_| pad(0, 0, 200));
+    assert_eq!((code, looks.len()), (0, 1), "{stderr}");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(lab.at("once")).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
+    let picture = lab.dir.join("once/look-00060.png");
+    std::fs::write(&picture, "from before").unwrap();
+    let (policy, start) = (lab.at("policy.toml"), lab.at("start.json"));
+    let given = ["--policy", &policy, "--start", &start, "--ffmpeg", "none", "--pad-from", "nobody"];
+    let (code, _, stderr) = lab.probe("once", 120, &given);
+    assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT);
+    assert!(stderr.contains("out-dir refused: no new folder there"), "{stderr}");
+    assert!(!stderr.contains(lab.dir.to_str().unwrap()), "{stderr}");
+    assert_eq!(std::fs::read(picture).unwrap(), b"from before");
 }
 
 #[test]

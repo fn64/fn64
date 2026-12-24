@@ -8,9 +8,10 @@ here reads a picture or runs a game (`recipe_lab.py`), and nothing here is about
 from __future__ import annotations
 
 import collections
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 import difflib
+import itertools
 import re
 import sys
 import tomllib
@@ -32,12 +33,15 @@ PADS = {name: [bits, 0, 0] for name, bits in {
     "A": 0x8000, "B": 0x4000, "Z": 0x2000, "START": 0x1000, "UP": 0x0800, "DOWN": 0x0400, "LEFT": 0x0200,
     "RIGHT": 0x0100, "L": 0x0020, "R": 0x0010, "C-UP": 8, "C-DOWN": 4, "C-LEFT": 2, "C-RIGHT": 1}.items()} | {
     "STICK-UP": [0, 0, STICK], "STICK-DOWN": [0, 0, -STICK], "STICK-LEFT": [0, -STICK, 0], "STICK-RIGHT": [0, STICK, 0]}
+# A slip in one of these is another choice, so no slack is given: nor to a word this short, nor to a number.
+BUTTON_WORDS = ("start", "right")
+SHORT = 5
 # What a look can also say about the fields before it.
 SIGNS = {"moving": "changes", "sound": "sound", "reading": "reads"}
 
 
 class RecipeError(ValueError):
-    """A refused recipe. Names a screen of it, never a path."""
+    """A refused recipe. Says which entry of it, and repeats nothing from the file."""
 
 
 class Stopped(Exception):
@@ -67,11 +71,47 @@ def whole(value, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
-def on_lines(words: list[str], lines: list[str]) -> list[int] | None:
-    """The line each phrase is on, no two on one, or None. Letters and digits only: spacing and
-    punctuation are where the reading slips most."""
-    read = [compact(line) for line in lines]
-    can = [[i for i, line in enumerate(read) if fuzzy_in(compact(phrase), line)] for phrase in words]
+def words_of(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", re.sub("['\u2019]", "", text.lower()))
+
+
+def exact(word: str) -> bool:
+    return len(word) < SHORT or word in BUTTON_WORDS or any(c.isdigit() for c in word)
+
+
+def alike(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def end_of(part: str, read: list[str], at: int) -> int | None:
+    """Where the words that are `part` end when they begin at `read[at]`."""
+    if exact(part):
+        return at + 1 if read[at:at + 1] == [part] else None
+    if any(part in word for word in read[at:at + 1]):
+        return at + 1
+    likeness, end = max(((alike(part, "".join(read[at:end])), -end) for end in range(at + 1, len(read) + 1)), default=(0, 0))
+    return -end if likeness >= FUZZY_MIN else None
+
+
+def says(phrase: str, line: str) -> bool:
+    """`phrase` is in `line`, word after word. An `exact` word must be a word of the line. A run of
+    other words may differ by a slip or by where the reading put its spaces."""
+    parts: list[str] = []
+    for strict, run in itertools.groupby(words_of(phrase), exact):
+        parts += run if strict else ["".join(run)]
+    read = words_of(line)
+    for at in range(len(read)):
+        for part in parts:
+            if (at := end_of(part, read, at)) is None:
+                break
+        else:
+            return True
+    return False
+
+
+def on_lines(phrases: list[str], lines: list[str]) -> list[int] | None:
+    """The line each phrase is on, no two on one, or None."""
+    can = [[i for i, line in enumerate(lines) if says(phrase, line)] for phrase in phrases]
     owner: dict[int, int] = {}
 
     def place(phrase: int, tried: set[int]) -> bool:
@@ -83,7 +123,7 @@ def on_lines(words: list[str], lines: list[str]) -> list[int] | None:
                     return True
         return False
 
-    if not all(place(phrase, set()) for phrase in range(len(words))):
+    if not all(place(phrase, set()) for phrase in range(len(phrases))):
         return None
     return sorted(owner, key=owner.__getitem__)
 
@@ -91,8 +131,8 @@ def on_lines(words: list[str], lines: list[str]) -> list[int] | None:
 def dangers(lines: list[str]) -> set[str]:
     """The `DANGER` words that begin a word of `lines`, allowing a slip in the reading."""
     def begins(word: str, stem: str) -> bool:
-        return word.startswith(stem) or (len(stem) > 4 and len(word) >= len(stem) and difflib.SequenceMatcher(
-            None, stem, word[:len(stem)]).ratio() >= FUZZY_MIN)
+        return word.startswith(stem) or (
+            len(stem) > 4 and len(word) >= len(stem) and alike(stem, word[:len(stem)]) >= FUZZY_MIN)
 
     words = re.findall(r"[a-z0-9]+", " ".join(lines).lower())
     return {stem for stem in DANGER if any(begins(word, stem) for word in words)}
@@ -113,6 +153,7 @@ class Screen:
     limit: int = 0
 
     def on(self, lines: list[str]) -> list[int] | None:
+        """Where its phrases are. `not_` keeps the slack for every word: a slip there only costs a press."""
         return None if any(fuzzy_in(compact(n), compact(line)) for n in self.not_ for line in lines) \
             else on_lines(self.words, lines)
 
@@ -120,11 +161,12 @@ class Screen:
         return all(bool(getattr(look, SIGNS[sign])) == wanted for sign, wanted in self.signs.items())
 
 
-def screen_of(table, kind: str) -> Screen:
+def screen_of(table, kind: str, number: int) -> Screen:
     own = {"step": {"wait"}, "whenever": {"limit"}}[kind]
-    need(isinstance(table, dict), f"a {kind} is not a table")
-    name = table.get("name")
-    need(isinstance(name, str) and NAME.fullmatch(name) is not None, f"a {kind} has no usable name")
+    name = f"{kind} {number}"
+    need(isinstance(table, dict), f"{name} is not a table")
+    called = table.get("name")
+    need(isinstance(called, str) and NAME.fullmatch(called) is not None, f"{name} has no usable name")
     need({"words", "press", "then", "within", *own} <= set(table), f"{name}: a needed key is missing")
     known = {"name", "words", "not", "press", "then", "within", "tries", "allow", *SIGNS, *own}
     need(set(table) <= known, f"{name}: unknown key")
@@ -132,7 +174,7 @@ def screen_of(table, kind: str) -> Screen:
     def texts(key: str, least: int) -> list[str]:
         value = table.get(key, [])
         need(isinstance(value, list) and len(value) >= least and all(
-            isinstance(v, str) and len(compact(v)) >= 3 for v in value),
+            isinstance(v, str) and len("".join(words_of(v))) >= 3 for v in value),
             f"{name}: {key} needs {least} or more phrases of three or more letters")
         return value
 
@@ -140,8 +182,8 @@ def screen_of(table, kind: str) -> Screen:
     need(isinstance(press, list) and 1 <= len(press) <= 20 and all(isinstance(p, str) and p in PADS for p in press),
          f"{name}: press is not a button, or a list of them")
     need(isinstance(table["then"], str), f"{name}: then is not a name")
-    for key, high in (("within", MAX_FIELDS), ("wait", MAX_FIELDS), ("tries", 3), ("limit", 1000)):
-        need(whole(table.get(key, 1), 1, high), f"{name}: {key} is not a whole number up to {high}")
+    for key, low, high in (("within", TAP + GAP, MAX_FIELDS), ("wait", 1, MAX_FIELDS), ("tries", 1, 3), ("limit", 1, 1000)):
+        need(whole(table.get(key, low), low, high), f"{name}: {key} is not a whole number from {low} to {high}")
     allow = table.get("allow", [])
     need(isinstance(allow, list) and all(isinstance(a, str) and a in DANGER for a in allow),
          f"{name}: allow can only hold {', '.join(DANGER)}")
@@ -149,7 +191,7 @@ def screen_of(table, kind: str) -> Screen:
     need(all(isinstance(wanted, bool) for wanted in signs.values()), f"{name}: {', '.join(SIGNS)} are true or false")
     words = texts("words", 2)
     need(dangers(words) <= set(allow), f"{name}: its own words are dangerous; allow must name them")
-    return Screen(name, words, press, texts("not", 0), allow, signs, table["then"], table["within"],
+    return Screen(called, words, press, texts("not", 0), allow, signs, table["then"], table["within"],
                   table.get("wait", 0), table.get("tries", 1), table.get("limit", 0))
 
 
@@ -158,20 +200,21 @@ class Recipe:
         try:
             doc = tomllib.loads(text)
         except tomllib.TOMLDecodeError as e:
-            raise RecipeError(f"not TOML: {e}") from None
+            where = re.search(r"\(at [^()]*\)", str(e))
+            raise RecipeError(f"not TOML {where[0] if where else ''}") from None
         need(doc.get("schema") == SCHEMA, f"the schema is not {SCHEMA}")
         need(set(doc) <= {"schema", "rom", "step", "whenever", "last"}, "unknown key")
         need(isinstance(doc.get("rom"), str) and HEX64.fullmatch(doc["rom"]) is not None,
              "rom is not a lowercase SHA-256")
         need(all(isinstance(doc.get(kind, []), list) for kind in ("step", "whenever")), "step and whenever are lists")
         self.rom: str = doc["rom"]
-        self.steps = [screen_of(t, "step") for t in doc.get("step", [])]
-        self.whenever = [screen_of(t, "whenever") for t in doc.get("whenever", [])]
+        self.steps = [screen_of(t, "step", i) for i, t in enumerate(doc.get("step", []), 1)]
+        self.whenever = [screen_of(t, "whenever", i) for i, t in enumerate(doc.get("whenever", []), 1)]
         self.screens = [*self.steps, *self.whenever]
         names = [s.name for s in self.screens]
         need(len(set(names)) == len(names) and "gone" not in names, "two screens have one name, or one is called gone")
-        for screen, following in zip(self.steps, [*names[1:len(self.steps)], None]):
-            need(screen.then in ("gone", following), f"{screen.name}: then is not gone or the next step's name")
+        for number, (screen, following) in enumerate(zip(self.steps, [*names[1:len(self.steps)], None]), 1):
+            need(screen.then in ("gone", following), f"step {number}: then is not gone or the next step's name")
         need(all(s.then == "gone" for s in self.whenever), "a whenever screen can only be gone afterwards")
         last = doc.get("last")
         need(last == {"watch": True} or (isinstance(last, dict) and set(last) == {"policy"}
@@ -189,102 +232,112 @@ def quiet(fields: int) -> dict:
     return {"pad": {"pad": [0, 0, 0], "hold": 0, "look": fields}}
 
 
-Playing = Generator[dict | None, Look, Look]
+Looks = Generator[dict | None, Look, None]
+Wanted = Callable[[Screen | None], Screen | bool | None]
 
 
-def play(recipe: Recipe, note=lambda what, screen: None) -> Generator[dict | None, Look, None]:
+class Player:
+    """One run of a recipe. Every look comes in through `see`, so nothing is pressed or handed over
+    before the same check."""
+
+    def __init__(self, recipe: Recipe, note: Callable[[str, str | None], None]):
+        self.recipe, self.note = recipe, note
+        self.look, self.screen = Look(0, []), None
+        # The entry it is at, for a stop's report.
+        self.at: str | None = recipe.steps[0].name if recipe.steps else None
+        self.returned: collections.Counter = collections.Counter()
+
+    def see(self, reply: dict | None, held: bool = True) -> Looks:
+        """The next look, and the one screen of the whole recipe it shows. Only that screen's `allow`
+        counts. When the pad was not `held` for the recipe, only a `whenever` screen can be dangerous."""
+        self.look = yield reply
+        on = [screen for screen in self.recipe.screens if screen.on(self.look.lines) is not None]
+        if len(on) > 1:
+            raise Stopped("two screens match", self.at, ", ".join(screen.name for screen in on))
+        self.screen = on[0] if on else None
+        found = dangers(self.look.lines) - set(self.screen.allow if self.screen else ())
+        if found and (held or self.screen in self.recipe.whenever):
+            raise Stopped("dangerous words", self.at, ", ".join(sorted(found)))
+
+    def twice(self, wanted: Wanted, until: int, every: int = LOOK) -> Generator[dict | None, Look, Screen | bool | None]:
+        """What `wanted` says of two looks in a row: one screen, with its signs, or True. The first
+        look must come by field `until`; the second may come after it. None if they never did."""
+        while self.look.field <= until:
+            if first := wanted(self.screen):
+                yield from self.see(quiet(AGAIN))
+                if wanted(self.screen) is first and (first is True or first.fits(self.look)):
+                    if first is not True:
+                        self.note("recognised", first.name)
+                    return first
+            elif self.look.field == until:
+                break
+            else:
+                yield from self.see(quiet(min(every, until - self.look.field)))
+        return None
+
+    def press(self, target: Screen, following: Screen | None = None) -> Looks:
+        """Press on a screen two looks have just shown, until it has gone or `following` is there."""
+        came_from, self.at = self.at, target.name
+        for attempt in range(target.tries):
+            if attempt and not (yield from self.twice(one_of([target]), self.look.field)):
+                raise Stopped("unexpected screen", target.name, "it changed before another try")
+            for number, name in enumerate(target.press):
+                if number and self.screen is not target:
+                    raise Stopped("unexpected screen", target.name, f"it left before press {number + 1}")
+                until = self.look.field + target.within
+                yield from self.see({"pad": {"pad": PADS[name], "hold": TAP, "look": TAP + GAP}})
+            wanted = one_of([following]) if following else lambda screen: screen is not target
+            if (yield from self.twice(wanted, until, AGAIN)):
+                self.at = came_from
+                return
+            if self.screen is not target:
+                raise Stopped("unexpected screen", target.name, "what should follow was not seen in time")
+        raise Stopped("press had no effect", target.name)
+
+    def interrupt(self, screen: Screen) -> Looks:
+        self.returned[screen.name] += 1
+        if self.returned[screen.name] > screen.limit:
+            raise Stopped("screen kept returning", screen.name)
+        yield from self.press(screen)
+
+    def wait_for(self, step: Screen) -> Looks:
+        until = self.look.field + step.wait
+        while (found := (yield from self.twice(one_of([step, *self.recipe.whenever]), until))) is not step:
+            if not found:
+                raise Stopped("screen not seen", step.name)
+            began = self.look.field - AGAIN
+            yield from self.interrupt(found)
+            until += self.look.field - began
+
+    def run(self) -> Looks:
+        yield from self.see(None)
+        steps, whenever, arrived = self.recipe.steps, self.recipe.whenever, None
+        for step, following in zip(steps, [*steps[1:], None]):
+            self.at = step.name
+            if step is not arrived:
+                yield from self.wait_for(step)
+            arrived = None if step.then == "gone" else following
+            yield from self.press(step, arrived)
+        self.at = None
+        self.note("finished", None)
+        onward = {"play": {"look": LOOK}} if self.recipe.policy else quiet(LOOK)
+        while True:
+            first = self.screen
+            if first in whenever:
+                if found := (yield from self.twice(one_of(whenever), self.look.field)):
+                    yield from self.interrupt(found)
+                    continue
+                if self.screen is not first:
+                    continue
+            yield from self.see(onward, held=False)
+
+
+def one_of(among: list[Screen]) -> Wanted:
+    return lambda screen: screen if screen in among else None
+
+
+def play(recipe: Recipe, note: Callable[[str, str | None], None] = lambda what, screen: None) -> Looks:
     """Send it each look and give the probe what it yields, starting with `next`. Raises `Stopped`;
     otherwise it goes on for as long as the run does. `note` hears when a screen was recognised and
     when the last step was done ("finished")."""
-    kept_returning: collections.Counter = collections.Counter()
-
-    # The screens whose `allow` counts now. After the last step only a screen the reader may press on
-    # is held to the dangerous words: the generic player goes on as it does without a recipe.
-    expected = recipe.whenever
-    done = False
-
-    def safe(look: Look, where: str | None) -> None:
-        found = dangers(look.lines) - {word for screen in expected for word in screen.allow}
-        if found and not (done and all(screen.on(look.lines) is None for screen in expected)):
-            raise Stopped("dangerous words", where, ", ".join(sorted(found)))
-
-    def seen(look: Look, among: list[Screen], where: str | None) -> Generator[dict, Look, tuple[Screen | None, Look]]:
-        """The one screen of `among` that two looks show."""
-        first = [s for s in among if s.on(look.lines) is not None]
-        if not first:
-            return None, look
-        look = yield quiet(AGAIN)
-        safe(look, where)
-        if first != [s for s in among if s.on(look.lines) is not None]:
-            return None, look
-        if len(first) > 1:
-            raise Stopped("two screens match", where, ", ".join(s.name for s in first))
-        if not first[0].fits(look):
-            return None, look
-        note("recognised", first[0].name)
-        return first[0], look
-
-    def press(screen: Screen, look: Look, following: Screen | None) -> Playing:
-        """Press on a recognised screen until it has gone, or `following` is there."""
-        among = [screen, following] if following else [screen]
-        for _ in range(screen.tries):
-            for number, name in enumerate(screen.press):
-                if number and screen.on(look.lines) is None:
-                    raise Stopped("unexpected screen", screen.name, f"it left before press {number + 1}")
-                look = yield {"pad": {"pad": PADS[name], "hold": TAP, "look": TAP + GAP}}
-                safe(look, screen.name)
-            deadline = look.field + screen.within
-            while True:
-                if following:
-                    found, look = yield from seen(look, among, screen.name)
-                    if found is following:
-                        return look
-                elif screen.on(look.lines) is None:
-                    look = yield quiet(AGAIN)
-                    if screen.on(look.lines) is None:
-                        return look
-                there = screen.on(look.lines) is not None
-                if look.field >= deadline:
-                    break
-                look = yield quiet(AGAIN)
-                safe(look, screen.name)
-            if not there:
-                raise Stopped("unexpected screen", screen.name, f"{following.name} not seen")
-        raise Stopped("press had no effect", screen.name)
-
-    def interrupt(screen: Screen, look: Look) -> Playing:
-        kept_returning[screen.name] += 1
-        if kept_returning[screen.name] > screen.limit:
-            raise Stopped("screen kept returning", screen.name)
-        return (yield from press(screen, look, None))
-
-    look = yield None
-    arrived = None
-    for number, step in enumerate(recipe.steps):
-        following = recipe.steps[number + 1] if step.then != "gone" else None
-        among = [step, *recipe.whenever]
-        expected = [*among, following] if following else among
-        deadline = look.field + step.wait
-        while arrived is not step:
-            safe(look, step.name)
-            found, look = yield from seen(look, among, step.name)
-            if found is step:
-                break
-            if found:
-                began = look.field
-                look = yield from interrupt(found, look)
-                deadline += look.field - began
-                continue
-            if look.field >= deadline:
-                raise Stopped("screen not seen", step.name)
-            look = yield quiet(LOOK)
-        look = yield from press(step, look, following)
-        arrived = following
-    expected, done = recipe.whenever, True
-    note("finished", None)
-    onward = {"play": {"look": LOOK}} if recipe.policy else quiet(LOOK)
-    while True:
-        look = yield onward
-        found, look = yield from seen(look, recipe.whenever, None)
-        if found:
-            look = yield from interrupt(found, look)
+    return Player(recipe, note).run()

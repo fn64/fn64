@@ -355,6 +355,9 @@ an analysis, a paired replay and the nightly's reuse accept only
     fn64-stage-d --rom ROM --out-dir DIR --policy POLICY.toml --seconds 180 \
         --start START.json --ffmpeg ffmpeg --pad-from SOCKET
 
+`DIR` must not exist yet; only its owner can read it. Nothing holds the generic
+player back when it has the pad: it can pick "erase" in a menu.
+
 The probe connects to a Unix socket and asks there what the pad does. It asks
 between two fields and waits, and no game time passes meanwhile, so a slow
 answer gives the same run as a fast one. The run's holds can then become a
@@ -368,21 +371,32 @@ comes at field 60, and each is one line:
 `picture` is the last one the game finished, or null before the first. A path
 that was sent before means the same picture. The rest counts from the question
 before: new pictures, controller reads, and whether any sound was heard. The
-answer is one line too:
+answer is one line too, and names the field of the question:
 
-- `{"pad": {"pad": [16384, 0, 0], "hold": 6, "look": 36}}` holds a pad (buttons,
-  stick) for 6 fields, then nothing, and asks again 36 fields from now.
-- `{"play": {"look": 60}}` gives the pad to the generic player until the next
-  question. `null` means there is none. The player has watched every field since
-  the start, as in a muted run.
-- `{"stop": {}}` ends the run; the record says where in `stopped_by_reader`.
+- `{"pad": {"field": 60, "pad": [16384, 0, 0], "hold": 6, "look": 36}}` holds a
+  pad (buttons, stick) for 6 fields, then nothing, and asks again 36 fields from
+  now.
+- `{"play": {"field": 60, "look": 60}}` gives the pad to the generic player until
+  the next question. The player has watched every field since the start, as in a
+  muted run.
+- `{"stop": {"field": 60}}` ends the run; the record says where in
+  `stopped_by_reader`.
 
-Any other answer, none within 60 seconds, or a lost connection is a
-`harness_failure` with no trace. Every record of such a run has the schema
-`fn64.stage-d.recipe-run.v1`, also with `--diag-clock-shift`, so nothing scores
-it. `script_from_run.py` takes one that ran to its end without a clock shift.
+These are a `harness_failure` with no trace: any other answer, one that is not
+whole 60 seconds after the question, a lost connection, a picture that could not
+be written, and a pump that ran past the field where the pad was to be let go or
+a question was due.
+
+Every record of such a run has the schema `fn64.stage-d.recipe-run.v1`, also with
+`--diag-clock-shift`. Stage D's own analysis, the paired replays, the nightly's
+reuse and the playable cohort refuse that schema wherever the record lies.
+`script_from_run.py` takes one that ran to its end without a clock shift.
 
 ## Recipes (`recipe.py`, `recipe_lab.py`)
+
+**The generic player ignores the dangerous words.** With `policy` in `[last]` it
+gets the pad after the last step, or at once in a recipe without steps, and
+nothing keeps it from choosing "erase" or "quit". Use saves made by test runs.
 
 A recipe says which screens of words a game shows and what to press on each. The
 lab reads the picture (`tools/corpus-reel/ocr.swift`, Apple's on-device text
@@ -400,7 +414,7 @@ words = ["The lamp is out", "Go on without light"]
 not = ["Blue door"]          # words that rule the screen out
 press = "B"                  # or a list, e.g. ["DOWN", "A"]
 then = "doors"               # the next step's name, or "gone"
-within = 180                 # fields after the press for that
+within = 180                 # fields after the last press for that, 36 or more
 wait = 3600                  # fields for this screen to appear
 tries = 1                    # up to 3, while the screen is still there
 
@@ -412,7 +426,7 @@ then = "gone"
 within = 180
 wait = 3600
 
-[[whenever]]                 # may appear at any time
+[[whenever]]                 # may appear while a step waits, or after the last one
 name = "nap"
 words = ["The guard naps", "Wake him?"]
 press = "START"
@@ -429,46 +443,68 @@ Buttons are `A B Z START L R UP DOWN LEFT RIGHT C-UP C-DOWN C-LEFT C-RIGHT` and
 be asked of a screen: whether the picture changed, sound was heard, or the game
 read the controller between the two looks.
 
+**Every look is checked the same way** before anything is pressed or the pad is
+handed over. The picture is compared with every screen of the recipe. If two match,
+the run stops. If one does, only that screen's `allow` counts; if none does, no
+dangerous word is allowed. Then come the time limits, and then the step.
+
 **A screen is recognised** when every phrase of `words` is on a line of its own,
-no `not` words are there, and a second look 30 fields later says the same. A
-phrase may differ from the line by about a fifth of its letters; spaces and
-punctuation do not count. While a step waits, there is a look every 60 fields.
+no `not` words are there, and a second look 30 fields later says the same. The
+first of the two must come in time (`wait` or `within`); the second may be later.
+Another try needs two new looks. While a step waits, there is a look every 60
+fields.
+
+**A phrase matches** when its words follow each other on the line. A word of fewer
+than five letters, a word with a digit in it, `start` and `right` must be read
+exactly and as a word of their own, so "Press A" is not found on "Press B", nor
+"Slot 1" on "Slot 2". Longer words may differ in about a fifth of their letters and
+in their spaces. Case and punctuation do not count. Words under `not` have that
+slack at any length, because a slip there only costs a press.
 
 **The run stops**, with no further press, for one of these reasons:
 
 - `screen not seen`: the step's screen did not appear within `wait`.
-- `two screens match`: the author must tell them apart.
+- `two screens match`: the author must tell them apart, for instance with `not`.
 - `press had no effect`: the screen was still there after the last try.
-- `unexpected screen`: it left, and the one named by `then` did not appear, or it
-  left before the last press of a list.
+- `unexpected screen`: it left, and the one named by `then` did not appear within
+  `within`, or it left before the last press of a list, or between two tries.
 - `screen kept returning`: a `whenever` screen came more often than its `limit`.
 - `dangerous words`: a word that begins with quit, erase, delete, overwrite,
   format, restart or reset. A screen that is meant to show one lists it in
-  `allow`. After the last step this holds only for the `whenever` screens.
-- `reader failed`, or `another game`: the ROM is not the recipe's.
+  `allow`. While the generic player has the pad, this holds only for the
+  `whenever` screens.
 
 After the last step the looks go on, once a second, so `looks.jsonl` holds the
 whole run. A recipe with only `last` presses nothing itself; use it to see a
 game's screens before writing one.
 
 A stop says something about the recipe, never about the game. `finished` means
-that every step was done, not that the game is being played: look at the
-pictures. `run ended first` means the run was too short.
+that every step was done and the probe's own record says the run went to its end,
+not that the game is being played: look at the pictures. `run ended first` means
+the run was too short.
+
+When the lab itself went wrong, the outcome is `reader failed`, `probe failed`,
+`picture encoder failed` or `wrong game` (the ROM is not the recipe's), and the
+command fails. `steps_done` and `presses` still say how far the recipe got.
+`probe failed` includes a run that crashed or ran out of time.
 
     python3 tools/stage-d/recipe_lab.py read --ocr OCR --out PRIVATE/rows.jsonl RUNS/<key>/driven/snap-01800.png ...
-    python3 tools/stage-d/recipe_lab.py check --recipe PRIVATE/game.toml --intended PRIVATE/labels.json PRIVATE/rows.jsonl
+    python3 tools/stage-d/recipe_lab.py check --recipe PRIVATE/game.toml --intended PRIVATE/labels.json \
+        --out PRIVATE/report.json PRIVATE/rows.jsonl
     python3 tools/stage-d/recipe_lab.py run --recipe PRIVATE/game.toml --start PRIVATE/start.json --rom ROM \
-        --ocr OCR --out PRIVATE/run-1 --seconds 180
+        --ocr OCR --out PRIVATE/run-1 --seconds 180   # with `policy`, the generic player goes on unguarded
 
-`check` comes before any run. It lists where each screen was found, missed or
-found without being meant, and every picture of another game that it matches.
+`check` comes before any run. Its report lists where each screen was found, missed
+or found without being meant, and every picture of another game that it matches.
 Choose the phrases on one night's pictures and check them on another's.
 
-`run` holds one Studio `run` slot. It leaves `result.json` (the outcome, with the
+`run` holds one Studio `run` slot. It always leaves `result.json` (the outcome, with the
 digests of the recipe and the reader and the macOS version), `looks.jsonl` (every
 look: the lines read, the screens they match, the reply), the pictures and the
 probe's record in `run/`. A macOS update can change the reading, so check again
-after one. Recipes, words and pictures of real games stay out of git.
+after one. The lab writes only outside git checkouts and only for the owner, and
+what it prints names no screen, word or path. Recipes, words and pictures of real
+games stay out of git.
 
 ## Paired replays (`paired.py`)
 
