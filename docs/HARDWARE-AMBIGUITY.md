@@ -1192,11 +1192,11 @@ that path.
 ## 29. Work-based RDP cost
 
 - **Decision.** `RdpWorkModel::WORK_V3` (`crates/fn64-render/src/rdp_work_estimate.rs`)
-  prices RDP work in RDP clocks. The policy `fn64.rdp-retirement.work.v3`
-  charges it, and `FN64_RDP_RETIREMENT_POLICY` selects that policy. The default
-  is still `RdpCostModel::COMPATIBILITY_V2`, which charges 5,000 clocks for
-  each triangle and is a policy too. `FN64_RDP_COST_SHADOW` records the work
-  cost beside the live charge.
+  prices RDP work in RDP clocks. The default policy
+  `fn64.rdp-retirement.work.v3` charges it. `FN64_RDP_RETIREMENT_POLICY`
+  selects an older one for comparison: `RdpCostModel::COMPATIBILITY_V2` charges
+  5,000 clocks for each triangle and is a policy too. `FN64_RDP_COST_SHADOW`
+  records the work cost beside the live charge.
 - **Scope.** The cost sets the DP completion of an RSP graphics task whose
   commands go to the render worker, between one cycle past the RSP's own time
   and one video field. A task over one field is still cut to one. A later
@@ -1231,9 +1231,14 @@ that path.
 - **Alternatives.** The flat triangle charge. Costs fitted to games, which a
   new game can break. Counting only the pixels that pass their tests, which
   needs the renderer's answer and ties guest time to it.
-- **Affected ROMs.** None under the default policy. `fc561fce4430` is
-  known to follow the RDP cost: today's charge meets the one-field limit in
-  1,555 of 5,680 and 2,612 of 6,593 tasks of its two recordings.
+- **Affected ROMs.** Any whose graphics tasks go to the render worker.
+  `fc561fce4430` waits for the RDP before each picture. In its two recordings
+  it goes from 20 and 15 to 17 new pictures a second to 30 in both. The
+  per-triangle charge met the one-field limit in 1,555 of 5,680 and 2,612 of
+  6,593 tasks. The work cost meets it once in each. `f2d67829d050` draws only
+  rectangles and is charged 56% more, and every field of its 10,800 keeps its
+  picture. `b8b0db1259ca` goes from 4,019 to 4,086 new pictures in 10,800
+  fields. Whether a console gives `fc561fce4430` 30 is not known.
 - **Capture.** `docs/RDP-SILICON-VECTORS.md` describes the method. Vary one
   thing at a time: pixels per cycle type, rows at a fixed area, Z and image
   read on their own, loads by size, and each sync. Time every list from its

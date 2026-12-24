@@ -1665,9 +1665,7 @@ to the next slice is in an owner the host can already reach. A load therefore
 overwrites the state in place. It never saves or rebuilds a coroutine stack.
 
 - **Refused, with a message:** host-kernel sessions, linked-C and whole-function
-  builds, netplay, an attached Transfer Pak or Voice unit, a crashed guest, and
-  a run with `FN64_RDP_RETIREMENT_POLICY` set to a work-based policy, whose
-  drawing state the format does not hold.
+  builds, netplay, an attached Transfer Pak or Voice unit, and a crashed guest.
   Those keep guest progress in native stacks or in a peer. Lanes without
   save-state support display the reason in the drawer's Saves tab. The next
   section still applies to them.
@@ -1707,6 +1705,10 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   host's, with its newer bytes. After a load the host asks
   `AccessorySwap::unfinished` for a swap to continue; one that the load
   overtook reports `SwapStep::Superseded` and changes nothing.
+- **A state carries the RDP drawing state.** Format 7 adds the last modes,
+  scissor and image commands, which decide what a later draw costs
+  (`docs/HARDWARE-AMBIGUITY.md` section 29), and the policy that charged for
+  them. A state loads only under that policy.
 - **Another accessory is refused.** A state made with a Controller Pak in a port
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on

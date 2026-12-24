@@ -23,8 +23,9 @@ use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 use fn64_runtime::state_codec::{
     decode_state, encode_state, StateBytes, StateCodec, StateDecodeError, StateReader,
 };
-pub use fn64_runtime::device::SaveBlocker;
+use fn64_render::RdpWorkWalker;
 use fn64_runtime::device::DeviceFabricState;
+pub use fn64_runtime::device::SaveBlocker;
 use fn64_runtime::executor::ExecutorState;
 use fn64_runtime::{state_struct, MmioSpace};
 use std::collections::HashMap;
@@ -36,7 +37,8 @@ use std::collections::HashMap;
 /// Version 5 adds how far a swap of that accessory has got.
 /// Version 6 stores Context, EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr
 /// and the last value written to COP0.
-pub const FORMAT_VERSION: u32 = 6;
+/// Version 7 adds the RDP drawing state and the policy that charges for it.
+pub const FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -326,12 +328,36 @@ impl SavedHost {
     }
 }
 
+/// What sizes the next RDP command list, and the name of the policy that set
+/// the completion times so far.
+struct SavedRdpWork {
+    policy: Vec<u8>,
+    drawing: SavedDrawing,
+}
+state_struct!(SavedRdpWork { policy, drawing });
+
+struct SavedDrawing(RdpWorkWalker);
+
+impl StateCodec for SavedDrawing {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.registers().encode(out);
+    }
+    fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
+        StateCodec::decode(input).map(|registers| Self(RdpWorkWalker::from_registers(registers)))
+    }
+}
+
+fn rdp_policy_name() -> Vec<u8> {
+    task_dispatch::rdp_retirement_policy().as_str().into()
+}
+
 struct SessionState {
     runner: SavedRunner,
     executor: ExecutorState,
     fabric: DeviceFabricState,
     host: SavedHost,
     rsp_phase: Option<SavedPollingTask>,
+    rdp_work: SavedRdpWork,
     mmio: MmioSpace,
     renderer: Option<StateBytes>,
     rdram: StateBytes,
@@ -342,6 +368,7 @@ state_struct!(SessionState {
     fabric,
     host,
     rsp_phase,
+    rdp_work,
     mmio,
     renderer,
     rdram,
@@ -360,11 +387,6 @@ fn resume_key(exit: BlockExit) -> Option<ExecutionKey> {
 ///
 /// Call between scheduling steps, on the emulation thread.
 pub fn blocker() -> Option<SaveBlocker> {
-    if task_dispatch::rdp_work::charged_drawing_state().is_some() {
-        return Some(SaveBlocker::Unsupported(
-            "the save format does not hold what FN64_RDP_RETIREMENT_POLICY needs",
-        ));
-    }
     if let Some(blocker) = with_executor(|executor| executor.save_blocker()) {
         return Some(blocker);
     }
@@ -440,10 +462,16 @@ impl LoadableState {
         self.0.executor.controller_pak_image(port)
     }
 
-    /// Refuse a session whose controllers hold another accessory than the one
-    /// this state was made with. The host decides that, so running the guest
-    /// does not change the answer.
-    pub fn check_accessories(&self) -> Result<(), SaveStateError> {
+    /// Refuse a session whose controllers hold another accessory, or which
+    /// charges for RDP work by another policy, than the one this state was made
+    /// with. The host decides both, so running the guest does not change the
+    /// answer.
+    pub fn check_session(&self) -> Result<(), SaveStateError> {
+        if self.0.rdp_work.policy != rdp_policy_name() {
+            return Err(SaveStateError::Incompatible(
+                "it was made under another FN64_RDP_RETIREMENT_POLICY",
+            ));
+        }
         with_executor(|live| live.accessory_mismatch(&self.0.executor))
             .map_or(Ok(()), |reason| Err(SaveStateError::Incompatible(reason)))
     }
@@ -454,9 +482,8 @@ impl LoadableState {
         if let Some(blocker) = diagnostics_blocker().or_else(blocker) {
             return Err(blocker.into());
         }
-        self.check_accessories()?;
+        self.check_session()?;
         apply(self.0)?;
-        task_dispatch::rdp_work::forget_drawing_state();
         task_dispatch::rdp_cost_shadow::save_state_loaded();
         drop(vi::take_presented_source_field());
         drop(vi::take_presented_post_vi_field());
@@ -543,6 +570,10 @@ fn read_session() -> Result<SessionState, SaveStateError> {
         fabric: with_host(|host| host.device_fabric.save_state()),
         host,
         rsp_phase,
+        rdp_work: SavedRdpWork {
+            policy: rdp_policy_name(),
+            drawing: SavedDrawing(task_dispatch::rdp_work::drawing_state()),
+        },
         mmio: ai::MMIO.with_borrow(Clone::clone),
         renderer,
         rdram: StateBytes(live.to_vec()),
@@ -551,7 +582,17 @@ fn read_session() -> Result<SessionState, SaveStateError> {
 
 /// Every check that can fail runs before the first owner changes.
 fn apply(state: SessionState) -> Result<(), SaveStateError> {
-    let SessionState { runner, executor, fabric, host, rsp_phase, mmio, renderer, rdram } = state;
+    let SessionState {
+        runner,
+        executor,
+        fabric,
+        host,
+        rsp_phase,
+        rdp_work,
+        mmio,
+        renderer,
+        rdram,
+    } = state;
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
     let Ok(icache_tags) = runner.icache_tags.try_into() else {
         return refuse("the instruction cache has another size");
@@ -586,6 +627,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
         host.apply(live);
     });
     load_lle_poll(rsp_phase);
+    task_dispatch::rdp_work::set_drawing_state(rdp_work.drawing.0);
     ai::MMIO.set(mmio);
     set_shared_tlb(runner.shared_tlb.map(|tlb| tlb.0));
     fn64_cpu_runtime::cpi::restore_icache_tags(&icache_tags);

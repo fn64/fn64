@@ -580,7 +580,7 @@ impl UndoRing {
             };
             let restored_saves = InGameSaves::of(&target);
             let ready = target
-                .check_accessories()
+                .check_session()
                 .map_err(UndoLoadError::Restore)
                 .and_then(|()| save_files.check(&target).map_err(UndoLoadError::BeforeApply));
             let attempt = ready.and_then(|()| {

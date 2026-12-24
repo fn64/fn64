@@ -718,7 +718,7 @@ mod session {
             let state = LoadableState::decode(&self.slots.read(session_slot(slot))?)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
-            state.check_accessories()?;
+            state.check_session()?;
             files.check(&state)?;
             self.undo
                 .load_with_undo(state, safety_meta(safety_thumbnail), |next| {

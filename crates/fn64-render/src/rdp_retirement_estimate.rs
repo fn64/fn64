@@ -107,7 +107,7 @@ pub enum RdpRetirementModel {
 
 impl RdpRetirementPolicyId {
     /// Active default policy used by the runtime.
-    pub const DEFAULT: Self = Self::CompatibilityV2;
+    pub const DEFAULT: Self = Self::WorkV3;
 
     pub const ALL: [Self; 3] = [Self::CompatibilityV1, Self::CompatibilityV2, Self::WorkV3];
 
@@ -305,13 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_is_v2_and_ids_are_distinct() {
+    fn default_policy_is_v3_and_ids_are_distinct() {
         assert_eq!(
             RdpRetirementPolicyId::DEFAULT,
-            RdpRetirementPolicyId::CompatibilityV2
+            RdpRetirementPolicyId::WorkV3
         );
         assert_eq!(
-            RdpRetirementPolicyId::DEFAULT.model(),
+            RdpRetirementPolicyId::CompatibilityV2.model(),
             RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V2)
         );
         assert_eq!(

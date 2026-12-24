@@ -326,14 +326,21 @@ impl RdpWorkWalker {
         ]
     }
 
+    /// The inverse of [`Self::registers`].
+    pub const fn from_registers(
+        [other_modes, scissor, color_image, texture_image]: [Option<[u32; 2]>; 4],
+    ) -> Self {
+        Self {
+            other_modes,
+            scissor,
+            color_image,
+            texture_image,
+        }
+    }
+
     /// A walker that has seen no command.
     pub const fn new() -> Self {
-        Self {
-            other_modes: None,
-            scissor: None,
-            color_image: None,
-            texture_image: None,
-        }
+        Self::from_registers([None; 4])
     }
 
     /// Count the whole commands in `words`.

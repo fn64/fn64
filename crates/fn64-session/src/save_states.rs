@@ -272,12 +272,12 @@ pub fn capture_session() -> Result<Vec<u8>, SaveStateError> {
 /// Settling runs the guest, which can still write the player's saves.
 /// `before_apply` runs after that and right before the state replaces them, so
 /// back them up there and nowhere earlier. Its error cancels the load. A state
-/// made with another controller accessory is refused before any of that.
+/// made with another controller accessory or RDP policy is refused before any of that.
 pub fn restore_session<E: From<SaveStateError>>(
     state: LoadableState,
     before_apply: impl FnOnce(&LoadableState) -> Result<(), E>,
 ) -> Result<(), E> {
-    state.check_accessories()?;
+    state.check_session()?;
     settle(load_blocker)?;
     before_apply(&state)?;
     Ok(state.restore()?)

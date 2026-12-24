@@ -247,7 +247,7 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
     {"schema": "fn64.field-scripts.v2", "scripts": {
       "<sha256 of the normalized ROM>": {
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
-        "timing_stamp": {"protocol": 8, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
+        "timing_stamp": {"protocol": 9, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
         "start": {"save_type": "neutral", "save": "blank", "accessory": "none"}
     }}}
 
@@ -701,6 +701,8 @@ The tool runs two full replays. First it supplies the original table and
 stamp to a fresh `--diag-unchecked-stamp` process. This diagnostic has no
 score. Its measured stamp must match the source except for the protocol,
 which must be this checkout's. The source must come from an earlier one.
+A recording from before protocol 9 names no RDP retirement policy, so it is
+refused and must be played again (#1142).
 Every held pad, read count, native picture hash, VI boundary, simulated time
 and RAM hash must agree, including the final state. Each read in the source
 must equal the pad held for that pump. A truncated prefix cannot qualify.

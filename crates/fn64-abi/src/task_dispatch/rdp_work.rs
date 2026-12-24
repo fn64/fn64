@@ -78,14 +78,26 @@ impl TaskWork {
     }
 }
 
-/// The drawing state the next command list starts from, under a policy that
-/// charges for work. Under any other it cannot affect the guest.
-pub(crate) fn charged_drawing_state() -> Option<RdpWorkWalker> {
-    charged().then(|| WALKER.get())
+/// The drawing state the next command list starts from. It is followed only
+/// while something counts work.
+pub(crate) fn drawing_state() -> RdpWorkWalker {
+    WALKER.get()
 }
 
-/// A new session, or a loaded state, whose drawing state is not known. Draws
-/// before the game sets its modes again count as unsized.
+/// The same under a policy that charges for work. Under any other it cannot
+/// affect the guest.
+pub(crate) fn charged_drawing_state() -> Option<RdpWorkWalker> {
+    charged().then(drawing_state)
+}
+
+/// Continue from a loaded state.
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn set_drawing_state(state: RdpWorkWalker) {
+    WALKER.set(state);
+}
+
+/// A new session has drawn nothing. Draws before the game sets its modes count
+/// as unsized.
 pub(crate) fn forget_drawing_state() {
     WALKER.set(RdpWorkWalker::new());
 }
@@ -109,23 +121,6 @@ mod tests {
         }
         let error = parse_policy(Some("work.v3")).unwrap_err();
         assert!(error.contains("fn64.rdp-retirement.work.v3"), "{error}");
-    }
-
-    /// The save format cannot hold the drawing state, and no wait changes that.
-    #[cfg(feature = "recomp-rs")]
-    #[test]
-    fn a_policy_that_charges_work_refuses_save_states() {
-        use crate::save_state::{blocker, SaveBlocker};
-        let refused = |policy| {
-            set_test_policy(policy);
-            matches!(
-                blocker(),
-                Some(SaveBlocker::Unsupported(reason))
-                    if reason.contains("FN64_RDP_RETIREMENT_POLICY")
-            )
-        };
-        assert!(!refused(RdpRetirementPolicyId::CompatibilityV2));
-        assert!(refused(RdpRetirementPolicyId::WorkV3));
     }
 
     const MODES: [u32; 4] = [0x2f00_0000, 0, 0x2d00_0000, 1280 << 12 | 960];

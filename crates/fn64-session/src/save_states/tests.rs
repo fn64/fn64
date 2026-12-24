@@ -413,6 +413,44 @@ fn a_state_for_another_accessory_is_refused_before_the_guest_runs() {
     });
 }
 
+#[test]
+fn a_state_holds_what_the_rdp_policy_charges_by_and_loads_only_under_it() {
+    let state = on_session_thread(|| {
+        boot_to_save_point();
+        capture_session().expect("capture")
+    });
+    let name = b"fn64.rdp-retirement.work.v3";
+    let at = state
+        .windows(name.len())
+        .position(|bytes| bytes == name)
+        .expect("the policy");
+    // The last fill's modes, scissor and color image. The guest loads no texture.
+    let registers = &state[at + name.len()..][..3 * 9 + 1];
+    assert_eq!(
+        registers.iter().step_by(9).copied().collect::<Vec<_>>(),
+        [1, 1, 1, 0]
+    );
+    let mut other = state.clone();
+    other[at + name.len() - 1] = b'2';
+
+    on_session_thread(move || {
+        boot();
+        let time = fn64_abi::sim_time();
+        let refused = restore_session(LoadableState::decode(&other).expect("decode"), |_| {
+            panic!("nothing may be backed up for a load that cannot happen")
+        });
+        assert!(matches!(refused, Err(SaveStateError::Incompatible(_))));
+        assert_eq!(fn64_abi::sim_time(), time);
+        LoadableState::decode(&state)
+            .and_then(restore)
+            .expect("restore");
+        assert!(
+            capture_session().expect("capture") == state,
+            "a load must keep all of it"
+        );
+    });
+}
+
 const ROM: [u8; 32] = [7; 32];
 
 #[test]
@@ -446,7 +484,7 @@ fn both_envelopes_refuse_old_state_formats_without_rewriting_the_slot() {
         encode_file(ROM, b"session"),
         encode_file_with_meta(ROM, &SlotMeta::default(), b"session"),
     ] {
-        for version in [1u32, 2] {
+        for version in 1..FORMAT_VERSION {
             file[8..12].copy_from_slice(&version.to_le_bytes());
             std::fs::write(&path, &file).unwrap();
             assert!(matches!(
