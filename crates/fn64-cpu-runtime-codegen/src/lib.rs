@@ -86,6 +86,7 @@ pub fn generated_runner_emitter_source_receipt_v2() -> GeneratedRunnerEmitterSou
     ];
     let mut hasher = Sha256::new();
     hasher.update(b"fn64:generated-runner-emitter-source:v2:");
+    hasher.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
     for (label, source) in sources {
         hasher.update((label.len() as u64).to_be_bytes());
         hasher.update(label);

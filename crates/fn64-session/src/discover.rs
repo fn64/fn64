@@ -26,6 +26,11 @@ pub enum SessionError {
     Elf(#[from] ElfBootError),
     #[error("generated runner belongs to another ROM")]
     GeneratedProgramMismatch,
+    #[error("generated runner clock {artifact:?} differs from engine clock {engine:?}")]
+    GeneratedClockMismatch {
+        artifact: fn64_runtime::TimingRevision,
+        engine: fn64_runtime::TimingRevision,
+    },
     #[error("{stage}: {source}")]
     Bootstrap {
         stage: &'static str,

@@ -15,4 +15,4 @@ fn64-cpu-runtime = { path = "../../../fn64-cpu-runtime", default-features = fals
 
 [build-dependencies]
 fn64-cpu-runtime = { path = "../../../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
-fn64-cpu-runtime-codegen = { path = "../../../fn64-cpu-runtime-codegen" }
+fn64-cpu-runtime-codegen = { path = "../../../fn64-cpu-runtime-codegen", features = ["clock-fixtures"] }

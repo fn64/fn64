@@ -3,7 +3,7 @@ mod timing;
 
 use super::{EmuCommand, Shell};
 use crate::{cli::Knobs, save_states::Warning};
-use fn64_boot_harness::field_replay::{fnv1a_64, HeadlessPolicy, TimingStamp};
+use fn64_boot_harness::field_replay::{fnv1a_64, HeadlessPolicy, ReplayClock, TimingStamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -293,7 +293,8 @@ impl Recording {
         let mut policy = HeadlessPolicy::dynamic(&save_type);
         policy.controller_pak = pak;
         policy.rumble_pak = !pak;
-        let stamp = TimingStamp::current(file_digest, policy.digest())?;
+        let clock = ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY);
+        let stamp = TimingStamp::current(file_digest, policy.digest(), clock)?;
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]

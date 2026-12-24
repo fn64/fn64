@@ -265,9 +265,9 @@ pub(super) fn emit_bank_optional_coprocessor_guard(
     let _ = writeln!(out, "            if ctx.cop0_status & (1 << {bit}) == 0 {{");
     if instr.has_delay_slot() && !already_counted {
         // The block clock historically probes CU1 before pair admission.
-        out.push_str("                if policy.is_some() {\n");
+        out.push_str("                clock!(only_issue {\n");
         out.push_str("                    if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) { finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc)))); }\n");
-        out.push_str("                    clock!(fetch);\n                }\n");
+        out.push_str("                    clock!(fetch);\n                });\n");
     }
     if !already_counted {
         let _ = writeln!(out, "                executed += 1;");
@@ -444,7 +444,7 @@ pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction, bank: BankId)
     }
     let _ = writeln!(out, "            executed += 1;");
     let _ = writeln!(out, "            let target = ctx.exception_return_pc();");
-    let _ = writeln!(out, "            tail = TurnTail::Empty;");
+    let _ = writeln!(out, "            clock!(clear);");
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
     let _ = writeln!(out, "            finish!(BlockExit::ResolveTransfer {{");
     let _ = writeln!(

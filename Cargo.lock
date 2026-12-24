@@ -1116,6 +1116,7 @@ version = "0.0.0"
 dependencies = [
  "fn64-cpu-runtime",
  "fn64-recomp",
+ "fn64-runtime",
  "serde",
  "sha2",
  "toml",

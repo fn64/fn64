@@ -13,44 +13,30 @@ pub(super) const CALLED_AT_PAGE_END_WORDS: [u32; 5] = [0x24020009, 0x8FA80000, 0
 pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x00000000000000E2), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x00000000000000E2), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x00000000000000E2);
     if entry.bank != expected_bank {
@@ -76,10 +62,6 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x80009000) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x80009000 => {
@@ -330,44 +312,30 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
 pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x00000000000000E4), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x00000000000000E4), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x00000000000000E4);
     if entry.bank != expected_bank {
@@ -393,10 +361,6 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x80009000) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x80009000 => {
@@ -647,44 +611,30 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
 pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x000000000000B007);
     if entry.bank != expected_bank {
@@ -710,10 +660,6 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x800091F0) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x800091F0 => {
@@ -779,44 +725,30 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
 pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x000000000000B007);
     if entry.bank != expected_bank {
@@ -842,10 +774,6 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x8000AFF0) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x8000AFF0 => {
@@ -964,44 +892,30 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
 pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x000000000000B007);
     if entry.bank != expected_bank {
@@ -1027,10 +941,6 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x8000B100) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x8000B100 => {
@@ -1112,44 +1022,30 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
 pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
     }
     let expected_bank = BankId::new(0x000000000000B007);
     if entry.bank != expected_bank {
@@ -1175,10 +1071,6 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         Err(refusal) => finish!(refusal),
     };
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x8000BFF8) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         match pc {
         0x8000BFF8 => {
@@ -1240,44 +1132,30 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
 pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
-    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
-    let mut tail = TurnTail::Empty;
-    let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed);
-            fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
-            let va = entry.pc.get().wrapping_add(4 * executed + 4);
-            fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
         (straight $word:expr) => {{
-            tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => {};
+        (clear) => {};
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
-            tail.finish(policy, entry.pc.get(), run.instructions, owed);
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
     }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
-        ($exit:expr) => {{ tail.finish(policy, entry.pc.get(), executed - unfetched, stall); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
+        ($exit:expr) => {{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new(0x000000000000B007), $exit), executed) }};
     }
     macro_rules! verify_live_word {
         ($bank:expr, $mem:expr, $pc:expr, $expected:expr, $fault_at:expr) => { if let Err(miss) = fn64_cpu_runtime::verify_precompiled_instruction_word($bank, GuestPc::new($pc), $expected, $mem) { finish!(BlockExit::ImageChanged { at: ExecutionKey::new($bank, GuestPc::new($fault_at)), miss }); } };
@@ -1293,10 +1171,6 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
     }
     const EXPECTED_WORDS: &[u32] = &[0x8FA80000,0x01084821,0x24020003,0x08001C00,0x25290001,];
     let mut pc = entry.pc.get();
-    if policy.is_some() {
-        let first = (pc.wrapping_sub(0x80009200) / 4) as usize;
-        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);
-    }
     'run: loop {
         if pc >= 0x80009200 && pc < 0x80009214 {
             let expected_word = EXPECTED_WORDS[((pc - 0x80009200) / 4) as usize];

@@ -26,8 +26,10 @@ mod driver {
     include!("../../../../../../docs/samples/aot-shell-driver.rs");
 
     mod fn64_shell_play {
+        pub use fn64_runtime::TimingRevision;
         pub const ENGINE_REVISION: &[u8] = b"0123abcd";
         pub struct GeneratedProgram {
+            pub timing_revision: TimingRevision,
             pub rom_digest: [u8; 32],
             pub code: super::CodeBank,
             pub runner: fn64_cpu_runtime::GeneratedBankFn,

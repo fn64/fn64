@@ -373,6 +373,10 @@ pub use fn64_session::GeneratedProgram;
 #[allow(unused_imports)] // For the generated driver too.
 pub use native_program::NativeCode;
 
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+#[allow(unused_imports)]
+pub use fn64_runtime::TimingRevision;
+
 /// Entry point of a natively compiled game: this shell, plus `program` for the
 /// ROM with SHA-256 `rom_digest`.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]

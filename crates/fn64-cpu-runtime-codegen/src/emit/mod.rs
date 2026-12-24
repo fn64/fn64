@@ -509,7 +509,7 @@ pub fn emit_bank_runner(bank: &BankInput<'_>, calls: LinkCallLowering<'_>) -> St
         .expect("bank virtual interval exceeds u32");
     emit_dense_bank_runner_inner(
         bank.name, bank.bank, bank.vram, image_end, bank.vram, image_end, bank.vram, bank.words,
-        None, false, calls, true, false, None,
+        None, false, calls, true, false, None, TurnClock::PLAY,
     )
     .unwrap_or_else(|error| match error {
         DenseEmitError::MissingArchitecturalDelayWord { pc } => panic!(
@@ -527,22 +527,33 @@ pub fn emit_dense_bank_shard_runner_function(
     shard: &DenseBankShardInput<'_>,
     calls: LinkCallLowering<'_>,
 ) -> Result<String, DenseEmitError> {
-    emit_dense_bank_runner_inner(
-        shard.name,
-        shard.bank,
-        shard.image_vram_start,
-        shard.image_vram_end,
-        shard.artifact_vram_start,
-        shard.artifact_vram_end,
-        shard.shard_vram_start,
-        shard.words,
-        shard.delay_lookahead,
-        false,
-        calls,
-        false,
-        shard.verify_live_words,
-        None,
-    )
+    TurnClock::PLAY.dense(shard, calls)
+}
+
+impl TurnClock {
+    pub fn dense(
+        self,
+        shard: &DenseBankShardInput<'_>,
+        calls: LinkCallLowering<'_>,
+    ) -> Result<String, DenseEmitError> {
+        emit_dense_bank_runner_inner(
+            shard.name,
+            shard.bank,
+            shard.image_vram_start,
+            shard.image_vram_end,
+            shard.artifact_vram_start,
+            shard.artifact_vram_end,
+            shard.shard_vram_start,
+            shard.words,
+            shard.delay_lookahead,
+            false,
+            calls,
+            false,
+            shard.verify_live_words,
+            None,
+            self,
+        )
+    }
 }
 
 /// Variant of [`emit_dense_bank_shard_runner_function`] that preserves whether
@@ -570,6 +581,7 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
         false,
         shard.verify_live_words,
         None,
+        TurnClock::PLAY,
     )
 }
 
@@ -607,6 +619,7 @@ impl FixedTurn {
 pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     shard: &DenseBankShardInput<'_>,
     turns: &[FixedTurn],
+    clock: TurnClock,
     calls: LinkCallLowering<'_>,
 ) -> Result<String, DenseEmitError> {
     assert_eq!(turns.len(), shard.words.len(), "one turn length per word");
@@ -626,6 +639,7 @@ pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
         false,
         true,
         Some(turns),
+        clock,
     )
 }
 
@@ -672,6 +686,7 @@ fn emit_dense_bank_runner_inner(
     emit_registration: bool,
     verify_live_words: bool,
     turns: Option<&[FixedTurn]>,
+    clock: TurnClock,
 ) -> Result<String, DenseEmitError> {
     if words.is_empty() {
         return Err(DenseEmitError::EmptyShard);
@@ -726,13 +741,13 @@ fn emit_dense_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
-    out.push_str(TURN_CLOCK);
+    clock.emit(&mut out);
     let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
         out,
-        "        ($exit:expr) => {{{{ {CHARGE_CPI} return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
+        "        ($exit:expr) => {{{{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
         bank.get()
     );
     let _ = writeln!(out, "    }}");
@@ -764,11 +779,13 @@ fn emit_dense_bank_runner_inner(
         "        finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));"
     );
     let _ = writeln!(out, "    }}");
-    let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
-    for word in words.iter().chain(delay_lookahead.iter().filter(|_| turns.is_some())) {
-        let _ = write!(out, "{word:#010X},");
+    if verify_live_words || clock.0.is_some() {
+        let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
+        for word in words.iter().chain(delay_lookahead.iter().filter(|_| turns.is_some())) {
+            let _ = write!(out, "{word:#010X},");
+        }
+        let _ = writeln!(out, "];");
     }
-    let _ = writeln!(out, "];");
     if let Some(turns) = turns {
         let table: Vec<u8> = turns.iter().map(|turn| turn.encode()).collect();
         let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{table:?};");
@@ -834,10 +851,10 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "    }};");
     }
     let _ = writeln!(out, "    let mut pc = entry.pc.get();");
-    let _ = writeln!(out, "    if policy.is_some() {{");
-    let _ = writeln!(out, "        let first = (pc.wrapping_sub({base:#010X}) / 4) as usize;");
-    let _ = writeln!(out, "        stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);");
-    let _ = writeln!(out, "    }}");
+    if clock.0.is_some() {
+        let _ = writeln!(out, "    let first = (pc.wrapping_sub({base:#010X}) / 4) as usize;");
+        let _ = writeln!(out, "    stall = EXPECTED_WORDS.get(first).copied().map_or(0, fn64_cpu_runtime::cpi::incoming_stall);");
+    }
     let _ = writeln!(out, "    'run: loop {{");
     if verify_each_word {
         let _ = writeln!(
@@ -1019,7 +1036,7 @@ fn emit_dense_bank_runner_inner(
 /// lowest and highest admitted addresses. This is the code/data boundary the
 /// contiguous [`emit_bank_runner`] input cannot express.
 pub fn emit_sparse_bank_runner(bank: &SparseBankInput<'_>, calls: LinkCallLowering<'_>) -> String {
-    emit_sparse_bank_runner_inner(bank, calls, true)
+    emit_sparse_bank_runner_inner(bank, calls, true, TurnClock::PLAY)
 }
 
 /// Emit only the sparse runner function, omitting the compatibility
@@ -1029,13 +1046,20 @@ pub fn emit_sparse_bank_runner_function(
     bank: &SparseBankInput<'_>,
     calls: LinkCallLowering<'_>,
 ) -> String {
-    emit_sparse_bank_runner_inner(bank, calls, false)
+    TurnClock::PLAY.sparse(bank, calls)
+}
+
+impl TurnClock {
+    pub fn sparse(self, bank: &SparseBankInput<'_>, calls: LinkCallLowering<'_>) -> String {
+        emit_sparse_bank_runner_inner(bank, calls, false, self)
+    }
 }
 
 fn emit_sparse_bank_runner_inner(
     bank: &SparseBankInput<'_>,
     calls: LinkCallLowering<'_>,
     emit_registration: bool,
+    clock: TurnClock,
 ) -> String {
     assert!(
         !bank.blocks.is_empty(),
@@ -1123,13 +1147,13 @@ fn emit_sparse_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
-    out.push_str(TURN_CLOCK);
+    clock.emit(&mut out);
     let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
     let _ = writeln!(
         out,
-        "        ($exit:expr) => {{{{ {CHARGE_CPI} return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
+        "        ($exit:expr) => {{{{ clock!(finish executed - unfetched); return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
         bank.bank.get()
     );
     let _ = writeln!(out, "    }}");
@@ -1165,19 +1189,19 @@ fn emit_sparse_bank_runner_inner(
         out,
         "    let admitted = |target: u32| matches!(target, {admitted_patterns});"
     );
-    let _ = writeln!(out, "    if policy.is_some() {{");
-    let _ = writeln!(out, "        let first = match pc {{");
-    for &(start, end) in &ranges {
-        let _ = write!(out, "            {start:#010X}..{end:#010X} => {{ const WORDS: &[u32] = &[");
-        for word in raw.range(start..end).map(|(_, word)| word) {
-            let _ = write!(out, "{word:#010X},");
+    if clock.0.is_some() {
+        let _ = writeln!(out, "    let first = match pc {{");
+        for &(start, end) in &ranges {
+            let _ = write!(out, "        {start:#010X}..{end:#010X} => {{ const WORDS: &[u32] = &[");
+            for word in raw.range(start..end).map(|(_, word)| word) {
+                let _ = write!(out, "{word:#010X},");
+            }
+            let _ = writeln!(out, "]; WORDS[((pc - {start:#010X}) / 4) as usize] }},");
         }
-        let _ = writeln!(out, "]; WORDS[((pc - {start:#010X}) / 4) as usize] }},");
+        let _ = writeln!(out, "        _ => 0,");
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(out, "    stall = fn64_cpu_runtime::cpi::incoming_stall(first);");
     }
-    let _ = writeln!(out, "            _ => 0,");
-    let _ = writeln!(out, "        }};");
-    let _ = writeln!(out, "        stall = fn64_cpu_runtime::cpi::incoming_stall(first);");
-    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    'run: loop {{ match pc {{");
 
     for (&vram, &instr) in &instrs {
@@ -1284,50 +1308,85 @@ fn emit_sparse_bank_runner_inner(
     out
 }
 
-// Keep clock bookkeeping shared across all arms of a generated shard.
-const TURN_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
-    let policy = fn64_cpu_runtime::cpi::transfer_policy();
+/// A runner's clock is part of its artifact identity. Only synthetic fixtures
+/// select a different clock inside one build.
+#[derive(Clone, Copy)]
+pub struct TurnClock(Option<fn64_cpu_runtime::cpi::TransferPolicy>);
+
+impl TurnClock {
+    pub const PLAY: Self = match fn64_runtime::TimingRevision::PLAY {
+        fn64_runtime::TimingRevision::Block => Self(None),
+        fn64_runtime::TimingRevision::Issue => Self(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry)),
+    };
+
+    #[cfg(feature = "clock-fixtures")]
+    pub fn fixture(policy: Option<fn64_cpu_runtime::cpi::TransferPolicy>) -> Self {
+        Self(policy)
+    }
+
+    fn emit(self, out: &mut String) {
+        match self.0 {
+            None => out.push_str(BLOCK_CLOCK),
+            Some(policy) => {
+                let _ = writeln!(out, "    let policy = Some(fn64_cpu_runtime::cpi::TransferPolicy::{policy:?});");
+                out.push_str(ISSUE_CLOCK);
+            }
+        }
+    }
+}
+
+const BLOCK_CLOCK: &str = r#"    macro_rules! clock {
+        (fetch) => {};
+        (slot) => {};
+        (issue $retired:expr) => {};
+        (only_issue $body:block) => {};
+        (straight $word:expr) => {{
+            ctx.advance_cop0_random(1);
+            executed += 1;
+        }};
+        (transfer $word:expr) => {};
+        (clear) => {};
+        (fault $retired:expr, $run:expr) => {{
+            let run = $run;
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
+            return run;
+        }};
+        (finish $fetched:expr) => {
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
+        };
+    }
+"#;
+
+const ISSUE_CLOCK: &str = r#"    use fn64_cpu_runtime::cpi::TurnTail;
     let mut tail = TurnTail::Empty;
     let mut fetch = fn64_cpu_runtime::cpi::FetchUnit::default();
-    #[allow(unused_macros)]
     macro_rules! clock {
-        (fetch) => { if policy.is_some() {
+        (fetch) => {{
             let va = entry.pc.get().wrapping_add(4 * executed);
             fetch.begin(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (slot) => { if policy.is_some() {
+        }};
+        (slot) => {{
             let va = entry.pc.get().wrapping_add(4 * executed + 4);
             fetch.slot(&mut stall, va, va & 0x1FFF_FFFF);
-        } };
-        (issue $retired:expr) => { if policy.is_some() {
-            fn64_cpu_runtime::cpi::issue_at($retired, stall);
-        } };
+        }};
+        (issue $retired:expr) => { fn64_cpu_runtime::cpi::issue_at($retired, stall); };
+        (only_issue $body:block) => { $body };
         (straight $word:expr) => {{
             tail = TurnTail::Straight($word);
             ctx.advance_cop0_random(1);
             executed += 1;
         }};
+        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (clear) => { tail = TurnTail::Empty; };
         (fault $retired:expr, $run:expr) => {{
             let run = $run;
-            let owed = if policy.is_some() && run.instructions == $retired {
-                fetch.rollback()
-            } else {
-                stall
-            };
+            let owed = if run.instructions == $retired { fetch.rollback() } else { stall };
             tail.finish(policy, entry.pc.get(), run.instructions, owed);
             return run;
         }};
-        (transfer $word:expr) => { tail = TurnTail::Transfer($word); };
+        (finish $fetched:expr) => { tail.finish(policy, entry.pc.get(), $fetched, stall); };
     }
 "#;
-
-/// Book a runner turn's CPU cycle model when it exits: the static stalls its
-/// arms added to `stall`, and the I-cache lines (or KSEG1 word reads) of the
-/// instructions it fetched. Every turn runs straight from `entry` until its
-/// first control transfer, so those are consecutive; `unfetched` drops the
-/// unit a misaligned entry or jump target charges without a fetch
-/// ([`fn64_cpu_runtime::cpi`]).
-const CHARGE_CPI: &str = "tail.finish(policy, entry.pc.get(), executed - unfetched, stall);";
 
 // Only these operations observe the elapsed prefix. Keep it local across
 // register-only instructions, including the branch ahead of a slot.
@@ -1475,14 +1534,14 @@ fn emit_cache_model(out: &mut String, instr: Instruction, dynamic_turns: bool) -
         return false;
     };
     if !dynamic_turns {
-        out.push_str("            if fn64_cpu_runtime::cpi::issue_timing() {\n");
+        out.push_str("            clock!(only_issue {\n");
     }
     let _ = writeln!(
         out,
         "            fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
     );
     if !dynamic_turns {
-        out.push_str("            }\n");
+        out.push_str("            });\n");
     }
     true
 }
@@ -1490,7 +1549,7 @@ fn emit_cache_model(out: &mut String, instr: Instruction, dynamic_turns: bool) -
 fn emit_annul(out: &mut String, branch: u32, slot: u32) {
     let cancelled = pair_stall(branch, slot) - fn64_cpu_runtime::cpi::own_stall(branch);
     if cancelled != 0 {
-        let _ = writeln!(out, "            if policy.is_some() {{ stall -= {cancelled}; }}");
+        let _ = writeln!(out, "            clock!(only_issue {{ stall -= {cancelled}; }});");
     }
     let _ = writeln!(out, "            clock!(transfer {branch:#010X});");
 }
@@ -2057,6 +2116,34 @@ fn emit_control_transfer(
                     }
                 },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn play_clock_is_resolved_before_emitting_a_runner() {
+        let words = [0x8fa8_0000, 0x1000_0001, 0x8fa9_0000];
+        let src = emit_bank_runner(&BankInput {
+            name: "clock",
+            bank: BankId::new(1),
+            vram: 0x8000_2000,
+            words: &words,
+        }, LinkCallLowering::RuntimeResolved);
+        for dynamic in ["transfer_policy()", "policy.is_some()", "issue_timing()"] {
+            assert!(!src.contains(dynamic), "runtime clock decision: {dynamic}");
+        }
+        if fn64_runtime::TimingRevision::PLAY == fn64_runtime::TimingRevision::Issue {
+            assert!(src.contains("TransferPolicy::Carry"));
+            assert!(src.contains("fetch.rollback()"));
+            return;
+        }
+        assert_eq!(src.matches("cpi::charge_turn(").count(), 2);
+        for dormant in ["TurnTail", "FetchUnit", "incoming_stall", "issue_at(", "rollback()"] {
+            assert!(!src.contains(dormant), "dormant block work: {dormant}");
         }
     }
 }

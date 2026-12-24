@@ -3808,6 +3808,15 @@ the same ending rule (`fn64-cpu-runtime-codegen/src/turns.rs`). A rejected load
 after a store can still leave the incoming interlock in the native stall
 total on block. Dynamic charges only the completed prefix in this case.
 
+Native dense, sparse and fixed-turn runners use the same instruction
+emitter. The generator selects the turn macros from `TimingRevision::PLAY`
+and stamps that revision into the driver. The session rejects an image
+for another clock before installing its entry. Block runners charge the
+fetched prefix directly on normal and fault exits. Only issue runners
+track fetch undo and the preceding instruction. The issue build carries
+the predecessor over transfers. Synthetic clock fixtures compile separate
+block, carry and clear runners and select one at the test boundary.
+
 The experimental issue clock (#1096) fetches only after admission and
 budget checks. Each word uses its translated physical tag. A boundary
 lookahead, a refused entry or a misaligned jump target never fetches.

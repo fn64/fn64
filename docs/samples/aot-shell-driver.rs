@@ -105,6 +105,7 @@ const _: () = assert!(matches!(fn64_shell_play::ENGINE_REVISION, b"0123abcd"), "
 fn program() -> fn64_shell_play::GeneratedProgram {
     stage_overlays();
     fn64_shell_play::GeneratedProgram {
+        timing_revision: fn64_shell_play::TimingRevision::Block,
         rom_digest: [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
         code: code_bank_0(),
         runner: run_rom_bank_0,

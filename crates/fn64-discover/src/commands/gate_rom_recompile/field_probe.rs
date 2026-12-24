@@ -524,6 +524,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
         );
         ("stage_overlays();".to_owned(), report.to_owned())
     };
+    let clock = fn64_runtime::TimingRevision::PLAY;
     match args.host {
         Host::Probe => writeln!(
             source,
@@ -532,6 +533,7 @@ fn main() {{
     {stage}
     fn64_k10_probe::run_generated(fn64_k10_probe::GeneratedProbe {{
         program: fn64_k10_probe::GeneratedProgram {{
+            timing_revision: fn64_k10_probe::TimingRevision::{clock:?},
             rom_digest: {rom_digest:?},
             code: code_bank_0(),
             runner: measured,
@@ -558,6 +560,7 @@ const _: () = assert!(matches!(fn64_shell_play::ENGINE_REVISION, b"{revision}"),
 fn program() -> fn64_shell_play::GeneratedProgram {{
     {stage}
     fn64_shell_play::GeneratedProgram {{
+        timing_revision: fn64_shell_play::TimingRevision::{clock:?},
         rom_digest: {rom_digest:?},
         code: code_bank_0(),
         runner: run_rom_bank_0,

@@ -8,7 +8,7 @@
 //! that is not on the list in [`native_form`].
 
 use crate::emit::{
-    DenseBankShardInput, DenseEmitError, FixedTurn, LinkCallLowering, branch_target,
+    DenseBankShardInput, DenseEmitError, FixedTurn, LinkCallLowering, TurnClock, branch_target,
     emit_dense_bank_shard_runner_function_with_turns,
 };
 use fn64_cpu_runtime::execution::UnbackedFetchRegion;
@@ -219,6 +219,16 @@ impl TurnBlock<'_> {
         &self,
         bank: &TurnBank<'_>,
         target_words: usize,
+        name: impl FnMut(usize) -> String,
+    ) -> Result<Vec<TurnShard>, DenseEmitError> {
+        self.emit_for_clock(TurnClock::PLAY, bank, target_words, name)
+    }
+
+    pub fn emit_for_clock(
+        &self,
+        clock: TurnClock,
+        bank: &TurnBank<'_>,
+        target_words: usize,
         mut name: impl FnMut(usize) -> String,
     ) -> Result<Vec<TurnShard>, DenseEmitError> {
         let layout = self.layout();
@@ -238,6 +248,7 @@ impl TurnBlock<'_> {
                     verify_live_words: true,
                 },
                 &layout.turns_within(&words),
+                clock,
                 bank.calls,
             )?;
             shards.push(TurnShard { words, source });

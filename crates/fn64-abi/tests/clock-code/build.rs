@@ -1,7 +1,7 @@
-use fn64_cpu_runtime::BankId;
+use fn64_cpu_runtime::{cpi::TransferPolicy, BankId};
 use fn64_cpu_runtime_codegen::{
-    emit_dense_bank_shard_runner_function, emit_sparse_bank_runner_function, BankBlockInput,
-    DenseBankShardInput, LinkCallLowering, SparseBankInput, TurnBank, TurnBlock,
+    emit::TurnClock, BankBlockInput, DenseBankShardInput, LinkCallLowering, SparseBankInput,
+    TurnBank, TurnBlock,
 };
 use std::{env, fmt::Write, fs, path::PathBuf};
 
@@ -29,6 +29,23 @@ fn slip() -> Vec<u32> {
     words
 }
 
+// Only the synthetic oracle dispatches between clocks at run time. Each arm
+// contains a real runner with a single clock baked into its turn macros.
+fn variants(out: &mut String, name: &str, emit: impl Fn(TurnClock) -> String) {
+    writeln!(out, "pub fn {name}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{").unwrap();
+    out.push_str("use fn64_cpu_runtime::cpi::{transfer_policy, TransferPolicy::*};\nmatch transfer_policy() {\n");
+    for policy in [
+        None,
+        Some(TransferPolicy::Carry),
+        Some(TransferPolicy::Clear),
+    ] {
+        writeln!(out, "{policy:?} => {{").unwrap();
+        out.push_str(&emit(TurnClock::fixture(policy)));
+        writeln!(out, "{name}(entry, budget, ctx, mem) }}").unwrap();
+    }
+    out.push_str("}\n}\n");
+}
+
 fn resident(out: &mut String, name: &str, words: &[u32]) {
     resident_at(out, name, words, START);
 }
@@ -42,22 +59,25 @@ fn resident_at(out: &mut String, name: &str, words: &[u32], start: u32) {
     .unwrap();
     let end = start + words.len() as u32 * 4;
     let calls = LinkCallLowering::RuntimeResolved;
-    *out += &emit_dense_bank_shard_runner_function(
-        &DenseBankShardInput {
-            name,
-            bank: BANK,
-            image_vram_start: start,
-            image_vram_end: end,
-            artifact_vram_start: start,
-            artifact_vram_end: end,
-            shard_vram_start: start,
-            words,
-            delay_lookahead: None,
-            verify_live_words: true,
-        },
-        calls,
-    )
-    .unwrap();
+    variants(out, name, |clock| {
+        clock
+            .dense(
+                &DenseBankShardInput {
+                    name,
+                    bank: BANK,
+                    image_vram_start: start,
+                    image_vram_end: end,
+                    artifact_vram_start: start,
+                    artifact_vram_end: end,
+                    shard_vram_start: start,
+                    words,
+                    delay_lookahead: None,
+                    verify_live_words: true,
+                },
+                calls,
+            )
+            .unwrap()
+    });
 }
 
 fn emit(out: &mut String, name: &str, words: &[u32]) {
@@ -79,9 +99,14 @@ fn emit_at(out: &mut String, name: &str, words: &[u32], start: u32) {
         extent: start..end,
         calls,
     };
-    let shards = block.emit(&bank, 128, |_| format!("{name}_fixed")).unwrap();
-    assert_eq!(shards.len(), 1);
-    *out += &shards[0].source;
+    let fixed = format!("{name}_fixed");
+    variants(out, &fixed, |clock| {
+        let mut shards = block
+            .emit_for_clock(clock, &bank, 128, |_| fixed.clone())
+            .unwrap();
+        assert_eq!(shards.len(), 1);
+        shards.remove(0).source
+    });
 }
 
 fn sparse(out: &mut String, name: &str, words: &[u32]) {
@@ -89,14 +114,16 @@ fn sparse(out: &mut String, name: &str, words: &[u32]) {
 }
 
 fn sparse_at(out: &mut String, name: &str, words: &[u32], start: u32) {
-    *out += &emit_sparse_bank_runner_function(
-        &SparseBankInput {
-            name,
-            bank: BANK,
-            blocks: &[BankBlockInput { vram: start, words }],
-        },
-        LinkCallLowering::RuntimeResolved,
-    );
+    variants(out, name, |clock| {
+        clock.sparse(
+            &SparseBankInput {
+                name,
+                bank: BANK,
+                blocks: &[BankBlockInput { vram: start, words }],
+            },
+            LinkCallLowering::RuntimeResolved,
+        )
+    });
 }
 
 fn main() {

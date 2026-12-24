@@ -19,6 +19,7 @@ const IPL3_COPY_LEN: u32 = 0x10_0000;
 
 /// A resident image bound to its normalized ROM by the field driver.
 pub struct GeneratedProgram {
+    pub timing_revision: fn64_runtime::TimingRevision,
     pub rom_digest: [u8; 32],
     pub code: CodeBank,
     pub runner: fn64_cpu_runtime::GeneratedBankFn,
@@ -133,11 +134,17 @@ impl InstalledRom {
                 eprintln!("[{tag}] {line}");
             }
         };
-        if generated
-            .as_ref()
-            .is_some_and(|image| image.rom_digest != sha256)
-        {
-            return Err(SessionError::GeneratedProgramMismatch);
+        if let Some(image) = &generated {
+            if image.rom_digest != sha256 {
+                return Err(SessionError::GeneratedProgramMismatch);
+            }
+            let engine = fn64_runtime::TimingRevision::PLAY;
+            if image.timing_revision != engine {
+                return Err(SessionError::GeneratedClockMismatch {
+                    artifact: image.timing_revision,
+                    engine,
+                });
+            }
         }
         let sp = fn64_abi::install_ipl3_sp_exit(&rom);
         if diag_ipl3_stage2 {
@@ -352,6 +359,39 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_image_for_another_clock_is_refused_before_dispatch() {
+        use fn64_runtime::TimingRevision;
+        crate::on_session_thread(|| {
+            let prepared = synthetic_kernel();
+            let timing_revision = match TimingRevision::PLAY {
+                TimingRevision::Block => TimingRevision::Issue,
+                TimingRevision::Issue => TimingRevision::Block,
+            };
+            let generated = GeneratedProgram {
+                timing_revision,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let error = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(generated),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(error, SessionError::GeneratedClockMismatch { .. }));
+            assert!(error.to_string().contains("clock"), "{error}");
+        });
+    }
+
+    #[test]
     fn a_generated_image_for_another_rom_is_refused() {
         crate::on_session_thread(|| {
             let code =
@@ -360,6 +400,7 @@ mod tests {
                 .install()
                 .start(StartOptions {
                     generated: Some(GeneratedProgram {
+                        timing_revision: fn64_runtime::TimingRevision::PLAY,
                         rom_digest: [0; 32],
                         code,
                         runner: withheld_entry_runner,

@@ -10,6 +10,7 @@ mod panic_counters;
 #[cfg(feature = "turn-check")]
 pub mod turn_check;
 pub use boot::GeneratedProgram;
+pub use fn64_runtime::TimingRevision;
 
 use fn64_boot_harness::field_replay::{
     delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript, HeadlessPolicy, ReplayClock,

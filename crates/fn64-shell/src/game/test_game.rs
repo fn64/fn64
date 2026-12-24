@@ -93,6 +93,7 @@ fn native_build() -> GeneratedProgram {
     let first = &rom[ROM_START as usize..][..4];
     let word = u32::from_be_bytes(first.try_into().unwrap());
     GeneratedProgram {
+        timing_revision: fn64_runtime::TimingRevision::PLAY,
         rom_digest: sha2::Sha256::digest(&rom).into(),
         code: CodeBank::new(BankId::new(1), GuestPc::new(ENTRY), vec![word]).unwrap(),
         runner: |entry, _, ctx, _| {

@@ -118,6 +118,7 @@ impl Build {
 fn synthetic_program() -> fn64_session::GeneratedProgram {
     use fn64_cpu_runtime::{BankId, CodeBank, GuestPc, ProgramArtifactIdentity};
     fn64_session::GeneratedProgram {
+        timing_revision: fn64_runtime::TimingRevision::PLAY,
         rom_digest: [0; 32],
         code: CodeBank::new(BankId::new(1), GuestPc::new(0x8000_0400), vec![0]).unwrap(),
         runner: |_, _, _, _| unreachable!("nothing executes in this fixture"),
