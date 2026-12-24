@@ -15,11 +15,13 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import field_scripts
 import save_manifest
 from script_from_flight import Refused, convert, need, prefix_length, read
 
 KEY = re.compile(r"[0-9a-f]{12}")
 MAP = ".n64-pad.map"
+CLOSE = "Close the game window when you are done."
 TOOLS = ("record_play.py", "script_from_flight.py", "script_from_run.py", "field_scripts.py",
          "stage_d.py", "save_manifest.py")
 
@@ -53,7 +55,7 @@ def instructions(entry, choice):
     need(isinstance(lines, list) and 1 <= len(lines) <= 2
          and all(isinstance(line, str) and line.isprintable() and line.strip() for line in lines),
          "expected one or two lines of instructions")
-    return choice["pak"] == "controller", lines
+    return choice["pak"] == "controller", [line for line in lines if line != CLOSE] + [CLOSE]
 
 
 def check_tools(root):
@@ -89,6 +91,7 @@ def install(root, old, binary):
 
 def stage(root, old, binary, keys, plan=None):
     need(1 <= len(keys) <= 10 and len(set(keys)) == len(keys), "select one to ten different games")
+    need(binary is not None or plan is not None, "--add requires --plan")
     need(not root.is_symlink(), "the private folder changed")
     config = tomllib.loads((old/".profile/config/fn64.toml").read_text()) if plan is None else {}
     games = {}
@@ -102,8 +105,7 @@ def stage(root, old, binary, keys, plan=None):
             settings = config.get("game", {}).get(entry["rom"], {}).get("settings", {})
             pak = settings.get("controller-pak")
             need(pak is None or type(pak) is bool, "unknown controller pak choice")
-            lines = ["Get through the menus and play for about 10 seconds.",
-                     "Close the game window when you are done."]
+            lines = ["Get through the menus and play for about 10 seconds.", CLOSE]
         else:
             need(isinstance(plan, dict) and key in plan, "missing game in the plan")
             pak, lines = instructions(entry, plan[key])
@@ -121,6 +123,10 @@ set -eu
 umask 077
 printf '%s\\n' {key} {shlex.join(lines)}
 cd "${{0:A:h}}"
+if [[ ! -r ./bin/record_play.py ]]; then
+    echo '{key}  0 fields  cut short. The launcher is missing.'
+    exit 1
+fi
 exec {shlex.quote(sys.executable)} -B -E -s ./bin/record_play.py --play {key} --batch {sha(manifest)}
 """)
         command.chmod(0o700)
@@ -158,22 +164,27 @@ def play(root, old, key, batch):
         with (root/"logs"/(session.name+".log")).open("xb") as log:
             result = subprocess.run(args, cwd=session, env=environment(session, mapping),
                                     stdout=log, stderr=subprocess.STDOUT)
+        if result.returncode == 78 and not raw.exists():
+            raise Refused("connect only one controller and try again")
         need(raw.is_file(), "could not start with the pinned profile, settings or storage")
         with raw.open("rb") as stream:
             data = read(stream)
         fields = data.fields
-        need(result.returncode == 0 or data.limited, "the game stopped unexpectedly")
+        needs_check = result.returncode != 0
         need(data.header["rom_sha256"] == entry["rom"] and
              data.header["timing_stamp"]["raw_file_key"] == entry["raw"][:12], "game identity changed")
         if entry["pak"] is not None:
             need((data.header["power_on"]["accessory"] == "blank") == entry["pak"], "wrong pak")
         convert(data, session/"scripts")
         with (session/"session.json").open("x") as receipt:
-            json.dump(dict(status="pending_replay", shell_sha256=pins["fn64"],
+            json.dump(dict(status="needs_check" if needs_check else "pending_replay", shell_sha256=pins["fn64"],
                            recording_sha256=sha(raw.read_bytes())), receipt)
+        if needs_check:
+            print(f"{key}  {fields} fields  saved, needs a check. The game exited with an error.")
+            return 1
         print(f"{key}  {fields} fields  saved. Recording complete. Replay pending.")
         return 0
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as err:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, KeyboardInterrupt) as err:
         if raw and not fields:
             try:
                 with raw.open("rb") as stream:
@@ -181,6 +192,8 @@ def play(root, old, key, batch):
             except OSError:
                 pass
         why = str(err) if isinstance(err, Refused) else "check the lab files and free space"
+        if isinstance(err, KeyboardInterrupt):
+            why = "recording interrupted"
         print(f"{key}  {fields} fields  cut short. Not usable. {why}.")
         return 1
 
@@ -200,7 +213,10 @@ def main():
     if args.play:
         need(KEY.fullmatch(args.play) and not args.keys, "choose one game code")
         return play(Path(__file__).resolve().parents[1], old, args.play, args.batch)
-    plan = json.loads(args.plan.read_bytes()) if args.plan else None
+    try:
+        plan = json.loads(args.plan.read_bytes(), object_pairs_hook=field_scripts.unique) if args.plan else None
+    except field_scripts.TableError:
+        raise Refused("The plan repeats a key. Use each key once.") from None
     stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys, plan)
     return 0
 
@@ -208,5 +224,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit("Interrupted. Check the last recording before trying again.")
     except (OSError, ValueError, TypeError, KeyError) as err:
         sys.exit(str(err) if isinstance(err, Refused) else "Check the batch, lab binary and new folder.")

@@ -653,9 +653,9 @@
             "-p",
             "fn64-shell",
             "--features",
-            "field-costs",
+            "field-costs,fn64-shell/play-recording",
             "-E",
-            "test(field_costs) | test(dma_read_copies_rdram_into_dmem) | test(perf_preserves_synthetic_field_trace) | test(perf_paced_audio_accounts_for_both_exits) | test(cached_vi_scanout_reuses_the_filtered_field)"
+            "test(game::recording::tests) | test(field_costs) | test(dma_read_copies_rdram_into_dmem) | test(perf_preserves_synthetic_field_trace) | test(perf_paced_audio_accounts_for_both_exits) | test(cached_vi_scanout_reuses_the_filtered_field)"
           ]
         },
         {

@@ -123,7 +123,7 @@ exit 1
         self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
         command = self.lab/f"{key}.command"
         self.assertIn("Try a match.", command.read_text())
-        self.assertNotIn("Close the game window", command.read_text())
+        self.assertIn("Close the game window when you are done.", command.read_text())
         pin = (self.lab/"bin"/f"{key}.json").read_bytes()
         self.assertIs(json.loads(pin)["pak"], True)
         with self.assertRaises(FileExistsError):
@@ -180,6 +180,45 @@ exit 1
         self.assertEqual(result.returncode, 0, result.stderr)
         result = subprocess.run([str(self.lab/f"{key}.command")], capture_output=True, text=True, env=env)
         self.assertEqual(result.stdout.splitlines()[:2], [key, line])
-        self.assertEqual(len(result.stdout.splitlines()), 3)
+        self.assertEqual(result.stdout.splitlines()[2], "Close the game window when you are done.")
         self.assertIn("cut short", result.stdout)
         self.assertEqual((self.lab/f"{self.key}.command").read_bytes(), original)
+
+    def test_app_exit_after_footer_needs_check(self):
+        def late_error(args, **kwargs):
+            self.game(args, **kwargs)
+            return subprocess.CompletedProcess(args, 1)
+        self.assertIn("saved, needs a check", self.launch(late_error))
+        session = self.sessions[-1].parent
+        self.assertEqual(json.loads((session/"session.json").read_text())["status"], "needs_check")
+        self.assertTrue((session/"scripts/table.json").exists())
+
+    def test_interrupt_and_too_many_pads_are_plain(self):
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+        def two_pads(args, **kwargs):
+            return subprocess.CompletedProcess(args, 78)
+        self.assertIn("interrupted", self.launch(interrupt))
+        self.assertIn("one controller", self.launch(two_pads))
+
+    @unittest.skipUnless(Path("/bin/zsh").exists(), "the Mac launcher uses zsh")
+    def test_missing_launcher_helper(self):
+        (self.lab/"bin/record_play.py").unlink()
+        result = subprocess.run([str(self.lab/f"{self.key}.command")], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("missing", result.stdout)
+
+    def test_add_needs_plan_and_rejects_repeated_plan_keys(self):
+        key, _, plan = self.extra()
+        tool = self.lab/"bin/record_play.py"
+        source = self.lab.parent/"duplicate.json"
+        pair = json.dumps(plan)[1:-1]
+        source.write_text("{" + pair + "," + pair + "}")
+        for args in ([], ["--plan", str(source)]):
+            result = subprocess.run([sys.executable, "-B", str(tool), "--add", *args, key],
+                                    env=dict(HOME=str(self.old.parent), PATH=os.environ["PATH"]),
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse((self.lab/f"{key}.command").exists())

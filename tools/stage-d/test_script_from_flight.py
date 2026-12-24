@@ -1,6 +1,8 @@
 import copy
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +88,23 @@ class TestFlight(unittest.TestCase):
                        power_on=HEADER["power_on"], field_script=flight.binding(data, table),
                        trace=dict(frame=data.frame, polls=data.polls))
             flight.compare(data, table, run)
+            raw = Path(tmp)/"play.jsonl"
+            raw.write_text("".join(json.dumps(row)+"\n" for row in TRACE))
+            for fault in ("build", "state", None):
+                replay = Path(tmp)/str(fault)
+                replay.mkdir()
+                (replay/"run.json").write_text(json.dumps(run))
+                revision = "d"*40 if fault == "build" else HEADER["engine_revision"]
+                (replay/"play-probe.json").write_text(json.dumps(dict(engine_revision=revision, probe_sha256="b"*64)))
+                checks = copy.deepcopy(data.checks)
+                if fault == "state":
+                    checks[1]["state"]["rdram_sha256"] = "d"*64
+                (replay/"field-checks.jsonl").write_text("".join(json.dumps(row)+"\n" for row in checks))
+                result = subprocess.run([sys.executable, "-B", flight.__file__, str(raw), "--out", str(out),
+                                         "--compare", str(replay)], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, fault is None, result.stderr)
+                receipt = json.loads((replay/"play-comparison.json").read_text())
+                self.assertEqual(receipt["status"], "unmatched" if fault else "matched")
             for k, bad in [("frame","0"*16), ("polls",100)]:
                 changed = copy.deepcopy(run)
                 changed["trace"][k][2] = bad

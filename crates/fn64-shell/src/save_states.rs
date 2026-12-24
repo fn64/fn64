@@ -66,6 +66,8 @@ pub struct BoardUndoBanner {
 /// as long as that is so, unlike a [`Notice`]. The worst comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Warning {
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    RecordingStopped,
     /// The pak file refuses the game's changes.
     PakNotSaving,
     /// As above, and the player asked to quit and reads where a copy is.

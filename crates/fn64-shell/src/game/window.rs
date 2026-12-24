@@ -53,6 +53,8 @@ pub(super) struct WindowApp {
     title_settings: Option<crate::title::TitleSettingsState>,
     debug_ui_enabled: bool,
     debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    recording: std::sync::Weak<()>,
     gamepads: Gamepads,
     overlay: Overlay,
     window: Option<Arc<Window>>,
@@ -137,6 +139,8 @@ impl WindowApp {
         ready: ReadyInfo,
         settings: bool,
         room: Option<fn64_net::room::RoomLinkClient>,
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        checked_pads: Option<Gamepads>,
     ) -> Self {
         let sent_video = video_key(&ready.video);
         let display_pacer =
@@ -171,6 +175,11 @@ impl WindowApp {
             title_settings: ready.title_settings,
             debug_ui_enabled: ready.debug_ui_enabled,
             debug_telemetry: ready.debug_telemetry,
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            recording: ready.recording,
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            gamepads: checked_pads.unwrap_or_else(Gamepads::new),
+            #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
             gamepads: Gamepads::new(),
             overlay,
             window: None,
@@ -1335,6 +1344,10 @@ impl WindowApp {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, pressed: bool) {
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        if self.recording.strong_count() != 0 && super::recording::blocked_key(code) {
+            return;
+        }
         // While the settings panel is OPEN, F1/F2/F3 select its tabs.
         if self.overlay.open && pressed {
             let tab = match code {
@@ -1518,6 +1531,10 @@ impl WindowApp {
             let was_open = self.overlay.open;
             let mut nav_changed = false;
             for ev in self.gamepads.poll_ui_nav(Instant::now(), self.overlay.open) {
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                if self.recording.strong_count() != 0 && matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay) {
+                    continue;
+                }
                 if self.overlay.handle_gamepad_nav(ev) {
                     nav_changed = true;
                 }

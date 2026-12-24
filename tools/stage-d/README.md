@@ -577,8 +577,10 @@ Pass one to ten distinct 12-hex keys per command. The private JSON plan maps
 each key to `rom_sha256` (full normalized digest), `pak` (`controller` or
 `rumble`) and `lines` (one or two printable instruction strings). Use the
 plan for the entire trial and batch to pin the starting accessory even when
-the saved preference differs. Omitting the plan uses generic text and
-the existing Controller Pak preference or auto.
+the saved preference differs. Only initial staging allows an omitted plan.
+That uses generic text and the existing Controller Pak preference or auto.
+`--add` requires a plan. Duplicate keys are refused. The last instruction
+always asks the player to close the game window.
 
 Staging creates `~/fn64-lab/1067` or accepts that folder with only `roms/`
 already in it. It copies the lab binary, tools and pad mapping. The launcher
@@ -599,11 +601,16 @@ For a direct lab run give the shell only `--rom FILE --profile-dir NEW_DIR
 
 Close the window after entering play. The launcher prints the code, field
 count and result. A saved session has a private `play.jsonl`, a local v2
-table and a `session.json` receipt marked `pending_replay`. Keep process logs
+table and a `session.json` receipt marked `pending_replay`. A complete recording
+followed by an app error is saved with status `needs_check`. Check it before
+asking for another playthrough. Keep process logs
 under `logs/` private too. They may include paths. A second launch creates
-a separate session. Opening settings, changing video or paks, adding another
-controller, a restart, saving/loading a state or undoing/redoing a load ends
-the recording early. Unplugging the only controller leaves port one present
+a separate session. Disconnect additional controllers before launching.
+During recording, the shell ignores F1, F3, F4, F5, F6, F9 and the Start+Select
+drawer shortcut. Esc, Cmd-Q and closing the window still quit. Opening
+settings, changing video or paks, adding another controller, restarting,
+saving/loading a state or undoing/redoing a load ends the recording early.
+A warning stays on screen if the game continues. Unplugging the only controller leaves port one present
 with neutral input unless the keyboard supplies input. Recording stops at
 54,000 fields and posts a notice. The game can continue.
 

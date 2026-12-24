@@ -7,6 +7,8 @@ use std::time::Instant;
 
 /// Boot results the window needs before it can open.
 pub(super) struct ReadyInfo {
+    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+    pub recording: std::sync::Weak<()>,
     pub title: String,
     /// The booted cartridge's save device, for the Couch Drawer.
     pub save_chip: String,

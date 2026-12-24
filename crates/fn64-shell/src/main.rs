@@ -4480,6 +4480,8 @@ mod game {
         fn ready_info(&mut self, knobs: &crate::cli::Knobs) -> ReadyInfo {
             let profile_paths = knobs.profile_paths();
             ReadyInfo {
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                recording: self.recording.as_ref().map(|r| Arc::downgrade(&r.live)).unwrap_or_default(),
                 title: self.identity.display_title().to_owned(),
                 save_chip: format!("{:?}", self.save_chip),
                 save_states: self.save_state_board.clone(),
@@ -5089,6 +5091,17 @@ mod game {
                 .expect("event-loop proxy poisoned")
                 .send_event(event);
         });
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        let checked_pads = effective_knobs.debug.record_flight.as_ref().map(|_| {
+            let mut pads = crate::gamepad::Gamepads::new();
+            pads.poll();
+            if !recording::single_player(pads.connected_port_mask()) {
+                eprintln!("Connect only one controller and try again.");
+                // Recognized by record_play.py even when the log is redirected.
+                std::process::exit(78);
+            }
+            pads
+        });
         let emu_knobs = effective_knobs.clone();
         let session =
             EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
@@ -5118,7 +5131,14 @@ mod game {
                     })
                     .ok()
             });
-        let mut app = WindowApp::new(session, ready, effective_knobs.settings, room);
+        let mut app = WindowApp::new(
+            session,
+            ready,
+            effective_knobs.settings,
+            room,
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            checked_pads,
+        );
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
             !cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none()

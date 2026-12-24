@@ -1,9 +1,10 @@
 //! The private desktop lab. See tools/stage-d/README.md, "Recording play".
 use super::{EmuCommand, Shell};
-use crate::cli::Knobs;
+use crate::{cli::Knobs, save_states::Warning};
 use fn64_boot_harness::field_replay::{fnv1a_64, HeadlessPolicy, TimingStamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{
     cell::RefCell,
     fs::{DirBuilder, File, OpenOptions},
@@ -14,6 +15,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use winit::keyboard::KeyCode;
 
 type Pad = (u16, i8, i8);
 
@@ -179,7 +181,20 @@ impl Writer {
     }
 }
 
+pub(super) fn blocked_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::F1 | KeyCode::F3 | KeyCode::F4 | KeyCode::F5 | KeyCode::F6 | KeyCode::F9
+    )
+}
+
+pub(super) fn single_player(mask: u8) -> bool {
+    mask == 1
+}
+
 pub(super) struct Recording {
+    // The window holds a Weak until teardown. Shortcuts return when capture ends.
+    pub(super) live: Arc<()>,
     _source: fn64_abi::ControllerReadOverride,
     input: Rc<RefCell<Input>>,
     writer: Writer,
@@ -239,6 +254,7 @@ impl Recording {
                 }
             });
         Ok(Self {
+            live: Arc::new(()),
             _source: source,
             input,
             writer: Writer::new(file)?,
@@ -312,18 +328,22 @@ impl Shell {
             let result = recording.finish(end);
             if let Err(err) = result {
                 eprintln!("Could not finish recording ({})", err.kind());
-                self.save_state_board
-                    .post("Recording cut short. Check free space.".into(), true);
+                self.save_state_board.warn(
+                    Warning::RecordingStopped,
+                    "Recording cut short. Check free space.",
+                );
             } else if end == End::Limit {
                 self.save_state_board.post(
                     "Recording saved. Limit of 54,000 fields reached.".into(),
                     false,
                 );
             } else if end != End::Complete {
-                self.save_state_board.post(
-                    "Recording cut short. Close the window and start again.".into(),
-                    true,
-                );
+                let text = if end == End::SecondController {
+                    "Recording stopped. Disconnect the second controller and start again."
+                } else {
+                    "Recording cut short. Close the window and start again."
+                };
+                self.save_state_board.warn(Warning::RecordingStopped, text);
             }
         }
     }
@@ -338,7 +358,7 @@ impl Shell {
         if self.recording.is_none() {
             return;
         }
-        if self.port_mask.load_mask() != 1 {
+        if !single_player(self.port_mask.load_mask()) {
             self.end_play(End::SecondController);
         } else if fn64_abi::AccessorySwap::unfinished(fn64_runtime::ControllerPort::PORT_1)
             .is_some()
@@ -383,7 +403,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn drive(synthetic: bool) {
+fn drive(synthetic: bool, end: End) {
     use super::*;
     SYNTHETIC.set(synthetic);
     let dir = std::env::current_dir().unwrap();
@@ -395,7 +415,20 @@ fn drive(synthetic: bool) {
         ..Default::default()
     };
     knobs.debug.record_flight = Some(dir.join("play.jsonl"));
+    knobs.debug.record_controller_pak = synthetic.then_some(true);
     let mut knobs = isolated(knobs).unwrap();
+    // Plant files after isolation to catch a boot path that opens profile saves.
+    let saves = synthetic.then(|| {
+        let digest = format!("{:x}", Sha256::digest(std::fs::read("rom.z64").unwrap()));
+        let profile = knobs.profile_paths();
+        profile.create_saves_dir().unwrap();
+        let paths =
+            ["sav", "p1.mpk"].map(|ext| profile.saves_dir().join(format!("{digest}.{ext}")));
+        for path in &paths {
+            std::fs::write(path, [0x5a; 32 << 10]).unwrap();
+        }
+        paths
+    });
     knobs.audio.enabled = false;
     let (mut shell, mut abi) = Shell::boot(
         &knobs,
@@ -404,6 +437,11 @@ fn drive(synthetic: bool) {
         ControllerPortMask::default(),
         RumbleLatch::default(),
     );
+    if synthetic {
+        let (cart, pak) = fn64_abi::save_state::live_saves();
+        assert_eq!(cart.unwrap(), vec![0xff; 32 << 10]);
+        assert_eq!(pak.unwrap(), fn64_runtime::ControllerPak::new().raw_image());
+    }
     let mut slots = crate::gamepad::PortSlots::default();
     slots.assign(0);
     while let Some(r) = &shell.recording {
@@ -427,25 +465,86 @@ fn drive(synthetic: bool) {
             let _ = shell.prepare_frame();
         }
     }
+    if end == End::Error {
+        shell.exit_code = Some(1);
+    } else if end == End::SecondController {
+        shell.port_mask.store_mask(3);
+        shell.begin_play_pump();
+        assert!(shell.recording.is_none());
+        assert!(shell
+            .save_state_board
+            .has_warning(Warning::RecordingStopped));
+    }
     prepare_clean_exit(&mut shell, "synthetic", &mut abi);
+    if let Some(paths) = saves {
+        for path in paths {
+            assert_eq!(std::fs::read(path).unwrap(), vec![0x5a; 32 << 10]);
+        }
+    }
 }
 
 #[test]
 #[ignore = "driven by Stage D synthetic::desktop_pump_matches_the_script_probe"]
 fn synthetic_desktop() {
-    drive(true);
+    drive(true, End::Complete);
+}
+
+#[test]
+#[ignore = "driven by Stage D synthetic::desktop_pump_matches_the_script_probe"]
+fn synthetic_second_pad() {
+    drive(true, End::SecondController);
+}
+
+#[test]
+#[ignore = "driven by Stage D synthetic::desktop_pump_matches_the_script_probe"]
+fn synthetic_failed_exit() {
+    drive(true, End::Error);
 }
 
 #[test]
 #[ignore = "private lab directory with rom.z64 and desktop-rows.json"]
 fn desktop_trial() {
-    drive(false);
+    drive(false, End::Complete);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn keep_recordings_and_mark_failed_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("play.jsonl");
+        let digest = "a".repeat(64);
+        let start = || {
+            Recording::start(
+                &path,
+                &digest,
+                &digest,
+                fn64_runtime::SaveType::SramBanked,
+                false,
+            )
+        };
+        start().unwrap().finish(End::Error).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let footer: serde_json::Value =
+            serde_json::from_str(original.lines().last().unwrap()).unwrap();
+        assert_eq!(footer["end"], "error");
+        assert_eq!(start().err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn only_player_one_and_safe_shortcuts() {
+        assert!(single_player(1));
+        for mask in [3, 5, 9, 15] {
+            assert!(!single_player(mask));
+        }
+        use KeyCode::*;
+        assert!([F1, F3, F4, F5, F6, F9].into_iter().all(blocked_key));
+        assert!(![Escape, KeyQ, F2, Enter].into_iter().any(blocked_key));
+    }
 
     #[test]
     fn reject_existing_profile_and_changed_settings_before_boot() {

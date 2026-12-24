@@ -896,12 +896,24 @@ fn desktop_pump_matches_the_script_probe() {
     // The test shell unplugs at 3 and reconnects at 10. No stale input may leak through.
     connected[3..10].fill((0x1000, 9, -8));
     std::fs::write(lab.at("desktop-rows.json"), serde_json::to_vec(&connected).unwrap()).unwrap();
-    let child = Command::new(shell)
-        .args(["--ignored", "--exact", "--nocapture", "game::recording::synthetic_desktop"])
-        .current_dir(&lab.dir)
-        .env("RUST_MIN_STACK", (64 << 20).to_string())
-        .output().unwrap();
-    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let desktop = |lab: &Lab, test: &str| {
+        let child = Command::new(&shell)
+            .args(["--ignored", "--exact", "--nocapture", &format!("game::recording::synthetic_{test}")])
+            .current_dir(&lab.dir)
+            .env("RUST_MIN_STACK", (64 << 20).to_string())
+            .output().unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        let log = std::fs::read_to_string(lab.at("play.jsonl")).unwrap();
+        serde_json::from_str::<Value>(log.lines().last().unwrap()).unwrap()
+    };
+    for (test, reason) in [("second_pad", "second_controller"), ("failed_exit", "error")] {
+        let stopped = Lab::with(test, lab.rom.clone());
+        std::fs::write(stopped.at("desktop-rows.json"), serde_json::to_vec(&connected[..4]).unwrap()).unwrap();
+        let footer = desktop(&stopped, test);
+        assert_eq!(footer["end"], reason);
+        assert_eq!(footer["fields"], 4);
+    }
+    assert_eq!(desktop(&lab, "desktop")["end"], "complete");
     let convert = |args: &[&str]| {
         let output = Command::new("python3")
             .arg("-B").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/script_from_flight.py"))
