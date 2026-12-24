@@ -335,3 +335,66 @@ fn hot_count_streams_are_invariant_under_independent_allowances_and_extra_ends()
         }
     }
 }
+
+#[test]
+fn cache_invalidates_a_separate_warm_line() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for revision in [Block, Issue] {
+        for (lane, runner) in [
+            (Lane::Dynamic, code::invalidate as GeneratedBankFn),
+            (Lane::Fixed, code::invalidate),
+            (Lane::Resident, code::invalidate),
+            (Lane::Resident, code::invalidate_sparse),
+        ] {
+            let mut m = Machine::new(lane, code::INVALIDATE, runner, code::invalidate_fixed);
+            super::super::execution::select_clock(revision);
+            m.warm(1);
+            let victim = 0x8000_4000;
+            warm_icache(&[GuestPc::new(victim)]);
+            assert_eq!(cpi::block_fetch_cost(victim, 0x4000, 1), 0);
+            assert_eq!(m.slice(1), (1, 0, 1));
+            let expected = if revision == Block && lane == Lane::Resident {
+                0
+            } else {
+                49
+            };
+            assert_eq!(
+                cpi::block_fetch_cost(victim, 0x4000, 1),
+                expected,
+                "{revision:?} {lane:?}"
+            );
+            assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 0);
+        }
+    }
+}
+
+#[test]
+fn cache_in_a_slot_only_invalidates_when_executed() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for revision in [Block, Issue] {
+        for (lane, runner) in [
+            (Lane::Dynamic, code::slots as GeneratedBankFn),
+            (Lane::Resident, code::slots),
+            (Lane::Resident, code::slots_sparse),
+        ] {
+            let mut m = Machine::new(lane, code::SLOTS, runner, runner);
+            super::super::execution::select_clock(revision);
+            m.warm(6);
+            let victim = 0x8000_4000;
+            warm_icache(&[GuestPc::new(victim)]);
+            m.slice(2);
+            let expected = if revision == Block && lane == Lane::Resident {
+                0
+            } else {
+                49
+            };
+            assert_eq!(
+                cpi::block_fetch_cost(victim, 0x4000, 1),
+                expected,
+                "{revision:?} {lane:?}"
+            );
+            m.slice(2);
+            assert_eq!(cpi::block_fetch_cost(victim, 0x4000, 1), 0);
+        }
+    }
+}

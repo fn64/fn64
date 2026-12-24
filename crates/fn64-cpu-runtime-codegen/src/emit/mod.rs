@@ -921,7 +921,7 @@ fn emit_dense_bank_runner_inner(
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
-            if !(domain.dynamic_turns && emit_cache_model(&mut out, instr))
+            if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
                 && !emit_bank_eret(&mut out, instr, bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
@@ -1193,7 +1193,8 @@ fn emit_sparse_bank_runner_inner(
             );
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
-            if !emit_bank_eret(&mut out, instr, bank.bank)
+            if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
+                && !emit_bank_eret(&mut out, instr, bank.bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank.bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank.bank, false)
                 && !emit_bank_exception(&mut out, instr, vram, vram, false, bank.bank, false)
@@ -1399,15 +1400,22 @@ fn emit_resolve_transfer(out: &mut String, bank: BankId, target: u32, indent: us
     );
 }
 
-/// `CACHE` as the dynamic lane models it. The other AOT runners skip it.
-fn emit_cache_model(out: &mut String, instr: Instruction) -> bool {
+/// Fixed turns already model CACHE under the block clock. Resident code
+/// joins them under the issue clock, including executed delay slots.
+fn emit_cache_model(out: &mut String, instr: Instruction, dynamic_turns: bool) -> bool {
     let Instruction::Cache { op, base, off } = instr else {
         return false;
     };
+    if !dynamic_turns {
+        out.push_str("            if fn64_cpu_runtime::cpi::issue_timing() {\n");
+    }
     let _ = writeln!(
         out,
         "            fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
     );
+    if !dynamic_turns {
+        out.push_str("            }\n");
+    }
     true
 }
 
@@ -1433,7 +1441,8 @@ fn emit_bank_control_transfer(
             } else {
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
                 emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
-                if !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
+                if !emit_cache_model(out, delay, domain.dynamic_turns)
+                    && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true)

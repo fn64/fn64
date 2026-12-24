@@ -1,7 +1,7 @@
 use fn64_cpu_runtime::BankId;
 use fn64_cpu_runtime_codegen::{
-    emit_dense_bank_shard_runner_function, DenseBankShardInput, LinkCallLowering, TurnBank,
-    TurnBlock,
+    emit_dense_bank_shard_runner_function, emit_sparse_bank_runner_function, BankBlockInput,
+    DenseBankShardInput, LinkCallLowering, SparseBankInput, TurnBank, TurnBlock,
 };
 use std::{env, fmt::Write, fs, path::PathBuf};
 
@@ -29,7 +29,7 @@ fn slip() -> Vec<u32> {
     words
 }
 
-fn emit(out: &mut String, name: &str, words: &[u32]) {
+fn resident(out: &mut String, name: &str, words: &[u32]) {
     writeln!(
         out,
         "pub const {}: &[u32] = &{words:?};",
@@ -54,6 +54,12 @@ fn emit(out: &mut String, name: &str, words: &[u32]) {
         calls,
     )
     .unwrap();
+}
+
+fn emit(out: &mut String, name: &str, words: &[u32]) {
+    resident(out, name, words);
+    let calls = LinkCallLowering::RuntimeResolved;
+    let end = START + words.len() as u32 * 4;
     let block = TurnBlock {
         start_va: START,
         words,
@@ -68,6 +74,20 @@ fn emit(out: &mut String, name: &str, words: &[u32]) {
     let shards = block.emit(&bank, 128, |_| format!("{name}_fixed")).unwrap();
     assert_eq!(shards.len(), 1);
     *out += &shards[0].source;
+}
+
+fn sparse(out: &mut String, name: &str, words: &[u32]) {
+    *out += &emit_sparse_bank_runner_function(
+        &SparseBankInput {
+            name,
+            bank: BANK,
+            blocks: &[BankBlockInput {
+                vram: START,
+                words,
+            }],
+        },
+        LinkCallLowering::RuntimeResolved,
+    );
 }
 
 fn main() {
@@ -86,6 +106,14 @@ fn main() {
     probes.extend((1..=24).map(|rt| 0x4000_4800 | rt << 16));
     probes.extend([0x1000_0001, 0]);
     emit(&mut out, "probes", &probes);
+    // Hit invalidate I at 0(sp), on a separate warm line.
+    let cache = [0xbfb0_0000, 0, 0x1000_0001, 0];
+    emit(&mut out, "invalidate", &cache);
+    sparse(&mut out, "invalidate_sparse", &cache);
+    // Taken beq and annulled bnel. Fixed turns leave CACHE slots dynamic.
+    let slots = [0x1000_0001, cache[0], 0x5400_0001, cache[0], 0x1000_0001, 0];
+    resident(&mut out, "slots", &slots);
+    sparse(&mut out, "slots_sparse", &slots);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
         out,
