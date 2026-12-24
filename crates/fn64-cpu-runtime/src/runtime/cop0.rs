@@ -121,11 +121,17 @@ impl RecompContext {
             9 => {
                 self.cop0_count = word;
                 self.cop0_count_write = Some(word);
+                if crate::cpi::issue_timing() {
+                    super::request_interrupt_window_boundary();
+                }
             }
             10 => self.cop0_entry_hi = value & ENTRY_HI_WRITABLE,
             11 => {
                 self.cop0_compare = word;
                 self.cop0_compare_write = Some(word);
+                if crate::cpi::issue_timing() {
+                    super::request_interrupt_window_boundary();
+                }
                 self.cop0_cause &= !CpuInterruptLine::TIMER.cause_bit();
             }
             12 => {

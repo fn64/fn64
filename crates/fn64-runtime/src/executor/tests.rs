@@ -438,6 +438,46 @@ fn cp0_count_runs_at_half_cpu_rate_and_compare_latches_ip7() {
 }
 
 #[test]
+fn clock_oracle_intermediate_deadlines_observe_the_old_cp0_clock() {
+    for write in [Cp0TimingWrite::Count(u32::MAX), Cp0TimingWrite::Compare(4)] {
+        let mut exec = Executor::new();
+        exec.write_cp0_compare(2);
+        exec.defer_cp0_write(write, 3, 6);
+        for at in [1, 3, 4, 8, 8] {
+            exec.advance_clock_to(at);
+            assert_eq!(exec.cp0_count(), (at / 2) as u32);
+            assert_eq!(exec.cp0_count_phase(), (at & 1) as u8);
+            assert_eq!(exec.cp0_compare(), 2);
+            assert_eq!(exec.cp0_timer_pending(), at >= 4);
+            assert_eq!(
+                exec.validate_control_evidence_invariants(),
+                Err(ExecutorControlInvariantError::UncommittedTimeTarget(
+                    crate::EmulatedInstant::new(9)
+                ))
+            );
+        }
+        exec.advance_clock_to(9);
+        assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+        let expected = match write {
+            Cp0TimingWrite::Count(_) => (u32::MAX, 0, 2, true, 15),
+            Cp0TimingWrite::Compare(_) => (4, 1, 4, false, 8 + (1u64 << 33)),
+        };
+        assert_eq!(
+            (
+                exec.cp0_count(),
+                exec.cp0_count_phase(),
+                exec.cp0_compare(),
+                exec.cp0_timer_pending(),
+                exec.cp0_compare_match_instant().get(),
+            ),
+            expected
+        );
+        exec.advance_clock_to(11);
+        assert_eq!(exec.cp0_count(), expected.0.wrapping_add(1));
+    }
+}
+
+#[test]
 fn boot_clock_restore_retains_captured_compare_latch() {
     let mut exec = Executor::new();
     exec.restore_cp0_clock(0x1234_5678, 0x9abc_def0, true);

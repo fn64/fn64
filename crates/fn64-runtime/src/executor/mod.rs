@@ -42,6 +42,13 @@ use crate::vi::ViState;
 /// writeup: `osSetEventMesg(7, mq, &retraceMsg)`).
 pub const OS_EVENT_VI: u32 = 7;
 
+/// The last instruction of a translated checkpoint can update one clock register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cp0TimingWrite {
+    Count(u32),
+    Compare(u32),
+}
+
 /// The executor: the ONE place in this crate that (a) issues `RunToken`s,
 /// (b) owns every `GameThread`'s state transitions, (c) owns every
 /// `MesgQueue`'s registration and is the only mutator of blocked lists via
@@ -451,6 +458,9 @@ pub struct Executor {
     /// orchestrator consumes it and walks every intervening device/timer
     /// deadline before any coroutine may resume.
     pending_time_target: Option<crate::EmulatedInstant>,
+    // Survives consumption of the target while the ABI walks earlier deadlines
+    // or waits for authoritative controller input.
+    pending_cp0_write: Option<(crate::EmulatedInstant, Cp0TimingWrite)>,
     /// Wrapping offset applied to the half-rate master clock for libultra
     /// `OSTime`. This is the only state `osSetTime` changes.
     os_time_bias: u64,
@@ -620,7 +630,10 @@ impl Executor {
     pub fn validate_control_evidence_invariants(
         &self,
     ) -> Result<(), ExecutorControlInvariantError> {
-        if let Some(target) = self.pending_time_target {
+        if let Some(target) = self
+            .pending_time_target
+            .or_else(|| self.pending_cp0_write.map(|(at, _)| at))
+        {
             return Err(ExecutorControlInvariantError::UncommittedTimeTarget(target));
         }
         if let Some(work) = self.host_kernel_work {
@@ -1180,6 +1193,18 @@ impl Executor {
     /// two-cycle Count interval.
     pub fn cp0_count_phase(&self) -> u8 {
         self.cp0_count_phase
+    }
+
+    fn checkpoint_target(&self, instructions: u32, stall_cycles: u32) -> crate::EmulatedInstant {
+        self.sim_time
+            .checked_add(Cycles::new(u64::from(instructions) + u64::from(stall_cycles)))
+            .expect("translated instruction checkpoint overflows virtual time")
+    }
+
+    /// Bind the terminating MTC0 to the same completion instant as its yield.
+    pub fn defer_cp0_write(&mut self, write: Cp0TimingWrite, instructions: u32, stall_cycles: u32) {
+        assert!(instructions > 0 && self.pending_cp0_write.is_none());
+        self.pending_cp0_write = Some((self.checkpoint_target(instructions, stall_cycles), write));
     }
 
     pub fn set_cp0_count(&mut self, count: u32) {
@@ -2093,6 +2118,18 @@ impl Executor {
             }
             self.cp0_count = self.cp0_count.wrapping_add(increments as u32);
         }
+        // Advance through the last cycle with the old registers. An IP7 match
+        // on that cycle survives a Count write and is cleared by a Compare write.
+        if let Some((at, write)) = self.pending_cp0_write {
+            assert!(now <= at, "clock advanced past a pending CP0 write");
+            if now == at {
+                self.pending_cp0_write = None;
+                match write {
+                    Cp0TimingWrite::Count(value) => self.set_cp0_count(value),
+                    Cp0TimingWrite::Compare(value) => self.write_cp0_compare(value),
+                }
+            }
+        }
         self.peripherals
             .advance_transfer_paks_to(Cycles::new(now.get()));
         self.sim_time = now;
@@ -2765,7 +2802,7 @@ impl Executor {
         on_switch: impl FnOnce(LogicalThreadSwitch),
     ) -> bool {
         assert!(
-            self.pending_time_target.is_none(),
+            self.pending_time_target.is_none() && self.pending_cp0_write.is_none(),
             "a translated time target must be committed before another coroutine resumes"
         );
         assert!(
@@ -2886,6 +2923,7 @@ impl Executor {
                 self.continuing = None;
                 self.pending_resume.clear();
                 self.pending_time_target = None;
+                self.pending_cp0_write = None;
                 self.host_kernel_work = None;
                 if self.running == Some(id) {
                     self.running = None;
@@ -2920,10 +2958,10 @@ impl Executor {
                     instructions > 0 || stall_cycles > 0,
                     "translated instruction checkpoint must make guest progress"
                 );
-                let now = self
-                    .sim_time
-                    .checked_add(Cycles::new(u64::from(instructions) + u64::from(stall_cycles)))
-                    .expect("translated instruction checkpoint overflows virtual time");
+                let now = self.checkpoint_target(instructions, stall_cycles);
+                if let Some((at, _)) = self.pending_cp0_write {
+                    assert_eq!(at, now, "checkpoint moved after a CP0 timing write");
+                }
                 // Interleaving closed here: checkpoint yield -> intermediate
                 // device deadline -> equal-cycle timer -> later resume. The
                 // suspended coroutine cannot install the final target first;

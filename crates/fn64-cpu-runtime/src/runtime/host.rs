@@ -995,9 +995,8 @@ pub fn take_native_image_lookup() -> bool {
     EXECUTION.with(|execution| execution.native_image_written.replace(false))
 }
 
-/// Record that a COP0 write or ERET just made an already-latched interrupt
-/// deliverable. The VR4300 takes it at the next instruction boundary, so the
-/// running slice must return there for the dispatcher's interrupt sample.
+/// End the slice before the next instruction when an interrupt becomes
+/// deliverable or an issue-clock write changes the next timer deadline.
 #[inline]
 pub(crate) fn request_interrupt_window_boundary() {
     request_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);

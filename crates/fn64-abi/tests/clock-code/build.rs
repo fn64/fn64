@@ -109,6 +109,17 @@ fn main() {
     probes.extend((1..=24).map(|rt| 0x4000_4800 | rt << 16));
     probes.extend([0x1000_0001, 0]);
     emit(&mut out, "probes", &probes);
+    // MTC0 Count followed by two samples, and a Compare write at cycle
+    // four including the harness entry. The last pair guards the probe.
+    let set_count = [0, 0x4088_4800, 0x4009_4800, 0, 0x400a_4800, 0x1000_0001, 0];
+    emit(&mut out, "set_count", &set_count);
+    sparse(&mut out, "set_count_sparse", &set_count);
+    let ack = [0, 0, 0x4088_5800, 0x4009_4800, 0, 0x1000_0001, 0];
+    emit(&mut out, "ack", &ack);
+    sparse(&mut out, "ack_sparse", &ack);
+    let set_slot = [0x1000_0001, 0x4088_4800, 0x4009_4800, 0, 0x1000_0001, 0];
+    resident(&mut out, "set_slot", &set_slot);
+    sparse(&mut out, "set_slot_sparse", &set_slot);
     // Hit invalidate I at 0(sp), on a separate warm line.
     let cache = [0xbfb0_0000, 0, 0x1000_0001, 0];
     emit(&mut out, "invalidate", &cache);

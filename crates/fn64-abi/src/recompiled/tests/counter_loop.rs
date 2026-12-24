@@ -772,3 +772,137 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
     assert_eq!(delivered.cpu.gprs[T3], 1);
     assert_eq!(delivered.at, 8);
 }
+
+fn timing_writer(
+    words: &[u32],
+    runner: Option<fn64_cpu_runtime::GeneratedBankFn>,
+    value: u32,
+    budget: u32,
+    revision: fn64_runtime::TimingRevision,
+) -> Guest {
+    const PC: u32 = 0x8000_2000;
+    let code = words
+        .iter()
+        .enumerate()
+        .map(|(i, &word)| (PC + 4 * i as u32, word))
+        .collect::<Vec<_>>();
+    let guest = Guest::boot_with_static(
+        &code,
+        PC,
+        u64::from(value),
+        budget,
+        runner.map(|run| (INSTALL_BANK, GuestPc::new(PC), words.to_vec(), run)),
+    );
+    super::super::execution::select_clock(revision);
+    warm_icache(&[GuestPc::new(PC)]);
+    guest
+}
+
+#[test]
+fn clock_oracle_count_write_resets_phase_only_at_completion() {
+    use fn64_clock_fixtures as code;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for runner in [
+        None,
+        Some(code::set_count as fn64_cpu_runtime::GeneratedBankFn),
+        Some(code::set_count_fixed),
+        Some(code::set_count_sparse),
+    ] {
+        for (revision, budget) in [(Block, 3), (Issue, 3), (Issue, 6), (Issue, 2)] {
+            let guest = timing_writer(code::SET_COUNT, runner, 41, budget, revision);
+            if budget == 2 {
+                let pause = guest.step();
+                assert_eq!((pause.at, pause.count), (2, 1));
+            }
+            let end = guest.step();
+            let phase = with_executor(|e| e.cp0_count_phase());
+            if revision == Block {
+                assert_eq!((end.at, end.count, phase), (3, 42, 1));
+                continue;
+            }
+            assert_eq!((end.at, end.count, phase), (3, 41, 0));
+            assert_eq!(end.cpu.gprs[9], 0);
+            assert_eq!(
+                copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
+                runner.is_some()
+            );
+            let mut next = guest.step();
+            if budget == 2 {
+                next = guest.step();
+            }
+            assert_eq!((next.cpu.gprs[9], next.cpu.gprs[10]), (41, 42));
+        }
+    }
+}
+
+#[test]
+fn clock_oracle_compare_acknowledges_even_a_match_on_the_last_cycle() {
+    use fn64_clock_fixtures as code;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for runner in [
+        None,
+        Some(code::ack as fn64_cpu_runtime::GeneratedBankFn),
+        Some(code::ack_fixed),
+        Some(code::ack_sparse),
+    ] {
+        for revision in [Block, Issue] {
+            let guest = timing_writer(code::ACK, runner, 2, 8, revision);
+            with_executor(|e| e.restore_cp0_clock(0, 2, false));
+            let end = guest.step();
+            assert_eq!((end.at, end.count), (4, 2));
+            with_executor(|e| {
+                assert_eq!(e.cp0_compare(), 2);
+                assert_eq!(e.cp0_timer_pending(), revision == Block);
+                assert_eq!(e.cp0_compare_match_instant().get(), 4 + (1u64 << 33));
+            });
+            assert_eq!(guest.step().cpu.gprs[9], 2);
+        }
+        // No old match caps this slice. The write itself must end it,
+        // with the new deadline constraining the following dispatch.
+        let guest = timing_writer(code::ACK, runner, 3, 8, Issue);
+        with_executor(|e| e.restore_cp0_clock(0, 77, true));
+        assert_eq!(guest.step().at, 4);
+        assert_eq!(
+            copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
+            runner.is_some()
+        );
+        with_executor(|e| {
+            assert_eq!(e.cp0_compare_match_instant().get(), 6);
+            assert!(!e.cp0_timer_pending());
+        });
+        let next = guest.step();
+        assert_eq!((next.at, next.cpu.gprs[9]), (6, 2));
+        assert!(with_executor(|e| e.cp0_timer_pending()));
+    }
+}
+
+#[test]
+fn clock_oracle_slot_count_write_keeps_the_old_wrap_match() {
+    use fn64_clock_fixtures as code;
+    for runner in [
+        None,
+        Some(code::set_slot as fn64_cpu_runtime::GeneratedBankFn),
+        Some(code::set_slot_sparse),
+    ] {
+        let guest = timing_writer(
+            code::SET_SLOT,
+            runner,
+            7,
+            8,
+            fn64_runtime::TimingRevision::Issue,
+        );
+        fn64_cpu_runtime::cpi::reset_icache();
+        with_executor(|e| e.restore_cp0_clock(u32::MAX - 1, 0, false));
+        // Cold branch pair costs 51 cycles. The old Count wraps on cycle
+        // four, before the slot writes Count at the end of cycle 52.
+        let end = guest.step();
+        assert_eq!(end.at, 52);
+        assert_eq!(
+            copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
+            runner.is_some()
+        );
+        assert!(with_executor(|e| e.cp0_timer_pending()));
+        assert_eq!(end.count, 7);
+        assert_eq!(guest.step().cpu.gprs[9], 7);
+    }
+}

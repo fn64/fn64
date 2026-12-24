@@ -40,6 +40,7 @@ state_owner! {
             running,
             pending_resume,
             pending_time_target,
+            pending_cp0_write,
             resume_epoch,
             yield_census,
             census_checkpoint_yielder,
@@ -102,6 +103,7 @@ impl Executor {
         (!parked
             || self.running.is_some()
             || self.pending_time_target.is_some()
+            || self.pending_cp0_write.is_some()
             || self.host_kernel_work.is_some()
             || !self.pending_resume.is_empty())
         .then_some(SaveBlocker::Busy("the CPU thread is not parked"))

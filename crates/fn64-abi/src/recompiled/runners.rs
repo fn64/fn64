@@ -138,6 +138,36 @@ fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
     guest_owns_rcp
 }
 
+/// An issue-clock MTC0 ends the slice. No spin iterations may be appended
+/// after its completion. The block clock updates both registers before
+/// batching and charging the slice, preserving the play clock's ordering.
+fn defer_timing_write(ctx: &mut RsContext, instructions: u32) -> bool {
+    use fn64_runtime::executor::Cp0TimingWrite;
+    let (count, compare) = ctx.take_cop0_timing_writes();
+    if count.is_none() && compare.is_none() {
+        return false;
+    }
+    with_executor(|executor| {
+        if fn64_cpu_runtime::cpi::issue_timing() {
+            let write = match (count, compare) {
+                (Some(value), None) => Cp0TimingWrite::Count(value),
+                (None, Some(value)) => Cp0TimingWrite::Compare(value),
+                _ => unreachable!("each clock write ends its own slice"),
+            };
+            executor.defer_cp0_write(write, instructions, fn64_cpu_runtime::mmio_stall_cycles());
+            true
+        } else {
+            if let Some(count) = count {
+                executor.set_cp0_count(count);
+            }
+            if let Some(compare) = compare {
+                executor.write_cp0_compare(compare);
+            }
+            false
+        }
+    })
+}
+
 /// Whether an interrupt could switch threads at this checkpoint. Thread
 /// dispatch reaches a running `OSThread` only through an RCP or timer
 /// interrupt, so with both gated by Status the thread keeps the CPU.
@@ -320,22 +350,9 @@ pub(super) fn run_block_program(
             }
             _ => None,
         };
-        let (count_write, compare_write) = ctx.take_cop0_timing_writes();
-        if count_write.is_some() || compare_write.is_some() {
-            // Commit a handler's same-value Compare write before suspending:
-            // otherwise checkpoint time could advance while the executor's
-            // IP7 latch remained set, causing an acknowledged interrupt to
-            // re-enter immediately after ERET.
-            with_executor(|executor| {
-                if let Some(count) = count_write {
-                    executor.set_cp0_count(count);
-                }
-                if let Some(compare) = compare_write {
-                    executor.write_cp0_compare(compare);
-                }
-            });
+        if !defer_timing_write(ctx, dispatched.instructions) {
+            retire_inert_idle_spin(&mut dispatched, live.budget, ctx, mem);
         }
-        retire_inert_idle_spin(&mut dispatched, live.budget, ctx, mem);
         if dispatched.instructions > 0 {
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
@@ -1561,19 +1578,10 @@ fn run_catalog_block_program_dynamic(
         live.invalidate_pending_physical_writes(mem);
         phase.lap(&crate::task_dispatch::RESUME_INVALIDATE_NS, None);
 
-        let (count_write, compare_write) = ctx.take_cop0_timing_writes();
-        if count_write.is_some() || compare_write.is_some() {
-            with_executor(|executor| {
-                if let Some(count) = count_write {
-                    executor.set_cp0_count(count);
-                }
-                if let Some(compare) = compare_write {
-                    executor.write_cp0_compare(compare);
-                }
-            });
+        if !defer_timing_write(ctx, dispatched.instructions) {
+            retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
+            retire_admitted_counter_loop(live, target, &mut dispatched, budget, ctx, mem);
         }
-        retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
-        retire_admitted_counter_loop(live, target, &mut dispatched, budget, ctx, mem);
         if dispatched.instructions > 0 {
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
@@ -1850,18 +1858,9 @@ pub(super) fn run_catalog_block_program(
             }
         };
 
-        let (count_write, compare_write) = ctx.take_cop0_timing_writes();
-        if count_write.is_some() || compare_write.is_some() {
-            with_executor(|executor| {
-                if let Some(count) = count_write {
-                    executor.set_cp0_count(count);
-                }
-                if let Some(compare) = compare_write {
-                    executor.write_cp0_compare(compare);
-                }
-            });
+        if !defer_timing_write(ctx, dispatched.instructions) {
+            retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
         }
-        retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
         if dispatched.instructions > 0 {
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(
