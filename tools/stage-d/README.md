@@ -480,13 +480,18 @@ did not foresee.
   a list, or between two tries.
 - `screen kept returning`: a `whenever` screen came more often than its `limit`.
 - `dangerous words`: quit, erase, delete, overwrite, format, restart or reset, with
-  any ending ("deleted") and up to one letter wrong, missing or extra. Spaces do not
-  count, and one more letter may stand in front, because a cursor is often read as
-  one ("DOUIT"). This stops too often rather than too rarely: "Quick", "Information",
-  "Reserved" and "Press to" count too. A word with two letters misread still gets
-  through. A screen that is meant to show one lists it in
-  `allow`. While the generic player has the pad, this holds only for the
-  `whenever` screens.
+  any ending ("deleted") and up to one letter wrong, missing or extra. The word may be
+  split by spaces. If it is not, one more letter may stand in front, because a cursor
+  is often read as one ("DOUIT"). This stops too often rather than too rarely: "Quick",
+  "Information", "Reserved" and a misread "PRESE" count too. A word with two letters
+  misread still gets through. A screen that is meant to show one lists it in `allow`.
+  **A yes and a no** count as well (`yes/no`): each begins a line of its own, or a line
+  is just the two. A screen that is meant to ask has `question`, one of its `words`, and
+  `answer`, `"yes"` or `"no"`, instead of an entry in `allow`. "Are you sure?" says
+  nothing of what it is about, so the dangerous words of the last screen with text
+  before it count too, and that screen's `allow` does not cover them. The lab cannot
+  see which answer the cursor is on: `answer` says what `press` is meant to choose.
+  While the generic player has the pad, all this holds only for the `whenever` screens.
 
 After the last step the looks go on, once a second, so `looks.jsonl` holds the
 whole run. A recipe with only `last` presses nothing itself; use it to see a

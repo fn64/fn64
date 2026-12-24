@@ -29,6 +29,8 @@ LOOK, AGAIN, TAP, GAP = 60, 30, 6, 30
 MAX_FIELDS = 54_000
 # Words that can cost a save or the run. A screen that shows one must say it expects to.
 DANGER = ("quit", "erase", "delete", "overwrite", "format", "restart", "reset")
+# What `dangers` calls a screen that offers yes and no. It may name no dangerous word itself.
+CHOICE = "yes/no"
 # Letters and signs the reader puts for a latin letter: Cyrillic ones, then others.
 LOOKALIKES = str.maketrans("\u0430\u0432\u0435\u043a\u043c\u043d\u043e\u0440\u0441\u0442\u0443\u0445" "01!|7", "abekmhopctyx" "oiiit")
 STICK = 80
@@ -132,30 +134,45 @@ def on_lines(phrases: list[str], lines: list[str]) -> list[int] | None:
     return sorted(owner, key=owner.__getitem__)
 
 
-def letters(line: str) -> tuple[str, set[int]]:
-    """Its latin letters without the spaces, and where one of its words begins or has its second letter."""
-    plain = unicodedata.normalize("NFKD", line.lower().translate(LOOKALIKES))
-    words = re.findall(r"[a-z]+", plain)
-    starts = {0, *itertools.accumulate(map(len, words))}
-    return "".join(words), starts | {at + 1 for at in starts}
+def latin(line: str) -> list[str]:
+    """Its words as the latin letters they look like."""
+    return re.findall(r"[a-z]+", unicodedata.normalize("NFKD", line.lower().translate(LOOKALIKES)))
 
 
-def slips(stem: str, text: str, starts: set[int]) -> int:
-    """The fewest wrong, missing or extra letters that make `stem` of a piece of `text`."""
+def pieces(line: str) -> list[tuple[str, set[int]]]:
+    """Its letters without the spaces, from where each word begins; and each word from its second letter."""
+    words = latin(line)
+    return [("".join(words), {0, *itertools.accumulate(map(len, words))}), *((word, {1}) for word in words)]
+
+
+def slips(stem: str, text: str, starts: set[int], whole: bool = False) -> int:
+    """The fewest wrong, missing or extra letters that make `stem` of a piece of `text`, or of the whole."""
     row = list(itertools.accumulate((0 if at in starts else len(stem) for at in range(len(text) + 1)), lambda a, b: min(a + 1, b)))
     for done, letter in enumerate(stem, 1):
         above, row = row, [done + row[0]]
         for at, read in enumerate(text, 1):
             row.append(min(above[at - 1] + (letter != read), above[at] + 1, row[-1] + 1))
-    return min(row)
+    return row[-1] if whole else min(row)
+
+
+def offers_yes_and_no(lines: list[str]) -> bool:
+    """One line begins with yes and another with no, or a line is just the two. If each is all of its
+    line, the yes may have one letter wrong, missing or extra."""
+    read = [words for words in map(latin, lines) if words]
+    read = [part for words in read for part in ([words[:1], words[1:]] if sorted(words) == ["no", "yes"] else [words])]
+    first, alone = {words[0] for words in read}, {words[0] for words in read if len(words) == 1}
+    return {"yes", "no"} <= first or "no" in alone and any(
+        abs(len(word) - 3) <= 1 and slips("yes", word, {0}, whole=True) <= 1 for word in alone)
 
 
 def dangers(lines: list[str]) -> set[str]:
-    """The `DANGER` words in `lines`, with up to one letter wrong, missing or extra. They begin at a word's
-    first or second letter, for a cursor in front is often read as a letter; spaces do not count."""
-    read = [letters(line) for line in lines]
+    """The `DANGER` words in `lines`, with up to one letter wrong, missing or extra, and `CHOICE`. A word
+    may be split by spaces. It may begin at the second letter of a word that is not split, for a cursor
+    in front is often read as a letter."""
+    read = [piece for line in lines for piece in pieces(line)]
     # Eight letters are enough: "overwritten" is dangerous too.
-    return {stem for stem in DANGER if any(slips(stem[:8], *line) <= 1 for line in read)}
+    found = {stem for stem in DANGER if any(slips(stem[:8], *piece) <= 1 for piece in read)}
+    return found | {CHOICE} if offers_yes_and_no(lines) else found
 
 
 @dataclass(frozen=True)
@@ -164,7 +181,7 @@ class Screen:
     words: list[str]
     press: list[str]
     not_: list[str] = field(default_factory=list)
-    allow: list[str] = field(default_factory=list)
+    allow: set[str] = field(default_factory=set)
     signs: dict[str, bool] = field(default_factory=dict)
     then: str = "gone"
     within: int = 180
@@ -188,7 +205,7 @@ def screen_of(table, kind: str, number: int) -> Screen:
     called = table.get("name")
     need(isinstance(called, str) and NAME.fullmatch(called) is not None, f"{name} has no usable name")
     need({"words", "press", "then", "within", *own} <= set(table), f"{name}: a needed key is missing")
-    known = {"name", "words", "not", "press", "then", "within", "tries", "allow", *SIGNS, *own}
+    known = {"name", "words", "not", "press", "then", "within", "tries", "allow", "question", "answer", *SIGNS, *own}
     need(set(table) <= known, f"{name}: unknown key")
 
     def texts(key: str, least: int) -> list[str]:
@@ -207,11 +224,17 @@ def screen_of(table, kind: str, number: int) -> Screen:
     allow = table.get("allow", [])
     need(isinstance(allow, list) and all(isinstance(a, str) and a in DANGER for a in allow),
          f"{name}: allow can only hold {', '.join(DANGER)}")
+    question, answer = table.get("question"), table.get("answer")
+    need((question is None) == (answer is None), f"{name}: question and answer go together")
     signs = {sign: table[sign] for sign in SIGNS if sign in table}
     need(all(isinstance(wanted, bool) for wanted in signs.values()), f"{name}: {', '.join(SIGNS)} are true or false")
     words = texts("words", 2)
-    need(dangers(words) <= set(allow), f"{name}: its own words are dangerous; allow must name them")
-    return Screen(called, words, press, texts("not", 0), allow, signs, table["then"], table["within"],
+    if question is not None:
+        need(question in words and set(words_of(question)) - {"yes", "no"} != set(), f"{name}: question is not one of its words")
+        need(answer in ("yes", "no"), f"{name}: answer is not yes or no")
+    allowed = {*allow, *([CHOICE] if question is not None else [])}
+    need(dangers(words) <= allowed, f"{name}: its own words are dangerous; allow must name them")
+    return Screen(called, words, press, texts("not", 0), allowed, signs, table["then"], table["within"],
                   table.get("wait", 0), table.get("tries", 1), table.get("limit", 0))
 
 
@@ -263,19 +286,27 @@ class Player:
     def __init__(self, recipe: Recipe, note: Callable[[str, str | None], None]):
         self.recipe, self.note = recipe, note
         self.look, self.screen = Look(0, []), None
+        self.before: set[str] = set()
         # The entry it is at, for a stop's report.
         self.at: str | None = recipe.steps[0].name if recipe.steps else None
         self.returned: collections.Counter = collections.Counter()
 
     def see(self, reply: dict | None, held: bool = True) -> Looks:
         """The next look, and the one screen of the whole recipe it shows. Only that screen's `allow`
-        counts. When the pad was not `held` for the recipe, only a `whenever` screen can be dangerous."""
+        counts. When the pad was not `held` for the recipe, only a `whenever` screen can be dangerous.
+        "Are you sure?" says nothing of what it is about, so a yes and no also has the dangerous words
+        of the last screen with text before it."""
         self.look = yield reply
         on = [screen for screen in self.recipe.screens if screen.on(self.look.lines) is not None]
         if len(on) > 1:
             raise Stopped("two screens match", self.at, ", ".join(screen.name for screen in on))
         self.screen = on[0] if on else None
-        found = dangers(self.look.lines) - set(self.screen.allow if self.screen else ())
+        shown = dangers(self.look.lines)
+        if CHOICE in shown:
+            shown |= self.before
+        if self.look.lines:
+            self.before = shown
+        found = shown - (self.screen.allow if self.screen else set())
         if found and (held or self.screen in self.recipe.whenever):
             raise Stopped("dangerous words", self.at, ", ".join(sorted(found)))
 
