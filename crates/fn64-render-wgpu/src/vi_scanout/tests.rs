@@ -2904,6 +2904,8 @@ fn cached_vi_scanout_reuses_the_filtered_field_under_fresh_gamma_dither() {
                 ..presentation(registers)
             };
             let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+            #[cfg(feature = "field-costs")]
+            fn64_runtime::field_costs::begin(|| None);
             let cached = scan_out_guest_rdram_cached_with_pass(
                 &mut pass,
                 vi,
@@ -2913,6 +2915,17 @@ fn cached_vi_scanout_reuses_the_filtered_field_under_fresh_gamma_dither() {
                 ViDeblurMode::Reference,
             )
             .unwrap();
+            #[cfg(feature = "field-costs")]
+            {
+                use fn64_runtime::field_costs::{finish, Picture};
+                let measured = finish().video.time;
+                let calls = |part: Picture| measured.parts[part as usize].calls;
+                let hit = matches!(field, 2 | 3);
+                assert_eq!(calls(Picture::Filter), u64::from(!hit));
+                assert_eq!(calls(Picture::RepeatDither), u64::from(hit));
+                assert_eq!(calls(Picture::CacheLookup), 1);
+                assert_eq!(measured.enclosing.missing, measured.enclosing.calls);
+            }
             let uncached = scan_out_guest_rdram(vi, &memory).unwrap();
             assert_eq!(cached.rgba8, uncached.rgba8, "status {status:#x} field {field}");
             assert_eq!(pass.runs, runs_before + runs, "status {status:#x} field {field}");

@@ -21,6 +21,7 @@ description = "Rust-recompiled whole-ROM configuration of the fn64 windowed shel
 [workspace]
 
 [features]
+field-costs = ["fn64-abi/field-costs", "fn64-render-wgpu/field-costs", "fn64-runtime/field-costs"]
 cold-host-lookup = ["dep:fn64-discover-core", "dep:fn64-cpu-runtime-codegen", "dep:fn64-boot-harness"]
 rt64 = ["fn64-render-rt64/rt64"]
 

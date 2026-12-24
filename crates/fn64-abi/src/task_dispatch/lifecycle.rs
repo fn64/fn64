@@ -1331,7 +1331,11 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     pending.note_join(cause);
     let started = (cause == crate::RenderBatchJoinCause::RdpDeadline || time_pump_stages())
         .then(std::time::Instant::now);
+    #[cfg(feature = "field-costs")]
+    let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
     let result = poll_pending_raw_dpc_task_batch(pending, true);
+    #[cfg(feature = "field-costs")]
+    drop(joining);
     if let Some(started) = started {
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if cause == crate::RenderBatchJoinCause::RdpDeadline {

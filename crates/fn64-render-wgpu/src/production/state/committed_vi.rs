@@ -204,6 +204,9 @@ impl CommittedViState {
             return Ok(None);
         }
 
+        #[cfg(feature = "field-costs")]
+        let _cost =
+            fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Fallback);
         let mut patched = Vec::new();
         memory.copy_storage_range(0, memory.len(), &mut patched);
         let mut hidden_opt = self.hidden_coverage.as_ref().map(|h| (**h).clone());

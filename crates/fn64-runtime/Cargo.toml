@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "fn64 core: scheduler, OSMesgQueue, timers, PI/SI/VI/AI plumbing, rdram model, overlays. See docs/DESIGN.md."
 
+[features]
+field-costs = []
+
 [dependencies]
 fn64-diag = { path = "../fn64-diag" }
 # Stackful coroutines: docs/DESIGN.md section 2 option (b), the load-bearing

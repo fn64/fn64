@@ -58,6 +58,9 @@ impl GpuComposedImage {
 
 impl ResidentPresentationImage for GpuComposedImage {
     fn read_rgba8(&self) -> Result<Vec<u8>, RenderError> {
+        #[cfg(feature = "field-costs")]
+        let _cost =
+            fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Fallback);
         let failed = |reason: String| RenderError::Backend {
             backend: "presentation-geometry-readback",
             reason,
@@ -95,6 +98,9 @@ impl ResidentPresentationImage for GpuComposedImage {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.try_send(result);
             });
+        #[cfg(feature = "field-costs")]
+        let waiting =
+            fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::GpuWait);
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -105,6 +111,8 @@ impl ResidentPresentationImage for GpuComposedImage {
             .recv_timeout(self.readback_timeout)
             .map_err(|_| failed("map callback was not observed".into()))?
             .map_err(|error| failed(error.to_string()))?;
+        #[cfg(feature = "field-costs")]
+        drop(waiting);
         let mapped = buffer
             .slice(..)
             .get_mapped_range()
@@ -150,6 +158,8 @@ impl StorageBuffer {
                 buffer
             }
         };
+        #[cfg(feature = "field-costs")]
+        let _upload = fn64_runtime::field_costs::upload(bytes.len());
         queue.write_buffer(&buffer, 0, bytes);
         buffer
     }
@@ -311,7 +321,11 @@ impl GpuComposer {
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
+        #[cfg(feature = "field-costs")]
+        let _upload = fn64_runtime::field_costs::upload(params.len());
         self.queue.write_buffer(&self.params, 0, &params);
+        #[cfg(feature = "field-costs")]
+        drop(_upload);
         let words = |values: &[u32]| -> Vec<u8> {
             values
                 .iter()

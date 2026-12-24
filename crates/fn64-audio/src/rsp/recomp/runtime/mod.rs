@@ -1945,6 +1945,8 @@ impl<'a> RspMachine<'a> {
     /// `len` is the raw length/count/skip encoding. The hardware forces the
     /// low three address bits to zero and the low three length bits to one.
     pub fn dma_read(&mut self, len: u32) -> Option<RspExitReason> {
+        #[cfg(feature = "field-costs")]
+        let _dma = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Dma);
         if fn64_runtime::rcp_trace::active() {
             fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Dma {
                 to_rdram: false,
@@ -2041,6 +2043,8 @@ impl<'a> RspMachine<'a> {
     /// layout shared by RDRAM and RSP memory, then converts it back to logical
     /// byte order and advances the CP0 DMA address registers.
     pub fn complete_imem_dma(&mut self, imem: &mut [u8; DMEM_SIZE]) {
+        #[cfg(feature = "field-costs")]
+        let _dma = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Dma);
         assert!(
             self.ctx.dma_mem_address & 0x1000 != 0,
             "complete_imem_dma called without an IMEM destination"
@@ -2094,6 +2098,8 @@ impl<'a> RspMachine<'a> {
     /// effects, and the caller finishes it with
     /// [`Self::complete_imem_dma_write`].
     pub fn dma_write(&mut self, len: u32) -> Option<RspExitReason> {
+        #[cfg(feature = "field-costs")]
+        let _dma = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Dma);
         if fn64_runtime::rcp_trace::active() {
             fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Dma {
                 to_rdram: true,
@@ -2115,6 +2121,8 @@ impl<'a> RspMachine<'a> {
     /// [`RspExitReason::ImemDmaWrite`], reading the caller's logical
     /// (big-endian) IMEM image. `SP_MEM_ADDR` reads keep the IMEM select.
     pub fn complete_imem_dma_write(&mut self, imem: &[u8; DMEM_SIZE]) {
+        #[cfg(feature = "field-costs")]
+        let _dma = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Dma);
         assert!(
             self.ctx.dma_mem_address & 0x1000 != 0,
             "complete_imem_dma_write called without an IMEM source"

@@ -984,6 +984,10 @@ mod tests {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), flight_synth_guest, 1, 10);
             }
 
+            #[cfg(feature = "field-costs")]
+            if measure {
+                fn64_runtime::field_costs::begin(fn64_abi::thread_cpu_time);
+            }
             let mut perf =
                 measure.then(|| crate::perf::Recorder::new(crate::perf::Engine::Native, None));
             let mut wall = std::time::Instant::now();
@@ -1036,6 +1040,10 @@ mod tests {
                 );
             }
             assert_eq!(captured, SYNTH_POLLS);
+            #[cfg(feature = "field-costs")]
+            if measure {
+                fn64_runtime::field_costs::finish();
+            }
             drop(gate);
 
             let out_bundle = recorder.map(|rc| {

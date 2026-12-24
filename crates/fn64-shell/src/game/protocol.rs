@@ -108,6 +108,8 @@ pub(super) struct PresentReport {
     pub overlay_open_before: bool,
     pub overlay_open_after: bool,
     pub overlay_active_after: bool,
+    #[cfg(feature = "field-costs")]
+    pub costs: Option<Box<fn64_runtime::field_costs::Video>>,
     pub stage_sha256: Option<String>,
 }
 

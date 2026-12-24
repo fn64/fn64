@@ -397,7 +397,18 @@ fn dma_read_copies_rdram_into_dmem() {
     let mut m = RspMachine::new(&mut rdram);
     m.set_dma_dram(0x200);
     m.set_dma_mem(0x080);
+    #[cfg(feature = "field-costs")]
+    {
+        fn64_runtime::field_costs::begin(|| None);
+        fn64_runtime::field_costs::begin_segment();
+    }
     let swap = m.dma_read(63); // 63+1 = 64 bytes
+    #[cfg(feature = "field-costs")]
+    {
+        use fn64_runtime::field_costs::{finish, finish_segment, Sound};
+        finish_segment(true, false, false, 1);
+        assert_eq!(finish().audio[3].parts[Sound::Dma as usize].calls, 1);
+    }
     assert!(swap.is_none());
     // DMA copies FLAT bytes into DMEM (no swizzle at the DMA layer —
     // the ^3/^2 swizzle is imposed only by the sub-word RSP_MEM_*

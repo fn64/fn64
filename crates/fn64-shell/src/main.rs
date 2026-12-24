@@ -3322,6 +3322,10 @@ mod game {
                 {
                     self.staged_render_scale = 1;
                     self.staged_geometry_field = None;
+                    #[cfg(feature = "field-costs")]
+                    let _cost = fn64_runtime::field_costs::picture(
+                        fn64_runtime::field_costs::Picture::Stage,
+                    );
                     Stage::Native {
                         rgba: self.rgba.clone(),
                         width: self.fb_width as u32,
@@ -3430,7 +3434,25 @@ mod game {
         }
 
         fn publish_frame(&mut self, endpoint: &Endpoint) {
-            let Some(payload) = self.prepare_frame() else {
+            #[cfg(feature = "field-costs")]
+            let capture = self
+                .pump_census
+                .present_origin()
+                .filter(|_| crate::pump_census::collect_field_costs())
+                .map(|index| {
+                    (
+                        index,
+                        crate::pump_census::field_costs::Capture::start(
+                            fn64_runtime::field_costs::Picture::Prepare,
+                        ),
+                    )
+                });
+            let prepared = self.prepare_frame();
+            #[cfg(feature = "field-costs")]
+            if let Some((index, capture)) = capture {
+                self.pump_census.costs.prepared(index, capture.finish());
+            }
+            let Some(payload) = prepared else {
                 return;
             };
             let replaced = endpoint.publish_frame_merging(payload, |older, mut newer| {
@@ -3465,6 +3487,10 @@ mod game {
                     ),
                 },
             };
+            #[cfg(feature = "field-costs")]
+            if let (Some(index), Some(costs)) = (record.census_origin, report.costs) {
+                self.pump_census.costs.presented(index, *costs);
+            }
             let present_wall = report.ended.saturating_duration_since(report.started);
             // An OS redraw of already staged content has no preparing pump;
             // it counts toward the interval it was reported in.
@@ -4017,6 +4043,10 @@ mod game {
             if let Some(interval) = hud_interval {
                 self.hud_timing.record(interval, pump_wall);
             }
+            #[cfg(feature = "field-costs")]
+            self.pump_census
+                .costs
+                .deadline(following_edge.get(), following_field);
             if self.pump_census.after_pump(
                 pump_wall,
                 outcome.steps,

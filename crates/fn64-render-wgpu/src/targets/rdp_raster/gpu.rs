@@ -321,6 +321,9 @@ impl GpuRdpRasterBackend {
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
+        #[cfg(feature = "field-costs")]
+        let waiting =
+            fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::GpuWait);
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(READBACK_TIMEOUT),
@@ -339,6 +342,8 @@ impl GpuRdpRasterBackend {
                     ));
                 }
             }
+            #[cfg(feature = "field-costs")]
+            drop(waiting);
             let view = staging
                 .slice(0..copy_color_bytes)
                 .get_mapped_range()

@@ -162,6 +162,8 @@ unsafe fn run_segment(
     let mut rsp_execution_ns = 0u64;
     let mut raw_rdp_ns = 0u64;
 
+    #[cfg(feature = "field-costs")]
+    fn64_runtime::field_costs::begin_segment();
     let (mut dmem, mut imem, mut pc, imem_generation, rdram_len, static_aliases) =
         with_host(|host| {
             let fabric = &host.device_fabric;
@@ -194,6 +196,8 @@ unsafe fn run_segment(
     };
     let paced = pollable && task_addr.is_none() && audio_task;
     let finish_segment = |suspended, steps: u64, interpreter_ns, rdp_ns| {
+        #[cfg(feature = "field-costs")]
+        fn64_runtime::field_costs::finish_segment(audio_task, paced, suspended, steps);
         let (Some(start), Some((before, image_before))) =
             (gfx_started.or(non_gfx_started), before_segment)
         else {
@@ -324,6 +328,8 @@ unsafe fn run_segment(
         } else {
             CHUNK_STEPS
         };
+        #[cfg(feature = "field-costs")]
+        let execute = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Execute);
         let rsp_started = time_pump_stages().then(std::time::Instant::now);
         let (result, poll) = if paced {
             let result = fn64_audio::rsp::run_cached_imem(
@@ -347,6 +353,8 @@ unsafe fn run_segment(
         if let Some(started) = rsp_started {
             rsp_execution_ns = rsp_execution_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
+        #[cfg(feature = "field-costs")]
+        drop(execute);
         crate::dpc_copy_census::note_rsp_chunk(
             recognize_graphics_microcode,
             result.steps,
@@ -436,6 +444,8 @@ unsafe fn run_segment(
         }
     }
 
+    #[cfg(feature = "field-costs")]
+    let commit = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Commit);
     dmem = machine.dmem_logical();
     // Retained polls commit at suspension and overlay live CPU state at
     // resume. An uninterrupted raw kick and a paced slice have one issue-time
@@ -590,6 +600,8 @@ unsafe fn run_segment(
             next_poll: slice_origin
                 .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(total_rsp_cycles)),
         }));
+        #[cfg(feature = "field-costs")]
+        drop(commit);
         finish_segment(
             true,
             total_steps - prior_steps,
@@ -721,6 +733,8 @@ unsafe fn run_segment(
         ));
     }
 
+    #[cfg(feature = "field-costs")]
+    drop(commit);
     finish_segment(
         false,
         total_steps - prior_steps,
@@ -1241,6 +1255,8 @@ fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
     });
     crate::pi::set_live_sp_pc(0);
     record_pump_stages(true);
+    #[cfg(feature = "field-costs")]
+    fn64_runtime::field_costs::begin(crate::thread_cpu_time);
     assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
     let first = pump_totals().rsp.paced_audio;
     assert_eq!(first.suspended.segments, 1);
@@ -1248,6 +1264,25 @@ fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
     assert_eq!(first.terminal.segments, 0);
     let _ = crate::advance_virtual_time(paced_rsp_deadline().unwrap());
     let after = pump_totals().rsp;
+    #[cfg(feature = "field-costs")]
+    {
+        use fn64_runtime::field_costs::{finish, Sound};
+        let field = finish();
+        assert_eq!(field.steps, [4096, 4202 - 4096, 0, 0]);
+        for bucket in &field.audio[..2] {
+            assert_eq!(bucket.enclosing.calls, 1);
+            assert_eq!(bucket.parts[Sound::Execute as usize].calls, 1);
+            assert_eq!(bucket.parts[Sound::Commit as usize].calls, 1);
+            assert_eq!(
+                bucket.parts.iter().map(|p| p.wall_ns).sum::<u64>(),
+                bucket.enclosing.wall_ns
+            );
+        }
+        assert_eq!(
+            field.audio[2].enclosing.calls + field.audio[3].enclosing.calls,
+            0
+        );
+    }
     let last = after.paced_audio.terminal;
     assert_eq!(last.segments, 1);
     assert_eq!(last.steps, 4202 - 4096);

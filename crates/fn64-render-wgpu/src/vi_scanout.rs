@@ -791,6 +791,9 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
     let geometry = geometry.bounded(memory.len(), filters)?;
     let (storage_start, storage_end) = geometry.storage_hull();
     let storage_len = storage_end - storage_start;
+    #[cfg(feature = "field-costs")]
+    let lookup =
+        fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::CacheLookup);
     if let Some(entry) = cache.entry.as_mut() {
         if entry.blanked == vi.blanked
             && entry.fade == vi.fade
@@ -808,7 +811,13 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
             )
             && memory.storage_range_equals(storage_start, &entry.raw_storage)
         {
+            #[cfg(feature = "field-costs")]
+            drop(lookup);
             // Release the older snapshot's pages; later lookups match by pointer.
+            #[cfg(feature = "field-costs")]
+            let hit_copy = fn64_runtime::field_costs::picture(
+                fn64_runtime::field_costs::Picture::CacheHitCopy,
+            );
             entry.hidden_coverage = hidden_coverage.cloned();
             let mut field = PresentedField {
                 width: entry.width,
@@ -816,7 +825,13 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
                 rgba8: entry.rgba8.clone(),
                 presentation: vi,
             };
+            #[cfg(feature = "field-costs")]
+            drop(hit_copy);
             if filters.gamma_dither {
+                #[cfg(feature = "field-costs")]
+                let _dither = fn64_runtime::field_costs::picture(
+                    fn64_runtime::field_costs::Picture::RepeatDither,
+                );
                 apply_gamma_dither(&mut field.rgba8, vi.noise_seed);
             }
             report_field(&field, filters, deblur_flag);
@@ -824,6 +839,8 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
         }
     }
 
+    #[cfg(feature = "field-costs")]
+    drop(lookup);
     let mut field = scan_out_with_gamma_dither(
         pass,
         vi,
@@ -832,6 +849,8 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
         deblur,
         GammaDitherStage::Caller,
     )?;
+    #[cfg(feature = "field-costs")]
+    let fill = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::CacheFill);
     let mut raw_storage = cache
         .entry
         .take()
@@ -851,7 +870,11 @@ pub(crate) fn scan_out_guest_rdram_cached_with_pass<P: ViScanoutPass>(
         height: field.height,
         rgba8: field.rgba8.clone(),
     });
+    #[cfg(feature = "field-costs")]
+    drop(fill);
     if filters.gamma_dither {
+        #[cfg(feature = "field-costs")]
+        let _cost = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Dither);
         apply_gamma_dither(&mut field.rgba8, vi.noise_seed);
     }
     report_field(&field, filters, deblur_flag);

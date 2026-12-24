@@ -170,3 +170,55 @@ and total cost less than 1%. If clocks exceed their limit, remove the
 per-pump clock reads before shipping. Disabling file export leaves their
 cost unchanged. Check the distribution of causes separately on the target
 workloads. A synthetic timing run alone cannot qualify desktop performance.
+
+## Lab field costs
+
+Source for these host timings is the desktop pump census, RSP segment
+dispatcher and wgpu VI scanout in this repository. Build `fn64-shell`
+with `--features field-costs` for the lab. All clocks added by this feature
+are compiled out of the default build. Keep it out of recorder overhead
+comparisons. A native launch needs a native executable built with the same
+feature.
+
+Use `FN64_PUMP_CENSUS=1`, `FN64_PUMP_CENSUS_WARMUP=120` and
+`FN64_PUMP_CENSUS_PUMPS=3600` for a bounded measurement. On exit, each
+`[field-cost-v1] ` line contains one JSON object. A positive pump limit
+is required. Every scored pump has a zero-based `index`, even when no VI
+image or sound task completed. Output is independent of the sequence dump
+limit and the recorder rings. This is lab stdout alongside other diagnostic
+logs. Only the separate `--perf-report` file is intended for sharing.
+
+- `end_ns` and `deadline_ns` share the census wall origin. Pair the later
+  of them with `deadline_cycle` for progress. `pump_ns` and `budget_ns`
+  are the completed pump work and live field budget.
+- `vi` covers emulation-thread VI presentation attempts. `prepare` covers
+  subsequent emulation-thread frame preparation. `window` covers the first
+  staging and presentation attempt for a fresh payload, attributed by its
+  preparing pump even if the report arrives later. It excludes OS redraws
+  and the diagnostic heartbeat hash. These intervals can overlap across
+  threads. A null group means no observation, including replaced frames
+  and reports still pending at shutdown. The bounded final pump exits
+  before publishing another frame.
+- Within each group, `total` is the enclosing span. Named phases partition
+  its time. An absent phase had no calls. `wall_ns` covers all calls.
+  `samples` counts calls selected for thread CPU measurement. `cpu_ns` and
+  `sampled_wall_ns` cover only those calls, both null for no sample or
+  clock failure (`missing_intervals`). CPU is the calling thread alone,
+  excluding parallel helper threads. Do not sum window and pump time.
+- `cpu_filter` measures the CPU scanout pass. Cache lookup, hit copy,
+  cache fill, fresh and repeated gamma dither, coverage packing, staging
+  and queue writes are separate. `upload_bytes` counts submitted data
+  including uniforms. `gpu_wait` covers explicit blocking poll and map
+  waits. `fallback` covers deferred materialization and resident readback
+  work outside those waits. `host_fallbacks` counts resident images rejected
+  by the presenter. Upload wall measures host submission, not GPU duration.
+- `sound` splits paced and other audio by suspended and terminal exit.
+  Each segment contributes new `steps` only. About one in sixteen segments
+  is selected deterministically before the exit is known. `sampled_steps`
+  belongs to those segments. Compare sampled CPU against sampled wall and
+  report sample counts per bucket. No extrapolation is performed. `setup`
+  includes machine and program setup plus chunk bookkeeping, `execute`
+  covers interpreter work outside DMA, and `commit` includes state snapshots,
+  write publication and suspension or retirement. `dma` and drawing `join`
+  are exclusive child phases. Here the enclosing total includes the join.
+  Subtract it before comparing with the recorder's sound wall.

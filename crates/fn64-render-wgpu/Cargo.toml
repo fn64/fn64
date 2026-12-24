@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Pure-Rust wgpu renderer backend for fn64."
 
 [features]
+field-costs = ["fn64-runtime/field-costs"]
 default = []
 host-gpu-tests = []
 # Exposes `crate::conformance`, the adapterless public entry point

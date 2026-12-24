@@ -13,6 +13,7 @@ description = "The extern \"C\" surface recompiled N64Recomp game code links aga
 crate-type = ["lib", "staticlib"]
 
 [features]
+field-costs = ["fn64-audio/field-costs", "fn64-runtime/field-costs"]
 default = []
 recomp-rs = ["dep:fn64-cpu-runtime"]
 dynamic-mapped-runtime = ["recomp-rs", "fn64-cpu-runtime/dynamic-mapped-runtime"]

@@ -802,6 +802,8 @@ impl ViScanoutPass for CpuViScanoutPass {
                 });
             }
         };
+        #[cfg(feature = "field-costs")]
+        let _cost = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Filter);
         let geometry = cpu_source.geometry();
         let filters = request.filters;
         let output_width = request.output_dimensions.width();

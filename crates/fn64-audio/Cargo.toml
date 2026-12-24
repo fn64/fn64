@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "N64 host-audio delivery, clean-room RSP LLE, and exact-family audio HLE substrate"
 
+[features]
+field-costs = ["fn64-runtime/field-costs"]
+
 [dependencies]
 # Pure-Rust permissive (Apache-2.0) FLAC decoder for Presentation-only custom audio packs.
 claxon = "0.4"

@@ -81,6 +81,14 @@
 //! fixed and once more at report time; the second read is a rate check, not a
 //! second anchor. Arming adds six clock reads per run, none per pump.
 
+#[cfg(feature = "field-costs")]
+pub(crate) mod field_costs;
+
+#[cfg(feature = "field-costs")]
+pub(crate) fn collect_field_costs() -> bool {
+    enabled() && pump_limit() != 0
+}
+
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -1180,6 +1188,8 @@ pub struct PumpCensus {
     armed: bool,
     seen: usize,
     before: Totals,
+    #[cfg(feature = "field-costs")]
+    pub(crate) costs: field_costs::Rows,
     samples: Vec<PumpSample>,
     wall_origin: Option<Instant>,
     clock_anchor: Option<ClockBracket>,
@@ -1203,6 +1213,8 @@ impl PumpCensus {
             armed: enabled(),
             seen: 0,
             before: Totals::default(),
+            #[cfg(feature = "field-costs")]
+            costs: field_costs::Rows::default(),
             samples: Vec::new(),
             wall_origin: None,
             clock_anchor: None,
@@ -1253,6 +1265,10 @@ impl PumpCensus {
             self.swap_wall_samples.reserve(cap / 2);
             self.present_dependencies.reserve(cap);
         }
+        #[cfg(feature = "field-costs")]
+        if collect_field_costs() && self.seen >= warmup() {
+            self.costs.before(pump_limit());
+        }
         self.before = Totals::read();
         self.prior_interval = self
             .worker_window
@@ -1294,6 +1310,14 @@ impl PumpCensus {
         let sample_index = if self.seen <= warmup() {
             None
         } else {
+            #[cfg(feature = "field-costs")]
+            if collect_field_costs() {
+                self.costs.after(
+                    self.wall_origin.expect("armed pump has an origin"),
+                    started + wall,
+                    next_deadline,
+                );
+            }
             let mut sample = after.delta(&self.before, wall.as_nanos() as u64, steps, swapped);
             sample.prior_interval = self.prior_interval;
             self.samples.push(sample);
@@ -1501,6 +1525,10 @@ impl PumpCensus {
             "{}",
             render_executor_yield_census_report(self.executor_yield.as_ref())
         );
+        #[cfg(feature = "field-costs")]
+        if collect_field_costs() {
+            self.costs.report(&self.samples);
+        }
     }
 }
 

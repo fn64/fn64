@@ -603,10 +603,28 @@ impl WindowApp {
                 dock.count_frame();
             }
         }
+        #[cfg(feature = "field-costs")]
+        let capture = fresh
+            .as_ref()
+            .and_then(|frame| frame.record.census_origin)
+            .filter(|_| crate::pump_census::collect_field_costs())
+            .map(|_| {
+                crate::pump_census::field_costs::Capture::start(
+                    fn64_runtime::field_costs::Picture::Window,
+                )
+            });
         let mut record = None;
         if let Some(frame) = fresh {
             record = Some(frame.record);
+            #[cfg(feature = "field-costs")]
+            let staging = if matches!(&frame.stage, Stage::Keep) {
+                None
+            } else {
+                fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Stage)
+            };
             Self::stage(presenter, frame.stage);
+            #[cfg(feature = "field-costs")]
+            drop(staging);
             self.staged_seq = Some(frame.seq);
             self.video.field_camera = frame.field_camera;
             self.video.staged_render_scale = frame.staged_render_scale;
@@ -723,6 +741,8 @@ impl WindowApp {
                 &self.video,
             )
         };
+        #[cfg(feature = "field-costs")]
+        let costs = capture.map(crate::pump_census::field_costs::Capture::finish);
         let ended = Instant::now();
         let result = match &render_result {
             Ok(outcome) if outcome.submitted() => PresentResult::Submitted {
@@ -766,6 +786,8 @@ impl WindowApp {
             overlay_open_before,
             overlay_open_after: self.overlay.open,
             overlay_active_after,
+            #[cfg(feature = "field-costs")]
+            costs: costs.map(Box::new),
             stage_sha256,
         }));
         if let Err(error) = render_result {

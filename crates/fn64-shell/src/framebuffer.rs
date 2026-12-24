@@ -782,6 +782,8 @@ pub fn copy_presented_source_field(
     dst_height: usize,
     dst: &mut [u8],
 ) {
+    #[cfg(feature = "field-costs")]
+    let _cost = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Stage);
     let stride = source.stride_pixels() as usize;
     assert_eq!(dst_height, source.height() as usize);
     assert!(dst_width <= stride);
@@ -803,6 +805,8 @@ pub fn copy_presented_post_vi_field(
     dst_height: usize,
     dst: &mut [u8],
 ) {
+    #[cfg(feature = "field-costs")]
+    let _cost = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Stage);
     let width = field.width() as usize;
     assert_eq!(dst_height, field.height() as usize);
     assert!(dst_width <= width);

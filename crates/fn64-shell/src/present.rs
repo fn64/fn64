@@ -625,9 +625,13 @@ impl Presenter {
             .as_any()
             .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
         else {
+            #[cfg(feature = "field-costs")]
+            fn64_runtime::field_costs::host_fallback();
             return false;
         };
         if composed.device() != &self.device {
+            #[cfg(feature = "field-costs")]
+            fn64_runtime::field_costs::host_fallback();
             return false;
         }
         let source = composed.texture();
@@ -766,6 +770,14 @@ impl Presenter {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("fn64 presentation encoder"),
                         });
+                #[cfg(feature = "field-costs")]
+                let transfer = match self.staged {
+                    Staged::Host => fn64_runtime::field_costs::upload(self.frame.len()),
+                    Staged::PendingCopy(_) => fn64_runtime::field_costs::picture(
+                        fn64_runtime::field_costs::Picture::Stage,
+                    ),
+                    Staged::Device => None,
+                };
                 match self.staged {
                     Staged::Host => self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -789,6 +801,8 @@ impl Presenter {
                     Staged::PendingCopy(_) => self.encode_pending_copy(&mut encoder),
                     Staged::Device => {}
                 }
+                #[cfg(feature = "field-costs")]
+                drop(transfer);
                 let view = surface_texture
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
@@ -825,6 +839,9 @@ pub(crate) fn read_texture_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "field-costs")]
+    let _fallback =
+        fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Fallback);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let row = width as usize * 4;
     let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -863,6 +880,8 @@ pub(crate) fn read_texture_rgba8(
     if let Some(error) = pollster_block_on(scope.pop()) {
         return Err(format!("staged field readback validation: {error}"));
     }
+    #[cfg(feature = "field-costs")]
+    let waiting = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::GpuWait);
     let timeout = std::time::Duration::from_secs(10);
     device
         .poll(wgpu::PollType::Wait {
@@ -874,6 +893,8 @@ pub(crate) fn read_texture_rgba8(
         .recv_timeout(timeout)
         .map_err(|_| "staged field readback map callback was not observed".to_string())?
         .map_err(|error| format!("staged field readback map: {error}"))?;
+    #[cfg(feature = "field-costs")]
+    drop(waiting);
     let mapped = buffer
         .slice(..)
         .get_mapped_range()

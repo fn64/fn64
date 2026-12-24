@@ -521,6 +521,8 @@ pub(crate) fn present_render_backend(
         "live VI presentation noise seed must match its exact retrace edge"
     );
     let started = time_pump_stages().then(std::time::Instant::now);
+    #[cfg(feature = "field-costs")]
+    let _cost = fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Vi);
     let observation_started = crate::render_observation::vi_scanout_started();
     let (rdram, allocation_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
     // SAFETY: every retrace presentation runs after device commit and before

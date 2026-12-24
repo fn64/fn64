@@ -18,6 +18,8 @@ pub mod diagnostics;
 pub mod dpc_schedule;
 pub mod executor;
 mod executor_census;
+#[cfg(feature = "field-costs")]
+pub mod field_costs;
 pub mod mesgqueue;
 pub mod mmio;
 pub mod multiplayer;

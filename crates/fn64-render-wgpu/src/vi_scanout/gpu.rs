@@ -419,6 +419,8 @@ impl GpuViScanoutPass {
                     continue;
                 }
                 let band = columns.end - columns.start;
+                #[cfg(feature = "field-costs")]
+                let _upload = fn64_runtime::field_costs::upload((band * height * 4) as usize);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         origin: wgpu::Origin3d {
@@ -688,19 +690,32 @@ impl GpuViScanoutPass {
                 let src_pixels = slice.source_dimensions.pixel_count();
                 self.ensure_planes(src_pixels);
                 self.ensure_cpu_upload_buffers(hull_len, src_pixels);
+                #[cfg(feature = "field-costs")]
+                let stage =
+                    fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Stage);
                 slice
                     .memory
                     .copy_storage_range(hull_start, hull_len, &mut self.cpu_rdram_scratch);
+                #[cfg(feature = "field-costs")]
+                drop(stage);
                 let upload = self
                     .cpu_upload
                     .as_ref()
                     .expect("cpu upload buffers just ensured");
+                #[cfg(feature = "field-costs")]
+                let _upload = fn64_runtime::field_costs::upload(self.cpu_rdram_scratch.len());
                 self.queue
                     .write_buffer(&upload.rdram_buf, 0, &self.cpu_rdram_scratch);
 
+                #[cfg(feature = "field-costs")]
+                drop(_upload);
                 let has_cov =
                     slice.format == ViPixelFormat::Rgba16 && slice.hidden_coverage.is_some();
                 if has_cov {
+                    #[cfg(feature = "field-costs")]
+                    let packing = fn64_runtime::field_costs::picture(
+                        fn64_runtime::field_costs::Picture::CoveragePack,
+                    );
                     let hidden = slice.hidden_coverage.expect("checked above");
                     self.cpu_cov_bytes_scratch.clear();
                     self.cpu_cov_bytes_scratch.reserve(src_pixels * 4);
@@ -716,6 +731,11 @@ impl GpuViScanoutPass {
                                 .extend_from_slice(&cov.to_le_bytes());
                         }
                     }
+                    #[cfg(feature = "field-costs")]
+                    drop(packing);
+                    #[cfg(feature = "field-costs")]
+                    let _upload =
+                        fn64_runtime::field_costs::upload(self.cpu_cov_bytes_scratch.len());
                     self.queue
                         .write_buffer(&upload.cov_buf, 0, &self.cpu_cov_bytes_scratch);
                 }
@@ -776,9 +796,13 @@ impl GpuViScanoutPass {
             origin_offset_bytes,
             has_external_cov,
         );
+        #[cfg(feature = "field-costs")]
+        let _upload = fn64_runtime::field_costs::upload(uniforms.as_bytes().len());
         self.queue
             .write_buffer(&self.uniform_buf, 0, &uniforms.as_bytes());
 
+        #[cfg(feature = "field-costs")]
+        drop(_upload);
         let src_wg_x = src_dims.width().div_ceil(8);
         let src_wg_y = src_dims.height().div_ceil(8);
         let dst_wg_x = dst_dims.width().div_ceil(8);
@@ -1046,6 +1070,9 @@ impl ViScanoutPass for GpuViScanoutPass {
         });
         self.sync_wait_total += 1;
         let read_result: Result<(), RenderError> = (|| {
+            #[cfg(feature = "field-costs")]
+            let waiting =
+                fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::GpuWait);
             self.device
                 .poll(wgpu::PollType::Wait {
                     submission_index: None,
@@ -1064,10 +1091,15 @@ impl ViScanoutPass for GpuViScanoutPass {
                     backend: "render-wgpu-vi-scanout",
                     reason: format!("GPU VI scanout readback map failed: {err}"),
                 })?;
+            #[cfg(feature = "field-costs")]
+            drop(waiting);
             let mapped = slice.get_mapped_range().map_err(|err| RenderError::Backend {
                 backend: "render-wgpu-vi-scanout",
                 reason: format!("GPU VI scanout mapped range failed: {err}"),
             })?;
+            #[cfg(feature = "field-costs")]
+            let _cost =
+                fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::Stage);
             out_buf.clear();
             out_buf.extend_from_slice(&mapped);
             drop(mapped);
