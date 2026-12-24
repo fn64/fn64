@@ -478,6 +478,7 @@ pub(crate) struct ExecutionState {
     boundaries: std::cell::Cell<u8>,
     native_image_written: std::cell::Cell<bool>,
     pub(crate) clock: crate::cpi::ClockState,
+    read_observer: std::cell::Cell<Option<ReadObserver>>,
     guest_writes: GuestWriteState,
 }
 
@@ -502,6 +503,12 @@ impl ExecutionState {
         const REQUESTS: u8 =
             PostInstructionBoundaries::EXECUTABLE_WRITE | PostInstructionBoundaries::WATCHED_STORE;
         self.boundaries.get() & REQUESTS != 0
+    }
+
+    /// Whether somebody wants every load. Generated code of a span tells nobody.
+    #[inline]
+    pub(crate) fn reads_are_observed(&self) -> bool {
+        self.read_observer.get().is_some()
     }
 
     fn retired(&self) -> (u32, u32) {
@@ -594,9 +601,6 @@ thread_local! {
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
-    static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
-        std::cell::Cell::new(None)
-    };
     static RCP_INTERRUPT_LINE: std::cell::Cell<Option<RcpInterruptLine>> = const {
         std::cell::Cell::new(None)
     };
@@ -617,6 +621,7 @@ thread_local! {
             boundaries: std::cell::Cell::new(0),
             native_image_written: std::cell::Cell::new(false),
             clock: crate::cpi::ClockState::new(),
+            read_observer: std::cell::Cell::new(None),
             guest_writes: GuestWriteState::new(),
         }
     };
@@ -840,7 +845,7 @@ pub fn set_write_observer(observer: Option<WriteObserver>) -> Option<WriteObserv
 /// or clear itself; recursive checked loads recursively invoke it. A callback
 /// panic propagates after the backing read and leaves the callback installed.
 pub fn set_read_observer(observer: Option<ReadObserver>) -> Option<ReadObserver> {
-    READ_OBSERVER.with(|slot| slot.replace(observer))
+    with_execution(|execution| execution.read_observer.replace(observer))
 }
 
 /// Install the live executable-owner callback and clear any request belonging
@@ -1690,14 +1695,12 @@ impl<'a> Rdram<'a> {
     #[inline]
     fn notify_translated_rdram_read(vaddr: u64, len: u32) {
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
-            READ_OBSERVER.with(|slot| {
-                if let Some(observer) = slot.get() {
-                    observer(GuestReadEvent {
-                        physical_offset: offset,
-                        len,
-                    });
-                }
-            });
+            if let Some(observer) = with_execution(|execution| execution.read_observer.get()) {
+                observer(GuestReadEvent {
+                    physical_offset: offset,
+                    len,
+                });
+            }
         }
     }
 
@@ -2309,20 +2312,47 @@ impl<'a> Rdram<'a> {
             .is_ok_and(|address| width == 4 || self.dword_backed(address))
     }
 
-    /// Whether an access of `width` bytes at `vaddr` translates and lands
-    /// wholly in RDRAM, where no device sees it. Alignment is not checked.
-    #[inline]
-    pub fn is_rdram_access(
+    /// Where a span may make a data access of `width` bytes: it succeeds, and
+    /// only RDRAM sees it. The answer is the same place in KSEG0, for which the
+    /// accessors without a translation of their own cannot fail. `None` ends the
+    /// span.
+    #[inline(always)]
+    pub fn span_address(
         &self,
         ctx: &RecompContext,
         vaddr: u64,
         access: DataAccessKind,
         width: u64,
-    ) -> bool {
-        Self::translated_backing_address(ctx, vaddr & !(width - 1), access).is_ok_and(|address| {
-            Self::physical_rdram_offset(address)
-                .is_some_and(|offset| self.storage_range_backed(offset as usize, width as usize))
-        })
+        any_alignment: bool,
+    ) -> Option<u64> {
+        let below = vaddr & (width - 1);
+        if below != 0 && !any_alignment {
+            return None;
+        }
+        if ctx.maps_kseg_directly(vaddr) {
+            let offset = vaddr & 0x1fff_ffff;
+            let start = (offset - below) as usize;
+            if offset < RDRAM_LEN as u64 && self.mem.get(start..start + width as usize).is_some() {
+                return Some(RDRAM_VBASE | offset);
+            }
+        }
+        self.span_address_slow(ctx, vaddr, access, width)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn span_address_slow(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        access: DataAccessKind,
+        width: u64,
+    ) -> Option<u64> {
+        let below = vaddr & (width - 1);
+        let address = Self::translated_backing_address(ctx, vaddr - below, access).ok()?;
+        let offset = Self::physical_rdram_offset(address)?;
+        self.storage_range_backed(offset as usize, width as usize)
+            .then_some(RDRAM_VBASE | u64::from(offset) | below)
     }
 
     #[inline]

@@ -477,12 +477,17 @@ pub fn own_stall(word: u32) -> u32 {
 /// Extra PCycles `next` waits for `prev`, the instruction before it.
 #[inline]
 pub fn interlock_stall(prev: u32, next: u32) -> u32 {
+    // Only COP1, loads and stores hold the next word up, and no opcode below
+    // is one of them.
+    if opcode(prev) < COP1 {
+        return 0;
+    }
     interlock(prev, next)
 }
 
 /// Extra PCycles of `word`, including its interlock with `prev`.
 pub fn instruction_stall(prev: Option<u32>, word: u32) -> u32 {
-    own_stall(word) + prev.map_or(0, |prev| interlock(prev, word))
+    own_stall(word) + prev.map_or(0, |prev| interlock_stall(prev, word))
 }
 
 /// `stalls[k]` is the static stall of the first `k + 1` instructions of a
@@ -516,6 +521,17 @@ mod tests {
     const C_EQ_S_F0_F2: u32 = 0x4602_0032;
     const BC1T: u32 = 0x4501_0003;
     const LWC1_F0: u32 = 0xC7A0_0000;
+
+    #[test]
+    fn no_opcode_below_cop1_holds_the_next_word_up() {
+        let nexts = [ADDU_T1_T0_T0, SW_T0_0_SP, LWC1_F0, DIV_S_F0_F2_F4, BC1T];
+        for opcode in 0..COP1 {
+            // t0 as target and destination, with every function code.
+            for prev in (0..64).map(|function| opcode << 26 | 0x0008_4000 | function) {
+                assert!(nexts.iter().all(|&next| interlock(prev, next) == 0));
+            }
+        }
+    }
 
     #[test]
     fn a_load_stalls_only_the_next_instruction_that_names_its_register() {

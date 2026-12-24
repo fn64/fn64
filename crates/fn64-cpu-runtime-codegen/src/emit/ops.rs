@@ -429,6 +429,7 @@ pub(super) fn emit_bank_address_exception(
             } else {
                 "executed"
             },
+            in_span: false,
         },
     );
     true
@@ -586,10 +587,19 @@ pub(super) enum MemFault {
         epc: u32,
         branch_delay: bool,
         retired: &'static str,
+        /// The word already has the address in `at`, where the access cannot fail.
+        in_span: bool,
     },
 }
 
 impl MemFault {
+    fn address(self, base: Reg, off: i16) -> String {
+        match self {
+            Self::Fault { in_span: true, .. } => "at".to_string(),
+            _ => format!("Rdram::eff_addr({}, {})", r(base), off),
+        }
+    }
+
     fn site(self) -> String {
         match self {
             Self::Panic => unreachable!("panicking memory accesses do not have a typed fault site"),
@@ -637,7 +647,7 @@ impl MemFault {
 
     fn store(self, out: &mut String, unchecked: &str, checked: &str) {
         match self {
-            Self::Panic => {
+            Self::Panic | Self::Fault { in_span: true, .. } => {
                 let _ = writeln!(out, "            {unchecked}");
             }
             Self::Fault { .. } => {
@@ -658,7 +668,7 @@ impl MemFault {
         consume: impl FnOnce(&str) -> String,
     ) {
         match self {
-            Self::Panic => {
+            Self::Panic | Self::Fault { in_span: true, .. } => {
                 let _ = writeln!(out, "            {}", consume(unchecked));
             }
             Self::Fault { .. } => {
@@ -676,6 +686,9 @@ impl MemFault {
 pub(super) fn emit_ll(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg, off: i16) {
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
     match mem_fault {
+        MemFault::Fault { in_span: true, .. } => {
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(at); ctx.set_r32({rt}, value); ctx.set_ll_reservation(addr, 4); }}");
+        }
         MemFault::Panic => {
             let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(addr); ctx.set_r32({rt}, value); ctx.set_ll_reservation(addr, 4); }}");
         }
@@ -688,6 +701,9 @@ pub(super) fn emit_ll(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg,
 pub(super) fn emit_lld(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg, off: i16) {
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
     match mem_fault {
+        MemFault::Fault { in_span: true, .. } => {
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(at); ctx.set_r({rt}, value); ctx.set_ll_reservation(addr, 8); }}");
+        }
         MemFault::Panic => {
             let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(addr); ctx.set_r({rt}, value); ctx.set_ll_reservation(addr, 8); }}");
         }
@@ -712,6 +728,9 @@ pub(super) fn emit_sc(
         (ru32(rt), 4, "store_w", "try_store_w_translated")
     };
     match mem_fault {
+        MemFault::Fault { in_span: true, .. } => {
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.take_ll_reservation(addr, {width}) {{ mem.{store}(at, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+        }
         MemFault::Panic => {
             let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.take_ll_reservation(addr, {width}) {{ mem.{store}(addr, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
         }
@@ -965,79 +984,79 @@ pub(super) fn emit_straight(
         // --- Loads ---
         Lw { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_w(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_w_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_w({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_w_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r32({rt}, {value});"),
         ),
         Lwu { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_w(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_w_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_w({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_w_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value} as u32 as u64);"),
         ),
         Ll { rt, base, off } => emit_ll(out, *mem_fault, rt, base, off),
         Lh { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_h(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_h_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_h({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_h_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r32({rt}, {value} as i32);"),
         ),
         Lhu { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_hu(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_hu_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_hu({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_hu_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value} as u64);"),
         ),
         Lb { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_b(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_b_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_b({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_b_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r32({rt}, {value} as i32);"),
         ),
         Lbu { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_bu(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_bu_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_bu({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_bu_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value} as u64);"),
         ),
         Lwl { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_wl(ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_wl_translated(ctx, ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_wl(ctx.r({rt}), {})", mem_fault.address(base, off)),
+            &format!("mem.try_load_wl_translated(ctx, ctx.r({rt}), {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r32({rt}, {value});"),
         ),
         Lwr { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_wr(ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_wr_translated(ctx, ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_wr(ctx.r({rt}), {})", mem_fault.address(base, off)),
+            &format!("mem.try_load_wr_translated(ctx, ctx.r({rt}), {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r32({rt}, {value});"),
         ),
 
         // --- Stores ---
         Sw { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_w(Rdram::eff_addr({}, {}), {});", r(base), off, ru32(rt)),
-            &format!("mem.try_store_w_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru32(rt)),
+            &format!("mem.store_w({}, {});", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_w_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
         ),
         Sh { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_h(Rdram::eff_addr({}, {}), {} as u16);", r(base), off, ru32(rt)),
-            &format!("mem.try_store_h_translated(ctx, Rdram::eff_addr({}, {}), {} as u16)", r(base), off, ru32(rt)),
+            &format!("mem.store_h({}, {} as u16);", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_h_translated(ctx, {}, {} as u16)", mem_fault.address(base, off), ru32(rt)),
         ),
         Sb { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_b(Rdram::eff_addr({}, {}), {} as u8);", r(base), off, ru32(rt)),
-            &format!("mem.try_store_b_translated(ctx, Rdram::eff_addr({}, {}), {} as u8)", r(base), off, ru32(rt)),
+            &format!("mem.store_b({}, {} as u8);", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_b_translated(ctx, {}, {} as u8)", mem_fault.address(base, off), ru32(rt)),
         ),
         Swl { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_wl(Rdram::eff_addr({}, {}), {});", r(base), off, ru32(rt)),
-            &format!("mem.try_store_wl_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru32(rt)),
+            &format!("mem.store_wl({}, {});", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_wl_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
         ),
         Swr { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_wr(Rdram::eff_addr({}, {}), {});", r(base), off, ru32(rt)),
-            &format!("mem.try_store_wr_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru32(rt)),
+            &format!("mem.store_wr({}, {});", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_wr_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
         ),
         Sc { rt, base, off } => emit_sc(out, *mem_fault, rt, base, off, false),
 
@@ -1156,39 +1175,39 @@ pub(super) fn emit_straight(
         // --- Doubleword loads ---
         Ld { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_d(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_d_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_d({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_d_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value});"),
         ),
         Lld { rt, base, off } => emit_lld(out, *mem_fault, rt, base, off),
         Ldl { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_dl(ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_dl_translated(ctx, ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_dl(ctx.r({rt}), {})", mem_fault.address(base, off)),
+            &format!("mem.try_load_dl_translated(ctx, ctx.r({rt}), {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value});"),
         ),
         Ldr { rt, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_dr(ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_dr_translated(ctx, ctx.r({rt}), Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_dr(ctx.r({rt}), {})", mem_fault.address(base, off)),
+            &format!("mem.try_load_dr_translated(ctx, ctx.r({rt}), {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_r({rt}, {value});"),
         ),
 
         // --- Doubleword stores ---
         Sd { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_d(Rdram::eff_addr({}, {}), {});", r(base), off, ru64(rt)),
-            &format!("mem.try_store_d_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru64(rt)),
+            &format!("mem.store_d({}, {});", mem_fault.address(base, off), ru64(rt)),
+            &format!("mem.try_store_d_translated(ctx, {}, {})", mem_fault.address(base, off), ru64(rt)),
         ),
         Sdl { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_dl(Rdram::eff_addr({}, {}), {});", r(base), off, ru64(rt)),
-            &format!("mem.try_store_dl_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru64(rt)),
+            &format!("mem.store_dl({}, {});", mem_fault.address(base, off), ru64(rt)),
+            &format!("mem.try_store_dl_translated(ctx, {}, {})", mem_fault.address(base, off), ru64(rt)),
         ),
         Sdr { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_dr(Rdram::eff_addr({}, {}), {});", r(base), off, ru64(rt)),
-            &format!("mem.try_store_dr_translated(ctx, Rdram::eff_addr({}, {}), {})", r(base), off, ru64(rt)),
+            &format!("mem.store_dr({}, {});", mem_fault.address(base, off), ru64(rt)),
+            &format!("mem.try_store_dr_translated(ctx, {}, {})", mem_fault.address(base, off), ru64(rt)),
         ),
         Scd { rt, base, off } => emit_sc(out, *mem_fault, rt, base, off, true),
 
@@ -1236,25 +1255,25 @@ pub(super) fn emit_straight(
         // --- COP1 loads/stores ---
         Lwc1 { ft, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_w(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_w_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_w({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_w_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_f_bits({ft}, {value} as u32);"),
         ),
         Swc1 { ft, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_w(Rdram::eff_addr({}, {}), ctx.f_bits({ft}));", r(base), off),
-            &format!("mem.try_store_w_translated(ctx, Rdram::eff_addr({}, {}), ctx.f_bits({ft}))", r(base), off),
+            &format!("mem.store_w({}, ctx.f_bits({ft}));", mem_fault.address(base, off)),
+            &format!("mem.try_store_w_translated(ctx, {}, ctx.f_bits({ft}))", mem_fault.address(base, off)),
         ),
         Ldc1 { ft, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_d(Rdram::eff_addr({}, {}))", r(base), off),
-            &format!("mem.try_load_d_translated(ctx, Rdram::eff_addr({}, {}))", r(base), off),
+            &format!("mem.load_d({})", mem_fault.address(base, off)),
+            &format!("mem.try_load_d_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_d_transfer_bits({ft}, {value});"),
         ),
         Sdc1 { ft, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_d(Rdram::eff_addr({}, {}), ctx.d_transfer_bits({ft}));", r(base), off),
-            &format!("mem.try_store_d_translated(ctx, Rdram::eff_addr({}, {}), ctx.d_transfer_bits({ft}))", r(base), off),
+            &format!("mem.store_d({}, ctx.d_transfer_bits({ft}));", mem_fault.address(base, off)),
+            &format!("mem.try_store_d_translated(ctx, {}, ctx.d_transfer_bits({ft}))", mem_fault.address(base, off)),
         ),
 
         // --- Single-precision arithmetic ---

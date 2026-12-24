@@ -3919,6 +3919,12 @@ ends. So it counts only its words and pays once, when it leaves
 A word that reads Count or Random first pays for the words up to it. Code of the
 issue clock that is entered outside a span traps.
 
+A native word translates its data address once, before it starts
+(`Rdram::span_address`). The answer is the KSEG0 address of the same RDRAM, or
+that the span ends here. The access itself then uses it and cannot fail.
+No turn starts while a read observer is installed, because native code does not
+report its loads. The stepper does.
+
 A plain word that turns out to raise an exception is undone: Random, FCSR, the
 link and the fetched tags are as before, and the stepper runs it. In a native
 turn that is `TurnAccount::abandon_word`. It puts back only FCSR and the link,

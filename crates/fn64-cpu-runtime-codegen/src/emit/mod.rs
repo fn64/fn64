@@ -747,7 +747,7 @@ fn emit_dense_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     clock.emit(&mut out);
-    let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
+    clock.emit_imports(&mut out);
     clock.emit_first_finish(&mut out, bank);
     let verify_each_word = verify_live_words && turns.is_none();
     if verify_each_word && !domain.issue_clock {
@@ -979,7 +979,10 @@ fn emit_dense_bank_runner_inner(
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_exception(&mut out, instr, vram, vram, false, bank, false)
-                && !emit_bank_address_exception(&mut out, instr, vram, vram, false, bank, false)
+                && (domain.issue_clock
+                    || !emit_bank_address_exception(
+                        &mut out, instr, vram, vram, false, bank, false,
+                    ))
             {
                 emit_straight(
                     &mut out,
@@ -990,6 +993,7 @@ fn emit_dense_bank_runner_inner(
                         epc: vram,
                         branch_delay: false,
                         retired: "executed",
+                        in_span: domain.issue_clock,
                     },
                 );
             }
@@ -1176,7 +1180,7 @@ fn emit_sparse_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     clock.emit(&mut out);
-    let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
+    clock.emit_imports(&mut out);
     clock.emit_first_finish(&mut out, bank.bank);
     let _ = writeln!(
         out,
@@ -1279,9 +1283,10 @@ fn emit_sparse_bank_runner_inner(
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank.bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank.bank, false)
                 && !emit_bank_exception(&mut out, instr, vram, vram, false, bank.bank, false)
-                && !emit_bank_address_exception(
-                    &mut out, instr, vram, vram, false, bank.bank, false,
-                )
+                && (domain.issue_clock
+                    || !emit_bank_address_exception(
+                        &mut out, instr, vram, vram, false, bank.bank, false,
+                    ))
             {
                 emit_straight(
                     &mut out,
@@ -1292,6 +1297,7 @@ fn emit_sparse_bank_runner_inner(
                         epc: vram,
                         branch_delay: false,
                         retired: "executed",
+                        in_span: domain.issue_clock,
                     },
                 );
             }
@@ -1378,6 +1384,14 @@ impl TurnClock {
         });
     }
 
+    fn emit_imports(self, out: &mut String) {
+        out.push_str(match self.0 {
+            None => "    use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};\n",
+            // No data access of a span fails.
+            Some(_) => "    use fn64_cpu_runtime::DataAccessKind;\n",
+        });
+    }
+
     /// `finish!` as it is before the first word. On the issue clock no turn has
     /// started, so there is nothing to pay.
     fn emit_first_finish(self, out: &mut String, bank: BankId) {
@@ -1428,7 +1442,6 @@ fn emit_turn_start(out: &mut String, policy: fn64_cpu_runtime::cpi::TransferPoli
     }}
     macro_rules! finish {{
         (BlockExit::Fault(CpuFault {{ at: $at:expr, kind: CpuFaultKind::Exception {{ $($how:tt)* }} $(,)? }})) => {{ raise!() }};
-        (address_error($($how:tt)*)) => {{ raise!() }};
         ($exit:expr) => {{ break 'turn $exit }};
     }}"#
     );
@@ -1448,25 +1461,25 @@ enum SpanWord {
 fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord {
     use fn64_cpu_runtime::span::{encoded_base, link_register, never_runs, Traces};
     let instr = decode(word);
-    let mut refusals = Vec::new();
+    let mut misaligned_target = None;
+    let mut access = None;
     let refused;
     if instr.has_delay_slot() {
         if let Instruction::Jr { rs } | Instruction::Jalr { rs, .. } = instr {
-            refusals.push(format!("ctx.r_u32({rs}) & 3 != 0"));
+            misaligned_target = Some(format!("ctx.r_u32({rs}) & 3 != 0"));
         }
         match slot.map(|slot| (slot, decode(slot))) {
             Some((slot_word, slot)) if !slot.is_prohibited_in_delay_slot() => {
-                let access = refused_access(slot_word);
+                access = span_address(slot_word);
                 // The slot sees the new link, so its address is not known yet.
                 let on_link = link_register(instr) == Some(encoded_base(slot_word));
                 refused = never_runs(slot) || on_link && access.is_some();
-                refusals.extend(access);
             }
             _ => refused = true,
         }
     } else {
         refused = never_runs(instr);
-        refusals.extend(refused_access(word));
+        access = span_address(word);
     }
     let stop =
         "finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));";
@@ -1474,8 +1487,14 @@ fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord 
         let _ = writeln!(out, "            {stop}");
         return SpanWord::Refused;
     }
-    if !refusals.is_empty() {
-        let _ = writeln!(out, "            if {} {{ {stop} }}", refusals.join(" || "));
+    if let Some(misaligned) = misaligned_target {
+        let _ = writeln!(out, "            if {misaligned} {{ {stop} }}");
+    }
+    if let Some(access) = access {
+        let _ = writeln!(
+            out,
+            "            let Some(at) = {access} else {{ {stop} }};"
+        );
     }
     let traces = Traces::of(instr, slot.map(decode));
     if traces.is_some_and(|traces| traces.fcsr) {
@@ -1487,8 +1506,8 @@ fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord 
     SpanWord::Checked
 }
 
-/// The condition under which a span may not make the data access of `word`.
-fn refused_access(word: u32) -> Option<String> {
+/// The place of the data access of `word`, if a span may make it.
+fn span_address(word: u32) -> Option<String> {
     let (access, width) = fn64_cpu_runtime::span::data_access(decode(word))?;
     let any_alignment = fn64_cpu_runtime::span::takes_any_alignment(decode(word));
     let (base, offset) = (
@@ -1496,7 +1515,7 @@ fn refused_access(word: u32) -> Option<String> {
         word as u16 as i16,
     );
     Some(format!(
-        "!fn64_cpu_runtime::span::may_access(ctx, mem, Rdram::eff_addr(ctx.r({base}), {offset}), DataAccessKind::{access:?}, {width}, {any_alignment})"
+        "mem.span_address(ctx, Rdram::eff_addr(ctx.r({base}), {offset}), DataAccessKind::{access:?}, {width}, {any_alignment})"
     ))
 }
 
@@ -1529,7 +1548,7 @@ const BLOCK_CLOCK: &str = r#"    let mut stall = 0u32;
 const ISSUE_CLOCK: &str = r#"    let mut pc = entry.pc.get();
     macro_rules! clock {
         (straight $word:expr) => { executed += 1; };
-        (fault $($run:tt)*) => { fn64_cpu_runtime::span::checked_access_failed(pc) };
+        (fault $($run:tt)*) => { compile_error!("a data access of a span cannot fail") };
         ($($block_clock:tt)*) => {};
     }
 "#;
@@ -1840,7 +1859,10 @@ fn emit_bank_control_transfer(
                     && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                     && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
-                    && !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true)
+                    && (domain.issue_clock
+                        || !emit_bank_address_exception(
+                            out, delay, delay_vram, vram, true, bank, true,
+                        ))
                 {
                     emit_straight(
                         out,
@@ -1851,6 +1873,7 @@ fn emit_bank_control_transfer(
                             epc: vram,
                             branch_delay: true,
                             retired: "(executed - 2)",
+                            in_span: domain.issue_clock,
                         },
                     );
                 }

@@ -19,7 +19,9 @@ pub fn within<R>(room: Option<u32>, run: impl FnOnce() -> R) -> R {
             with_execution(|execution| execution.clock.room.set(self.0));
         }
     }
-    let _restore = Restore(with_execution(|execution| execution.clock.room.replace(room)));
+    let _restore = Restore(with_execution(|execution| {
+        execution.clock.room.replace(room)
+    }));
     run()
 }
 
@@ -86,19 +88,6 @@ pub fn takes_any_alignment(instr: Instruction) -> bool {
 /// The base register of a load or store. All of them encode it alike.
 pub fn encoded_base(word: u32) -> u8 {
     (word >> 21 & 31) as u8
-}
-
-/// Whether a span may make this data access: it succeeds, and only RDRAM sees it.
-#[inline]
-pub fn may_access(
-    ctx: &RecompContext,
-    mem: &Rdram<'_>,
-    addr: u64,
-    access: DataAccessKind,
-    width: u64,
-    any_alignment: bool,
-) -> bool {
-    (any_alignment || addr & (width - 1) == 0) && mem.is_rdram_access(ctx, addr, access, width)
 }
 
 /// The register `branch` writes its return address to.
@@ -264,7 +253,7 @@ pub struct TurnAccount {
 
 impl TurnAccount {
     /// Open the account of the turn at `entry`, and say how far it may go, or
-    /// `None` if its first word might end too late.
+    /// `None` if its first word might end too late or if its loads would be missed.
     #[inline]
     pub fn open(
         entry: ExecutionKey,
@@ -272,10 +261,18 @@ impl TurnAccount {
         words: &'static [u32],
         costs: &'static [u64],
     ) -> Option<(Self, InstructionBudget)> {
-        let (room, predecessor) = with_execution(|execution| {
-            (room_left(execution), execution.clock.predecessor.get())
+        let (room, predecessor, observed) = with_execution(|execution| {
+            let predecessor = execution.clock.predecessor.get();
+            (
+                room_left(execution),
+                predecessor,
+                execution.reads_are_observed(),
+            )
         });
         let room = room.unwrap_or_else(|| outside_a_span(entry));
+        if observed {
+            return None;
+        }
         let mut account = Self {
             entry,
             words,
@@ -451,14 +448,6 @@ pub fn exit_after_plain_word(
         .then(|| BlockExit::Checkpoint(ExecutionKey::new(source_bank, next_pc)))
 }
 
-/// A generated word checks its data access before it starts. After that the
-/// access cannot fail.
-#[cold]
-#[inline(never)]
-pub fn checked_access_failed(pc: u32) -> ! {
-    panic!("the span at {pc:#010x} made a data access that its own check had refused")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +620,101 @@ mod tests {
             crate::take_mmio_stall_cycles();
         });
         assert_eq!(room(), None);
+    }
+
+    /// The place that a span accesses is the one the word translates to, and it
+    /// has none exactly where the word would raise or reach something else.
+    #[test]
+    fn a_span_accesses_what_the_word_does() {
+        use crate::runtime::TranslatedDataAddress::{Direct, DirectPhysical, Mapped};
+        const LEN: usize = 0x3000;
+        const VALID: u32 = 0b11;
+        const DIRTY: u32 = 0b111;
+        let mut bytes: Vec<u8> = (0..LEN).map(|at| (at * 7 + at / 251) as u8).collect();
+        let mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let pages =
+            [(1, DIRTY), (2, VALID), (0, 0), (3, DIRTY)].map(|(page, bits)| page << 6 | bits);
+        for (index, pair) in pages.chunks(2).enumerate() {
+            let entry = crate::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x0040_0000 + 0x2000 * index as u64,
+                entry_lo0: pair[0] | 1,
+                entry_lo1: pair[1] | 1,
+            };
+            ctx.tlb_entries.write(index, entry);
+        }
+        let kseg0 = 0xffff_ffff_8000_0000u64;
+        let bases = [
+            kseg0,
+            kseg0 + LEN as u64,
+            kseg0 + 0x2000_0000,
+            kseg0 + 0x2000_0000 + LEN as u64,
+            kseg0 + 0x4000_0000,
+            0x8000_0000,
+            0x0040_1000,
+            0x0040_2000,
+            0x0040_3000,
+            0x0040_4000,
+            0x9000_0000_0000_0000,
+            0x9000_0000_0000_0000 + LEN as u64,
+        ];
+        let mut allowed = [0; 2];
+        for status in [0, 1 << 7, 1 << 4, 1 << 4 | 1 << 1, 1 << 3, 1 << 2] {
+            ctx.cop0_status = status;
+            for addr in bases
+                .iter()
+                .flat_map(|&base| (0..24).map(move |at| base - 12 + at))
+            {
+                for (kind, width) in [1, 2, 4, 8].into_iter().flat_map(|width| {
+                    [
+                        (DataAccessKind::Load, width),
+                        (DataAccessKind::Store, width),
+                    ]
+                }) {
+                    let below = addr & (width - 1);
+                    let physical = match ctx.translate_data_address(addr - below, kind) {
+                        Ok(Direct(address)) => Some(address & 0x1fff_ffff),
+                        Ok(DirectPhysical(physical) | Mapped(physical)) => Some(physical.into()),
+                        Err(_) => None,
+                    };
+                    let want = physical
+                        .filter(|physical| physical + width <= LEN as u64)
+                        .map(|physical| kseg0 | physical | below);
+                    let case = format!("{status:#x} {addr:#x} {kind:?} {width}");
+                    assert_eq!(
+                        mem.span_address(&ctx, addr, kind, width, true),
+                        want,
+                        "{case}"
+                    );
+                    let want = want.filter(|_| below == 0);
+                    let place = mem.span_address(&ctx, addr, kind, width, false);
+                    assert_eq!(place, want, "{case}");
+                    allowed[usize::from(place.is_some())] += 1;
+                    if let (Some(at), DataAccessKind::Load, 4) = (place, kind, width) {
+                        assert_eq!(mem.try_load_w_translated(&ctx, addr), Ok(mem.load_w(at)));
+                    }
+                }
+            }
+        }
+        assert!(allowed.iter().all(|&count| count > 500), "{allowed:?}");
+    }
+
+    #[test]
+    fn no_turn_starts_while_somebody_observes_the_loads() {
+        let words = &[LW_T0, 0];
+        let costs: &[u64] = Box::leak(word_costs(START, words).into_boxed_slice());
+        let key = ExecutionKey::new(BankId::new(1), GuestPc::new(START));
+        let whole = InstructionBudget::new(4096).unwrap();
+        let open = || {
+            within(Some(1000), || {
+                TurnAccount::open(key, whole, words, costs).is_some()
+            })
+        };
+        assert!(open());
+        let before = crate::set_read_observer(Some(|_| ()));
+        assert!(!open());
+        crate::set_read_observer(before);
+        assert!(open());
     }
 }

@@ -693,7 +693,10 @@ fn is_plain(
         return true;
     }
     if let Some((access, width)) = data_access(item.instr) {
-        return mem.is_rdram_access(ctx, encoded_address(item.word, ctx), access, width);
+        let address = encoded_address(item.word, ctx);
+        // A misaligned one still raises, but that is up to the word.
+        let place = mem.span_address(ctx, address, access, width, true);
+        return place.is_some();
     }
     !crate::span::never_runs(item.instr)
 }
