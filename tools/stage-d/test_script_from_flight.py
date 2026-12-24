@@ -49,6 +49,14 @@ class TestFlight(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 flight.convert(data, out)
 
+    def test_host_timing_cannot_change_the_replay(self):
+        timed = copy.deepcopy(TRACE)
+        timed[-1].update(timing=dict(elapsed_ns=50_000_000, full_speed_seconds=0,
+                                    whole_seconds=0, worst_second_ratio=None,
+                                    longest_gap_ns=21_000_000, new_pictures_per_second=20.0),
+                         inserted_ns=3000, removed_ns=0)
+        self.assertEqual(read(timed), read(TRACE))
+
     def test_close_and_boundaries(self):
         for i, change in [(0,dict(vi_edge_blanking=True)), (0,dict(engine="native")), (0,dict(field_clock="shell")),
                           (0,dict(engine_revision="unknown")), (0,dict(timing_stamp=None)),

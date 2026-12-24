@@ -632,6 +632,26 @@ It syncs at least once per second while writing and on close. A slow writer
 blocks the pump when all three buffers are in use. Footer `snapshot_ns`
 counts emulation-thread copy and enqueue time including such waits.
 
+On builds that report pacing, footer `timing` covers the interval between
+the first and last paced pump completions. Boot, window setup and writer
+drain are outside it. `elapsed_ns` and `longest_gap_ns` use the monotonic
+host clock. `full_speed_seconds` counts non-overlapping whole seconds
+with at least 98% of a second of guest cycles completed. Divide by
+`whole_seconds` for the share, unavailable if zero. `worst_second_ratio`
+is the minimum across sliding one-second windows, null for shorter runs.
+A pump contributes its cycles on completion, so a late burst cannot fill
+an earlier empty second. `new_pictures_per_second` counts the first
+successfully submitted game picture and subsequent changes to its post-VI
+hash per elapsed second. Skipped submissions, superseded pictures and
+redraws of the same image add nothing. This measures submissions to the
+window. The compositor can still drop a submission. Timing is null without
+two paced completions, including headless runs.
+
+Footer `inserted_ns` and `removed_ns` are the host audio stream's cumulative
+time added and removed by splicing through capture stop, null without stream
+counters. They exclude resampling corrections. All footer timing is diagnostic
+and excluded from replay comparison. Older recordings can omit these fields.
+
 Without a complete newline-terminated `complete` or `limit` footer the log is
 cut short. Preserve the prefix through the last complete line. The launcher
 reports that length even after a crash or torn write. The converter rejects

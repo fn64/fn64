@@ -1,4 +1,6 @@
 //! The private desktop lab. See tools/stage-d/README.md, "Recording play".
+mod timing;
+
 use super::{EmuCommand, Shell};
 use crate::{cli::Knobs, save_states::Warning};
 use fn64_boot_harness::field_replay::{fnv1a_64, HeadlessPolicy, TimingStamp};
@@ -134,10 +136,15 @@ struct Snapshot {
     picture: Vec<u8>,
 }
 
+struct Written {
+    file: File,
+    hashes: Vec<Option<u64>>,
+}
+
 struct Writer {
     ready: SyncSender<Snapshot>,
     free: Receiver<Snapshot>,
-    worker: JoinHandle<io::Result<File>>,
+    worker: JoinHandle<io::Result<Written>>,
 }
 
 impl Writer {
@@ -150,12 +157,15 @@ impl Writer {
         let worker = std::thread::Builder::new()
             .name("play-log".into())
             .spawn(move || {
+                let mut hashes = Vec::with_capacity(LIMIT as usize);
                 let mut frame = String::new();
                 let mut buffer = Vec::new();
                 let mut synced = Instant::now();
                 for mut row in jobs {
-                    if let Some(size) = row.size {
-                        frame = format!("{:016x}", fnv1a_64(&row.picture) ^ size);
+                    let hash = row.size.map(|size| fnv1a_64(&row.picture) ^ size);
+                    hashes.push(hash);
+                    if let Some(hash) = hash {
+                        frame = format!("{hash:016x}");
                     }
                     buffer.clear();
                     serde_json::to_writer(
@@ -182,7 +192,7 @@ impl Writer {
                     row.input.reads.clear();
                     let _ = recycle.send(row);
                 }
-                Ok(file)
+                Ok(Written { file, hashes })
             })?;
         Ok(Self {
             ready,
@@ -191,7 +201,7 @@ impl Writer {
         })
     }
 
-    fn finish(self) -> io::Result<File> {
+    fn finish(self) -> io::Result<Written> {
         drop(self.ready);
         self.worker
             .join()
@@ -216,6 +226,8 @@ pub(super) struct Recording {
     _source: fn64_abi::ControllerReadOverride,
     input: Rc<RefCell<Input>>,
     writer: Writer,
+    timing: timing::Timing,
+    rows: usize,
     elapsed: Duration,
     fields: u64,
     vi_begin: u64,
@@ -276,6 +288,8 @@ impl Recording {
             _source: source,
             input,
             writer: Writer::new(file)?,
+            timing: timing::Timing::new(),
+            rows: 0,
             elapsed: Duration::ZERO,
             fields: 0,
             vi_begin: 0,
@@ -307,6 +321,7 @@ impl Recording {
         .expect("the running guest owns RDRAM");
         self.writer.ready.send(row).map_err(|_| stopped())?;
         self.elapsed += start.elapsed();
+        self.rows += 1;
         self.fields = next_field(self.fields, vi_end - self.vi_begin);
         self.vi_begin = vi_end;
         self.advances = 0;
@@ -315,11 +330,17 @@ impl Recording {
     }
 
     fn finish(self, end: End) -> io::Result<()> {
-        let mut file = self.writer.finish()?;
+        let audio = fn64_abi::audio_stream_health();
+        let Written { mut file, hashes } = self.writer.finish()?;
+        let timing = self.timing.report(&hashes);
         writeln!(
             file,
             "{}",
-            serde_json::json!({"end":end, "fields":self.fields, "snapshot_ns":self.elapsed.as_nanos()})
+            serde_json::json!({
+                "end":end, "fields":self.fields, "snapshot_ns":self.elapsed.as_nanos(),
+                "timing":timing, "inserted_ns":audio.map(|h| h.inserted_ns),
+                "removed_ns":audio.map(|h| h.removed_ns),
+            })
         )?;
         file.sync_data()
     }
@@ -342,6 +363,18 @@ fn stop_reason(command: &EmuCommand) -> Option<End> {
 }
 
 impl Shell {
+    pub(super) fn play_completed(&mut self) {
+        if let (Some(r), Some(at)) = (&mut self.recording, self.perf.completed_at()) {
+            r.timing.complete(at, fn64_abi::sim_time(), r.rows - 1);
+        }
+    }
+
+    pub(super) fn play_submitted(&mut self, picture_at: Option<Instant>) {
+        if let (Some(r), Some(at)) = (&mut self.recording, picture_at) {
+            r.timing.submitted(at);
+        }
+    }
+
     pub(super) fn end_play(&mut self, end: End) {
         if let Some(recording) = self.recording.take() {
             let result = recording.finish(end);

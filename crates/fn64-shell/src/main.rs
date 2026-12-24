@@ -3686,6 +3686,10 @@ mod game {
             let presented_at = report.ended;
             self.perf.submitted(presented_at, record.picture_at);
             let game_surface = !report.overlay_open_before && !report.overlay_active_after;
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            if game_surface {
+                self.play_submitted(record.picture_at);
+            }
             if record.staged_render_scale > 1 && game_surface {
                 let index = geometry_scale_slot(record.staged_render_scale);
                 self.geometry_submitted[index] += 1;
@@ -4199,6 +4203,8 @@ mod game {
                 following_field,
                 Some((following_deadline, following_edge)),
             );
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            self.play_completed();
             // Outside `pump_wall`, so the diagnostic byte traversal is not
             // charged to emulated work; includes the bounded window's final pump.
             let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
