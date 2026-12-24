@@ -444,6 +444,29 @@ impl Start<'_> {
         }
     }
 
+    /// The first byte that `left` changed outside the stores it declared. The live
+    /// program keeps native code by those declarations, and both lanes share the
+    /// functions that make them.
+    fn undeclared(&self, left: &Left) -> Option<u32> {
+        const CHUNK: usize = 256;
+        let pairs = (self.machine.storage.chunks(CHUNK)).zip(left.machine.storage.chunks(CHUNK));
+        let changed = pairs
+            .enumerate()
+            .filter(|(_, (before, after))| before != after);
+        changed
+            .flat_map(|(chunk, (before, after))| {
+                let bytes = (0..before.len()).filter(|&at| before[at] != after[at]);
+                // Each guest word is stored in the byte order of the host.
+                bytes.map(move |at| (chunk * CHUNK + at) as u32 ^ 3)
+            })
+            .find(|&byte| {
+                !left.writes.iter().any(|write| {
+                    let (start, len) = write.range();
+                    (start..start + len).contains(&byte)
+                })
+            })
+    }
+
     /// The time of the instructions that `left` ran, booked at once from the cost
     /// tables, as a resident turn does it. CACHE costs nothing else there.
     fn timed(&self, left: &Left) -> Left {
@@ -1066,6 +1089,9 @@ fn compare_resident(
                     if (native.raw.is_err() || dynamic.raw.is_err()) && left.window == Some(true) {
                         own.machine.insert("open window".to_owned());
                     }
+                    if start.undeclared(left).is_some() {
+                        own.machine.insert("undeclared write".to_owned());
+                    }
                     let mut faults = left.fault().into_iter();
                     if faults.any(|fault| !enters_rightly(&left.machine.ctx, fault)) {
                         own.machine.insert("exception entry".to_owned());
@@ -1096,7 +1122,13 @@ fn compare_resident(
                 }
                 native
             }
-            None => start.dynamic(catalog, None),
+            None => {
+                let dynamic = start.dynamic(catalog, None);
+                if let Some(byte) = start.undeclared(&dynamic) {
+                    return Err(stop(format!("undeclared write at {byte:#x}")));
+                }
+                dynamic
+            }
         };
         if let Err(panic) = &left.raw {
             if neither_lane_models(panic) {
@@ -1217,11 +1249,12 @@ fn run_resident_generated(rounds: u64) {
 /// `instructions` is the budget of the first turn, and what is left of it that of
 /// each later one. A pair cannot be cut inside, so a turn that starts with one
 /// gets at least two.
-fn run_resident_cuts() {
+/// Only `expected` may differ. `unusual` seeds the registers.
+fn run_resident_cuts(unusual: bool, expected: &[Known]) {
     let mut differences = Differences::default();
     let mut known = std::collections::BTreeMap::new();
     let mut seen = Seen::default();
-    for program in PROGRAMS {
+    for (index, program) in PROGRAMS.iter().enumerate() {
         let mut catalog = cold_catalog();
         for instructions in 1..=2 * program.code.len() as u32 {
             for phase in 0..2 {
@@ -1232,7 +1265,7 @@ fn run_resident_cuts() {
                     later: Vec::new(),
                     budgets: None,
                     status: program.status,
-                    registers: None,
+                    registers: unusual.then(|| 0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1) << 24),
                     backed: STORAGE,
                 };
                 let result = compare_resident(program, &mut catalog, &script, phase, &mut seen);
@@ -1245,8 +1278,7 @@ fn run_resident_cuts() {
         "turns {} native {} known {known:?}",
         seen.turns, seen.native
     );
-    let count_in_slot = known.keys().all(|&cause| cause == Known::CountInDelaySlot);
-    if !count_in_slot {
+    if !known.keys().all(|cause| expected.contains(cause)) {
         differences
             .0
             .push("a known difference that no program has".to_owned());

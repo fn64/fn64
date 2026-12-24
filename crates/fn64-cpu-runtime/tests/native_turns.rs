@@ -685,7 +685,7 @@ const LONG_RUN: [u32; 102] = {
     (code[100], code[101]) = (JR_RA, NOP);
     code
 };
-const RESIDENT_CASES: [ResidentCase; 40] = {
+const RESIDENT_CASES: [ResidentCase; 43] = {
     const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
         ResidentCase {
             name,
@@ -927,6 +927,27 @@ const RESIDENT_CASES: [ResidentCase; 40] = {
                 OLD_T1,
             )
         },
+        // The budget ends between the two stores.
+        ResidentCase {
+            instructions: 1,
+            ..case(
+                "a store that the next one overwrites",
+                &[0xAFA8_0000, 0xAFA9_0000, JR_RA, NOP], // sw t0 and t1, 0(sp)
+                OLD_T1,
+            )
+        },
+        case(
+            "a byte in the middle of a word",
+            // sb t0, 1(sp); lbu t1, 1(sp)
+            &[0xA3A8_0001, 0x93A9_0001, JR_RA, NOP],
+            8,
+        ),
+        case(
+            "a double from COP1",
+            // sdc1 f4, 0(sp); lw t1, 4(sp)
+            &[0xF7A4_0000, 0x8FA9_0004, JR_RA, NOP],
+            0x3FC0_0000,
+        ),
         case("a run past the dynamic limit", &LONG_RUN, OLD_T1 + 5 * 100),
         // bnel zero, zero, +2; teq zero, t0
         case(
@@ -1051,7 +1072,6 @@ const MFC0_T2_COUNT: u32 = 0x400A_4800;
 /// first instruction and the end go through all combinations of `COUNT_OPS` and
 /// places as `index` grows; what lies between is drawn.
 fn counting(index: usize) -> Program {
-    const START: u32 = 0x8000_2000;
     const MISALIGNED_LW: u32 = 0x8FA8_0001;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1) << 24);
     let mut code = Vec::new();
@@ -1065,17 +1085,7 @@ fn counting(index: usize) -> Program {
         // program is then not compared.
         let read = place > 0 && COUNT_OPS[op] == MFC0_T2_COUNT;
         let op = if read && element > 0 { 0 } else { op };
-        // Each branch goes to the word behind its slot, taken or not.
-        let next = START + 4 * code.len() as u32 + 8;
-        code.extend(match place {
-            0 => None,
-            1 => Some(0x1000_0001), // beq zero, zero
-            2 => Some(0x1400_0001), // bne zero, zero
-            3 => Some(0x5000_0001), // beql zero, zero
-            4 => Some(0x5400_0001), // bnel zero, zero
-            _ => Some(0x0C00_0000 | next >> 2 & 0x03ff_ffff), // jal
-        });
-        code.push(COUNT_OPS[op]);
+        put_in_place(&mut code, place, COUNT_OPS[op]);
     }
     // `Known` has no read in a slot in front of a fetch that faults.
     let op = match (index % 5, COUNT_OPS[index / 5 % 6]) {
@@ -1091,7 +1101,74 @@ fn counting(index: usize) -> Program {
     });
     code.push(NOP);
     let len = code.len();
-    Program::new(&format!("counting_{index}"), START, &code, 0..len)
+    Program::new(&format!("counting_{index}"), PLACES_VA, &code, 0..len)
+}
+
+const PLACES_VA: u32 = 0x8000_2000;
+
+/// Append `word` in one of six places: straight, or in the slot of a transfer that
+/// goes on behind it, taken or not.
+fn put_in_place(code: &mut Vec<u32>, place: usize, word: u32) {
+    let next = PLACES_VA + 4 * code.len() as u32 + 8;
+    code.extend(match place {
+        0 => None,
+        1 => Some(0x1000_0001),                           // beq zero, zero
+        2 => Some(0x1400_0001),                           // bne zero, zero
+        3 => Some(0x5000_0001),                           // beql zero, zero
+        4 => Some(0x5400_0001),                           // bnel zero, zero
+        _ => Some(0x0C00_0000 | next >> 2 & 0x03ff_ffff), // jal
+    });
+    code.push(word);
+}
+
+/// Every form of store, into the same two words of data.
+const STORES: [u32; 15] = [
+    0xAFA8_0000, // sw t0, 0(sp)
+    0xAFA9_0004, // sw t1, 4(sp)
+    0xA7AA_0000, // sh t2, 0(sp)
+    0xA7AB_0002, // sh t3, 2(sp)
+    0xA3A8_0001, // sb t0, 1(sp)
+    0xA3A9_0003, // sb t1, 3(sp)
+    0xABAA_0001, // swl t2, 1(sp)
+    0xBBAB_0002, // swr t3, 2(sp)
+    0xFFA8_0000, // sd t0, 0(sp)
+    0xB3A9_0003, // sdl t1, 3(sp)
+    0xB7AA_0004, // sdr t2, 4(sp)
+    0xE7A3_0000, // swc1 f3, 0(sp)
+    0xF7A4_0000, // sdc1 f4, 0(sp)
+    0xE3AB_0000, // sc t3, 0(sp)
+    0xF3A8_0000, // scd t0, 0(sp)
+];
+
+/// Two stores after an LL, each pair of `STORES` once as `index` grows, and a few
+/// more. The second often overwrites the first.
+fn storing(index: usize) -> Program {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ (index as u64 + 1) << 24);
+    let mut code = vec![0xC3AC_0000]; // ll t4, 0(sp)
+    for op in [index % 15, index / 15 % 15] {
+        put_in_place(&mut code, rng.below(6) as usize, STORES[op]);
+    }
+    for _ in 0..2 {
+        put_in_place(&mut code, rng.below(6) as usize, rng.pick(&STORES));
+    }
+    code.extend([JR_RA, rng.pick(&STORES), NOP]);
+    let len = code.len();
+    Program::new(&format!("storing_{index}"), PLACES_VA, &code, 0..len)
+}
+
+/// At the end of a turn only the last value of each byte is left to compare. So
+/// the budget ends behind each store once.
+#[test]
+fn stores_match_wherever_the_budget_ends() {
+    let programs: Vec<_> = (0..225).map(storing).collect();
+    let stdout = harness(
+        "fn64_resident_turns_storing",
+        Form::Resident,
+        &programs,
+        7,
+        "    run_resident_cuts(true, &[]);",
+    );
+    print!("{stdout}");
 }
 
 /// A straight read of Count in a later dynamic block, one to nine instructions
@@ -1116,7 +1193,7 @@ fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
         Form::Resident,
         &programs,
         7,
-        "    run_resident_cuts();",
+        "    run_resident_cuts(false, &[Known::CountInDelaySlot]);",
     );
     print!("{stdout}");
 }
