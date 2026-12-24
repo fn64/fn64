@@ -1136,6 +1136,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 3d1f8b36c | A command resumed by a later END keeps the bytes it was exposed with, whatever the guest writes over them (#1026). | Rows whose guest reuses a command buffer before the END that completes a cut command. f9ad43f64c3a kept every picture |
 | af32194d1 | A FREEZE release between a CPU START and its END runs the older latched list and keeps the new START. Dropping a half command clears its busy bits (#1026). | Rows whose CPU writes DPC registers under FREEZE or polls the busy bits. f9ad43f64c3a kept every picture |
 | 0060ad188 | A FREEZE release that also changes XBUS finishes a cut command from its own bus instead of aborting (#1026, HARDWARE-AMBIGUITY 24). | None known. Rows signed `invalid stalled DPC continuation` |
+| d221d6fa0 | 58 unassigned COP0 functions (`0x42000000` to `0x43FFFFFF`) run as no-ops. They used to raise a reserved-instruction exception (#1008, HARDWARE-AMBIGUITY 25); simulation protocol 7. | None known; the corpus was not searched for these words. Every script stamped with protocol 6 |
+| 545915e29 | A ROM with an unknown IPL3 that holds an ELF executable boots from that ELF. It used to be refused (#1008, HARDWARE-AMBIGUITY 26). | Rows refused for an unknown IPL3 whose ROM holds an ELF. None known; the corpus was not searched |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs

@@ -462,7 +462,8 @@ with recording tools lives in `fn64-runtime` and is re-exported by
 to play timing or to a guest-visible result requires a protocol bump and fresh
 scripts. Protocol 5 changed what `DIV` by zero returns (#1139). Protocol 6
 changed what the RDP does with a command list that ends inside a command or is
-released from FREEZE (#1026).
+released from FREEZE (#1026). Protocol 7 made the unassigned COP0 functions no-ops
+instead of reserved-instruction exceptions (#1008).
 
 ### Bridge
 
