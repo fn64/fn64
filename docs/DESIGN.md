@@ -3836,8 +3836,8 @@ step the idle thread to the VI edge, and its loop is batched like any other.
 Only an empty run queue lets a host jump to the next device event. The block
 clock keeps both the rounding and the skip described above.
 
-Play uses the block clock. At direct native turn exit, `TurnTail::finish`
-passes the virtual entry PC to `cpi::charge_turn` for stalls and fetches.
+Play uses the block clock. At direct native turn exit, the runner passes the
+virtual entry PC to `cpi::charge_turn` for stalls and fetches.
 It assumes a contiguous physical span starting at the entry PC masked
 with `0x1fff_ffff`. Interlocks count only inside the turn. Matching the
 dynamic block clock requires one native turn per dynamic block, with
@@ -3849,9 +3849,9 @@ Native dense, sparse and fixed-turn runners use the same instruction
 emitter. The generator selects the turn macros from `TimingRevision::PLAY`
 and stamps that revision into the driver. The session rejects an image
 for another clock before installing its entry. Block runners charge the
-fetched prefix directly on normal and fault exits. Only issue runners
-track fetch undo and the preceding instruction. The issue build carries
-the predecessor over transfers. Synthetic clock fixtures compile separate
+fetched prefix directly on normal and fault exits. Issue runners exist only
+inside spans, described below, and keep an account of the turn instead. The
+issue build carries the predecessor over transfers. Synthetic clock fixtures compile separate
 block, carry and clear runners and select one at the test boundary.
 
 Dynamic dispatch selects a compiled variant of the same decoded loop at
@@ -3905,16 +3905,24 @@ Not plain (`fn64-cpu-runtime/src/span.rs`) are
 
 Whether a word still fits is decided from the static stalls and the lines
 resident now. A dynamic block asks `DynamicBasicBlockRef::fitting`. A native turn
-carries `TURN_COST`, the most that it can take from each entry with every line
-cold. Only when that is more than the span has left does it add up the real cost
-(`span::turn_budget`). A linked native entry asks again, with what the slice has
+carries `WORD_COSTS`, which holds for each word the most that a turn entered
+there can take with every line cold. Only when that is more than the span has left
+does it add up the real cost (`span::turn_budget`). A linked native entry asks again, with what the slice has
 spent by then. Native code is not entered in a span outside kernel mode, where
 its fetch would raise. A mapped native turn is left to the stepper, because its
 runner derives the cache line from the virtual address.
 
+A native turn runs in a line from its entry, and nothing sees the clock before it
+ends. So it counts only its words and pays once, when it leaves
+(`span::TurnAccount`): the static stalls, as a difference of two entries of
+`WORD_COSTS`, the lines it fetched, Random, and the predecessor for the next turn.
+A word that reads Count or Random first pays for the words up to it. Code of the
+issue clock that is entered outside a span traps.
+
 A plain word that turns out to raise an exception is undone: Random, FCSR, the
 link and the fetched tags are as before, and the stepper runs it. In a native
-turn that is `span::abandon_word`. A static transfer to an address that holds no
+turn that is `TurnAccount::abandon_word`. It puts back only FCSR and the link,
+because the word is not in the account yet. A static transfer to an address that holds no
 code is no fault of the jump on this clock. The target faults as a word of its
 own.
 

@@ -5,18 +5,10 @@
 //! against, that raises, or that might not end in time. The stepper runs that
 //! word. The dynamic lane and the generated runners both ask here.
 
-use std::cell::Cell;
-
-use crate::cpi::{self, FetchUnit, ICacheLine, TransferPolicy, TurnTail};
-use crate::execution::{
-    BlockExit, BlockRun, CpuFault, CpuFaultKind, ExecutionKey, GuestPc, InstructionBudget,
-};
-use crate::runtime::{BeforeAttempt, DataAccessKind, Rdram, RecompContext};
+use crate::cpi::{self, ICacheLine, TransferPolicy};
+use crate::execution::{BankId, BlockExit, BlockRun, ExecutionKey, GuestPc, InstructionBudget};
+use crate::runtime::{with_execution, DataAccessKind, Rdram, RecompContext};
 use crate::{decode, Instruction};
-
-thread_local! {
-    static ROOM: Cell<Option<u32>> = const { Cell::new(None) };
-}
 
 /// Let `run` dispatch generated code for a span that has `room` cycles, counted
 /// from the start of its slice. `None` is no span.
@@ -24,10 +16,10 @@ pub fn within<R>(room: Option<u32>, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<u32>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ROOM.set(self.0);
+            with_execution(|execution| execution.clock.room.set(self.0));
         }
     }
-    let _restore = Restore(ROOM.replace(room));
+    let _restore = Restore(with_execution(|execution| execution.clock.room.replace(room)));
     run()
 }
 
@@ -35,8 +27,13 @@ pub fn within<R>(room: Option<u32>, run: impl FnOnce() -> R) -> R {
 /// outside a span.
 #[inline]
 pub fn room() -> Option<u32> {
-    let room = ROOM.get()?;
-    let elapsed = u32::try_from(crate::runtime::mmio_elapsed_cycles()).unwrap_or(u32::MAX);
+    with_execution(room_left)
+}
+
+#[inline]
+fn room_left(execution: &crate::runtime::ExecutionState) -> Option<u32> {
+    let room = execution.clock.room.get()?;
+    let elapsed = u32::try_from(execution.elapsed_cycles()).unwrap_or(u32::MAX);
     Some(room.saturating_sub(elapsed))
 }
 
@@ -151,7 +148,7 @@ pub fn turn_costs(start: u32, words: &[u32]) -> Vec<Option<u16>> {
         // An entry in the middle of a line has to fetch it.
         let entry = fetch(true) - fetch(starts_line);
         costs[index] = rest
-            .map(|cost| cost + entry)
+            .map(|cost| cost.saturating_add(entry))
             .and_then(|cost| u16::try_from(cost).ok());
     }
     costs
@@ -222,41 +219,236 @@ fn near_the_end(
     })
 }
 
-/// Whether a generated turn leaves because its word raises. The stepper has to
-/// raise it, on its own cycle.
-#[inline(always)]
-pub fn raises(exit: &BlockExit) -> bool {
-    matches!(
-        exit,
-        BlockExit::Fault(CpuFault {
-            kind: CpuFaultKind::Exception { .. },
-            ..
+/// What the clock has to know about the words of a generated bank, one entry a
+/// word: the static stalls from the first word up to this one, without the
+/// latency of the word itself; that latency; and what [`turn_costs`] says.
+pub fn word_costs(start: u32, words: &[u32]) -> Vec<u64> {
+    let mut before = 0u32;
+    let mut previous = None;
+    let turns = turn_costs(start, words).into_iter();
+    turns
+        .zip(words)
+        .map(|(turn, &word)| {
+            let own = cpi::own_stall(word);
+            // Only differences count, so the sum may wrap.
+            before = before.wrapping_add(cpi::instruction_stall(previous.replace(word), word));
+            let turn = turn.unwrap_or(UNBOUNDED);
+            u64::from(before.wrapping_sub(own)) | u64::from(own) << 32 | u64::from(turn) << 48
         })
-    )
+        .collect()
 }
 
-/// Leave a generated turn before the word at `pc`, which raised, or before the
-/// branch there whose slot did. `attempt` is the word that noted last what the
-/// context held before it.
+fn stalls_before(cost: u64) -> u32 {
+    cost as u32
+}
+
+fn own_stalls(cost: u64) -> u32 {
+    (cost >> 32) as u16 as u32
+}
+
+/// The cycle account of one turn of generated code. A turn runs in a line from
+/// its entry and nothing sees the clock before it ends, so all of it is paid
+/// when it leaves. Only a word that reads Count or Random pays earlier.
+pub struct TurnAccount {
+    entry: ExecutionKey,
+    /// The words from the entry on, and [`word_costs`] of each.
+    words: &'static [u32],
+    costs: &'static [u64],
+    /// Added to `stalls_before` of a word, what the turn owes ahead of it.
+    owed: u32,
+    /// Words whose fetch is paid.
+    fetched: u32,
+    /// Words that Random has counted.
+    counted: u32,
+}
+
+impl TurnAccount {
+    /// Open the account of the turn at `entry`, and say how far it may go, or
+    /// `None` if its first word might end too late.
+    #[inline]
+    pub fn open(
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        words: &'static [u32],
+        costs: &'static [u64],
+    ) -> Option<(Self, InstructionBudget)> {
+        let (room, predecessor) = with_execution(|execution| {
+            (room_left(execution), execution.clock.predecessor.get())
+        });
+        let room = room.unwrap_or_else(|| outside_a_span(entry));
+        let mut account = Self {
+            entry,
+            words,
+            costs,
+            owed: 0,
+            fetched: 0,
+            counted: 0,
+        };
+        let (Some(&first), Some(&cost)) = (words.first(), costs.first()) else {
+            // The runner has no such word and says so.
+            return Some((account, budget));
+        };
+        let incoming = predecessor.map_or(0, |word| cpi::interlock_stall(word, first));
+        account.owed = incoming.wrapping_sub(stalls_before(cost));
+        let bound = (cost >> 48) as u16;
+        let budget = turn_budget(budget, room, entry.pc.get(), words, bound, incoming)?;
+        Some((account, budget))
+    }
+
+    /// Pay up to the word after `retired`, so that it can read Count or Random.
+    /// It is the last of `fetched` words, and has no latency.
+    #[inline(never)]
+    pub fn pay_for_a_read(&mut self, ctx: &mut RecompContext, fetched: u32, retired: u32) {
+        let before = stalls_before(self.costs[fetched as usize - 1]);
+        with_execution(|execution| {
+            let fetches = self.fetch_up_to(execution, fetched);
+            execution.charge_stall_cycles(self.owed.wrapping_add(before) + fetches);
+        });
+        self.owed = before.wrapping_neg();
+        crate::runtime::set_mmio_turn_retired(retired);
+        ctx.advance_cop0_random(retired - self.counted);
+        self.counted = retired;
+    }
+
+    /// Pay for the turn. The slot of its last branch was fetched and annulled if
+    /// `annulled` is 1, and then the branch is the word before the next one.
+    #[inline]
+    pub fn close(
+        mut self,
+        exit: BlockExit,
+        executed: u32,
+        annulled: u32,
+        policy: TransferPolicy,
+        ctx: &mut RecompContext,
+    ) -> BlockRun {
+        let mut run = BlockRun::new(exit, executed);
+        let request = with_execution(|execution| {
+            if executed != 0 {
+                let last = (executed - 1 - annulled) as usize;
+                let cost = self.costs[last];
+                let stalls = self.owed.wrapping_add(stalls_before(cost)) + own_stalls(cost);
+                let fetches = self.fetch_up_to(execution, executed);
+                execution.charge_stall_cycles(stalls + fetches);
+                let kept = policy == TransferPolicy::Carry || !self.ends_in_a_transfer(last);
+                execution
+                    .clock
+                    .predecessor
+                    .set(kept.then_some(self.words[last]));
+            }
+            execution.block_exit_request_pending()
+        });
+        ctx.advance_cop0_random(executed - self.counted);
+        if request {
+            crate::execution::finalize_executable_write_run(self.entry.bank, &mut run);
+        }
+        run
+    }
+
+    /// Leave before the word at `pc`, which raised, or before the branch there
+    /// whose slot did. The stepper has to raise it, on its own cycle. `fcsr` and
+    /// `link` are what the word noted if it leaves [`Traces`].
+    #[cold]
+    #[inline(never)]
+    pub fn abandon_word(
+        self,
+        pc: u32,
+        fcsr: u32,
+        link: u64,
+        policy: TransferPolicy,
+        ctx: &mut RecompContext,
+    ) -> BlockRun {
+        let executed = (pc - self.entry.pc.get()) / 4;
+        let at = executed as usize;
+        let slot = self.words.get(at + 1).copied().map(decode);
+        let Some(traces) = Traces::of(decode(self.words[at]), slot) else {
+            panic!("the span word at {pc:#010x} raised but was not expected to");
+        };
+        if traces.fcsr {
+            ctx.restore_held_fcsr(fcsr);
+        }
+        if let Some(register) = traces.link {
+            ctx.set_r(register, link);
+        }
+        let next = ExecutionKey::new(self.entry.bank, GuestPc::new(pc));
+        self.close(BlockExit::Checkpoint(next), executed, 0, policy, ctx)
+    }
+
+    #[inline]
+    fn fetch_up_to(&mut self, execution: &crate::runtime::ExecutionState, words: u32) -> u32 {
+        let va = self.entry.pc.get() + 4 * self.fetched;
+        let new = words - self.fetched;
+        self.fetched = words;
+        execution.clock.fetch(va, va & 0x1fff_ffff, new)
+    }
+
+    fn ends_in_a_transfer(&self, last: usize) -> bool {
+        let is_branch = |at: usize| decode(self.words[at]).has_delay_slot();
+        is_branch(last) || last > 0 && is_branch(last - 1)
+    }
+}
+
 #[cold]
 #[inline(never)]
-pub fn abandon_word(
-    entry: ExecutionKey,
-    pc: u32,
-    ctx: &mut RecompContext,
-    attempt: Option<(u32, BeforeAttempt)>,
-    fetch: FetchUnit,
-    tail: TurnTail,
-    policy: Option<TransferPolicy>,
-) -> BlockRun {
-    let Some((_, before)) = attempt.filter(|&(at, _)| at == pc) else {
-        panic!("the span word at {pc:#010x} raised but was not expected to");
-    };
-    ctx.undo_attempt(before);
-    let executed = (pc - entry.pc.get()) / 4;
-    tail.finish(policy, entry.pc.get(), executed, fetch.rollback());
-    let next = ExecutionKey::new(entry.bank, GuestPc::new(pc));
-    BlockRun::new(BlockExit::Checkpoint(next), executed)
+fn outside_a_span(entry: ExecutionKey) -> ! {
+    panic!("generated code of the issue clock entered at {entry:?} outside a span")
+}
+
+/// What a word may have changed when it raises, or a branch when its slot does.
+/// The generated word notes these before it starts. Its data access is no
+/// reason to raise, because the word checked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traces {
+    pub fcsr: bool,
+    /// The register that the branch wrote its return address to.
+    pub link: Option<u8>,
+}
+
+impl Traces {
+    /// `None` if neither can raise. `slot` is the word behind `instr`.
+    pub fn of(instr: Instruction, slot: Option<Instruction>) -> Option<Self> {
+        let on_fcsr = |instr: Instruction| {
+            instr.optional_coprocessor() == Some(1) && data_access(instr).is_none()
+        };
+        if !instr.has_delay_slot() {
+            let fcsr = on_fcsr(instr);
+            return can_raise(instr).then_some(Self { fcsr, link: None });
+        }
+        if let Some(slot) = slot.filter(|&slot| can_raise(slot)) {
+            return Some(Self {
+                fcsr: on_fcsr(slot),
+                link: link_register(instr),
+            });
+        }
+        // It raises before its slot, if at all.
+        let guarded = instr.requires_cop0() || instr.optional_coprocessor().is_some();
+        guarded.then_some(Self {
+            fcsr: false,
+            link: None,
+        })
+    }
+}
+
+/// Whether an instruction that is no store ends the turn there. Only a store
+/// can owe the dispatcher more than its budget.
+#[inline(always)]
+pub fn exit_after_plain_word(
+    source_bank: BankId,
+    next_pc: GuestPc,
+    executed: u32,
+    budget: InstructionBudget,
+    may_continue_locally: bool,
+) -> Option<BlockExit> {
+    if cfg!(feature = "diagnostic-targeted-checkpoint") {
+        return crate::execution::post_straight_instruction_exit(
+            source_bank,
+            next_pc,
+            executed,
+            budget,
+            may_continue_locally,
+        );
+    }
+    (may_continue_locally && executed >= budget.get())
+        .then(|| BlockExit::Checkpoint(ExecutionKey::new(source_bank, next_pc)))
 }
 
 /// A generated word checks its data access before it starts. After that the
@@ -332,6 +524,65 @@ mod tests {
             }
         }
         assert_eq!(turn_costs(START, &[DDIV; 2000])[0], None);
+    }
+
+    /// From every entry to every end, and wherever a word on the way reads Count.
+    #[test]
+    fn an_account_pays_for_what_ran_and_no_more() {
+        const WORDS: &[u32] = &[0, LW_T0, ADDU_T0, DDIV, 0, LW_T0, 0, 0, ADDU_T0, B, DDIV];
+        let branch = WORDS.len() - 2;
+        let end = InstructionBudget::new(4096).unwrap();
+        for start in [START, START | 0x2000_0000] {
+            let costs: &[u64] = Box::leak(word_costs(start, WORDS).into_boxed_slice());
+            for (entry, &first) in WORDS.iter().enumerate() {
+                for last in entry..WORDS.len() {
+                    // A slot that a turn enters is its first word, not its branch's.
+                    let annuls = last > branch && entry <= branch;
+                    let pc = start + 4 * entry as u32;
+                    let ran = &WORDS[entry..=last];
+                    let executed = ran.len() as u32;
+                    for (annulled, read) in [false, annuls].into_iter().flat_map(|annulled| {
+                        let reads = (entry..=last).filter(|&at| cpi::own_stall(WORDS[at]) == 0);
+                        std::iter::once(None)
+                            .chain(reads.map(Some))
+                            .map(move |read| (annulled, read))
+                    }) {
+                        let case = format!("{pc:#x} {executed} {annulled} {read:?}");
+                        let incoming = cpi::interlock_stall(LW_T0, first);
+                        let paid = cost(pc, ran, incoming);
+                        let slot = cpi::instruction_stall(Some(B), DDIV);
+                        let want = paid - executed - if annulled { slot } else { 0 };
+                        cpi::retire_straight(LW_T0);
+                        let mut ctx = RecompContext::new();
+                        let key = ExecutionKey::new(BankId::new(1), GuestPc::new(pc));
+                        let run = within(Some(u32::MAX), || {
+                            let (mut account, _) =
+                                TurnAccount::open(key, end, &WORDS[entry..], &costs[entry..])
+                                    .unwrap();
+                            if let Some(at) = read {
+                                let before = (at - entry) as u32;
+                                account.pay_for_a_read(&mut ctx, before + 1, before);
+                                let seen = crate::mmio_elapsed_cycles();
+                                assert_eq!(ctx.cop0_random(), 31 - before, "{case}");
+                                let tags = cpi::icache_tags();
+                                let until = cost(pc, &WORDS[entry..=at], incoming) - 1;
+                                assert_eq!(seen, u64::from(until), "{case}");
+                                cpi::restore_icache_tags(&tags);
+                            }
+                            let exit = BlockExit::Checkpoint(key);
+                            let policy = TransferPolicy::Carry;
+                            account.close(exit, executed, annulled.into(), policy, &mut ctx)
+                        });
+                        assert_eq!(run.instructions, executed, "{case}");
+                        assert_eq!(crate::take_mmio_stall_cycles(), want, "{case}");
+                        assert_eq!(ctx.cop0_random(), 31 - executed, "{case}");
+                        let kept = if annulled { B } else { WORDS[last] };
+                        assert_eq!(cpi::predecessor(), Some(kept), "{case}");
+                    }
+                }
+            }
+        }
+        cpi::reset_icache();
     }
 
     #[test]

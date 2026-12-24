@@ -468,7 +468,7 @@ const RDRAM_PAGES: usize = RDRAM_LEN / 4096;
 /// What translated code touches at every instruction or store, in one
 /// const-initialized thread-local: a runner pays for one address lookup
 /// however many of these it uses, with no lazy-init or borrow check.
-struct ExecutionState {
+pub(crate) struct ExecutionState {
     /// Instructions retired before this turn and within it. The executor
     /// charges them once, at the checkpoint, together with MMIO stalls.
     retired_before_turn: std::cell::Cell<u32>,
@@ -477,10 +477,33 @@ struct ExecutionState {
     /// Pending [`PostInstructionBoundaries`] bits.
     boundaries: std::cell::Cell<u8>,
     native_image_written: std::cell::Cell<bool>,
+    pub(crate) clock: crate::cpi::ClockState,
     guest_writes: GuestWriteState,
 }
 
 impl ExecutionState {
+    /// Elapsed guest cycles at the current instruction, excluding its own stall.
+    #[inline]
+    pub(crate) fn elapsed_cycles(&self) -> u64 {
+        let (base, retired) = self.retired();
+        u64::from(base) + u64::from(retired) + u64::from(self.stall_cycles.get())
+    }
+
+    #[inline]
+    pub(crate) fn charge_stall_cycles(&self, cycles: u32) {
+        let owed = self.stall_cycles.get().checked_add(cycles);
+        self.stall_cycles
+            .set(owed.expect("MMIO stall cycle count overflow"));
+    }
+
+    /// See [`block_exit_request_pending`].
+    #[inline]
+    pub(crate) fn block_exit_request_pending(&self) -> bool {
+        const REQUESTS: u8 =
+            PostInstructionBoundaries::EXECUTABLE_WRITE | PostInstructionBoundaries::WATCHED_STORE;
+        self.boundaries.get() & REQUESTS != 0
+    }
+
     fn retired(&self) -> (u32, u32) {
         (self.retired_before_turn.get(), self.retired_in_turn.get())
     }
@@ -593,9 +616,15 @@ thread_local! {
             stall_cycles: std::cell::Cell::new(0),
             boundaries: std::cell::Cell::new(0),
             native_image_written: std::cell::Cell::new(false),
+            clock: crate::cpi::ClockState::new(),
             guest_writes: GuestWriteState::new(),
         }
     };
+}
+
+#[inline]
+pub(crate) fn with_execution<R>(run: impl FnOnce(&ExecutionState) -> R) -> R {
+    EXECUTION.with(run)
 }
 
 /// Install (or clear) the current thread's host-function resolver, returning
@@ -758,17 +787,12 @@ pub(crate) fn executable_write_boundary_pending() -> bool {
 /// store's release, both left pending.
 #[inline]
 pub(crate) fn block_exit_request_pending() -> bool {
-    const REQUESTS: u8 =
-        PostInstructionBoundaries::EXECUTABLE_WRITE | PostInstructionBoundaries::WATCHED_STORE;
-    EXECUTION.with(|execution| execution.boundaries.get() & REQUESTS != 0)
+    EXECUTION.with(ExecutionState::block_exit_request_pending)
 }
 
 /// Elapsed guest cycles at the current instruction, excluding its own stall.
 pub fn mmio_elapsed_cycles() -> u64 {
-    EXECUTION.with(|execution| {
-        let (base, retired) = execution.retired();
-        u64::from(base) + u64::from(retired) + u64::from(execution.stall_cycles.get())
-    })
+    EXECUTION.with(ExecutionState::elapsed_cycles)
 }
 
 /// Record CPU cycles a device access stalled the guest. The runner charges
@@ -776,15 +800,7 @@ pub fn mmio_elapsed_cycles() -> u64 {
 /// ([`take_mmio_stall_cycles`]); until then interior Count reads include
 /// them ([`mmio_stall_cycles`]).
 pub fn charge_mmio_stall_cycles(cycles: u32) {
-    EXECUTION.with(|execution| {
-        let stall = &execution.stall_cycles;
-        stall.set(
-            stall
-                .get()
-                .checked_add(cycles)
-                .expect("MMIO stall cycle count overflow"),
-        )
-    });
+    EXECUTION.with(|execution| execution.charge_stall_cycles(cycles));
 }
 
 /// Record CPU pipeline and instruction-fetch stalls ([`crate::cpi`]) in the

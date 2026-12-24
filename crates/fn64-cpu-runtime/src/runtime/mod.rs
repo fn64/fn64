@@ -1281,6 +1281,17 @@ impl RecompContext {
         self.set_r(before.link.0, before.link.1);
     }
 
+    /// FCSR as it is held, without the condition bit. For a word that may have to
+    /// put it back.
+    #[inline]
+    pub fn held_fcsr(&self) -> u32 {
+        self.fcsr
+    }
+
+    pub(crate) fn restore_held_fcsr(&mut self, fcsr: u32) {
+        self.fcsr = fcsr;
+    }
+
     /// A Status/Cause write or ERET that opens the gate on a latched interrupt,
     /// on the live RCP line, or on a HostKernel thread switch held while the
     /// thread had both lines masked, asks the running slice to return at the

@@ -861,7 +861,7 @@ pub(super) fn dispatch_unified_catalog_slice(
 /// clock: plain words that all end within so many cycles from now. A span may
 /// run nothing, and it never raises an exception.
 #[cfg(feature = "dynamic-mapped-runtime")]
-fn dispatch_unified_catalog_slice_within(
+pub(super) fn dispatch_unified_catalog_slice_within(
     live: &CanonicalLiveBlockProgramV1,
     mut target: UnifiedCatalogTargetV1,
     budget: InstructionBudget,

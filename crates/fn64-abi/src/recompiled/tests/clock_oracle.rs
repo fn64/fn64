@@ -129,14 +129,18 @@ impl Machine {
             matches!(target, UnifiedCatalogTargetV1::Dynamic { .. }),
             self.lane == Lane::Dynamic
         );
-        let run = dispatch_unified_catalog_slice(
-            &self.live,
-            target,
-            InstructionBudget::new(allowance).unwrap(),
-            &mut self.cpu,
-            &mut mem,
-        )
-        .unwrap();
+        let run = if cpi::issue_timing() && self.lane != Lane::Dynamic {
+            native_spans(&self.live, pc, allowance, &mut self.cpu, &mut mem)
+        } else {
+            dispatch_unified_catalog_slice(
+                &self.live,
+                target,
+                InstructionBudget::new(allowance).unwrap(),
+                &mut self.cpu,
+                &mut mem,
+            )
+            .unwrap()
+        };
         assert_ne!(run.instructions, 0);
         self.index += run.instructions;
         assert!(
@@ -153,6 +157,86 @@ impl Machine {
         assert_eq!(self.cpu.cop0_random(), 31 - (self.index - self.start) % 32);
         (run.instructions, stalls, run.blocks)
     }
+}
+
+/// Native code of the issue clock runs only in spans. Up to `allowance` cycles
+/// of them, with room to spare. A word that a span leaves to the stepper runs
+/// in a dynamic block here, because no thread is booted.
+fn native_spans(
+    live: &CanonicalLiveBlockProgramV1,
+    pc: GuestPc,
+    allowance: u32,
+    cpu: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> fn64_cpu_runtime::DispatchRun {
+    let mut at = ExecutionKey::new(INSTALL_BANK, pc);
+    let mut total = fn64_cpu_runtime::DispatchRun {
+        exit: BlockExit::Checkpoint(at),
+        instructions: 0,
+        blocks: 0,
+    };
+    let stalls = fn64_cpu_runtime::mmio_stall_cycles();
+    loop {
+        let spent = total.instructions + fn64_cpu_runtime::mmio_stall_cycles() - stalls;
+        let Some(budget) = InstructionBudget::new(allowance.saturating_sub(spent)) else {
+            return total;
+        };
+        let target = resolve_unified_catalog_target(live, at.bank, at.pc, cpu, mem).unwrap();
+        let mut run = fn64_cpu_runtime::with_mmio_turn(total.instructions, || {
+            dispatch_unified_catalog_slice_within(live, target, budget, Some(u32::MAX), cpu, mem)
+        })
+        .unwrap();
+        if run.instructions == 0 {
+            let unit =
+                if fn64_cpu_runtime::decode(mem.load_w(at.pc.get() as i32 as i64 as u64) as u32)
+                    .has_delay_slot()
+                {
+                    2
+                } else {
+                    1
+                };
+            if budget.get() < unit {
+                return total;
+            }
+            let stepped = fn64_cpu_runtime::with_mmio_turn(total.instructions, || {
+                run_dynamically(at, unit, cpu, mem)
+            });
+            run.instructions = stepped.instructions;
+            run.blocks = 1;
+            run.exit = match stepped.exit {
+                BlockExit::ResolveTransfer { source_bank, target_pc } => {
+                    BlockExit::Checkpoint(ExecutionKey::new(source_bank, target_pc))
+                }
+                exit => exit,
+            };
+        }
+        total.instructions += run.instructions;
+        total.blocks += run.blocks;
+        total.exit = run.exit;
+        let BlockExit::Checkpoint(next) = run.exit else {
+            return total;
+        };
+        at = next;
+    }
+}
+
+fn run_dynamically(
+    at: ExecutionKey,
+    budget: u32,
+    cpu: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> BlockRun {
+    fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked()
+        .activate_and_run_basic_block_view(
+            at,
+            InstructionBudget::new(budget).unwrap(),
+            cpu,
+            mem,
+            |_| false,
+            |_| false,
+        )
+        .unwrap()
+        .run
 }
 
 // Scalar oracle for the synthetic instruction subset. Keep a delayed load
@@ -610,7 +694,7 @@ fn nested_oracle_install_restores_the_previous_clock() {
 }
 
 #[test]
-fn native_turn_publishes_only_the_last_retirement_at_exit() {
+fn a_native_turn_publishes_its_last_word_to_the_next_one() {
     use fn64_cpu_runtime::set_mmio_hooks;
     thread_local! { static SEEN: Cell<Option<u32>> = const { Cell::new(None) }; }
     fn read(_: u64) -> Option<u32> {
@@ -628,7 +712,7 @@ fn native_turn_publishes_only_the_last_retirement_at_exit() {
         let last = cpi::predecessor();
         set_mmio_hooks(old.0, old.1);
         assert_eq!(m.cpu.r_u32(8), 17);
-        assert_eq!(SEEN.take(), Some(code::SLIP[3]), "{lane:?}");
+        assert_eq!(SEEN.take(), Some(code::SLIP[1]), "{lane:?}");
         assert_eq!(last, Some(code::SLIP[2]));
     }
 }
@@ -644,23 +728,11 @@ fn refused_native_pair_keeps_the_interlock_for_retry() {
         cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
         cpi::retire_straight(code::SLIP[52]);
         m.warm(55);
-        let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC + 4 * 53));
-        let mut mem = Rdram::new(&mut m.ram);
-        let refused = run(
-            entry,
-            InstructionBudget::new(1).unwrap(),
-            &mut m.cpu,
-            &mut mem,
-        );
+        let refused = run_attempt(&mut m, run, 53, 1);
         assert_eq!(refused.instructions, 0);
         assert_eq!(take_mmio_stall_cycles(), 0);
         assert_eq!(cpi::predecessor(), Some(code::SLIP[52]));
-        let retried = run(
-            entry,
-            InstructionBudget::new(2).unwrap(),
-            &mut m.cpu,
-            &mut mem,
-        );
+        let retried = run_attempt(&mut m, run, 53, 2);
         assert_eq!(retried.instructions, 2);
         assert_eq!(take_mmio_stall_cycles(), 1);
         assert_eq!(cpi::predecessor(), Some(0));
@@ -726,7 +798,8 @@ fn bus_samples_precede_their_own_stall_and_include_prior_interlocks() {
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
         m.cpu.set_r32(4, 0xa460_0010u32 as i32);
         m.warm(6);
-        m.slice(6);
+        // All the cycles of the six words, so that no lane stops before.
+        m.slice(22);
         set_mmio_hooks(old.0, old.1);
         assert_eq!(SAMPLES.take(), [5, 10, 18], "{lane:?}");
         assert_eq!(m.cpu.r_u32(8), 17);
@@ -842,12 +915,7 @@ fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
         if refused {
             put_physical_word(&mut m.ram, 0x2020, 1);
         }
-        let run = code::replace_fixed(
-            ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC)),
-            InstructionBudget::new(11).unwrap(),
-            &mut m.cpu,
-            &mut Rdram::new(&mut m.ram),
-        );
+        let run = run_attempt(&mut m, code::replace_fixed, 0, 11);
         assert_eq!(run.instructions, if refused { 0 } else { 2 });
         assert_eq!(take_mmio_stall_cycles(), if refused { 0 } else { 50 });
         assert_eq!(cpi::predecessor(), (!refused).then_some(code::REPLACE[1]));
@@ -861,23 +929,20 @@ fn run_attempt(m: &mut Machine, runner: GeneratedBankFn, at: u32, budget: u32) -
 
 fn run_at_pc(m: &mut Machine, runner: GeneratedBankFn, pc: u32, budget: u32) -> BlockRun {
     let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(pc));
-    let budget = InstructionBudget::new(budget).unwrap();
     let mut mem = Rdram::new(&mut m.ram);
     if m.lane == Lane::Dynamic {
-        fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked()
-            .activate_and_run_basic_block_view(
-                entry,
-                budget,
-                &mut m.cpu,
-                &mut mem,
-                |_| false,
-                |_| false,
-            )
-            .unwrap()
-            .run
-    } else {
-        runner(entry, budget, &mut m.cpu, &mut mem)
+        return run_dynamically(entry, budget, &mut m.cpu, &mut mem);
     }
+    let room = cpi::issue_timing().then_some(u32::MAX);
+    let budget = InstructionBudget::new(budget).unwrap();
+    fn64_cpu_runtime::span::within(room, || runner(entry, budget, &mut m.cpu, &mut mem))
+}
+
+/// Whether a native turn ended before the word at `at`, for the stepper.
+fn left_to_the_stepper(m: &Machine, run: &BlockRun, at: u32) -> bool {
+    m.lane != Lane::Dynamic
+        && cpi::issue_timing()
+        && matches!(run.exit, BlockExit::Checkpoint(next) if next.pc.get() == at)
 }
 
 #[test]
@@ -942,6 +1007,14 @@ fn eret_does_not_republish_the_preceding_load_at_turn_exit() {
         m.cpu.cop0_epc = GuestPc::new(PC + 64).sign_extended();
         m.warm(2);
         let run = run_attempt(&mut m, runner, 0, 2);
+        if lane != Lane::Dynamic {
+            assert!(left_to_the_stepper(&m, &run, PC + 4), "{lane:?} {run:?}");
+            assert_eq!((run.instructions, m.cpu.cop0_random()), (1, 30));
+            assert_eq!(m.cpu.cop0_status, 2);
+            assert_eq!(take_mmio_stall_cycles(), 1);
+            assert_eq!(cpi::predecessor(), Some(code::RETURN_WORDS[0]));
+            continue;
+        }
         assert!(
             matches!(run.exit, BlockExit::ResolveTransfer { target_pc, .. }
                 if target_pc.get() == PC + 64),
@@ -970,7 +1043,8 @@ fn uncached_count_sees_its_fetch_and_the_rejected_load_refunds_its_own() {
         let before = cpi::icache_tags();
         let run = run_at_pc(&mut m, runner, 0xa000_2000, 2);
         assert!(
-            matches!(run.exit, BlockExit::Fault(f) if f.at.pc.get() == 0xa000_2004),
+            matches!(run.exit, BlockExit::Fault(f) if f.at.pc.get() == 0xa000_2004)
+                || left_to_the_stepper(&m, &run, 0xa000_2004),
             "{lane:?} {run:?}"
         );
         assert_eq!(run.instructions, 1);
@@ -1021,18 +1095,20 @@ fn a_failed_data_access_charges_only_the_attempted_prefix() {
                 // Displace a live tag, so rolling back to an empty line cannot pass.
                 warm_icache(&[GuestPc::new(PC + 0x4020)]);
                 let run = run_attempt(&mut m, runner, 7, 3);
-                let BlockExit::Fault(fault) = run.exit else {
-                    panic!("{lane:?} {run:?}")
-                };
-                assert_eq!(
-                    matches!(fault.kind, CpuFaultKind::Exception { .. }),
-                    architectural,
-                    "{fault:?}"
-                );
-                if architectural {
-                    assert!(
-                        matches!(fault.kind, CpuFaultKind::Exception { epc, branch_delay, .. } if epc.get() == PC + 32 && branch_delay == pair)
-                    );
+                // Native code of the issue clock checks the access first.
+                let refused = clock == Issue && lane != Lane::Dynamic;
+                let architectural = architectural && !refused;
+                match run.exit {
+                    BlockExit::Fault(fault) if !refused => {
+                        let raised = matches!(fault.kind, CpuFaultKind::Exception { .. });
+                        assert_eq!(raised, architectural, "{fault:?}");
+                        if architectural {
+                            assert!(
+                                matches!(fault.kind, CpuFaultKind::Exception { epc, branch_delay, .. } if epc.get() == PC + 32 && branch_delay == pair)
+                            );
+                        }
+                    }
+                    _ => assert!(left_to_the_stepper(&m, &run, PC + 32), "{lane:?} {run:?}"),
                 }
                 assert_eq!(
                     run.instructions,
@@ -1080,6 +1156,12 @@ fn a_misaligned_jump_counts_the_fault_without_fetching_another_word() {
         cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
         m.cpu.set_r32(4, (PC + 33) as i32);
         let run = run_attempt(&mut m, runner, 6, 3);
+        if lane != Lane::Dynamic {
+            assert!(left_to_the_stepper(&m, &run, PC + 24), "{lane:?} {run:?}");
+            assert_eq!((run.instructions, take_mmio_stall_cycles()), (0, 0));
+            assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 49);
+            continue;
+        }
         assert_eq!(run.instructions, 3, "{lane:?} {run:?}");
         assert!(matches!(run.exit, BlockExit::Fault(f) if f.at.pc.get() == PC + 33));
         assert_eq!(take_mmio_stall_cycles(), 49);
@@ -1179,7 +1261,7 @@ fn failed_slot_restores_both_tags_of_a_cold_pair() {
         let before = cpi::icache_tags();
         m.cpu.set_r32(4, 0x8100_0000u32 as i32);
         let run = run_attempt(&mut m, runner, 7, 2);
-        assert!(matches!(run.exit, BlockExit::Fault(_)));
+        assert!(matches!(run.exit, BlockExit::Fault(_)) || left_to_the_stepper(&m, &run, PC + 28));
         assert_eq!(run.instructions, 0);
         assert_eq!(cpi::icache_tags(), before);
         assert_eq!(take_mmio_stall_cycles(), 0);

@@ -60,6 +60,7 @@ impl ICacheLine {
     /// tagged by PA[31:12]. Blocks are stored by physical address, so the
     /// model indexes by PA[13:5]: exact for KSEG0 code, and for a TLB-mapped
     /// 4 KiB page off only in index bits 12-13.
+    #[inline]
     pub fn new(pa: u32) -> Self {
         Self {
             index: ((pa >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES) as u16,
@@ -85,6 +86,7 @@ pub fn block_lines(physical: impl IntoIterator<Item = u32>) -> (Vec<ICacheLine>,
 }
 
 /// Whether instruction fetches at `va` bypass the cache (KSEG1).
+#[inline]
 pub fn fetch_is_uncached(va: u32) -> bool {
     (0xA000_0000..0xC000_0000).contains(&va)
 }
@@ -96,20 +98,60 @@ pub enum TransferPolicy {
     Clear,
 }
 
-thread_local! {
-    static ISSUE_TIMING: Cell<Option<TransferPolicy>> = const { Cell::new(None) };
-    static PREDECESSOR: Cell<Option<u32>> = const { Cell::new(None) };
-    static ICACHE: [Cell<u32>; ICACHE_LINES] = const { [const { Cell::new(0) }; ICACHE_LINES] };
+/// The CPU's part of the per-thread execution state. It lives beside the cycle
+/// account, so a turn finds both with one lookup.
+pub(crate) struct ClockState {
+    issue_timing: Cell<Option<TransferPolicy>>,
+    pub(crate) predecessor: Cell<Option<u32>>,
+    /// See [`crate::span::within`].
+    pub(crate) room: Cell<Option<u32>>,
+    icache: [Cell<u32>; ICACHE_LINES],
+}
+
+impl ClockState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            issue_timing: Cell::new(None),
+            predecessor: Cell::new(None),
+            room: Cell::new(None),
+            icache: [const { Cell::new(0) }; ICACHE_LINES],
+        }
+    }
+
+    /// Fetch `words` words in order from `va`, whose physical address is `pa`,
+    /// and return the stall cycles.
+    #[inline]
+    pub(crate) fn fetch(&self, va: u32, pa: u32, words: u32) -> u32 {
+        if words == 0 {
+            return 0;
+        }
+        if fetch_is_uncached(va) {
+            return words * UNCACHED_FETCH_EXTRA_CYCLES;
+        }
+        let first = pa >> ICACHE_LINE_SHIFT;
+        let last = pa.wrapping_add(4 * (words - 1)) >> ICACHE_LINE_SHIFT;
+        (first..=last)
+            .map(|line| fetch_line(&self.icache, ICacheLine::new(line << ICACHE_LINE_SHIFT)))
+            .sum()
+    }
+}
+
+fn with_clock<R>(run: impl FnOnce(&ClockState) -> R) -> R {
+    crate::runtime::with_execution(|execution| run(&execution.clock))
+}
+
+fn with_icache<R>(run: impl FnOnce(&[Cell<u32>; ICACHE_LINES]) -> R) -> R {
+    with_clock(|clock| run(&clock.icache))
 }
 
 /// Installed beside the CPU's tags when a block program is selected.
 pub fn set_issue_timing(policy: Option<TransferPolicy>) {
-    ISSUE_TIMING.set(policy);
+    with_clock(|clock| clock.issue_timing.set(policy));
     flush_predecessor();
 }
 
 pub fn transfer_policy() -> Option<TransferPolicy> {
-    ISSUE_TIMING.get()
+    with_clock(|clock| clock.issue_timing.get())
 }
 
 pub fn issue_timing() -> bool {
@@ -117,25 +159,15 @@ pub fn issue_timing() -> bool {
 }
 
 pub fn predecessor() -> Option<u32> {
-    PREDECESSOR.get()
+    with_clock(|clock| clock.predecessor.get())
 }
 
 pub fn restore_predecessor(saved: Option<u32>) {
-    PREDECESSOR.set(saved);
+    with_clock(|clock| clock.predecessor.set(saved));
 }
 
 pub fn flush_predecessor() {
-    PREDECESSOR.set(None);
-}
-
-/// Publish elapsed cycles within this turn. Enclosing turns and already
-/// booked stalls live in the shared MMIO account. The current turn's
-/// static stalls are booked at exit and must appear here only as an offset.
-#[inline]
-pub fn issue_at(retired: u32, prior_stalls: u32) {
-    crate::runtime::set_mmio_turn_retired(
-        retired.checked_add(prior_stalls).expect("issue offset overflow"),
-    );
+    with_clock(|clock| clock.predecessor.set(None));
 }
 
 /// Static prefixes already contain every interlock except the one at entry.
@@ -146,44 +178,16 @@ pub fn incoming_stall(first: u32) -> u32 {
 
 #[inline]
 pub fn retire_straight(word: u32) {
-    PREDECESSOR.set(Some(word));
+    with_clock(|clock| clock.predecessor.set(Some(word)));
 }
 
 /// The slot is the predecessor only if it executed. An annul leaves the branch.
 #[inline]
 pub fn retire_transfer(last: u32) {
-    PREDECESSOR.set((ISSUE_TIMING.get() == Some(TransferPolicy::Carry)).then_some(last));
-}
-
-/// Last successful retirement in a generated turn. Keep this local until
-/// exit, including when a later word faults or fails live verification.
-pub enum TurnTail {
-    Empty,
-    Straight(u32),
-    Transfer(u32),
-}
-
-impl TurnTail {
-    pub fn finish(self, policy: Option<TransferPolicy>, pc: u32, fetched: u32, stall: u32) {
-        // A refused pair or stale entry never owes the speculative entry interlock.
-        if let Some(policy) = policy {
-            if fetched == 0 {
-                return;
-            }
-            match self {
-                Self::Empty => {}
-                Self::Straight(word) => retire_straight(word),
-                Self::Transfer(word) => {
-                    PREDECESSOR.set((policy == TransferPolicy::Carry).then_some(word));
-                }
-            }
-            if stall != 0 {
-                crate::charge_cpu_stall_cycles(stall);
-            }
-        } else {
-            charge_turn(pc, fetched, stall);
-        }
-    }
+    with_clock(|clock| {
+        let carry = clock.issue_timing.get() == Some(TransferPolicy::Carry);
+        clock.predecessor.set(carry.then_some(last));
+    });
 }
 
 /// A rejected data access undoes the entire issuing unit. A pair can
@@ -209,7 +213,7 @@ impl FetchUnit {
 
     #[cold]
     pub fn rollback(self) -> u32 {
-        ICACHE.with(|tags| {
+        with_icache(|tags| {
             for (index, old) in self.replaced.into_iter().rev().flatten() {
                 tags[usize::from(index)].set(old);
             }
@@ -225,7 +229,7 @@ fn issue_fetch(stalls: &mut u32, va: u32, pa: u32) -> Option<(u16, u32)> {
         return None;
     }
     let line = ICacheLine::new(pa);
-    ICACHE.with(|tags| {
+    with_icache(|tags| {
         let old = tags[usize::from(line.index)].get();
         let cost = fetch_line(tags, line);
         *stalls += cost;
@@ -233,6 +237,7 @@ fn issue_fetch(stalls: &mut u32, va: u32, pa: u32) -> Option<(u16, u32)> {
     })
 }
 
+#[inline]
 fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
     let slot = &tags[usize::from(line.index)];
     if slot.get() == line.tag {
@@ -245,13 +250,13 @@ fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
 
 /// Fetch `lines`, record each miss's refill and return the stall cycles.
 pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
-    ICACHE.with(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
+    with_icache(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
 }
 
 /// Whether every one of `lines` would hit, so that [`fetch_lines`] would
 /// charge nothing and change no tag.
 pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
-    ICACHE.with(|tags| {
+    with_icache(|tags| {
         lines
             .iter()
             .all(|line| tags[usize::from(line.index)].get() == line.tag)
@@ -284,19 +289,7 @@ pub fn charge_turn(entry_pc: u32, fetched: u32, stall: u32) {
 /// the I-cache lines they span. The AOT runners pass `va & 0x1FFF_FFFF` as
 /// `pa`, which is exact for KSEG0 code.
 pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
-    if retired == 0 {
-        return 0;
-    }
-    if fetch_is_uncached(va) {
-        return retired * UNCACHED_FETCH_EXTRA_CYCLES;
-    }
-    let first = pa >> ICACHE_LINE_SHIFT;
-    let last = pa.wrapping_add(4 * (retired - 1)) >> ICACHE_LINE_SHIFT;
-    ICACHE.with(|tags| {
-        (first..=last)
-            .map(|line| fetch_line(tags, ICacheLine::new(line << ICACHE_LINE_SHIFT)))
-            .sum()
-    })
+    with_clock(|clock| clock.fetch(va, pa, retired))
 }
 
 /// Whether a `CACHE` operation works on the instruction cache.
@@ -316,7 +309,7 @@ pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
         return;
     }
     let index = (pa.unwrap_or(va) >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES;
-    ICACHE.with(|tags| {
+    with_icache(|tags| {
         let slot = &tags[index];
         match op >> 2 {
             0 | 2 => slot.set(0),
@@ -336,20 +329,20 @@ pub fn cache_instruction(op: u8, va: u32) {
 /// Start a new run with a cold instruction cache.
 pub fn reset_icache() {
     flush_predecessor();
-    ICACHE.with(|tags| tags.iter().for_each(|slot| slot.set(0)));
+    with_icache(|tags| tags.iter().for_each(|slot| slot.set(0)));
 }
 
 /// The tag of every instruction-cache line. Later fetches charge cycles by it,
 /// so a save state must carry it.
 pub fn icache_tags() -> [u32; ICACHE_LINES] {
-    ICACHE.with(|tags| std::array::from_fn(|line| tags[line].get()))
+    with_icache(|tags| std::array::from_fn(|line| tags[line].get()))
 }
 
 /// The dependency of the abandoned timeline goes too. A snapshot that carries
 /// its own puts it back with [`restore_predecessor`] afterwards.
 pub fn restore_icache_tags(saved: &[u32; ICACHE_LINES]) {
     flush_predecessor();
-    ICACHE.with(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
+    with_icache(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
 }
 
 fn opcode(word: u32) -> u32 {
@@ -482,6 +475,7 @@ pub fn own_stall(word: u32) -> u32 {
 }
 
 /// Extra PCycles `next` waits for `prev`, the instruction before it.
+#[inline]
 pub fn interlock_stall(prev: u32, next: u32) -> u32 {
     interlock(prev, next)
 }
