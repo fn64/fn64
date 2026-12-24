@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import script_from_run  # noqa: E402
 import stage_d  # noqa: E402
 
 ROM = "ab" * 32
+BLANK = {"save_type": "SramBanked", "save": "blank", "controller_pak": "none"}
 FIELDS = 120
 STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
 
@@ -30,7 +32,7 @@ def record(holds=(), fields=FIELDS, **change):
     return {
         "schema": stage_d.RUN_SCHEMA, "rom_sha256": ROM, "target_fields": fields, "vi_fields": fields,
         "mute_from": None, "timed_out": False, "stopped_at_divergence": None, "crash": None, "save": None,
-        "trace": {"frame": ["0"] * fields, "holds": list(holds)}, "timing_stamp": STAMP,
+        "trace": {"frame": ["0"] * fields, "holds": list(holds)}, "timing_stamp": STAMP, "power_on": BLANK,
     } | change
 
 
@@ -80,7 +82,7 @@ class ScriptFromRun(unittest.TestCase):
         self.assertEqual(set(table.scripts), {ROM, other})
         for rom, fields in ((ROM, FIELDS), (other, 60)):
             self.assertEqual(table.expect(rom, fields)["fields"], fields)
-            table.check_script(rom)
+            table.check_files(rom)
         # Each script keeps the stamp of its own run.
         self.assertEqual([table.scripts[rom]["timing_stamp"]["protocol"] for rom in (ROM, other)], [5, 6])
         script = self.out / f"{ROM[:12]}.json"
@@ -96,10 +98,14 @@ class ScriptFromRun(unittest.TestCase):
             ({"crash": {"location": "a.rs:1"}}, "crashed"), ({"timed_out": True}, "time limit"),
             ({"mute_from": 0}, "muted"), ({"stopped_at_divergence": 0}, "divergence"),
             ({"stopped_by": "exception_storm"}, "stopped early"), ({"harness_failure": "x"}, "did not play"),
-            ({"save": {"reads": 0}}, "save directory"), ({"save_binding": {"a": 1}}, "save hardware"),
-            ({"accessory": {"controller_pak": False}}, "accessory"),
+            ({"save_binding": {"a": 1}}, "save hardware"), ({"power_on": None}, "what it began with"),
+            ({"power_on": BLANK | {"save_type": "ControllerPak"}}, "what it began with"),
+            ({"power_on": BLANK | {"save_type": []}}, "what it began with"),
+            ({"power_on": {"save_type": "SramBanked", "save": "blank"}}, "what it began with"),
+            ({"power_on": BLANK | {"controller_pak": None}}, "Controller Pak"),
+            ({"power_on": BLANK | {"save": {"sha256": "0" * 64}}}, "a save that no --starting-file holds"),
+            ({"power_on": BLANK | {"controller_pak": {"sha256": "0" * 64}}}, "a Controller Pak that no --starting-file"),
             ({"schema": "fn64.stage-d.clock-shifted-run.v1"}, "not a fn64.stage-d.run.v1 record"),
-            ({"save_type_override": "Eeprom4k"}, "save type was forced"), ({"save": {}}, "save directory"),
             ({"vi_fields": float(FIELDS)}, "last field"), ({"vi_fields": FIELDS - 1}, "last field"),
             ({"target_fields": FIELDS + 1}, "last field"), ({"target_fields": 0, "vi_fields": 0}, "length"),
             ({"target_fields": field_scripts.MAX_FIELDS + 1}, "length"), ({"target_fields": True}, "length"),
@@ -111,6 +117,41 @@ class ScriptFromRun(unittest.TestCase):
             with self.subTest(change):
                 self.assertIn(why, self.refusal(self.save("run.json", record(**change))))
                 self.assertFalse(self.out.exists())
+
+    def start(self, *argv, **began):
+        """The table's `start` for a run that began with this."""
+        shutil.rmtree(self.out, ignore_errors=True)
+        self.convert(*argv, self.save("run.json", record(power_on=BLANK | began)))
+        return field_scripts.Table((self.out / "table.json").read_bytes()).scripts[ROM]["start"]
+
+    def test_a_script_begins_with_what_its_run_did(self):
+        blank = {"save_type": "sram", "save": "blank", "controller_pak": "none"}
+        self.assertEqual(self.start(), blank)
+        self.assertEqual(self.start(controller_pak="blank"), blank | {"controller_pak": "blank"})
+        for booted, named in (("Eeprom4k", "eeprom4k"), ("Eeprom16k", "eeprom16k"), ("FlashRam", "flash")):
+            self.assertEqual(self.start(save_type=booted), blank | {"save_type": named})
+        save, pak = self.tmp / "a.sav", self.tmp / "a.mpk"
+        save.write_bytes(b"\1" * 512)
+        pak.write_bytes(b"\2" * field_scripts.PAK_BYTES)
+        digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (save, pak)]
+        given = ("--starting-file", save, "--starting-file", pak)
+        began = {"save_type": "Eeprom4k", "save": {"sha256": digests[0]}, "controller_pak": {"sha256": digests[1]}}
+        self.assertEqual(self.start(*given, **began), {
+            "save_type": "eeprom4k", "save": {"path": str(save), "sha256": digests[0]},
+            "controller_pak": {"path": str(pak), "sha256": digests[1]}})
+        # A file no run began with is not attached to one.
+        self.assertEqual(self.start(*given), blank)
+
+    def test_a_starting_file_must_be_the_one_and_fit(self):
+        save = self.tmp / "a.sav"
+        save.write_bytes(b"\1" * 512)
+        began = record(power_on=BLANK | {"save": {"sha256": hashlib.sha256(save.read_bytes()).hexdigest()}})
+        run = self.save("run.json", began)
+        self.assertIn("512 bytes, but the device has 32768", self.refusal("--starting-file", save, run))
+        save.write_bytes(b"\2" * 512)
+        self.assertIn("no --starting-file holds", self.refusal("--starting-file", save, run))
+        self.assertIn("starting file 1: it is unreadable", self.refusal("--starting-file", self.tmp / "absent", run))
+        self.assertFalse(self.out.exists())
 
     def test_holds_that_cannot_be_one_run_are_refused(self):
         for holds in ([hold(5, 9), hold(8, 12)], [hold(9, 12), hold(5, 7)], [hold(5, 5)], [hold(-1, 3)],

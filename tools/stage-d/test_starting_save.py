@@ -45,11 +45,12 @@ class StartingSave(unittest.TestCase):
                     record = None
                 self.assertEqual(record, case.get("record"))
 
-    def test_only_file_contents_count_as_starting_starts_from_save(self):
-        self.assertFalse(self.start().starts_from_save)
-        self.assertFalse(self.start("flash", pak="blank").starts_from_save)
-        self.assertTrue(self.start("eeprom4k", save=self.file(b"\1" * 512)).starts_from_save)
-        self.assertTrue(self.start(pak=self.file(b"\1" * field_scripts.PAK_BYTES)).starts_from_save)
+    def test_only_file_contents_count_as_starting_from_a_save(self):
+        from_save = lambda start: field_scripts.starts_from_save(start.record)  # noqa: E731
+        self.assertFalse(from_save(self.start()))
+        self.assertFalse(from_save(self.start("flash", pak="blank")))
+        self.assertTrue(from_save(self.start("eeprom4k", save=self.file(b"\1" * 512))))
+        self.assertTrue(from_save(self.start(pak=self.file(b"\1" * field_scripts.PAK_BYTES))))
 
     def test_a_file_must_fit_its_device_exactly(self):
         sizes = {"sram": 32768, "eeprom4k": 512, "eeprom16k": 2048, "flash": 131072}

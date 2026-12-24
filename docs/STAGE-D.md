@@ -271,10 +271,14 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   `script-verdicts.json` and `script-summary.json` in an `--out` of their own,
   with each script's digest and its length as `script_seconds`. Counts are given
   per length and never pooled, so a three-minute pass cannot be read as a
-  ten-minute one. `scoreboard` refuses that directory. The generic player's
-  count stays the score of record: a scripted D2 is reported beside
-  it and never added to it.
-- **Evidence.** `run.json` gains `field_script` (what was played) and
+  ten-minute one. A script may begin with a cartridge save or a Controller Pak
+  that an earlier run wrote. Its passes are counted per length in
+  `script_assisted_from_save_by_seconds` and never with the others, because the
+  script did not reach that state itself. `scoreboard` refuses that directory.
+  The generic player's count stays the score of record: a scripted D2 is
+  reported beside it and never added to it.
+- **Evidence.** `run.json` gains `field_script` (what was played, and the
+  starting save and pak by digest, with "none" for no pak) and
   `final_state` (virtual time and a digest of guest RDRAM after the last field;
   CPU and device registers are not covered). `policy` reads `field-script`, and
   `policy_sha256` is the script's digest. Holds are the script's runs of equal
@@ -282,13 +286,13 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
 
 A script fits one build and one starting clock. A change in guest timing can
 send the same input down another path. The stamp catches one only if it changes
-the timing revision or the protocol; other runtime changes keep the stamp. The probe's `--diag-clock-shift TICKS`
-tests that by starting CP0 Count late; its records have a schema of their own,
-so no scorer takes them. `script_from_run.py` makes a script from a saved
-driven run.
+the timing revision or the protocol; other runtime changes keep the stamp.
+The probe's `--diag-clock-shift TICKS` tests that by starting CP0 Count late;
+its records have a schema of their own, so no scorer takes them.
+`script_from_run.py` makes a script from a saved driven run.
 
-A script holds controller input only. Tables and scripts for real games stay
-in the private root, never in git.
+A script holds controller input only. Tables, scripts and starting saves for
+real games stay in the private root, never in git.
 
 ## Timing census
 

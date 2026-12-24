@@ -54,12 +54,11 @@ fn both_readers_accept_and_record_the_same_forms() {
 #[test]
 fn a_blank_start_is_what_a_run_has_without_one() {
     let blank = load(&json!({"save_type": "neutral", "save": "blank", "controller_pak": "none"})).unwrap();
-    assert!(blank.save_type.is_none() && blank.controller_pak.is_none() && !blank.record.starts_from_save());
+    assert!(blank.save_type.is_none() && blank.controller_pak.is_none());
     assert_eq!(contents(blank.storage(SaveType::FlashRam)), vec![0xff; 128 * 1024]);
     let pak = load(&json!({"save_type": "eeprom4k", "save": "blank", "controller_pak": "blank"})).unwrap();
     assert_eq!(pak.save_type, Some(SaveType::Eeprom4k));
     assert_eq!(pak.controller_pak.as_ref().unwrap().raw_image(), ControllerPak::new().raw_image());
-    assert!(!pak.record.starts_from_save());
 }
 
 #[test]
@@ -75,7 +74,7 @@ fn the_guest_gets_the_bytes_that_were_digested_and_never_writes_the_file() {
         // Nothing reads it again.
         std::fs::write(&path, b"changed").unwrap();
         assert_eq!(loaded.save_type, Some(ty));
-        assert!(loaded.record.starts_from_save());
+        assert_eq!(loaded.record.save, Held::Sha256(sha256_hex(&bytes)));
         let mut storage = loaded.storage(ty);
         storage.write_from(0, &[0xee; 8]);
         assert_eq!(contents(loaded.storage(ty)), bytes, "{device}");
@@ -85,7 +84,7 @@ fn the_guest_gets_the_bytes_that_were_digested_and_never_writes_the_file() {
     let path = files.write("a.mpk", &image);
     let loaded = load(&with_pak(&path, &sha256_hex(&image))).unwrap();
     assert_eq!(loaded.controller_pak.as_ref().unwrap().raw_image(), image);
-    assert!(loaded.record.starts_from_save());
+    assert_eq!(loaded.record.controller_pak, Held::Sha256(sha256_hex(&image)));
 }
 
 #[test]

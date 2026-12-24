@@ -15,6 +15,7 @@ const BANK_LEN: u32 = 0x10_0000;
 const VI_COUNT: u32 = 0x8011_0000;
 const PIF_BLOCK: u32 = 0x0012_0000;
 const FRAMEBUFFER: u32 = 0x0020_0000;
+const SAVE_COPY: u32 = 0x0013_0000;
 const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
 /// Set, the child boots another image than the one its script was bound to.
 const CHILD_SWAPS_ROM: &str = "STAGE_D_SYNTHETIC_CHILD_SWAPS_ROM";
@@ -72,9 +73,19 @@ fn si_dma(code: &mut Vec<u32>, offset: u32, start_register: u32) {
     code.push(sw(ZERO, 0x18, T0));
 }
 
+/// Where the guest's running value starts.
+#[derive(Clone, Copy, PartialEq)]
+enum Seed {
+    One,
+    /// CP0 Count, as games seed their random numbers.
+    Count,
+    /// The first word of the cartridge's SRAM and the last data byte of the Controller Pak.
+    Saves,
+}
+
 /// `burst_at` shrinks each field to a few hundred cycles once that many have passed, so that one
 /// slice of guest instructions, and so one pump, covers several.
-fn boot_code(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u32> {
+fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     let mut code = Vec::new();
     store(&mut code, 0x8000_0180, jump(HANDLER));
     store(&mut code, 0x8000_0184, NOP);
@@ -91,10 +102,34 @@ fn boot_code(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u32> {
         store(&mut code, 0xa000_0000 + PIF_BLOCK + 4 * index as u32, word);
     }
     store(&mut code, 0xa000_0000 + PIF_BLOCK + 60, 1);
+    code.push(ori(S1, ZERO, 1));
+    if seed == Seed::Saves {
+        store(&mut code, 0xa460_0000, SAVE_COPY);
+        store(&mut code, 0xa460_0004, 0x0800_0000);
+        store(&mut code, 0xa460_000c, 7);
+        code.extend([lui(T0, 0xa460), lw(T1, 0x10, T0), andi(T1, T1, 3), bne(T1, ZERO, -3), NOP]);
+        store(&mut code, 0xa460_0010, 2);
+        // One "read accessory" command for block 0x7fe0, whose address carries a 5-bit checksum.
+        for (index, word) in [0x0321_027f, 0xecff_ffff].into_iter().chain([u32::MAX; 7]).enumerate() {
+            store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 4 * index as u32, word);
+        }
+        store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 36, 0xffff_fe00);
+        store(&mut code, 0xa000_0000 + PIF_BLOCK + 0x80 + 60, 1);
+        si_dma(&mut code, 0x80, 0x10);
+        si_dma(&mut code, 0xc0, 0x04);
+        code.extend([
+            lui(T0, 0xa000 + (SAVE_COPY >> 16)),
+            lw(T1, 0, T0),
+            addu(S1, S1, T1),
+            lui(T0, 0xa000 + (PIF_BLOCK >> 16)),
+            lw(T1, 0xc0 + 36, T0),
+            addu(S1, S1, T1),
+        ]);
+    }
     store(&mut code, 0xa430_000c, 0x80); // unmask VI
-    code.extend([lui(S0, VI_COUNT >> 16), ori(S1, ZERO, 1), ori(T1, ZERO, 0x0401), mtc0(T1, 12)]);
-    if seeded_by_count {
-        code.push(mfc0(S1, 9)); // as games seed their random numbers
+    code.extend([lui(S0, VI_COUNT >> 16), ori(T1, ZERO, 0x0401), mtc0(T1, 12)]);
+    if seed == Seed::Count {
+        code.push(mfc0(S1, 9));
     }
     let top = code.len();
     code.extend([lw(T2, 0, S0), lw(T1, 0, S0), beq(T1, T2, -2), NOP]);
@@ -130,7 +165,7 @@ fn boot_code(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u32> {
     code
 }
 
-fn cartridge(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u8> {
+fn cartridge(burst_at: Option<i32>, seed: Seed) -> Vec<u8> {
     let mut rom = vec![0; (ROM_START + BANK_LEN) as usize];
     rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
     rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
@@ -140,7 +175,7 @@ fn cartridge(burst_at: Option<i32>, seeded_by_count: bool) -> Vec<u8> {
         lui(K0, VI_COUNT >> 16), lw(K1, 0, K0), addiu(K1, K1, 1), sw(K1, 0, K0),
         lui(K0, 0xa440), sw(ZERO, 0x10, K0), ERET, NOP,
     ];
-    for (address, code) in [(ENTRY, boot_code(burst_at, seeded_by_count)), (HANDLER, handler)] {
+    for (address, code) in [(ENTRY, boot_code(burst_at, seed)), (HANDLER, handler)] {
         for (index, word) in code.into_iter().enumerate() {
             let at = (address - ENTRY + ROM_START) as usize + index * 4;
             rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
@@ -187,7 +222,7 @@ type Row = (u16, i8, i8);
 
 impl Lab {
     fn new(name: &str) -> Self {
-        Self::with(name, cartridge(None, false))
+        Self::with(name, cartridge(None, Seed::One))
     }
 
     fn with(name: &str, rom: Vec<u8>) -> Self {
@@ -238,18 +273,21 @@ impl Lab {
 
     /// Bind `rows` to the synthetic cartridge; returns the table's path.
     fn table(&self, name: &str, rows: &[Row]) -> String {
-        self.stamped_table(name, rows, self.stamp())
+        self.changed_table(name, rows, |_| {})
     }
 
-    fn stamped_table(&self, name: &str, rows: &[Row], stamp: Value) -> String {
+    fn changed_table(&self, name: &str, rows: &[Row], change: impl FnOnce(&mut Value)) -> String {
         let script = serde_json::to_vec(rows).unwrap();
         std::fs::write(self.at(&format!("{name}-rows.json")), &script).unwrap();
         let rom = save_manifest::sha256_hex(&self.rom);
-        let table = json!({"schema": field_scripts::SCHEMA, "scripts": {rom: {
+        let mut entry = json!({
             "field_clock": field_scripts::FIELD_CLOCK, "path": self.at(&format!("{name}-rows.json")),
             "sha256": save_manifest::sha256_hex(&script), "fields": rows.len(),
-            "timing_stamp": stamp,
-        }}});
+            "timing_stamp": self.stamp(),
+            "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"},
+        });
+        change(&mut entry);
+        let table = json!({"schema": field_scripts::SCHEMA, "scripts": {rom: entry}});
         std::fs::write(self.at(&format!("{name}.json")), table.to_string()).unwrap();
         self.at(&format!("{name}.json"))
     }
@@ -305,7 +343,7 @@ fn one_script_played_twice_gives_the_same_fields_and_final_state() {
 
 #[test]
 fn a_clock_shift_starts_the_guest_later_and_marks_the_record() {
-    let lab = Lab::with("shift", cartridge(None, true));
+    let lab = Lab::with("shift", cartridge(None, Seed::Count));
     let table = lab.table("t", &rows(60, &[]));
     let run = |out: &str, shift: &[&str]| {
         let (code, record, stderr) = lab.probe(out, 60, &[&["--field-scripts", &table], shift].concat());
@@ -327,7 +365,7 @@ fn a_clock_shift_starts_the_guest_later_and_marks_the_record() {
 
 #[test]
 fn every_record_of_a_shifted_run_has_the_schema_no_scorer_knows() {
-    let lab = Lab::with("shift-ends", cartridge(Some(30), false));
+    let lab = Lab::with("shift-ends", cartridge(Some(30), Seed::One));
     let changing: Vec<Row> = (0..120).map(|field| (field, 0, 0)).collect();
     let table = lab.table("changing", &changing);
     let policy = lab.at("policy.toml");
@@ -384,6 +422,11 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
     let (forced, eeprom) = run("forced", &["--save-type", "eeprom4k"]);
     assert_eq!(forced["save_type"], "Eeprom4k");
     let (_, shifted) = run("shifted", &["--diag-clock-shift", "7"]);
+    // A declared pak is attached blank by the policy that may use it, and has the same stamp.
+    std::fs::write(&policy, include_str!("../policy/explore-v4.toml")).unwrap();
+    let chips = json!({"schema": "fn64.save-chips.v1", "carts": {&rom: {"controller_pak": true}}});
+    std::fs::write(lab.at("chips.json"), chips.to_string()).unwrap();
+    assert_eq!(run("declared", &["--save-chips", &lab.at("chips.json")]), (blank, with_pak.clone()));
 
     let stamps = [stamp, with_pak, from_save, eeprom, shifted].map(|stamp| stamp["policy_digest"].to_string());
     assert_eq!(stamps.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "{stamps:?}");
@@ -407,7 +450,7 @@ fn a_script_with_another_stamp_plays_only_when_asked_and_is_never_a_result() {
         ("none", Value::Null, "has no timing stamp"),
         ("same", ours.clone(), ""),
     ] {
-        let table = lab.stamped_table(name, &rows(2, &[]), stamp.clone());
+        let table = lab.changed_table(name, &rows(2, &[]), |entry| entry["timing_stamp"] = stamp.clone());
         let given = ["--field-scripts", table.as_str()];
         let (code, record, stderr) = lab.probe(&format!("{name}-run"), 2, &[&given[..], &["--rcp-trace", "0:1"]].concat());
         if name == "same" {
@@ -427,6 +470,89 @@ fn a_script_with_another_stamp_plays_only_when_asked_and_is_never_a_result() {
         assert_eq!(record["policy"], "field-script+unchecked-stamp");
         assert!(record["policy_sha256"].as_str().unwrap().starts_with("unchecked-stamp:"));
     }
+}
+
+#[test]
+fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
+    let lab = Lab::with("starts", cartridge(None, Seed::Saves));
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(lab.at(name), bytes).unwrap();
+        json!({"path": lab.at(name), "sha256": save_manifest::sha256_hex(bytes)})
+    };
+    let sram = |byte| vec![byte; fn64_runtime::SaveType::SramBanked.byte_len()];
+    let mut used_pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
+    *used_pak.last_mut().unwrap() ^= 0x5a;
+    let (one, two, pak) = (write("one.sav", &sram(1)), write("two.sav", &sram(2)), write("used.mpk", &used_pak));
+    let held = |given: &Value| match &given["sha256"] {
+        Value::String(sha) => json!({"sha256": sha}),
+        _ => given.clone(),
+    };
+    let starts = [
+        ("plain", "neutral", json!("blank"), json!("none")),
+        ("one", "sram", one.clone(), json!("none")),
+        ("two", "sram", two, json!("none")),
+        ("blank-pak", "sram", json!("blank"), json!("blank")),
+        ("used-pak", "neutral", json!("blank"), pak.clone()),
+        ("both", "sram", one, pak),
+    ];
+    let runs = starts.map(|(name, save_type, save, pak)| {
+        // The diagnostic says which stamp such a run has; the script then plays with it.
+        let start = json!({"save_type": save_type, "save": save, "controller_pak": pak});
+        let unstamped = lab.changed_table(name, &rows(30, &[]), |entry| entry["start"] = start.clone());
+        let given = ["--field-scripts", unstamped.as_str()];
+        if name != "plain" {
+            let (code, record, stderr) = lab.probe(&format!("{name}-refused"), 30, &given);
+            assert_eq!((code, record), (field_scripts::HARNESS_FAILURE_EXIT, None), "{stderr}");
+            assert!(stderr.contains("policy_digest"), "{stderr}");
+        }
+        let (_, asked, _) = lab.probe(&format!("{name}-asked"), 30, &[&given[..], &["--diag-unchecked-stamp"]].concat());
+        let stamp = asked.unwrap()["timing_stamp"].clone();
+        let table = lab.changed_table(name, &rows(30, &[]), |entry| {
+            (entry["start"], entry["timing_stamp"]) = (start.clone(), stamp);
+        });
+        let [first, again] = ["first", "again"].map(|out| {
+            let (code, record, stderr) = lab.probe(&format!("{name}-{out}"), 30, &["--field-scripts", &table]);
+            assert_eq!(code, 0, "{name}: {stderr}");
+            record.unwrap()
+        });
+        assert_eq!((&first["trace"], &first["final_state"]), (&again["trace"], &again["final_state"]), "{name}");
+        let (save, pak) = (held(&save), held(&pak));
+        assert_eq!(first["schema"], SCHEMA);
+        assert_eq!(first["field_script"]["start"], json!({"save_type": save_type, "save": save, "controller_pak": pak}));
+        assert_eq!(first["power_on"], json!({"save_type": "SramBanked", "save": save, "controller_pak": pak}));
+        assert!(first.get("save_type_override").is_none() && first["save"].is_null());
+        (name, first)
+    });
+    for (i, (name, run)) in runs.iter().enumerate() {
+        for (other, earlier) in &runs[..i] {
+            assert!(divergence(run, earlier).is_some(), "the guest saw no difference between {name} and {other}");
+        }
+    }
+}
+
+#[test]
+fn the_boot_opens_the_save_device_the_script_names() {
+    let lab = Lab::new("device");
+    for (named, booted) in [("neutral", "SramBanked"), ("eeprom4k", "Eeprom4k"), ("flash", "FlashRam")] {
+        let table = lab.changed_table(named, &rows(2, &[]), |entry| entry["start"]["save_type"] = named.into());
+        let (code, record, stderr) = lab.probe(named, 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(record.unwrap()["power_on"]["save_type"], booted);
+    }
+}
+
+#[test]
+fn a_starting_save_that_is_not_the_named_one_is_refused_before_anything_is_written() {
+    let lab = Lab::new("wrong-start");
+    std::fs::write(lab.at("a.sav"), vec![1; fn64_runtime::SaveType::SramBanked.byte_len()]).unwrap();
+    let table = lab.changed_table("t", &rows(2, &[]), |entry| {
+        entry["start"] = json!({"save_type": "sram", "save": {"path": lab.at("a.sav"), "sha256": "0".repeat(64)},
+                                "controller_pak": "none"});
+    });
+    let (code, record, stderr) = lab.probe("out", 2, &["--field-scripts", &table]);
+    assert_eq!((code, record), (field_scripts::HARNESS_FAILURE_EXIT, None), "{stderr}");
+    assert!(stderr.contains("field-scripts refused: starting save ") && !stderr.contains("a.sav"), "{stderr}");
+    assert!(!lab.dir.join("out").exists());
 }
 
 #[test]
@@ -476,7 +602,7 @@ fn a_generic_run_replayed_as_a_script_is_the_same_run() {
         }
     }
     // The stamp comes from the run itself, as `script_from_run.py` takes it.
-    let table = lab.stamped_table("scripted", &script, generic["timing_stamp"].clone());
+    let table = lab.changed_table("scripted", &script, |entry| entry["timing_stamp"] = generic["timing_stamp"].clone());
     let (code, scripted, stderr) = lab.probe("scripted", 480, &["--field-scripts", &table]);
     assert_eq!(code, 0, "{stderr}");
     let mut scripted = scripted.unwrap();
@@ -554,7 +680,7 @@ fn a_run_cut_off_by_its_time_limit_has_no_final_state() {
 
 #[test]
 fn a_pump_that_skips_a_scripted_change_is_a_harness_failure_not_a_result() {
-    let lab = Lab::with("skip", cartridge(Some(30), false));
+    let lab = Lab::with("skip", cartridge(Some(30), Seed::One));
     // Without a change to miss, the same pumps are fine.
     assert_eq!(lab.scripted("held", &[(0x0100, 5, 5); 120])["vi_fields"], 120);
 

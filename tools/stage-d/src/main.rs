@@ -236,6 +236,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             save_dir.is_none() && save_chips.is_none() && save_manifest.is_none(),
             "--field-scripts takes no --save-dir, --save-chips or --save-manifest"
         );
+        assert!(save_type.is_none(), "--field-scripts takes no --save-type; the table's start names it");
     } else {
         assert!(policy.is_some(), "{USAGE}");
         assert!(!diag_unchecked_stamp, "--diag-unchecked-stamp needs --field-scripts");
@@ -848,7 +849,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
     });
     let (save_binding, save_type) = match bound {
         Some((binding, declared)) => (Some(binding), declared),
-        None => (None, args.save_type),
+        None => (None, script.as_ref().map_or(args.save_type, |script| script.start.save_type)),
     };
     let clock_shift = args.diag_clock_shift.map(|ticks| ClockShift::of(&args.rom, ticks));
     std::fs::create_dir_all(&args.out_dir).expect("create out dir");
@@ -863,7 +864,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
     // A scripted run names its script here, so nothing pinned to a policy accepts its record.
     let policy_id = match (&policy, &script) {
         (Some(policy), None) => (policy.name.clone(), policy.sha256_hex.clone()),
-        (None, Some((binding, _))) => ("field-script".to_string(), binding.script_sha256().to_string()),
+        (None, Some(script)) => ("field-script".to_string(), script.binding.script_sha256().to_string()),
         _ => unreachable!("parse_args admits exactly one input source"),
     };
     let marks = [
@@ -872,7 +873,11 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
     ];
     let policy_id = marks.into_iter().flatten().fold(policy_id, mark);
     POLICY_ID.set(policy_id).expect("policy id once");
-    let (field_script, player) = script.unzip();
+    let (field_script, player, mut start) = match script {
+        Some(script) => (Some(script.binding), Some(script.player), Some(script.start)),
+        None => (None, None, None),
+    };
+    let script_pak = start.as_mut().and_then(|start| start.controller_pak.take());
     *RUN.lock().unwrap() = Some(Run {
         started: Instant::now(),
         cart_id: None,
@@ -918,6 +923,14 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
             Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
         }) as boot::SaveOpener
     });
+    let save_storage = match start {
+        Some(start) => {
+            Some(Box::new(move |ty: fn64_runtime::SaveType, _: &str| {
+                Box::new(start.storage(ty)) as Box<dyn fn64_runtime::SaveStorage>
+            }) as boot::SaveOpener)
+        }
+        None => save_storage,
+    };
     let rom_file_sha256 = save_manifest::sha256_hex(&std::fs::read(&args.rom).expect("read rom"));
     let entry_count = clock_shift.map(|shift| shift.entry_count);
     let info = boot(
@@ -941,8 +954,14 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
             refuse_script(&"the ROM changed after its script was bound");
         }
     }
-    let mut power_on =
-        PowerOn { save_type: info.save_type.clone(), save: Held::Blank, controller_pak: Held::None };
+    let (save, controller_pak) = match &field_script {
+        Some(script) => (script.start().save.clone(), script.start().controller_pak.clone()),
+        None => (Held::Blank, Held::None),
+    };
+    let mut power_on = PowerOn { save_type: info.save_type.clone(), save, controller_pak };
+    if let Some(pak) = script_pak {
+        fn64_abi::attach_controller_pak(0, pak);
+    }
     if let Some(table) = chips {
         let binding = table.bind(&info.rom_sha256_hex, policy.as_ref().expect("checked in parse_args"));
         if binding.controller_pak {
@@ -1403,7 +1422,7 @@ mod tests {
         assert!(parse(&[]).is_none(), "one of the two is required");
         for extra in [
             ["--policy", "p"], ["--field-scripts", "t"], ["--save-dir", "d"], ["--save-chips", "c"],
-            ["--save-manifest", "m"],
+            ["--save-manifest", "m"], ["--save-type", "sram"],
         ] {
             assert!(parse(&[script, extra].concat()).is_none(), "{extra:?}");
         }

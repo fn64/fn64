@@ -717,7 +717,7 @@ def bind_scripts(out: Path, table: Path | None, sel: list[dict], crit: dict) -> 
     def validate(data: bytes) -> None:
         accepted = field_scripts.Table(data)
         for script in scripts_of(accepted, sel, crit).values():
-            accepted.check_script(script["input_digest"])
+            accepted.check_files(script["input_digest"])
 
     return bind_pin(out, FIELD_SCRIPTS_PIN, table, "--field-scripts", read_table, validate)
 
@@ -888,7 +888,8 @@ def unfinished(records: dict[str, dict | None], crit: dict) -> str | None:
 def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, dict]) -> None:
     """The unchanged verdict on scripted runs, under names and a shape no reader of the generic
     score accepts. A harness failure, or a run without all its records, gets no verdict and is
-    counted apart. Counts are kept per run length, because a longer run asks more of the game."""
+    counted apart. Counts are kept per run length, because a longer run asks more of the game, and
+    apart for runs that began with a save, because the script did not reach that state itself."""
     rows = {}
     for e in sel:
         script = scripts[e["sha256"]]
@@ -904,11 +905,18 @@ def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, 
             {"script_seconds": own["driven_s"], "verdict": verdict(*records, own)})
     write_json(out / "script-verdicts.json", rows)
     scored = {sha: row["verdict"] for sha, row in rows.items() if "verdict" in row}
-    lengths = sorted({rows[sha]["script_seconds"] for sha in scored})
+
+    def by_seconds(from_save: bool) -> dict[str, dict]:
+        groups: dict[int, dict] = {}
+        for sha, scored_verdict in scored.items():
+            if field_scripts.starts_from_save(scripts[sha]["start"]) == from_save:
+                groups.setdefault(rows[sha]["script_seconds"], {})[sha] = scored_verdict
+        return {str(seconds): summarize(group) for seconds, group in sorted(groups.items())}
+
     summary = {
         "schema": SCRIPT_SUMMARY_SCHEMA,
-        "script_assisted_by_seconds": {
-            str(s): summarize({sha: v for sha, v in scored.items() if rows[sha]["script_seconds"] == s}) for s in lengths},
+        "script_assisted_by_seconds": by_seconds(from_save=False),
+        "script_assisted_from_save_by_seconds": by_seconds(from_save=True),
         "harness_failures": len(rows) - len(scored),
         "field_scripts": {sha[:12]: script for sha, script in scripts.items()},
         # Each run used these with its own length as `driven_s`.

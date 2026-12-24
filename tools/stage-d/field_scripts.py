@@ -19,7 +19,7 @@ FIELD_CLOCK = "stage-d"
 MAX_FILE_BYTES = 1 << 20
 MAX_FIELDS = 54_000
 FPS = 60
-ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields"}
+ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields", "start"}
 # The parts of a timing stamp that are text; its fourth, `protocol`, is a 16-bit number.
 STAMP_TEXT = {"timing_revision": re.compile(r"[a-z0-9-]{1,32}"), "policy_digest": re.compile(r"[0-9a-f]{64}"),
               "raw_file_key": re.compile(r"[0-9a-f]{12}")}
@@ -98,6 +98,7 @@ class Table:
             need(entry.get("timing_stamp") is None or is_stamp(entry["timing_stamp"]), f"{key}: the timing stamp is malformed")
         self.digest = hashlib.sha256(data).hexdigest()
         self.scripts: dict[str, dict] = doc["scripts"]
+        self.starts = {rom: Start(entry["start"], rom) for rom, entry in self.scripts.items()}
 
     def expect(self, rom: str, least_fields: int) -> dict:
         """The `field_script` every record of the ROM with this normalized digest must carry. The
@@ -110,13 +111,15 @@ class Table:
         need(entry.get("timing_stamp") is not None,
              f"{rom[:12]}: the script has no timing stamp; make it again from a run of this build")
         return {"table_sha256": self.digest, "script_sha256": entry["sha256"], "input_digest": rom,
-                "field_clock": FIELD_CLOCK, "fields": entry["fields"], "timing_stamp": entry["timing_stamp"]}
+                "field_clock": FIELD_CLOCK, "fields": entry["fields"], "timing_stamp": entry["timing_stamp"],
+                "start": self.starts[rom].record}
 
-    def check_script(self, rom: str) -> None:
-        """The script file is the one the table names. The probe checks this again on what it plays."""
+    def check_files(self, rom: str) -> None:
+        """The files are the ones the table names. The probe checks this again on what it plays."""
         entry = self.scripts[rom]
         found = hashlib.sha256(read_bounded(Path(entry["path"]), f"script {rom[:12]}")).hexdigest()
         need(found == entry["sha256"], f"{rom[:12]}: the script's SHA-256 is {found}, not the table's")
+        self.starts[rom].check_files()
 
 
 def held(value, words: tuple[str, ...], what: str):
@@ -131,9 +134,14 @@ def held(value, words: tuple[str, ...], what: str):
     return {"sha256": value["sha256"]}
 
 
+def starts_from_save(record: dict) -> bool:
+    """Does a run with this `start` begin with anything written earlier? Such a pass is counted apart."""
+    return any(isinstance(record[key], dict) for key in ("save", "controller_pak"))
+
+
 class Start:
     """A script's `start`: what the cartridge save and the Controller Pak hold at power-on.
-    `src/field_scripts/start.rs` makes the same checks and loads the files. Table v2 will carry it."""
+    `src/field_scripts/start.rs` makes the same checks and loads the files."""
 
     def __init__(self, start, rom: str):
         self.rom = rom[:12]
@@ -149,11 +157,6 @@ class Start:
         }
         need(start["save_type"] != "neutral" or self.record["save"] == "blank",
              f"starting save {self.rom}: a file needs a save_type other than neutral")
-
-    @property
-    def starts_from_save(self) -> bool:
-        """Does the run start with anything a game wrote earlier? Such a pass is counted apart."""
-        return any(isinstance(self.record[key], dict) for key in ("save", "controller_pak"))
 
     def check_files(self) -> None:
         """Each file is the one named and fits its device. The probe checks this again on the bytes

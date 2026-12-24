@@ -47,6 +47,7 @@ fn table(script: &Path, change: impl FnOnce(&mut Value)) -> Value {
     let mut doc = json!({"schema": SCHEMA, "scripts": {sha256_hex(&image(1)): {
         "field_clock": "stage-d", "path": script, "sha256": sha256_hex(SCRIPT), "fields": ROWS,
         "timing_stamp": stamp(TimingRevision::PLAY),
+        "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"},
     }}});
     change(&mut doc);
     doc
@@ -82,11 +83,11 @@ impl Case {
         Self { files, script, rom }
     }
 
-    fn bind_text(&self, table: &[u8], fields: u64, mute: Option<u64>) -> Result<(Binding, Player), Rejection> {
+    fn bind_text(&self, table: &[u8], fields: u64, mute: Option<u64>) -> Result<Bound, Rejection> {
         named(bind(&self.files.write("table.json", table), &self.rom, fields, mute))
     }
 
-    fn bind(&self, change: impl FnOnce(&mut Value)) -> Result<(Binding, Player), Rejection> {
+    fn bind(&self, change: impl FnOnce(&mut Value)) -> Result<Bound, Rejection> {
         self.bind_text(table(&self.script, change).to_string().as_bytes(), ROWS, None)
     }
 
@@ -99,19 +100,20 @@ impl Case {
 fn binding_names_the_table_the_script_and_the_game() {
     let case = Case::new("binding");
     let text = table(&case.script, |_| {}).to_string();
-    let (binding, _) = case.bind_text(text.as_bytes(), ROWS, None).unwrap();
+    let binding = case.bind_text(text.as_bytes(), ROWS, None).unwrap().binding;
     let rom = sha256_hex(&image(1));
     assert_eq!(
         serde_json::to_value(&binding).unwrap(),
         json!({"table_sha256": sha256_hex(text.as_bytes()), "script_sha256": sha256_hex(SCRIPT),
                "input_digest": rom, "field_clock": "stage-d", "fields": ROWS,
-               "timing_stamp": stamp(TimingRevision::PLAY)})
+               "timing_stamp": stamp(TimingRevision::PLAY),
+               "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"}})
     );
     assert!(binding.is_for(&rom) && !binding.is_for(&sha256_hex(&image(2))));
     // The key is the normalized image, so byte order does not matter.
     let swapped: Vec<u8> = image(1).as_chunks::<2>().0.iter().flat_map(|p| [p[1], p[0]]).collect();
     std::fs::write(&case.rom, swapped).unwrap();
-    assert_eq!(case.bind_text(text.as_bytes(), ROWS, None).unwrap().0, binding);
+    assert_eq!(case.bind_text(text.as_bytes(), ROWS, None).unwrap().binding, binding);
 }
 
 #[test]
@@ -133,7 +135,7 @@ fn unknown_versions_clocks_and_fields_are_refused() {
         let got = case.refused(|doc| entry(doc)["field_clock"] = clock.into());
         assert_eq!(got, Rejection::FieldClock(script()));
     }
-    for key in ["field_clock", "path", "sha256", "fields", "extra"] {
+    for key in ["field_clock", "path", "sha256", "fields", "start", "extra"] {
         let got = case.refused(|doc| {
             let entry = entry(doc).as_object_mut().unwrap();
             if entry.remove(key).is_none() {
@@ -164,19 +166,20 @@ fn a_script_plays_only_under_the_stamp_it_was_made_with() {
     let case = Case::new("stamp");
     let run = stamp(TimingRevision::PLAY);
     let check = |change: &dyn Fn(&mut Value)| {
-        let (binding, _) = case.bind(|doc| change(&mut entry(doc)["timing_stamp"])).unwrap();
+        let binding = case.bind(|doc| change(&mut entry(doc)["timing_stamp"])).unwrap().binding;
         named(binding.check_stamp(&run)).map_err(|why| why.to_string())
     };
     assert_eq!(check(&|_| {}), Ok(()));
     let again = "make it again from a run of this build";
     let name = script();
     for missing in [Ok(()), Err(())] {
-        let (binding, _) = case
+        let binding = case
             .bind(|doc| match missing {
                 Ok(()) => drop(entry(doc).as_object_mut().unwrap().remove("timing_stamp")),
                 Err(()) => entry(doc)["timing_stamp"] = Value::Null,
             })
-            .unwrap();
+            .unwrap()
+            .binding;
         let why = named(binding.check_stamp(&run)).unwrap_err();
         assert_eq!((&why, why.to_string()), (&Rejection::NoStamp(name.clone()), format!("{name} has no timing stamp; {again}")));
     }
@@ -196,6 +199,31 @@ fn a_script_plays_only_under_the_stamp_it_was_made_with() {
         let why = check(&|stamp| stamp[part] = value.clone()).unwrap_err();
         assert!(why.contains(&format!("stamp: {part} ")), "{why}");
     }
+}
+
+#[test]
+fn a_table_gives_a_run_its_starting_save_and_pak() {
+    let case = Case::new("start");
+    let save = case.files.write("a.sav", &[1; 512]);
+    let digest = sha256_hex(&[1; 512]);
+    let start = json!({"save_type": "eeprom4k", "save": {"path": save, "sha256": digest}, "controller_pak": "blank"});
+    let bound = case.bind(|doc| entry(doc)["start"] = start).unwrap();
+    assert_eq!(bound.start.save_type, Some(fn64_runtime::SaveType::Eeprom4k));
+    assert!(bound.start.controller_pak.is_some());
+    assert_eq!(
+        serde_json::to_value(&bound.binding).unwrap()["start"],
+        json!({"save_type": "eeprom4k", "save": {"sha256": digest}, "controller_pak": "blank"})
+    );
+    // An entry no run asked for is held to the same form, but its files are not read.
+    let other = |path: &str| {
+        case.bind(|doc| {
+            let mut second = entry(doc).clone();
+            second["start"] = json!({"save_type": "sram", "save": {"path": path, "sha256": digest}, "controller_pak": "none"});
+            doc["scripts"][&"c".repeat(64)] = second;
+        })
+    };
+    assert!(other("/absent").is_ok());
+    assert_eq!(other("absent").err(), Some(Rejection::ScriptPath(Source::Save("c".repeat(12)))));
 }
 
 #[test]
@@ -324,6 +352,10 @@ fn a_private_name_in_the_wrong_place_is_not_repeated() {
     for key in ["field_clock", "path", "sha256", "fields", "timing_stamp", planted.as_str()] {
         case.refused(|doc| entry(doc)[key] = json!(planted));
     }
+    for part in ["save_type", "save", "controller_pak", planted.as_str()] {
+        case.refused(|doc| entry(doc)["start"][part] = json!(planted));
+    }
+    case.refused(|doc| entry(doc)["start"]["controller_pak"] = json!({"path": planted, "sha256": "a".repeat(64)}));
     for part in ["protocol", "timing_revision", "policy_digest", "raw_file_key", planted.as_str()] {
         case.refused(|doc| entry(doc)["timing_stamp"][part] = json!(planted));
     }
@@ -402,7 +434,7 @@ fn a_script_may_have_54_000_rows_and_no_more() {
 /// The form has no field numbers to be out of order: a row's place is its field.
 #[test]
 fn row_n_plays_at_field_n_and_equal_rows_are_one_hold() {
-    let (_, mut player) = Case::new("order").bind(|_| {}).unwrap();
+    let mut player = Case::new("order").bind(|_| {}).unwrap().player;
     let pad = |buttons, stick_x, stick_y| PadState { buttons, stick_x, stick_y };
     let rows = [pad(0, 0, 0), pad(32768, 20, -10), pad(32768, 20, -10), pad(0, 0, 0), pad(4096, 0, 0)];
     let mut holds = Vec::new();
@@ -419,7 +451,7 @@ fn row_n_plays_at_field_n_and_equal_rows_are_one_hold() {
 fn a_pump_may_cover_several_fields_only_while_the_delivered_pad_stays_the_same() {
     let case = Case::new("skip");
     let text = table(&case.script, |_| {}).to_string();
-    let player = |mute| case.bind_text(text.as_bytes(), ROWS, mute).unwrap().1;
+    let player = |mute| case.bind_text(text.as_bytes(), ROWS, mute).unwrap().player;
     let skipped = |field, skipped| Some(SkippedInput { field, skipped });
     let driven = player(None);
     assert_eq!(driven.skipped_input(0, 1), None);

@@ -2,7 +2,7 @@
 //!
 //! The script is a [`FieldScript`]. That form has no game, version or clock, so a private table
 //! supplies them, keyed by normalized ROM SHA-256. Everything is checked before the output
-//! directory exists. Per-ROM data here is controller input only.
+//! directory exists. Per-ROM data here is controller input and what the save devices held only.
 
 use crate::driver::{Hold, PadState, Reason};
 use crate::save_manifest::{sha256_hex, Object};
@@ -14,7 +14,6 @@ use std::fmt;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
 pub mod start;
 
 pub const SCHEMA: &str = "fn64.field-scripts.v2";
@@ -37,9 +36,7 @@ pub enum Source {
     Table,
     /// The first 12 digits of its ROM's key.
     Script(String),
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
     Save(String),
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
     Pak(String),
     Rom,
 }
@@ -95,7 +92,6 @@ pub enum Rejection {
     RowCount { declared: u64, found: u64 },
     RunLength { run: u64, script: u64 },
     Mute { from: u64, run: u64 },
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
     Start(Source, start::Problem),
 }
 
@@ -161,6 +157,7 @@ struct Entry {
     path: PathBuf,
     sha256: String,
     fields: u64,
+    start: Object<start::Start>,
     /// Of the run the script was made from. Without one it plays only when asked for.
     timing_stamp: Option<Object<TimingStamp>>,
 }
@@ -251,6 +248,7 @@ impl Table {
             if entry.timing_stamp.as_ref().is_some_and(|Object(stamp)| stamp_parts(stamp).is_none()) {
                 return Err(Rejection::StampForm(script));
             }
+            entry.start.0.check(rom)?;
         }
         Ok(Self { sha256: sha256_hex(bytes), scripts: document.scripts })
     }
@@ -286,6 +284,7 @@ pub struct Binding {
     input_digest: String,
     field_clock: &'static str,
     fields: u64,
+    start: start::Record,
     /// The script's, which is the run's own unless `--diag-unchecked-stamp` let it differ.
     timing_stamp: Option<TimingStamp>,
 }
@@ -297,6 +296,10 @@ impl Binding {
 
     pub fn is_for(&self, rom_sha256: &str) -> bool {
         self.input_digest == rom_sha256
+    }
+
+    pub fn start(&self) -> &start::Record {
+        &self.start
     }
 
     /// The same rows are other input under another guest clock, protocol, boot policy or ROM file.
@@ -313,14 +316,21 @@ impl Binding {
     }
 }
 
+/// What the table gives one run of a ROM.
+pub struct Bound {
+    pub binding: Binding,
+    pub player: Player,
+    pub start: start::Loaded,
+}
+
 /// Resolve `rom`'s script for a run of `run_fields`. Reads files only. The driven run must use
-/// the whole script; the shorter muted runs use its opening rows.
+/// the whole script; the shorter muted runs use its opening rows. All begin with the same save.
 pub fn bind(
     table: &Path,
     rom: &Path,
     run_fields: u64,
     mute_from: Option<u64>,
-) -> Result<(Binding, Player), Rejection> {
+) -> Result<Bound, Rejection> {
     let table = Table::parse(&read_bounded(table, &Source::Table)?)?;
     let raw = std::fs::read(rom).map_err(|e| Rejection::Unreadable(Source::Rom, e.kind()))?;
     let rom = fn64_discover_core::rom::normalize(&raw).map_err(|e| Rejection::Rom(format!("{e:?}")))?;
@@ -344,15 +354,17 @@ pub fn bind(
     if let Some(from) = mute_from.filter(|&from| from >= run_fields.saturating_sub(1)) {
         return Err(Rejection::Mute { from, run: run_fields });
     }
+    let start = entry.start.0.load(&rom)?;
     let binding = Binding {
         table_sha256: table.sha256,
         script_sha256: entry.sha256.clone(),
         input_digest: rom,
         field_clock: FIELD_CLOCK,
         fields: entry.fields,
+        start: start.record.clone(),
         timing_stamp: entry.timing_stamp.as_ref().map(|Object(stamp)| stamp.clone()),
     };
-    Ok((binding, Player { script, mute_from, held_until: 0 }))
+    Ok(Bound { binding, player: Player { script, mute_from, held_until: 0 }, start })
 }
 
 /// One pump covered several fields and the script asked for another pad in one of them.

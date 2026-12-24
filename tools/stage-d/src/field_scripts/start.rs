@@ -6,6 +6,7 @@
 //! `start-cases.json` holds both to one table of accepted and refused forms.
 
 use super::{is_digest, read_bounded, Rejection, Source};
+use crate::power_on::Held;
 use crate::save_manifest::{sha256_hex, Object};
 use fn64_runtime::{ControllerPak, InMemorySaveStorage, SaveStorage, SaveType};
 use serde::{Deserialize, Serialize};
@@ -167,27 +168,12 @@ impl File {
     }
 }
 
-/// What the run record says each device held. It never leaves one out, so "no pak" is written.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Held {
-    None,
-    Blank,
-    Sha256(String),
-}
-
+/// The `start` of a run record's `field_script`: the table's, with digests for files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
     save_type: Device,
-    save: Held,
-    controller_pak: Held,
-}
-
-impl Record {
-    /// Does the run start with anything a game wrote earlier? Such a pass is counted apart.
-    pub fn starts_from_save(&self) -> bool {
-        [&self.save, &self.controller_pak].into_iter().any(|held| matches!(held, Held::Sha256(_)))
-    }
+    pub save: Held,
+    pub controller_pak: Held,
 }
 
 /// The checked contents, in memory.

@@ -233,7 +233,8 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
     {"schema": "fn64.field-scripts.v2", "scripts": {
       "<sha256 of the normalized ROM>": {
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
-        "timing_stamp": {"protocol": 5, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"}
+        "timing_stamp": {"protocol": 4, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
+        "start": {"save_type": "neutral", "save": "blank", "controller_pak": "none"}
     }}}
 
 `fields` is the row count. The driven run is as long as the script, which must be
@@ -244,6 +245,20 @@ Write a long script as compact JSON, without spaces, as `script_from_run.py`
 does: with them, 54,000 rows can pass the 1 MiB limit.
 `stage-d` is the only field clock. A script recorded by K10 or the shell counts
 fields differently and must be converted first.
+
+`start` is what the run begins with, and every part of it must be given:
+
+- `save_type`: `sram`, `eeprom4k`, `eeprom16k`, `flash`, or `neutral` for the
+  boot's own choice.
+- `save`: `"blank"`, or `{"path": "/abs/a.sav", "sha256": "..."}`, which needs a
+  `save_type` other than `neutral`.
+- `controller_pak`: `"none"`, `"blank"` for a freshly formatted pak in port 1, or
+  `{"path": "/abs/a.mpk", "sha256": "..."}`.
+
+The files are the app's own `.sav` and `.mpk` contents and must have exactly the
+device's size (a pak: 32 KiB). A file that is a blank device is refused; write
+`"blank"`. Every run of the game starts with the same contents, held in memory,
+and none writes to the files. Use saves that test runs made, never a player's.
 
 `timing_stamp` is the one in the `run.json` the script was made from. The probe
 compares it with the run's own once the game has booted, before the first field,
@@ -257,18 +272,18 @@ To play one anyway, as a diagnostic, give the probe `--diag-unchecked-stamp`;
 the stamps were equal. `field_script.timing_stamp` is the script's, or null, and
 `timing_stamp` is the run's.
 
-Refused: an unknown version, clock or field, a repeated or missing ROM, a
+Also refused: an unknown version, clock or field, a repeated or missing ROM, a
 relative path, a digest or row count that does not match, a value outside its
-type, a table or script that is a symlink, not a regular file or over 1 MiB, more
-than 54,000 fields (15 minutes), and a mute at or past the last field. ROM paths may be
-symlinks. The probe checks all of this before it creates the output directory,
-and parses the same bytes it digests. `stage_d.py` checks everything but the rows
-before it binds the `--out`, so a refused table leaves nothing behind. A stamp
-from another build is refused by the probe only, and recorded as a
+type, a table, script or save that is a symlink, not a regular file or over 1 MiB,
+more than 54,000 fields (15 minutes), and a mute at or past the last field. ROM
+paths may be symlinks. The probe checks all of this before it creates the output directory,
+and parses the same bytes it digests. `stage_d.py` checks the table and the files before it binds the `--out`, so a
+refused table leaves nothing behind. Only the probe reads the rows, looks inside
+a pak image and knows its build's stamp; what it refuses is recorded as a
 `harness_failure`.
 
-Refusals say `table`, `script` or `ROM` with the first 12 digits of the ROM's key,
-never a path or file name.
+Refusals say `table`, `script`, `starting save`, `Controller Pak` or `ROM` with
+the first 12 digits of the ROM's key, never a path or file name.
 
 The probe exits 8 when it did not play its script. `stage_d.py` records that as
 `harness_failure`, never as a result for the game. It does the same for a probe
@@ -277,11 +292,11 @@ that left no record without a fault of its own. A ROM with a run missing gets
 no verdict either. `run` again captures missing runs; to retry a recorded
 failure, delete that ROM's directory under `runs/` first.
 
-`--field-scripts` takes no `--policy`, `--save-manifest`, `--save-dir` or
-`--save-chips`. `run` needs an `--out` of its own. It copies the table there as
-`field-scripts.json`, and from then on that directory accepts only that table.
-Script files are not copied; an edited one fails its digest. Analysis needs the
-ROM files, to check each record against the table.
+`--field-scripts` takes no `--policy`, `--save-manifest`, `--save-dir`,
+`--save-type` or `--save-chips`. `run` needs an `--out` of its own. It copies the
+table there as `field-scripts.json`, and from then on that directory accepts only
+that table. Script and save files are not copied; an edited one fails its digest.
+Analysis needs the ROM files, to check each record against the table.
 
 ### A script from a saved run
 
@@ -291,10 +306,17 @@ Writes one script per record and a `table.json` that names them, in a new
 directory. The rows are the record's holds with a neutral pad between them, so
 the same build should repeat the run in every traced value; compare the two to
 be sure. The table carries the record's timing stamp, and a record without one is
-refused. So is one that was muted, cut short, crashed or
-clock-shifted, or that used a save, a forced save type, declared hardware or an
-accessory. If one pump of the run covered several fields and a hold
-ended among them, the replay stops as a harness failure.
+refused. So is one that was muted, cut short, crashed or clock-shifted, or that
+used declared save hardware. If one pump of the run covered several fields and a
+hold ended among them, the replay stops as a harness failure.
+
+The table's `start` is the record's `power_on`. For a run that began with a save
+or a used pak, give each file as it was before the run:
+
+    ... script_from_run.py --out PRIVATE/scripts --starting-file PRIVATE/before.sav RUNS/<key>/driven/run.json
+
+The file is found by its digest, and the table names it where it is. A
+`--save-dir` run writes to its files, so copy them before you start one.
 
 ### A shifted clock (`--diag-clock-shift`)
 

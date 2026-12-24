@@ -587,6 +587,7 @@ class SaveManifest(unittest.TestCase):
 
 class FieldScripts(unittest.TestCase):
     STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
+    BLANK = {"save_type": "neutral", "save": "blank", "controller_pak": "none"}
     # Part of every path here. No refusal, record or result may repeat it.
     PRIVATE = "private-name"
     IMAGE = b"\x80\x37\x12\x40".ljust(0x1000, b"\1")
@@ -616,7 +617,7 @@ class FieldScripts(unittest.TestCase):
 
     def entry(self, **change):
         return {"field_clock": "stage-d", "path": str(self.script), "sha256": self.script_id, "fields": N,
-                "timing_stamp": self.STAMP} | change
+                "timing_stamp": self.STAMP, "start": self.BLANK} | change
 
     def write_table(self, name, **change):
         return self.write_doc(name, {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(**change)}})
@@ -628,7 +629,8 @@ class FieldScripts(unittest.TestCase):
 
     def binding(self, **change):
         return {"table_sha256": self.table_id, "script_sha256": self.script_id, "input_digest": self.ROM,
-                "field_clock": "stage-d", "fields": N, "timing_stamp": self.STAMP} | change
+                "field_clock": "stage-d", "fields": N, "timing_stamp": self.STAMP,
+                "start": self.BLANK} | change
 
     def scripted(self, record, **change):
         return record | {"rom_sha256": self.ROM, "timing_stamp": self.STAMP, "field_script": self.binding(**change)}
@@ -903,6 +905,17 @@ class FieldScripts(unittest.TestCase):
         self.rom.write_bytes(self.IMAGE)
         self.bind(self.table)
 
+    def test_a_wrong_starting_file_is_refused_before_a_capture(self):
+        good = self.saved()
+        for start, why in ((good | {"save": good["save"] | {"sha256": "0" * 64}}, "not the table's"),
+                           (good | {"save_type": "sram"}, "the device has 32768"),
+                           (good | {"save": good["save"] | {"path": str(self.tmp / "absent")}}, "unreadable"),
+                           ({k: v for k, v in good.items() if k != "controller_pak"}, "missing field")):
+            with self.subTest(why=why):
+                self.assertIn(why, self.refuse_run("--field-scripts", str(self.write_table("t.json", start=start))))
+        self.assertEqual(self.files(), set())
+        self.bind(self.write_table("t.json", start=good))
+
     def test_resume_checks_old_records_before_it_captures(self):
         self.bind(self.table)
         generic = run(animated(FPS), polls=[0] * FPS) | {"rom_sha256": self.ROM}
@@ -1045,19 +1058,34 @@ class FieldScripts(unittest.TestCase):
         frozen["trace"]["frame"][-60 * FPS:] = ["still"] * (60 * FPS)
         self.assertIn("static_screen", self.scored(frozen, *long[1:])[0]["verdict"]["d2_failed"])
 
-    def test_passes_of_different_lengths_are_never_pooled(self):
-        image = self.IMAGE + b"\0" * 4
-        rom, other = hashlib.sha256(image).hexdigest(), self.tmp / "other.z64"
-        other.write_bytes(image)
+    def add_rom(self, tail: bytes) -> str:
+        """Select one more game; returns its key."""
+        image = self.IMAGE + tail * 4
+        rom = hashlib.sha256(image).hexdigest()
+        path = self.tmp / f"{rom[:12]}.z64"
+        path.write_bytes(image)
+        self.sel.append({"sha256": rom, "path": str(path)})
+        (self.out / "selection.json").write_text(json.dumps({"roms": self.sel}))
+        return rom
+
+    def saved(self, data=b"\1" * 512):
+        """A `start` with a file for the cartridge save."""
+        save = self.tmp / "start.sav"
+        save.write_bytes(data)
+        return self.BLANK | {"save_type": "eeprom4k",
+                             "save": {"path": str(save), "sha256": hashlib.sha256(data).hexdigest()}}
+
+    def test_passes_of_different_lengths_or_starts_are_never_pooled(self):
+        rom, saved = self.add_rom(b"\0"), self.add_rom(b"\2")
         script = self.tmp / "other-rows.json"
         script.write_text(json.dumps([[0, 0, 0]] * 2 * N))
         entry = self.entry(path=str(script), sha256=hashlib.sha256(script.read_bytes()).hexdigest(), fields=2 * N)
-        table = self.write_doc("two.json", {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(), rom: entry}})
-        self.sel.append({"sha256": rom, "path": str(other)})
-        (self.out / "selection.json").write_text(json.dumps({"roms": self.sel}))
+        table = self.write_doc("three.json", {"schema": field_scripts.SCHEMA, "scripts": {
+            self.ROM: self.entry(start=self.BLANK | {"controller_pak": "blank"}), rom: entry,
+            saved: self.entry(start=self.saved())}})
         self.bind(table)
         expected = stage_d.check_field_scripts(self.out, self.sel, CRIT)
-        for key, fields in ((self.ROM, N), (rom, 2 * N)):
+        for key, fields in ((self.ROM, N), (rom, 2 * N), (saved, N)):
             for role, record in zip(stage_d.ROLES, Verdicts().full_play(fields)):
                 root = self.out / "runs" / key[:12] / role
                 root.mkdir(parents=True)
@@ -1065,8 +1093,12 @@ class FieldScripts(unittest.TestCase):
                                                                    "timing_stamp": self.STAMP}))
         self.main("analyze")
         summary = self.result("script-summary.json")
-        self.assertEqual({s: c["d2_sustained_play"] for s, c in summary["script_assisted_by_seconds"].items()},
-                         {"180": 1, "360": 1})
+        passes = lambda key: {s: c["d2_sustained_play"] for s, c in summary[key].items()}  # noqa: E731
+        self.assertEqual(passes("script_assisted_by_seconds"), {"180": 1, "360": 1})
+        self.assertEqual(passes("script_assisted_from_save_by_seconds"), {"180": 1})
+        starts = {key: script["start"] for key, script in summary["field_scripts"].items()}
+        self.assertEqual(starts[rom[:12]], self.BLANK)
+        self.assertEqual(set(starts[saved[:12]]["save"]), {"sha256"}, "the file's path is private")
         self.assertNotIn("driven_s", summary["criteria"])
 
     def test_a_run_captures_with_the_pinned_table(self):

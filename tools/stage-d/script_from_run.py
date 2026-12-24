@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Turn saved driven records into fixed input scripts and the `--field-scripts` table that plays them.
 
-    python3 tools/stage-d/script_from_run.py --out PRIVATE/scripts RUNS/<key>/driven/run.json ...
+    python3 tools/stage-d/script_from_run.py --out PRIVATE/scripts [--starting-file SAVE]... RUNS/<key>/driven/run.json ...
 
 Row N of a script is the pad the player held during field N of that run, so the same build should
-play the same run again. Another build refuses it: the table carries the run's timing stamp. Records and scripts of real games are private; keep `--out` out of git.
+play the same run again. The table carries the run's timing stamp, so a build with another guest
+clock or boot policy refuses it. Records, scripts and saves of real games are private; keep `--out`
+out of git.
 """
 
 from __future__ import annotations
@@ -27,11 +29,10 @@ UNREPEATABLE = {
     "crash": "it crashed",
     "timed_out": "it was cut short by its time limit",
     "stopped_by": "it was stopped early",
-    "save": "it used a save directory",
-    "save_type_override": "its save type was forced",
     "save_binding": "it used declared save hardware",
-    "accessory": "it used a declared accessory",
 }
+# The save devices as a record and as a table's `start` name them.
+DEVICES = {"SramBanked": "sram", "Eeprom4k": "eeprom4k", "Eeprom16k": "eeprom16k", "FlashRam": "flash"}
 # These hold a field number, and 0 is one.
 CUT_SHORT = {"stopped_at_divergence": "it stopped at a divergence", "mute_from": "its input was muted"}
 
@@ -76,6 +77,23 @@ def rows(run: dict) -> list[list[int]]:
     return pads
 
 
+def start_of(run: dict, files: dict[str, Path]) -> dict:
+    """The table's `start` for what the run began with. `files` holds the given saves by digest."""
+    began = run.get("power_on")
+    need(isinstance(began, dict) and set(began) == {"save_type", "save", "controller_pak"}
+         and isinstance(began["save_type"], str) and began["save_type"] in DEVICES, "it does not say what it began with")
+    start = {"save_type": DEVICES[began["save_type"]]}
+    for key, what in (("save", "save"), ("controller_pak", "Controller Pak")):
+        held = began[key]
+        if isinstance(held, dict):
+            digest = held.get("sha256")
+            need(isinstance(digest, str) and digest in files,
+                 f"it began with a {what} that no --starting-file holds; give a copy from before the run")
+            held = {"path": str(files[digest]), "sha256": digest}
+        start[key] = held
+    return start
+
+
 def script_of(run: dict) -> tuple[str, bytes, dict]:
     """The normalized ROM digest, the script file and the run's timing stamp."""
     data = json.dumps(rows(run), separators=(",", ":")).encode()
@@ -96,13 +114,25 @@ def write_new(path: Path, data: bytes) -> None:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True, help="a new private directory for the scripts and table.json")
+    ap.add_argument("--starting-file", type=Path, action="append", default=[], metavar="SAVE",
+                    help="a .sav or .mpk that a run began with; the table names it where it is, so keep it there")
     ap.add_argument("records", type=Path, nargs="+", metavar="run.json")
     args = ap.parse_args(argv)
     scripts: dict[str, bytes] = {}
-    stamps: dict[str, dict] = {}
+    entries: dict[str, dict] = {}
+    files: dict[str, Path] = {}
+    for number, path in enumerate(args.starting_file, 1):
+        path = path.expanduser().absolute()
+        try:
+            files[hashlib.sha256(field_scripts.read_bounded(path, "it")).hexdigest()] = path
+        except field_scripts.TableError as e:
+            raise SystemExit(f"script_from_run: starting file {number}: {e}") from None
     for number, path in enumerate(args.records, 1):
         try:
-            rom, data, stamp = script_of(json.loads(path.read_bytes(), object_pairs_hook=field_scripts.unique))
+            run = json.loads(path.read_bytes(), object_pairs_hook=field_scripts.unique)
+            rom, data, stamp = script_of(run)
+            start = start_of(run, files)
+            field_scripts.Start(start, rom).check_files()
             need(rom not in scripts, "its ROM was already given")
             need(all(rom[:12] != other[:12] for other in scripts), "its ROM's short key is another's too")
         except (Refused, stage_d.UnknownRun, field_scripts.TableError) as e:
@@ -111,12 +141,11 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"script_from_run: record {number} is unreadable: {e.strerror}") from None
         except ValueError:
             raise SystemExit(f"script_from_run: record {number} is not JSON") from None
-        scripts[rom], stamps[rom] = data, stamp
+        scripts[rom], entries[rom] = data, {"timing_stamp": stamp, "start": start}
     out = args.out.expanduser().absolute()
     table = {"schema": field_scripts.SCHEMA, "scripts": {
         rom: {"field_clock": field_scripts.FIELD_CLOCK, "path": str(out / f"{rom[:12]}.json"),
-              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data)),
-              "timing_stamp": stamps[rom]}
+              "sha256": hashlib.sha256(data).hexdigest(), "fields": len(json.loads(data))} | entries[rom]
         for rom, data in scripts.items()}}
     encoded = json.dumps(table, indent=1).encode()
     field_scripts.Table(encoded)
