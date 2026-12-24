@@ -3799,24 +3799,53 @@ each). A cached pair batches only when both translated lines are already
 resident. A pair crossing between cache policies runs singly. Play retains
 the block clock's two-cycle repetitions until the timing switch.
 
-The experimental issue clock (#1096) fetches only after admission and
-budget checks. Each word uses its translated physical tag. A direct native
-turn uses the KSEG mask. Mapped turns must supply the validated physical
-address, including after a link. A boundary lookahead, a refused entry or
-a misaligned jump target never fetches. A fault translating the delay word
-charges the translated branch alone. An annulled likely slot spends its
-fetch, base cycle and Random step but no execution latency.
+Play uses the block clock. At direct native turn exit, `TurnTail::finish`
+passes the virtual entry PC to `cpi::charge_turn` for stalls and fetches.
+It assumes a contiguous physical span starting at the entry PC masked
+with `0x1fff_ffff`. Interlocks count only inside the turn. Matching the
+dynamic block clock requires one native turn per dynamic block, with
+the same ending rule (`fn64-cpu-runtime-codegen/src/turns.rs`). A rejected load
+after a store can still leave the incoming interlock in the native stall
+total on block. Dynamic charges only the completed prefix in this case.
 
-Under issue timing a data access with no backing and no architectural
-exception rolls back the attempted word or pair, including displaced tags
-and interlocks. An architectural fault charges the attempted prefix including
-the faulting unit. Earlier turns retain their charges on refusal. CACHE hit
-invalidation has a physical operand only for direct addresses. The issue
-clock fetches before CACHE, so invalidating the current line survives until
-its next fetch. On the block clock, dynamic and fixed turns still charge
-fetch at exit and can immediately refill it. Legacy resident dense and sparse
-turns still omit CACHE effects. These are experimental model choices, with
-the instruction-cache rules sourced in `fn64-cpu-runtime/src/cpi.rs`.
+The experimental issue clock (#1096) fetches only after admission and
+budget checks. Each word uses its translated physical tag. A boundary
+lookahead, a refused entry or a misaligned jump target never fetches.
+The misaligned target costs one attempted instruction in addition to
+the jump and slot. An annulled likely slot spends its fetch, base cycle
+and Random step but no execution latency.
+
+Mapped native turns (#1105) need the following contract on both clocks.
+The current direct-address emitters cannot derive a mapped address.
+Keep each mapped turn within one 4 KiB page. Refuse a straddling pair
+before issuing the branch and let dynamic execute the pair. If the slot
+translation faults, dynamic counts two base cycles. Under issue timing
+it also charges the branch fetch and incoming interlock, with no slot
+fetch or tag (`fn64-cpu-runtime/src/fetch.rs`).
+
+Validate the entire admitted span at each entry, including links, under
+the current address space and privilege mode. Use the checked physical
+start for block exit charging and `entry_pa + 4 * word_index` for issue
+fetches, slots and suffix checks. After a remap, later words must use
+the translation checked for them. If the mapping or remaining code
+changes, retain the completed prefix and resolve the first unretired PC
+afresh.
+
+Under issue timing, refuse an unretired word or pair before fetch or
+undo its fetch charges, displaced tags and interlocks. This includes
+unbacked data accesses without an architectural exception. Earlier
+linked turns keep their charges. An architectural fault charges through
+the faulting unit. Timing rollback leaves the branch's Random step and
+any link-register write in place on a rejected slot. Before allowing
+a retry, #1105 must prevent or restore those effects. Never replay a
+completed store or device access.
+
+CACHE hit invalidation has a physical operand only for direct addresses.
+The issue clock fetches before CACHE, so invalidating the current line
+survives until its next fetch. On the block clock, dynamic and fixed
+turns still charge fetch at exit and can immediately refill it. Legacy
+resident dense and sparse turns still omit CACHE effects. See
+`fn64-cpu-runtime/src/cpi.rs` for the experimental instruction-cache rules.
 
 The issue clock samples Count and device accesses from the same elapsed
 cycle offset. It includes completed turns in the slice, booked stalls, the
@@ -3837,7 +3866,9 @@ A Count write resets the half-rate phase and preserves IP7. A Compare write clea
 IP7 even if the old Compare matched on the final cycle or the value is
 unchanged. The block clock still applies writes before charging the slice.
 These are the experimental ordering rules for the executor clock described
-in “Clock and event authority” (#1096).
+in “Clock and event authority” (#1096). The separate cycle allowance and
+earliest-deadline stop rule remain open for step 9. An issue turn can
+still cross a deadline before its next checkpoint.
 
 The experimental issue clock keeps one previous instruction beside the
 CPU's cache tags. A turn adds only its incoming interlock to the precomputed
@@ -3849,8 +3880,8 @@ opaque host call or reset clears it. Restoring legacy cache tags also
 clears it because those snapshots contain no predecessor. The two
 experimental transfer policies either retain the last executed word (the
 branch for an annul, otherwise the slot) or clear it after the pair. The
-block clock keeps neither history nor an incoming charge. These are model
-choices for the #1096 comparison.
+block clock keeps neither history nor an incoming charge. The choice of
+transfer policy for play remains open pending the #1096 comparison.
 
 The dynamic catalog runner also batches a self-branch whose delay slot is
 `ADDIU r,r,1` or `DADDIU r,r,1` (`r` not `$zero`), under the same stopping

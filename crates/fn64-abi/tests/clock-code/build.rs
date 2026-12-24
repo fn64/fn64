@@ -30,23 +30,27 @@ fn slip() -> Vec<u32> {
 }
 
 fn resident(out: &mut String, name: &str, words: &[u32]) {
+    resident_at(out, name, words, START);
+}
+
+fn resident_at(out: &mut String, name: &str, words: &[u32], start: u32) {
     writeln!(
         out,
         "pub const {}: &[u32] = &{words:?};",
         name.to_uppercase()
     )
     .unwrap();
-    let end = START + words.len() as u32 * 4;
+    let end = start + words.len() as u32 * 4;
     let calls = LinkCallLowering::RuntimeResolved;
     *out += &emit_dense_bank_shard_runner_function(
         &DenseBankShardInput {
             name,
             bank: BANK,
-            image_vram_start: START,
+            image_vram_start: start,
             image_vram_end: end,
-            artifact_vram_start: START,
+            artifact_vram_start: start,
             artifact_vram_end: end,
-            shard_vram_start: START,
+            shard_vram_start: start,
             words,
             delay_lookahead: None,
             verify_live_words: true,
@@ -57,18 +61,22 @@ fn resident(out: &mut String, name: &str, words: &[u32]) {
 }
 
 fn emit(out: &mut String, name: &str, words: &[u32]) {
-    resident(out, name, words);
+    emit_at(out, name, words, START);
+}
+
+fn emit_at(out: &mut String, name: &str, words: &[u32], start: u32) {
+    resident_at(out, name, words, start);
     let calls = LinkCallLowering::RuntimeResolved;
-    let end = START + words.len() as u32 * 4;
+    let end = start + words.len() as u32 * 4;
     let block = TurnBlock {
-        start_va: START,
+        start_va: start,
         words,
         next_word: None,
         code_follows: false,
     };
     let bank = TurnBank {
         bank: BANK,
-        extent: START..end,
+        extent: start..end,
         calls,
     };
     let shards = block.emit(&bank, 128, |_| format!("{name}_fixed")).unwrap();
@@ -77,11 +85,15 @@ fn emit(out: &mut String, name: &str, words: &[u32]) {
 }
 
 fn sparse(out: &mut String, name: &str, words: &[u32]) {
+    sparse_at(out, name, words, START);
+}
+
+fn sparse_at(out: &mut String, name: &str, words: &[u32], start: u32) {
     *out += &emit_sparse_bank_runner_function(
         &SparseBankInput {
             name,
             bank: BANK,
-            blocks: &[BankBlockInput { vram: START, words }],
+            blocks: &[BankBlockInput { vram: start, words }],
         },
         LinkCallLowering::RuntimeResolved,
     );
@@ -120,6 +132,13 @@ fn main() {
     let set_slot = [0x1000_0001, 0x4088_4800, 0x4009_4800, 0, 0x1000_0001, 0];
     resident(&mut out, "set_slot", &set_slot);
     sparse(&mut out, "set_slot_sparse", &set_slot);
+    let mut ack_slot = set_slot;
+    ack_slot[1] = 0x4088_5800; // mtc0 t0,Compare
+    resident(&mut out, "ack_slot", &ack_slot);
+    sparse(&mut out, "ack_slot_sparse", &ack_slot);
+    let fault_slot = [0x0100_0008, 0x4080_4800]; // jr t0 / mtc0 zero,Count
+    resident(&mut out, "fault_slot", &fault_slot);
+    sparse(&mut out, "fault_slot_sparse", &fault_slot);
     // Hit invalidate I at 0(sp), on a separate warm line.
     let cache = [0xbfb0_0000, 0, 0x1000_0001, 0];
     emit(&mut out, "invalidate", &cache);
@@ -153,6 +172,25 @@ fn main() {
     annul[7..].copy_from_slice(&[0x5400_0001, 0x18, 0x1000_0001, 0]); // bnel false / mult
     emit(&mut out, "annul", &annul);
     sparse(&mut out, "annul_sparse", &annul);
+    annul[7] = 0x0412_fff8; // bltzall zero,START / mult zero,zero
+    emit(&mut out, "link_annul", &annul);
+    sparse(&mut out, "link_annul_sparse", &annul);
+    // Fixed turns leave ERET and SYSCALL to the dynamic lane.
+    out.push_str(
+        "#[expect(unreachable_code, reason = \"ERET and SYSCALL exit before the generated straight-line tail\")]\n\
+         mod terminal_words { use super::*;\n",
+    );
+    let return_words = [0x8fa8_0000, 0x4200_0018]; // lw t0,0(sp) / eret
+    resident(&mut out, "return_words", &return_words);
+    sparse(&mut out, "return_words_sparse", &return_words);
+    let trap = [0x8d09_0000, 0x0000_000c]; // lw t1,0(t0) / syscall
+    resident(&mut out, "trap", &trap);
+    sparse(&mut out, "trap_sparse", &trap);
+    out.push_str("}\npub use terminal_words::*;\n");
+    // KSEG1 alias of START. Sample Count, then attempt an unbacked load.
+    let uncached = [0x4008_4800, 0x8c89_0000, 0x1000_0001, 0];
+    emit_at(&mut out, "uncached", &uncached, 0xa000_2000);
+    sparse_at(&mut out, "uncached_sparse", &uncached, 0xa000_2000);
     let mut replace = [0; 11];
     replace[0] = 0x8fa8_0000; // lw t0,0(sp)
     replace[1] = 0xac88_0020; // sw t0,32(a0)

@@ -782,6 +782,30 @@ fn annulled_multiply_only_spends_fetch_and_base() {
 }
 
 #[test]
+fn annulled_bltzall_writes_the_link_but_skips_multiply_latency_and_effects() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::link_annul as GeneratedBankFn),
+        (Lane::Resident, code::link_annul),
+        (Lane::Sparse, code::link_annul_sparse),
+        (Lane::Fixed, code::link_annul_fixed),
+    ] {
+        let mut m = Machine::new(lane, code::LINK_ANNUL, runner, code::link_annul_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        m.index = 7;
+        m.start = 7;
+        m.cpu.lo = 17;
+        m.warm(8);
+        m.slice(2);
+        assert_eq!(m.cpu.r_u32(31), PC + 36);
+        assert_eq!(m.cpu.lo, 17);
+        assert_eq!(m.cpu.cop0_random(), 29);
+        assert_eq!(m.cycles, 51, "{lane:?}");
+        assert_eq!(cpi::predecessor(), Some(code::LINK_ANNUL[7]));
+        assert_eq!(cpi::block_fetch_cost(PC + 32, 0x2020, 1), 0);
+    }
+}
+
+#[test]
 fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
     for refused in [true, false] {
         let mut m = Machine::new(
@@ -810,7 +834,11 @@ fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
 }
 
 fn run_attempt(m: &mut Machine, runner: GeneratedBankFn, at: u32, budget: u32) -> BlockRun {
-    let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC + at * 4));
+    run_at_pc(m, runner, PC + at * 4, budget)
+}
+
+fn run_at_pc(m: &mut Machine, runner: GeneratedBankFn, pc: u32, budget: u32) -> BlockRun {
+    let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(pc));
     let budget = InstructionBudget::new(budget).unwrap();
     let mut mem = Rdram::new(&mut m.ram);
     if m.lane == Lane::Dynamic {
@@ -831,7 +859,61 @@ fn run_attempt(m: &mut Machine, runner: GeneratedBankFn, at: u32, budget: u32) -
 }
 
 #[test]
+fn eret_does_not_republish_the_preceding_load_at_turn_exit() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::return_words as GeneratedBankFn),
+        (Lane::Resident, code::return_words),
+        (Lane::Sparse, code::return_words_sparse),
+    ] {
+        let mut m = Machine::new(lane, code::RETURN_WORDS, runner, runner);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        cpi::retire_straight(code::SLIP[2]);
+        m.cpu.cop0_status = 2;
+        m.cpu.cop0_epc = PC + 64;
+        m.warm(2);
+        let run = run_attempt(&mut m, runner, 0, 2);
+        assert!(
+            matches!(run.exit, BlockExit::ResolveTransfer { target_pc, .. }
+                if target_pc.get() == PC + 64),
+            "{lane:?} {run:?}"
+        );
+        assert_eq!(run.instructions, 2);
+        assert_eq!(m.cpu.cop0_status & 2, 0);
+        assert_eq!(m.cpu.cop0_random(), 29);
+        assert_eq!(take_mmio_stall_cycles(), 1); // Incoming LW to the same rt.
+        assert_eq!(cpi::predecessor(), None, "{lane:?}");
+    }
+}
+
+#[test]
+fn uncached_count_sees_its_fetch_and_the_rejected_load_refunds_its_own() {
+    for (lane, runner) in [
+        (Lane::Dynamic, code::uncached as GeneratedBankFn),
+        (Lane::Resident, code::uncached),
+        (Lane::Sparse, code::uncached_sparse),
+        (Lane::Fixed, code::uncached_fixed),
+    ] {
+        let mut m = Machine::new(lane, code::UNCACHED, runner, code::uncached_fixed);
+        cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+        m.cpu.set_r32(4, 0x8100_0000u32 as i32);
+        m.cpu.synchronize_cop0_timing(0, 0, 100);
+        let before = cpi::icache_tags();
+        let run = run_at_pc(&mut m, runner, 0xa000_2000, 2);
+        assert!(
+            matches!(run.exit, BlockExit::Fault(f) if f.at.pc.get() == 0xa000_2004),
+            "{lane:?} {run:?}"
+        );
+        assert_eq!(run.instructions, 1);
+        assert_eq!(m.cpu.r_u32(8), 19);
+        assert_eq!(take_mmio_stall_cycles(), 39);
+        assert_eq!(cpi::icache_tags(), before);
+        assert_eq!(cpi::predecessor(), Some(code::UNCACHED[0]));
+    }
+}
+
+#[test]
 fn a_failed_data_access_charges_only_the_attempted_prefix() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
     for (pair, words, dense, sparse, fixed) in [
         (
             false,
@@ -854,9 +936,9 @@ fn a_failed_data_access_charges_only_the_attempted_prefix() {
             (Lane::Sparse, sparse),
             (Lane::Fixed, fixed),
         ] {
-            for architectural in [false, true] {
+            for (clock, architectural) in [(Block, false), (Issue, false), (Issue, true)] {
                 let mut m = Machine::new(lane, words, runner, fixed);
-                cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
+                super::super::execution::select_clock(clock);
                 m.cpu.initialize_invalid_tlb_entries();
                 m.cpu.set_r32(
                     4,
@@ -890,14 +972,21 @@ fn a_failed_data_access_charges_only_the_attempted_prefix() {
                         1
                     }
                 );
+                // Block native retains the rejected unit's interlock. Only
+                // issue timing rolls back to the completed prefix in every lane.
+                let expected = match (clock, lane, architectural) {
+                    (_, _, true) => 99,
+                    (Block, Lane::Resident | Lane::Sparse | Lane::Fixed, false) => 50,
+                    _ => 49,
+                };
                 assert_eq!(
                     take_mmio_stall_cycles(),
-                    if architectural { 99 } else { 49 },
-                    "{lane:?} pair={pair} architectural={architectural}"
+                    expected,
+                    "{clock:?} {lane:?} pair={pair} architectural={architectural}"
                 );
                 assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 0);
                 if !architectural {
-                    assert_eq!(cpi::predecessor(), Some(words[7]));
+                    assert_eq!(cpi::predecessor(), (clock == Issue).then_some(words[7]));
                     assert_eq!(cpi::block_fetch_cost(PC + 0x4020, 0x6020, 1), 0);
                 }
                 assert_eq!(

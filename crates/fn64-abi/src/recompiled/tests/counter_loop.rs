@@ -755,6 +755,48 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
 }
 
 #[test]
+fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
+    use fn64_clock_fixtures as code;
+    use fn64_cpu_runtime::cpi;
+    let pc = 0x8000_2000;
+    let vector = 0x8000_0180;
+    for runner in [
+        None,
+        Some(code::trap as fn64_cpu_runtime::GeneratedBankFn),
+        Some(code::trap_sparse),
+    ] {
+        let guest = Guest::boot_with_static(
+            &[
+                (pc, code::TRAP[0]),     // lw t1,0(t0)
+                (pc + 4, code::TRAP[1]), // syscall
+                (vector, 0x252b_0001),   // addiu t3,t1,1
+                (vector + 4, 0),
+            ],
+            pc,
+            0x8000_4000,
+            2,
+            runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::TRAP.to_vec(), run)),
+        );
+        guest.put(0x8000_4000, 41);
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        warm_icache(&[pc, vector].map(GuestPc::new));
+        assert_eq!(guest.step().at, 2); // Entry stub and load.
+        assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
+        assert_eq!(guest.step().at, 3); // The fault parks before exception entry.
+        assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
+        assert_eq!(
+            copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
+            runner.is_some()
+        );
+        let delivered = guest.step();
+        assert_eq!(delivered.cpu.cop0_epc, pc + 4);
+        assert_eq!(delivered.cpu.cop0_cause & 0x8000_007c, 8 << 2);
+        assert_eq!(delivered.cpu.gprs[T3], 42);
+        assert_eq!(delivered.at, 5); // No load interlock in the handler.
+    }
+}
+
+#[test]
 fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
     use fn64_cpu_runtime::cpi;
     let vector = 0x8000_0180;
@@ -961,6 +1003,94 @@ fn clock_oracle_compare_acknowledges_even_a_match_on_the_last_cycle() {
         assert_eq!((next.at, next.cpu.gprs[9]), (6, 2));
         assert!(with_executor(|e| e.cp0_timer_pending()));
     }
+}
+
+#[test]
+fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
+    use fn64_clock_fixtures as code;
+    use fn64_cpu_runtime::GeneratedBankFn;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    use fn64_runtime::executor::Cp0TimingWrite::{Compare, Count};
+    for (words, dense, sparse, write) in [
+        (
+            code::SET_SLOT,
+            code::set_slot as GeneratedBankFn,
+            code::set_slot_sparse as GeneratedBankFn,
+            Count(41),
+        ),
+        (code::ACK_SLOT, code::ack_slot, code::ack_slot_sparse, Compare(3)),
+    ] {
+        let (Count(value) | Compare(value)) = write;
+        for runner in [None, Some(dense), Some(sparse)] {
+            for revision in [Block, Issue] {
+                let guest = timing_writer(words, runner, value, 7, revision);
+                with_executor(|e| e.restore_cp0_clock(0, 77, false));
+                // All seven words fit, including the stub and trailing guard
+                // pair. Neither a cold fetch nor the old Compare can cut early.
+                let end = guest.step();
+                let clock = with_executor(|e| {
+                    (end.count, e.cp0_count_phase(), e.cp0_compare(), e.cp0_timer_pending())
+                });
+                if revision == Block {
+                    assert_eq!(end.at, 7);
+                    let expected = match write {
+                        Count(_) => ((44, 1, 77, false), 41),
+                        Compare(_) => ((3, 1, 3, true), 0),
+                    };
+                    assert_eq!((clock, end.cpu.gprs[9]), expected);
+                    continue;
+                }
+                assert_eq!((end.at, end.cpu.gprs[9]), (3, 0));
+                assert_eq!(
+                    copy_dynamic_mapped_execution_telemetry_v1().aggregates.is_empty(),
+                    runner.is_some()
+                );
+                let expected = match write {
+                    Count(_) => ((41, 0, 77, false), 41),
+                    Compare(_) => ((1, 1, 3, false), 1),
+                };
+                assert_eq!((clock, guest.step().cpu.gprs[9]), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn clock_oracle_slot_count_write_lands_one_cycle_late_on_a_misaligned_target() {
+    use fn64_clock_fixtures as code;
+    let pc = 0x8000_2000;
+    let vector = 0x8000_0180;
+    let mut observations = Vec::new();
+    for runner in [
+        None,
+        Some(code::fault_slot as fn64_cpu_runtime::GeneratedBankFn),
+        Some(code::fault_slot_sparse),
+    ] {
+        let guest = Guest::boot_with_static(
+            &[
+                (pc, code::FAULT_SLOT[0]), // jr t0
+                (pc + 4, code::FAULT_SLOT[1]), // mtc0 zero,Count
+                (vector, 0),
+                (vector + 4, 0x4009_4800), // mfc0 t1,Count
+            ],
+            pc,
+            u64::from(pc + 1),
+            4,
+            runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::FAULT_SLOT.to_vec(), run)),
+        );
+        super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        warm_icache(&[pc, vector].map(GuestPc::new));
+        let fault = guest.step();
+        let phase = with_executor(|e| e.cp0_count_phase());
+        let handler = guest.step();
+        assert_eq!(handler.cpu.cop0_epc, pc + 1);
+        assert_eq!(handler.cpu.cop0_cause & 0x8000_007c, 4 << 2);
+        observations.push((fault.at, fault.count, phase, handler.cpu.gprs[9]));
+    }
+    // #1057: expect (4, 0, 1, 1). The slot finishes at 3, leaving one
+    // fault cycle and the handler's NOP for Count to tick. Pin the late
+    // write at 4 until the fault and slot have separate clock boundaries.
+    assert_eq!(observations, [(4, 0, 0, 0); 3]);
 }
 
 #[test]
