@@ -527,17 +527,24 @@ mod admitted_counter_loop_tests {
     fn a_mapped_loop_is_read_through_the_live_tlb() {
         let mut bench = Bench::new(B_SELF, ADDIU_T0, 8);
         bench.ctx.initialize_invalid_tlb_entries();
-        bench.ctx.tlb_entries[0] = crate::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0x0000_2000,
-            entry_lo0: ((0x2000u32 >> 12) << 6) | 0b11,
-            entry_lo1: ((0x3000u32 >> 12) << 6) | 0b11,
-        };
+        bench.ctx.tlb_entries.write(
+            0,
+            crate::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x0000_2000,
+                entry_lo0: ((0x2000u32 >> 12) << 6) | 0b11,
+                entry_lo1: ((0x3000u32 >> 12) << 6) | 0b11,
+            },
+        );
         let at = bench.run(SOURCE, 0x0000_2040, |_| false).unwrap();
         assert!(bench.witness(at).is_some());
-        bench.ctx.tlb_entries[0].entry_lo0 &= !0b10;
+        let mut changed = bench.ctx.tlb_entries[0];
+        changed.entry_lo0 &= !0b10;
+        bench.ctx.tlb_entries.write(0, changed);
         assert_eq!(bench.witness(at), None, "an invalidated page would fault");
-        bench.ctx.tlb_entries[0].entry_lo0 = ((0x3000u32 >> 12) << 6) | 0b11;
+        let mut changed = bench.ctx.tlb_entries[0];
+        changed.entry_lo0 = ((0x3000u32 >> 12) << 6) | 0b11;
+        bench.ctx.tlb_entries.write(0, changed);
         assert_eq!(bench.witness(at), None, "a remapped page is other code");
     }
 

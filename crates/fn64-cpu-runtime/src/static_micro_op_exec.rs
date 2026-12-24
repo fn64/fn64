@@ -293,6 +293,10 @@ pub fn static_micro_op_executor_source_receipt_v3() -> StaticMicroOpExecutorSour
             include_bytes!("runtime/tests.rs"),
         ),
         (
+            b"src/runtime/tlb.rs",
+            include_bytes!("runtime/tlb.rs"),
+        ),
+        (
             b"src/runtime/write_watch.rs",
             include_bytes!("runtime/write_watch.rs"),
         ),

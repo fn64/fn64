@@ -716,12 +716,15 @@ use programs::mapped_observation_bank;
         odd_physical: u32,
         odd_valid: bool,
     ) {
-        ctx.tlb_entries[0] = crate::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: u64::from(virtual_pair & 0xffff_e000),
-            entry_lo0: instruction_entry_lo(even_physical, true),
-            entry_lo1: instruction_entry_lo(odd_physical, odd_valid),
-        };
+        ctx.tlb_entries.write(
+            0,
+            crate::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: u64::from(virtual_pair & 0xffff_e000),
+                entry_lo0: instruction_entry_lo(even_physical, true),
+                entry_lo1: instruction_entry_lo(odd_physical, odd_valid),
+            },
+        );
     }
 
     fn first_runner(

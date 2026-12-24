@@ -792,8 +792,10 @@ fn tlb_read_and_probe_follow_vpn_mask_asid_and_global_rules() {
 
     // Both EntryLo G bits make the mapping global; Valid is irrelevant to the
     // probe comparison.
-    ctx.tlb_entries[7].entry_lo0 = 1;
-    ctx.tlb_entries[7].entry_lo1 = 1;
+    let mut changed = ctx.tlb_entries[7];
+    changed.entry_lo0 = 1;
+    changed.entry_lo1 = 1;
+    ctx.tlb_entries.write(7, changed);
     ctx.tlbp_probe();
     assert_eq!(ctx.cop0_index, 7);
 

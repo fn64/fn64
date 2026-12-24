@@ -696,7 +696,7 @@ pub struct RecompContext {
     pub cop0_index: u32,
     /// Raw recorded TLB entries (see `tlbwi_record`, `tlbwr_record`,
     /// `tlbr_read`, and `tlbp_probe`).
-    pub tlb_entries: [TlbEntryRaw; 32],
+    pub tlb_entries: Tlb,
     pub cop0_entry_lo0: u32,
     pub cop0_entry_lo1: u32,
     pub cop0_page_mask: u32,
@@ -786,7 +786,7 @@ impl RecompContext {
             cop0_context: self.cop0_context,
             cop0_xcontext: self.cop0_xcontext,
             cop0_index: self.cop0_index,
-            tlb_entries: self.tlb_entries,
+            tlb_entries: *self.tlb_entries,
             cop0_entry_lo0: self.cop0_entry_lo0,
             cop0_entry_lo1: self.cop0_entry_lo1,
             cop0_page_mask: self.cop0_page_mask,
@@ -868,7 +868,7 @@ impl RecompContext {
         self.cop0_context = cop0_context;
         self.cop0_xcontext = cop0_xcontext;
         self.cop0_index = cop0_index;
-        self.tlb_entries = tlb_entries;
+        self.tlb_entries.replace(tlb_entries);
         self.cop0_entry_lo0 = cop0_entry_lo0;
         self.cop0_entry_lo1 = cop0_entry_lo1;
         self.cop0_page_mask = cop0_page_mask;
@@ -1289,12 +1289,15 @@ impl RecompContext {
     /// `tlbwi`: record the indexed entry from the staged COP0 TLB registers.
     pub fn tlbwi_record(&mut self) {
         let index = (self.cop0_index & 31) as usize;
-        self.tlb_entries[index] = TlbEntryRaw {
-            page_mask: self.cop0_page_mask,
-            entry_hi: self.cop0_entry_hi,
-            entry_lo0: self.cop0_entry_lo0,
-            entry_lo1: self.cop0_entry_lo1,
-        };
+        self.tlb_entries.write(
+            index,
+            TlbEntryRaw {
+                page_mask: self.cop0_page_mask,
+                entry_hi: self.cop0_entry_hi,
+                entry_lo0: self.cop0_entry_lo0,
+                entry_lo1: self.cop0_entry_lo1,
+            },
+        );
     }
 
     /// Install the unique invalid 4 KiB entry layout established before
@@ -1308,14 +1311,12 @@ impl RecompContext {
     /// KUSEG/KSEG2 accesses, and never collides with any guest TLB mapping.
     pub fn initialize_invalid_tlb_entries(&mut self) {
         const K0BASE_SIGN_EXTENDED: u64 = 0xffff_ffff_8000_0000;
-        for (index, entry) in self.tlb_entries.iter_mut().enumerate() {
-            *entry = TlbEntryRaw {
-                page_mask: 0,
-                entry_hi: K0BASE_SIGN_EXTENDED | ((index as u64) << 13),
-                entry_lo0: 0,
-                entry_lo1: 0,
-            };
-        }
+        self.tlb_entries.replace(std::array::from_fn(|index| TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: K0BASE_SIGN_EXTENDED | ((index as u64) << 13),
+            entry_lo0: 0,
+            entry_lo1: 0,
+        }));
     }
 
     /// Current COP0 Random value. VR4300 User's Manual section 5.3.1 defines
@@ -1354,12 +1355,15 @@ impl RecompContext {
     /// used by the arbitrary-PC lanes.
     pub fn tlbwr_record(&mut self) {
         let index = self.cop0_random() as usize;
-        self.tlb_entries[index] = TlbEntryRaw {
-            page_mask: self.cop0_page_mask,
-            entry_hi: self.cop0_entry_hi,
-            entry_lo0: self.cop0_entry_lo0,
-            entry_lo1: self.cop0_entry_lo1,
-        };
+        self.tlb_entries.write(
+            index,
+            TlbEntryRaw {
+                page_mask: self.cop0_page_mask,
+                entry_hi: self.cop0_entry_hi,
+                entry_lo0: self.cop0_entry_lo0,
+                entry_lo1: self.cop0_entry_lo1,
+            },
+        );
     }
 
     /// `tlbr`: load the staged COP0 registers from the indexed TLB entry.
@@ -1992,9 +1996,11 @@ impl RecompContext {
 
 mod fpu_ops;
 mod host;
+mod tlb;
 mod write_watch;
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
+pub use tlb::{TLB_ENTRIES, Tlb};
 pub use write_watch::{
     set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
     EXCEPTION_VECTOR_REGION_BYTES,

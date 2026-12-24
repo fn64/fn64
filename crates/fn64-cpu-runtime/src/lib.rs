@@ -145,6 +145,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/runtime/host.rs", include_bytes!("runtime/host.rs")),
     ("src/runtime/mod.rs", include_bytes!("runtime/mod.rs")),
     ("src/runtime/tests.rs", include_bytes!("runtime/tests.rs")),
+    ("src/runtime/tlb.rs", include_bytes!("runtime/tlb.rs")),
     (
         "src/runtime/write_watch.rs",
         include_bytes!("runtime/write_watch.rs"),
@@ -454,7 +455,7 @@ pub use runtime::{
     GuestWriteEvent, HostFunctionCatalogErrorV1, HostFunctionCatalogV1, HostLookup, HostPause,
     HostSectionResident, IndirectTransferObservation, InstructionTranslationDiagnosticErrorV1,
     MmioRead, MmioWrite, PhysicalFgrState, Rdram, ReadObserver, RecompContext,
-    RecompContextEvidenceSnapshotV1, RecompFunc, TlbEntryRaw, TlbFault, TlbFaultKind,
+    RecompContextEvidenceSnapshotV1, RecompFunc, Tlb, TlbEntryRaw, TlbFault, TlbFaultKind,
     TranslatedDataAddress, TranslatedFunctionIdentity, TranslatedInstructionAddress,
     UnsupportedObserver, WriteObserver, WriterChannel, FUNCTION_ENTRY_OBSERVATION_SCHEMA,
     set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,

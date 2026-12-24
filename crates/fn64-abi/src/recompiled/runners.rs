@@ -2419,9 +2419,9 @@ pub(crate) fn set_shared_tlb(entries: Option<TlbEntries>) {
 /// Load the CPU-wide TLB into `ctx`; returns what the slice started from.
 fn load_shared_tlb(ctx: &mut RsContext) -> TlbEntries {
     if let Some(shared) = SHARED_TLB.with(Cell::get) {
-        ctx.tlb_entries = shared;
+        ctx.tlb_entries.replace(shared);
     }
-    ctx.tlb_entries
+    *ctx.tlb_entries
 }
 
 /// Publish the entries this slice wrote. Only entries that differ from the
@@ -2430,8 +2430,8 @@ fn load_shared_tlb(ctx: &mut RsContext) -> TlbEntries {
 /// inside a dispatch slice.
 fn publish_shared_tlb(ctx: &RsContext, started: &TlbEntries) {
     SHARED_TLB.with(|shared| {
-        let merged = shared.get().map_or(ctx.tlb_entries, |mut merged| {
-            for ((slot, &written), was) in merged.iter_mut().zip(&ctx.tlb_entries).zip(started) {
+        let merged = shared.get().map_or(*ctx.tlb_entries, |mut merged| {
+            for ((slot, &written), was) in merged.iter_mut().zip(&*ctx.tlb_entries).zip(started) {
                 if written != *was {
                     *slot = written;
                 }
@@ -2859,7 +2859,7 @@ mod shared_tlb_tests {
         reset_for_session();
         let mut writer = new_osthread_context(None);
         let started = load_shared_tlb(&mut writer);
-        writer.tlb_entries[0] = entry(0x0010_8000);
+        writer.tlb_entries.write(0, entry(0x0010_8000));
         publish_shared_tlb(&writer, &started);
 
         let mut reader = new_osthread_context(None);
@@ -2878,7 +2878,7 @@ mod shared_tlb_tests {
 
         // `suspended` parks inside a host shim; `other` remaps meanwhile.
         let other_started = load_shared_tlb(&mut other);
-        other.tlb_entries[3] = entry(0x0020_0000);
+        other.tlb_entries.write(3, entry(0x0020_0000));
         publish_shared_tlb(&other, &other_started);
 
         // `suspended` resumes and finishes its slice without a TLB write.
@@ -2896,8 +2896,8 @@ mod shared_tlb_tests {
         let mut second = new_osthread_context(None);
         let first_started = load_shared_tlb(&mut first);
         let second_started = load_shared_tlb(&mut second);
-        first.tlb_entries[1] = entry(0x0010_0000);
-        second.tlb_entries[2] = entry(0x0030_0000);
+        first.tlb_entries.write(1, entry(0x0010_0000));
+        second.tlb_entries.write(2, entry(0x0030_0000));
         publish_shared_tlb(&first, &first_started);
         publish_shared_tlb(&second, &second_started);
 

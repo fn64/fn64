@@ -1030,12 +1030,15 @@
         let mut mem = Rdram::new(&mut storage);
         let mut ctx = RecompContext::new();
         ctx.set_r(8, 0x0040_0000);
-        ctx.tlb_entries[0] = TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0x0040_0000,
-            entry_lo0: (0x10000 << 6) | 0b111,
-            entry_lo1: 0b111,
-        };
+        ctx.tlb_entries.write(
+            0,
+            TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x0040_0000,
+                entry_lo0: (0x10000 << 6) | 0b111,
+                entry_lo1: 0b111,
+            },
+        );
         let run = run_bank_with_memory_port(
             &catalog,
             BANK,

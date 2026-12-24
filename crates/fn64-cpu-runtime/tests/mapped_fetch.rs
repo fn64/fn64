@@ -70,12 +70,15 @@ fn entry_lo(physical_page: u32, valid: bool) -> u32 {{
 }}
 
 fn map_pair(ctx: &mut RecompContext, index: usize, virtual_pair: u32, even_pa: u32, odd_pa: u32) {{
-    ctx.tlb_entries[index] = TlbEntryRaw {{
-        page_mask: 0,
-        entry_hi: u64::from(virtual_pair & 0xffff_e000),
-        entry_lo0: entry_lo(even_pa, true),
-        entry_lo1: entry_lo(odd_pa, true),
-    }};
+    ctx.tlb_entries.write(
+        index,
+        TlbEntryRaw {{
+            page_mask: 0,
+            entry_hi: u64::from(virtual_pair & 0xffff_e000),
+            entry_lo0: entry_lo(even_pa, true),
+            entry_lo1: entry_lo(odd_pa, true),
+        }},
+    );
 }}
 
 fn build_catalog() -> PhysicalCodeCatalog {{
@@ -225,7 +228,9 @@ fn main() {{
     ).unwrap();
 
     let mut invalid_delay = ctx.clone();
-    invalid_delay.tlb_entries[0].entry_lo1 &= !(1 << 1);
+    let mut changed = invalid_delay.tlb_entries[0];
+    changed.entry_lo1 &= !(1 << 1);
+    invalid_delay.tlb_entries.write(0, changed);
     let mut interp_delay_ctx = invalid_delay.clone();
     let mut aot_delay_ctx = invalid_delay;
     let mut interp_delay_bytes = vec![0; 0x100];
@@ -259,9 +264,11 @@ fn main() {{
     for invalid in [false, true] {{
         let mut fault_ctx = valid_template.clone();
         if invalid {{
-            fault_ctx.tlb_entries[0].entry_lo0 &= !(1 << 1);
+            let mut changed = fault_ctx.tlb_entries[0];
+            changed.entry_lo0 &= !(1 << 1);
+            fault_ctx.tlb_entries.write(0, changed);
         }} else {{
-            fault_ctx.tlb_entries[0] = TlbEntryRaw::default();
+            fault_ctx.tlb_entries.write(0, TlbEntryRaw::default());
         }}
         let mut interp_ctx = fault_ctx.clone();
         let mut aot_ctx = fault_ctx;

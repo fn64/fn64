@@ -240,6 +240,10 @@ pub fn generated_runner_runtime_source_receipt_v1() -> GeneratedRunnerRuntimeSou
             include_bytes!("../runtime/tests.rs"),
         ),
         (
+            b"src/runtime/tlb.rs",
+            include_bytes!("../runtime/tlb.rs"),
+        ),
+        (
             b"src/runtime/write_watch.rs",
             include_bytes!("../runtime/write_watch.rs"),
         ),
@@ -346,6 +350,10 @@ pub fn generated_runner_runtime_source_receipt_v2() -> GeneratedRunnerRuntimeSou
         (
             b"src/runtime/tests.rs",
             include_bytes!("../runtime/tests.rs"),
+        ),
+        (
+            b"src/runtime/tlb.rs",
+            include_bytes!("../runtime/tlb.rs"),
         ),
         (
             b"src/runtime/write_watch.rs",

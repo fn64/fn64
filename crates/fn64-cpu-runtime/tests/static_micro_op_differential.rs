@@ -449,12 +449,15 @@ fn configure_case(name: &str, ctx: &mut RecompContext) {{
         ctx.set_f_bits(2, 2.25f32.to_bits());
     }}
     if name == "mapped_tlb_alias_round_trip" {{
-        ctx.tlb_entries[0] = TlbEntryRaw {{
-            page_mask: 0,
-            entry_hi: 0x0040_0000,
-            entry_lo0: 0b111,
-            entry_lo1: 0b111,
-        }};
+        ctx.tlb_entries.write(
+            0,
+            TlbEntryRaw {{
+                page_mask: 0,
+                entry_hi: 0x0040_0000,
+                entry_lo0: 0b111,
+                entry_lo1: 0b111,
+            }},
+        );
     }}
     if name == "eret_step_exit" {{
         ctx.cop0_status = 1 << 1;

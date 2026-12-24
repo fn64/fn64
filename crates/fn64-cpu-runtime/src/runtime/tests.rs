@@ -8,7 +8,7 @@ use super::{
     resolve_host_function, set_host_lookup, set_unsupported_observer, trap_unsupported,
     DataAccessError, DataAccessKind, GuestReadEvent, GuestWriteEvent, HostFunctionCatalogErrorV1,
     HostFunctionCatalogV1, InstructionTranslationDiagnosticErrorV1, Rdram, RecompContext,
-    RecompFunc, TlbEntryRaw, TlbFault, TlbFaultKind, TranslatedDataAddress,
+    RecompFunc, Tlb, TlbEntryRaw, TlbFault, TlbFaultKind, TranslatedDataAddress,
     TranslatedInstructionAddress, WriterChannel, RDRAM_LEN,
 };
 
@@ -109,7 +109,7 @@ fn context_from_evidence_for_test(
         cop0_context: snapshot.cop0_context,
         cop0_xcontext: snapshot.cop0_xcontext,
         cop0_index: snapshot.cop0_index,
-        tlb_entries: snapshot.tlb_entries,
+        tlb_entries: Tlb::from(snapshot.tlb_entries),
         cop0_entry_lo0: snapshot.cop0_entry_lo0,
         cop0_entry_lo1: snapshot.cop0_entry_lo1,
         cop0_page_mask: snapshot.cop0_page_mask,
@@ -152,12 +152,12 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_context = 0xbbbb_bbbb;
     context.cop0_xcontext = 0xcccc_cccc_dddd_dddd;
     context.cop0_index = 17;
-    context.tlb_entries = std::array::from_fn(|index| TlbEntryRaw {
+    context.tlb_entries.replace(std::array::from_fn(|index| TlbEntryRaw {
         page_mask: index as u32 * 0x2000,
         entry_hi: 0x1000_0000_0000_0000 | index as u64,
         entry_lo0: 0x2000_0000 | index as u32,
         entry_lo1: 0x3000_0000 | index as u32,
-    });
+    }));
     context.cop0_entry_lo0 = 0xdddd_dddd;
     context.cop0_entry_lo1 = 0xeeee_eeee;
     context.cop0_page_mask = 0x01ff_e000;
@@ -543,12 +543,15 @@ fn translated_rdram_read_observer_reports_tlb_mapped_physical_offset() {
     let mut bytes = [0u8; 0x2000];
     let mem = Rdram::new(&mut bytes);
     let mut ctx = RecompContext::new();
-    ctx.tlb_entries[0] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: 0x0040_0000,
-        entry_lo0: (1 << 6) | 0b111,
-        entry_lo1: 0b111,
-    };
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0x0040_0000,
+            entry_lo0: (1 << 6) | 0b111,
+            entry_lo1: 0b111,
+        },
+    );
 
     assert!(mem.try_load_w_translated(&ctx, 0x0040_0020).is_ok());
     super::set_read_observer(previous);
@@ -735,12 +738,15 @@ fn kseg0_and_kseg1_loads_and_stores_share_visible_bytes() {
 fn mapped_data_translation_selects_page_half_size_asid_and_access_bits() {
     let mut ctx = RecompContext::new();
     ctx.cop0_entry_hi = 0x0000_002a;
-    ctx.tlb_entries[3] = TlbEntryRaw {
-        page_mask: 0x0000_6000, // paired 16 KiB pages
-        entry_hi: 0x0040_002a,
-        entry_lo0: (0x20 << 6) | 0x6,
-        entry_lo1: (0x30 << 6) | 0x2,
-    };
+    ctx.tlb_entries.write(
+        3,
+        TlbEntryRaw {
+            page_mask: 0x0000_6000, // paired 16 KiB pages
+            entry_hi: 0x0040_002a,
+            entry_lo0: (0x20 << 6) | 0x6,
+            entry_lo1: (0x30 << 6) | 0x2,
+        },
+    );
 
     assert_eq!(
         ctx.translate_data_address(0x0040_1234, DataAccessKind::Load),
@@ -798,12 +804,15 @@ fn libultra_invalid_tlb_layout_does_not_create_a_zero_address_multi_match() {
 
     // Mapping a large (>= 16 KiB) KUSEG page at 0x0000_0000 must not collide
     // with the remaining KSEG0-parked invalid entries 1..31.
-    ctx.tlb_entries[0] = TlbEntryRaw {
-        page_mask: 0x0001_e000, // 64 KiB page pair (128 KiB virtual span)
-        entry_hi: 0x0000_0000,
-        entry_lo0: (0x0010_0000 >> 6) | 0x7, // V=1, D=1, G=1
-        entry_lo1: (0x0011_0000 >> 6) | 0x7,
-    };
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0x0001_e000, // 64 KiB page pair (128 KiB virtual span)
+            entry_hi: 0x0000_0000,
+            entry_lo0: (0x0010_0000 >> 6) | 0x7, // V=1, D=1, G=1
+            entry_lo1: (0x0011_0000 >> 6) | 0x7,
+        },
+    );
     assert_eq!(
         ctx.translate_data_address(0x0000_4004, DataAccessKind::Load),
         Ok(TranslatedDataAddress::Mapped(0x0010_4004))
@@ -823,14 +832,17 @@ fn libultra_invalid_tlb_layout_does_not_create_a_zero_address_multi_match() {
 fn mapped_physical_address_above_direct_window_is_unbacked_not_aliased() {
     let mut ctx = RecompContext::new();
     ctx.cop0_entry_hi = 0x0040_002a;
-    ctx.tlb_entries[0] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: 0x0040_002a,
-        // Figure 3-10 PFN bit 17 becomes PA(29), the first physical byte
-        // beyond the N64's 29-bit direct window.
-        entry_lo0: (0x0002_0000 << 6) | 0x7,
-        entry_lo1: 0x7,
-    };
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0x0040_002a,
+            // Figure 3-10 PFN bit 17 becomes PA(29), the first physical byte
+            // beyond the N64's 29-bit direct window.
+            entry_lo0: (0x0002_0000 << 6) | 0x7,
+            entry_lo1: 0x7,
+        },
+    );
     assert_eq!(
         ctx.translate_data_address(0x0040_0000, DataAccessKind::Load),
         Ok(TranslatedDataAddress::Mapped(0x2000_0000))
@@ -848,12 +860,15 @@ fn mapped_physical_address_above_direct_window_is_unbacked_not_aliased() {
 #[test]
 fn direct_segments_bypass_tlb_while_mapped_invalid_is_typed() {
     let mut ctx = RecompContext::new();
-    ctx.tlb_entries[0] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: 0xc000_0000,
-        entry_lo0: 1,
-        entry_lo1: 1,
-    };
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0xc000_0000,
+            entry_lo0: 1,
+            entry_lo1: 1,
+        },
+    );
 
     assert_eq!(
         ctx.translate_data_address(0xffff_ffff_8000_0040, DataAccessKind::Load),
@@ -887,12 +902,15 @@ fn extended_segments_enforce_region_privilege_and_xkphys_width() {
     let mut user = RecompContext::new();
     user.cop0_status = STATUS_KSU_USER | STATUS_UX;
     user.cop0_entry_hi = 0x2a;
-    user.tlb_entries[4] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: (USER_VA & 0xc000_00ff_ffff_e000) | 0x2a,
-        entry_lo0: 0x6,
-        entry_lo1: 0x46,
-    };
+    user.tlb_entries.write(
+        4,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: (USER_VA & 0xc000_00ff_ffff_e000) | 0x2a,
+            entry_lo0: 0x6,
+            entry_lo1: 0x46,
+        },
+    );
     assert_eq!(
         user.translate_data_address(USER_VA, DataAccessKind::Load),
         Ok(TranslatedDataAddress::Mapped(0x40))
@@ -915,12 +933,15 @@ fn extended_segments_enforce_region_privilege_and_xkphys_width() {
     let mut supervisor = RecompContext::new();
     supervisor.cop0_status = STATUS_KSU_SUPERVISOR | STATUS_SX;
     supervisor.cop0_entry_hi = 0x2a;
-    supervisor.tlb_entries[4] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: (SUPERVISOR_VA & 0xc000_00ff_ffff_e000) | 0x2a,
-        entry_lo0: 0x6,
-        entry_lo1: 0x46,
-    };
+    supervisor.tlb_entries.write(
+        4,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: (SUPERVISOR_VA & 0xc000_00ff_ffff_e000) | 0x2a,
+            entry_lo0: 0x6,
+            entry_lo1: 0x46,
+        },
+    );
     assert_eq!(
         supervisor.translate_data_address(SUPERVISOR_VA, DataAccessKind::Load),
         Ok(TranslatedDataAddress::Mapped(0x40))
@@ -964,18 +985,23 @@ fn extended_tlb_faults_retain_full_address_and_refill_class() {
         }))
     );
 
-    ctx.tlb_entries[2] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: (VA & 0xc000_00ff_ffff_e000) | 0x51,
-        entry_lo0: 0x6,
-        entry_lo1: 0x46,
-    };
+    ctx.tlb_entries.write(
+        2,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: (VA & 0xc000_00ff_ffff_e000) | 0x51,
+            entry_lo0: 0x6,
+            entry_lo1: 0x46,
+        },
+    );
     assert_eq!(
         ctx.translate_data_address(VA, DataAccessKind::Load),
         Ok(TranslatedDataAddress::Mapped(0x40))
     );
 
-    ctx.tlb_entries[2].entry_hi |= 0x4000_0000_0000_0000;
+    let mut changed = ctx.tlb_entries[2];
+    changed.entry_hi |= 0x4000_0000_0000_0000;
+    ctx.tlb_entries.write(2, changed);
     assert!(matches!(
         ctx.translate_data_address(VA, DataAccessKind::Load),
         Err(DataAccessError::Tlb(TlbFault {
@@ -1040,12 +1066,15 @@ fn doubleword_cop0_moves_round_trip_entry_hi_and_xcontext() {
 #[test]
 fn instruction_translation_returns_physical_identity_for_direct_and_mapped_aliases() {
     let mut ctx = RecompContext::new();
-    ctx.tlb_entries[0] = TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: 0x0040_0000,
-        entry_lo0: ((0x0010_0000 >> 6) & 0x03ff_ffc0) | 0b111,
-        entry_lo1: ((0x0030_0000 >> 6) & 0x03ff_ffc0) | 0b111,
-    };
+    ctx.tlb_entries.write(
+        0,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0x0040_0000,
+            entry_lo0: ((0x0010_0000 >> 6) & 0x03ff_ffc0) | 0b111,
+            entry_lo1: ((0x0030_0000 >> 6) & 0x03ff_ffc0) | 0b111,
+        },
+    );
 
     assert_eq!(
         ctx.translate_instruction_address(0x8000_0040),
@@ -1069,7 +1098,9 @@ fn instruction_translation_returns_physical_identity_for_direct_and_mapped_alias
 fn diagnostic_instruction_translation_types_undefined_tlb_inputs() {
     let mut unsupported = RecompContext::new();
     unsupported.initialize_invalid_tlb_entries();
-    unsupported.tlb_entries[4].page_mask = 0x0000_2000;
+    let mut changed = unsupported.tlb_entries[4];
+    changed.page_mask = 0x0000_2000;
+    unsupported.tlb_entries.write(4, changed);
     assert_eq!(
         unsupported.translate_instruction_address_diagnostic_v1(0x0040_0000),
         Err(
@@ -1088,8 +1119,8 @@ fn diagnostic_instruction_translation_types_undefined_tlb_inputs() {
         entry_lo0: ((0x0010_0000 >> 6) & 0x03ff_ffc0) | 0b111,
         entry_lo1: ((0x0030_0000 >> 6) & 0x03ff_ffc0) | 0b111,
     };
-    competing.tlb_entries[1] = entry;
-    competing.tlb_entries[2] = entry;
+    competing.tlb_entries.write(1, entry);
+    competing.tlb_entries.write(2, entry);
     assert_eq!(
         competing.translate_instruction_address_diagnostic_v1(0x0040_0040),
         Err(

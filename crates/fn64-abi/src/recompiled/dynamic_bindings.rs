@@ -2125,12 +2125,15 @@ mod tests {
         let mapped_to = |entry_lo1: u32| {
             let mut ctx = RsContext::new();
             ctx.initialize_invalid_tlb_entries();
-            ctx.tlb_entries[0] = fn64_cpu_runtime::TlbEntryRaw {
-                page_mask: 0,
-                entry_hi: 0x0010_8000,
-                entry_lo0: 0x207,
-                entry_lo1,
-            };
+            ctx.tlb_entries.write(
+                0,
+                fn64_cpu_runtime::TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: 0x0010_8000,
+                    entry_lo0: 0x207,
+                    entry_lo1,
+                },
+            );
             ctx
         };
         assert!(live.resolve_active_host(MAPPED_SHIM_PC, &mapped_to(0x247)).is_some());
@@ -2151,7 +2154,9 @@ mod tests {
 
         live.revalidate_running_thread_global(&mapped_to(0x247), storage.len());
         let mut global_moved = mapped_to(0x247);
-        global_moved.tlb_entries[0].entry_lo0 = 0x2c7;
+        let mut changed = global_moved.tlb_entries[0];
+        changed.entry_lo0 = 0x2c7;
+        global_moved.tlb_entries.write(0, changed);
         let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             live.revalidate_running_thread_global(&global_moved, storage.len());
         }));
@@ -2263,15 +2268,15 @@ mod tests {
         let mut ctx = RsContext::new();
         ctx.initialize_invalid_tlb_entries();
         // VA 0x9000 reaches the routine's page.
-        ctx.tlb_entries[0] = entry(0x8000, 0x207, 0x247);
+        ctx.tlb_entries.write(0, entry(0x8000, 0x207, 0x247));
         assert!(binding.reached_from(0x8000_9000, &ctx));
         assert!(
             !binding.reached_from(0x0000_9000, &ctx),
             "its jal now lands on 0x0000a000, which reaches nothing"
         );
-        ctx.tlb_entries[1] = entry(0xa000, 0x287, 0x2c7);
+        ctx.tlb_entries.write(1, entry(0xa000, 0x287, 0x2c7));
         assert!(binding.reached_from(0x0000_9000, &ctx));
-        ctx.tlb_entries[1] = entry(0xa000, 0x307, 0x2c7);
+        ctx.tlb_entries.write(1, entry(0xa000, 0x307, 0x2c7));
         assert!(
             !binding.reached_from(0x0000_9000, &ctx),
             "the callee VA now reaches other code"

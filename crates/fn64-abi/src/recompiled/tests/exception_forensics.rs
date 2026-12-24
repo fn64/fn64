@@ -705,11 +705,15 @@ const STATUS_KSU_USER: u32 = 0b10 << 3;
 /// A valid global mapping of the 8 KiB at `virtual_pair` to two pages.
 fn map_pair(ctx: &mut RsContext, index: usize, virtual_pair: u64, physical: [u32; 2]) {
     const VALID_GLOBAL: u32 = 0b011;
-    let entry = &mut ctx.tlb_entries[index];
-    entry.page_mask = 0;
-    entry.entry_hi = virtual_pair;
-    entry.entry_lo0 = (physical[0] >> 12) << 6 | VALID_GLOBAL;
-    entry.entry_lo1 = (physical[1] >> 12) << 6 | VALID_GLOBAL;
+    ctx.tlb_entries.write(
+        index,
+        fn64_cpu_runtime::TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: virtual_pair,
+            entry_lo0: (physical[0] >> 12) << 6 | VALID_GLOBAL,
+            entry_lo1: (physical[1] >> 12) << 6 | VALID_GLOBAL,
+        },
+    );
 }
 
 #[test]

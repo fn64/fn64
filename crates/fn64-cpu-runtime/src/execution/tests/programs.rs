@@ -771,21 +771,29 @@ use crate::{measure_cpu_run, CpuRunCounts};
         mem.store_w(crate::RDRAM_VBASE + 0x0020_0000, delay_word);
 
         let mut invalid_ctx = RecompContext::new();
-        for tlb in &mut invalid_ctx.tlb_entries {
-            tlb.entry_hi = 0x0040_0000;
+        let mut entries = *invalid_ctx.tlb_entries;
+        for entry in &mut entries {
+            entry.entry_hi = 0x0040_0000;
         }
-        invalid_ctx.tlb_entries[0] = crate::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0xffff_e000,
-            entry_lo0: instruction_entry_lo(0x0010_0000, true),
-            entry_lo1: instruction_entry_lo(0x0010_0000, true),
-        };
-        invalid_ctx.tlb_entries[1] = crate::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0,
-            entry_lo0: instruction_entry_lo(0x0020_0000, false),
-            entry_lo1: instruction_entry_lo(0x0020_1000, false),
-        };
+        invalid_ctx.tlb_entries.replace(entries);
+        invalid_ctx.tlb_entries.write(
+            0,
+            crate::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0xffff_e000,
+                entry_lo0: instruction_entry_lo(0x0010_0000, true),
+                entry_lo1: instruction_entry_lo(0x0010_0000, true),
+            },
+        );
+        invalid_ctx.tlb_entries.write(
+            1,
+            crate::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0,
+                entry_lo0: instruction_entry_lo(0x0020_0000, false),
+                entry_lo1: instruction_entry_lo(0x0020_1000, false),
+            },
+        );
         let key = ExecutionKey::new(bank, entry);
         assert_mapped_fetch_rejected(
             &program,
@@ -798,7 +806,9 @@ use crate::{measure_cpu_run, CpuRunCounts};
         assert_eq!(invalid_ctx.r_u32(2), 0);
 
         let mut valid_ctx = invalid_ctx;
-        valid_ctx.tlb_entries[1].entry_lo0 = instruction_entry_lo(0x0020_0000, true);
+        let mut changed = valid_ctx.tlb_entries[1];
+        changed.entry_lo0 = instruction_entry_lo(0x0020_0000, true);
+        valid_ctx.tlb_entries.write(1, changed);
 
         #[cfg(feature = "dynamic-mapped-runtime")]
         let expected = |source_bank| {
@@ -1040,12 +1050,15 @@ use crate::{measure_cpu_run, CpuRunCounts};
         for (index, &(entry, physical_address, word, artifact)) in mappings.iter().enumerate() {
             assert_eq!(entry.get() & 0x1fff, 0);
             assert_eq!(physical_address & 0xfff, 0);
-            ctx.tlb_entries[index] = crate::runtime::TlbEntryRaw {
-                page_mask: 0,
-                entry_hi: u64::from(entry.get() & 0xffff_e000),
-                entry_lo0: ((physical_address >> 6) & 0x03ff_ffc0) | 0x7,
-                entry_lo1: 0,
-            };
+            ctx.tlb_entries.write(
+                index,
+                crate::runtime::TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: u64::from(entry.get() & 0xffff_e000),
+                    entry_lo0: ((physical_address >> 6) & 0x03ff_ffc0) | 0x7,
+                    entry_lo1: 0,
+                },
+            );
             let block = MappedAotBlock::new(
                 program.physical_code(),
                 &ctx,

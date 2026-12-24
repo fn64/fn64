@@ -1582,7 +1582,7 @@ impl TranslationSnapshot {
         Self {
             cop0_status: ctx.cop0_status,
             cop0_entry_hi: ctx.cop0_entry_hi,
-            tlb_entries: ctx.tlb_entries,
+            tlb_entries: *ctx.tlb_entries,
         }
     }
 
@@ -1590,7 +1590,7 @@ impl TranslationSnapshot {
         let mut ctx = RecompContext::default();
         ctx.cop0_status = self.cop0_status;
         ctx.cop0_entry_hi = self.cop0_entry_hi;
-        ctx.tlb_entries = self.tlb_entries;
+        ctx.tlb_entries.replace(self.tlb_entries);
         ctx
     }
 }

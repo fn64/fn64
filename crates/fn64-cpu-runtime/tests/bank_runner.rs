@@ -575,12 +575,15 @@ fn emitted_and_interpreted_tlb_translation_and_faults_are_identical() {
         ctx.set_r(31, 0x8000_9000);
         ctx.cop0_entry_hi = 0x0040_002a;
         if install {
-            ctx.tlb_entries[7] = TlbEntryRaw {
-                page_mask: 0,
-                entry_hi: 0x0040_002a,
-                entry_lo0,
-                entry_lo1: (1 << 6) | 0x6,
-            };
+            ctx.tlb_entries.write(
+                7,
+                TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: 0x0040_002a,
+                    entry_lo0,
+                    entry_lo1: (1 << 6) | 0x6,
+                },
+            );
         }
         ctx
     };
@@ -700,12 +703,15 @@ fn emitted_and_interpreted_extended_address_spaces_are_identical() {
         ctx.set_r(3, 0xa1b2_c3d4);
         ctx.set_r(31, 0x8000_9000);
         if install {
-            ctx.tlb_entries[7] = TlbEntryRaw {
-                page_mask: 0,
-                entry_hi: (address & 0xc000_00ff_ffff_e000) | 0x2a,
-                entry_lo0: 0x6,
-                entry_lo1: (1 << 6) | 0x6,
-            };
+            ctx.tlb_entries.write(
+                7,
+                TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: (address & 0xc000_00ff_ffff_e000) | 0x2a,
+                    entry_lo0: 0x6,
+                    entry_lo1: (1 << 6) | 0x6,
+                },
+            );
         }
         ctx
     };

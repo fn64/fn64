@@ -1970,12 +1970,15 @@ mod dynamic_mapped_tests {
         even_pa: u32,
         odd_pa: u32,
     ) {
-        ctx.tlb_entries[index] = TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: u64::from(virtual_pair & 0xffff_e000),
-            entry_lo0: entry_lo(even_pa, true),
-            entry_lo1: entry_lo(odd_pa, true),
-        };
+        ctx.tlb_entries.write(
+            index,
+            TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: u64::from(virtual_pair & 0xffff_e000),
+                entry_lo0: entry_lo(even_pa, true),
+                entry_lo1: entry_lo(odd_pa, true),
+            },
+        );
     }
 
     #[test]
@@ -2244,7 +2247,9 @@ mod dynamic_mapped_tests {
 
         let mut invalid_ctx = RecompContext::new();
         map_pair(&mut invalid_ctx, 0, 0x0040_0000, 0x0010_0000, 0x0030_0000);
-        invalid_ctx.tlb_entries[0].entry_lo1 &= !(1 << 1);
+        let mut changed = invalid_ctx.tlb_entries[0];
+        changed.entry_lo1 &= !(1 << 1);
+        invalid_ctx.tlb_entries.write(0, changed);
         let mut invalid_catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
         let error = invalid_catalog
             .activate_and_run(
@@ -3777,12 +3782,15 @@ mod dynamic_mapped_tests {
         let mut tlb_ctx = RecompContext::default();
         tlb_ctx.initialize_invalid_tlb_entries();
         // Map VPN 0x0000_2000 -> PA 0x2000 (even) and 0x0000_3000 -> PA 0x3000 (odd), both valid.
-        tlb_ctx.tlb_entries[0] = crate::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0x0000_2000,
-            entry_lo0: ((0x2000u32 >> 12) << 6) | 0b11, // V=1, G=1
-            entry_lo1: ((0x3000u32 >> 12) << 6) | 0b11, // V=1, G=1
-        };
+        tlb_ctx.tlb_entries.write(
+            0,
+            crate::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x0000_2000,
+                entry_lo0: ((0x2000u32 >> 12) << 6) | 0b11, // V=1, G=1
+                entry_lo1: ((0x3000u32 >> 12) << 6) | 0b11, // V=1, G=1
+            },
+        );
         mem.store_w(0xffff_ffff_8000_2ffc, 0x1000_ffff); // beq r0, r0, -1 (delay at 0x3000)
         mem.store_w(0xffff_ffff_8000_3000, 0x0000_0000); // nop
         let warmed = catalog
@@ -3799,7 +3807,9 @@ mod dynamic_mapped_tests {
         assert_eq!(warmed.run.instructions, 2);
 
         // Now invalidate odd page (0x3000 -> V=0) and run with budget=1!
-        tlb_ctx.tlb_entries[0].entry_lo1 &= !(1 << 1);
+        let mut changed = tlb_ctx.tlb_entries[0];
+        changed.entry_lo1 &= !(1 << 1);
+        tlb_ctx.tlb_entries.write(0, changed);
         let invalidated = catalog
             .activate_and_run_basic_block_fast(
                 ExecutionKey::new(BankId::new(1), GuestPc::new(0x0000_2ffc)),
