@@ -787,7 +787,7 @@
     /// runs, so it has to agree with every fault `execute_word_at` can produce.
     #[test]
     fn raises_foretells_every_architectural_exception() {
-        use Instruction::{Cfc1, Ctc1};
+        use Instruction::Cfc1;
         const POOL: [u64; 16] = [
             0,
             1,
@@ -823,8 +823,7 @@
             let word = (shape >> 11) << 26 | (shape >> 6 & 31) << 21 | fields | (shape & 63);
             // Kernel or user mode, with any coprocessors and either FR.
             let status = (random() as u32) & 0x7400_0010;
-            let reserved_register =
-                matches!(decode(word), Cfc1 { fs, .. } | Ctc1 { fs, .. } if fs != 31);
+            let reserved_register = matches!(decode(word), Cfc1 { fs, .. } if fs != 31);
             if decode(word).has_delay_slot() || reserved_register {
                 continue;
             }

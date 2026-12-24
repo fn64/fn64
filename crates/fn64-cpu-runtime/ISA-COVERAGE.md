@@ -306,10 +306,11 @@ Enabled IEEE conditions and Unimplemented Operation return typed
 FloatingPoint/ExcCode 15 before destination commit in both arbitrary-PC lanes.
 MOVF/MOVT and MOVZ/MOVN copy raw S/D bits only when their condition is true.
 
-CFC1 reads are admitted only for FCR0 and FCR31, and CTC1 writes only FCR31.
+CFC1 reads are admitted only for FCR0 and FCR31. CTC1 writes only FCR31, and to
+any other register it does nothing (`docs/HARDWARE-AMBIGUITY.md`, entry 36).
 CTC1 first commits the masked FCSR fields, then returns typed
 FloatingPoint/ExcCode 15 when Cause.E is set or an IEEE Cause intersects its
-Enable. Reserved FCR accesses remain named loud traps. The typed ABI owns one
+Enable. A read of a reserved FCR remains a named loud trap. The typed ABI owns one
 FCSR per emulated thread; initialization installs the libultra initial value,
 while the reset thread starts from zero.
 

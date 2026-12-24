@@ -1145,15 +1145,12 @@ impl RecompContext {
         }
     }
 
-    /// Write FCR31. Writes to read-only FCR0 or reserved FCRs remain a loud,
-    /// unverified host boundary. Reserved FCR31 bits are discarded rather than
-    /// becoming hidden state.
+    /// Write FCR31, without its reserved bits. FCR0 is read-only, and a write to
+    /// a reserved register has no effect (`docs/HARDWARE-AMBIGUITY.md`, entry 36).
     #[inline]
     pub fn write_fcr(&mut self, idx: u8, value: u32) {
         if idx != 31 {
-            trap_unsupported(format!(
-                "write to read-only/reserved COP1 control register FCR{idx}"
-            ));
+            return;
         }
         const WRITABLE: u32 = (1 << 24) | (1 << 23) | 0x0003_FFFF;
         self.fpu_cond = value & (1 << 23) != 0;

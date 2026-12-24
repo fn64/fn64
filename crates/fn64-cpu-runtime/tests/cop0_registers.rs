@@ -583,6 +583,28 @@ fn odd_double_cases() -> Vec<Case> {
     .into()
 }
 
+/// Of the COP1 control registers, CTC1 writes only FCSR.
+fn fcr_cases() -> Vec<Case> {
+    const CTC1: u32 = 0x44c0_0000;
+    const CFC1: u32 = 0x4440_0000;
+    (0..31)
+        .map(|register| Case {
+            name: format!("ctc1 to {register}"),
+            words: vec![
+                CTC1 | A1 << 16 | 31 << 11,
+                CTC1 | A0 << 16 | register << 11,
+                CFC1 | V0 << 16,
+                CFC1 | V1 << 16 | 31 << 11,
+                JR_RA,
+                NOP,
+            ],
+            status: CU1,
+            args: [u64::MAX, 0x0100_0003, 0, 0],
+            want: returns(0xb00, 0x0100_0003),
+        })
+        .collect()
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -621,6 +643,7 @@ fn cases() -> Vec<Case> {
     cases.extend(compare_cases());
     cases.extend(cop1_alignment_cases());
     cases.extend(odd_double_cases());
+    cases.extend(fcr_cases());
     cases
 }
 

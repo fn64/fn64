@@ -2494,7 +2494,7 @@ fn exec_straight(
         }
         Ctc1 { rt, fs } => {
             ctx.write_fcr(fs, ctx.r_u32(rt));
-            if ctx.fcsr_exception_pending() {
+            if fs == 31 && ctx.fcsr_exception_pending() {
                 return Err(fpu_trap());
             }
         }

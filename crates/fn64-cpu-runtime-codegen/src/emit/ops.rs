@@ -1245,11 +1245,13 @@ pub(super) fn emit_straight(
         ),
         Ctc1 { rt, fs } => {
             line(out, format!("ctx.write_fcr({}, {});", fs, ru32(rt)));
-            let finish = mem_fault.fpu_exception_finish();
-            line(
-                out,
-                format!("if ctx.fcsr_exception_pending() {{ {finish} }}"),
-            );
+            if fs == 31 {
+                let finish = mem_fault.fpu_exception_finish();
+                line(
+                    out,
+                    format!("if ctx.fcsr_exception_pending() {{ {finish} }}"),
+                );
+            }
         }
 
         // --- COP1 loads/stores ---

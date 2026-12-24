@@ -1418,3 +1418,20 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched. A compiler does not
   emit such an instruction.
 - **Capture.** Run the suite's half-mode tests on a console.
+
+## 36. CTC1 to a register other than FCSR
+
+- **Decision** (`RecompContext::write_fcr` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). CTC1 to FCR0 to FCR30 writes
+  nothing and raises nothing.
+- **Sources.** The *VR4300 User's Manual* (Table 7-1, p. 211) makes FCR0
+  read-only and FCR1 to FCR30 reserved. MIT nemu64-test 3.0.0
+  ([cop1/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop1/mod.rs),
+  `CFC1CTC1_0`) expects a write to FCR0 to be ignored, and its notes suppose the
+  same of the reserved registers. ISC `ares` (`n64/cpu/interpreter-fpu.cpp`,
+  `setControlRegisterFPU`, read 2026-12-24) ignores all of them.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Not modelled.** CFC1 from FCR1 to FCR30 still stops fn64. The suite's notes
+  call what it reads garbage.
+- **Capture.** Run the suite's "CFC1 / CTC1" tests on a console.
