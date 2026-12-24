@@ -15,8 +15,10 @@ use fn64_boot_harness::field_replay::{
     delivery_hash, fnv1a_64, pump_to_vi, Deliveries, FieldScript, HeadlessPolicy, TimingStamp,
 };
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,8 @@ enum RunOutcome {
     TimedOut,
     /// `FN64_EXC_STORM_CUTOFF` tripped.
     ExceptionStorm,
+    /// The guest printed the `--stop-after-text` string.
+    TextStop,
     SkippedHostKernel,
 }
 
@@ -57,6 +61,7 @@ impl RunOutcome {
             Self::Completed => "completed",
             Self::TimedOut => "timed_out",
             Self::ExceptionStorm => fn64_diag::exception::ExceptionStorm::TAG,
+            Self::TextStop => "text_stop",
             Self::SkippedHostKernel => "skipped_host_kernel",
         }
     }
@@ -162,6 +167,26 @@ fn write_record(file: &mut std::fs::File, record: &serde_json::Value) {
     file.rewind().expect("rewind --record");
     file.write_all(&serde_json::to_vec_pretty(record).expect("serialize --record"))
         .expect("write --record");
+}
+
+/// Attach the cartridge debug port and copy its text to `file` as it arrives, so
+/// a panic keeps what came before it. The flag rises once `stop` was printed.
+fn attach_debug_text(mut file: std::fs::File, stop: Option<String>) -> Rc<Cell<bool>> {
+    let stopped = Rc::new(Cell::new(false));
+    let raise = stopped.clone();
+    let mut tail = Vec::new();
+    fn64_abi::attach_debug_port(move |text| {
+        file.write_all(text).expect("--debug-text write");
+        let Some(stop) = stop.as_deref().map(str::as_bytes) else {
+            return;
+        };
+        tail.extend_from_slice(text);
+        if tail.windows(stop.len()).any(|window| window == stop) {
+            raise.set(true);
+        }
+        tail.drain(..tail.len().saturating_sub(stop.len()));
+    });
+    stopped
 }
 
 #[derive(Default)]
@@ -394,6 +419,8 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let mut diag_census_path: Option<PathBuf> = None;
     let mut thread_pcs = false;
     let mut dynamic_telemetry = true;
+    let mut debug_text_path: Option<PathBuf> = None;
+    let mut stop_after_text: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -418,6 +445,12 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
                 field_trace_path = Some(PathBuf::from(args.next().expect("--field-trace path")))
             }
             "--cpu-trace" => cpu_trace = true,
+            "--debug-text" => {
+                debug_text_path = Some(PathBuf::from(args.next().expect("--debug-text path")))
+            }
+            "--stop-after-text" => {
+                stop_after_text = Some(args.next().expect("--stop-after-text string"))
+            }
             "--field-replay" => {
                 field_replay_path = Some(PathBuf::from(args.next().expect("--field-replay path")))
             }
@@ -441,11 +474,17 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH] [--debug-text PATH [--stop-after-text STRING]]");
 
     assert!(
         !cpu_trace || field_trace_path.is_some(),
         "--cpu-trace adds columns to --field-trace"
+    );
+    assert!(
+        stop_after_text
+            .as_ref()
+            .is_none_or(|text| debug_text_path.is_some() && !text.is_empty()),
+        "--stop-after-text needs --debug-text and a nonempty string"
     );
 
     // Claim the output paths before booting: a skipped, panicked or killed run
@@ -475,10 +514,14 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let diag_census_file = diag_census_path
         .as_deref()
         .map(|path| claim_output("--diag-census", path, &mut claimed));
+    let debug_text = debug_text_path
+        .as_deref()
+        .map(|path| claim_output("--debug-text", path, &mut claimed));
     for file in record_file
         .iter()
         .chain(field_trace.iter())
         .chain(diag_census_file.iter())
+        .chain(debug_text.iter())
     {
         file.set_len(0).expect("truncate output");
     }
@@ -507,6 +550,8 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     } else {
         "dynamic"
     };
+    let text_stop = debug_text.map(|file| attach_debug_text(file, stop_after_text));
+    let text_stopped = || text_stop.as_ref().is_some_and(|stop| stop.get());
     let booted = boot::boot_with_program(
         &rom_path,
         boot::BootOptions {
@@ -671,7 +716,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             if (inner_steps & 0x3ff) == 0 && run_start.elapsed() >= deadline {
                 return true;
             }
-            if fn64_diag::exception::storm().is_some() {
+            if fn64_diag::exception::storm().is_some() || text_stopped() {
                 return true;
             }
             if let Some(at) = press_a_at {
@@ -970,6 +1015,8 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let elapsed = run_start.elapsed().as_secs_f64();
     let outcome = if fn64_diag::exception::storm().is_some() {
         RunOutcome::ExceptionStorm
+    } else if text_stopped() {
+        RunOutcome::TextStop
     } else if timed_out || vi_fields_pumped < target_fields {
         RunOutcome::TimedOut
     } else {

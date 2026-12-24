@@ -75,6 +75,9 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --diag-census PATH    arm fn64-diag and write its census JSON (docs/UNMODELED-CENSUS.md)
     --field-trace PATH    one row per pump (below)
     --cpu-trace           with --field-trace: eight more columns of CPU state (below)
+    --debug-text PATH     attach a debug port to the cartridge bus and write the text the ROM
+                          prints there (without it no debug port exists, as in the app)
+    --stop-after-text STRING  with --debug-text: end the run once the ROM has printed STRING
     --record PATH         JSON run record, schema fn64.k10-probe.run.v1
 
 Environment: `FN64_NO_AUDIO` (no host audio device), plus the runtime's own
@@ -131,10 +134,14 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   unpublished. `scripts/compare-aot-fields.py --cpu-trace` compares both sides with
   these columns and lists the first differing pump of each. It accepts only GuestKernel
   records of builds stamped `dirty=false`.
+- `--debug-text` holds the ROM's own text byte for byte, written as it is printed, so a
+  run that panics keeps what came before. `scripts/hardware-suite.py` reads the hardware
+  test ROM's results from it.
 - `--record` JSON: `outcome` is `completed`, `timed_out` (the deadline cut a
   pump short or fewer fields ran than requested; a cut pump is never counted
   or traced), `exception_storm` (only with `FN64_EXC_STORM_CUTOFF`,
-  `docs/UNMODELED-CENSUS.md#exception-forensics`) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
+  `docs/UNMODELED-CENSUS.md#exception-forensics`), `text_stop` (the ROM printed the
+  `--stop-after-text` string) or `skipped_host_kernel`. `rom_sha256` is the byte-order-normalized
   ROM the run booted, matching the reel and Stage D; `file_sha256` is the file
   as given. Both come from one read, and the probe panics if boot saw different
   bytes. `kernel_authority`, `pump_thread_cpu_secs` and
@@ -142,7 +149,7 @@ knobs (`FN64_MPROTECT_BARRIER`, `FN64_ABSENT_N64DD`, `FN64_DISPATCH_CENSUS`,
   prints `none`). `unsupported_presents` counts unsupported post-VI deliveries the probe
   observed; the presenter holds one pending delivery, so one overwritten
   between pumps is not seen. Once the ROM opens and every output path
-  (`--record`, `--field-trace`, `--diag-census`) is validated (refused if one
+  (`--record`, `--field-trace`, `--diag-census`, `--debug-text`) is validated (refused if one
   names the ROM or another output), each is truncated before boot, so a skipped or crashed run never leaves an earlier
   run's files behind; a run refused earlier leaves them untouched.
 - A panic prints one stderr line before the usual `panicked at` (exit status
