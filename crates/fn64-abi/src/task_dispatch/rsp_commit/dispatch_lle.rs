@@ -457,6 +457,7 @@ unsafe fn run_segment(
         Vec::new()
     };
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
+    let dp_start_written = machine.take_dp_start_written();
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
@@ -517,7 +518,7 @@ unsafe fn run_segment(
         registers.sp_status = (registers.sp_status & !SP_STATUS_SIGNALS)
             | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
     }
-    commit_rsp_memory_state(&dmem, &imem, overlays, registers);
+    commit_rsp_memory_state(&dmem, &imem, overlays, registers, dp_start_written);
     if !signals_queued {
         apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     }
@@ -1171,6 +1172,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         )
     });
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
+    let dp_start_written = machine.take_dp_start_written();
     let dp_submissions = machine.take_dp_submissions();
     let machine_state = machine.snapshot_state();
     let final_architectural_state = machine_state.architectural_state().clone();
@@ -1198,6 +1200,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         &imem,
         overlays,
         rsp_execution_state_from_architectural(&final_architectural_state, pc & 0x0ffc),
+        dp_start_written,
     );
     apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     let committed_generation = with_host(|host| host.device_fabric.rsp_memory().imem_generation());

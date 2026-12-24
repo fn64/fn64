@@ -6781,5 +6781,6 @@ fn deferred_gpu_resident_rsp_dma_read_and_partial_write_sync_before_access() {
 
 mod audio_priority_join;
 mod committed_observations;
+mod freeze_release;
 mod netplay_shared_deadline;
 mod xbus_fetch_fence;

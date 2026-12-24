@@ -925,6 +925,9 @@ pub struct RspMachine<'a> {
     pub(crate) pipeline: crate::rsp::pipeline::RspPipeline,
     signal_writes: Option<Vec<fn64_runtime::device::SpSignalWrite>>,
     pending_signal: Option<u32>,
+    /// Whether the program wrote DPC_START since the last drain. Excluded
+    /// from the architectural state: it records an access, not a register.
+    dp_start_written: bool,
     sp_interrupt_effect: Option<RspSpInterruptEffect>,
     /// The 4 KiB data memory the compute ops read/write.
     pub dmem: Dmem,
@@ -977,6 +980,7 @@ impl<'a> RspMachine<'a> {
             pipeline: crate::rsp::pipeline::RspPipeline::default(),
             signal_writes: None,
             pending_signal: None,
+            dp_start_written: false,
             sp_interrupt_effect: None,
             dmem: Dmem::new(),
             rdram,
@@ -1411,6 +1415,7 @@ impl<'a> RspMachine<'a> {
             7 => self.sp_semaphore = false,
             8 => {
                 self.dp_start = value & 0x00FF_FFF8;
+                self.dp_start_written = true;
                 // The synchronous model is idle at every instruction
                 // boundary, so a newly accepted START also becomes CURRENT.
                 self.dp_current = self.dp_start;
@@ -1525,6 +1530,12 @@ impl<'a> RspMachine<'a> {
             });
         }
         self.sp_status |= 0x3;
+    }
+
+    /// Whether the program opened a new RDP command stream since the last
+    /// call. The device drops a half command parked from the old stream.
+    pub fn take_dp_start_written(&mut self) -> bool {
+        std::mem::take(&mut self.dp_start_written)
     }
 
     /// Per-kick publication log, excluded from retained architectural state.

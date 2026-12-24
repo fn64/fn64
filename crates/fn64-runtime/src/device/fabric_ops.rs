@@ -80,6 +80,17 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
+    /// Drop the parked half of a command whose stream a new START replaced.
+    ///
+    /// [`RspExecutionState`] carries register values, not writes, and a new
+    /// list may start at the address the old one did. The RSP lane therefore
+    /// reports its START write separately and calls this. A stale tail would
+    /// otherwise name the resume point of the next CLR_FREEZE, and a new END
+    /// below it would release nothing (#1026).
+    pub fn abandon_stalled_dpc(&mut self) {
+        self.stalled_dpc = None;
+    }
+
     /// Commit an RSP image while an independent live DPC transaction retains
     /// its own registers. The RSP image must echo those DPC registers exactly;
     /// any attempted DPC mutation remains a loud `DpBusy` rejection.
@@ -692,7 +703,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     // belongs to the old one and must be abandoned. This is
                     // also the XBUS ring-wrap boundary: concatenating across
                     // it was MEASURED wrong (rsp_commit.rs:105-115).
-                    self.stalled_dpc = None;
+                    self.abandon_stalled_dpc();
                     self.dpc.start = value & DPC_ADDR_MASK;
                     self.dpc.status |= DPC_STATUS_START_VALID;
                 }
@@ -1827,9 +1838,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// slot afterward. Only on success does this leave `self.pending_dpc` as
     /// `None`, exactly where a successful commit or cancel would eventually
     /// leave it. `ReadyDpcFabricCommit<'_>` borrows only `self.dpc` (a direct
-    /// `&mut DpcRegisters`, not wrapped in `Option`) and `self.pending_dpc`
-    /// (a direct `&mut Option<PendingDpc>`, already `None`) -- two disjoint
-    /// fields, not the whole fabric, so the type remains concrete, not
+    /// `&mut DpcRegisters`, not wrapped in `Option`), `self.pending_dpc`
+    /// (a direct `&mut Option<PendingDpc>`, already `None`) and
+    /// `self.stalled_dpc` -- three disjoint fields, not the whole fabric, so
+    /// the type remains concrete, not
     /// generic over `R`/`T`, and nameable at a crate boundary that cannot
     /// name `DeviceFabric<R, T>` itself (`fn64-render`'s sealed commit
     /// capsule is one such boundary; see the type's own doc comment). Every
@@ -1946,6 +1958,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(ReadyDpcFabricCommit {
             dpc: &mut self.dpc,
             pending_dpc: &mut self.pending_dpc,
+            stalled_dpc: &mut self.stalled_dpc,
             pending,
             end: submission.end,
             rollback,
@@ -1957,18 +1970,19 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 /// Proof that one DPC submission's commit preconditions already hold,
 /// produced only by [`DeviceFabric::prepare_dpc_commit`].
 ///
-/// Concrete and non-generic: it borrows only the two disjoint fields
-/// `commit`/`cancel` touch directly -- `&'a mut DpcRegisters` and `&'a mut
-/// Option<PendingDpc>` (no `Option<&mut _>` wrapper around either: both are
-/// unconditional borrows, since `prepare_dpc_commit` only ever constructs
-/// this value once it already holds them) -- both plain `pub(crate)` data
+/// Concrete and non-generic: it borrows only the three disjoint fields
+/// `commit`/`cancel` touch directly -- `&'a mut DpcRegisters`, `&'a mut
+/// Option<PendingDpc>` and `&'a mut Option<StalledDpc>` (no `Option<&mut _>`
+/// wrapper around any: all are unconditional borrows, since
+/// `prepare_dpc_commit` only ever constructs this value once it already
+/// holds them) -- all plain `pub(crate)` data
 /// types with no `R`/`T` type parameter of their own. This is what lets the
 /// type be named across a crate boundary that cannot name `DeviceFabric<R,
 /// T>` -- `fn64-render`'s sealed commit capsule
 /// (`ReadyRawDpcCommitCapsule`/`ReadyRawDpcBackendCommitParts` in the
 /// accepted v11 migration card) is declared against a concrete
 /// lifetime-bearing type, not a renderer-agnostic crate's own generic
-/// parameter. The two borrows are disjoint fields of the same
+/// parameter. The three borrows are disjoint fields of the same
 /// `DeviceFabric`, so holding this value does not prevent a caller from
 /// concurrently using every other field through the original `&mut
 /// DeviceFabric` (RSP/SI/PI/AI/VI/etc, and in ABI's case, `RENDER_BACKEND`,
@@ -2001,6 +2015,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 pub struct ReadyDpcFabricCommit<'a> {
     dpc: &'a mut DpcRegisters,
     pending_dpc: &'a mut Option<PendingDpc>,
+    stalled_dpc: &'a mut Option<StalledDpc>,
     pending: PendingDpc,
     end: u32,
     rollback: DpcRegisters,
@@ -2033,6 +2048,9 @@ impl ReadyDpcFabricCommit<'_> {
         self.dpc.current = self.end;
         self.dpc.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
         *self.pending_dpc = None;
+        // A completed dispatch consumed any tail it was resuming. `Drop`
+        // keeps the tail: a rolled-back continuation must still resume it.
+        *self.stalled_dpc = None;
         self.armed = false;
     }
 }
@@ -2071,6 +2089,7 @@ impl<'a> ReadyDpcFabricCommit<'a> {
     pub(crate) fn new_hostile_for_test(
         dpc: &'a mut DpcRegisters,
         pending_dpc: &'a mut Option<PendingDpc>,
+        stalled_dpc: &'a mut Option<StalledDpc>,
         pending: PendingDpc,
         end: u32,
         rollback: DpcRegisters,
@@ -2078,6 +2097,7 @@ impl<'a> ReadyDpcFabricCommit<'a> {
         Self {
             dpc,
             pending_dpc,
+            stalled_dpc,
             pending,
             end,
             rollback,
@@ -2571,6 +2591,7 @@ mod ready_dpc_fabric_commit_tests {
         let hostile_commit = ReadyDpcFabricCommit::new_hostile_for_test(
             &mut commit_fabric.dpc,
             &mut commit_fabric.pending_dpc,
+            &mut commit_fabric.stalled_dpc,
             hostile_pending,
             hostile_end,
             hostile_rollback,
@@ -2586,6 +2607,7 @@ mod ready_dpc_fabric_commit_tests {
         let hostile_drop = ReadyDpcFabricCommit::new_hostile_for_test(
             &mut drop_fabric.dpc,
             &mut drop_fabric.pending_dpc,
+            &mut drop_fabric.stalled_dpc,
             hostile_pending2,
             hostile_end,
             hostile_rollback,

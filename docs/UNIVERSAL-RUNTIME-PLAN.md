@@ -1029,7 +1029,9 @@ The hardware interrupt phase, other assertion causes, DAC clock-domain phase,
 and per-edge `AI_LEN` timing remain explicitly unclaimed. Exact silicon AI/DPC
 timing and counters, native-C mid-task visibility, and silicon behavior remain
 open. DPC FREEZE now retains START/END/CURRENT without exposing renderer work,
-and clearing FREEZE releases that exact range once. RSP END writes also
+and clearing FREEZE releases that exact range once. A START from the RSP
+drops a command that the list before it left half exposed, as a CPU START
+does, so the release begins in the new list (#1026). RSP END writes also
 leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
 latched range once. A stable RSP loop reading frozen CURRENT or STATUS can
 yield to the CPU with no queued submissions. On resumption the fabric

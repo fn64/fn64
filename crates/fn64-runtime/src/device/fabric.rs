@@ -976,6 +976,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.dpc.status &= !DPC_STATUS_START_VALID;
         batch.next += 1;
         if self.dpc.status & DPC_STATUS_FREEZE != 0 {
+            self.abandon_stalled_dpc();
             return Ok(None);
         }
         self.install_dpc_submission(submission, rollback);
@@ -1005,6 +1006,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
         self.dpc.status &= !DPC_STATUS_START_VALID;
         if self.dpc.status & DPC_STATUS_FREEZE != 0 {
+            // The range latched here opens its own stream, so CLR_FREEZE must
+            // resume at `start`. Without FREEZE the commit drops the tail.
+            self.abandon_stalled_dpc();
             return Ok(None);
         }
         self.begin_dpc_submission(source, start, end, rollback)

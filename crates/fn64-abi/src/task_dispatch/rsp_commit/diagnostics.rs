@@ -232,6 +232,7 @@ pub(crate) fn commit_rsp_memory_state(
     imem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
     overlays: u64,
     execution_state: fn64_runtime::RspExecutionState,
+    dp_start_written: bool,
 ) {
     with_host(|host| {
         let memory = host.device_fabric.rsp_memory_mut();
@@ -252,6 +253,9 @@ pub(crate) fn commit_rsp_memory_state(
         host.device_fabric
             .commit_complete_rsp_execution_state_preserving_live_dpc(execution_state)
             .unwrap_or_else(|error| panic!("RSP interpreter-state commit rejected: {error}"));
+        if dp_start_written {
+            host.device_fabric.abandon_stalled_dpc();
+        }
     });
 }
 

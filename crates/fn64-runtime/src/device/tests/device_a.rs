@@ -1083,6 +1083,60 @@ use super::*;
         assert!(!fabric.snapshot().dp_busy);
     }
 
+    /// Park the first eight bytes of a 32-byte triangle at `start`.
+    fn park_half_triangle(fabric: &mut DeviceFabric<InMemoryRom, TestTiming>, start: u32) {
+        fabric.write_mmio(DPC_START_REG, start).unwrap();
+        let half = match fabric.write_mmio(DPC_END_REG, start + 8).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("half command did not request inspection: {other:?}"),
+        };
+        fabric
+            .park_dpc_submission(half.token, start, start + 8, 32, vec![0x0800_0000, 0])
+            .unwrap();
+        assert!(fabric.stalled_dpc().is_some());
+    }
+
+    /// The renderer-session path commits through the prepared capsule. It must
+    /// consume the resumed tail as `commit_dpc_submission` does (#1026).
+    #[test]
+    fn a_prepared_commit_consumes_the_tail_it_resumed() {
+        const A: u32 = 0x100;
+        let mut fabric = fabric();
+        park_half_triangle(&mut fabric, A);
+        let whole = match fabric.write_mmio(DPC_END_REG, A + 32).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("extending END did not request dispatch: {other:?}"),
+        };
+        drop(fabric.prepare_dpc_commit(whole.token).unwrap());
+        assert!(fabric.stalled_dpc().is_some(), "a rollback keeps the tail");
+        let whole = match fabric.write_mmio(DPC_END_REG, A + 32).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("a repeated END did not request dispatch: {other:?}"),
+        };
+        fabric.prepare_dpc_commit(whole.token).unwrap().commit();
+        assert_eq!(fabric.stalled_dpc(), None);
+        assert_eq!(fabric.read_mmio(DPC_CURRENT_REG).unwrap(), A + 32);
+    }
+
+    /// `osDpSetNextBuffer` names its own START, so it opens a new stream even
+    /// while FREEZE only latches it (#1026).
+    #[test]
+    fn a_requested_buffer_discards_a_stalled_dpc_tail() {
+        let mut fabric = fabric();
+        park_half_triangle(&mut fabric, 0x400);
+        fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        assert_eq!(
+            fabric.request_dpc_submission(DpcSubmissionSource::Rdram, 0x100, 0x120),
+            Ok(None)
+        );
+        assert_eq!(fabric.stalled_dpc(), None);
+        assert!(matches!(
+            fabric.write_mmio(DPC_STATUS_REG, 4).unwrap(),
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. }
+                if (submission.start, submission.end) == (0x100, 0x120)
+        ));
+    }
+
     /// START opens a new stream, so a parked tail from the old one is dropped.
     #[test]
     fn accepted_start_discards_a_stalled_dpc_tail() {
