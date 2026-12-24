@@ -621,6 +621,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_drivers_stamp_the_literal_clock_selected_at_generation() {
+        use clap::Parser;
+        let bank = super::super::tests::bank(0x8000_0400, 16);
+        let plan = OverlayPlan::resident_only(&bank);
+        let mut args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+        ]);
+        for (host, library) in [
+            (Host::Probe, "fn64_k10_probe"),
+            (Host::Shell, "fn64_shell_play"),
+        ] {
+            args.host = host;
+            let driver = render_field_driver(
+                &[],
+                &[],
+                &plan.banks(),
+                &plan,
+                [7; 32],
+                &args,
+                "0123abcd",
+                "false",
+            );
+            let clock = fn64_runtime::TimingRevision::PLAY;
+            let stamp = format!("timing_revision: {library}::TimingRevision::{clock:?},");
+            assert!(driver.lines().any(|line| line.trim() == stamp), "{host:?}");
+        }
+    }
+
+    #[test]
     fn native_identity_is_independent_of_build_host() {
         use clap::Parser;
         use std::{env, process::Command};

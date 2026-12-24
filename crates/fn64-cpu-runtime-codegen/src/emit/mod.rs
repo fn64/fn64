@@ -2127,23 +2127,83 @@ mod clock_tests {
     #[test]
     fn play_clock_is_resolved_before_emitting_a_runner() {
         let words = [0x8fa8_0000, 0x1000_0001, 0x8fa9_0000];
-        let src = emit_bank_runner(&BankInput {
-            name: "clock",
-            bank: BankId::new(1),
-            vram: 0x8000_2000,
+        let bank = BankId::new(1);
+        let vram = 0x8000_2000;
+        let end = vram + words.len() as u32 * 4;
+        let calls = LinkCallLowering::RuntimeResolved;
+        let name = "clock";
+        let dense = DenseBankShardInput {
+            name,
+            bank,
             words: &words,
-        }, LinkCallLowering::RuntimeResolved);
-        for dynamic in ["transfer_policy()", "policy.is_some()", "issue_timing()"] {
-            assert!(!src.contains(dynamic), "runtime clock decision: {dynamic}");
+            image_vram_start: vram,
+            image_vram_end: end,
+            artifact_vram_start: vram,
+            artifact_vram_end: end,
+            shard_vram_start: vram,
+            delay_lookahead: None,
+            verify_live_words: true,
+        };
+        let sparse = SparseBankInput {
+            name,
+            bank,
+            blocks: &[BankBlockInput {
+                vram,
+                words: &words,
+            }],
+        };
+        let fixed = crate::TurnBlock {
+            start_va: vram,
+            words: &words,
+            next_word: None,
+            code_follows: false,
         }
-        if fn64_runtime::TimingRevision::PLAY == fn64_runtime::TimingRevision::Issue {
-            assert!(src.contains("TransferPolicy::Carry"));
-            assert!(src.contains("fetch.rollback()"));
-            return;
-        }
-        assert_eq!(src.matches("cpi::charge_turn(").count(), 2);
-        for dormant in ["TurnTail", "FetchUnit", "incoming_stall", "issue_at(", "rollback()"] {
-            assert!(!src.contains(dormant), "dormant block work: {dormant}");
+        .emit(
+            &crate::TurnBank {
+                bank,
+                extent: vram..end,
+                calls,
+            },
+            128,
+            |_| name.into(),
+        )
+        .unwrap();
+        assert_eq!(fixed.len(), 1);
+        for src in [
+            emit_bank_runner(
+                &BankInput {
+                    name,
+                    bank,
+                    vram,
+                    words: &words,
+                },
+                calls,
+            ),
+            emit_dense_bank_shard_runner_function(&dense, calls).unwrap(),
+            emit_dense_bank_shard_runner_function_with_delay_predecessor(&dense, false, calls)
+                .unwrap(),
+            emit_sparse_bank_runner(&sparse, calls),
+            emit_sparse_bank_runner_function(&sparse, calls),
+            fixed.into_iter().next().unwrap().source,
+        ] {
+            for dynamic in ["transfer_policy()", "policy.is_some()", "issue_timing()"] {
+                assert!(!src.contains(dynamic), "runtime clock decision: {dynamic}");
+            }
+            if fn64_runtime::TimingRevision::PLAY == fn64_runtime::TimingRevision::Issue {
+                assert!(src.contains("TransferPolicy::Carry"));
+                assert!(src.contains("fetch.rollback()"));
+                continue;
+            }
+            assert_eq!(src.matches("cpi::charge_turn(").count(), 2);
+            for dormant in [
+                "TurnTail",
+                "FetchUnit",
+                "incoming_stall",
+                "issue_at(",
+                "rollback()",
+            ] {
+                assert!(!src.contains(dormant), "dormant block work: {dormant}");
+            }
         }
     }
 }

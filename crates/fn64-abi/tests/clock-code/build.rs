@@ -129,6 +129,9 @@ fn sparse_at(out: &mut String, name: &str, words: &[u32], start: u32) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut out = String::new();
+    let cu1 = [0x4501_0001, 0, 0x03e0_0008, 0]; // bc1t +1 / nop / jr ra / nop
+    emit(&mut out, "cu1", &cu1);
+    sparse(&mut out, "cu1_sparse", &cu1);
     let slip = slip();
     emit(&mut out, "slip", &slip);
     sparse(&mut out, "slip_sparse", &slip);

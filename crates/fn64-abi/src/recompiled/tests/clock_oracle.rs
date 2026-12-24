@@ -859,6 +859,54 @@ fn run_at_pc(m: &mut Machine, runner: GeneratedBankFn, pc: u32, budget: u32) -> 
 }
 
 #[test]
+fn disabled_cu1_branch_with_one_instruction_left() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for (lane, runner) in [
+        (Lane::Dynamic, code::cu1 as GeneratedBankFn),
+        (Lane::Resident, code::cu1),
+        (Lane::Sparse, code::cu1_sparse),
+        (Lane::Fixed, code::cu1_fixed),
+    ] {
+        for clock in [Block, Issue] {
+            let mut m = Machine::new(lane, code::CU1, runner, code::cu1_fixed);
+            super::super::execution::select_clock(clock);
+            m.cpu.cop0_status &= !(1 << 29);
+            let run = run_attempt(&mut m, runner, 0, 1);
+            // Fixed turns reject CU1-disabled entries before entering the
+            // runner. Dynamic execution checks the pair budget before CU1.
+            let fault = clock == Block && matches!(lane, Lane::Resident | Lane::Sparse);
+            assert_eq!(
+                run.instructions,
+                u32::from(fault),
+                "{lane:?} {clock:?} {run:?}"
+            );
+            match run.exit {
+                BlockExit::Fault(f) if lane == Lane::Fixed => {
+                    assert_eq!(f.kind, CpuFaultKind::MissingAotEntry);
+                    assert_eq!(f.at.pc.get(), PC);
+                }
+                BlockExit::Fault(f) if fault => {
+                    assert_eq!(f.at.pc.get(), PC);
+                    assert!(matches!(f.kind, CpuFaultKind::Exception {
+                        exception: CpuException::CoprocessorUnusable,
+                        coprocessor: Some(1), epc, branch_delay: false, ..
+                    } if epc.get() == PC));
+                }
+                BlockExit::Checkpoint(at) if !fault && lane != Lane::Fixed => {
+                    assert_eq!(at.pc.get(), PC)
+                }
+                _ => panic!("{lane:?} {clock:?} {run:?}"),
+            }
+            assert_eq!(take_mmio_stall_cycles(), if fault { 49 } else { 0 });
+            assert_eq!(
+                cpi::block_fetch_cost(PC, 0x2000, 1),
+                if fault { 0 } else { 49 }
+            );
+        }
+    }
+}
+
+#[test]
 fn eret_does_not_republish_the_preceding_load_at_turn_exit() {
     for (lane, runner) in [
         (Lane::Dynamic, code::return_words as GeneratedBankFn),
