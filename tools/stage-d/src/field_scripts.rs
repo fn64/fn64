@@ -14,6 +14,9 @@ use std::fmt;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
+pub mod start;
+
 pub const SCHEMA: &str = "fn64.field-scripts.v1";
 /// Row N is held during field N as Stage D counts them, which is not how K10 and shell field
 /// replay count: those fold the pumps before the guest starts VI into field 0.
@@ -32,12 +35,24 @@ pub enum Source {
     Table,
     /// The first 12 digits of its ROM's key.
     Script(String),
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
+    Save(String),
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
+    Pak(String),
     Rom,
 }
 
 impl Source {
     fn script(rom: &str) -> Self {
         Self::Script(rom[..12].to_string())
+    }
+
+    fn save(rom: &str) -> Self {
+        Self::Save(rom[..12].to_string())
+    }
+
+    fn pak(rom: &str) -> Self {
+        Self::Pak(rom[..12].to_string())
     }
 }
 
@@ -46,6 +61,8 @@ impl fmt::Display for Source {
         match self {
             Self::Table => f.write_str("table"),
             Self::Script(rom) => write!(f, "script {rom}"),
+            Self::Save(rom) => write!(f, "starting save {rom}"),
+            Self::Pak(rom) => write!(f, "Controller Pak {rom}"),
             Self::Rom => f.write_str("ROM"),
         }
     }
@@ -71,6 +88,8 @@ pub enum Rejection {
     RowCount { declared: u64, found: u64 },
     RunLength { run: u64, script: u64 },
     Mute { from: u64, run: u64 },
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by table v2, which waits for its timing stamp"))]
+    Start(Source, start::Problem),
 }
 
 impl fmt::Display for Rejection {
@@ -91,6 +110,7 @@ impl fmt::Display for Rejection {
             Self::ScriptDigest { found } => write!(f, "the script's SHA-256 is {found}, not the table's"),
             Self::RowCount { declared, found } => write!(f, "the table says {declared} fields, the script has {found}"),
             Self::RunLength { run, script } => write!(f, "a run of {run} fields cannot use a script of {script}"),
+            Self::Start(source, problem) => write!(f, "{source}: {problem}"),
             Self::Mute { from, run } => write!(f, "muting from field {from} is at or past the last of {run} fields"),
         }
     }

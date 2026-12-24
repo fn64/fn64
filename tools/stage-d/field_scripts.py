@@ -19,6 +19,9 @@ MAX_FILE_BYTES = 1 << 20
 MAX_FIELDS = 54_000
 FPS = 60
 ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields"}
+# What a `start` may name, with the exact size of a file for it. "neutral" is the boot's own choice.
+SAVE_BYTES = {"neutral": None, "sram": 32 << 10, "eeprom4k": 512, "eeprom16k": 2 << 10, "flash": 128 << 10}
+PAK_BYTES = 32 << 10
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -96,3 +99,54 @@ class Table:
         entry = self.scripts[rom]
         found = hashlib.sha256(read_bounded(Path(entry["path"]), f"script {rom[:12]}")).hexdigest()
         need(found == entry["sha256"], f"{rom[:12]}: the script's SHA-256 is {found}, not the table's")
+
+
+def held(value, words: tuple[str, ...], what: str):
+    """What a record says a device held: one of `words`, or the digest of the file it came from."""
+    if isinstance(value, str):
+        need(value in words, f"{what} is unknown")
+        return value
+    need(isinstance(value, dict) and set(value) == {"path", "sha256"}, f"{what}: unknown or missing field")
+    need(usable(value["path"]), f"{what}: the path is not absolute or cannot name a file")
+    need(isinstance(value["sha256"], str) and HEX64.fullmatch(value["sha256"]) is not None,
+         f"{what}: sha256 is not a lowercase SHA-256")
+    return {"sha256": value["sha256"]}
+
+
+class Start:
+    """A script's `start`: what the cartridge save and the Controller Pak hold at power-on.
+    `src/field_scripts/start.rs` makes the same checks and loads the files. Table v2 will carry it."""
+
+    def __init__(self, start, rom: str):
+        self.rom = rom[:12]
+        need(isinstance(start, dict) and set(start) == {"save_type", "save", "controller_pak"},
+             f"{self.rom}: start: unknown or missing field")
+        need(isinstance(start["save_type"], str) and start["save_type"] in SAVE_BYTES,
+             f"{self.rom}: save_type is unknown")
+        self.start = start
+        self.record = {
+            "save_type": start["save_type"],
+            "save": held(start["save"], ("blank",), f"starting save {self.rom}"),
+            "controller_pak": held(start["controller_pak"], ("none", "blank"), f"Controller Pak {self.rom}"),
+        }
+        need(start["save_type"] != "neutral" or self.record["save"] == "blank",
+             f"starting save {self.rom}: a file needs a save_type other than neutral")
+
+    @property
+    def starts_from_save(self) -> bool:
+        """Does the run start with anything a game wrote earlier? Such a pass is counted apart."""
+        return any(isinstance(self.record[key], dict) for key in ("save", "controller_pak"))
+
+    def check_files(self) -> None:
+        """Each file is the one named and fits its device. The probe checks this again on the bytes
+        it plays, and also refuses a pak that is blank or declares another size."""
+        for key, what, size in (("save", "starting save", SAVE_BYTES[self.start["save_type"]]),
+                                ("controller_pak", "Controller Pak", PAK_BYTES)):
+            if not isinstance(self.start[key], dict):
+                continue
+            what = f"{what} {self.rom}"
+            data = read_bounded(Path(self.start[key]["path"]), what)
+            need(len(data) == size, f"{what}: {len(data)} bytes, but the device has {size}")
+            found = hashlib.sha256(data).hexdigest()
+            need(found == self.start[key]["sha256"], f"{what}: its SHA-256 is {found}, not the table's")
+            need(key != "save" or data.strip(b"\xff"), f'{what}: the file is a blank device; the table must say "blank"')

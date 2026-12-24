@@ -4,17 +4,17 @@ use serde_json::{json, Value};
 /// Part of every path in these tests. No refusal may repeat it.
 const PRIVATE: &str = "private-name";
 
-struct Files(PathBuf);
+pub struct Files(pub PathBuf);
 
 impl Files {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("{PRIVATE}-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
@@ -50,7 +50,7 @@ fn entry(doc: &mut Value) -> &mut Value {
 }
 
 /// Every refusal in this module passes through here.
-fn named<T>(result: Result<T, Rejection>) -> Result<T, Rejection> {
+pub fn named<T>(result: Result<T, Rejection>) -> Result<T, Rejection> {
     if let Err(why) = &result {
         assert!(!format!("{why} {why:?}").contains(PRIVATE), "{why}");
     }
