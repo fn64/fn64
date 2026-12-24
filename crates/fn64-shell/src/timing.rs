@@ -368,6 +368,13 @@ pub fn subfield_device_deadline(
         .map(|deadline| deadline.max(current))
 }
 
+/// Whether a field ends at the VI edge its execution reaches. On the block clock
+/// it ends once the work that edge woke has drained, which on the issue clock a
+/// runnable idle thread never lets happen.
+pub fn field_ends_at_vi_edge() -> bool {
+    !fn64_abi::host_may_skip_idle_thread(fn64_runtime::OS_PRIORITY_IDLE, true)
+}
+
 /// State for exactly one host-driven VI retrace. A framebuffer swap is
 /// recorded in the outcome but cannot end the drain; only an empty run queue
 /// or a second consecutive turn for the idle thread is quiescence. On the issue
@@ -753,6 +760,14 @@ mod tests {
             DrainDecision::Quiescent,
             "resurfaced post-osStartThread bootstrap spin must quiesce after one turn"
         );
+    }
+
+    #[cfg(feature = "runtime-rom")]
+    #[test]
+    fn a_field_ends_at_the_vi_edge_on_the_issue_clock_only() {
+        assert!(!field_ends_at_vi_edge());
+        fn64_abi::select_issue_clock_for_tests();
+        assert!(field_ends_at_vi_edge());
     }
 
     /// Quiescence lets the pump jump to the next device event. A Compare due on

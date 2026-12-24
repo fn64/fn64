@@ -831,7 +831,7 @@ mod game {
     use crate::pump_census::CallbackPhase;
     use crate::save_lock::{SaveLock, SaveLockError};
     #[cfg(fn64_game_linked)]
-    use crate::timing::subfield_device_deadline;
+    use crate::timing::{field_ends_at_vi_edge, subfield_device_deadline};
     use crate::timing::{
         vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
@@ -916,24 +916,18 @@ mod game {
         }
     }
 
-    #[cfg(fn64_game_linked)]
-    struct InFlightFieldPump {
-        drain: RetraceDrain,
-        retrace: Option<u64>,
-        held_advance: Option<u64>,
-    }
-
-    #[cfg(not(fn64_game_linked))]
     struct InFlightFieldPump {
         drain: RetraceDrain,
         start_vi_interrupts: u64,
+        /// The edge [`Shell::pump_edge_then_drain`] has yet to reach before it drains.
+        #[cfg(fn64_game_linked)]
+        retrace: Option<u64>,
         held_advance: Option<HeldAdvance>,
     }
 
     /// A time target chosen before a netplay wait. It is reached exactly as
     /// chosen, so a peer that waited and one that did not stop at the same
     /// instants.
-    #[cfg(not(fn64_game_linked))]
     #[derive(Clone, Copy)]
     enum HeldAdvance {
         /// Nothing was runnable; the idle thread gets another turn afterwards.
@@ -2520,11 +2514,7 @@ mod game {
         }
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
-            #[cfg(not(fn64_game_linked))]
-            let field = self.pump_guest_kernel_field();
-            #[cfg(fn64_game_linked)]
-            let field = self.pump_field();
-            field
+            self.pump_field()
                 .expect("headless field pump has no netplay session")
                 .expect("headless field pump cannot stall on netplay")
         }
@@ -2585,24 +2575,33 @@ mod game {
             self.after_advance()
         }
 
-        /// One field of a cartridge running its own kernel: step the guest
-        /// until its execution carries the clock across a VI interrupt.
+        /// One field of the guest, by the rule its lane and clock allow.
+        fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+            #[cfg(fn64_game_linked)]
+            if !field_ends_at_vi_edge() {
+                return self.pump_edge_then_drain();
+            }
+            self.pump_to_vi_edge()
+        }
+
+        /// One field that ends where the guest's execution carries the clock
+        /// across a VI interrupt.
         ///
-        /// [`Self::pump_field`] jumps to the VI edge and then drains the work
-        /// it woke, which relies on host-scheduled guest threads going idle.
-        /// Here thread 0 is the whole guest, its idle loop included, so it
-        /// never quiesces and jumping the clock would drop its CPU time.
+        /// [`Self::pump_edge_then_drain`] jumps to the VI edge and then drains
+        /// the work it woke, which relies on host-scheduled guest threads going
+        /// idle. A cartridge running its own kernel is one thread, its idle
+        /// loop included, and on the issue clock an idle thread keeps the CPU.
+        /// Neither quiesces, and jumping the clock would drop its CPU time.
         ///
         /// Under netplay the field can stop at a controller poll whose input has
         /// not arrived; it returns `None` and the next call resumes it.
-        #[cfg(not(fn64_game_linked))]
-        fn pump_guest_kernel_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
-            #[cfg(feature = "play-recording")]
+        fn pump_to_vi_edge(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.begin_play_pump();
             let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
             let lockstep = self.netplay.is_some();
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
-                if !lockstep {
+                if self.controller_replay.is_none() && !lockstep {
                     self.applied_port_mask = sync_pif_ports(
                         self.applied_port_mask,
                         self.port_mask.load_mask(),
@@ -2613,6 +2612,8 @@ mod game {
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
                     start_vi_interrupts: vi_interrupts(),
+                    #[cfg(fn64_game_linked)]
+                    retrace: None,
                     held_advance: None,
                 }
             });
@@ -2674,7 +2675,7 @@ mod game {
                     return Ok(None);
                 }
             }
-            #[cfg(feature = "play-recording")]
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.observe_play(false);
             self.publish_rumble();
             Ok(Some(field.drain.finish(fn64_abi::vi_swap_count())))
@@ -2705,7 +2706,7 @@ mod game {
         /// At most one VI edge per field. A wait may interrupt either the
         /// advance to that edge or the sub-field work it wakes.
         #[cfg(fn64_game_linked)]
-        fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+        fn pump_edge_then_drain(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
                 if self.controller_replay.is_none() && self.netplay.is_none() {
                     self.applied_port_mask = sync_pif_ports(
@@ -2717,6 +2718,7 @@ mod game {
                 }
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
+                    start_vi_interrupts: fn64_abi::device_trace_summary().vi_interrupts,
                     retrace: Some(
                         fn64_abi::next_vi_deadline()
                             .expect("typed television standard must keep VI armed"),
@@ -2732,7 +2734,9 @@ mod game {
                         .expect("typed television standard must keep VI armed");
                     subfield_device_deadline(current, fn64_abi::next_device_deadline(), next_vi)
                 };
-                if let Some(target) = field.held_advance {
+                if let Some(HeldAdvance::Idle(target) | HeldAdvance::HostKernel(target)) =
+                    field.held_advance
+                {
                     if self.advance_field_target(&mut field, target)? == AdvanceDisposition::Stalled
                     {
                         self.in_flight_field = Some(field);
@@ -2842,7 +2846,7 @@ mod game {
             target: u64,
         ) -> Result<AdvanceDisposition, NetplayError> {
             let (reached, disposition) = self.advance_device(target)?;
-            field.held_advance = (!reached).then_some(target);
+            field.held_advance = (!reached).then_some(HeldAdvance::Idle(target));
             if reached && field.retrace == Some(target) {
                 field.retrace = None;
             }
@@ -4217,11 +4221,7 @@ mod game {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
             }
             let perf_start = self.perf.begin(now_t, scheduled_deadline);
-            #[cfg(fn64_game_linked)]
-            let field = self.pump_field();
-            #[cfg(not(fn64_game_linked))]
-            let field = self.pump_guest_kernel_field();
-            let outcome = match field {
+            let outcome = match self.pump_field() {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
                     self.netplay_was_stalled = true;

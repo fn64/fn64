@@ -9,7 +9,8 @@
 //!    using the shell's [`crate::timing::RetraceDrain`] idle-thread quiescence
 //!    rule (`OS_PRIORITY_IDLE` runs at most once per drain, bounded by a
 //!    per-drain step budget) plus `next_device_deadline` and
-//!    `advance_virtual_time`.
+//!    `advance_virtual_time`. On the issue clock a runnable idle thread keeps
+//!    the CPU, so a drain also ends at the VI edge its execution reaches.
 //! 2. Every committed VI retrace — whether crossed on an explicit virtual-time
 //!    advance, a digest settle advance, or inside a guest `run_one_step` —
 //!    captures its exact presented field (post-VI backend delivery -> source
@@ -54,7 +55,7 @@ use super::{
     FlightRecorderError, OrdinalStampedSimulationChange,
 };
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
-use crate::timing::{DrainDecision, RetraceDrain};
+use crate::timing::{field_ends_at_vi_edge, DrainDecision, RetraceDrain};
 use fn64_audio::{
     AudioBackend, AudioConfig, AudioError, GuestPcm16, GuestSampleRateHz, HostFrameCount,
 };
@@ -1507,10 +1508,10 @@ pub fn drive_offline_flight_replay(
                                 prev_vi_deadline: Option<u64>,
                                 all_polls_consumed: bool,
                                 trailing_fields_after_last_poll: &mut u64|
-     -> Result<(), OfflineVideoError> {
+     -> Result<bool, OfflineVideoError> {
         let ticks = vi_tracker.detect_retrace_ticks(explicit_vi_ticks, prev_vi_deadline)?;
         if ticks == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let (post_gen, src_gen) = ViRetraceTracker::pending_generations();
         let allow_absent = fields.is_empty();
@@ -1538,7 +1539,7 @@ pub fn drive_offline_flight_replay(
                 *trailing_fields_after_last_poll += 1;
             }
         }
-        Ok(())
+        Ok(true)
     };
 
     let mut drain_admitted_polls =
@@ -1560,6 +1561,8 @@ pub fn drive_offline_flight_replay(
             Ok(())
         };
 
+    let ends_at_vi_edge = field_ends_at_vi_edge();
+    let mut at_vi_edge = false;
     let mut iterations = 0u64;
     loop {
         iterations += 1;
@@ -1580,9 +1583,10 @@ pub fn drive_offline_flight_replay(
         // Step guest coroutines using the same idle-thread quiescence rule as
         // the live shell pump (`RetraceDrain`): `OS_PRIORITY_IDLE` gets at most
         // one turn per drain so priority-0 idle loops never hang offline export.
+        // On the issue clock it keeps its turns and the drain stops at the edge.
         let mut drain = RetraceDrain::new(fn64_abi::vi_swap_count());
         let mut ran_non_idle_step = false;
-        loop {
+        while !at_vi_edge {
             let next_priority = fn64_abi::next_runnable_priority();
             let guest_thread_started = fn64_abi::has_started_guest_thread();
             if drain.before_step(next_priority, guest_thread_started) == DrainDecision::Quiescent {
@@ -1608,7 +1612,7 @@ pub fn drive_offline_flight_replay(
                 &mut all_polls_consumed,
                 &mut changes_by_ordinal,
             )?;
-            record_vi_if_retrace(
+            let retraced = record_vi_if_retrace(
                 &mut vi_tracker,
                 &mut fields,
                 &mut buffered_rgba_bytes,
@@ -1617,6 +1621,7 @@ pub fn drive_offline_flight_replay(
                 all_polls_consumed,
                 &mut trailing_fields_after_last_poll,
             )?;
+            at_vi_edge = ends_at_vi_edge && retraced;
             if config
                 .stop_policy
                 .max_total_fields
@@ -1628,8 +1633,14 @@ pub fn drive_offline_flight_replay(
 
         // Verify matching recorded `SimulationStateDigest` checkpoints once
         // non-idle guest work has executed after admitting the poll and
-        // reached quiescence.
-        if ran_non_idle_step && !pending_digest_ordinals.is_empty() {
+        // reached quiescence. A field that ends at the VI edge was recorded
+        // exactly there, whatever is still runnable.
+        let field_settled = if ends_at_vi_edge {
+            at_vi_edge
+        } else {
+            ran_non_idle_step
+        };
+        if field_settled && !pending_digest_ordinals.is_empty() {
             for ordinal in std::mem::take(&mut pending_digest_ordinals) {
                 if config.verify_state_digests {
                     if let Some(expected_cp) = digests_by_ordinal.remove(&ordinal) {
@@ -1694,12 +1705,16 @@ pub fn drive_offline_flight_replay(
             break;
         }
 
+        if std::mem::take(&mut at_vi_edge) {
+            continue;
+        }
+
         let Some(deadline) = fn64_abi::next_device_deadline() else {
             break;
         };
         let prev_vi = fn64_abi::next_vi_deadline();
         let advance = fn64_abi::advance_virtual_time(deadline);
-        record_vi_if_retrace(
+        let retraced = record_vi_if_retrace(
             &mut vi_tracker,
             &mut fields,
             &mut buffered_rgba_bytes,
@@ -1708,6 +1723,7 @@ pub fn drive_offline_flight_replay(
             all_polls_consumed,
             &mut trailing_fields_after_last_poll,
         )?;
+        at_vi_edge = ends_at_vi_edge && retraced;
         drain_admitted_polls(
             &mut pending_digest_ordinals,
             &mut all_polls_consumed,
@@ -2151,6 +2167,7 @@ mod tests {
     const IDLE_THREAD_HANDLE: u32 = 0x2400;
     const IDLE_THREAD_SP: u32 = 0x2800;
     const IDLE_CREATE_STACK: u32 = 0x2900;
+    const IDLE_COUNT: u32 = 0x2A00;
     const IDLE_ENTRY_VRAM: u32 = 0x8004_0000;
     const FB_ADDR: u32 = 0x10_0000;
     const AI_BUF_0: u32 = 0x14_0000;
@@ -2433,21 +2450,50 @@ mod tests {
         spawn_idle_thread: bool,
         double_buffer_ai: bool,
         cross_vi_in_step: bool,
+        /// Run on the issue clock. An idle thread then keeps counting.
+        issue_clock: bool,
     }
 
-    fn register_idle_section_if_needed(spawn_idle: bool) {
-        if !spawn_idle {
+    /// Idle loop that spends guest time. Its count is guest state, so a state
+    /// digest shows whether it had all the CPU time up to that instant.
+    unsafe extern "C" fn idle_count_thread(rdram: *mut u8, _ctx: *mut RecompContext) {
+        loop {
+            {
+                let slice = std::slice::from_raw_parts_mut(rdram, DEFAULT_RDRAM_SIZE);
+                let count = RdramAddr::from_offset(IDLE_COUNT);
+                let turns = RdramView::from_storage(slice).read_u32(count);
+                RdramViewMut::from_storage(slice).write_u32(count, turns + 1);
+            }
+            fn64_abi::fn64_c_backedge();
+        }
+    }
+
+    /// One field of the live pump on the issue clock.
+    fn run_to_vi_edge() {
+        let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
+        let start = vi_interrupts();
+        let mut turns = 0;
+        while vi_interrupts() == start {
+            turns += 1;
+            assert!(turns < 10_000, "the guest never reached the VI edge");
+            if !run_one_step() {
+                let deadline = next_device_deadline().expect("next device deadline");
+                assert_eq!(advance_virtual_time(deadline).controller_input_wait(), None);
+            }
+        }
+    }
+
+    fn register_idle_section_if_needed(opts: SynthGuestOptions) {
+        if !opts.spawn_idle_thread {
             return;
         }
-        // SAFETY: `idle_spin_thread` is a valid `'static` `RecompFunc` item.
-        let idx = unsafe {
-            register_section(
-                0x1000,
-                IDLE_ENTRY_VRAM,
-                0x100,
-                &[(0, 0x10, idle_spin_thread)],
-            )
+        let idle = if opts.issue_clock {
+            idle_count_thread
+        } else {
+            idle_spin_thread
         };
+        // SAFETY: both idle loops are valid `'static` `RecompFunc` items.
+        let idx = unsafe { register_section(0x1000, IDLE_ENTRY_VRAM, 0x100, &[(0, 0x10, idle)]) };
         set_section_loaded(idx);
     }
 
@@ -2470,7 +2516,7 @@ mod tests {
             }
 
             configure_tv_type(TvType::Ntsc);
-            register_idle_section_if_needed(opts.spawn_idle_thread);
+            register_idle_section_if_needed(opts);
 
             let mut render = ReferenceBackend::new();
             render
@@ -2531,10 +2577,29 @@ mod tests {
             unsafe {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), av_synth_guest, 1, 10);
             }
+            if opts.issue_clock {
+                fn64_abi::select_issue_clock_for_tests();
+            }
 
             let mut checkpoints = Vec::new();
             let mut captured = 0u64;
+            while opts.issue_clock && captured < AV_SYNTH_POLLS {
+                run_to_vi_edge();
+                let polls = fn64_abi::last_committed_controller_poll()
+                    .map_or(0, |poll| poll.ordinal.get() + 1);
+                if polls > captured {
+                    let digest = simulation_state_digest().expect("state digest");
+                    checkpoints.push(DigestCheckpoint {
+                        poll_ordinal: polls - 1,
+                        digest_sha256_hex: encode_hex(digest.as_bytes()),
+                    });
+                    captured = polls;
+                }
+            }
             for _ in 0..50_000 {
+                if opts.issue_clock {
+                    break;
+                }
                 let mut drain = RetraceDrain::new(fn64_abi::vi_swap_count());
                 loop {
                     let prio = fn64_abi::next_runnable_priority();
@@ -2657,7 +2722,7 @@ mod tests {
 
             let tv_type = parse_manifest_tv_type(&bundle.manifest.tv_type)?;
             configure_tv_type(tv_type);
-            register_idle_section_if_needed(opts.spawn_idle_thread);
+            register_idle_section_if_needed(opts);
 
             let mut render = ReferenceBackend::new();
             render
@@ -2679,6 +2744,9 @@ mod tests {
             let (gate, input_handle) = install_flight_replay_input(&bundle)?;
             unsafe {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), av_synth_guest, 1, 10);
+            }
+            if opts.issue_clock {
+                fn64_abi::select_issue_clock_for_tests();
             }
 
             let mut run_cfg = config;
@@ -2807,6 +2875,32 @@ mod tests {
             step_vi_timeline.verified_digests,
             step_vi_bundle.state_digests
         );
+    }
+
+    /// An idle thread never leaves the run queue, so a field has to end at the
+    /// VI edge, and the replay may skip none of its turns. Without one the host
+    /// advances to the edge, and work can still run on the way there.
+    #[cfg(feature = "runtime-rom")]
+    #[test]
+    fn flight_recorder_video_replays_the_fields_of_the_issue_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = OfflineVideoConfig::from_output_path(tmp.path().join("exact.mp4"), TvType::Ntsc)
+            .unwrap();
+        for (spawn_idle_thread, cross_vi_in_step) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let opts = SynthGuestOptions {
+                spawn_idle_thread,
+                issue_clock: true,
+                cross_vi_in_step,
+                ..Default::default()
+            };
+            let bundle = record_av_bundle(None, opts);
+            assert_eq!(bundle.state_digests.len(), AV_SYNTH_POLLS as usize);
+            let timeline = replay_av_bundle_to_timeline(&bundle, &cfg, opts).unwrap();
+            assert_eq!(timeline.verified_digests, bundle.state_digests);
+            assert_eq!(timeline.audio_segments.len(), AV_SYNTH_POLLS as usize);
+        }
     }
 
     #[test]

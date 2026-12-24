@@ -194,6 +194,11 @@ functions = {funcs}
 """ for i, (offset, size, funcs) in enumerate(sections)))
 
 
+# Program VI_V_SYNC and VI_H_SYNC as in fn64-runtime device_b, with no scanout.
+VI_FIELDS = [lui(8, 0xA440), addiu(9, 0, 525), sw(9, 0x18, 8),
+             addiu(9, 0, 3093), sw(9, 0x1C, 8)]
+
+
 def fixture(root: Path, variant: str = "control") -> None:
     words = create_thread_words(BASE + 0x100, corrupt_osid=(variant == "missing"))
     # Headless execution performs the full IPL3 DMA before entering the synthetic function.
@@ -210,9 +215,7 @@ def fixture(root: Path, variant: str = "control") -> None:
         struct.pack_into(">I", rom, 0x1040, 0x0000000C)  # syscall without a host adapter
     entry = f'[{{name="entry", vram={BASE}, size=8}}]'
     if variant == "field-replay":
-        # Program VI_V_SYNC and VI_H_SYNC as in fn64-runtime device_b, with no scanout.
-        program = [lui(8, 0xA440), addiu(9, 0, 525), sw(9, 0x18, 8),
-                   addiu(9, 0, 3093), sw(9, 0x1C, 8), JR_RA, NOP]
+        program = [*VI_FIELDS, JR_RA, NOP]
         struct.pack_into(f">{len(program)}I", rom, 0x1000, *program)
         entry = f'[{{name="entry", vram={BASE}, size={4 * len(program)}}}]'
     if variant == "omitted":
@@ -235,7 +238,9 @@ def child7_fixture(
     set_global: int | None = 0x80000180,
     detached_setter: bool = False,
     duplicate: str | None = None,
+    idle: bool = False,
 ) -> None:
+    """`idle` makes the child a priority-0 idle loop and starts VI fields."""
     child_vram = BASE + CHILD_OFFSET
     create_vram = BASE + CREATE_THREAD_OFFSET
     start_vram = BASE + START_THREAD_OFFSET
@@ -265,7 +270,10 @@ def child7_fixture(
         JR_RA,
         addiu(29, 29, 0x20),
     ]
-    child_words = [
+    if idle:
+        entry_words[5:7] = [NOP, sw(0, 0x14, 29)]
+        entry_words[2:2] = VI_FIELDS
+    child_words = [beq(0, 0, -1), NOP] if idle else [
         addiu(29, 29, -0x18),
         sw(31, 0x14, 29),
         lui(8, 0x8000),

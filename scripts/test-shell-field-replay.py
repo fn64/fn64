@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the linked shell's headless field recorder on the cold-link fixture."""
+"""Exercise the linked shell's headless field recorder and pump on cold-link fixtures."""
 
 import hashlib
 import json
@@ -9,17 +9,27 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / "crates/fn64-shell"
 CARGO = ROOT / "scripts/cargo-slot.sh"
+PLAY_CLOCK = runpy.run_path(str(ROOT / "scripts/compare-aot-fields.py"))["PLAY_CLOCK"]
+COLD = runpy.run_path(str(ROOT / "scripts/test-cold-shell-link.py"))
 
 
-def build(root: Path, env: dict[str, str]) -> Path:
+def returning_guest(root: Path) -> None:
+    COLD["fixture"](root, "field-replay")
+
+
+def idle_guest(root: Path) -> None:
+    COLD["child7_fixture"](root, idle=True)
+
+
+def build(root: Path, env: dict[str, str], fixture: Callable[[Path], None]) -> Path:
     for name in ("Cargo.toml", "Cargo.lock", "build.rs", "cold.rs"):
         shutil.copyfile(SHELL / "rs" / name, root / name)
-    fixture = runpy.run_path(str(ROOT / "scripts/test-cold-shell-link.py"))["fixture"]
-    fixture(root, "field-replay")
+    fixture(root)
     subprocess.run([
         CARGO, "run", "--locked", "-q", "-p", "fn64-cpu-runtime-codegen",
         "--bin", "recompile_rom", "--", "--cold-shell", "--config", root / "config.toml",
@@ -61,7 +71,7 @@ def check(binary: Path, root: Path, env: dict[str, str]) -> None:
     if (record["schema"] != "fn64.shell-field-replay.v1"
             or record["input_provenance"] != "unstamped diagnostic input"
             or record["timing_stamp"]["raw_file_key"] != record["file_sha256"][:12]
-            or record["timing_stamp"]["timing_revision"] != "block"
+            or record["timing_stamp"]["timing_revision"] != PLAY_CLOCK
             or record["rom_sha256"] != hashlib.sha256((root / "image.z64").read_bytes()).hexdigest()
             or record["field_replay_sha256"] != hashlib.sha256(pads.read_bytes()).hexdigest()
             or record["vi_fields"] != 3 or record["unsupported_presents"] != 0
@@ -70,7 +80,14 @@ def check(binary: Path, root: Path, env: dict[str, str]) -> None:
             or not all(type(ns) is int and ns >= 0 for ns in record["field_cpu_ns"])
             or sum(record["field_cpu_ns"]) <= 0):
         raise RuntimeError("synthetic cold-shell field record mismatch")
-    print("cold shell recorded three VI fields, three CPU samples and three blank deliveries")
+    # The recorder has its own pump. The probe runs the one play uses, which on
+    # the block clock needs VI running before its first field. Neither guest does that.
+    if PLAY_CLOCK == "block":
+        return
+    probe = subprocess.run([*command[:command.index("--field-replay")], "--input-probe", "KeyX"],
+                           cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+    if probe.returncode or "INPUT PROBE OK" not in probe.stdout:
+        raise RuntimeError(f"linked shell did not pump three fields of play: {probe.returncode}")
 
 
 if __name__ == "__main__":
@@ -78,6 +95,8 @@ if __name__ == "__main__":
            if not k.startswith(("FN64_", "RECOMP_", "OOT_")) and k not in ("ROM", "RECOMPILED_DIR")}
     # Keep explicit slot settings on non-Studio hosts.
     env.update({k: v for k, v in os.environ.items() if k.startswith(("FN64_BUILD_", "FN64_RUN_"))})
-    with tempfile.TemporaryDirectory(dir=SHELL, prefix=".cold-fields-") as directory:
-        work = Path(directory)
-        check(build(work, env), work, env)
+    for guest in (returning_guest, idle_guest):
+        with tempfile.TemporaryDirectory(dir=SHELL, prefix=".cold-fields-") as directory:
+            work = Path(directory)
+            check(build(work, env, guest), work, env)
+        print(f"{guest.__name__}: three VI fields, three CPU samples, three blank deliveries under {PLAY_CLOCK!r}")

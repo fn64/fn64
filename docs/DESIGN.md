@@ -1013,8 +1013,10 @@ cannot prove, `install` configures the thread's ABI owners, the shell registers
 its renderer, audio and save store, and `start` hands guest RDRAM to the ABI.
 The rest of the shell is the linked path, with one difference. The cartridge's
 own kernel is a single host thread whose idle loop never yields, so a field
-steps the guest until its clock crosses a VI interrupt
-(`pump_guest_kernel_field`) instead of jumping to the edge and draining. With
+steps the guest until its clock crosses a VI interrupt (`pump_to_vi_edge`)
+instead of jumping to the edge and draining (`pump_edge_then_drain`). A linked
+game drains on the block clock and ends at the edge on the issue clock, where
+its idle thread keeps the CPU (`field_ends_at_vi_edge`). With
 no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
 view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
 `roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
@@ -3833,8 +3835,9 @@ On the issue clock (#1087) a batch ends strictly before the horizon, so the
 event finds the loop in a turn that really runs. A host never skips a thread
 that can run (`host_may_skip_idle_thread`): the headless and windowed drains
 step the idle thread to the VI edge, and its loop is batched like any other.
-Only an empty run queue lets a host jump to the next device event. The block
-clock keeps both the rounding and the skip described above.
+Only an empty run queue lets a host jump to the next device event. The
+offline flight-video replay ends its fields at the same edge. The block clock
+keeps both the rounding and the skip described above.
 
 Play uses the block clock. At direct native turn exit, the runner passes the
 virtual entry PC to `cpi::charge_turn` for stalls and fetches.

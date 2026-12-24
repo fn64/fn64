@@ -443,8 +443,11 @@ zero extent keeps the initial hash `0000000000000000`. Compare the full vector b
 timings. Two all-null vectors alone establish no visual parity.
 
 On a wgpu host, `python3 -I scripts/test-shell-field-replay.py` builds and
-runs the synthetic cold shell. Its guest returns without rendering, so the
-test expects three ready fields with zero extent. The fixture has no recognized IPL3
+runs the synthetic cold shell twice: with a guest that returns, and with one
+that leaves an idle thread running. Neither renders, so the test expects three
+ready fields with zero extent. If play uses the issue clock, `--input-probe`
+then runs three fields of play. The block clock's pump needs VI running before
+its first field, which neither guest does. The fixtures have no recognized IPL3
 and cannot pass K10 boot discovery. Stage A block receipts do not supply
 the linked shell inputs described in [DESIGN.md](DESIGN.md).
 
