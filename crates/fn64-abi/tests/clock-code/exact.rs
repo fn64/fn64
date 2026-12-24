@@ -78,6 +78,16 @@ pub fn emit_all(out: &mut String) {
         "xsave",
         spin_after(&[0, 0, 0x8fa8_0000, 0x0108_4821, 0x400a_4800, 0]),
     );
+    // mtc0 a1 to Compare, to Status, to Count and back into t1
+    all(
+        "xcompare",
+        spin_after(&[0, 0, 0x4085_5800, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    );
+    all("xstatus", spin_after(&[0, 0, 0x4085_6000, 0, 0, 0, 0]));
+    all(
+        "xcount",
+        spin_after(&[0, 0, 0x4085_4800, 0, 0x4009_4800, 0, 0]),
+    );
     // lw t1,0(t7), with t7 unmapped
     all("xmiss", spin_after(&[0, 0, 0, 0x8de9_0000, 0, 0]));
     // sw a1,16(s1): SP_STATUS
@@ -86,10 +96,14 @@ pub fn emit_all(out: &mut String) {
     all("xspin", vec![B_SELF, 0]);
     emit_at(out, "xspin_uncached", &[B_SELF, 0], 0xa000_2000);
     sparse_at(out, "xspin_uncached_sparse", &[B_SELF, 0], 0xa000_2000);
-    // mfc0 t1,Count / syscall
+    // mfc0 t1,Count / syscall. Then eret to the fifth word, over two that must
+    // not run: addiu t1,t1,1
     out.push_str("#[allow(unreachable_code)]\nmod xentry_words { use super::*;\n");
     let entry = spin_after(&[0, 0, 0x4009_4800, 0x0000_000c]);
     resident(out, "xentry", &entry);
     sparse(out, "xentry_sparse", &entry);
+    let eret = spin_after(&[0, 0x4200_0018, 0x2529_0001, 0x2529_0001, 0, 0, 0, 0]);
+    resident(out, "xeret", &eret);
+    sparse(out, "xeret_sparse", &eret);
     out.push_str("}\npub use xentry_words::*;\n");
 }

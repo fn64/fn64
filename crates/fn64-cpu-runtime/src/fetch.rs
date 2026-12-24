@@ -1552,9 +1552,9 @@ impl DynamicMappedUnitCatalogV1 {
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy)]
-struct LiveFetchedInstruction {
-    physical_address: u32,
-    word: u32,
+pub(crate) struct LiveFetchedInstruction {
+    pub(crate) physical_address: u32,
+    pub(crate) word: u32,
 }
 
 fn translate_instruction_site(
@@ -1614,7 +1614,7 @@ fn translate_instruction_site(
 }
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-fn snapshot_live_instruction(
+pub(crate) fn snapshot_live_instruction(
     ctx: &RecompContext,
     mem: &Rdram<'_>,
     fault_bank: BankId,

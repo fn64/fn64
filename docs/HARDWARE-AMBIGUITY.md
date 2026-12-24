@@ -1313,3 +1313,37 @@ that path.
 - **Capture.** Send a numbered line pattern and a moving vertical edge through
   these modes on a console. Record both fields before deinterlacing, including
   their first and last visible lines, and compare their positions against sync.
+
+## 33. When the CPU sees an event under the exact issue clock
+
+- **Decision (#1087).** Seven choices, each made once in
+  `crates/fn64-abi/src/recompiled/runners/stepper.rs` (functions named below)
+  or `SteppedWord::issue` in `crates/fn64-cpu-runtime/src/step.rs`. Only the
+  experimental issue clock uses them; play stays on the block clock.
+  1. An RCP event can be accepted in the cycle it is due, with no delay
+     (`decide`).
+  2. A word's base cycle is its first cycle in the DC stage. Its stall cycles
+     come before that and accept no interrupt (`step`).
+  3. An event due in the cycle of a device access comes first (`step`).
+  4. An instruction-cache refill is paid by the word that misses, directly
+     before that word, and the word keeps the value it had when the refill
+     began (`step`, `SteppedWord::fetch`).
+  5. Refill, load-use and multicycle stalls add up (`SteppedWord::issue`).
+  6. A store reaches its device in its base cycle (`SteppedWord::execute`).
+  7. A write to Status, and an ERET, opens interrupts for the next word
+     (`step`).
+- **Evidence.** NEC VR4300 User's Manual (U10504EJ7V0UM00). Section 4.7.1 lets
+  an interrupt in only after a run cycle, and Figures 4-15 and 4-16 show it in
+  front of a stall and after one. They leave choice 2's mapping onto fn64's
+  cycles as an inference. Section 4.7.3 says some stalls overlap, without
+  costs. Section 4.9 describes a store buffer without its latency. Table 19-2
+  gives one example for a Status write. No allowed source times the RCP's
+  interrupt line or orders an event against an access in the same cycle.
+- **Alternatives.** A fixed delay from the RCP; an access before a coincident
+  event; the longest stall instead of the sum; a store that leaves the buffer
+  later; a Status write that takes effect a few words later.
+- **Affected ROMs.** None yet. Once play uses this clock, any ROM can see an
+  interrupt a few cycles earlier or later.
+- **Capture.** The hardware test of #1118: start a PI transfer or arm Compare,
+  sweep its due cycle over plain words, a load and its use, a multiply, a cold
+  line and a device access, and record EPC, Cause and Count in the handler.

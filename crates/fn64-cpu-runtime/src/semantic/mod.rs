@@ -969,7 +969,7 @@ struct Interp<'a> {
 }
 
 #[cold]
-fn report_memory_fault(
+pub(crate) fn report_memory_fault(
     ctx: &RecompContext,
     fault: CpuFault,
     instr: Instruction,

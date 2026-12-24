@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(all(test, feature = "dynamic-mapped-runtime"))]
-mod stepper;
+pub(super) mod stepper;
 
 /// Catalog-resolution and unified-dispatch failures raised while running a
 /// canonical live block program. Each variant's rendered text is

@@ -2223,3 +2223,44 @@ fn control_evidence_rejects_a_continuing_thread_behind_an_equal_peer() {
         Err(ExecutorControlInvariantError::ContinuingThreadNotFirstInBand(1))
     );
 }
+
+/// A held checkpoint is inside an instruction: neither an open Status nor the
+/// bootstrap priority lets another thread in. The thread asks once per
+/// instruction and then gives way.
+#[test]
+fn a_held_checkpoint_keeps_the_cpu_until_the_thread_asks() {
+    for (priority, masked_switch) in [(10, false), (crate::BOOTSTRAP_THREAD_PRIORITY, true)] {
+        let mut exec = Executor::new();
+        let queue = RdramAddr::from_offset(0x3000);
+        exec.create_mesg_queue(queue, 1);
+        exec.create_thread(1, priority, |yielder, _| {
+            checkpoint_with(yielder, CheckpointPreemption::Held);
+            checkpoint_with(yielder, CheckpointPreemption::Interruptible);
+            let _ = yielder.suspend(Yield::StopSelf);
+        });
+        exec.create_thread(3, 20, move |yielder, _| {
+            let _ = yielder.suspend(Yield::BlockOnRecv {
+                mq_addr: queue,
+                may_block: true,
+            });
+            let _ = yielder.suspend(Yield::StopSelf);
+        });
+        exec.start_thread(3);
+        assert!(exec.run_one_step());
+        exec.start_thread(1);
+        exec.set_timer(1, 0, queue, 7, 1);
+
+        run_timed_checkpoint(&mut exec);
+        assert_eq!(
+            exec.peek_next_thread(),
+            Some(1),
+            "held at priority {priority}"
+        );
+        exec.running = Some(1);
+        assert!(exec.switch_due(true));
+        assert_eq!(exec.switch_due(false), masked_switch);
+        exec.running = None;
+        run_checkpoint(&mut exec);
+        assert_eq!(exec.peek_next_thread(), Some(3));
+    }
+}

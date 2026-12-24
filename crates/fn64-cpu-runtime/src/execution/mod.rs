@@ -967,6 +967,27 @@ fn exit_for_pending_request(
     exit_for_executable_write(source_bank, exit)
 }
 
+/// Serve what one stepped word asked of its dispatcher. A request to look at
+/// interrupts needs no answer: every step does that before its word runs.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn finish_stepped_word(at: ExecutionKey, exit: BlockExit) -> BlockExit {
+    let requests =
+        crate::runtime::take_post_instruction_boundaries_after(|| crate::StoreSite::Exact(at.pc));
+    match exit {
+        BlockExit::Checkpoint(resume) if requests.executable_write() => {
+            BlockExit::ExecutableWrite {
+                source_bank: at.bank,
+                resume,
+            }
+        }
+        BlockExit::ResolveTransfer {
+            source_bank,
+            target_pc,
+        } => BlockExit::Checkpoint(ExecutionKey::new(source_bank, target_pc)),
+        exit => exit,
+    }
+}
+
 fn exit_for_executable_write(source_bank: BankId, exit: BlockExit) -> BlockExit {
     crate::runtime::discard_executable_write_boundary();
     match exit {

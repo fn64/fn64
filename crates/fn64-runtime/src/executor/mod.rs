@@ -1829,9 +1829,26 @@ impl Executor {
     /// started.
     fn requeue_checkpointed(&mut self, id: ThreadId, preemption: CheckpointPreemption) {
         self.requeue_continuing(id);
-        self.continuing_interrupts_masked = preemption == CheckpointPreemption::Masked
-            && self.continuing == Some(id)
-            && self.thread_pri(id) != crate::BOOTSTRAP_THREAD_PRIORITY;
+        self.continuing_interrupts_masked = self.continuing == Some(id)
+            && match preemption {
+                CheckpointPreemption::Interruptible => false,
+                CheckpointPreemption::Masked => {
+                    self.thread_pri(id) != crate::BOOTSTRAP_THREAD_PRIORITY
+                }
+                CheckpointPreemption::Held => true,
+            };
+    }
+
+    /// Whether the running thread loses the CPU at the instruction it is
+    /// about to run, given whether an interrupt could be taken there. The
+    /// bootstrap context gives way to any thread, as at a checkpoint.
+    pub fn switch_due(&self, interruptible: bool) -> bool {
+        let (Some(running), Some(next)) = (self.running, self.run_queue.first()) else {
+            return false;
+        };
+        let priority = self.thread_pri(running);
+        self.threads[next].priority > priority
+            && (interruptible || priority == crate::BOOTSTRAP_THREAD_PRIORITY)
     }
 
     /// Whether a runnable thread outranks the `OSThread` holding the CPU (the

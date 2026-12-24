@@ -161,6 +161,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
         "src/static_micro_op_exec.rs",
         include_bytes!("static_micro_op_exec.rs"),
     ),
+    ("src/step.rs", include_bytes!("step.rs")),
     ("src/turn.rs", include_bytes!("turn.rs")),
 ];
 
@@ -359,6 +360,8 @@ pub mod runtime;
 mod semantic;
 pub mod static_micro_op;
 pub mod static_micro_op_exec;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub mod step;
 mod turn;
 
 pub use boot::{

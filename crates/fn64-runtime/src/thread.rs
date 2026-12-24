@@ -166,6 +166,10 @@ pub enum CheckpointPreemption {
     /// No interrupt is admissible (IE clear, EXL/ERL set, or every line
     /// that can ready a thread masked); the thread keeps the CPU.
     Masked,
+    /// The CPU is inside an instruction, or between two that it steps one by
+    /// one. The thread keeps the CPU whatever its priority or Status: it asks
+    /// [`crate::Executor::switch_due`] itself, once per instruction.
+    Held,
 }
 
 /// What a coroutine's body yields back to the executor at a suspend point.

@@ -8,6 +8,7 @@
 //! fn64's modelled cycle: a word runs one cycle after the word before it, plus
 //! its own refill, load-use and multicycle stalls. The entry stub runs at 0.
 use super::super::execution::select_clock;
+use super::super::runners::stepper::select as select_stepper;
 use super::*;
 use fn64_clock_fixtures as code;
 use fn64_cpu_runtime::{cpi, GeneratedBankFn};
@@ -47,10 +48,12 @@ const T1: usize = 9;
 
 thread_local! {
     static ENTRY: Cell<u32> = const { Cell::new(PC) };
+    static STEP_FROM_ENTRY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn stub(e: ExecutionKey, _: InstructionBudget, _: &mut RsContext, _: &mut Rdram<'_>) -> BlockRun {
     let target_pc = GuestPc::new(ENTRY.with(Cell::get));
+    select_stepper(STEP_FROM_ENTRY.get());
     BlockRun::new(BlockExit::ResolveTransfer { source_bank: e.bank, target_pc }, 1)
 }
 
@@ -77,8 +80,12 @@ enum Lane {
     Dense,
     Sparse,
     Fixed,
+    /// Every word through the stepper, without and with a native bank.
+    Stepped,
+    SteppedDense,
 }
 
+const STEPPED: &[Lane] = &[Lane::Stepped, Lane::SteppedDense];
 const DYNAMIC: &[Lane] = &[Lane::Dynamic];
 const NATIVE: &[Lane] = &[Lane::Dense, Lane::Sparse, Lane::Fixed];
 
@@ -94,6 +101,16 @@ macro_rules! lanes {
         $(#[$attr])*
         fn $native() {
             verify(NATIVE, $check);
+        }
+    };
+}
+
+/// The stepper on its own, before a lane uses it.
+macro_rules! stepped {
+    ($name:ident, $check:expr) => {
+        #[test]
+        fn $name() {
+            verify(STEPPED, $check);
         }
     };
 }
@@ -142,6 +159,8 @@ struct Setup {
     pi_latency: u64,
     /// a1, the word the program stores.
     stored: u64,
+    epc: u64,
+    host_kernel: bool,
 }
 
 impl Default for Setup {
@@ -154,6 +173,8 @@ impl Default for Setup {
             warm: u32::MAX,
             pi_latency: 1,
             stored: 7,
+            epc: 0,
+            host_kernel: false,
         }
     }
 }
@@ -181,19 +202,29 @@ impl Drop for Guest {
         with_host(|host| *host = crate::HostState::default());
         // SAFETY: `boot` leaked this box, and the thread that shared it is gone.
         drop(unsafe { Box::from_raw(self.ram) });
+        select_stepper(false);
     }
 }
 
 impl Guest {
     fn boot(lane: Lane, program: &Program, setup: &Setup) -> Option<Self> {
         let native = match lane {
-            Lane::Dynamic => None,
-            Lane::Dense => Some(program.native[0]?),
+            Lane::Dynamic | Lane::Stepped => None,
+            Lane::Dense | Lane::SteppedDense => Some(program.native[0]?),
             Lane::Sparse => Some(program.native[1]?),
             Lane::Fixed => Some(program.native[2]?),
         };
+        let stepped = STEPPED.contains(&lane);
+        // The stub is not guest code: one slice runs it alone, then steps begin.
+        let budget = if stepped { 1 } else { setup.budget };
+        STEP_FROM_ENTRY.set(stepped);
+        select_stepper(false);
         with_executor(|e| {
-            *e = fn64_runtime::Executor::new_with_kernel_authority(KernelAuthority::guest_kernel());
+            *e = if setup.host_kernel {
+                fn64_runtime::Executor::new()
+            } else {
+                fn64_runtime::Executor::new_with_kernel_authority(KernelAuthority::guest_kernel())
+            };
         });
         with_host(|host| *host = crate::HostState::default());
         cpi::reset_icache();
@@ -243,7 +274,7 @@ impl Guest {
             CatalogBlockProgramV1::new(
                 blocks,
                 ExecutionKey::new(STUB_BANK, STUB_PC),
-                InstructionBudget::new(setup.budget).unwrap(),
+                InstructionBudget::new(budget).unwrap(),
             )
             .unwrap(),
             HostFunctionCatalogV1::new(Vec::new()).unwrap(),
@@ -251,6 +282,7 @@ impl Guest {
         );
         let mut context = test_boot_context(STUB_PC);
         context.cp0.registers[12] = setup.status;
+        context.cp0.registers[14] = setup.epc;
         for (register, value) in [
             (4, PI),
             (5, setup.stored),
@@ -447,7 +479,7 @@ fn sweep(program: Program, source: Source, budgets: &'static [u32]) -> impl Fn(L
             let spin = program.at + 4 * (program.words.len() as u32 - 2);
             let end = path.iter().find(|w| w.taken.epc == spin).unwrap().run;
             for &budget in budgets {
-                for due in 2..=end {
+                for due in 1..=end {
                     let (status, delay) = match source {
                         Source::Pi => (IE | IM_RCP, RCP_TO_CPU_DELAY),
                         Source::Compare if due % 2 != 0 => continue,

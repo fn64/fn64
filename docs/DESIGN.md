@@ -3858,6 +3858,24 @@ the first one is accepted. Until the switch, the version names an unfinished
 clock: builds of two revisions can differ, so keep no issue artifact or
 recording across revisions. The block clock's names and keys stay as they were.
 
+The exact issue clock runs an uncertain boundary through a stepper (#1087):
+one instruction per turn, in `fn64-abi/src/recompiled/runners/stepper.rs`
+over `fn64-cpu-runtime/src/step.rs`. A step pays the word's stalls first, so
+an event due in them is visited on its own cycle. In the base cycle that
+follows, due events commit, the interrupt lines are sampled, one decision is
+made, and then the word runs. The bus stall it causes comes last. The word
+keeps the CPU through its stalls (`CheckpointPreemption::Held`) and gives way to
+another thread only at that decision, where an interrupt would be taken. An
+interrupted word has paid its base cycle and starts again later. A save waits
+for the end of a step. MTC0 to Count or Compare lands at the end of its own
+base cycle.
+Only tests select the stepper so far, and no lane uses it. A branch and its
+slot still run as one slice with the decision before it, and a fault enters
+its handler without entry cycles. The peer digest does not cover an open
+step. All of that has to be settled before a lane steps.
+The choices no source settles are in
+[HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md), entry 33.
+
 The experimental issue clock (#1096) fetches only after admission and
 budget checks. Each word uses its translated physical tag. A boundary
 lookahead, a refused entry or a misaligned jump target never fetches.
