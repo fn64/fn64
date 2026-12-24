@@ -22,7 +22,7 @@ class ComparisonTests(unittest.TestCase):
                                                      "present_hash": "a" * 16, "rdram": "b" * 16}
             for i in (1, 2)
         ]
-        self.stamp = dict(protocol=4, timing_revision="block", policy_digest="e"*64, raw_file_key="1"*12)
+        self.stamp = dict(protocol=fields.PROTOCOL, timing_revision="block", policy_digest="e"*64, raw_file_key="1"*12)
         self.record = dict(timing_stamp=self.stamp, paired_policy="e"*64, input_provenance="built-in",
                            rc=0, schema="fn64.k10-probe.run.v1", path="aot", profile="gate", timed_out=False,
                            first_nonuniform_field=1, blank=True,
@@ -36,18 +36,41 @@ class ComparisonTests(unittest.TestCase):
         del old["timing_stamp"]
         self.assertFalse(fields.same_inputs(old, old))
         self.assertFalse(fields.complete(old, self.rows, "aot", 2))
-        for change in (dict(protocol=5), dict(timing_revision="issue"), dict(policy_digest="a"*64),
+        for change in (dict(protocol=fields.PROTOCOL + 1), dict(timing_revision="issue"), dict(policy_digest="a"*64),
                        dict(raw_file_key="f"*12)):
             self.assertFalse(fields.same_inputs(self.record, self.record | {"timing_stamp":self.stamp | change}))
         diagnostic = self.record | {"input_provenance":"unstamped diagnostic input"}
         self.assertFalse(fields.complete(diagnostic, self.rows, "aot", 2))
+
+    def test_only_this_checkouts_simulation_protocol_is_compared(self):
+        def stamped(protocol):
+            return self.record | {"timing_stamp": self.stamp | {"protocol": protocol}}
+        now, older, newer = (stamped(fields.PROTOCOL + step) for step in (0, -1, 1))
+        self.assertTrue(fields.same_inputs(now, now) and fields.complete(now, self.rows, "aot", 2))
+        for other in (older, newer):
+            self.assertFalse(fields.complete(other, self.rows, "aot", 2))
+            for pair in ((other, other), (now, other), (other, now)):
+                self.assertFalse(fields.same_inputs(*pair))
+
+    def test_the_protocol_is_read_from_the_source_or_refused(self):
+        line = "pub const SIMULATION_PROTOCOL_VERSION: u16 = 41;\n"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "wire.rs"
+            with self.assertRaisesRegex(SystemExit, "cannot read the simulation protocol"):
+                fields.simulation_protocol(source)
+            source.write_text("//! wire\n" + line)
+            self.assertEqual(fields.simulation_protocol(source), 41)
+            for text in ("", "// " + line, line * 2, line.replace("41", "OTHER")):
+                source.write_text(text)
+                with self.assertRaisesRegex(SystemExit, "readable SIMULATION_PROTOCOL_VERSION"):
+                    fields.simulation_protocol(source)
 
     def test_trace_header_must_match_even_when_both_arms_finish(self):
         with tempfile.TemporaryDirectory() as folder:
             trace = Path(folder) / "trace"
             for header in ("", json.dumps({k: self.record[k] for k in fields.HEADER})):
                 trace.write_text(header)
-                other = self.record | {"timing_stamp":self.stamp | {"protocol": 5}}
+                other = self.record | {"timing_stamp":self.stamp | {"protocol": fields.PROTOCOL + 1}}
                 list(fields.trace_rows(trace, record=other))
                 self.assertIn("trace_error", other)
         self.assertFalse(fields.same_inputs(self.record, self.record | {"path":"dynamic", "paired_policy":"d"*64}))

@@ -19,6 +19,21 @@ TRACE_KEYS = ("pump", "field", "vi", "sim", "pi", "si", "ai", "sp", "gfx", "aud"
 # --cpu-trace. See tools/k10-probe/src/cpu_trace.rs.
 CPU_KEYS = tuple(f"cpu_{name}" for name in ("flow", "gpr", "fpu", "exc", "sys", "random", "irq", "icache"))
 MODES = ("dynamic", "aot")
+WIRE = ROOT / "crates/fn64-runtime/src/multiplayer/wire.rs"
+
+
+def simulation_protocol(source: Path = WIRE) -> int:
+    """This checkout's SIMULATION_PROTOCOL_VERSION, which its probe puts in every record."""
+    try:
+        found = re.findall(r"^pub const SIMULATION_PROTOCOL_VERSION: u16 = ([0-9]+);$", source.read_text(), re.M)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"cannot read the simulation protocol from {source}: {exc}") from None
+    if len(found) != 1:
+        raise SystemExit(f"{source} has {len(found)} readable SIMULATION_PROTOCOL_VERSION lines, not one")
+    return int(found[0])
+
+
+PROTOCOL = simulation_protocol()
 
 
 def cpu_keys(args: argparse.Namespace) -> tuple[str, ...]:
@@ -131,7 +146,7 @@ def current(record: dict) -> bool:
     return (
         isinstance(stamp, dict)
         and set(stamp) == {"protocol", "timing_revision", "policy_digest", "raw_file_key"}
-        and type(stamp["protocol"]) is int and stamp["protocol"] == 4 and stamp["timing_revision"] == "block"
+        and type(stamp["protocol"]) is int and stamp["protocol"] == PROTOCOL and stamp["timing_revision"] == "block"
         and isinstance(record.get("file_sha256"), str)
         and stamp["raw_file_key"] == record["file_sha256"][:12]
         and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)

@@ -57,6 +57,9 @@ const OPERATIONS: [Operation; 4] = [
             (0xFFFF_FFFF_F123_4567, 0, 1, 0xFFFF_FFFF_F123_4567),
             (0x7FFF_FFFF, 0, MINUS_ONE, 0x7FFF_FFFF),
             (0xFFFF_FFFF_8000_0000, 0, 1, 0xFFFF_FFFF_8000_0000),
+            // Only the low word of a dividend that is not sign-extended counts.
+            (0x1234_5678_0123_4567, 0, MINUS_ONE, 0x0123_4567),
+            (0x0000_0000_F123_4567, 0, 1, 0xFFFF_FFFF_F123_4567),
             (0xFFFF_FFFF_8000_0000, MINUS_ONE, 0xFFFF_FFFF_8000_0000, 0),
             (7, MINUS_ONE - 1, MINUS_ONE - 2, 1),
             (MINUS_ONE - 6, 2, MINUS_ONE - 2, MINUS_ONE),
