@@ -1652,7 +1652,7 @@ impl Drop for AotManager {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
     use std::time::Instant;
@@ -2643,9 +2643,10 @@ pub(crate) mod tests {
                 false,
             ),
         ] {
-            // Enough to clear away that it shows in the order of things.
+            // Removing one of a file's two names changes the file's ctime, so the
+            // name outside the scratch folder tells when that was cleared.
             let bench = Bench::new(&format!(
-                "echo x >> $B/runs\nmkdir $TMPDIR/d; cd $TMPDIR/d; seq 2000 | xargs touch\n{end}"
+                "echo x >> $B/runs\necho x > $TMPDIR/d; ln -f $TMPDIR/d $B/cleared\n{end}"
             ));
             let rom = bench.rom("a.z64", 1);
             let sha = rom_sha256(&rom).unwrap();
@@ -2656,12 +2657,20 @@ pub(crate) mod tests {
                 manager.shelve(shelf(&[(&rom, Source::Played)]));
                 if recorded {
                     until("recorded", || cache.failure(&sha).exists());
-                    assert!(!cache.scratch(&sha).exists(), "it makes room first");
                 }
                 until("failed", || match manager.phase(&rom) {
                     Some(Phase::Failed(text)) => text.contains(reason),
                     _ => false,
                 });
+                if recorded {
+                    let changed = |path: &Path| {
+                        let data = std::fs::metadata(path).unwrap();
+                        (data.ctime(), data.ctime_nsec())
+                    };
+                    let cleared = changed(&bench.dir.path().join("cleared"));
+                    let record = changed(&cache.failure(&sha));
+                    assert!(cleared <= record, "it makes room first");
+                }
                 manager.shelve(shelf(&[(&rom, Source::Played)]));
                 std::thread::sleep(PLAY_POLL);
                 let runs = if recorded { 1 } else { run };
