@@ -1,6 +1,9 @@
 use super::*;
 use crate::test_support::*;
-use fn64_runtime::{ControllerPort, PortState, SwapAccessory, CPU_CLOCK_HZ};
+use fn64_runtime::{
+    bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
+    NetplaySessionId, PortState, SwapAccessory, CPU_CLOCK_HZ,
+};
 
 const P1: ControllerPort = ControllerPort::PORT_1;
 const EMPTY: [u8; 3] = [0x05, 0x00, 0x02];
@@ -74,24 +77,71 @@ fn identify(command: u8) -> [u8; 3] {
         .unwrap()
 }
 
-/// The 32 bytes read and whether their CRC says an accessory answered.
-fn read_block(address: u16) -> ([u8; 32], bool) {
+fn read_frame(address: u16) -> [u8; 38] {
     let encoded = (address | u16::from(accessory_address_crc(address))).to_be_bytes();
     let mut frame = [0u8; 38];
     frame[..5].copy_from_slice(&[3, 33, 0x02, encoded[0], encoded[1]]);
-    let reply = run_frame(&frame);
+    frame
+}
+
+fn write_frame(address: u16, data: [u8; 32]) -> [u8; 38] {
+    let encoded = (address | u16::from(accessory_address_crc(address))).to_be_bytes();
+    let mut frame = [0u8; 38];
+    frame[..5].copy_from_slice(&[35, 1, 0x03, encoded[0], encoded[1]]);
+    frame[5..37].copy_from_slice(&data);
+    frame
+}
+
+/// The 32 bytes in a read's reply and whether their CRC says an accessory
+/// answered.
+fn read_reply(reply: &[u8]) -> ([u8; 32], bool) {
     let data: [u8; 32] = reply[5..37].try_into().unwrap();
     let answered = reply[37] == joybus_data_crc(&data);
     assert!(answered || reply[37] == !joybus_data_crc(&data));
     (data, answered)
 }
 
+fn read_block(address: u16) -> ([u8; 32], bool) {
+    read_reply(&run_frame(&read_frame(address)))
+}
+
 fn write_block(address: u16, data: [u8; 32]) -> bool {
-    let encoded = (address | u16::from(accessory_address_crc(address))).to_be_bytes();
-    let mut frame = [0u8; 38];
-    frame[..5].copy_from_slice(&[35, 1, 0x03, encoded[0], encoded[1]]);
-    frame[5..37].copy_from_slice(&data);
-    run_frame(&frame)[37] == joybus_data_crc(&data)
+    run_frame(&write_frame(address, data))[37] == joybus_data_crc(&data)
+}
+
+const TO_PIF: u64 = 1;
+const FROM_PIF: u64 = 0;
+
+fn start_si_dma(rdram: &mut [u8], direction: u64) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = direction;
+    ctx.r5 = 0x8000_0000;
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+}
+
+fn finish_si_dma() {
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+}
+
+/// Stage `frame` in PIF RAM through the guest's own SI write.
+fn stage_frame(rdram: &mut [u8], frame: &[u8]) {
+    let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+    let end = [(frame.len(), 0xFE), (63, 0x01)];
+    for (offset, byte) in frame.iter().copied().enumerate().chain(end) {
+        view.write_u8(RdramAddr::from_offset(offset as u32), byte);
+    }
+    start_si_dma(rdram, TO_PIF);
+    finish_si_dma();
+}
+
+/// Run the staged frame; `during` happens while its SI DMA is still pending.
+fn run_staged_frame(rdram: &mut [u8], during: impl FnOnce()) -> [u8; 64] {
+    start_si_dma(rdram, FROM_PIF);
+    during();
+    finish_si_dma();
+    let view = fn64_runtime::RdramView::from_storage(rdram);
+    std::array::from_fn(|i| view.read_u8(RdramAddr::from_offset(i as u32)))
 }
 
 fn pak_image() -> Vec<u8> {
@@ -340,28 +390,9 @@ fn impossible_swaps_are_refused_without_touching_the_port() {
 fn a_staged_frame_reread_during_a_swap_follows_the_slot_and_never_holds_the_swap() {
     boot_with_pak(PortState::StandardControllerRumblePak);
     let mut rdram = vec![0u8; 0x200];
-    let start = |rdram: &mut Vec<u8>, direction: u64| {
-        let mut ctx = ctx_zeroed();
-        ctx.r4 = direction;
-        ctx.r5 = 0x8000_0000;
-        unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
-        assert_eq!(ctx.r2, 0);
-    };
-    let finish = || crate::advance_virtual_time(crate::next_device_deadline().unwrap());
-    {
-        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
-        for (offset, byte) in [(0, 1), (1, 3), (2, 0x00), (6, 0xFE), (63, 0x01)] {
-            view.write_u8(RdramAddr::from_offset(offset), byte);
-        }
-    }
-    start(&mut rdram, 1);
-    finish();
+    stage_frame(&mut rdram, &[1, 3, 0x00, 0, 0, 0]);
     let reread = |rdram: &mut Vec<u8>, during: &mut dyn FnMut()| -> [u8; 3] {
-        start(rdram, 0);
-        during();
-        finish();
-        let view = fn64_runtime::RdramView::from_storage(rdram);
-        std::array::from_fn(|i| view.read_u8(RdramAddr::from_offset(3 + i as u32)))
+        run_staged_frame(rdram, during)[3..6].try_into().unwrap()
     };
 
     assert_eq!(reread(&mut rdram, &mut || {}), PRESENT);
@@ -377,6 +408,90 @@ fn a_staged_frame_reread_during_a_swap_follows_the_slot_and_never_holds_the_swap
     });
     assert_eq!(inserted, CHANGED);
     assert_eq!(reread(&mut rdram, &mut || {}), PRESENT);
+}
+
+/// Interleaving: the game's pak read or write is on its way through the SI when
+/// the slot is emptied, and again when it is filled. Neither command may reach
+/// a pak that is not in the slot or that the game has not identified, and the
+/// reply must say so, so that the game does not take its write for done.
+#[test]
+fn a_swap_during_a_pending_pak_transfer_refuses_it_and_leaves_the_pak_whole() {
+    const ADDRESS: u16 = 0x4000;
+    const OLD: [u8; 32] = [0x5A; 32];
+    const NEW: [u8; 32] = [0xA5; 32];
+    let refused_read = |reply: &[u8]| assert_eq!(read_reply(reply), ([0; 32], false));
+    let refused_write = |reply: &[u8]| assert_eq!(reply[37], !joybus_data_crc(&NEW));
+    let (read, write) = (read_frame(ADDRESS), write_frame(ADDRESS, NEW));
+    type Check<'a> = &'a dyn Fn(&[u8]);
+    let transfers: [(&[u8], Check); 2] = [(&read, &refused_read), (&write, &refused_write)];
+    for (frame, assert_refused) in transfers {
+        boot(PortState::StandardControllerControllerPak);
+        assert!(write_block(ADDRESS, OLD));
+        let before = pak_image();
+        let writes = || with_executor(|exec| exec.retained_controller_pak(0).unwrap().writes());
+        let writes_before = writes();
+        let mut rdram = vec![0u8; 0x200];
+
+        let mut file = None;
+        let swap = AccessorySwap::request(P1, SwapAccessory::RumblePak).unwrap();
+        wait(CPU_CLOCK_HZ / 2);
+        stage_frame(&mut rdram, frame);
+        let mut out = None;
+        let reply = run_staged_frame(&mut rdram, || {
+            out = Some(still_waiting(swap.advance(|| {
+                crate::flush_controller_pak(0, |bytes| {
+                    file = Some(bytes.to_vec());
+                    Ok(())
+                })
+            })));
+        });
+        assert_eq!(port_state(), PortState::StandardControllerNoPak);
+        assert_refused(&reply);
+        assert_eq!(file.as_ref(), Some(&before), "the player's file");
+        assert_eq!(pak_image(), before);
+        wait(CPU_CLOCK_HZ);
+        assert_eq!(out.unwrap().advance(not_called), SwapStep::Inserted);
+
+        let back = empty_the_slot(SwapAccessory::ControllerPak);
+        wait(CPU_CLOCK_HZ);
+        stage_frame(&mut rdram, frame);
+        let reply = run_staged_frame(&mut rdram, || {
+            assert_eq!(back.advance(not_called), SwapStep::Inserted);
+        });
+        assert_refused(&reply);
+        assert_eq!(pak_image(), before);
+        assert_eq!(writes(), writes_before);
+
+        assert_eq!(identify(0x00), CHANGED);
+        assert_eq!(read_block(ADDRESS), (OLD, true));
+        stage_frame(&mut rdram, &write);
+        let reply = run_staged_frame(&mut rdram, || {});
+        assert_eq!(reply[37], joybus_data_crc(&NEW), "the game's retry");
+        assert_eq!(read_block(ADDRESS), (NEW, true));
+    }
+}
+
+#[test]
+fn no_swap_starts_while_another_source_owns_the_controllers() {
+    boot_with_pak(PortState::StandardControllerRumblePak);
+    let session = NetplaySessionId::from_bytes([0x53; 16]);
+    let ports = ControllerPortSet::from_ports([P1]);
+    let first = ControllerPollOrdinal::new(0);
+    let capacity = std::num::NonZeroUsize::new(1).unwrap();
+    let (_ingress, source) = bounded_input_loopback(session, ports, capacity, first).unwrap();
+    let guard =
+        AuthoritativeControllerInput::install(Box::new(source), session, ports, first).unwrap();
+    // Port 2 is not one of the source's ports, and is refused too.
+    for port in [P1, ControllerPort::PORT_2] {
+        assert_eq!(
+            AccessorySwap::request(port, SwapAccessory::ControllerPak),
+            Err(SwapRefusal::InputIsAuthoritative)
+        );
+    }
+    assert_eq!(port_state(), PortState::StandardControllerRumblePak);
+    assert_eq!(identify(0x00), PRESENT);
+    drop(guard);
+    swap_to(SwapAccessory::ControllerPak);
 }
 
 /// Register the SI completion queue at `0x8000_0008` and `channels` ports.
