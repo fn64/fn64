@@ -3817,6 +3817,10 @@ track fetch undo and the preceding instruction. The issue build carries
 the predecessor over transfers. Synthetic clock fixtures compile separate
 block, carry and clear runners and select one at the test boundary.
 
+Dynamic dispatch selects a compiled variant of the same decoded loop at
+each admitted block. Only the issue variant tracks fetch undo and elapsed
+offsets inside the loop. Both return to the same block exit accounting.
+
 The experimental issue clock (#1096) fetches only after admission and
 budget checks. Each word uses its translated physical tag. A boundary
 lookahead, a refused entry or a misaligned jump target never fetches.

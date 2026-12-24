@@ -1128,28 +1128,31 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
-        let mut timing = crate::cpi::issue_timing().then(|| crate::semantic::IssuePrefix {
+        // Choose once per admitted block so register-only instructions do
+        // not test for issue timing inside the decoded loop.
+        let issue = crate::cpi::issue_timing();
+        let mut clock = crate::semantic::IssuePrefix {
             static_stalls: block.static_stalls,
-            extra: crate::cpi::incoming_stall(block.instrs[0].word),
-        });
-        let run = match run_predecoded_basic_block_with_memory_port(
-            bank,
-            attempted_entry.pc,
-            block.instrs,
-            timing.as_mut(),
-            block.terminator,
-            budget,
-            ctx,
-            mem,
-            port,
-        ) {
+            extra: 0,
+        };
+        let result = if issue {
+            clock.extra = crate::cpi::incoming_stall(block.instrs[0].word);
+            run_predecoded_basic_block_with_memory_port::<true>(
+                &block, entry.pc, &mut clock, budget, ctx, mem, port,
+            )
+        } else {
+            run_predecoded_basic_block_with_memory_port::<false>(
+                &block, entry.pc, &mut clock, budget, ctx, mem, port,
+            )
+        };
+        let run = match result {
             Ok(run) => run,
             Err(unsupported) => BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0),
         };
         if let Some(last) = run.instructions.checked_sub(1) {
             // The extra attempted unit of a misaligned JR target has no fetch.
             let last = (last as usize).min(block.instrs.len() - 1);
-            let stalls = if let Some(clock) = timing {
+            let stalls = if issue {
                 let pair = last + 1 == block.instrs.len()
                     && block.terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot;
                 if !pair

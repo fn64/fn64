@@ -650,18 +650,21 @@ pub(crate) struct IssuePrefix<'a> {
 /// storage, with zero heap allocation and full SMC/budget/fault parity with
 /// single-unit stepping.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_predecoded_basic_block_with_memory_port(
-    bank: BankId,
+// Keep the two clock variants out of each monomorphized catalog dispatcher.
+#[inline(never)]
+pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
+    block: &crate::dynamic_store::DynamicBasicBlockRef<'_>,
     entry: GuestPc,
-    instrs: &[crate::dynamic_store::DecodedDynamicInstr],
-    mut timing: Option<&mut IssuePrefix<'_>>,
-    terminator: crate::dynamic_store::BlockTerminatorKind,
+    prefix: &mut IssuePrefix<'_>,
     budget: InstructionBudget,
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
     port: &mut MemoryPort<'_>,
 ) -> Result<BlockRun, UnsupportedOp> {
+    let bank = block.bank;
+    let instrs = block.instrs;
+    let terminator = block.terminator;
+    let mut timing = ISSUE.then_some(prefix);
     if !entry.is_instruction_aligned() {
         return Ok(BlockRun::new(
             BlockExit::Fault(CpuFault {
