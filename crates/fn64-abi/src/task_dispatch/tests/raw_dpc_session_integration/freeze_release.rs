@@ -529,3 +529,66 @@ fn a_resumed_command_keeps_its_bytes_on_the_route_without_a_session() {
         }
     }
 }
+
+/// Park the first half of a rectangle at the ring's base and freeze the DP.
+fn park_then_freeze(rdram: &mut [u8]) {
+    let end = write_ring(rdram, &texrect_words_at(7, 0, 0, 3, 3)[..2]);
+    dpc_write(DPC_START, RING_BASE);
+    dpc_write(DPC_END, end);
+    settle();
+    assert_eq!(parked(), Some(RING_BASE));
+    dpc_write(DPC_STATUS, SET_FREEZE);
+}
+
+/// A CPU START waits for its END. A freeze release between the two neither
+/// uses it up nor fetches the half command it replaced.
+#[test]
+fn a_release_between_start_and_end_keeps_the_new_start() {
+    const NEW_LIST: u32 = 0x400;
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend_for_fills(rdram.len());
+    register_process_rdram(&mut rdram);
+    park_then_freeze(&mut rdram);
+    Bus::Rdram.write(&mut rdram, NEW_LIST, &[word(FULL_SYNC, 0), 0]);
+    dpc_write(DPC_START, NEW_LIST);
+    assert_eq!(parked(), None);
+    dpc_write(DPC_STATUS, CLR_FREEZE);
+    settle();
+    assert_eq!(parked(), None, "the replaced half must stay dropped");
+    assert_eq!(dpc().status, fn64_runtime::DPC_STATUS_START_VALID);
+    dpc_write(DPC_END, NEW_LIST + 8);
+    settle();
+    let drawn = dpc();
+    assert_eq!(
+        (drawn.current, drawn.end, drawn.status),
+        (NEW_LIST + 8, NEW_LIST + 8, 0)
+    );
+    assert!(dp_pending());
+    teardown();
+}
+
+/// A new RSP list with no commands leaves nothing to clear the busy bits of
+/// the half command it replaced.
+#[test]
+fn an_empty_rsp_list_after_a_parked_command_leaves_the_dp_idle() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend_for_fills(rdram.len());
+    register_process_rdram(&mut rdram);
+    park_then_freeze(&mut rdram);
+    run_task(
+        M_GFXTASK,
+        &[addiu_zero(1, RING_END), mtc0(1, 8), mtc0(1, 9), 0xd],
+    );
+    assert_eq!(dpc().status, fn64_runtime::DPC_STATUS_FREEZE);
+    dpc_write(DPC_STATUS, CLR_FREEZE);
+    settle();
+    let idle = dpc();
+    assert_eq!(
+        (idle.current, idle.end, idle.status),
+        (RING_END, RING_END, 0)
+    );
+    assert!(!with_host(|host| host.device_fabric.snapshot().dp_busy));
+    teardown();
+}

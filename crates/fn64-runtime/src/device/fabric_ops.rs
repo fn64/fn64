@@ -87,8 +87,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// reports its START write separately and calls this. A stale tail would
     /// otherwise name the resume point of the next CLR_FREEZE, and a new END
     /// below it would release nothing (#1026).
+    ///
+    /// The tail's admission set the transaction bits and no commit will clear
+    /// them, so they go with it unless a live transaction owns them.
     pub fn abandon_stalled_dpc(&mut self) {
-        self.stalled_dpc = None;
+        if self.stalled_dpc.take().is_some() && self.pending_dpc.is_none() {
+            self.dpc.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
+        }
+    }
+
+    /// Whether END exposes bytes past the parked half of a command.
+    fn stalled_dpc_can_resume(&self) -> bool {
+        self.stalled_dpc
+            .as_ref()
+            .is_some_and(|stalled| stalled.exposed_end < self.dpc.end)
     }
 
     /// Commit an RSP image while an independent live DPC transaction retains
@@ -702,8 +714,16 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     // START opens a new command stream, so any parked tail
                     // belongs to the old one and must be abandoned. This is
                     // also the XBUS ring-wrap boundary: concatenating across
-                    // it was MEASURED wrong (rsp_commit.rs:105-115).
-                    self.abandon_stalled_dpc();
+                    // it was MEASURED wrong (rsp_commit.rs:105-115). Its bytes
+                    // were fetched, so CURRENT passes them. If an END latched
+                    // under FREEZE exposed more, CLR_FREEZE still owes the
+                    // guest that range and the tail stays until then.
+                    if !self.stalled_dpc_can_resume() {
+                        if self.stalled_dpc.is_some() {
+                            self.dpc.current = self.dpc.end;
+                        }
+                        self.abandon_stalled_dpc();
+                    }
                     self.dpc.start = value & DPC_ADDR_MASK;
                     self.dpc.status |= DPC_STATUS_START_VALID;
                 }
@@ -725,13 +745,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     DpcSubmissionSource::Rdram
                 };
 
-                if let Some(stalled) = self.stalled_dpc.as_ref() {
-                    // A continuation must be the SAME source, carry no fresh
-                    // START, and advance. Anything else is a new stream --
+                let start_valid = self.dpc.status & DPC_STATUS_START_VALID != 0;
+                if let Some(stalled) = self.stalled_dpc.as_ref().filter(|_| !start_valid) {
+                    // A continuation must be the SAME source and advance.
+                    // An END after a fresh START belongs to a new stream --
                     // including an XBUS ring wrap, which `rsp_commit.rs`
                     // records as a real boundary that must never be bridged.
-                    let start_valid = self.dpc.status & DPC_STATUS_START_VALID != 0;
-                    if source != stalled.source || start_valid || end <= stalled.exposed_end {
+                    if source != stalled.source || end <= stalled.exposed_end {
                         return Err(DeviceFault::InvalidStalledDpcContinuation {
                             expected_source: stalled.source,
                             received_source: source,
@@ -764,7 +784,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     });
                 }
 
-                let start = if self.dpc.status & DPC_STATUS_START_VALID != 0 {
+                let start = if start_valid {
                     self.dpc.start
                 } else {
                     self.dpc.current
@@ -775,6 +795,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     self.dpc.end = end;
                     self.dpc.current = start;
                     self.dpc.status &= !DPC_STATUS_START_VALID;
+                    self.abandon_stalled_dpc();
                     return Ok(DeviceMmioWriteEffect::None);
                 }
                 Self::validate_dpc_range(source, start, end)?;
@@ -782,6 +803,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.dpc.current = start;
                 self.dpc.status &= !DPC_STATUS_START_VALID;
                 if self.dpc.status & DPC_STATUS_FREEZE != 0 {
+                    self.abandon_stalled_dpc();
                     return Ok(DeviceMmioWriteEffect::None);
                 }
                 let submission = self.begin_dpc_submission(source, start, end, rollback)?;
@@ -817,7 +839,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
                 // Resume from the PARKED command's start, not from CURRENT
                 // alone: `park_dpc_submission` sets them equal, but the tail
-                // is what makes the resumed range decodable.
+                // is what makes the resumed range decodable. The range is the
+                // one latched before any START that still waits for its END,
+                // so admission leaves START_VALID set.
                 let resume_start = self
                     .stalled_dpc
                     .as_ref()
@@ -826,6 +850,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     && self.dpc.status & DPC_STATUS_FREEZE == 0
                     && self.pending_dpc.is_none()
                     && resume_start < self.dpc.end
+                    && (self.stalled_dpc.is_none() || self.stalled_dpc_can_resume())
                 {
                     let source = if self.dpc.status & DPC_STATUS_XBUS_DMEM_DMA != 0 {
                         DpcSubmissionSource::Dmem

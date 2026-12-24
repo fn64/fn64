@@ -1137,6 +1137,109 @@ use super::*;
         ));
     }
 
+    /// The range a DPC write asks the renderer for.
+    fn requested(effect: DeviceMmioWriteEffect) -> (DpcSubmission, Vec<u32>) {
+        match effect {
+            DeviceMmioWriteEffect::DpcSubmissionRequested {
+                submission,
+                retained_tail,
+            } => (submission, retained_tail),
+            other => panic!("the write did not request dispatch: {other:?}"),
+        }
+    }
+
+    /// A list latched under FREEZE still runs when CLR_FREEZE releases it,
+    /// though a START for the next list came first. That START waits for its
+    /// END.
+    #[test]
+    fn a_release_runs_the_latched_list_and_keeps_a_later_start() {
+        let mut fabric = fabric();
+        fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        fabric.write_mmio(DPC_START_REG, 0x100).unwrap();
+        fabric.write_mmio(DPC_END_REG, 0x120).unwrap();
+        fabric.write_mmio(DPC_START_REG, 0x400).unwrap();
+        let (latched, _) = requested(fabric.write_mmio(DPC_STATUS_REG, 4).unwrap());
+        assert_eq!((latched.start, latched.end), (0x100, 0x120));
+        fabric.prepare_dpc_commit(latched.token).unwrap().commit();
+        assert_eq!(
+            fabric.read_mmio(DPC_STATUS_REG).unwrap(),
+            DPC_STATUS_START_VALID
+        );
+        let (next, _) = requested(fabric.write_mmio(DPC_END_REG, 0x410).unwrap());
+        assert_eq!((next.start, next.end), (0x400, 0x410));
+    }
+
+    /// The rest of a parked command, latched under FREEZE before a START for
+    /// the next list, still completes it.
+    #[test]
+    fn a_release_completes_a_parked_command_before_a_later_start() {
+        let mut fabric = fabric();
+        park_half_triangle(&mut fabric, 0x100);
+        fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        fabric.write_mmio(DPC_END_REG, 0x120).unwrap();
+        fabric.write_mmio(DPC_START_REG, 0x400).unwrap();
+        let (rest, tail) = requested(fabric.write_mmio(DPC_STATUS_REG, 4).unwrap());
+        assert_eq!((rest.start, rest.end), (0x100, 0x120));
+        assert_eq!(tail, [0x0800_0000, 0]);
+        fabric.commit_dpc_submission(rest.token).unwrap();
+        let (next, tail) = requested(fabric.write_mmio(DPC_END_REG, 0x410).unwrap());
+        assert_eq!((next.start, next.end), (0x400, 0x410));
+        assert!(tail.is_empty());
+    }
+
+    /// The END of a new list replaces a parked command whose latched rest was
+    /// never released.
+    #[test]
+    fn an_end_for_a_new_start_replaces_a_latched_continuation() {
+        let mut fabric = fabric();
+        park_half_triangle(&mut fabric, 0x100);
+        fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        fabric.write_mmio(DPC_END_REG, 0x120).unwrap();
+        fabric.write_mmio(DPC_START_REG, 0x400).unwrap();
+        fabric.write_mmio(DPC_END_REG, 0x410).unwrap();
+        assert_eq!(fabric.stalled_dpc(), None);
+        let (next, tail) = requested(fabric.write_mmio(DPC_STATUS_REG, 4).unwrap());
+        assert_eq!((next.start, next.end), (0x400, 0x410));
+        assert!(tail.is_empty());
+    }
+
+    /// Clearing FREEZE with nothing new exposed does not fetch a parked
+    /// command again.
+    #[test]
+    fn a_release_does_not_refetch_a_parked_command() {
+        let mut fabric = fabric();
+        park_half_triangle(&mut fabric, 0x100);
+        fabric.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        assert_eq!(
+            fabric.write_mmio(DPC_STATUS_REG, 4).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert!(fabric.stalled_dpc().is_some());
+    }
+
+    /// Dropping a parked command retires its busy bits. The mode bits stay,
+    /// and so do the busy bits of a live transaction that resumes it.
+    #[test]
+    fn dropping_a_parked_command_retires_only_its_status_bits() {
+        let mut parked = fabric();
+        park_half_triangle(&mut parked, 0x100);
+        parked.write_mmio(DPC_STATUS_REG, 8).unwrap();
+        parked.abandon_stalled_dpc();
+        assert_eq!(
+            parked.read_mmio(DPC_STATUS_REG).unwrap(),
+            DPC_STATUS_FREEZE
+        );
+
+        let mut live = fabric();
+        park_half_triangle(&mut live, 0x100);
+        let (rest, _) = requested(live.write_mmio(DPC_END_REG, 0x120).unwrap());
+        let status = live.read_mmio(DPC_STATUS_REG).unwrap();
+        live.abandon_stalled_dpc();
+        assert_eq!(live.read_mmio(DPC_STATUS_REG).unwrap(), status);
+        live.commit_dpc_submission(rest.token).unwrap();
+        assert_eq!(live.read_mmio(DPC_STATUS_REG).unwrap(), 0);
+    }
+
     /// START opens a new stream, so a parked tail from the old one is dropped.
     #[test]
     fn accepted_start_discards_a_stalled_dpc_tail() {

@@ -1035,6 +1035,8 @@ does, so the release begins in the new list (#1026). When a range ends inside
 a command, the commands before it run at once and only the cut one waits for a
 later END. It keeps the bytes it was exposed with, whatever the guest writes
 over them. If a ring wraps inside a command, its two parts are not joined.
+A CPU START takes effect at its END: a freeze released between the two runs
+what was latched before that START and leaves the START pending.
 RSP END writes also
 leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
 latched range once. A stable RSP loop reading frozen CURRENT or STATUS can

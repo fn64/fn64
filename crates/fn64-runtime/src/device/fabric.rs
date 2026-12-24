@@ -878,8 +878,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(submission)
     }
 
+    /// START_VALID is the caller's: only an END or a typed range uses it up.
     fn install_dpc_submission(&mut self, submission: DpcSubmission, rollback: DpcRegisters) {
-        self.dpc.status &= !DPC_STATUS_START_VALID;
         self.dpc.status |= DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY;
         self.pending_dpc = Some(PendingDpc {
             submission,
