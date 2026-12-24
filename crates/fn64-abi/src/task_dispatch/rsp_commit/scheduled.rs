@@ -226,16 +226,38 @@ pub(crate) fn require_matching_raw_dpc_completion(
     rendered
 }
 
-/// Scan an admitted raw-DPC range and park it if it ends inside a command.
-///
-/// Returns `Some(true)` when the submission was parked (the caller must return
-/// without dispatching) and `None` when the range is whole and dispatch should
-/// proceed. A malformed opcode still panics, as it always has.
-unsafe fn park_incomplete_raw_dpc(
+/// The command an admitted raw-DPC range ends inside.
+struct CutRawDpcCommand {
+    start: u32,
+    bytes_required: u32,
+    /// The exposed bytes, from `start` to the range's END.
+    retained_words: Vec<u32>,
+}
+
+impl CutRawDpcCommand {
+    /// Park this command as the whole of `submission`.
+    fn park(self, submission: fn64_runtime::DpcSubmission) {
+        with_host(|host| {
+            host.device_fabric.park_dpc_submission(
+                submission.token,
+                self.start,
+                submission.end,
+                self.bytes_required,
+                self.retained_words,
+            )
+        })
+        .unwrap_or_else(|error| panic!("parking incomplete raw DPC transaction: {error}"));
+    }
+}
+
+/// Scan an admitted raw-DPC range and return the command it ends inside, or
+/// `None` when the range is whole. A malformed opcode still panics, as it
+/// always has.
+unsafe fn find_cut_raw_dpc_command(
     rdram: *mut u8,
     submission: fn64_runtime::DpcSubmission,
     retained_tail: Vec<u32>,
-) -> Option<bool> {
+) -> Option<CutRawDpcCommand> {
     let start = submission.start;
     let end = submission.end;
     let retained_bytes = u32::try_from(retained_tail.len() * size_of::<u32>())
@@ -301,20 +323,15 @@ unsafe fn park_incomplete_raw_dpc(
                 .expect("stalled raw-DPC command address overflow");
             let retained_words =
                 words[command_start.saturating_sub(start) as usize / size_of::<u32>()..].to_vec();
-            with_host(|host| {
-                host.device_fabric.park_dpc_submission(
-                    submission.token,
-                    command_start,
-                    end,
-                    bytes_required,
-                    retained_words,
-                )
+            Some(CutRawDpcCommand {
+                start: command_start,
+                bytes_required,
+                retained_words,
             })
-            .unwrap_or_else(|error| panic!("parking incomplete raw DPC transaction: {error}"));
-            Some(true)
         }
     }
 }
+
 /// Submit one fabric-owned CPU DPC transaction to the registered renderer.
 /// DRAM reads the registered physical device; XBUS snapshots persistent DMEM
 /// at the accepted END boundary. Renderer acceptance commits CURRENT before
@@ -325,22 +342,43 @@ pub(crate) unsafe fn dispatch_dpc_submission(
     submission: fn64_runtime::DpcSubmission,
     retained_tail: Vec<u32>,
 ) {
-    let start = submission.start;
-    let end = submission.end;
-
     // **Stall before routing.** The DPC accepts END extensions in 8-byte
     // increments, so a multiword command straddles several END writes.
     // Hardware parks CURRENT at that command's start rather than decoding a
     // truncated stream; this is the raw CPU MMIO counterpart of the
     // coalescing `coalesce_dp_submissions` performs for RSP streams.
+    // The commands before it are whole and must run now: a later list may
+    // replace this one, and CURRENT already reports them consumed (#1026).
     //
     // The retained tail arrives from the fabric rather than being reread:
     // XBUS DMEM can change between END writes, so the bytes admitted with the
     // first END are the bytes that must be decoded.
-    if let Some(parked) = unsafe { park_incomplete_raw_dpc(rdram, submission, retained_tail) } {
-        debug_assert!(parked, "park_incomplete_raw_dpc reports whether it parked");
+    let Some(cut) = (unsafe { find_cut_raw_dpc_command(rdram, submission, retained_tail) }) else {
+        unsafe { dispatch_whole_dpc_submission(rdram, submission) };
+        return;
+    };
+    if cut.start == submission.start {
+        cut.park(submission);
         return;
     }
+    let whole = with_host(|host| {
+        host.device_fabric
+            .shorten_dpc_submission(submission.token, cut.start)
+    })
+    .unwrap_or_else(|error| panic!("splitting raw DPC transaction before a cut command: {error}"));
+    unsafe { dispatch_whole_dpc_submission(rdram, whole) };
+    let rest = with_host(|host| {
+        host.device_fabric
+            .readmit_cut_dpc_command(submission.source, submission.end)
+    })
+    .unwrap_or_else(|error| panic!("readmitting a cut raw DPC command: {error}"));
+    cut.park(rest);
+}
+
+/// Render and commit an admitted range that ends on a command boundary.
+unsafe fn dispatch_whole_dpc_submission(rdram: *mut u8, submission: fn64_runtime::DpcSubmission) {
+    let start = submission.start;
+    let end = submission.end;
     // A CPU-direct DPC_END write must wait for any earlier threaded RSP batch
     // before borrowing `RENDER_BACKEND`.
     if crate::task_dispatch::async_lle_render_pending() {

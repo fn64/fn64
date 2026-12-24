@@ -1031,7 +1031,10 @@ timing and counters, native-C mid-task visibility, and silicon behavior remain
 open. DPC FREEZE now retains START/END/CURRENT without exposing renderer work,
 and clearing FREEZE releases that exact range once. A START from the RSP
 drops a command that the list before it left half exposed, as a CPU START
-does, so the release begins in the new list (#1026). RSP END writes also
+does, so the release begins in the new list (#1026). When a range ends inside
+a command, the commands before it run at once and only the cut one waits for a
+later END. If a ring wraps inside a command, its two parts are not joined.
+RSP END writes also
 leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
 latched range once. A stable RSP loop reading frozen CURRENT or STATUS can
 yield to the CPU with no queued submissions. On resumption the fabric

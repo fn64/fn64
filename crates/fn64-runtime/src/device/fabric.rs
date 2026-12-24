@@ -1015,8 +1015,52 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .map(Some)
     }
 
-    /// Commit renderer acceptance. CURRENT advances only here, after the
-    /// selected backend has consumed the submitted bytes.
+    /// Shorten an admitted range to the complete commands before
+    /// `command_start`, where a cut command begins.
+    ///
+    /// The DP executes each command as it arrives, so the commands before a
+    /// cut one are not held back with it. The caller renders and commits the
+    /// returned range, then admits the rest with
+    /// [`Self::readmit_cut_dpc_command`] and parks it.
+    pub fn shorten_dpc_submission(
+        &mut self,
+        token: u64,
+        command_start: u32,
+    ) -> Result<DpcSubmission, DeviceFault> {
+        let pending = self
+            .pending_dpc
+            .as_mut()
+            .ok_or(DeviceFault::NoPendingDpcSubmission)?;
+        let submission = pending.submission;
+        if submission.token != token {
+            return Err(DeviceFault::StaleDpcSubmission {
+                pending_token: submission.token,
+                received_token: token,
+            });
+        }
+        assert!(
+            command_start < submission.end,
+            "cut DPC command start lies outside the admitted range"
+        );
+        Self::validate_dpc_range(submission.source, submission.start, command_start)?;
+        pending.submission.end = command_start;
+        self.dpc.end = command_start;
+        Ok(pending.submission)
+    }
+
+    /// Admit the cut command left after a shortened range committed: the
+    /// bytes from CURRENT to the END the guest wrote.
+    pub fn readmit_cut_dpc_command(
+        &mut self,
+        source: DpcSubmissionSource,
+        end: u32,
+    ) -> Result<DpcSubmission, DeviceFault> {
+        let rollback = self.dpc;
+        let submission = self.begin_dpc_submission(source, rollback.current, end, rollback)?;
+        self.dpc.end = end;
+        Ok(submission)
+    }
+
     /// Consume an admitted token by PARKING its incomplete tail.
     ///
     /// Every fallible check precedes mutation, so a rejected park leaves the
@@ -1072,6 +1116,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
+    /// Commit renderer acceptance. CURRENT advances only here, after the
+    /// selected backend has consumed the submitted bytes.
     pub fn commit_dpc_submission(&mut self, token: u64) -> Result<(), DeviceFault> {
         let pending = self
             .pending_dpc
