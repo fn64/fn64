@@ -450,6 +450,10 @@ soft peak compression), and `audio-pack` (custom soundtrack packs indexed from
 custom audio packs and Music/Game-audio balance run on the host side only and
 never alter guest AI timing or simulation digests.
 
+Gamepads use the right stick for C directions. For SDL mappings with an
+`N64` name token, the shell also accepts North, East, LeftThumb and RightThumb
+as C up, down, left and right. Explicit bindings take priority.
+
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
 `p3` / `p4`), `stick_sensitivity` (`0.5..=2.0`, default `1.0`), and

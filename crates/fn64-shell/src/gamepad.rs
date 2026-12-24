@@ -20,12 +20,46 @@ use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Repla
 use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs};
 
 use crate::input_map::{
-    InputConfig, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START, STICK_FULL,
+    InputConfig, N64Button, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START, STICK_FULL,
 };
 
 /// Right-stick deflection past which a C-button registers. Fixed: C-buttons
 /// are digital, 0.5 is the conventional half-travel threshold.
 const C_STICK_THRESHOLD: f32 = 0.5;
+
+// SDL mappings for digital C buttons can use four otherwise unbound controls.
+// Only trust the mapping name, never the OS device name.
+fn mapped_buttons(
+    mapping: Option<&str>,
+    bindings: &std::collections::BTreeMap<N64Button, Button>,
+    pressed: impl Fn(Button) -> bool,
+) -> u16 {
+    let mut bits = 0;
+    for (&n64, &host) in bindings {
+        if pressed(host) {
+            bits |= n64.bit();
+        }
+    }
+    if mapping.is_some_and(|name| {
+        name.split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case("N64"))
+    }) {
+        for (n64, host) in [
+            (N64Button::CUp, Button::North),
+            (N64Button::CDown, Button::East),
+            (N64Button::CLeft, Button::LeftThumb),
+            (N64Button::CRight, Button::RightThumb),
+        ] {
+            if pressed(host)
+                && !bindings.contains_key(&n64)
+                && !bindings.values().any(|b| *b == host)
+            {
+                bits |= n64.bit();
+            }
+        }
+    }
+    bits
+}
 
 /// Normalized 45° diagonal notch coordinate on the N64 octagonal gate:
 /// `68 / 80 = 0.85`, so vertices sit at `(±1, 0)`, `(0, ±1)`, and `(±0.85, ±0.85)`
@@ -494,12 +528,9 @@ impl Gamepads {
         };
 
         let suppress_start = port == 0 && pad.is_pressed(Button::Select);
-        let mut buttons = 0u16;
-        for (&n64, &host) in config.gamepad_map_for_port(port) {
-            if pad.is_pressed(host) {
-                buttons |= n64.bit();
-            }
-        }
+        let mut buttons = mapped_buttons(pad.map_name(), config.gamepad_map_for_port(port), |b| {
+            pad.is_pressed(b)
+        });
         if suppress_start {
             buttons &= !BTN_START;
         }
@@ -639,6 +670,54 @@ pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "physical controller check, read P1 levels with --nocapture"]
+    fn button_check() {
+        let mut pads = Gamepads::new();
+        let config = InputConfig::default();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(180) {
+            pads.poll();
+            let _ = pads.poll_ui_nav(Instant::now(), false);
+            let (bits, x, y) = pads.resolve(&config);
+            let connected = pads.p1_pad().is_some();
+            let mask = pads.connected_port_mask();
+            println!("P1 {connected} {mask} {bits} {x} {y}");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    #[test]
+    fn digital_c_buttons_follow_only_an_n64_mapping() {
+        use crate::input_map::{BTN_A, BTN_B, BTN_Z};
+        let line = "030000007e0500001920000001000000,NSO N64 Controller,a:b1,x:b0,y:b2,b:b7,leftstick:b3,rightstick:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,righttrigger:b10,start:b9,platform:Mac OS X,";
+        let name = line.split(',').nth(1);
+        let mut map = InputConfig::default().gamepad;
+        for (entry, host, bit) in [
+            ("y:b2", Button::North, BTN_CUP),
+            ("b:b7", Button::East, BTN_CDOWN),
+            ("leftstick:b3", Button::LeftThumb, BTN_CLEFT),
+            ("rightstick:b8", Button::RightThumb, BTN_CRIGHT),
+            ("a:b1", Button::South, BTN_A),
+            ("x:b0", Button::West, BTN_B),
+            ("lefttrigger:b6", Button::LeftTrigger2, BTN_Z),
+        ] {
+            assert!(line.split(',').any(|pair| pair == entry));
+            assert_eq!(mapped_buttons(name, &map, |b| b == host), bit);
+            if bit & 15 != 0 {
+                for other in [None, Some("Standard Controller"), Some("XN64")] {
+                    assert_eq!(mapped_buttons(other, &map, |b| b == host), 0);
+                }
+            }
+        }
+        map.insert(N64Button::CLeft, Button::North);
+        assert_eq!(
+            mapped_buttons(name, &map, |b| b == Button::North),
+            BTN_CLEFT
+        );
+        assert_eq!(mapped_buttons(name, &map, |b| b == Button::LeftThumb), 0);
+    }
 
     #[test]
     fn deadzone_zeroes_small_input_and_keeps_full_deflection() {
