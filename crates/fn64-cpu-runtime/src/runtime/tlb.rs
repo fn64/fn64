@@ -123,13 +123,19 @@ impl std::panic::RefUnwindSafe for FetchPages {}
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DataAccessError, DataAccessKind, RecompContext, TranslatedDataAddress};
+    use super::super::{
+        DataAccessError, DataAccessKind, InstructionTranslationDiagnosticErrorV1, RecompContext,
+        TranslatedDataAddress,
+    };
     use super::*;
 
     const GLOBAL: u32 = 1;
     const VALID: u32 = 1 << 1;
     const ERL: u32 = 1 << 2;
+    const SUPERVISOR: u32 = 0b01 << 3;
     const USER: u32 = 0b10 << 3;
+    const UX: u32 = 1 << 5;
+    const SX: u32 = 1 << 6;
     const KX: u32 = 1 << 7;
     const VA: u32 = 0x0040_0040;
 
@@ -233,7 +239,8 @@ mod tests {
         };
         assert_eq!(after(tlbwi), to);
         let tlbwr = |ctx: &mut RecompContext| {
-            ctx.initialize_invalid_tlb_entries();
+            ctx.advance_cop0_random(28);
+            assert_eq!(ctx.cop0_random(), 3);
             stage(ctx, moved);
             ctx.tlbwr_record();
         };
@@ -267,6 +274,27 @@ mod tests {
             ctx.tlb_entries.write(20, entry);
         };
         assert_eq!(after(malformed), None);
+    }
+
+    #[test]
+    fn a_random_write_beside_a_remembered_page_can_make_a_second_match() {
+        let second = |ctx: &mut RecompContext| {
+            ctx.write_cop0(6, 31); // Wired
+            assert_eq!(ctx.cop0_random(), 31);
+            stage(ctx, pair(VA, 0, [0x20_0000, 0x30_0000], VALID));
+            ctx.tlbwr_record();
+            assert!(matches!(
+                ctx.translate_instruction_address_diagnostic_v1(VA),
+                Err(
+                    InstructionTranslationDiagnosticErrorV1::MultipleTlbMatches {
+                        first_index: 3,
+                        second_index: 31,
+                        ..
+                    }
+                )
+            ));
+        };
+        assert_eq!(after(second), None);
     }
 
     #[test]
@@ -306,6 +334,33 @@ mod tests {
     }
 
     #[test]
+    fn every_bit_of_the_asid_counts() {
+        for bit in 0..8 {
+            let other = |ctx: &mut RecompContext| ctx.cop0_entry_hi = 1 << bit;
+            assert_eq!(after(other), None, "ASID bit {bit}");
+        }
+    }
+
+    /// The entry matches only while its address bit 32 is not compared.
+    #[test]
+    fn a_64_bit_mode_scans_again() {
+        let mut ctx = mapped();
+        let mut entry = ctx.tlb_entries[3];
+        entry.entry_hi |= 1 << 32;
+        ctx.tlb_entries.write(3, entry);
+        for status in [SUPERVISOR | SX, USER | UX, KX] {
+            ctx.cop0_status = 0;
+            assert_eq!(fetch(&ctx, VA), Some(0x10_0040));
+            assert!(remembered(&ctx, VA));
+            ctx.cop0_status = status;
+            assert_eq!(fetch(&ctx, VA), None, "Status {status:#x}");
+        }
+        // EXL forces 32-bit kernel mode again.
+        ctx.cop0_status = SUPERVISOR | SX | 1 << 1;
+        assert_eq!(fetch(&ctx, VA), Some(0x10_0040));
+    }
+
+    #[test]
     fn only_32_bit_kernel_fetches_from_kuseg_are_remembered() {
         assert_eq!(after(|ctx| ctx.cop0_status = ERL), Some(VA), "direct");
         assert_eq!(after(|ctx| ctx.cop0_status = USER), Some(0x10_0040));
@@ -322,10 +377,10 @@ mod tests {
         ctx.cop0_status = 0;
         assert_eq!(fetch(ctx, VA), None);
 
-        for status in [ERL, USER, KX] {
+        for status in [ERL, SUPERVISOR, USER, KX] {
             let mut ctx = mapped();
             ctx.cop0_status = status;
-            fetch(&ctx, VA);
+            assert!(fetch(&ctx, VA).is_some());
             assert_eq!(remembered_pages(&ctx), 0, "Status {status:#x}");
         }
         let mut ctx = mapped();

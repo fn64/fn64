@@ -167,12 +167,15 @@ fn remap(clear: bool, alias: bool) -> (u32, u32) {
     let mut ctx = RsContext::new();
     ctx.set_r(29, 0xffff_ffff_8000_4000);
     ctx.initialize_invalid_tlb_entries();
-    ctx.tlb_entries[0] = fn64_cpu_runtime::runtime::TlbEntryRaw {
-        page_mask: 0,
-        entry_hi: 0x2000,
-        entry_lo0: (2 << 6) | 3,
-        entry_lo1: (5 << 6) | 1,
-    };
+    ctx.tlb_entries.write(
+        0,
+        fn64_cpu_runtime::runtime::TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: 0x2000,
+            entry_lo0: (2 << 6) | 3,
+            entry_lo1: (5 << 6) | 1,
+        },
+    );
     assert_eq!(
         dispatch(&live, &mut ctx, &mut mem, 0x2ff8, 1).instructions,
         1
@@ -181,7 +184,9 @@ fn remap(clear: bool, alias: bool) -> (u32, u32) {
         *live.dynamic_units.borrow_mut() = Some(DynamicMappedUnitCatalogV1::new_linked());
     }
     if !alias {
-        ctx.tlb_entries[0].entry_lo1 |= 2;
+        let mut entry = ctx.tlb_entries[0];
+        entry.entry_lo1 |= 2;
+        ctx.tlb_entries.write(0, entry);
     }
     let result = measure(
         &live,
@@ -377,12 +382,15 @@ fn replacing_the_branch_before_a_missing_slot_removes_the_cut() {
         let mut ctx = RsContext::new();
         ctx.set_r(29, 0xffff_ffff_8000_4000);
         ctx.initialize_invalid_tlb_entries();
-        ctx.tlb_entries[0] = fn64_cpu_runtime::runtime::TlbEntryRaw {
-            page_mask: 0,
-            entry_hi: 0x2000,
-            entry_lo0: (2 << 6) | 3,
-            entry_lo1: 1,
-        };
+        ctx.tlb_entries.write(
+            0,
+            fn64_cpu_runtime::runtime::TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: 0x2000,
+                entry_lo0: (2 << 6) | 3,
+                entry_lo1: 1,
+            },
+        );
         assert_eq!(
             dispatch(&live, &mut ctx, &mut mem, 0x2ff8, 1).instructions,
             1

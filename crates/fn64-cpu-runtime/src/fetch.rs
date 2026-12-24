@@ -3297,12 +3297,15 @@ mod dynamic_mapped_tests {
             for (pc, expected) in [(0x2ff8, 1), (0x8000_7ff0, 2)] {
                 let mut ctx = RecompContext::new();
                 ctx.initialize_invalid_tlb_entries();
-                ctx.tlb_entries[0] = TlbEntryRaw {
-                    page_mask: 0,
-                    entry_hi: 0x2000,
-                    entry_lo0: entry_lo(0x2000, true),
-                    entry_lo1: entry_lo(0, false),
-                };
+                ctx.tlb_entries.write(
+                    0,
+                    TlbEntryRaw {
+                        page_mask: 0,
+                        entry_hi: 0x2000,
+                        entry_lo0: entry_lo(0x2000, true),
+                        entry_lo1: entry_lo(0, false),
+                    },
+                );
                 ctx.set_r(29, 0xffff_ffff_8000_1000);
                 if i % 3 == 0 {
                     crate::note_external_rdram_writer();
@@ -3680,6 +3683,69 @@ mod dynamic_mapped_tests {
             run_at(0xA000_2000),
             4 * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES + static_stall
         );
+    }
+
+    /// The guest pays for the first fetch from a page, however often the host
+    /// translated it before.
+    #[test]
+    fn a_remembered_page_costs_the_guest_nothing() {
+        const PC: u32 = 0x0040_2000;
+        let mut storage = vec![0u8; 0x8000];
+        // lw t0, 0(sp); addu t1, t0, t0; mult t0, t1; nop
+        for (k, word) in [0x8FA8_0000, 0x0108_4821, 0x0109_0018, 0]
+            .into_iter()
+            .enumerate()
+        {
+            put_word(&mut storage, 0x2000 + 4 * k as u32, word);
+        }
+        let mut mem = Rdram::new(&mut storage);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        ctx.tlb_entries.write(
+            0,
+            TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: u64::from(PC),
+                entry_lo0: entry_lo(0x2000, true),
+                entry_lo1: entry_lo(0x3000, true),
+            },
+        );
+        ctx.set_r(29, 0xffff_ffff_8000_0100);
+        crate::cpi::reset_icache();
+        crate::take_mmio_stall_cycles();
+        let state = |ctx: &RecompContext| {
+            (
+                ctx.evidence_snapshot_v1(),
+                crate::cpi::icache_tags().to_vec(),
+                crate::mmio_stall_cycles(),
+            )
+        };
+        let before = state(&ctx);
+        for _ in 0..2 {
+            let found = ctx.translate_instruction_address_diagnostic_v1(PC).unwrap();
+            assert_eq!(found.get(), 0x2000);
+        }
+        let found = ctx.translate_instruction_address(u64::from(PC)).unwrap();
+        assert_eq!(found.get(), 0x2000);
+        assert_eq!(before.2, 0);
+        assert!(state(&ctx) == before, "a translation is no guest event");
+
+        let static_stall = 1 + 4;
+        for miss in [crate::cpi::ICACHE_MISS_CYCLES, 0] {
+            let block = catalog
+                .activate_and_run_basic_block_view(
+                    ExecutionKey::new(BankId::new(1), GuestPc::new(PC)),
+                    InstructionBudget::new(128).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    |va| va.get() == PC + 16,
+                    |_| false,
+                )
+                .unwrap();
+            assert_eq!(block.run.instructions, 4);
+            assert_eq!(crate::take_mmio_stall_cycles(), miss + static_stall);
+        }
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]
