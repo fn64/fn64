@@ -90,8 +90,8 @@ silicon self-modifying-code synchronization, so `CACHE` remains **P**.
 The arbitrary-PC lane checks every naturally aligned integer, LL/SC, and COP1
 load/store before executing it. Misaligned loads produce AdEL (ExcCode 4),
 misaligned stores produce AdES (ExcCode 5), and exception entry records the
-low 32-bit effective address in BadVAddr. A delay-slot fault records the branch
-PC in EPC and sets Cause.BD. Byte and left/right merge instructions retain
+effective address in BadVAddr and its page number in Context, XContext and
+EntryHi. A delay-slot fault records the branch PC in EPC and sets Cause.BD. Byte and left/right merge instructions retain
 their architecturally unaligned behavior. The whole-function lane still uses
 the RDRAM accessors' loud alignment assertions because it has no exception
 return ABI.

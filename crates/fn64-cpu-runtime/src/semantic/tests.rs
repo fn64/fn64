@@ -994,20 +994,21 @@
         ];
         for (word, store, double) in transfers {
             let code = if store { 3 } else { 2 };
-            let address_error = Some((code + 2, GENERAL, 0));
+            // An address error writes the page to EntryHi too.
+            let address_error = |addr: u64| Some((code + 2, GENERAL, addr & 0xc000_00ff_ffff_e000));
             let read_only = if store {
                 Some((1, GENERAL, 0x2000))
             } else {
-                address_error
+                address_error(0x2011)
             };
             let direct_unbacked = 0xffff_ffff_8000_0041;
             let cases = [
                 (0x0040_0001, Some((code, 0x8000_0000, 0x0040_0000))),
                 (0x3011, Some((code, GENERAL, 0x2000))),
                 (0x2011, read_only),
-                (0x4011, address_error),
+                (0x4011, address_error(0x4011)),
                 (0x5011, None),
-                (direct_unbacked, address_error.filter(|_| !double)),
+                (direct_unbacked, address_error(direct_unbacked).filter(|_| !double)),
             ];
             for (addr, on_block) in cases {
                 for slot in [false, true] {
@@ -1016,7 +1017,7 @@
                     crate::cpi::set_issue_timing(Some(crate::cpi::TransferPolicy::Carry));
                     let fault = cop1_transfer_fault(word, addr, slot);
                     crate::cpi::set_issue_timing(None);
-                    assert_eq!(fault, address_error, "issue: {word:#010x} at {addr:#x}");
+                    assert_eq!(fault, address_error(addr), "issue: {word:#010x} at {addr:#x}");
                 }
             }
         }

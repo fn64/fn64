@@ -932,7 +932,8 @@ impl TurnDifference {
 }
 
 /// Whether entering `fault` from `ctx` sets what the manual says and nothing else
-/// (U10504EJ7V0UM00, 6.3). The runtime does that for both lanes alike.
+/// (U10504EJ7V0UM00, 6.3), with the registers of `docs/HARDWARE-AMBIGUITY.md`,
+/// entry 34. The runtime does that for both lanes alike.
 fn enters_rightly(ctx: &RecompContext, fault: CpuFault) -> bool {
     let CpuFaultKind::Exception {
         exception,
@@ -967,7 +968,15 @@ fn enters_rightly(ctx: &RecompContext, fault: CpuFault) -> bool {
     }
     let unit = u32::from(coprocessor.unwrap_or(0));
     expected.cop0_cause = expected.cop0_cause & !(3 << 28 | 0x1f << 2) | unit << 28 | code << 2;
-    expected.cop0_badvaddr = bad_vaddr.unwrap_or(expected.cop0_badvaddr);
+    if let Some(bad_vaddr) = bad_vaddr {
+        let field = |register: u64, bits: u64, page: u64| register & !bits | page & bits;
+        expected.cop0_badvaddr = bad_vaddr;
+        expected.cop0_context = field(expected.cop0_context, 0x007f_fff0, bad_vaddr >> 9);
+        let region = bad_vaddr >> 62 << 31;
+        let page = region | bad_vaddr >> 9 & 0x7fff_fff0;
+        expected.cop0_xcontext = field(expected.cop0_xcontext, 0x1_ffff_fff0, page);
+        expected.cop0_entry_hi = field(expected.cop0_entry_hi, 0xc000_00ff_ffff_e000, bad_vaddr);
+    }
     expected.cop0_status |= 1 << 1;
     let base = if expected.cop0_status & 1 << 22 == 0 {
         0x8000_0180

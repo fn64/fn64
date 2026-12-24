@@ -1381,3 +1381,22 @@ that path.
   sweep its due cycle over plain words, a load and its use, a multiply, a cold
   line, a device access and the slots of taken and annulled branches, and
   record EPC, Cause and Count in the handler.
+
+## 34. Context, XContext and EntryHi after an address error
+
+- **Decision** (`CpuFault::enter_exception` in
+  `crates/fn64-cpu-runtime/src/execution/mod.rs`). An AdEL or AdES writes the
+  virtual page number and region of BadVAddr to Context, XContext and EntryHi,
+  as a TLB exception does.
+- **Sources.** The *VR4300 User's Manual* (6.4.7, p. 186) calls the VPN fields
+  of Context and EntryHi undefined after this exception. MIT nemu64-test 3.0.0
+  ([address_error_exception/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/address_error_exception/mod.rs),
+  [tlb64/exceptions.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/tlb64/exceptions.rs))
+  expects the page number in all three. ISC `ares` (`n64/cpu/memory.cpp`,
+  `addressException`, read 2026-12-24) uses one function for both kinds.
+- **Alternatives.** Keep the old values, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. An address error
+  is fatal to most programs.
+- **Not modelled.** The suite finds that a fault in 32-bit User mode drops bits
+  from BadVAddr. fn64 keeps the whole address.
+- **Capture.** Run the suite's address-error tests on a console.

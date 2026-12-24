@@ -539,7 +539,7 @@ use programs::mapped_observation_bank;
     }
 
     #[test]
-    fn extended_address_error_retains_full_badvaddr_without_tlb_state_updates() {
+    fn an_address_error_writes_the_registers_a_tlb_exception_does() {
         const BAD_VADDR: u64 = 0x9000_0001_0000_0040;
         let bank = BankId::new(0x74);
         let mut ctx = RecompContext::new();
@@ -563,9 +563,9 @@ use programs::mapped_observation_bank;
             Some(GuestPc::new(0x8000_0180))
         );
         assert_eq!(ctx.cop0_badvaddr, BAD_VADDR);
-        assert_eq!(ctx.cop0_context, 0xabcd_1234);
-        assert_eq!(ctx.cop0_xcontext, 0x1234_5678_9abc_def0);
-        assert_eq!(ctx.cop0_entry_hi, 0x4000_0042);
+        assert_eq!(ctx.cop0_context, 0xab80_0000);
+        assert_eq!(ctx.cop0_xcontext, 0x1234_5679_0080_0000);
+        assert_eq!(ctx.cop0_entry_hi, 0x8000_0001_0000_0042);
         assert_eq!((ctx.cop0_cause >> 2) & 0x1f, 5);
     }
 

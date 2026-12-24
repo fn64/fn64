@@ -711,19 +711,6 @@ impl CpuException {
         }
     }
 
-    const fn is_tlb_exception(self) -> bool {
-        matches!(
-            self,
-            Self::TlbModified
-                | Self::TlbRefillLoad
-                | Self::TlbRefillStore
-                | Self::XTlbRefillLoad
-                | Self::XTlbRefillStore
-                | Self::TlbInvalidLoad
-                | Self::TlbInvalidStore
-        )
-    }
-
     const fn is_tlb_refill(self) -> bool {
         matches!(
             self,
@@ -791,20 +778,16 @@ impl CpuFault {
             }
         }
         if let Some(bad_vaddr) = bad_vaddr {
+            // User's Manual 5.4 and 6.3: Context gets VA[31:13] as BadVPN2,
+            // XContext gets Region plus VA[39:13], and EntryHi gets Region/VPN2.
+            // Software keeps PTEBase and the ASID. An address error writes them
+            // too: docs/HARDWARE-AMBIGUITY.md, 34.
             ctx.cop0_badvaddr = bad_vaddr;
-            if exception.is_tlb_exception() {
-                // VR4300 User's Manual TLB exception processing: Context gets
-                // VA[31:13] as BadVPN2, XContext gets Region plus VA[39:13],
-                // and EntryHi gets Region/VPN2. Both context registers retain
-                // their software-owned PTEBase and EntryHi retains ASID.
-                ctx.cop0_context =
-                    (ctx.cop0_context & !0x007f_ffff) | ((bad_vaddr >> 9) & 0x007f_fff0);
-                ctx.cop0_xcontext = (ctx.cop0_xcontext & 0xffff_fffe_0000_0000)
-                    | ((bad_vaddr >> 31) & 0x0000_0001_8000_0000)
-                    | ((bad_vaddr >> 9) & 0x0000_0000_7fff_fff0);
-                ctx.cop0_entry_hi =
-                    (bad_vaddr & 0xc000_00ff_ffff_e000) | (ctx.cop0_entry_hi & 0xff);
-            }
+            ctx.cop0_context = (ctx.cop0_context & !0x007f_ffff) | ((bad_vaddr >> 9) & 0x007f_fff0);
+            ctx.cop0_xcontext = (ctx.cop0_xcontext & 0xffff_fffe_0000_0000)
+                | ((bad_vaddr >> 31) & 0x0000_0001_8000_0000)
+                | ((bad_vaddr >> 9) & 0x0000_0000_7fff_fff0);
+            ctx.cop0_entry_hi = (bad_vaddr & 0xc000_00ff_ffff_e000) | (ctx.cop0_entry_hi & 0xff);
         }
         // Zero where no coprocessor is involved: docs/HARDWARE-AMBIGUITY.md, 30.
         let unit = coprocessor.unwrap_or(0);
