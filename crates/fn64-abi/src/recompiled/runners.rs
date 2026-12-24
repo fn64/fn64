@@ -946,6 +946,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                     result.as_ref().map(|view| DynamicTurnEnd {
                         entry: view.entry,
                         run: view.run,
+                        admitted: view.unit_index.is_some(),
                     }),
                     ctx,
                     mem,
@@ -1294,6 +1295,8 @@ fn retire_admitted_counter_loop(
         return;
     };
     dispatched.instructions += spin.retire(iterations, ctx);
+    #[cfg(feature = "turn-check")]
+    turn_tap::note_counter_loop(iterations);
     live.record_admitted_counter_loop(&spin, iterations);
 }
 

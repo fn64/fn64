@@ -341,7 +341,6 @@
           ]
         },
         {
-          "affected_gate": "skip",
           "args": [
             "nextest",
             "run",
@@ -351,6 +350,20 @@
             "turn-check",
             "-E",
             "test(observed_turns)"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
           ]
         },
         {

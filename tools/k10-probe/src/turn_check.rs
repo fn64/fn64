@@ -2,13 +2,14 @@
 //! the runtime counted a turn that no tap saw (#1122).
 //!
 //! Two counters of the runtime are the reference. [`measure_cpu_run`] counts
-//! native turns that retired something or were declined. The dispatch census
-//! counts the turns of both lanes, which covers the native turns that were
-//! refused.
+//! native turns that retired something or were declined, and dynamic turns. The
+//! dispatch census counts the turns of both lanes, which leaves the native turns
+//! that were refused.
 
+use crate::Finished;
 use fn64_abi::recompiled::{
-    dispatch_census_turns, set_dynamic_turn_observer, DynamicTurnEnd, DynamicTurnObserver,
-    DynamicTurnStart,
+    dispatch_census_turns, set_dynamic_turn_observer, take_counter_loop_turns, DynamicTurnEnd,
+    DynamicTurnObserver, DynamicTurnStart,
 };
 use fn64_cpu_runtime::{
     measure_cpu_run, BlockExit, BlockRun, CpuFault, CpuFaultKind, CpuRunCounts,
@@ -26,6 +27,8 @@ struct Seen {
     /// Native turns that retired nothing for another reason.
     native_refused: u64,
     dynamic: u64,
+    /// Turns that the dynamic lane admitted a block for, with or without room.
+    dynamic_admitted: u64,
     /// Dynamic turns whose first instruction could not be fetched. The
     /// dispatcher doesn't count them.
     dynamic_unfetched: u64,
@@ -67,9 +70,10 @@ impl Seen {
     fn dynamic(&mut self, end: Result<DynamicTurnEnd, &DynamicMappedErrorV1>) {
         self.open = None;
         let budget = self.dynamic_budget.take();
+        self.dynamic_admitted += u64::from(end.is_ok_and(|end| end.admitted));
         let count = match end {
             Err(_) => &mut self.dynamic_unfetched,
-            Ok(DynamicTurnEnd { entry, run })
+            Ok(DynamicTurnEnd { entry, run, .. })
                 if budget.is_some_and(|budget| has_no_room(entry, budget, run)) =>
             {
                 &mut self.no_room
@@ -79,8 +83,11 @@ impl Seen {
         *count += 1;
     }
 
-    /// What the taps and the runtime disagree about.
-    fn gaps(&self, runtime: &CpuRunCounts, turns: u64) -> Vec<String> {
+    /// What the taps and the runtime disagree about. `counter_loop` turns were
+    /// retired in batches past the taps. Each kind of turn has its own line: the
+    /// admitted dynamic turns pin the dynamic share of the turns of both lanes, and
+    /// so the refused native turns too.
+    fn gaps(&self, runtime: &CpuRunCounts, counter_loop: u64, turns: u64) -> Vec<String> {
         let native_ran = runtime.verified_aot_entries + runtime.unidentified_runner_entries;
         let both = self.native_ran + self.native_declined + self.native_refused + self.dynamic;
         let mut gaps: Vec<_> = [
@@ -89,6 +96,11 @@ impl Seen {
                 "native turns declined",
                 self.native_declined,
                 runtime.declined_turns,
+            ),
+            (
+                "dynamic turns, batches included",
+                self.dynamic_admitted + counter_loop,
+                runtime.dynamic_mapped_entries,
             ),
             ("turns of both lanes", both, turns),
             ("nested turns", self.nested, 0),
@@ -145,25 +157,36 @@ fn dynamic_leave(
 }
 
 /// Run `probe` with both taps in place. Panics, so that the process fails, if a
-/// turn went past them.
-pub(crate) fn run(probe: impl FnOnce()) {
+/// turn went past them. Nothing that could pass for a result is left then.
+pub(crate) fn run(probe: impl FnOnce() -> Finished) -> Finished {
     let census = || dispatch_census_turns().expect("a turn-check run needs FN64_DISPATCH_CENSUS=1");
     census();
     SEEN.take();
+    take_counter_loop_turns();
     set_dynamic_turn_observer(Some(DynamicTurnObserver {
         enter: dynamic_enter,
         leave: dynamic_leave,
     }));
-    let ((), receipt) = measure_cpu_run(probe);
+    let (finished, receipt) = measure_cpu_run(probe);
     set_dynamic_turn_observer(None);
-    let seen = SEEN.take();
+    let (seen, counter_loop) = (SEEN.take(), take_counter_loop_turns());
     println!(
-        "[turn-check] {seen:?} runtime={:?} census={}",
+        "[turn-check] {seen:?} counter_loop={counter_loop} runtime={:?} census={}",
         receipt.counts(),
         census()
     );
-    let gaps = seen.gaps(receipt.counts(), census());
-    assert!(gaps.is_empty(), "turn-check: this run is void: {gaps:?}");
+    finished.unless(&seen.gaps(receipt.counts(), counter_loop, census()))
+}
+
+impl Finished {
+    /// `self` if there are no `gaps`. Otherwise its outputs stay empty.
+    fn unless(self, gaps: &[String]) -> Self {
+        if !gaps.is_empty() {
+            self.void();
+            panic!("turn-check: this run is void: {gaps:?}");
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +266,7 @@ mod tests {
                 .unwrap()
         });
         let seen = SEEN.take();
-        let gaps = seen.gaps(receipt.counts(), u64::from(run.blocks));
+        let gaps = seen.gaps(receipt.counts(), 0, u64::from(run.blocks));
         (seen, gaps)
     }
 
@@ -273,6 +296,8 @@ mod tests {
             native_declined: 4,
             native_refused: 3,
             dynamic: 2,
+            // One of them had no room.
+            dynamic_admitted: 3,
             // The runtime counts none of these.
             dynamic_unfetched: 7,
             no_room: 6,
@@ -281,22 +306,29 @@ mod tests {
         let runtime = CpuRunCounts {
             verified_aot_entries: 5,
             declined_turns: 4,
+            // The admitted ones, and 100 in batches.
+            dynamic_mapped_entries: 103,
             ..CpuRunCounts::default()
         };
-        assert_eq!(whole.gaps(&runtime, 14), Vec::<String>::new());
-        let missed: [fn(&mut Seen); 5] = [
+        assert_eq!(whole.gaps(&runtime, 100, 14), Vec::<String>::new());
+        assert_eq!(whole.gaps(&runtime, 99, 14).len(), 1);
+        let missed: [fn(&mut Seen); 8] = [
             |seen| seen.native_ran -= 1,
             |seen| seen.native_declined -= 1,
             |seen| seen.native_refused -= 1,
-            |seen| seen.dynamic -= 1,
+            |seen| (seen.dynamic, seen.dynamic_admitted) = (1, 2),
+            // Errors that cancel out in the sum of both lanes.
+            |seen| (seen.native_refused, seen.dynamic, seen.dynamic_admitted) = (4, 1, 2),
+            |seen| (seen.native_refused, seen.dynamic, seen.dynamic_admitted) = (2, 3, 4),
+            |seen| (seen.dynamic, seen.no_room) = (1, 7),
             |seen| seen.nested += 1,
         ];
         for change in missed {
             let mut seen = whole.clone();
             change(&mut seen);
-            assert!(!seen.gaps(&runtime, 14).is_empty(), "{seen:?}");
+            assert!(!seen.gaps(&runtime, 100, 14).is_empty(), "{seen:?}");
         }
-        let empty = Seen::default().gaps(&CpuRunCounts::default(), 0);
+        let empty = Seen::default().gaps(&CpuRunCounts::default(), 0, 0);
         assert_eq!(empty, ["the run took no turn"]);
     }
 
@@ -317,6 +349,38 @@ mod tests {
         assert_eq!((seen.native_declined, seen.native_refused), (1, 1));
         seen.native(FIRST, budget(2), decline(SECOND));
         assert_eq!((seen.native_declined, seen.native_refused), (1, 2));
+    }
+
+    /// A sweep reads these files, and must not take a void run for a result.
+    #[test]
+    fn a_void_run_leaves_its_record_and_trace_empty() {
+        let written = |gaps: &[String]| {
+            let [mut trace, record] = ["trace", "record"].map(|name| {
+                let name = format!("fn64-turn-check-{name}-{}", std::process::id());
+                let path = std::env::temp_dir().join(name);
+                let mut options = std::fs::OpenOptions::new();
+                let options = options.write(true).create(true).truncate(true);
+                let file = options.open(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                file
+            });
+            std::io::Write::write_all(&mut trace, b"pump=1").unwrap();
+            let files = [&trace, &record].map(|file| file.try_clone().unwrap());
+            let mut out = record;
+            let finished = Finished {
+                trace: Some(trace),
+                write: Box::new(move || {
+                    std::io::Write::write_all(&mut out, b"{\"outcome\":\"completed\"}").unwrap()
+                }),
+            };
+            let run = std::panic::AssertUnwindSafe(|| finished.unless(gaps).write());
+            let ended = std::panic::catch_unwind(run).is_ok();
+            (ended, files.map(|file| file.metadata().unwrap().len() > 0))
+        };
+        assert_eq!(written(&[]), (true, [true, true]));
+        // This is also how a run ends that was skipped before its first turn.
+        let gaps = Seen::default().gaps(&CpuRunCounts::default(), 0, 0);
+        assert_eq!(written(&gaps), (false, [false, false]));
     }
 
     /// No other package may turn the taps on.

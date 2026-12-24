@@ -342,12 +342,37 @@ pub fn run_generated(probe: GeneratedProbe) {
 
 fn run_tapped(generated: Option<GeneratedProbe>) {
     #[cfg(feature = "turn-check")]
-    turn_check::run(|| run_probe(generated));
+    let finished = turn_check::run(|| run_probe(generated));
     #[cfg(not(feature = "turn-check"))]
-    run_probe(generated);
+    let finished = run_probe(generated);
+    finished.write();
 }
 
-fn run_probe(generated: Option<GeneratedProbe>) {
+/// A run whose guest work is done. Its record and its `done` line are still to be
+/// written, because a check can void the run first.
+struct Finished {
+    #[cfg(feature = "turn-check")]
+    trace: Option<std::fs::File>,
+    write: Box<dyn FnOnce()>,
+}
+
+impl Finished {
+    fn write(self) {
+        (self.write)();
+    }
+
+    /// The record is empty from the start of the run. The trace is not.
+    #[cfg(feature = "turn-check")]
+    fn void(self) {
+        if let Some(trace) = self.trace {
+            trace
+                .set_len(0)
+                .expect("empty the --field-trace of a void run");
+        }
+    }
+}
+
+fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     install_counter_panic_hook();
     let mut rom_path: Option<PathBuf> = None;
     let mut target_fields: u64 = 600;
@@ -565,28 +590,34 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     );
     if only_guest_kernel && booted.host_kernel {
         println!("[fn64-k10-probe] --only-guest-kernel: HostKernel boot, not run");
-        if let Some(file) = record_file.as_mut() {
-            write_record(
-                file,
-                &serde_json::json!({
-                        "schema": RECORD_SCHEMA,
-                "timing_stamp": timing_stamp,
-                "paired_policy": paired_policy,
-                "input_provenance": input_provenance,
-                        "path": execution_path,
-                        "profile": profile,
-                        "fn64_sha": FN64_SHA,
-                        "dirty": FN64_DIRTY,
-                        "rom_sha256": rom_sha256_hex,
-                        "file_sha256": file_sha256_hex,
-                        "requested": requested,
-                        "outcome": RunOutcome::SkippedHostKernel.as_str(),
-                    }),
-            );
-        }
-        let _ = fn64_abi::prepare_process_exit();
-        write_diag_census();
-        return;
+        let write = move || {
+            if let Some(file) = record_file.as_mut() {
+                write_record(
+                    file,
+                    &serde_json::json!({
+                            "schema": RECORD_SCHEMA,
+                    "timing_stamp": timing_stamp,
+                    "paired_policy": paired_policy,
+                    "input_provenance": input_provenance,
+                            "path": execution_path,
+                            "profile": profile,
+                            "fn64_sha": FN64_SHA,
+                            "dirty": FN64_DIRTY,
+                            "rom_sha256": rom_sha256_hex,
+                            "file_sha256": file_sha256_hex,
+                            "requested": requested,
+                            "outcome": RunOutcome::SkippedHostKernel.as_str(),
+                        }),
+                );
+            }
+            let _ = fn64_abi::prepare_process_exit();
+            write_diag_census();
+        };
+        return Finished {
+            #[cfg(feature = "turn-check")]
+            trace: field_trace,
+            write: Box::new(write),
+        };
     }
 
     let mut replay = script.map(FieldScript::install);
@@ -944,11 +975,12 @@ fn run_probe(generated: Option<GeneratedProbe>) {
     } else {
         RunOutcome::Completed
     };
-    let first_gfx = first_gfx_field.map_or(-1, |f| f as i64);
-    let first_nonuniform = first_nonuniform_field.map_or(-1, |f| f as i64);
-    if diag_census_path.is_some() {
-        let starts = fn64_abi::rsp_task_starts();
-        println!(
+    let write = move || {
+        let first_gfx = first_gfx_field.map_or(-1, |f| f as i64);
+        let first_nonuniform = first_nonuniform_field.map_or(-1, |f| f as i64);
+        if diag_census_path.is_some() {
+            let starts = fn64_abi::rsp_task_starts();
+            println!(
             "[fn64-k10-probe] census.rsp_starts: shim_gfx={} shim_audio={} shim_other={} raw_gfx={} raw_audio={} raw_other={}",
             starts.shim.gfx,
             starts.shim.audio,
@@ -957,8 +989,8 @@ fn run_probe(generated: Option<GeneratedProbe>) {
             starts.raw_kick.audio,
             starts.raw_kick.other,
         );
-    }
-    println!(
+        }
+        println!(
         "[fn64-k10-probe] done: cart={cart_id} vi_fields={vi_fields_pumped} vi_irqs={} blank={last_blank} unique_presents={presented_frames} gfx_tasks={gfx} audio_tasks={aud} dyn_units={} dyn_activations={} first_gfx_field={first_gfx} first_nonuniform_field={first_nonuniform} elapsed={elapsed:.2}s fn64_sha={FN64_SHA} dirty={FN64_DIRTY} unsupported_presents={unsupported_presents} outcome={} kernel_authority={kernel_authority} pump_thread_cpu_ms_per_field={}",
         dts.vi_interrupts,
         dyn_units.map_or_else(|| "none".to_owned(), |units| units.to_string()),
@@ -966,75 +998,82 @@ fn run_probe(generated: Option<GeneratedProbe>) {
         outcome.as_str(),
         pump_thread_cpu_ms_per_field.map_or_else(|| "none".to_owned(), |ms| format!("{ms:.3}")),
     );
-    let generated_instructions =
-        charged.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed));
-    let canonical_instructions = fn64_abi::recompiled::canonical_block_charged_instructions_v1()
-        .expect("installed canonical block program");
-    let fps = if pump_elapsed > 0.0 {
-        observed_vi as f64 / pump_elapsed
-    } else {
-        0.0
-    };
-    let last_present_hash = (presented_frames > 0).then(|| format!("{last_hash:016x}"));
-    println!(
+        let generated_instructions =
+            charged.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed));
+        let canonical_instructions =
+            fn64_abi::recompiled::canonical_block_charged_instructions_v1()
+                .expect("installed canonical block program");
+        let fps = if pump_elapsed > 0.0 {
+            observed_vi as f64 / pump_elapsed
+        } else {
+            0.0
+        };
+        let last_present_hash = (presented_frames > 0).then(|| format!("{last_hash:016x}"));
+        println!(
         "[fn64-k10-probe] path={execution_path} profile={} generated_instructions={generated_instructions} fields_per_second={fps:.3} last_present_hash={}",
         profile.unwrap_or("dynamic"),
         last_present_hash.as_deref().unwrap_or("none"),
     );
-    if let Some(file) = record_file.as_mut() {
-        let mut record = serde_json::json!({
-            "schema": RECORD_SCHEMA,
-            "timing_stamp": timing_stamp,
-            "paired_policy": paired_policy,
-            "input_provenance": input_provenance,
-            "path": execution_path,
-            "profile": profile,
-            "generated_instructions": generated_instructions,
-            "canonical_instructions": canonical_instructions,
-            "observed_vi": observed_vi,
-            "pump_elapsed_secs": pump_elapsed,
-            "pump_thread_cpu_secs": pump_thread_cpu_secs,
-            "pump_thread_cpu_ms_per_field": pump_thread_cpu_ms_per_field,
-            "kernel_authority": kernel_authority,
-            "fields_per_second": fps,
-            "last_present_hash": last_present_hash,
-            "frame_hashes": frame_hashes,
-            "fn64_sha": FN64_SHA,
-            "dirty": FN64_DIRTY,
-            "rom_sha256": rom_sha256_hex,
-            "file_sha256": file_sha256_hex,
-            "requested": requested,
-            "outcome": outcome.as_str(),
-            "unsupported_presents": unsupported_presents,
-            "vi_fields": vi_fields_pumped,
-            "vi_irqs": dts.vi_interrupts,
-            "pumps": pumps,
-            "unique_presents": presented_frames,
-            "blank": last_blank,
-            "gfx_tasks": gfx,
-            "audio_tasks": aud,
-            "dyn_units": dyn_units,
-            "dyn_activations": dyn_activations,
-            "first_gfx_field": first_gfx,
-            "first_nonuniform_field": first_nonuniform,
-            "timed_out": matches!(outcome, RunOutcome::TimedOut),
-            "elapsed_secs": elapsed,
-        });
-        if let Some(replay) = &replay {
-            record["field_cpu_ns"] = serde_json::json!(replay.cpu_ns());
-            record["field_replay_sha256"] = serde_json::json!(replay.input_sha256());
+        if let Some(file) = record_file.as_mut() {
+            let mut record = serde_json::json!({
+                "schema": RECORD_SCHEMA,
+                "timing_stamp": timing_stamp,
+                "paired_policy": paired_policy,
+                "input_provenance": input_provenance,
+                "path": execution_path,
+                "profile": profile,
+                "generated_instructions": generated_instructions,
+                "canonical_instructions": canonical_instructions,
+                "observed_vi": observed_vi,
+                "pump_elapsed_secs": pump_elapsed,
+                "pump_thread_cpu_secs": pump_thread_cpu_secs,
+                "pump_thread_cpu_ms_per_field": pump_thread_cpu_ms_per_field,
+                "kernel_authority": kernel_authority,
+                "fields_per_second": fps,
+                "last_present_hash": last_present_hash,
+                "frame_hashes": frame_hashes,
+                "fn64_sha": FN64_SHA,
+                "dirty": FN64_DIRTY,
+                "rom_sha256": rom_sha256_hex,
+                "file_sha256": file_sha256_hex,
+                "requested": requested,
+                "outcome": outcome.as_str(),
+                "unsupported_presents": unsupported_presents,
+                "vi_fields": vi_fields_pumped,
+                "vi_irqs": dts.vi_interrupts,
+                "pumps": pumps,
+                "unique_presents": presented_frames,
+                "blank": last_blank,
+                "gfx_tasks": gfx,
+                "audio_tasks": aud,
+                "dyn_units": dyn_units,
+                "dyn_activations": dyn_activations,
+                "first_gfx_field": first_gfx,
+                "first_nonuniform_field": first_nonuniform,
+                "timed_out": matches!(outcome, RunOutcome::TimedOut),
+                "elapsed_secs": elapsed,
+            });
+            if let Some(replay) = &replay {
+                record["field_cpu_ns"] = serde_json::json!(replay.cpu_ns());
+                record["field_replay_sha256"] = serde_json::json!(replay.input_sha256());
+            }
+            if let Some(counts) = readmissions {
+                record["dynamic_readmissions"] = serde_json::json!(counts);
+            }
+            write_record(file, &record);
         }
-        if let Some(counts) = readmissions {
-            record["dynamic_readmissions"] = serde_json::json!(counts);
-        }
-        write_record(file, &record);
+        drop(replay);
+        // After the render worker is joined, so its last hits are in the census.
+        let _ = fn64_abi::prepare_process_exit();
+        write_diag_census();
+        assert!(
+            charged.is_none() || generated_instructions > 0,
+            "AOT probe charged zero generated instructions"
+        );
+    };
+    Finished {
+        #[cfg(feature = "turn-check")]
+        trace: field_trace,
+        write: Box::new(write),
     }
-    drop(replay);
-    // After the render worker is joined, so its last hits are in the census.
-    let _ = fn64_abi::prepare_process_exit();
-    write_diag_census();
-    assert!(
-        charged.is_none() || generated_instructions > 0,
-        "AOT probe charged zero generated instructions"
-    );
 }

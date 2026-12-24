@@ -306,6 +306,30 @@ fn a_counter_batch_stops_at_the_slice_budget() {
     );
 }
 
+/// No observer sees the turns of a batch, and the CPU run receipt counts them
+/// (#1122).
+#[cfg(feature = "turn-check")]
+#[test]
+fn observed_turns_and_batches_make_up_the_receipt() {
+    thread_local! {
+        static ADMITTED: Cell<u64> = const { Cell::new(0) };
+    }
+    let guest = Guest::boot(&pair(LOOP_PC, ADDIU_T0), LOOP_PC, 0, 4096);
+    take_counter_loop_turns();
+    set_dynamic_turn_observer(Some(DynamicTurnObserver {
+        enter: |_, _, _| {},
+        leave: |end, _, _| {
+            let admitted = end.expect("every fetch of the loop succeeds").admitted;
+            ADMITTED.set(ADMITTED.get() + u64::from(admitted));
+        },
+    }));
+    let (_, receipt) = fn64_cpu_runtime::measure_cpu_run(|| guest.trace_until(20_001));
+    set_dynamic_turn_observer(None);
+    let (admitted, batches) = (ADMITTED.get(), take_counter_loop_turns());
+    assert!(admitted > 0 && batches > 9_000, "{admitted} and {batches}");
+    assert_eq!(admitted + batches, receipt.counts().dynamic_mapped_entries);
+}
+
 #[test]
 fn an_uncached_counter_charges_every_fetch() {
     let iteration = u64::from(2 + 2 * UNCACHED_FETCH_EXTRA_CYCLES);

@@ -2227,7 +2227,8 @@ pub use spin_telemetry::{
 };
 #[cfg(feature = "turn-check")]
 pub use turn_tap::{
-    set_dynamic_turn_observer, DynamicTurnEnd, DynamicTurnObserver, DynamicTurnStart,
+    set_dynamic_turn_observer, take_counter_loop_turns, DynamicTurnEnd, DynamicTurnObserver,
+    DynamicTurnStart,
 };
 use validation::*;
 

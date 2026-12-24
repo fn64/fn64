@@ -27,10 +27,24 @@ pub struct DynamicTurnEnd {
     /// The attempted entry in the bank that ran.
     pub entry: ExecutionKey,
     pub run: BlockRun,
+    /// Whether the catalog admitted the block. The CPU run receipt counts only
+    /// such turns.
+    pub admitted: bool,
 }
 
 thread_local! {
     static OBSERVER: Cell<Option<DynamicTurnObserver>> = const { Cell::new(None) };
+    static COUNTER_LOOP_TURNS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The turns that the dispatcher retired in batches since the last call, without
+/// an observer. The CPU run receipt counts them as dynamic turns.
+pub fn take_counter_loop_turns() -> u64 {
+    COUNTER_LOOP_TURNS.take()
+}
+
+pub(super) fn note_counter_loop(iterations: std::num::NonZeroU32) {
+    COUNTER_LOOP_TURNS.set(COUNTER_LOOP_TURNS.get() + u64::from(iterations.get()));
 }
 
 pub fn set_dynamic_turn_observer(observer: Option<DynamicTurnObserver>) {

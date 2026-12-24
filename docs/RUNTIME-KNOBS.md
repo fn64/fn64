@@ -56,7 +56,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_DEBUG_SEND_WORDS` | `crates/fn64-abi/src/mesgqueue.rs` | 7 | runtime | diagnostic | Debug tracing of MMIO word sends. |
 | fn64-abi | `FN64_DEVICE_ADVANCE_CENSUS` | `crates/fn64-abi/src/pi/timing.rs` | 2 | runtime | diagnostic | Census of PI/device-timing advance events. |
 | fn64-abi | `FN64_DISABLE_RESIDENT_BOUNDARY` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 1 | runtime | diagnostic | Kill switch restoring pre-residency write-boundary behavior; the A/B control the residency speedup is measured against. |
-| fn64-abi | `FN64_DISPATCH_CENSUS` | `crates/fn64-abi/src/recompiled/runners.rs` | 3 | runtime | diagnostic | Census of ABI dispatch events. |
+| fn64-abi | `FN64_DISPATCH_CENSUS` | `crates/fn64-abi/src/recompiled/runners.rs` | 4 | runtime | diagnostic | Census of ABI dispatch events. |
 | fn64-abi | `FN64_DPC_COPY_CENSUS` | `crates/fn64-abi/src/counter_tree.rs` | 20 | unknown | diagnostic | Census of DPC copy-back operations. |
 | fn64-abi | `FN64_DPC_COPY_CENSUS_GATE_TEST` | `crates/fn64-abi/src/dpc_copy_census.rs` | 1 | unknown | test-only | Name used only by dpc_copy_census.rs's own unit test to exercise the shared env_flag gate semantics in isolation; never read outside that test. |
 | fn64-abi | `FN64_DUMP_AUDIO_PCM` | `crates/fn64-abi/src/task_dispatch/setup.rs` | 2 | runtime | diagnostic | One-shot PCM dump path for a captured audio buffer. |
