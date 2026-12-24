@@ -55,7 +55,8 @@ Rule, generator and ratchet: `docs/CLEAN-ROOM.md#no-retail-titles-in-git`.
 
 `scripts/hardware-suite.py` runs the pinned hardware test ROM (n64-systemtest, MIT) on fn64 and compares
 every test with `.github/ci/hardware-suite-baseline.json`. The gate runs it when `fn64-boot-harness`,
-`fn64-session` or a crate they depend on changed; `--fast` leaves it out. It fails when a test newly fails,
+`fn64-session` or a crate they depend on changed, and in a full gate, which any change to the script or to
+`tools/k10-probe` asks for. `--fast` leaves it out. It fails when a test newly fails,
 when a test no longer runs, and when fn64 stops earlier than before. Newly passing tests are printed and
 do not fail: record them with `scripts/hardware-suite.py --write-baseline` in the same commit as the fix,
 or a later regression of them goes unnoticed. `--write-baseline` refuses a regression unless

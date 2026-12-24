@@ -171,6 +171,7 @@ def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] |
     crates = set(pl["crates"])
     if not tokens or tokens[0] != "cargo":
         named = {name for flag, name in zip(tokens, tokens[1:]) if flag == "--package"}
+        named |= {token.split("=", 1)[1] for token in tokens if token.startswith("--package=")}
         return None if family == "full" or (named and not named & crates) else tokens
     if "--workspace" in tokens:
         excluded: set[str] = set(pl.get("test_skip", [])) if tokens[1:2] in (["nextest"], ["test"]) else set()
@@ -215,7 +216,7 @@ def self_test() -> int:
     assert plan_for("tools/corpus-reel/x.py", "docs/DESIGN.md", "keel/tasks/1.md", "README.md", "scripts/lint-docs.py")["crates"] == []
     for trigger in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".github/workflows/ci.yml", ".cargo/config.toml",
                     "scripts/local-gate.sh", "scripts/land.sh", "scripts/pipeline-slot.sh", "docs/rt64/x.json",
-                    "docs/compat.toml", "examples/oot-boot/a.rs", "mystery/file", "crates/unknown/src/a.rs"):
+                    "docs/compat.toml", "scripts/hardware-suite.py", "tools/k10-probe/src/lib.rs", "examples/oot-boot/a.rs", "mystery/file", "crates/unknown/src/a.rs"):
         assert plan_for("crates/d/a", trigger)["mode"] == "full", trigger
     assert plan_for("scripts/runs-b.zsh")["crates"] == ["b", "c"], "a script a crate names must affect it and its dependents"
     assert plan_for("scripts/runs-b.md")["crates"] == [], "markdown is never a test input"
@@ -249,6 +250,8 @@ def self_test() -> int:
     assert rewrite("python3 scripts/land-train.py --self-test", full, "full") == "python3 scripts/land-train.py --self-test"
     assert rewrite("python3 scripts/suite.py --package a", pl, "test") == "python3 scripts/suite.py --package a"
     assert rewrite("python3 scripts/suite.py --package c", pl, "test") is None
+    assert rewrite("python3 scripts/suite.py --package=c", pl, "test") is None
+    assert rewrite("python3 scripts/suite.py --package=a", pl, "test") == "python3 scripts/suite.py --package=a"
     assert rewrite("python3 scripts/suite.py --package c", full, "test") == "python3 scripts/suite.py --package c"
     assert rewrite("cargo deny check", pl) == "cargo deny check"
     assert rewrite("scripts/check-tool-workspaces.sh", pl, "clippy") == "scripts/check-tool-workspaces.sh"

@@ -20,6 +20,8 @@
     "scripts/ci-*",
     "scripts/gate-*",
     "scripts/check-tool-workspaces.sh",
+    "scripts/hardware-suite.py",
+    "tools/k10-probe/**",
     "docs/rt64/**",
     "docs/compat.toml",
     "examples/**",
