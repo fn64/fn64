@@ -1077,3 +1077,142 @@ mod unix {
         }
     }
 }
+
+const STEP: &str = "FN64_TEST_NEW_PROFILE_STEP";
+const ROOT: &str = "FN64_TEST_NEW_PROFILE_ROOT";
+const NOTE: fn64_runtime::PfsKey = fn64_runtime::PfsKey {
+    company_code: 0x1234,
+    game_code: 0x5a5a_5a5a,
+    game_name: [7; 16],
+    ext_name: [0; 4],
+};
+const PICKED_IN_THE_APP: bool = true;
+const STARTED_BY_HAND: bool = false;
+
+/// One process of `a_new_profile_keeps_a_note_for_the_next_session`, through
+/// the functions the app and a game start with.
+fn new_profile_step(step: &str, root: &Path) {
+    let note_bytes: Vec<u8> = (0..512u32).map(|at| (at * 7 + 3) as u8).collect();
+    let knobs = |players_game| crate::cli::Knobs {
+        profile_dir: Some(root.into()),
+        players_game,
+        ..Default::default()
+    };
+    let start = |players_game| {
+        let knobs = knobs(players_game);
+        let paths = knobs.profile_paths();
+        let saves = paths.saves_dir_at_game_start(&knobs, false);
+        at_game_start(true, false, saves, SHA, false).unwrap()
+    };
+    let save = |players_game| {
+        let StartingPak { file, pak, warning } = start(players_game);
+        assert_eq!(warning, None);
+        let (file, mut pak) = (file.unwrap(), pak.unwrap());
+        assert!(pak.find(NOTE).is_err());
+        let note = pak.allocate(NOTE, note_bytes.len()).unwrap();
+        pak.write(note, 0, &note_bytes).unwrap();
+        fn64_abi::attach_controller_pak(0, pak);
+        file.flush_port_one().unwrap();
+    };
+    let load = |players_game| {
+        let StartingPak { file, pak, warning } = start(players_game);
+        assert!(file.is_some() && warning.is_none());
+        let pak = pak.unwrap();
+        let note = pak.find(NOTE).unwrap();
+        let mut read = vec![0; pak.state(note).unwrap().file_size as usize];
+        pak.read(note, 0, &mut read).unwrap();
+        assert_eq!(read, note_bytes);
+    };
+    match step {
+        "picked, without the folder" => {
+            let StartingPak { file, pak, warning } = start(PICKED_IN_THE_APP);
+            assert!(file.is_none() && pak.is_none());
+            assert_eq!(
+                warning,
+                Some("Playing without a Controller Pak: fn64 can't find your saves folder.")
+            );
+            let saves = root.join("saves");
+            assert!(at_game_start(true, false, &saves, SHA, true).is_err());
+            let by_hand = knobs(STARTED_BY_HAND);
+            by_hand
+                .profile_paths()
+                .saves_dir_at_game_start(&by_hand, true);
+        }
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        "home window" => {
+            let paths = crate::rom_drop::open_profile(&knobs(STARTED_BY_HAND));
+            assert_eq!(paths.saves_dir(), root.join("saves"));
+        }
+        "picked, save" => save(PICKED_IN_THE_APP),
+        "picked, load" => load(PICKED_IN_THE_APP),
+        "by hand, save" => save(STARTED_BY_HAND),
+        "by hand, load" => load(STARTED_BY_HAND),
+        other => panic!("unknown step {other}"),
+    }
+}
+
+#[test]
+fn a_new_profile_keeps_a_note_for_the_next_session() {
+    if let (Ok(step), Some(root)) = (std::env::var(STEP), std::env::var_os(ROOT)) {
+        new_profile_step(&step, Path::new(&root));
+        println!("finished step: {step}");
+        return;
+    }
+    let _forks = crate::hold_test_forks();
+    let outside = tempfile::tempdir().unwrap();
+    let session = |step: &str, root: &Path| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_pak::tests::a_new_profile_keeps_a_note_for_the_next_session",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STEP, step)
+            .env(ROOT, root)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains(&format!("finished step: {step}")),
+            "{step}: {said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let saves_then_loads = |start: &str, root: &Path| {
+        session(&format!("{start}, save"), root);
+        let pak = root.join("saves").join(format!("{SHA}.p1.mpk"));
+        let saved = fs::read(&pak).unwrap();
+        session(&format!("{start}, load"), root);
+        assert_eq!(fs::read(&pak).unwrap(), saved, "loading changed the pak");
+    };
+
+    let app = outside.path().join("never made").join("app");
+    session("picked, without the folder", &app);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    {
+        session("home window", &app);
+        saves_then_loads("picked", &app);
+    }
+    saves_then_loads("by hand", &outside.path().join("nor this").join("by hand"));
+}
+
+#[test]
+fn a_capture_gets_a_blank_pak_and_a_pak_turned_off_is_none() {
+    let rig = Rig::new();
+    fs::write(rig.pak(), image(9)).unwrap();
+    let start =
+        |enabled, capture| at_game_start(enabled, capture, rig.0.path(), SHA, false).unwrap();
+    let capture = start(true, true);
+    assert!(capture.file.is_none() && capture.warning.is_none());
+    assert_eq!(
+        capture.pak.unwrap().raw_image(),
+        fn64_runtime::ControllerPak::new().raw_image()
+    );
+    for capture in [false, true] {
+        let off = start(false, capture);
+        assert!(off.file.is_none() && off.pak.is_none() && off.warning.is_none());
+    }
+    assert_eq!(fs::read(rig.pak()).unwrap(), image(9));
+}

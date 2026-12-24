@@ -745,16 +745,22 @@ fn save_player_name(paths: &ProfilePaths, name: Option<&MemberName>) -> std::io:
     std::fs::write(file, name.map_or("", MemberName::as_str))
 }
 
+/// The player's profile, set up before a game can be picked from it.
+pub(crate) fn open_profile(knobs: &Knobs) -> ProfilePaths {
+    let paths = knobs.profile_paths();
+    if let Err(error) = paths.create_saves_dir() {
+        eprintln!("[fn64-shell] cannot make the saves folder: {error}");
+    }
+    paths
+}
+
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 pub fn run(knobs: &Knobs) -> ! {
-    let paths = knobs.profile_paths();
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
     let proxy = event_loop.create_proxy();
-    if let Err(error) = paths.create_saves_dir() {
-        eprintln!("[fn64-shell] cannot make the saves folder: {error}");
-    }
+    let paths = open_profile(knobs);
     let player_name = load_player_name(&paths);
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));

@@ -1994,17 +1994,8 @@ mod game {
                 );
             }
 
-            // A game the app starts has its profile already, see
-            // `create_saves_dir`. One started by hand may be the first.
-            let saves_dir = profile_paths.saves_dir();
-            if !capture && offline_bundle_for_input.is_none() && !knobs.players_game {
-                if let Err(error) = profile_paths.create_saves_dir() {
-                    eprintln!(
-                        "[fn64-shell] cannot make the saves folder {}: {error}",
-                        saves_dir.display()
-                    );
-                }
-            }
+            let saves_dir = profile_paths
+                .saves_dir_at_game_start(knobs, capture || offline_bundle_for_input.is_some());
 
             // Taken before the Controller Pak: on Windows it waits for the process
             // this one replaces, which holds both.
@@ -2022,32 +2013,22 @@ mod game {
                     .map_err(|error| crate::save_states::locked_out(&error))
             };
 
-            let mut no_controller_pak = None;
-            let (controller_pak_file, controller_pak) = match (enable_controller_pak, capture) {
-                (true, false) => {
-                    let opened = crate::controller_pak::open_for_session(
-                        saves_dir,
-                        identity.id(),
-                        knobs.netplay.is_some(),
-                    );
-                    match opened {
-                        Ok(crate::controller_pak::PortOnePak::Mounted(file, pak)) => {
-                            (Some(std::rc::Rc::new(file)), Some(pak))
-                        }
-                        Ok(crate::controller_pak::PortOnePak::PlayWithout { warning, detail }) => {
-                            eprintln!("[fn64-shell] {warning} The file was left as it is. {detail}");
-                            no_controller_pak = Some(warning);
-                            (None, None)
-                        }
-                        Err(reason) => {
-                            eprintln!("[fn64-netplay] setup failed: {reason}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                (true, true) => (None, Some(fn64_runtime::ControllerPak::new())),
-                (false, _) => (None, None),
-            };
+            let crate::controller_pak::StartingPak {
+                file: controller_pak_file,
+                pak: controller_pak,
+                warning: no_controller_pak,
+            } = crate::controller_pak::at_game_start(
+                enable_controller_pak,
+                capture,
+                saves_dir,
+                identity.id(),
+                knobs.netplay.is_some(),
+            )
+            .unwrap_or_else(|reason| {
+                eprintln!("[fn64-netplay] setup failed: {reason}");
+                std::process::exit(1);
+            });
+            let controller_pak_file = controller_pak_file.map(std::rc::Rc::new);
 
             let offline_replay = offline_bundle_for_input
                 .map(|bundle| {

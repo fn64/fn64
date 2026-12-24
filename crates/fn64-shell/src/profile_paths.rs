@@ -86,6 +86,25 @@ impl ProfilePaths {
         std::fs::create_dir_all(&self.saves_dir)
     }
 
+    /// The saves folder for a game that starts now. A game the app starts has
+    /// its profile already, see [`Self::create_saves_dir`]. One started by hand
+    /// may be the first. `keeps_nothing`: a capture or a flight replay.
+    pub fn saves_dir_at_game_start(
+        &self,
+        knobs: &crate::cli::Knobs,
+        keeps_nothing: bool,
+    ) -> &Path {
+        if !keeps_nothing && !knobs.players_game {
+            if let Err(error) = self.create_saves_dir() {
+                eprintln!(
+                    "[fn64-shell] cannot make the saves folder {}: {error}",
+                    self.saves_dir.display()
+                );
+            }
+        }
+        &self.saves_dir
+    }
+
     pub fn roms_dir(&self) -> &Path {
         &self.roms_dir
     }

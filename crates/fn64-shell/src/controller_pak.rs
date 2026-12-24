@@ -158,6 +158,47 @@ pub fn open_for_session(
     })
 }
 
+/// What a starting game finds in port 1. `file` is where the pak is kept.
+#[derive(Default)]
+pub struct StartingPak {
+    pub file: Option<ControllerPakFile>,
+    pub pak: Option<fn64_runtime::ControllerPak>,
+    pub warning: Option<&'static str>,
+}
+
+/// A capture plays with a blank pak and leaves the player's alone.
+pub fn at_game_start(
+    enabled: bool,
+    capture: bool,
+    saves_dir: &Path,
+    rom_sha256: &str,
+    is_match: bool,
+) -> Result<StartingPak, String> {
+    if !enabled {
+        return Ok(StartingPak::default());
+    }
+    if capture {
+        return Ok(StartingPak {
+            pak: Some(fn64_runtime::ControllerPak::new()),
+            ..StartingPak::default()
+        });
+    }
+    Ok(match open_for_session(saves_dir, rom_sha256, is_match)? {
+        PortOnePak::Mounted(file, pak) => StartingPak {
+            file: Some(file),
+            pak: Some(pak),
+            warning: None,
+        },
+        PortOnePak::PlayWithout { warning, detail } => {
+            eprintln!("[fn64-shell] {warning} The file was left as it is. {detail}");
+            StartingPak {
+                warning: Some(warning),
+                ..StartingPak::default()
+            }
+        }
+    })
+}
+
 /// Which copies the next replacement of the pak file still owes.
 struct Owed {
     session_start: bool,
