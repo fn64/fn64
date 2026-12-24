@@ -113,19 +113,12 @@ def build_entitlements() -> dict[str, object]:
     return {}
 
 
-def scan_bundle_for_host_paths(
-    bundle: Path,
+def host_path_patterns(
     *,
     home_dir: Path,
     repo_root: Path,
     username: str | None = None,
-) -> list[str]:
-    """Scan every regular file in bundle for leaked builder host paths.
-
-    Returns redacted violation descriptions (file, category, count) and NEVER
-    includes the username, home directory, or repo root value in the output.
-    """
-    bundle_root = bundle.resolve()
+) -> list[tuple[str, re.Pattern[bytes]]]:
     home_bytes = os.fsencode(home_dir.resolve())
     repo_bytes = os.fsencode(repo_root.resolve())
     user_str = username if username is not None else home_dir.resolve().name
@@ -147,6 +140,23 @@ def scan_bundle_for_host_paths(
             )
         )
 
+    return checks
+
+
+def scan_bundle_for_host_paths(
+    bundle: Path,
+    *,
+    home_dir: Path,
+    repo_root: Path,
+    username: str | None = None,
+) -> list[str]:
+    """Scan every regular file in bundle for leaked builder host paths.
+
+    Returns redacted violation descriptions (file, category, count) and NEVER
+    includes the username, home directory, or repo root value in the output.
+    """
+    bundle_root = bundle.resolve()
+    checks = host_path_patterns(home_dir=home_dir, repo_root=repo_root, username=username)
     violations: list[str] = []
     for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
         dirnames.sort()
