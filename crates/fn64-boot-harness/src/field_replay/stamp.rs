@@ -142,6 +142,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_of_the_first_issue_clock_is_refused() {
+        use fn64_runtime::TimingRevision::{Block, Issue};
+        let stored = |name: &str| -> TimingStamp {
+            serde_json::from_str(&format!(
+                r#"{{"protocol":{SIMULATION_PROTOCOL_VERSION},"timing_revision":"{name}","policy_digest":"{}","raw_file_key":"abababababab"}}"#,
+                "00".repeat(32)
+            ))
+            .unwrap()
+        };
+        let current = |revision| {
+            TimingStamp::current(&"ab".repeat(32), [0; 32], ReplayClock::Rust(revision)).unwrap()
+        };
+        assert!(current(Issue).verify(&stored("issue")).is_err());
+        assert!(current(Issue).verify(&stored("block")).is_err());
+        current(Issue).verify(&stored(Issue.name())).unwrap();
+        current(Block).verify(&stored("block")).unwrap();
+    }
+
+    #[test]
     fn a_stamp_without_later_choices_is_the_same_bytes_as_before_there_were_any() {
         use sha2::{Digest, Sha256};
         let zeros = ["0"; 32].join(",");

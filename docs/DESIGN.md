@@ -3838,6 +3838,13 @@ Dynamic dispatch selects a compiled variant of the same decoded loop at
 each admitted block. Only the issue variant tracks fetch undo and elapsed
 offsets inside the loop. Both return to the same block exit accounting.
 
+The issue clock's second version (`issue-v2`) places every event on the
+instruction it lands on, in both lanes (#1087). Recordings, build receipts,
+artifact keys and online peers carry the version, so nothing made under
+the first one is accepted. Until the switch, the version names an unfinished
+clock: builds of two revisions can differ, so keep no issue artifact or
+recording across revisions. The block clock's names and keys stay as they were.
+
 The experimental issue clock (#1096) fetches only after admission and
 budget checks. Each word uses its translated physical tag. A boundary
 lookahead, a refused entry or a misaligned jump target never fetches.
