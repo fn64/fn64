@@ -308,6 +308,9 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
             if let Some(word) = host.device_fabric.take_cart_write() {
                 return word;
             }
+            if let Some(word) = crate::debug_port::read(0x1000_0000 + offset) {
+                return word;
+            }
             let pi_dma = host.device_fabric.pi_dma();
             if (offset as usize) >= pi_dma.rom_len() {
                 // Completely beyond populated mask ROM in PI_DOM1_ADDR2 (e.g.
@@ -421,8 +424,9 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         });
         return true;
     }
-    if cartridge_rom_window_offset(vaddr).is_some() {
+    if let Some(offset) = cartridge_rom_window_offset(vaddr) {
         with_host(|host| host.device_fabric.post_cart_write(value, elapsed));
+        crate::debug_port::write(0x1000_0000 + offset, value);
         return true;
     }
     if pi_dom1_addr3_physical(vaddr).is_some() {

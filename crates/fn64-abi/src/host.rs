@@ -1217,6 +1217,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     crate::reset_backedge_budget();
     crate::guest_crash::reset_for_session();
     crate::reset_probe_sp_region_for_session();
+    crate::debug_port::detach_for_session();
     reset_step_probes_for_session();
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::reset_for_session();

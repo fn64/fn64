@@ -1059,6 +1059,45 @@ fn cartridge_write_latch_expires_with_the_bus_and_clears_on_pi_reset() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }
 
+/// The probe and the flush of MIT nemu64-test `src/isviewer.rs`.
+#[test]
+fn a_debug_port_is_absent_until_attached_and_then_collects_text() {
+    const TEXT: u64 = 0xffff_ffff_b3ff_0020;
+    const LENGTH: u64 = 0xffff_ffff_b3ff_0014;
+    let settle = || with_host(|host| host.device_fabric.take_cart_write());
+    let store = |address, word| {
+        assert!(write_raw_mmio_word(address, word));
+        settle();
+    };
+    load_rom(vec![0u8; 0x1000]);
+    store(TEXT, 0x1234_5678);
+    assert_eq!(read_raw_mmio_word(TEXT), Some(0x0020_0020));
+
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = heard.clone();
+    crate::attach_debug_port(move |text| sink.borrow_mut().push(text.to_vec()));
+    store(TEXT, 0x1234_5678);
+    assert_eq!(read_raw_mmio_word(TEXT), Some(0x1234_5678));
+    store(TEXT, u32::from_be_bytes(*b"hell"));
+    store(TEXT + 4, u32::from_be_bytes(*b"o\nxx"));
+    assert!(heard.borrow().is_empty());
+    store(LENGTH, 6);
+    store(LENGTH, u32::MAX);
+    let heard = heard.borrow();
+    assert_eq!(heard[0], b"hello\n");
+    assert_eq!((heard.len(), heard[1].len()), (2, 0xffe0));
+
+    // The port keeps to its 64 KiB, and the bus latch still answers first.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b3fe_fffc), Some(0xfffc_fffc));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b400_0000), Some(0));
+    assert!(write_raw_mmio_word(TEXT, 7));
+    assert_eq!(read_raw_mmio_word(LENGTH), Some(7));
+    drop(heard);
+    let _ = crate::teardown_and_reset_session();
+    load_rom(vec![0u8; 0x1000]);
+    assert_eq!(read_raw_mmio_word(TEXT), Some(0x0020_0020));
+}
+
 #[test]
 fn raw_cartridge_window_reads_installed_rom_through_both_direct_segments() {
     load_rom(vec![0x10, 0x20, 0x30, 0x40, 0xAA, 0xBB, 0xCC, 0xDD]);

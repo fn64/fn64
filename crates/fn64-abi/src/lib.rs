@@ -2851,6 +2851,7 @@ mod cache;
 /// a human must obey into a check the code performs.
 pub mod counter_tree;
 mod debug;
+mod debug_port;
 mod diag_env;
 mod dispatch;
 /// Isolates the cost of `dispatch_captured_raw_rdp`'s whole-RDRAM staging copy
@@ -2899,6 +2900,7 @@ pub use ai::*;
 pub use ai_stages::{audio_stage_counts, set_audio_stage_census_enabled, AudioStageCounts};
 pub use cache::*;
 pub use debug::*;
+pub use debug_port::attach_debug_port;
 pub use dispatch::*;
 pub use gbpak::*;
 pub use guest_crash::{install_crash_panic_hook, session_crash, GuestCrashReport};
