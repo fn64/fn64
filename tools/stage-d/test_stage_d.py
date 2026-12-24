@@ -56,10 +56,10 @@ def press_schedule(start, end, every):
 
 
 class Verdicts(unittest.TestCase):
-    def full_play(self):
+    def full_play(self, n=N):
         """Driven run that responds to every press from 5 s on, gameplay-like motion."""
-        holds = press_schedule(300, N, 120)
-        driven = run(animated(N), holds=holds)
+        holds = press_schedule(300, n, 120)
+        driven = run(animated(n), holds=holds)
         control = run(animated(CRIT["d1_horizon_s"] * FPS)[:300] + ["ctl"] * (CRIT["d1_horizon_s"] * FPS - 300),
                       holds=holds, mute=0)
         p = CRIT["probe_at_s"] * FPS
@@ -666,17 +666,17 @@ class FieldScripts(unittest.TestCase):
         self.assertEqual(self.files(), {"field-scripts.json", "script-verdicts.json", "script-summary.json"})
         summary = self.result("script-summary.json")
         self.assertEqual(summary["schema"], stage_d.SCRIPT_SUMMARY_SCHEMA)
-        self.assertEqual(summary["script_assisted"]["d2_sustained_play"], 1)
+        self.assertEqual(summary["script_assisted_by_seconds"]["180"]["d2_sustained_play"], 1)
         self.assertEqual(summary["field_scripts"], {self.ROM[:12]: self.binding()})
         # Nothing that reads the generic counts finds one, even in a renamed copy.
         self.assertFalse(set(summary) & set(stage_d.summarize({})))
         row = self.result("script-verdicts.json")[self.ROM]
-        self.assertEqual(row, {"field_script": self.binding(), "verdict": stage_d.verdict(*roles, CRIT)})
+        self.assertEqual(row, {"field_script": self.binding(), "script_seconds": 180, "verdict": stage_d.verdict(*roles, CRIT)})
         board = self.tmp / "board.json"
         board.write_text(before := json.dumps({"stage_d_playable": 7}))
         for generic_copy in (False, True):
             if generic_copy:
-                (self.out / "summary.json").write_text(json.dumps(summary["script_assisted"]))
+                (self.out / "summary.json").write_text(json.dumps(summary["script_assisted_by_seconds"]["180"]))
             with self.subTest(generic_copy=generic_copy), self.assertRaises(SystemExit):
                 self.main("scoreboard", "--summary-json", str(board))
             self.assertEqual(board.read_text(), before)
@@ -692,7 +692,7 @@ class FieldScripts(unittest.TestCase):
                 self.main("analyze")
                 summary = self.result("script-summary.json")
                 self.assertEqual(summary["harness_failures"], 1)
-                self.assertEqual(summary["script_assisted"], stage_d.summarize({}))
+                self.assertEqual(summary["script_assisted_by_seconds"], {})
                 self.assertEqual(self.result("script-verdicts.json")[self.ROM],
                                  {"field_script": self.binding(), "harness_failure": "why"})
         # Without a trace no other scorer can use it, and no control or probe follows.
@@ -802,7 +802,7 @@ class FieldScripts(unittest.TestCase):
                 row, summary = self.scored(*records)
                 self.assertEqual(row, {"field_script": self.binding(), "harness_failure": f"the {missing} run is missing"})
                 self.assertEqual(summary["harness_failures"], 1)
-                self.assertEqual(summary["script_assisted"], stage_d.summarize({}))
+                self.assertEqual(summary["script_assisted_by_seconds"], {})
 
     def test_roles_that_were_never_needed_are_not_missing(self):
         self.bind(self.table)
@@ -865,7 +865,9 @@ class FieldScripts(unittest.TestCase):
         self.assertEqual(self.files(), set())
 
     def test_a_wrong_game_script_or_length_is_refused_before_a_capture(self):
-        self.refuse_run("--field-scripts", str(self.write_table("short.json", fields=N - 1)))
+        for fields in (N - FPS, N - 1, N + 1):
+            why = self.refuse_run("--field-scripts", str(self.write_table("short.json", fields=fields)))
+            self.assertIn("whole seconds", why)
         self.refuse_run("--field-scripts", str(self.write_table("digest.json", sha256="0" * 64)))
         self.rom.write_bytes(self.IMAGE + b"\0" * 4)
         self.assertIn("no script for ROM", self.refuse_run("--field-scripts", str(self.table)))
@@ -932,6 +934,84 @@ class FieldScripts(unittest.TestCase):
                 with self.subTest(target=target.name, command=argv[0]), self.assertRaises(SystemExit):
                     self.main(*argv)
             self.assertIn("holds a --field-scripts run", self.refuse_run())
+
+    def long_table(self, fields):
+        """Bind a script of this many fields to the ROM; returns its table."""
+        self.script.write_text(json.dumps([[0, 0, 0]] * fields))
+        self.script_id = hashlib.sha256(self.script.read_bytes()).hexdigest()
+        table = self.write_table("long.json", fields=fields)
+        self.table_id = hashlib.sha256(table.read_bytes()).hexdigest()
+        return table
+
+    def test_a_scripted_run_is_as_long_as_its_script(self):
+        table = self.long_table(4 * N)
+        with mock.patch.object(stage_d, "rom_pipeline") as pipeline, \
+                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]):
+            self.main("run", "--field-scripts", str(table))
+        used = pipeline.call_args.args[2]
+        self.assertEqual(used, CRIT | {"driven_s": 4 * CRIT["driven_s"]})
+        asked = {}
+        roles = dict(zip(stage_d.ROLES, Verdicts().full_play(4 * N)))
+        stage_d.replay(used, lambda role, seconds, mute: asked.update({role: (seconds, mute)}) or roles[role])
+        self.assertEqual(asked, {"driven": (720, None), "control": (90, 0), "probe": (120, 100)})
+
+        with mock.patch.object(stage_d, "rom_pipeline") as pipeline, \
+                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]):
+            other = self.tmp / "generic"
+            other.mkdir()
+            shutil.copy(self.out / "selection.json", other)
+            with contextlib.redirect_stdout(io.StringIO()):
+                stage_d.main(["--out", str(other), "run"])
+        self.assertEqual(pipeline.call_args.args[2], CRIT)
+
+    def test_a_script_may_be_15_minutes_long_and_no_longer(self):
+        for fields in (54_001, 54_060):
+            self.assertIn("fields", self.refuse_run("--field-scripts", str(self.long_table(fields))))
+        self.assertEqual(self.files(), set())
+        table = self.long_table(54_000)
+        with mock.patch.object(stage_d, "rom_pipeline") as pipeline, \
+                mock.patch.object(stage_d, "run_slot_prefix", return_value=[]):
+            self.main("run", "--field-scripts", str(table))
+        self.assertEqual(pipeline.call_args.args[2]["driven_s"], 900)
+
+    def test_a_long_script_is_scored_over_its_own_length(self):
+        self.bind(self.long_table(4 * N))
+        long = [self.scripted(r, fields=4 * N) for r in Verdicts().full_play(4 * N)]
+        row, summary = self.scored(*long)
+        self.assertEqual((row["script_seconds"], row["verdict"]["fields"], row["verdict"]["d2"]), (720, 4 * N, True))
+        self.assertEqual(set(summary["script_assisted_by_seconds"]), {"720"})
+        # What passes at 180 s does not pass here.
+        short = self.scripted(Verdicts().full_play()[0], fields=4 * N)
+        verdict = self.scored(short, *long[1:])[0]["verdict"]
+        self.assertEqual((verdict["d0"], verdict["d2"], verdict["blocker"]), (False, False, "short_run"))
+        # The late checks look at the end of the long run.
+        frozen = json.loads(json.dumps(long[0]))
+        frozen["trace"]["flags"][-60 * FPS:] = [2] * (60 * FPS)
+        frozen["trace"]["frame"][-60 * FPS:] = ["still"] * (60 * FPS)
+        self.assertIn("static_screen", self.scored(frozen, *long[1:])[0]["verdict"]["d2_failed"])
+
+    def test_passes_of_different_lengths_are_never_pooled(self):
+        image = self.IMAGE + b"\0" * 4
+        rom, other = hashlib.sha256(image).hexdigest(), self.tmp / "other.z64"
+        other.write_bytes(image)
+        script = self.tmp / "other-rows.json"
+        script.write_text(json.dumps([[0, 0, 0]] * 2 * N))
+        entry = self.entry(path=str(script), sha256=hashlib.sha256(script.read_bytes()).hexdigest(), fields=2 * N)
+        table = self.write_doc("two.json", {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(), rom: entry}})
+        self.sel.append({"sha256": rom, "path": str(other)})
+        (self.out / "selection.json").write_text(json.dumps({"roms": self.sel}))
+        self.bind(table)
+        expected = stage_d.check_field_scripts(self.out, self.sel, CRIT)
+        for key, fields in ((self.ROM, N), (rom, 2 * N)):
+            for role, record in zip(stage_d.ROLES, Verdicts().full_play(fields)):
+                root = self.out / "runs" / key[:12] / role
+                root.mkdir(parents=True)
+                (root / "run.json").write_text(json.dumps(record | {"rom_sha256": key, "field_script": expected[key]}))
+        self.main("analyze")
+        summary = self.result("script-summary.json")
+        self.assertEqual({s: c["d2_sustained_play"] for s, c in summary["script_assisted_by_seconds"].items()},
+                         {"180": 1, "360": 1})
+        self.assertNotIn("driven_s", summary["criteria"])
 
     def test_a_run_captures_with_the_pinned_table(self):
         seen = []

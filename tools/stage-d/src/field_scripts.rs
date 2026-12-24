@@ -22,8 +22,9 @@ pub const FIELD_CLOCK: &str = "stage-d";
 pub const HARNESS_FAILURE_EXIT: i32 = 8;
 /// Bounds a table or a script file before it is read.
 pub const MAX_FILE_BYTES: u64 = 1 << 20;
-/// Ten minutes of 60-field seconds.
-pub const MAX_FIELDS: u64 = 36_000;
+/// Fifteen minutes of 60-field seconds: ten of play and five to reach it. The longest rows still fit
+/// `MAX_FILE_BYTES`.
+pub const MAX_FIELDS: u64 = 54_000;
 
 /// A file as a refusal names it. Paths and file names are private and can hold a game's title.
 #[derive(Clone, Debug, PartialEq, Eq)]

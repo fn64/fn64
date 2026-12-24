@@ -666,6 +666,11 @@ def capture_role(args, gate: Gate, rom: Path, root: Path, role: str, seconds: fl
     return capture(args, gate, rom, root / role, seconds, mute_from_s, role == "driven", stop_from)
 
 
+def criteria_for(crit: dict, script: dict | None) -> dict:
+    """The criteria one ROM is run and scored with. A scripted run is as long as its script."""
+    return crit if script is None else crit | {"driven_s": script["fields"] // FPS}
+
+
 def rom_pipeline(args, gate: Gate, crit: dict, entry: dict) -> None:
     root = args.out / "runs" / entry["sha256"][:12]
     replay(crit, lambda *role: capture_role(args, gate, Path(entry["path"]), root, *role))
@@ -801,7 +806,7 @@ def cmd_run(args) -> None:
         bind_out(args.out, None)
         args.field_scripts = bind_scripts(args.out, args.field_scripts, sel, crit)
     # Before any capture, which could take an old record as its reference.
-    check_field_scripts(args.out, sel, crit)
+    scripts = check_field_scripts(args.out, sel, crit) or {}
     if args.save_manifest is not None:
         check_save_bindings(args.out, sel)
     gate = Gate(args.max_parallel, args.load_ceiling)
@@ -816,7 +821,7 @@ def cmd_run(args) -> None:
                 if not pending:
                     return
                 entry = pending.pop(0)
-            rom_pipeline(args, gate, crit, entry)
+            rom_pipeline(args, gate, criteria_for(crit, scripts.get(entry["sha256"])), entry)
             print(f"done {entry['sha256'][:12]}", flush=True)
 
     for _ in range(args.max_parallel):
@@ -868,25 +873,31 @@ def unfinished(records: dict[str, dict | None], crit: dict) -> str | None:
 def analyze_scripted(out: Path, sel: list[dict], crit: dict, scripts: dict[str, dict]) -> None:
     """The unchanged verdict on scripted runs, under names and a shape no reader of the generic
     score accepts. A harness failure, or a run without all its records, gets no verdict and is
-    counted apart."""
+    counted apart. Counts are kept per run length, because a longer run asks more of the game."""
     rows = {}
     for e in sel:
+        script = scripts[e["sha256"]]
+        own = criteria_for(crit, script)
         root = out / "runs" / e["sha256"][:12]
         roles = {role: load_run(root / role / "run.json") for role in ROLES}
         records = list(roles.values())
         failure = harness_failure(records)
         if failure is None:
-            failure = unfinished(roles, crit)
-        rows[e["sha256"]] = {"field_script": scripts[e["sha256"]]} | (
-            {HARNESS_FAILURE: failure} if failure is not None else {"verdict": verdict(*records, crit)})
+            failure = unfinished(roles, own)
+        rows[e["sha256"]] = {"field_script": script} | (
+            {HARNESS_FAILURE: failure} if failure is not None else
+            {"script_seconds": own["driven_s"], "verdict": verdict(*records, own)})
     write_json(out / "script-verdicts.json", rows)
     scored = {sha: row["verdict"] for sha, row in rows.items() if "verdict" in row}
+    lengths = sorted({rows[sha]["script_seconds"] for sha in scored})
     summary = {
         "schema": SCRIPT_SUMMARY_SCHEMA,
-        "script_assisted": summarize(scored),
+        "script_assisted_by_seconds": {
+            str(s): summarize({sha: v for sha, v in scored.items() if rows[sha]["script_seconds"] == s}) for s in lengths},
         "harness_failures": len(rows) - len(scored),
         "field_scripts": {sha[:12]: script for sha, script in scripts.items()},
-        "criteria": crit,
+        # Each run used these with its own length as `driven_s`.
+        "criteria": {k: v for k, v in crit.items() if k != "driven_s"},
         "timing": timing_check([out / "runs" / e["sha256"][:12] / "driven" for e in sel if e["sha256"] in scored], out),
     }
     write_json(out / "script-summary.json", summary)

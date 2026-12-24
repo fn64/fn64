@@ -223,14 +223,17 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800
     }}}
 
-`fields` is the row count and must equal the driven run (`driven_s` times 60).
+`fields` is the row count. The driven run is as long as the script, which must be
+a whole number of 60-field seconds, at least `driven_s` (180) of them.
+Write a long script as compact JSON, without spaces, as `script_from_run.py`
+does: with them, 54,000 rows can pass the 1 MiB limit.
 `stage-d` is the only field clock. A script recorded by K10 or the shell counts
 fields differently and must be converted first.
 
 Refused: an unknown version, clock or field, a repeated or missing ROM, a
 relative path, a digest or row count that does not match, a value outside its
 type, a table or script that is a symlink, not a regular file or over 1 MiB, more
-than 36,000 fields, and a mute at or past the last field. ROM paths may be
+than 54,000 fields (15 minutes), and a mute at or past the last field. ROM paths may be
 symlinks. The probe checks all of it before it creates the output directory, and
 parses the same bytes it digests. `stage_d.py` checks everything but the rows
 before it binds the `--out`, so a refused table leaves nothing behind.

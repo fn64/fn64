@@ -249,10 +249,12 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   without a VI edge counts as a field here. K10 and shell replay fold the ones
   before the guest starts VI into field 0, so their rows would play early. Each
   entry must declare `field_clock: "stage-d"`, and nothing else is accepted.
-- **Every row or nothing.** The driven run must be exactly as long as the
-  script. The control and probe runs use its opening rows, muted as usual. If
-  one pump covers several fields and the pad the guest should have had changes
-  among them, the run stops.
+- **Every row or nothing.** The driven run is exactly as long as the script: at
+  least `driven_s`, at most 15 minutes. D0 is then surviving all of it, the late
+  checks still cover the last `late_window_s`, and the late probe still mutes at
+  `probe_at_s`. The control and probe runs use its opening rows, muted as usual.
+  If one pump covers several fields and the pad the guest should have had
+  changes among them, the run stops.
 - **Harness failures.** That stop, and any refused table or script, is recorded
   as `harness_failure` with no trace and no crash. So is a probe stopped from
   outside: by the runner's wall limit, or by a signal no fault raises (`TERM`,
@@ -263,8 +265,10 @@ keyed by normalized ROM SHA-256, supplies them. The README has the format.
   clock. An exit code cannot show that someone sent a fault signal by hand.
 - **Scoring.** The verdict and criteria are the ones above. Results go to
   `script-verdicts.json` and `script-summary.json` in an `--out` of their own,
-  with each script's digest. `scoreboard` refuses that directory. The generic
-  player's count stays the score of record: a scripted D2 is reported beside
+  with each script's digest and its length as `script_seconds`. Counts are given
+  per length and never pooled, so a three-minute pass cannot be read as a
+  ten-minute one. `scoreboard` refuses that directory. The generic player's
+  count stays the score of record: a scripted D2 is reported beside
   it and never added to it.
 - **Evidence.** `run.json` gains `field_script` (what was played) and
   `final_state` (virtual time and a digest of guest RDRAM after the last field;

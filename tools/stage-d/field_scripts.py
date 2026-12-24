@@ -16,7 +16,8 @@ from pathlib import Path
 SCHEMA = "fn64.field-scripts.v1"
 FIELD_CLOCK = "stage-d"
 MAX_FILE_BYTES = 1 << 20
-MAX_FIELDS = 36_000
+MAX_FIELDS = 54_000
+FPS = 60
 ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -80,12 +81,13 @@ class Table:
         self.digest = hashlib.sha256(data).hexdigest()
         self.scripts: dict[str, dict] = doc["scripts"]
 
-    def expect(self, rom: str, driven_fields: int) -> dict:
-        """The `field_script` every record of the ROM with this normalized digest must carry."""
+    def expect(self, rom: str, least_fields: int) -> dict:
+        """The `field_script` every record of the ROM with this normalized digest must carry. The
+        driven run is as long as the script, which needs whole seconds because scoring counts them."""
         entry = self.scripts.get(rom)
         need(entry is not None, f"no script for ROM {rom[:12]}")
-        need(entry["fields"] == driven_fields,
-             f"{rom[:12]}: a script of {entry['fields']} fields, but the driven run has {driven_fields}")
+        need(entry["fields"] >= least_fields and entry["fields"] % FPS == 0,
+             f"{rom[:12]}: a script of {entry['fields']} fields; a run needs at least {least_fields}, in whole seconds")
         return {"table_sha256": self.digest, "script_sha256": entry["sha256"], "input_digest": rom,
                 "field_clock": FIELD_CLOCK, "fields": entry["fields"]}
 

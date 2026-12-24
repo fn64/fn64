@@ -295,6 +295,22 @@ fn oversized_and_irregular_files_are_refused_before_they_are_read() {
     assert!("[65535,-128,-128],".len() as u64 * MAX_FIELDS < MAX_FILE_BYTES);
 }
 
+/// The numbers are written out so that a changed limit fails here: 15 minutes of 60 fields a second.
+#[test]
+fn a_script_may_have_54_000_rows_and_no_more() {
+    let case = Case::new("longest");
+    let bind = |rows: usize| {
+        let widest = format!("[{}]", vec!["[65535,-128,-128]"; rows].join(","));
+        std::fs::write(&case.script, &widest).unwrap();
+        let doc = table(&case.script, |doc| {
+            (entry(doc)["sha256"], entry(doc)["fields"]) = (sha256_hex(widest.as_bytes()).into(), rows.into());
+        });
+        case.bind_text(doc.to_string().as_bytes(), rows as u64, None).err()
+    };
+    assert_eq!(bind(54_000), None);
+    assert_eq!(bind(54_001), Some(Rejection::Length(script(), 54_001)));
+}
+
 /// The form has no field numbers to be out of order: a row's place is its field.
 #[test]
 fn row_n_plays_at_field_n_and_equal_rows_are_one_hold() {
