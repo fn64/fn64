@@ -593,8 +593,9 @@ Each command checks its pins, opens one game and returns after it closes.
 
 The app gets a new profile, empty private home, built-in keyboard bindings
 and the copied SDL mapping. It uses in-memory blank cartridge storage and a
-new Controller Pak or Rumble Pak. Auto chooses a Controller Pak when that
-is the only accessory the cartridge uses. A plan choice takes priority over saved settings.
+new Controller Pak or Rumble Pak. Auto chooses a Controller Pak whenever the
+cartridge uses one, even if it also supports rumble. A plan choice takes
+priority over saved settings.
 No profile import, native build or automatic relaunch runs during capture.
 For a direct lab run give the shell only `--rom FILE --profile-dir NEW_DIR
 --record-flight NEW_FILE` and optionally `--record-controller-pak true|false`.

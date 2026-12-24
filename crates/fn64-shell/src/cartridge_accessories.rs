@@ -21,13 +21,12 @@ pub enum StartingAccessory {
 }
 
 impl StartingAccessory {
-    /// A game that uses both starts with the Rumble Pak: until a player can
-    /// swap paks during play, a Controller Pak would take its rumble away.
+    /// Prefer storage when the game can use either pak.
     pub fn for_cartridge(accessories: Option<Accessories>) -> Self {
         match accessories {
             Some(Accessories {
                 controller_pak: true,
-                rumble_pak: false,
+                ..
             }) => Self::ControllerPak,
             _ => Self::RumblePak,
         }
@@ -184,15 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_game_that_needs_no_rumble_starts_with_the_controller_pak() {
+    fn controller_pak_takes_priority_whenever_supported() {
         let start = StartingAccessory::for_cartridge;
         assert_eq!(start(uses(true, false)), StartingAccessory::ControllerPak);
-        for other in [
-            uses(true, true),
-            uses(false, true),
-            uses(false, false),
-            None,
-        ] {
+        assert_eq!(start(uses(true, true)), StartingAccessory::ControllerPak);
+        for other in [uses(false, true), uses(false, false), None] {
             assert_eq!(start(other), StartingAccessory::RumblePak);
         }
     }
@@ -209,30 +204,22 @@ mod tests {
     }
 
     #[test]
-    fn the_players_own_pak_only_game_starts_with_the_pak_unless_a_choice_is_saved() {
+    fn only_player_launches_without_a_saved_choice_apply_the_controller_pak_default() {
         let players = crate::cli::Knobs {
             players_game: true,
             ..Default::default()
         };
-        let pak_only = listed_rom(uses(true, false));
         let nothing_saved = BTreeMap::new();
-        assert!(starts_with_controller_pak(
-            &players,
-            &nothing_saved,
-            &pak_only
-        ));
-        for choice in [false, true] {
-            let saved = BTreeMap::from([("controller-pak".to_owned(), choice.into())]);
-            assert!(!starts_with_controller_pak(&players, &saved, &pak_only));
-        }
         let scripted = crate::cli::Knobs::default();
-        assert!(!starts_with_controller_pak(
-            &scripted,
-            &nothing_saved,
-            &pak_only
-        ));
-        let both = listed_rom(uses(true, true));
-        assert!(!starts_with_controller_pak(&players, &nothing_saved, &both));
+        for accessories in [uses(true, false), uses(true, true)] {
+            let rom = listed_rom(accessories);
+            assert!(starts_with_controller_pak(&players, &nothing_saved, &rom));
+            assert!(!starts_with_controller_pak(&scripted, &nothing_saved, &rom));
+            for choice in [false, true] {
+                let saved = BTreeMap::from([("controller-pak".to_owned(), choice.into())]);
+                assert!(!starts_with_controller_pak(&players, &saved, &rom));
+            }
+        }
     }
 
     #[test]
