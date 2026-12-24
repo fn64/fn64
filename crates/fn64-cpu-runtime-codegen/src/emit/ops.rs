@@ -605,7 +605,7 @@ impl MemFault {
         match self {
             Self::Panic => unreachable!("panicking memory accesses do not emit a typed fault"),
             Self::Fault { retired, .. } => format!(
-                "{{ let __run = finish_data_access_error(__fa, {}, executed, {retired}); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; }}",
+                "clock!(fault finish_data_access_error(__fa, {}, executed, {retired}))",
                 self.site()
             ),
         }

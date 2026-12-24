@@ -942,8 +942,6 @@ fn emit_dense_bank_runner_inner(
                 );
             }
             let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
-            let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
-            let _ = writeln!(out, "            executed += 1;");
             let next = vram + 4;
             let may_continue_locally = match arm {
                 None => (next < bank_end).to_string(),
@@ -1218,8 +1216,6 @@ fn emit_sparse_bank_runner_inner(
                 );
             }
             let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
-            let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
-            let _ = writeln!(out, "            executed += 1;");
             let next = vram
                 .checked_add(4)
                 .expect("sparse bank fallthrough address exceeds u32");
@@ -1272,7 +1268,16 @@ const TURN_CLOCK: &str = r#"    let issue = fn64_cpu_runtime::cpi::issue_timing(
     #[allow(unused_macros)]
     macro_rules! clock {
         (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
-        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (straight $word:expr) => {{
+            if issue { fn64_cpu_runtime::cpi::retire_straight($word); }
+            ctx.advance_cop0_random(1);
+            executed += 1;
+        }};
+        (fault $run:expr) => {{
+            let run = $run;
+            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
+            return run;
+        }};
         (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
     }
 "#;
