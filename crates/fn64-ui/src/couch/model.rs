@@ -307,6 +307,8 @@ pub struct GameSnapshot<'a> {
     pub native: NativeStatus<'a>,
     /// See [`CouchHomeSnapshot::automatic_native`].
     pub automatic_native: Option<bool>,
+    /// An online match is on, with or without a room. A restart would end it.
+    pub in_match: bool,
     /// `None` when this session cannot save its state.
     pub save_states: Option<SaveStates<'a>>,
     /// Stays over the game, above any toast, for as long as the host sets it.

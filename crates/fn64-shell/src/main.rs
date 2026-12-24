@@ -785,6 +785,7 @@ mod game {
     mod field_replay;
     mod guest_rdram;
     mod protocol;
+    mod restart;
     mod window;
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;

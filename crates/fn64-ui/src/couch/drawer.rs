@@ -314,22 +314,28 @@ fn draw_visuals_tab(
 
 fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
     section(ui, "ENGINE MODE");
-    if let Some(value) = segmented(
-        ui,
-        snapshot.engine,
-        &[
-            (EngineMode::InstantPlay, EngineMode::InstantPlay.label()),
-            (
-                EngineMode::LocalNativeAot,
-                EngineMode::LocalNativeAot.label(),
-            ),
-        ],
-    ) {
-        commands.push(CouchCommand::SetEngineMode(value));
-    }
+    let match_first = snapshot.in_match && snapshot.native == NativeStatus::Ready;
+    ui.add_enabled_ui(!match_first, |ui| {
+        if let Some(value) = segmented(
+            ui,
+            snapshot.engine,
+            &[
+                (EngineMode::InstantPlay, EngineMode::InstantPlay.label()),
+                (
+                    EngineMode::LocalNativeAot,
+                    EngineMode::LocalNativeAot.label(),
+                ),
+            ],
+        ) {
+            commands.push(CouchCommand::SetEngineMode(value));
+        }
+    });
     if snapshot.engine == EngineMode::InstantPlay {
         native_status(ui, snapshot.native, true);
-        let action = if snapshot.native == NativeStatus::Ready {
+        let action = if match_first {
+            ui.label(RichText::new("Leave the match to restart in native.").color(TEXT_MUTED));
+            None
+        } else if snapshot.native == NativeStatus::Ready {
             Some("Restart in Native")
         } else {
             snapshot.native.can_compile().then_some(COMPILE_NATIVE)

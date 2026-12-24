@@ -3,6 +3,7 @@
 //! `fn64-abi` (every ABI owner is thread-local to `fn64-emu`); it presents
 //! what [`super::protocol::FramePayload`] carries and reports each attempt.
 
+use super::restart::Restart;
 use super::protocol::{
     video_key, EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo,
     Stage, UiState, VideoKey,
@@ -86,9 +87,7 @@ pub(super) struct WindowApp {
     shutdown_sent: bool,
     /// The player asked to quit and was kept to read where the unsaved pak is.
     pak_rescue_asked: bool,
-    restart_requested: bool,
-    /// A vetted ROM dropped on the running game; the restart boots it.
-    next_rom: Option<std::path::PathBuf>,
+    restart: Restart,
     #[cfg(not(fn64_game_linked))]
     native: Option<NativeBuild>,
     #[cfg(target_os = "macos")]
@@ -131,6 +130,41 @@ impl NativeBuild {
             .swap(false, std::sync::atomic::Ordering::Acquire)
             .then(|| self.builds.is_building())
     }
+
+    /// What choosing `mode` in the drawer does now. Both of its controls ask
+    /// here.
+    fn choose(&self, mode: EngineMode) -> EngineChoice {
+        use crate::aot_manager::Phase;
+        use EngineChoice::{Build, Note, Restart};
+        match (mode, self.running) {
+            (EngineMode::InstantPlay, true) => {
+                Note("Start with --no-native to run this game without native code.".to_owned())
+            }
+            (EngineMode::LocalNativeAot, false) => {
+                if let Some(reason) = self.builds.unavailable() {
+                    Note(format!("Cannot compile natively: {reason}."))
+                } else if self.builds.phase(&self.rom) != Some(Phase::Ready) {
+                    Build(if self.in_match {
+                        "The native version will be built after this match."
+                    } else {
+                        "Building in the background; keep playing."
+                    })
+                } else {
+                    Restart
+                }
+            }
+            _ => EngineChoice::Nothing,
+        }
+    }
+}
+
+#[cfg(not(fn64_game_linked))]
+#[derive(Debug, PartialEq)]
+enum EngineChoice {
+    Nothing,
+    Note(String),
+    Build(&'static str),
+    Restart,
 }
 
 impl WindowApp {
@@ -212,8 +246,7 @@ impl WindowApp {
             exit_code: None,
             shutdown_sent: false,
             pak_rescue_asked: false,
-            restart_requested: false,
-            next_rom: None,
+            restart: Restart::new(ready.netplay_active),
             #[cfg(not(fn64_game_linked))]
             native: None,
             #[cfg(target_os = "macos")]
@@ -283,34 +316,20 @@ impl WindowApp {
 
     #[cfg(not(fn64_game_linked))]
     fn choose_engine(&mut self, event_loop: &ActiveEventLoop, mode: EngineMode) {
-        use crate::aot_manager::Phase;
         let Some(native) = &self.native else {
             return;
         };
-        match (mode, native.running) {
-            (EngineMode::InstantPlay, true) => {
-                self.couch_note("Start with --no-native to run this game without native code.");
+        match native.choose(mode) {
+            EngineChoice::Nothing => {}
+            EngineChoice::Note(text) => self.couch_note(&text),
+            EngineChoice::Build(note) => {
+                native.builds.request([native.rom.clone()]);
+                self.couch_note(note);
             }
-            (EngineMode::LocalNativeAot, false) => {
-                if let Some(reason) = native.builds.unavailable() {
-                    let text = format!("Cannot compile natively: {reason}.");
-                    self.couch_note(&text);
-                } else if native.builds.phase(&native.rom) != Some(Phase::Ready) {
-                    native.builds.request([native.rom.clone()]);
-                    let note = if native.in_match {
-                        "The native version will be built after this match."
-                    } else {
-                        "Building in the background; keep playing."
-                    };
-                    self.couch_note(note);
-                } else if self.census_armed {
-                    self.couch_note("This measured run ends at its pump budget.");
-                } else {
-                    self.restart_requested = true;
-                    self.quit(event_loop, "restart-native", Some(0));
-                }
+            EngineChoice::Restart if self.census_armed => {
+                self.couch_note("This measured run ends at its pump budget.");
             }
-            _ => {}
+            EngineChoice::Restart => self.restart(event_loop, "restart-native", None),
         }
     }
 
@@ -349,8 +368,7 @@ impl WindowApp {
         if !self.pak_rescue_asked && self.save_states.has_warning(Warning::PakNotSaving) {
             println!("[fn64-shell] {path}: waiting, the Controller Pak has unsaved changes");
             self.pak_rescue_asked = true;
-            self.restart_requested = false;
-            self.next_rom = None;
+            self.restart.cancel();
             self.send(EmuCommand::RescuePak);
             return;
         }
@@ -392,7 +410,7 @@ impl WindowApp {
         #[cfg(not(fn64_game_linked))]
         if let Some(native) = self.native.take() {
             self.leaves_a_build = native.is_unfinished()
-                && !self.restart_requested
+                && !self.restart.requested()
                 && !self.census_armed
                 && ["window-close", "escape-key"].contains(&self.exit_path);
             let unfinished = native.builds.shutdown();
@@ -424,11 +442,27 @@ impl WindowApp {
     }
 
     pub(super) fn restart_requested(&self) -> bool {
-        self.restart_requested
+        self.restart.requested()
     }
 
     pub(super) fn next_rom(&self) -> Option<&std::path::Path> {
-        self.next_rom.as_deref()
+        self.restart.next_rom()
+    }
+
+    /// Save and close this game, then start `next_rom` or the same one.
+    fn restart(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        why: &'static str,
+        next_rom: Option<std::path::PathBuf>,
+    ) {
+        match self.restart.request(next_rom) {
+            Ok(()) => self.quit(event_loop, why, Some(0)),
+            Err(refusal) => {
+                self.couch_note(refusal);
+                self.request_redraw_if_visible();
+            }
+        }
     }
 
     /// Switch to a dropped ROM through the ordinary restart path, so the
@@ -446,9 +480,7 @@ impl WindowApp {
         match crate::rom_drop::vet_rom(&path) {
             Ok(path) => {
                 println!("[fn64-shell] switching to dropped ROM {}", path.display());
-                self.next_rom = Some(path);
-                self.restart_requested = true;
-                self.quit(event_loop, "dropped-rom", Some(0));
+                self.restart(event_loop, "dropped-rom", Some(path));
             }
             Err(error) => {
                 #[cfg(windows)]
@@ -758,8 +790,7 @@ impl WindowApp {
                 self.send(EmuCommand::Debug(cmd));
             }
             if self.overlay.take_restart_requested() {
-                self.restart_requested = true;
-                self.quit(event_loop, "user-restart-now", Some(0));
+                self.restart(event_loop, "user-restart-now", None);
             }
             res
         } else {
@@ -858,6 +889,10 @@ impl WindowApp {
             .and_then(|native| native.builds.automatic());
         #[cfg(fn64_game_linked)]
         let automatic_native = None;
+        #[cfg(not(fn64_game_linked))]
+        let in_match = self.native.as_ref().is_some_and(|native| native.in_match);
+        #[cfg(fn64_game_linked)]
+        let in_match = false;
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -865,6 +900,7 @@ impl WindowApp {
                 engine,
                 native,
                 automatic_native,
+                in_match,
                 video: &self.video,
                 port_mask: self.gamepads.connected_port_mask(),
                 save_chip: Some(&self.save_chip),
@@ -1334,8 +1370,7 @@ impl WindowApp {
                             self.send(EmuCommand::Debug(cmd));
                         }
                         if self.overlay.take_restart_requested() {
-                            self.restart_requested = true;
-                            self.quit(event_loop, "user-restart-now", Some(0));
+                            self.restart(event_loop, "user-restart-now", None);
                         }
                     }
                 }
@@ -1711,12 +1746,39 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
 
 #[cfg(all(test, unix, not(fn64_game_linked)))]
 mod tests {
-    use super::NativeBuild;
+    use super::{EngineChoice, EngineMode, NativeBuild};
     use crate::aot_manager::tests::{until, Bench, BUILT};
     use crate::aot_manager::{Phase, Shelved};
     use crate::aot_policy::{Play, Source};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_ready_native_build_is_restarted_into_and_any_other_is_built() {
+        let bench = Bench::new(&format!("echo native > $OUT\n{BUILT}"));
+        let rom = bench.rom("a", 1);
+        let native = NativeBuild {
+            builds: bench.sharing_with_a_game(|| {}),
+            changed: Arc::new(AtomicBool::new(true)),
+            rom: rom.clone(),
+            running: false,
+            in_match: true,
+            paths: crate::profile_paths::ProfilePaths::resolve(rom.parent()),
+        };
+        let choice = native.choose(EngineMode::LocalNativeAot);
+        assert!(matches!(choice, EngineChoice::Build(_)), "{choice:?}");
+        native.builds.shelve(vec![Shelved {
+            path: rom.clone(),
+            source: Source::Played,
+        }]);
+        until("ready", || native.builds.phase(&rom) == Some(Phase::Ready));
+
+        assert_eq!(
+            native.choose(EngineMode::LocalNativeAot),
+            EngineChoice::Restart,
+            "which `Restart` refuses in a match"
+        );
+    }
 
     #[test]
     fn a_build_of_another_game_is_a_running_build_until_it_ends() {

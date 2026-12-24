@@ -467,6 +467,30 @@ fn the_export_tab_compiles_then_restarts_into_native() {
 }
 
 #[test]
+fn a_ready_native_build_waits_until_the_match_is_left() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::Export);
+    let mut playing = GameSnapshot {
+        native: NativeStatus::Ready,
+        in_match: true,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &playing);
+    assert!(label(&frame, "Restart in Native").is_none());
+    assert!(label(&frame, "Leave the match to restart in native.").is_some());
+    click(&mut ui, &frame, "Local Native AOT");
+    assert!(game_frame(&mut ui, &playing).commands.is_empty());
+
+    playing.in_match = false;
+    let frame = game_frame(&mut ui, &playing);
+    click(&mut ui, &frame, "Local Native AOT");
+    assert_eq!(
+        game_frame(&mut ui, &playing).commands,
+        [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
+    );
+}
+
+#[test]
 fn small_windows_keep_play_and_the_shelf_visible() {
     for size in [(800, 500), (800, 600), (1024, 640)] {
         let mut ui = CouchUi::new();

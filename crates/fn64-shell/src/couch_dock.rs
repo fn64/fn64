@@ -34,6 +34,7 @@ pub struct DockHost<'a> {
     pub engine: EngineMode,
     pub native: NativeStatus<'a>,
     pub automatic_native: Option<bool>,
+    pub in_match: bool,
     pub save_states: &'a SaveStateBoard,
     pub state_slot: StateSlot,
 }
@@ -334,6 +335,7 @@ impl CouchDock {
             engine: host.engine,
             native: host.native,
             automatic_native: host.automatic_native,
+            in_match: host.in_match,
             visuals: visuals(host.video),
             frame_rate: Some(crate::overlay::frame_rate_to_ui(
                 host.video.effective_frame_rate(),
@@ -683,6 +685,7 @@ mod tests {
             engine: EngineMode::InstantPlay,
             native: NativeStatus::InstantReady,
             automatic_native: None,
+            in_match: false,
             save_states: &board,
             state_slot: StateSlot::One,
         };
