@@ -324,10 +324,12 @@ pub struct Bound {
 }
 
 /// Resolve `rom`'s script for a run of `run_fields`. Reads files only. The driven run must use
-/// the whole script; the shorter muted runs use its opening rows. All begin with the same save.
+/// the whole script; the shorter muted runs use its opening rows. All begin with the same save,
+/// which the run must not overwrite when it writes to `out_dir`.
 pub fn bind(
     table: &Path,
     rom: &Path,
+    out_dir: &Path,
     run_fields: u64,
     mute_from: Option<u64>,
 ) -> Result<Bound, Rejection> {
@@ -354,6 +356,7 @@ pub fn bind(
     if let Some(from) = mute_from.filter(|&from| from >= run_fields.saturating_sub(1)) {
         return Err(Rejection::Mute { from, run: run_fields });
     }
+    entry.start.0.check_apart_from(out_dir, &rom)?;
     let start = entry.start.0.load(&rom)?;
     let binding = Binding {
         table_sha256: table.sha256,

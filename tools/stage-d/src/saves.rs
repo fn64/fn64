@@ -3,6 +3,7 @@
 
 use crate::power_on::Held;
 use crate::save_manifest::sha256_hex;
+use fn64_runtime::SaveStorage as _;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -42,38 +43,53 @@ impl fn64_runtime::SaveStorage for CountedFile {
     }
 }
 
-pub fn open_cart(path: &Path, ty: fn64_runtime::SaveType, counts: Arc<SaveCounts>) -> io::Result<CountedFile> {
+/// The store, and what the guest finds in it: opening fills a short file up to the device's size.
+/// The read made here to say so is not counted.
+pub fn open_cart(path: &Path, ty: fn64_runtime::SaveType, counts: Arc<SaveCounts>) -> io::Result<(CountedFile, Held)> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let inner = fn64_runtime::FileSaveStorage::open_for_device(path, ty)?;
-    Ok(CountedFile { inner, counts })
+    let mut inner = fn64_runtime::FileSaveStorage::open_for_device(path, ty)?;
+    let mut image = vec![0; inner.len()];
+    inner.read_into(0, &mut image);
+    Ok((CountedFile { inner, counts }, cart_image_held(&image)))
 }
 
-fn held(path: &Path, blank: impl FnOnce(&[u8]) -> bool) -> io::Result<Held> {
+fn held(blank: bool, image: &[u8]) -> Held {
+    if blank { Held::Blank } else { Held::Sha256(sha256_hex(image)) }
+}
+
+/// Nothing but the erased fill (`0xFF`) is blank.
+fn cart_image_held(image: &[u8]) -> Held {
+    held(image.iter().all(|&b| b == 0xFF), image)
+}
+
+/// A freshly formatted pak is blank.
+pub fn pak_image_held(image: &[u8]) -> Held {
+    held(image == fn64_runtime::ControllerPak::new().raw_image(), image)
+}
+
+/// A missing file is blank.
+fn file_held(path: &Path, image_held: impl FnOnce(&[u8]) -> Held) -> io::Result<Held> {
     match fs::read(path) {
-        Ok(bytes) if blank(&bytes) => Ok(Held::Blank),
-        Ok(bytes) => Ok(Held::Sha256(sha256_hex(&bytes))),
+        Ok(bytes) => Ok(image_held(&bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Held::Blank),
         Err(err) => Err(err),
     }
 }
 
-/// The cartridge save. A missing file is blank, and so is nothing but the erased fill (`0xFF`).
 pub fn cart_held(path: &Path) -> io::Result<Held> {
-    held(path, |bytes| bytes.iter().all(|&b| b == 0xFF))
+    file_held(path, cart_image_held)
 }
 
-/// The Controller Pak image. A missing file is blank, and so is a freshly formatted pak.
 pub fn pak_held(path: &Path) -> io::Result<Held> {
-    held(path, |bytes| bytes == fn64_runtime::ControllerPak::new().raw_image())
+    file_held(path, pak_image_held)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fn64_boot_harness::save_file::{save_path_for_sha, write_atomic, ControllerPakFile};
-    use fn64_runtime::SaveStorage as _;
     use std::path::PathBuf;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -90,21 +106,38 @@ mod tests {
         let path = save_path_for_sha(&dir, SHA);
         assert_eq!(cart_held(&path).unwrap(), Held::Blank, "no file yet");
         let counts = Arc::new(SaveCounts::default());
-        let mut first = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
+        let (mut first, found) = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
+        assert_eq!(found, Held::Blank);
         assert_eq!(first.len(), 512);
         assert_eq!(cart_held(&path).unwrap(), Held::Blank, "a fresh store is the erased fill");
         first.write_from(8, &[1, 2, 3]);
         drop(first);
         let on_disk = sha256_hex(&fs::read(&path).unwrap());
-        assert_eq!(cart_held(&path).unwrap(), Held::Sha256(on_disk), "written through before any flush");
+        assert_eq!(cart_held(&path).unwrap(), Held::Sha256(on_disk.clone()), "written through before any flush");
         assert_eq!(counts.writes.load(Ordering::Relaxed), 1);
 
         let again = Arc::new(SaveCounts::default());
-        let mut second = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, again.clone()).unwrap();
+        let (mut second, found) = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, again.clone()).unwrap();
+        assert_eq!((found, again.reads.load(Ordering::Relaxed)), (Held::Sha256(on_disk), 0));
         let mut buf = [0u8; 4];
         second.read_into(7, &mut buf);
         assert_eq!(buf, [0xFF, 1, 2, 3]);
         assert_eq!(again.reads.load(Ordering::Relaxed), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_short_save_is_what_the_guest_finds_and_a_pak_what_was_loaded() {
+        let dir = scratch("short");
+        let path = save_path_for_sha(&dir, SHA);
+        fs::create_dir_all(&dir).unwrap();
+        let counts = Arc::new(SaveCounts::default());
+        for (bytes, padded) in [(vec![1; 511], Some([vec![1; 511], vec![0xFF]].concat())), (vec![0xFF; 3], None)] {
+            fs::write(&path, &bytes).unwrap();
+            let (_, found) = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
+            assert_eq!(found, padded.map_or(Held::Blank, |image| Held::Sha256(sha256_hex(&image))));
+        }
+        assert_eq!(counts.reads.load(Ordering::Relaxed), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from pathlib import Path
@@ -26,6 +27,8 @@ STAMP_TEXT = {"timing_revision": re.compile(r"[a-z0-9-]{1,32}"), "policy_digest"
 # What a `start` may name, with the exact size of a file for it. "neutral" is the boot's own choice.
 SAVE_BYTES = {"neutral": None, "sram": 32 << 10, "eeprom4k": 512, "eeprom16k": 2 << 10, "flash": 128 << 10}
 PAK_BYTES = 32 << 10
+# The save devices as a record and as a `start` name them. "neutral" may be any of them.
+DEVICES = {"SramBanked": "sram", "Eeprom4k": "eeprom4k", "Eeprom16k": "eeprom16k", "FlashRam": "flash"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -139,6 +142,31 @@ def starts_from_save(record: dict) -> bool:
     return any(isinstance(record[key], dict) for key in ("save", "controller_pak"))
 
 
+def is_output(file: Path, out: Path, folders: list[Path]) -> bool:
+    """Would writing to a run's files write over `file`? It is under `out`, or a name already in one
+    of `folders` leads to the same file."""
+    if file.resolve().is_relative_to(out.resolve()):
+        return True
+    try:
+        same = file.stat()
+    except FileNotFoundError:
+        return False
+    for folder in folders:
+        for name in folder.iterdir() if folder.is_dir() else ():
+            if name.exists() and os.path.samestat(name.stat(), same):
+                return True
+    return False
+
+
+def began_as(power_on, start: dict) -> bool:
+    """Does a record's `power_on` say what its script's `start` record says?"""
+    if not isinstance(power_on, dict) or not isinstance(power_on.get("save_type"), str):
+        return False
+    device = DEVICES.get(power_on["save_type"])
+    return (device is not None and start["save_type"] in ("neutral", device)
+            and all(power_on.get(key) == start[key] for key in ("save", "controller_pak")))
+
+
 class Start:
     """A script's `start`: what the cartridge save and the Controller Pak hold at power-on.
     `src/field_scripts/start.rs` makes the same checks and loads the files."""
@@ -157,6 +185,12 @@ class Start:
         }
         need(start["save_type"] != "neutral" or self.record["save"] == "blank",
              f"starting save {self.rom}: a file needs a save_type other than neutral")
+
+    def check_apart_from(self, out: Path, folders: list[Path]) -> None:
+        for key, what in (("save", "starting save"), ("controller_pak", "Controller Pak")):
+            if isinstance(self.start[key], dict):
+                need(not is_output(Path(self.start[key]["path"]), out, folders),
+                     f"{what} {self.rom}: the file is in --out, or is the same file as one there")
 
     def check_files(self) -> None:
         """Each file is the one named and fits its device. The probe checks this again on the bytes

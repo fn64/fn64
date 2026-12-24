@@ -17,8 +17,6 @@ const PIF_BLOCK: u32 = 0x0012_0000;
 const FRAMEBUFFER: u32 = 0x0020_0000;
 const SAVE_COPY: u32 = 0x0013_0000;
 const CHILD_ARGS: &str = "STAGE_D_SYNTHETIC_CHILD_ARGS";
-/// Set, the child boots another image than the one its script was bound to.
-const CHILD_SWAPS_ROM: &str = "STAGE_D_SYNTHETIC_CHILD_SWAPS_ROM";
 /// Set, the child panics at boot; "locked" does it where the panic hook cannot read the run.
 const CHILD_PANICS: &str = "STAGE_D_SYNTHETIC_CHILD_PANICS";
 
@@ -189,11 +187,8 @@ fn cartridge(burst_at: Option<i32>, seed: Seed) -> Vec<u8> {
 fn synthetic_child() {
     let Ok(args) = std::env::var(CHILD_ARGS) else { return };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
-    run(parse_args(args), |args, options| {
-        let mut rom = std::fs::read(&args.rom).unwrap();
-        if std::env::var_os(CHILD_SWAPS_ROM).is_some() {
-            rom[0x3f] ^= 1;
-        }
+    run(parse_args(args), |rom, options| {
+        let rom = fn64_discover_core::rom::normalize(&rom).unwrap().bytes.to_vec();
         match std::env::var(CHILD_PANICS).as_deref() {
             Ok("locked") => with_run(|_| panic!("synthetic panic")),
             Ok(_) => panic!("synthetic panic"),
@@ -233,6 +228,23 @@ impl Lab {
         Self { dir, rom }
     }
 
+    /// Whoever reads the ROM first gets it as it is; every later reader gets `then`.
+    fn change_rom_after_one_read(&self, then: &[u8]) -> std::thread::JoinHandle<()> {
+        let [path, pipe, other] = ["rom.z64", "pipe", "then.z64"].map(|name| self.dir.join(name));
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        std::fs::write(&other, then).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&pipe, &path).unwrap();
+        let (first, scratch) = (self.rom.clone(), self.dir.join("link"));
+        std::thread::spawn(move || {
+            // Opens once the reader has, and the reader waits for the end of the file.
+            let mut pipe = std::fs::File::options().write(true).open(pipe).unwrap();
+            std::os::unix::fs::symlink(&other, &scratch).unwrap();
+            std::fs::rename(&scratch, &path).unwrap();
+            pipe.write_all(&first).unwrap();
+        })
+    }
+
     fn at(&self, name: &str) -> String {
         self.dir.join(name).to_str().unwrap().to_string()
     }
@@ -262,7 +274,7 @@ impl Lab {
             .unwrap();
         let record = std::fs::read(self.dir.join(out).join("run.json")).ok();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        (output.status.code().unwrap_or(-1), record.map(|r| serde_json::from_slice(&r).unwrap()), stderr)
+        (output.status.code().unwrap_or(-1), record.and_then(|r| serde_json::from_slice(&r).ok()), stderr)
     }
 
     /// The stamp of a plain run of the synthetic cartridge.
@@ -652,19 +664,99 @@ fn a_refused_script_leaves_no_output_directory() {
 
 #[test]
 fn a_rom_that_changed_after_its_script_was_bound_is_refused() {
-    let lab = Lab::new("swapped");
-    let table = lab.table("t", &rows(60, &[]));
-    let (code, record, stderr) = lab.probe_with(
-        "out",
-        60,
-        &["--field-scripts", &table, "--rcp-trace", "0:1"],
-        &[(CHILD_SWAPS_ROM, "1")],
-    );
-    assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
-    assert!(stderr.contains("field-scripts refused: the ROM changed after its script was bound"), "{stderr}");
-    assert!(record.is_none());
-    // The trace is never opened over an old one, so a refusal must not leave one behind.
-    assert!(!lab.dir.join("out/rcp-trace.log").exists());
+    let mut other = cartridge(None, Seed::One);
+    other[0x3f] ^= 1;
+    // The same game in another byte order has the script's key, but is another file.
+    let reordered = rom_in_byte_pairs();
+    for (name, then, why) in [
+        ("other", other, "the ROM changed after its script was bound"),
+        ("reordered", reordered, "raw_file_key"),
+    ] {
+        let lab = Lab::new(&format!("swapped-{name}"));
+        let table = lab.table("t", &rows(60, &[]));
+        let change = lab.change_rom_after_one_read(&then);
+        let (code, record, stderr) = lab.probe("out", 60, &["--field-scripts", &table, "--rcp-trace", "0:1"]);
+        change.join().unwrap();
+        assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{stderr}");
+        assert!(stderr.contains("field-scripts refused: ") && stderr.contains(why), "{stderr}");
+        assert!(record.is_none());
+        // The trace is never opened over an old one, so a refusal must not leave one behind.
+        assert!(!lab.dir.join("out/rcp-trace.log").exists());
+    }
+}
+
+/// The plain cartridge's file with each pair of bytes swapped.
+fn rom_in_byte_pairs() -> Vec<u8> {
+    cartridge(None, Seed::One).as_chunks::<2>().0.iter().flat_map(|p| [p[1], p[0]]).collect()
+}
+
+#[test]
+fn the_stamp_names_the_rom_file_that_booted_not_a_later_one() {
+    let lab = Lab::new("one-read");
+    let policy = lab.at("policy.toml");
+    std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
+    let change = lab.change_rom_after_one_read(&cartridge(None, Seed::Count));
+    let (code, record, stderr) = lab.probe("out", 2, &["--policy", &policy]);
+    change.join().unwrap();
+    assert_eq!(code, 0, "{stderr}");
+    let record = record.unwrap();
+    // The file is in the normalized byte order, so both digests are of the same bytes.
+    let rom = save_manifest::sha256_hex(&lab.rom);
+    assert_eq!((&record["rom_sha256"], &record["timing_stamp"]["raw_file_key"]), (&json!(rom), &json!(rom[..12])));
+}
+
+#[test]
+fn a_run_from_a_short_save_says_what_the_guest_found() {
+    let lab = Lab::new("short-save");
+    let (policy, saves) = (lab.at("policy.toml"), lab.at("saves"));
+    std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
+    let path = save_file::save_path_for_sha(std::path::Path::new(&saves), &save_manifest::sha256_hex(&lab.rom));
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::write(&path, [1; 511]).unwrap();
+    let (code, record, stderr) =
+        lab.probe("out", 2, &["--policy", &policy, "--save-dir", &saves, "--save-type", "eeprom4k"]);
+    assert_eq!(code, 0, "{stderr}");
+    let record = record.unwrap();
+    let mut found = vec![1; 511];
+    found.push(0xff);
+    assert_eq!(record["power_on"]["save"], json!({"sha256": save_manifest::sha256_hex(&found)}));
+    assert_eq!((&record["save"]["reads"], std::fs::read(&path).unwrap()), (&json!(0), found));
+}
+
+#[test]
+fn a_starting_file_the_run_would_write_over_is_refused_and_kept() {
+    let bytes = vec![1; fn64_runtime::SaveType::SramBanked.byte_len()];
+    let mut pak = fn64_runtime::ControllerPak::new().raw_image().to_vec();
+    *pak.last_mut().unwrap() ^= 0x5a;
+    type Place = fn(&std::path::Path, &std::path::Path);
+    let places: [(&str, &str, Place); 5] = [
+        ("named", "out/run.json", |_, _| {}),
+        ("inside", "out/deeper/a.sav", |_, _| {}),
+        ("hard-link", "kept", |file, out| std::fs::hard_link(file, out.join("run.json.tmp")).unwrap()),
+        ("symlink", "kept", |file, out| std::os::unix::fs::symlink(file, out.join("snap-00060.png")).unwrap()),
+        ("apart", "kept", |_, out| std::fs::write(out.join("run.json.tmp"), "left over").unwrap()),
+    ];
+    for (name, at, place) in places {
+        for (key, bytes) in [("save", &bytes), ("controller_pak", &pak)] {
+            let lab = Lab::new(&format!("output-{name}-{key}"));
+            let (file, out) = (lab.dir.join(at), lab.dir.join("out"));
+            std::fs::create_dir_all(out.join("deeper")).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            place(&file, &out);
+            let table = lab.changed_table("t", &rows(2, &[]), |entry| {
+                entry["start"] = json!({"save_type": "sram", "save": "blank", "controller_pak": "none"});
+                entry["start"][key] = json!({"path": file, "sha256": save_manifest::sha256_hex(bytes)});
+            });
+            let (code, _, stderr) = lab.probe("out", 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
+            assert_eq!(&std::fs::read(&file).unwrap(), bytes, "{name} {key}");
+            if name == "apart" {
+                assert_eq!(code, 0, "{stderr}");
+                continue;
+            }
+            assert_eq!(code, field_scripts::HARNESS_FAILURE_EXIT, "{name} {key}: {stderr}");
+            assert!(stderr.contains("the run's output directory") && !stderr.contains("kept"), "{stderr}");
+        }
+    }
 }
 
 #[test]

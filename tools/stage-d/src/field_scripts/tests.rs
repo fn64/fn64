@@ -84,7 +84,7 @@ impl Case {
     }
 
     fn bind_text(&self, table: &[u8], fields: u64, mute: Option<u64>) -> Result<Bound, Rejection> {
-        named(bind(&self.files.write("table.json", table), &self.rom, fields, mute))
+        named(bind(&self.files.write("table.json", table), &self.rom, &self.files.0.join("out"), fields, mute))
     }
 
     fn bind(&self, change: impl FnOnce(&mut Value)) -> Result<Bound, Rejection> {
@@ -377,11 +377,11 @@ fn symlinks_are_refused_for_the_table_and_the_script_but_not_the_rom() {
     };
     let table = case.files.write("real.json", table(&case.script, |_| {}).to_string().as_bytes());
     let rom = link("rom-link", &case.rom);
-    assert!(bind(&table, &rom, ROWS, None).is_ok());
     let absent = case.files.0.join("absent");
+    assert!(bind(&table, &rom, &absent, ROWS, None).is_ok());
     for (index, target) in [&table, &absent, &case.files.0].into_iter().enumerate() {
         let linked = link(&format!("table-{index}"), target);
-        assert_eq!(named(bind(&linked, &rom, ROWS, None)).err(), Some(Rejection::NotAFile(Source::Table)));
+        assert_eq!(named(bind(&linked, &rom, &absent, ROWS, None)).err(), Some(Rejection::NotAFile(Source::Table)));
     }
     for (index, target) in [&case.script, &absent, &case.files.0].into_iter().enumerate() {
         let linked = link(&format!("script-{index}"), target);
@@ -394,7 +394,7 @@ fn oversized_and_irregular_files_are_refused_before_they_are_read() {
     let case = Case::new("size");
     let huge = case.files.write("huge.json", b"");
     std::fs::File::options().write(true).open(&huge).unwrap().set_len(1 << 40).unwrap();
-    assert_eq!(named(bind(&huge, &case.rom, ROWS, None)).err(), Some(Rejection::TooLarge(Source::Table)));
+    assert_eq!(named(bind(&huge, &case.rom, Path::new("/absent"), ROWS, None)).err(), Some(Rejection::TooLarge(Source::Table)));
     assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(huge)), Rejection::TooLarge(script()));
     let dir = case.files.0.clone();
     assert_eq!(case.refused(|doc| entry(doc)["path"] = json!(dir)), Rejection::NotAFile(script()));

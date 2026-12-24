@@ -78,7 +78,15 @@ pub fn boot_with_program(
     options: BootOptions,
     generated: Option<GeneratedProgram>,
 ) -> BootInfo {
-    let raw = std::fs::read(rom_path).expect("read rom");
+    boot_rom(std::fs::read(rom_path).expect("read rom"), options, generated)
+}
+
+/// The boot of a ROM file already read, for a caller that must know which bytes it booted.
+pub fn boot_rom(
+    raw: Vec<u8>,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+) -> BootInfo {
     let prepared = PreparedRom::discover(
         &raw,
         DiscoverOptions {

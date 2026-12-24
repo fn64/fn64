@@ -31,8 +31,6 @@ UNREPEATABLE = {
     "stopped_by": "it was stopped early",
     "save_binding": "it used declared save hardware",
 }
-# The save devices as a record and as a table's `start` name them.
-DEVICES = {"SramBanked": "sram", "Eeprom4k": "eeprom4k", "Eeprom16k": "eeprom16k", "FlashRam": "flash"}
 # These hold a field number, and 0 is one.
 CUT_SHORT = {"stopped_at_divergence": "it stopped at a divergence", "mute_from": "its input was muted"}
 
@@ -81,8 +79,8 @@ def start_of(run: dict, files: dict[str, Path]) -> dict:
     """The table's `start` for what the run began with. `files` holds the given saves by digest."""
     began = run.get("power_on")
     need(isinstance(began, dict) and set(began) == {"save_type", "save", "controller_pak"}
-         and isinstance(began["save_type"], str) and began["save_type"] in DEVICES, "it does not say what it began with")
-    start = {"save_type": DEVICES[began["save_type"]]}
+         and isinstance(began["save_type"], str) and began["save_type"] in field_scripts.DEVICES, "it does not say what it began with")
+    start = {"save_type": field_scripts.DEVICES[began["save_type"]]}
     for key, what in (("save", "save"), ("controller_pak", "Controller Pak")):
         held = began[key]
         if isinstance(held, dict):

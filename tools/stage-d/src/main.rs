@@ -191,6 +191,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
                 let path = value("--stop-on-divergence-from");
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
                 let run: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+                assert!(run["schema"] == SCHEMA, "{path} is not a {SCHEMA} record, so no run stops where it differs");
                 let frames = run["trace"]["frame"]
                     .as_array()
                     .unwrap_or_else(|| panic!("{path} has no trace.frame array"))
@@ -538,17 +539,24 @@ fn record<'a>(run: &'a Run, args: &Args, policy_id: &'a (String, String), crash:
     }
 }
 
+/// Through a scratch file made here, never one that was there: that could be another name of a file
+/// worth keeping.
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::File::create_new(&tmp)?.write_all(bytes)?;
+    std::fs::rename(tmp, path)
+}
+
 fn write_record(run: &Run, args: &Args, crash: Option<CrashInfo>) -> std::io::Result<()> {
     let record = record(run, args, POLICY_ID.get().expect("policy id set before boot"), crash);
-    let tmp = args.out_dir.join("run.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
-    std::fs::rename(tmp, args.out_dir.join("run.json"))?;
+    replace_file(&args.out_dir.join("run.json"), &serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
     // Secondary evidence, like the census: a failed write never costs run.json.
     if let Some(rows) = &run.audio_stages {
-        let tmp = args.out_dir.join("audio-stages.json.tmp");
-        let wrote = std::fs::write(&tmp, audio_stages_json(rows).to_string())
-            .and_then(|()| std::fs::rename(tmp, args.out_dir.join("audio-stages.json")));
-        if let Err(e) = wrote {
+        if let Err(e) = replace_file(&args.out_dir.join("audio-stages.json"), audio_stages_json(rows).to_string().as_bytes()) {
             let _ = writeln!(std::io::stderr(), "[stage-d] audio-stages.json write failed: {e}");
         }
     }
@@ -645,10 +653,7 @@ fn install_panic_hook() {
                     "schema": args.schema(),
                     "crash": {"location": location, "message": message, "field": null},
                 });
-                let tmp = args.out_dir.join("run.json.tmp");
-                if std::fs::write(&tmp, minimal.to_string()).is_ok() {
-                    let _ = std::fs::rename(tmp, args.out_dir.join("run.json"));
-                }
+                let _ = replace_file(&args.out_dir.join("run.json"), minimal.to_string().as_bytes());
                 std::process::exit(3)
             }
         }
@@ -817,9 +822,7 @@ fn stop_for_harness_failure(args: &Args, failure: &field_scripts::SkippedInput) 
             "timing_stamp": run.timing_stamp,
         })
     });
-    let tmp = args.out_dir.join("run.json.tmp");
-    let wrote = std::fs::write(&tmp, record.to_string())
-        .and_then(|()| std::fs::rename(tmp, args.out_dir.join("run.json")));
+    let wrote = replace_file(&args.out_dir.join("run.json"), record.to_string().as_bytes());
     // Not a panic: its hook would park this thread. `stage_d.py` makes the record from this line.
     if let Err(e) = wrote {
         eprintln!("[stage-d] harness failure: {failure}; run.json write failed: {e}");
@@ -834,12 +837,14 @@ fn refuse_script(why: &dyn std::fmt::Display) -> ! {
 }
 
 fn main() {
-    run(parse_args(std::env::args().skip(1)), |args, options| boot::boot_with(&args.rom, options));
+    run(parse_args(std::env::args().skip(1)), |rom, options| boot::boot_rom(rom, options, None));
 }
 
-fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo) {
+/// `boot` gets the ROM file's contents, whose digest is in the run's timing stamp.
+fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootInfo) {
     let script = args.field_scripts.as_deref().map(|table| {
-        field_scripts::bind(table, &args.rom, args.fields, args.mute_from).unwrap_or_else(|rejection| refuse_script(&rejection))
+        field_scripts::bind(table, &args.rom, &args.out_dir, args.fields, args.mute_from)
+            .unwrap_or_else(|rejection| refuse_script(&rejection))
     });
     let bound = args.save_manifest.as_deref().map(|manifest| {
         save_manifest::bind(manifest, &args.rom, args.save_dir.as_deref()).unwrap_or_else(|rejection| {
@@ -916,8 +921,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         let (counts, cart_at_start) = (counts.clone(), cart_at_start.clone());
         Box::new(move |ty: fn64_runtime::SaveType, sha: &str| {
             let path = save_file::save_path_for_sha(&dir, sha);
-            let held = saves::cart_held(&path).unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
-            let cart = saves::open_cart(&path, ty, counts)
+            let (cart, held) = saves::open_cart(&path, ty, counts)
                 .unwrap_or_else(|e| panic!("--save-dir: {}: {e}", path.display()));
             cart_at_start.set(Some((path, held)));
             Box::new(cart) as Box<dyn fn64_runtime::SaveStorage>
@@ -931,10 +935,11 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         }
         None => save_storage,
     };
-    let rom_file_sha256 = save_manifest::sha256_hex(&std::fs::read(&args.rom).expect("read rom"));
+    let rom = std::fs::read(&args.rom).expect("read rom");
+    let rom_file_sha256 = save_manifest::sha256_hex(&rom);
     let entry_count = clock_shift.map(|shift| shift.entry_count);
     let info = boot(
-        &args,
+        rom,
         boot::BootOptions {
             save_type,
             audio: Some(audio.backend()),
@@ -976,7 +981,7 @@ fn run(args: Args, boot: impl FnOnce(&Args, boot::BootOptions) -> boot::BootInfo
         let (file, pak) = save_file::ControllerPakFile::open(dir, &info.rom_sha256_hex)
             .unwrap_or_else(|e| panic!("--controller-pak: {e}"));
         let existed = file.path().exists();
-        power_on.controller_pak = saves::pak_held(file.path()).expect("read the Controller Pak image");
+        power_on.controller_pak = saves::pak_image_held(pak.raw_image());
         fn64_abi::attach_controller_pak(0, pak);
         (file, existed)
     });
@@ -1354,6 +1359,43 @@ mod tests {
         assert!(parsed(&["--rcp-trace", "5:9:0:100"]).unwrap().rcp_trace.is_some());
         assert!(parsed(&["--rcp-trace", "0:0"]).is_err());
         assert!(parsed(&["--rcp-trace", "1:2", "--rcp-trace", "2:3"]).is_err());
+    }
+
+    #[test]
+    fn a_control_stops_only_where_an_ordinary_run_differs() {
+        let path = std::env::temp_dir().join(format!("fn64-stage-d-reference-{}.json", std::process::id()));
+        let reference = |schema: Option<&str>| {
+            let mut run = serde_json::json!({"trace": {"frame": ["", "00ff"]}});
+            if let Some(schema) = schema {
+                run["schema"] = schema.into();
+            }
+            std::fs::write(&path, run.to_string()).unwrap();
+            parsed(&["--stop-on-divergence-from", path.to_str().unwrap()]).map(|args| args.stop_on_divergence_from)
+        };
+        assert_eq!(reference(Some("fn64.stage-d.run.v1")).unwrap().unwrap(), ["", "00ff"]);
+        for schema in [None, Some(UNCHECKED_SCHEMA), Some(SHIFTED_SCHEMA), Some("fn64.stage-d.run.v2")] {
+            let why = reference(schema).err().unwrap();
+            assert!(why.contains("is not a fn64.stage-d.run.v1 record"), "{why}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_never_writes_into_a_file_that_was_there() {
+        let dir = std::env::temp_dir().join(format!("fn64-stage-d-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, path) = (dir.join("kept"), dir.join("run.json"));
+        std::fs::write(&kept, "kept").unwrap();
+        std::fs::hard_link(&kept, dir.join("run.json.tmp")).unwrap();
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        for text in ["first", "second"] {
+            replace_file(&path, text.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no scratch file is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

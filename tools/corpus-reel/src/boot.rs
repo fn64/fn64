@@ -3,6 +3,6 @@
 
 #[allow(unused_imports)] // each including tool uses a different subset
 pub use fn64_session::{
-    headless::{boot, boot_with, boot_with_program, BootInfo, BootOptions, SaveOpener},
+    headless::{boot, boot_rom, boot_with, boot_with_program, BootInfo, BootOptions, SaveOpener},
     GeneratedProgram,
 };

@@ -109,9 +109,15 @@ def load_criteria(path: Path = HERE / "criteria.toml") -> dict:
 
 
 def write_json(path: Path, value) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, indent=1, sort_keys=True))
-    os.chmod(tmp, 0o600)
+    replace_file(path, path.with_suffix(path.suffix + ".tmp"), json.dumps(value, indent=1, sort_keys=True).encode())
+
+
+def replace_file(path: Path, tmp: Path, data: bytes) -> None:
+    """Through a scratch file made here, never one that was there: that could be another name of a
+    file worth keeping."""
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data)
     tmp.replace(path)
 
 
@@ -305,10 +311,34 @@ def field_script_matches(run: dict, expected: dict | None) -> bool:
     same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # noqa: E731
     if not same(run.get("field_script"), expected):
         return False
-    # A crash during boot precedes the ROM digest and the stamp, which are written together.
+    # A crash during boot precedes the ROM digest, the stamp and `power_on`, which are written together.
     if run.get("rom_sha256") is None:
         return bool(run.get("crash"))
-    return run["rom_sha256"] == expected["input_digest"] and same(run.get("timing_stamp"), expected["timing_stamp"])
+    return (run["rom_sha256"] == expected["input_digest"] and same(run.get("timing_stamp"), expected["timing_stamp"])
+            and field_scripts.began_as(run.get("power_on"), expected["start"]))
+
+
+def booted(run: dict | None) -> bool:
+    return bool(run) and (run.get("rom_sha256") is not None or bool((run.get("trace") or {}).get("frame")))
+
+
+def began_with_save(run: dict) -> bool:
+    """Did the cartridge save or the Controller Pak hold anything written before the run? Records
+    from before `power_on` say so in `save`."""
+    power_on, save = run.get("power_on") or {}, run.get("save") or {}
+    return (any(isinstance(power_on.get(key), dict) for key in ("save", "controller_pak"))
+            or bool(save.get("written_at_start")) or bool((save.get("pak") or {}).get("written_at_start")))
+
+
+def check_roles(records) -> None:
+    """Refuse one ROM's records unless they can be compared: all from one timing stamp, or all from
+    before there were stamps, and none of the generic player's from a save. A record without a boot
+    has nothing to compare."""
+    runs = [r for r in records if booted(r)]
+    if len({json.dumps(r.get("timing_stamp"), sort_keys=True) for r in runs}) > 1:
+        raise UnknownRun("the runs of one ROM have different timing stamps, so they are never compared; use another --out")
+    if any("field_script" not in r and began_with_save(r) for r in runs):
+        raise UnknownRun("a run of the generic player began with a save, so it is never resumed or scored")
 
 
 def harness_failure(records) -> str | None:
@@ -332,6 +362,7 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
     for role, record in zip(ROLES, (driven, control, probe)):
         if record is not None:
             known_run(record, f"the {role} run")
+    check_roles((driven, control, probe))
     out: dict = {"d0": False, "d1": False, "d2": False}
     if driven is None or "trace" not in driven:
         if driven and SAVE_REJECTED in driven:
@@ -661,15 +692,19 @@ def replay(crit: dict, run_role) -> tuple[dict | None, dict | None, dict | None]
     seconds, mute_from_s)` captures or loads one; a role that could not decide
     anything is never asked for and comes back as None."""
     driven = run_role("driven", crit["driven_s"], None)
+    check_roles([driven])
     if not driven or "trace" not in driven or not delivered_presses(driven):
         return driven, None, None
     horizon = min(crit["d1_horizon_s"], -(-len(driven["trace"]["frame"]) // FPS))
     control = run_role("control", horizon, 0)
+    check_roles((driven, control))
     d1 = responds(driven, control, 0, crit) if control and "trace" in control else {"verdict": "missing"}
     probe_end = crit["probe_at_s"] + crit["probe_len_s"]
     if d1["verdict"] != "responds" or len(driven["trace"]["frame"]) < probe_end * FPS:
         return driven, control, None
-    return driven, control, run_role("probe", probe_end, crit["probe_at_s"])
+    probe = run_role("probe", probe_end, crit["probe_at_s"])
+    check_roles((driven, control, probe))
+    return driven, control, probe
 
 
 def capture_role(args, gate: Gate, rom: Path, root: Path, role: str, seconds: float,
@@ -716,10 +751,19 @@ def bind_scripts(out: Path, table: Path | None, sel: list[dict], crit: dict) -> 
     """The same for a field-script table, once it has a usable script for every selected ROM."""
     def validate(data: bytes) -> None:
         accepted = field_scripts.Table(data)
+        check_starting_files(accepted, out, sel)
         for script in scripts_of(accepted, sel, crit).values():
             accepted.check_files(script["input_digest"])
 
     return bind_pin(out, FIELD_SCRIPTS_PIN, table, "--field-scripts", read_table, validate)
+
+
+def check_starting_files(table: field_scripts.Table, out: Path, sel: list[dict]) -> None:
+    """Refuse a starting file that writing to `out` would write over."""
+    runs = [out / "runs" / e["sha256"][:12] for e in sel]
+    folders = [out, *(root / role for root in runs for role in ROLES)]
+    for start in table.starts.values():
+        start.check_apart_from(out, folders)
 
 
 def read_table(path: Path) -> bytes:
@@ -743,10 +787,7 @@ def bind_pin(out: Path, name: str, source: Path | None, flag: str, read, validat
     if pinned is None:
         if (out / "runs").exists():
             raise SystemExit(f"stage_d: this --out holds neutral runs; use another for {flag}")
-        tmp = pin.with_suffix(".tmp")
-        tmp.write_bytes(data)
-        os.chmod(tmp, 0o600)
-        tmp.replace(pin)
+        replace_file(pin, pin.with_suffix(".tmp"), data)
     elif pinned != data:
         raise SystemExit(f"stage_d: this --out is bound to another {what}; use another")
     return pin
@@ -789,13 +830,16 @@ def scripts_of(table: field_scripts.Table, sel: list[dict], crit: dict) -> dict[
 
 
 def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dict] | None:
-    """Refuse `out` if a record there does not name the script its table, or none, gives its ROM.
+    """Refuse `out` if a record there does not name the script its table, or none, gives its ROM, or
+    cannot be compared with the ROM's others.
     Returns what each ROM of a scripted directory plays, or None."""
     pin = out / FIELD_SCRIPTS_PIN
     scripts = None
     if os.path.lexists(pin):
         try:
-            scripts = scripts_of(field_scripts.Table(read_table(pin)), sel, crit)
+            table = field_scripts.Table(read_table(pin))
+            check_starting_files(table, out, sel)
+            scripts = scripts_of(table, sel, crit)
         except field_scripts.TableError as e:
             raise SystemExit(f"stage_d: cannot check field scripts: {e}") from None
     for e in sel:
@@ -804,6 +848,10 @@ def check_field_scripts(out: Path, sel: list[dict], crit: dict) -> dict[str, dic
         records = [r for role in ROLES if (r := load_run(out / "runs" / key / role / "run.json"))]
         if not all(field_script_matches(r, expected) for r in records):
             raise SystemExit(f"stage_d: runs/{key}: a record was made with other input")
+        try:
+            check_roles(records)
+        except UnknownRun as error:
+            raise UnknownRun(f"runs/{key}: {error}") from None
     return scripts
 
 
@@ -828,6 +876,7 @@ def cmd_run(args) -> None:
     args.run_slot = run_slot_prefix()
     threads = []
     pending = list(sel)
+    refused = []
     lock = threading.Lock()
 
     def worker():
@@ -836,7 +885,13 @@ def cmd_run(args) -> None:
                 if not pending:
                     return
                 entry = pending.pop(0)
-            rom_pipeline(args, gate, criteria_for(crit, scripts.get(entry["sha256"])), entry)
+            try:
+                rom_pipeline(args, gate, criteria_for(crit, scripts.get(entry["sha256"])), entry)
+            except UnknownRun as e:
+                refused.append(f"runs/{entry['sha256'][:12]}: {e}")
+                with lock:
+                    pending.clear()
+                return
             print(f"done {entry['sha256'][:12]}", flush=True)
 
     for _ in range(args.max_parallel):
@@ -845,6 +900,8 @@ def cmd_run(args) -> None:
         threads.append(th)
     for th in threads:
         th.join()
+    if refused:
+        raise UnknownRun(refused[0])
     cmd_analyze(args)
 
 

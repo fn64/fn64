@@ -209,15 +209,24 @@ hardware never enters the neutral score. A refused cartridge has the blocker
 
 ## What a run began with
 
-Every `run.json` whose boot finished has two fields for this:
+Every `run.json` whose boot finished has two fields for this, except the short
+one, with only `schema` and `crash`, that a panic leaves when it could not read
+the run:
 
 - `power_on`: the save device the boot opened, and what the cartridge save and
-  the Controller Pak held. Each is `"blank"` or `{"sha256": ...}` of its
+  the Controller Pak held, as the guest finds them: a save file shorter than its
+  device counts with the fill that opening it adds. Each is `"blank"` or `{"sha256": ...}` of its
   contents; no pak is `"none"`.
 - `timing_stamp`: the simulation protocol, the guest clock's timing revision, a
   digest of the boot policy and the first 12 digits of the ROM file's SHA-256, as
   K10 and the shell write it ([DESIGN.md](../../docs/DESIGN.md)). The policy
   digest covers `power_on`, the kernel and the starting Count.
+
+`stage_d.py` compares runs of one ROM only if they have equal stamps, or if none
+has one, as in records from before stamps. It never resumes or scores a run of
+the generic player that began with a save. Both checks are made on resume, on each
+role as it is captured and in the analysis; a directory that fails one needs
+another `--out`.
 
 ## Fixed input scripts (`--field-scripts`)
 
@@ -258,7 +267,8 @@ fields differently and must be converted first.
 The files are the app's own `.sav` and `.mpk` contents and must have exactly the
 device's size (a pak: 32 KiB). A file that is a blank device is refused; write
 `"blank"`. Every run of the game starts with the same contents, held in memory,
-and none writes to the files. Use saves that test runs made, never a player's.
+and none writes to the files. A file in the output directory, or one that a name
+there leads to, is refused, because the run's own files would write over it. Use saves that test runs made, never a player's.
 
 `timing_stamp` is the one in the `run.json` the script was made from. The probe
 compares it with the run's own once the game has booted, before the first field,

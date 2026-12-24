@@ -11,7 +11,7 @@ use crate::save_manifest::{sha256_hex, Object};
 use fn64_runtime::{ControllerPak, InMemorySaveStorage, SaveStorage, SaveType};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why a file cannot be what the device holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub enum Problem {
     Blank,
     /// Its ID block declares another number of banks.
     Banks,
+    /// The run writes to it.
+    Output,
 }
 
 impl fmt::Display for Problem {
@@ -34,6 +36,7 @@ impl fmt::Display for Problem {
             Self::Digest { found } => write!(f, "its SHA-256 is {found}, not the table's"),
             Self::Blank => f.write_str("the file is a blank device; the table must say \"blank\""),
             Self::Banks => f.write_str("its ID block declares another size"),
+            Self::Output => f.write_str("the file is in the run's output directory, or is the same file as one there"),
         }
     }
 }
@@ -168,6 +171,34 @@ impl File {
     }
 }
 
+fn is_in(file: &Path, dir: &Path) -> std::io::Result<bool> {
+    let (file, dir) = (file.canonicalize()?, dir.canonicalize()?);
+    if file.starts_with(&dir) {
+        return Ok(true);
+    }
+    for entry in dir.read_dir()? {
+        // A link that leads nowhere is no name of the file.
+        if entry?.path().canonicalize().is_ok_and(|there| same_file(&there, &file)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |path: &Path| path.metadata().map(|found| (found.dev(), found.ino())).ok();
+        id(a).is_some() && id(a) == id(b)
+    }
+    // Hard links are not found here.
+    #[cfg(not(unix))]
+    {
+        a == b
+    }
+}
+
 /// The `start` of a run record's `field_script`: the table's, with digests for files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -212,6 +243,21 @@ impl Start {
             Pak::File(file) => file.check(pak)?,
         };
         Ok(Record { save_type: self.save_type, save, controller_pak })
+    }
+
+    /// Refuse a file the run could write over: one in `out_dir`, or one that a name there leads to.
+    pub fn check_apart_from(&self, out_dir: &Path, rom: &str) -> Result<(), Rejection> {
+        if !out_dir.exists() {
+            return Ok(());
+        }
+        let save = if let Save::File(file) = &self.save { Some((file, Source::save(rom))) } else { None };
+        let pak = if let Pak::File(file) = &self.controller_pak { Some((file, Source::pak(rom))) } else { None };
+        for (file, source) in save.into_iter().chain(pak) {
+            if is_in(&file.path, out_dir).map_err(|e| Rejection::Unreadable(source.clone(), e.kind()))? {
+                return Err(Rejection::Start(source, Problem::Output));
+            }
+        }
+        Ok(())
     }
 
     pub fn load(&self, rom: &str) -> Result<Loaded, Rejection> {

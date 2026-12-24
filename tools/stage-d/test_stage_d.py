@@ -55,6 +55,9 @@ def press_schedule(start, end, every):
     return [hold(f) for f in range(start, end, every)]
 
 
+STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
+
+
 class Verdicts(unittest.TestCase):
     def full_play(self, n=N):
         """Driven run that responds to every press from 5 s on, gameplay-like motion."""
@@ -585,9 +588,94 @@ class SaveManifest(unittest.TestCase):
             self.analyze(self.record())
 
 
+class Comparable(unittest.TestCase):
+    """The generic player's three records of one ROM."""
+    OLD = STAMP
+    NEW = STAMP | {"timing_revision": "issue"}
+    COLD = {"save_type": "SramBanked", "save": "blank", "controller_pak": "none"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.rom = "ab" * 32
+        (self.out / "selection.json").write_text(json.dumps({"roms": [{"sha256": self.rom, "path": "/absent"}]}))
+
+    def roles(self, *changes):
+        return [r | {"rom_sha256": self.rom} | c for r, c in zip(Verdicts().full_play(), changes)]
+
+    def put(self, records):
+        shutil.rmtree(self.out / "runs", ignore_errors=True)
+        for role, record in zip(stage_d.ROLES, records):
+            root = self.out / "runs" / self.rom[:12] / role
+            root.mkdir(parents=True)
+            (root / "run.json").write_text(json.dumps(record))
+
+    def main(self, *argv):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(stage_d, "run_slot_prefix", return_value=[]):
+            stage_d.main(["--out", str(self.out), *argv])
+
+    def refused(self, records, why):
+        with self.assertRaisesRegex(stage_d.UnknownRun, why):
+            stage_d.verdict(*records, CRIT)
+        with self.assertRaisesRegex(stage_d.UnknownRun, why):
+            stage_d.replay(CRIT, lambda role, *_: records[stage_d.ROLES.index(role)])
+        self.put(records)
+        with self.assertRaisesRegex(SystemExit, f"runs/{self.rom[:12]}: .*{why}"):
+            self.main("analyze")
+        with mock.patch.object(stage_d, "capture", side_effect=AssertionError("captured")), \
+                self.assertRaisesRegex(SystemExit, why):
+            self.main("run")
+        self.assertFalse((self.out / "verdicts.json").exists())
+
+    def test_records_of_one_stamp_or_all_from_before_stamps_are_scored(self):
+        saved_nothing = {"save": {"written_at_start": False, "pak": {"written_at_start": False}}}
+        for change in ({}, saved_nothing, {"timing_stamp": self.NEW, "power_on": self.COLD},
+                       {"timing_stamp": self.NEW, "power_on": self.COLD | {"controller_pak": "blank"}}):
+            with self.subTest(change=change):
+                records = self.roles(change, change, change)
+                self.assertTrue(stage_d.verdict(*records, CRIT)["d2"])
+                self.put(records)
+                self.main("analyze")
+                (self.out / "verdicts.json").unlink()
+
+    def test_records_of_different_stamps_are_never_compared(self):
+        old, new, none = ({"timing_stamp": self.OLD}, {"timing_stamp": self.NEW}, {})
+        for changes in ((old, new, new), (old, old, new), (none, new, new), (new, new, none), (new, none, new)):
+            with self.subTest(changes=changes):
+                self.refused(self.roles(*changes), "different timing stamps")
+
+    def test_a_generic_run_from_a_save_is_never_scored(self):
+        written = {"sha256": "1" * 64}
+        for change in ({"power_on": self.COLD | {"save": written}}, {"power_on": self.COLD | {"controller_pak": written}},
+                       {"save": {"written_at_start": True, "pak": None}},
+                       {"save": {"written_at_start": False, "pak": {"written_at_start": True}}}):
+            with self.subTest(change=change):
+                self.refused(self.roles(change, change, change), "began with a save")
+
+    def test_a_record_without_a_boot_does_not_count_as_another_stamp(self):
+        crash = {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
+        stamped = self.roles(*[{"timing_stamp": self.NEW, "power_on": self.COLD}] * 3)
+        for control in ({"schema": stage_d.RUN_SCHEMA} | crash, run([]) | crash | {"rom_sha256": None}):
+            self.assertFalse(stage_d.verdict(stamped[0], control, stamped[2], CRIT)["d1"])
+
+    def test_a_control_of_another_stamp_ends_the_run_when_it_is_captured(self):
+        driven, control, _ = self.roles({}, {"timing_stamp": self.NEW}, {})
+        asked = []
+
+        def capture(_args, _gate, _rom, root, *_):
+            asked.append(root.name)
+            return {"driven": driven, "control": control}[root.name]
+        with mock.patch.object(stage_d, "capture", side_effect=capture), \
+                self.assertRaisesRegex(SystemExit, f"runs/{self.rom[:12]}: .*different timing stamps"):
+            self.main("run")
+        self.assertEqual(asked, ["driven", "control"])
+        self.assertFalse((self.out / "verdicts.json").exists())
+
+
 class FieldScripts(unittest.TestCase):
-    STAMP = {"protocol": 5, "timing_revision": "block", "policy_digest": "1" * 64, "raw_file_key": "a" * 12}
     BLANK = {"save_type": "neutral", "save": "blank", "controller_pak": "none"}
+    BEGAN = BLANK | {"save_type": "SramBanked"}
     # Part of every path here. No refusal, record or result may repeat it.
     PRIVATE = "private-name"
     IMAGE = b"\x80\x37\x12\x40".ljust(0x1000, b"\1")
@@ -617,7 +705,7 @@ class FieldScripts(unittest.TestCase):
 
     def entry(self, **change):
         return {"field_clock": "stage-d", "path": str(self.script), "sha256": self.script_id, "fields": N,
-                "timing_stamp": self.STAMP, "start": self.BLANK} | change
+                "timing_stamp": STAMP, "start": self.BLANK} | change
 
     def write_table(self, name, **change):
         return self.write_doc(name, {"schema": field_scripts.SCHEMA, "scripts": {self.ROM: self.entry(**change)}})
@@ -629,11 +717,12 @@ class FieldScripts(unittest.TestCase):
 
     def binding(self, **change):
         return {"table_sha256": self.table_id, "script_sha256": self.script_id, "input_digest": self.ROM,
-                "field_clock": "stage-d", "fields": N, "timing_stamp": self.STAMP,
+                "field_clock": "stage-d", "fields": N, "timing_stamp": STAMP,
                 "start": self.BLANK} | change
 
     def scripted(self, record, **change):
-        return record | {"rom_sha256": self.ROM, "timing_stamp": self.STAMP, "field_script": self.binding(**change)}
+        return record | {"rom_sha256": self.ROM, "timing_stamp": STAMP, "power_on": self.BEGAN,
+                         "field_script": self.binding(**change)}
 
     def put(self, *records):
         for role, record in zip(stage_d.ROLES, records):
@@ -769,7 +858,7 @@ class FieldScripts(unittest.TestCase):
         self.assertEqual(generic, {"schema": stage_d.RUN_SCHEMA, "timed_out": True, "crash": None, "wall_timeout": True})
 
     def test_a_record_from_a_probe_that_was_then_stopped_keeps_only_its_crash(self):
-        done = self.scripted(run(animated(FPS), polls=[0] * FPS)) | {"power_on": {"save": "blank"}}
+        done = self.scripted(run(animated(FPS), polls=[0] * FPS))
         crashed = done | {"crash": {"location": "tools/x/src/y.rs:1:1", "message": "m", "field": 0}}
         source = self.tmp / "record.json"
         # The probe's --out-dir follows its flag in the arguments `sh` gets.
@@ -883,7 +972,7 @@ class FieldScripts(unittest.TestCase):
         self.bind(self.table)
         roles = [self.scripted(r) for r in Verdicts().full_play()]
         for index in range(3):
-            for stamp in (self.STAMP | {"timing_revision": "issue"}, None):
+            for stamp in (STAMP | {"timing_revision": "issue"}, None):
                 records = list(roles)
                 records[index] = records[index] | {"timing_stamp": stamp}
                 with self.subTest(index=index, stamp=stamp):
@@ -892,6 +981,27 @@ class FieldScripts(unittest.TestCase):
                         self.main("analyze")
         self.put(*roles)
         self.main("analyze")
+
+    def test_a_record_that_began_otherwise_than_its_script_says_is_never_scored(self):
+        saved = self.saved()
+        for start, began, others in (
+                (self.BLANK, self.BEGAN, ({"save": {"sha256": "1" * 64}}, {"controller_pak": "blank"}, {"save_type": "disk"},
+                                          {"save_type": None})),
+                (saved, {"save_type": "Eeprom4k", "save": {"sha256": saved["save"]["sha256"]}, "controller_pak": "none"},
+                 ({"save": "blank"}, {"save": {"sha256": "1" * 64}}, {"save_type": "SramBanked"}))):
+            table = self.write_table("t.json", start=start)
+            self.table_id = hashlib.sha256(table.read_bytes()).hexdigest()
+            (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink(missing_ok=True)
+            shutil.rmtree(self.out / "runs", ignore_errors=True)
+            self.bind(table)
+            record = field_scripts.Start(start, self.ROM).record
+            roles = [self.scripted(r, start=record) | {"power_on": began} for r in Verdicts().full_play()]
+            self.put(*roles)
+            self.main("analyze")
+            for power_on in (*(began | other for other in others), None):
+                with self.subTest(power_on=power_on), self.assertRaisesRegex(SystemExit, "other input"):
+                    self.put(roles[0], roles[1] | {"power_on": power_on}, roles[2])
+                    self.main("analyze")
 
     def test_a_wrong_game_script_or_length_is_refused_before_a_capture(self):
         for fields in (N - FPS, N - 1, N + 1):
@@ -915,6 +1025,48 @@ class FieldScripts(unittest.TestCase):
                 self.assertIn(why, self.refuse_run("--field-scripts", str(self.write_table("t.json", start=start))))
         self.assertEqual(self.files(), set())
         self.bind(self.write_table("t.json", start=good))
+
+    @unittest.skipIf(os.name == "nt", "needs hard links and symlinks")
+    def test_a_starting_file_the_run_would_write_over_is_refused_and_kept(self):
+        start = self.saved()
+        file = Path(start["save"]["path"])
+        data, role = file.read_bytes(), self.out / "runs" / self.ROM[:12] / "driven"
+        named, inside = self.out / "summary.json", self.out / "kept" / "a.sav"
+        for name, place, path in (
+                ("scratch", lambda: os.link(file, self.out / "field-scripts.tmp"), file),
+                ("result", lambda: (self.out / "script-summary.json").symlink_to(file), file),
+                ("role", lambda: (role.mkdir(parents=True), os.link(file, role / "stderr.log")), file),
+                ("named", lambda: named.write_bytes(data), named),
+                ("inside", lambda: (inside.parent.mkdir(), inside.write_bytes(data)), inside)):
+            for key in ("save", "controller_pak"):
+                with self.subTest(name=name, key=key):
+                    place()
+                    given = {"path": str(path), "sha256": start["save"]["sha256"]}
+                    table = self.write_table("t.json", start=(start if key == "save" else self.BLANK) | {key: given})
+                    before = sorted(self.out.rglob("*"))
+                    self.assertIn("is the same file as one there", self.refuse_run("--field-scripts", str(table)))
+                    # Bound by hand, it is refused before anything is scored too.
+                    shutil.copy(table, self.out / stage_d.FIELD_SCRIPTS_PIN)
+                    with self.assertRaisesRegex(SystemExit, "same file as one there"):
+                        self.main("analyze")
+                    (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink()
+                    self.assertEqual((sorted(self.out.rglob("*")), path.read_bytes()), (before, data))
+                    for made in (self.out / "field-scripts.tmp", self.out / "script-summary.json", named):
+                        made.unlink(missing_ok=True)
+                    for made in ("runs", "kept"):
+                        shutil.rmtree(self.out / made, ignore_errors=True)
+
+    @unittest.skipIf(os.name == "nt", "needs hard links")
+    def test_a_scratch_file_left_there_is_replaced_not_written_into(self):
+        kept = self.tmp / "kept"
+        kept.write_text("kept")
+        os.link(kept, self.out / "field-scripts.tmp")
+        os.link(kept, self.out / "x.json.tmp")
+        self.bind(self.table)
+        stage_d.write_json(self.out / "x.json", {"a": 1})
+        self.assertEqual(kept.read_text(), "kept")
+        self.assertEqual(self.files(), {stage_d.FIELD_SCRIPTS_PIN, "x.json"})
+        self.assertEqual(self.result("x.json"), {"a": 1})
 
     def test_resume_checks_old_records_before_it_captures(self):
         self.bind(self.table)
@@ -1089,8 +1241,10 @@ class FieldScripts(unittest.TestCase):
             for role, record in zip(stage_d.ROLES, Verdicts().full_play(fields)):
                 root = self.out / "runs" / key[:12] / role
                 root.mkdir(parents=True)
+                start = expected[key]["start"]
+                began = start | {"save_type": "Eeprom4k" if start["save_type"] == "eeprom4k" else "FlashRam"}
                 (root / "run.json").write_text(json.dumps(record | {"rom_sha256": key, "field_script": expected[key],
-                                                                   "timing_stamp": self.STAMP}))
+                                                                   "timing_stamp": STAMP, "power_on": began}))
         self.main("analyze")
         summary = self.result("script-summary.json")
         passes = lambda key: {s: c["d2_sustained_play"] for s, c in summary[key].items()}  # noqa: E731
@@ -1187,7 +1341,7 @@ class FieldScripts(unittest.TestCase):
             {"field_clock": "k10"}, {"field_clock": "shell"}, {"path": "a.json"}, {"path": "/a\0"}, {"path": "/\ud800"}, {"path": 1}, {"sha256": "A" * 64},
             {"sha256": None}, {"fields": 0}, {"fields": field_scripts.MAX_FIELDS + 1}, {"fields": True},
             {"fields": float(N)}, {"extra": 1}, {"timing_stamp": []}, {"timing_stamp": {}})]
-        entries += [self.entry(timing_stamp=self.STAMP | change) for change in (
+        entries += [self.entry(timing_stamp=STAMP | change) for change in (
             {"protocol": "5"}, {"protocol": True}, {"protocol": -1}, {"protocol": 0x10000}, {"timing_revision": "a/b"},
             {"timing_revision": ""}, {"timing_revision": "a" * 33}, {"policy_digest": "1" * 63},
             {"raw_file_key": "A" * 12}, {"raw_file_key": None}, {"extra": 1})]
