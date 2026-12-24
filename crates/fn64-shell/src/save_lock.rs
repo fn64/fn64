@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 use crate::cartridge_file::destination;
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use crate::cartridge_file::follow;
+#[cfg(any(fn64_game_linked, test))]
+use crate::save_file::{
+    legacy_save_to_migrate, prepare_save_path, save_path_for_sha, SavePathOutcome,
+};
+#[cfg(any(fn64_game_linked, test))]
+use fn64_boot_harness::CartridgeSaveChip;
 
 pub const IN_USE: &str = "This game is already open in another window.";
 
@@ -37,7 +43,8 @@ pub enum SaveLockError {
 #[derive(Debug)]
 pub struct SaveLock {
     save: PathBuf,
-    _file: File,
+    /// Every file that others must not write now, with its lock.
+    held: Vec<(PathBuf, File)>,
 }
 
 impl SaveLock {
@@ -46,29 +53,96 @@ impl SaveLock {
         Self::acquire_within(path, PATIENCE)
     }
 
+    /// For the save of a linked game, which this migrates once from
+    /// `<stem>.sav`: see [`prepare_save_path`]. That file can be a link, so the
+    /// save it leads to is locked too before anything moves.
+    #[cfg(any(fn64_game_linked, test))]
+    pub fn acquire_and_migrate(
+        saves_dir: &Path,
+        rom_sha256: &str,
+        rom_path: &Path,
+        save_chip: CartridgeSaveChip,
+    ) -> Result<Self, SaveLockError> {
+        let path = save_path_for_sha(saves_dir, rom_sha256);
+        let mut lock = Self::acquire(&path)?;
+        let rom_path = Some(rom_path);
+        let migrated = match legacy_save_to_migrate(saves_dir, rom_sha256, rom_path, save_chip) {
+            Ok(None) => return Ok(lock),
+            Ok(Some(legacy)) => {
+                lock.hold(|| destination(&legacy), PATIENCE)?;
+                prepare_save_path(saves_dir, rom_sha256, rom_path, save_chip)
+            }
+            Err(error) => Err(error),
+        };
+        match migrated {
+            Ok(SavePathOutcome::Migrated { from, to }) => println!(
+                "[fn64-shell] migrated legacy save {} -> {}",
+                from.display(),
+                to.display()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "[fn64-shell] WARNING: save migration check for {rom_sha256} failed ({error}) -- \
+                 attempting direct open"
+            ),
+        }
+        lock.hold(|| destination(&path), PATIENCE)?;
+        Ok(lock)
+    }
+
     /// Where the save really is.
     pub fn save(&self) -> &Path {
         &self.save
     }
 
     fn acquire_within(path: &Path, patience: Duration) -> Result<Self, SaveLockError> {
-        let save = destination(path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_file(&save))?;
+        let mut lock = Self {
+            save: PathBuf::new(),
+            held: Vec::new(),
+        };
+        lock.hold(|| destination(path), patience)?;
+        Ok(lock)
+    }
+
+    /// Lock the save that `find` leads to, and make it the one this is for.
+    ///
+    /// Interleaving: between `find` and the lock, or during the wait for it, the
+    /// holder migrates a link to the place this process has found, and exits.
+    /// The save is then where that link leads. So only a place that `find` still
+    /// gives while its lock is held counts.
+    fn hold(
+        &mut self,
+        mut find: impl FnMut() -> io::Result<PathBuf>,
+        patience: Duration,
+    ) -> Result<(), SaveLockError> {
         let deadline = Instant::now() + patience;
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { save, _file: file }),
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                    return Err(SaveLockError::InUse)
-                }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            let save = find()?;
+            if self.held.iter().any(|(held, _)| *held == save) {
+                self.save = save;
+                return Ok(());
             }
+            let file = lock_by(&save, deadline)?;
+            self.held.push((save, file));
+        }
+    }
+}
+
+fn lock_by(save: &Path, deadline: Instant) -> Result<File, SaveLockError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file(save))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                return Err(SaveLockError::InUse)
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
@@ -91,7 +165,9 @@ fn lock_file(save: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cartridge_file::CartridgeFile;
     use crate::controller_pak::tests::once_released;
+    use fn64_runtime::{FileSaveStorage, SaveStorage as _, SaveType};
 
     /// A child that another test forks holds a dropped lock until its exec.
     fn acquire(path: &Path) -> SaveLock {
@@ -151,6 +227,123 @@ mod tests {
         }
         let made = std::fs::read_dir(files).unwrap().count();
         assert_eq!(made, 1, "only the link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_moved_before_its_lock_came_is_locked_where_it_is_now() {
+        let root = tempfile::tempdir().unwrap();
+        let [save, real] = ["a.sav", "real.sav"].map(|name| root.path().join(name));
+        let mut lock = acquire(&root.path().join("another.sav"));
+        let mut migrated = false;
+        let find = || {
+            let found = destination(&save);
+            if !std::mem::replace(&mut migrated, true) {
+                std::fs::write(&real, "a save")?;
+                std::os::unix::fs::symlink("real.sav", &save)?;
+            }
+            found
+        };
+        lock.hold(find, Duration::ZERO).unwrap();
+        assert_eq!(lock.save(), std::fs::canonicalize(&real).unwrap());
+        assert!(refused(&real) && refused(&save) && in_use(&save));
+    }
+
+    const FOLDER: &str = "SAVE_LOCK_TEST_FOLDER";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CHIP: CartridgeSaveChip = CartridgeSaveChip::SramBanked;
+
+    /// What a linked game does with its save at the start.
+    fn start_linked_game(saves: &Path) -> Result<(SaveLock, CartridgeFile), SaveLockError> {
+        let lock = SaveLock::acquire_and_migrate(saves, SHA, Path::new("old.z64"), CHIP)?;
+        if lock.save().exists() {
+            FileSaveStorage::open_for_device(lock.save(), SaveType::SramBanked)?;
+        }
+        let file = CartridgeFile::open(lock.save(), SaveType::SramBanked)?;
+        Ok((lock, file))
+    }
+
+    #[test]
+    #[ignore = "the second process of the test below"]
+    fn another_window() {
+        let Some(saves) = std::env::var_os(FOLDER) else {
+            return;
+        };
+        match start_linked_game(Path::new(&saves)) {
+            Ok((_lock, mut file)) => {
+                file.write_from(8, &[9; 8]);
+                file.flush().unwrap();
+                println!("PLAYED");
+            }
+            Err(error) => println!("{error}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_window_cannot_play_a_save_whose_legacy_link_the_first_one_migrated() {
+        let root = tempfile::tempdir().unwrap();
+        let [saves, other] = ["saves", "other"].map(|name| root.path().join(name));
+        for folder in [&saves, &other] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let real = saves.join("real.sav");
+        std::fs::write(&real, [0; 32 * 1024]).unwrap();
+        for legacy in [&saves, &other].map(|folder| folder.join("old.sav")) {
+            std::os::unix::fs::symlink(&real, legacy).unwrap();
+        }
+        let play = |saves: &Path| {
+            let _forks = crate::hold_test_forks();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "save_lock::tests::another_window"])
+                .args(["--ignored", "--nocapture"])
+                .env(FOLDER, saves)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let (lock, mut file) = start_linked_game(&saves).unwrap();
+        let sha_path = save_path_for_sha(&saves, SHA);
+        assert!(sha_path.is_symlink(), "migrated");
+        file.write_from(8, &[1; 8]);
+        // The same profile, and another one that has yet to migrate its link.
+        for folder in [&saves, &other] {
+            let said = play(folder);
+            assert!(said.contains(IN_USE) && !said.contains("PLAYED"), "{said}");
+        }
+        assert!(
+            other.join("old.sav").is_symlink(),
+            "a refused start moves nothing"
+        );
+        assert!(in_use(&sha_path));
+        assert_eq!(std::fs::read(&real).unwrap()[8..16], [1; 8]);
+        assert_eq!(lock.save(), std::fs::canonicalize(&real).unwrap());
+
+        drop((lock, file));
+        let said = play(&saves);
+        assert!(said.contains("PLAYED"), "{said}");
+        assert_eq!(std::fs::read(&real).unwrap()[8..16], [9; 8]);
+    }
+
+    /// Another profile plays the legacy file itself, through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_save_that_is_in_use_is_not_migrated() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("old.sav");
+        std::fs::write(&legacy, [0; 32 * 1024]).unwrap();
+        let held = acquire(&legacy);
+        let refused = start_linked_game(root.path());
+        assert!(matches!(refused, Err(SaveLockError::InUse)));
+        assert!(legacy.exists());
+        drop(held);
+        let start = || start_linked_game(root.path());
+        let (lock, _) =
+            once_released(start, |lock| matches!(lock, Err(SaveLockError::InUse))).unwrap();
+        let moved = save_path_for_sha(root.path(), SHA);
+        assert_eq!(lock.save(), std::fs::canonicalize(moved).unwrap());
+        assert!(!legacy.exists());
     }
 
     #[test]

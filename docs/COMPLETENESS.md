@@ -211,22 +211,25 @@ game keeps its own in memory, and the warning stays until the game itself saves
 to the same place again. That is a best effort: a change that comes between the
 check and the write, or that puts back exactly the old bytes, is not noticed.
 
-Two windows of fn64 never write one cartridge save (`save_lock.rs`). A game locks
-`<save>.lock` before it reads or creates the save, and holds that lock until its
-process ends, however it ends. The lock file is beside the save itself, with all
-links followed, so two profiles whose links lead to one save share it. A second
-window waits up to three seconds, for one that is closing or restarting, and then
-does not start: "This game is already open in another window." The library, a ROM
-dropped on a running game and the host of a match ask first and say so in the
-window that is already open; a game started by hand says it in the terminal, and
-one that loses the save between the question and its start, only in the log. If
-the lock cannot be made, as in a read-only folder or on a file system without
-locks, the game plays with an empty save in memory, and says so, even if there is
-a save that could be read. The same goes for a game picked in the app whose saves
-folder is gone. Two hard links to one save, a lock file that someone deletes
-during play, versions of fn64 before this one and the Stage D runner's
-`--save-dir` are not kept apart. Match guests and the trial of a native build use
-a save folder of their own.
+Two windows of fn64 never write one cartridge save (`save_lock.rs`). A game
+locks `<save>.lock` before it reads or creates the save, and holds that lock
+until its process ends, however it ends. The lock file is beside the save
+itself, with all links followed, so two profiles whose links lead to one save
+share it. If the save has moved once the lock is there, the game locks it where
+it is then. A linked game that migrates an old `<stem>.sav` first locks that
+too, or the save it links to. A second window waits up to three seconds for each
+lock, for one that is closing or restarting, and then does not start: "This game
+is already open in another window." The library, a ROM dropped on a running game
+and the host of a match ask first and say so in the window that is already open;
+a game started by hand says it in the terminal, and one that loses the save
+between the question and its start, only in the log. If the lock cannot be made,
+as in a read-only folder or on a file system without locks, the game plays with
+an empty save in memory, and says so, even if there is a save that could be
+read. The same goes for a game picked in the app, and for the host of a match,
+whose saves folder is gone. Two hard links to one save, a lock file that someone
+deletes during play, versions of fn64 before this one and the Stage D runner's
+`--save-dir` are not kept apart. Match guests and the trial of a native build
+use a save folder of their own.
 
 Links in the path of the save are followed once, when the game starts, and the
 save stays at that place. A link that is changed later does not move it. If that

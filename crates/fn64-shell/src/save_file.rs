@@ -288,6 +288,46 @@ pub(crate) fn install_file_no_clobber(tmp: &Path, dst: &Path) -> io::Result<bool
     }
 }
 
+/// The legacy save that [`prepare_save_path`] would migrate now, if any.
+pub fn legacy_save_to_migrate(
+    saves_dir: &Path,
+    rom_sha256: &str,
+    legacy_rom_path: Option<&Path>,
+    save_chip: CartridgeSaveChip,
+) -> io::Result<Option<PathBuf>> {
+    let sha_path = save_path_for_sha(saves_dir, rom_sha256);
+    if sha_path.try_exists()? {
+        return Ok(None);
+    }
+    let Some(rom_path) = legacy_rom_path else {
+        return Ok(None);
+    };
+    let legacy_path = legacy_save_path_for_rom(saves_dir, rom_path);
+    if legacy_path == sha_path || !legacy_path.is_file() {
+        return Ok(None);
+    }
+    if save_chip != CartridgeSaveChip::SramBanked {
+        eprintln!(
+            "[fn64-shell] WARNING: skipping legacy SRAM save migration from {} because this \
+             title declares {save_chip:?} (leaving legacy file untouched)",
+            legacy_path.display()
+        );
+        return Ok(None);
+    }
+    let legacy_len = fs::metadata(&legacy_path)?.len();
+    if legacy_len != LEGACY_SRAM_BYTES {
+        eprintln!(
+            "[fn64-shell] WARNING: skipping legacy save migration from {} (expected {} bytes \
+             for 32 KiB SRAM, found {} bytes; leaving legacy file untouched)",
+            legacy_path.display(),
+            LEGACY_SRAM_BYTES,
+            legacy_len
+        );
+        return Ok(None);
+    }
+    Ok(Some(legacy_path))
+}
+
 /// Resolve `<saves_dir>/<rom_sha256>.sav`, migrating `<saves_dir>/<stem>.sav`
 /// once if and only if the SHA-keyed save does not already exist AND the legacy
 /// save matches the old 32 KiB banked SRAM format for a `SramBanked` title.
@@ -304,35 +344,14 @@ pub fn prepare_save_path(
     save_chip: CartridgeSaveChip,
 ) -> io::Result<SavePathOutcome> {
     let sha_path = save_path_for_sha(saves_dir, rom_sha256);
-    if sha_path.try_exists()? {
-        return Ok(SavePathOutcome::Existing(sha_path));
-    }
-    let Some(rom_path) = legacy_rom_path else {
-        return Ok(SavePathOutcome::Fresh(sha_path));
+    let legacy = legacy_save_to_migrate(saves_dir, rom_sha256, legacy_rom_path, save_chip)?;
+    let Some(legacy_path) = legacy else {
+        return Ok(if sha_path.try_exists()? {
+            SavePathOutcome::Existing(sha_path)
+        } else {
+            SavePathOutcome::Fresh(sha_path)
+        });
     };
-    let legacy_path = legacy_save_path_for_rom(saves_dir, rom_path);
-    if legacy_path == sha_path || !legacy_path.is_file() {
-        return Ok(SavePathOutcome::Fresh(sha_path));
-    }
-    if save_chip != CartridgeSaveChip::SramBanked {
-        eprintln!(
-            "[fn64-shell] WARNING: skipping legacy SRAM save migration from {} because this \
-             title declares {save_chip:?} (leaving legacy file untouched)",
-            legacy_path.display()
-        );
-        return Ok(SavePathOutcome::Fresh(sha_path));
-    }
-    let legacy_len = fs::metadata(&legacy_path)?.len();
-    if legacy_len != LEGACY_SRAM_BYTES {
-        eprintln!(
-            "[fn64-shell] WARNING: skipping legacy save migration from {} (expected {} bytes \
-             for 32 KiB SRAM, found {} bytes; leaving legacy file untouched)",
-            legacy_path.display(),
-            LEGACY_SRAM_BYTES,
-            legacy_len
-        );
-        return Ok(SavePathOutcome::Fresh(sha_path));
-    }
     fs::create_dir_all(saves_dir)?;
 
     match fs::hard_link(&legacy_path, &sha_path) {

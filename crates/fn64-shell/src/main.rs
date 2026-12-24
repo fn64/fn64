@@ -853,17 +853,18 @@ mod game {
     // three.
 
     /// The right to write this game's save, or `None` if there is no way to lock
-    /// it. Ends the process if another window has it.
+    /// it. Ends the process if another window has it. `acquire` gets the path.
     fn lock_save(
         paths: &crate::profile_paths::ProfilePaths,
         knobs: &crate::cli::Knobs,
         rom_sha256: &str,
+        acquire: impl FnOnce(&std::path::Path) -> Result<SaveLock, SaveLockError>,
     ) -> Option<SaveLock> {
         let path = crate::save_file::save_path_for_sha(paths.saves_dir(), rom_sha256);
         let lock = paths
             .has_saves_dir(knobs)
             .map_err(Into::into)
-            .and_then(|()| SaveLock::acquire(&path));
+            .and_then(|()| acquire(&path));
         match lock {
             Ok(lock) => Some(lock),
             Err(error @ SaveLockError::InUse) => {
@@ -908,30 +909,6 @@ mod game {
                 );
                 None
             }
-        }
-    }
-
-    /// One-time migration of `<saves_dir>/<stem>.sav` to the SHA-keyed file, if
-    /// the title declares 32 KiB banked SRAM.
-    #[cfg(fn64_game_linked)]
-    fn migrate_legacy_save(
-        saves_dir: &std::path::Path,
-        rom_sha256: &str,
-        rom_path: &std::path::Path,
-        save_chip: fn64_boot_harness::CartridgeSaveChip,
-    ) {
-        use crate::save_file::{prepare_save_path, SavePathOutcome};
-        match prepare_save_path(saves_dir, rom_sha256, Some(rom_path), save_chip) {
-            Ok(SavePathOutcome::Migrated { from, to }) => println!(
-                "[fn64-shell] migrated legacy save {} -> {}",
-                from.display(),
-                to.display()
-            ),
-            Ok(_) => {}
-            Err(error) => eprintln!(
-                "[fn64-shell] WARNING: save migration check for {rom_sha256} failed ({error}) -- \
-                 attempting direct open"
-            ),
         }
     }
 
@@ -1622,12 +1599,19 @@ mod game {
                         );
                     }
                     Some(save_type) => {
-                        save_lock = lock_save(&profile_paths, knobs, identity.id());
+                        #[cfg(not(fn64_game_linked))]
+                        let acquire = SaveLock::acquire;
                         #[cfg(fn64_game_linked)]
-                        if save_lock.is_some() {
+                        let acquire = |_: &std::path::Path| {
                             let saves_dir = profile_paths.saves_dir();
-                            migrate_legacy_save(saves_dir, identity.id(), &rom_path, save_chip);
-                        }
+                            SaveLock::acquire_and_migrate(
+                                saves_dir,
+                                identity.id(),
+                                &rom_path,
+                                save_chip,
+                            )
+                        };
+                        save_lock = lock_save(&profile_paths, knobs, identity.id(), acquire);
                         let file = save_lock
                             .as_ref()
                             .and_then(|lock| save_storage_for_rom(lock, save_type));

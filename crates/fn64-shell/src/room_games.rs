@@ -169,6 +169,9 @@ fn runner_args(
     if let Some(dir) = match_dir {
         args = crate::relaunch::without_option(&args, "--profile-dir");
         args.extend(["--profile-dir".into(), dir.into()]);
+    } else {
+        // The host's own saves folder may be on a disk that went away.
+        args = crate::relaunch::with_players_game_flag(args);
     }
     // Members may differ in which native builds they have, and peers must run
     // the same engine.
@@ -403,6 +406,31 @@ mod tests {
         let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
         let refused = shell_games(paths, known).launch(&spec(0, vec![], [7; 32]));
         assert_eq!(refused.unwrap_err().to_string(), IN_USE);
+    }
+
+    #[test]
+    fn a_match_host_does_not_make_a_new_saves_folder() {
+        use clap::Parser as _;
+        let home = tempfile::tempdir().unwrap();
+        let shelf = [
+            "fn64".into(),
+            "--profile-dir".into(),
+            home.path().as_os_str().to_owned(),
+        ];
+        let picked = crate::relaunch::with_players_game_flag(shelf.to_vec());
+        for own in [&shelf[..], &picked] {
+            let args = runner_args(own, Path::new("/g.z64"), None, &spec(0, vec![], [7; 32]));
+            let cli = crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(args));
+            let knobs = crate::cli::Knobs::resolve(cli, None, |_| None);
+            assert!(knobs.netplay.is_some());
+            let paths = knobs.profile_paths();
+            assert!(paths.has_saves_dir(&knobs).is_err(), "it plays in memory");
+            assert!(!paths.saves_dir_at_game_start(&knobs, false).exists());
+            assert!(
+                !knobs.is_players_own_game(),
+                "a match has no player defaults"
+            );
+        }
     }
 
     /// The command line a runner gets must resolve to its half of the match.

@@ -67,8 +67,9 @@ pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
     kept
 }
 
-/// Marks a game the player picked in the app, so it may start with that
-/// player's defaults. Scripts start games without it and keep the plain ones.
+/// Marks a game the player started in the app, so it may start with that
+/// player's defaults, and never makes a saves folder. Scripts start games
+/// without it and keep the plain ones.
 pub const PLAYERS_GAME_FLAG: &str = "--players-game";
 
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
@@ -79,7 +80,7 @@ pub fn start_players_game(rom: &Path) -> io::Error {
     }
 }
 
-fn with_players_game_flag(mut argv: Vec<OsString>) -> Vec<OsString> {
+pub fn with_players_game_flag(mut argv: Vec<OsString>) -> Vec<OsString> {
     if !argv.iter().any(|arg| arg == PLAYERS_GAME_FLAG) {
         argv.push(PLAYERS_GAME_FLAG.into());
     }
