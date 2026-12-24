@@ -486,17 +486,25 @@ did not foresee.
   is often read as one ("DOUIT"). This stops too often rather than too rarely: "Quick",
   "Information", "Reserved" and a misread "PRESE" count too. A word with two letters
   misread still gets through. A screen that is meant to show one lists it in `allow`.
-  **A yes and a no** count as well (`yes/no`): each begins a line of its own, or a line
-  is just the two. A screen that is meant to ask has `question`, one of its `words`, and
-  `answer`, `"yes"` or `"no"`, instead of an entry in `allow`. "Are you sure?" says
-  nothing of what it is about, so the dangerous words of the last screen with text
-  before it count too, and that screen's `allow` does not cover them. The lab cannot
-  see which answer the cursor is on: `answer` says what `press` is meant to choose.
+  **A yes and a no** count as well (`yes/no`): a line that is just a yes, a yes and a
+  no as two lines of their own or on one short line, or one line that begins with yes
+  and another with no. A cursor or a button's name may stand in front ("DNO", "A: Yes").
+  A screen that is meant to ask has `question`, one of its `words`, and `answer`,
+  `"yes"` or `"no"`, instead of an entry in `allow`. "Are you sure?" says nothing of
+  what it is about, so every dangerous word seen or allowed before it counts too, until
+  two looks in a row at one other screen of the recipe that neither shows nor allows
+  any. What the question's own step has in `allow` is left out. The lab cannot see
+  which answer the cursor is on: `answer` says what `press` is meant to choose.
   **While a step only waits**, dangerous words on a screen the recipe does not name do
   not stop it: nothing is pressed there, and a legal screen ("All rights reserved")
-  would end most runs. But if they are the last words before a named screen, that
-  screen stops it, whatever it allows. From a press until two looks agree that its
-  screen has gone, or that the one named by `then` is there, they stop it anywhere.
+  would end most runs. But the next named screen then does, whatever it allows, unless
+  another screen was surely there in between: two looks in a row that share a word of
+  four letters or more and have none in common with the dangerous screen or the named
+  one. **What a look did not read proves nothing**: an empty picture, a clock, or half
+  of either screen keeps the word in mind. A dangerous word with two letters wrong, on
+  a screen of which nothing else is read, twice alike, still passes for another screen.
+  From a press until two looks agree that its screen has gone, or that the one named
+  by `then` is there, they stop it anywhere.
   While the generic player has the pad, all this holds only for the `whenever` screens.
 
 After the last step the looks go on, once a second, so `looks.jsonl` holds the

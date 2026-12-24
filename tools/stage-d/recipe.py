@@ -31,6 +31,8 @@ MAX_FIELDS = 54_000
 DANGER = ("quit", "erase", "delete", "overwrite", "format", "restart", "reset")
 # What `dangers` calls a screen that offers yes and no. It may name no dangerous word itself.
 CHOICE = "yes/no"
+# Letters a word needs to say which screen it is on.
+TELLING = 4
 # Letters and signs the reader puts for a latin letter: Cyrillic ones, then others.
 LOOKALIKES = str.maketrans("\u0430\u0432\u0435\u043a\u043c\u043d\u043e\u0440\u0441\u0442\u0443\u0445" "01!|7", "abekmhopctyx" "oiiit")
 STICK = 80
@@ -156,13 +158,29 @@ def slips(stem: str, text: str, starts: set[int], whole: bool = False) -> int:
 
 
 def offers_yes_and_no(lines: list[str]) -> bool:
-    """One line begins with yes and another with no, or a line is just the two. If each is all of its
-    line, the yes may have one letter wrong, missing or extra."""
-    read = [words for words in map(latin, lines) if words]
-    read = [part for words in read for part in ([words[:1], words[1:]] if sorted(words) == ["no", "yes"] else [words])]
-    first, alone = {words[0] for words in read}, {words[0] for words in read if len(words) == 1}
-    return {"yes", "no"} <= first or "no" in alone and any(
-        abs(len(word) - 3) <= 1 and slips("yes", word, {0}, whole=True) <= 1 for word in alone)
+    """A line is just a yes; or a yes and a no, with at most one more word; or one line is or begins with
+    a yes and another with a no. A single letter alone is a cursor or a button's name. A yes may have one
+    letter wrong, missing or extra, and next to a no each may have one more in front."""
+    def yes(*parts: str) -> bool:
+        return any(abs(len(part) - 3) <= 1 and slips("yes", part, {0}, whole=True) <= 1 for part in parts)
+
+    def both(some: list[str], others: list[str]) -> bool:
+        return any(yes(word, word[1:]) for word in some) and any("no" in (word, word[1:]) for word in others)
+
+    read = [words for line in lines if (words := [word for word in latin(line) if len(word) > 1])]
+    alone, first = [words[0] for words in read if len(words) == 1], [words[0] for words in read]
+    return yes(*alone) or both(alone, alone) or any(len(words) <= 3 and both(words, words) for words in read) \
+        or "yes" in first and both(["yes"], first)
+
+
+def telling(lines: list[str]) -> set[str]:
+    """The words that can tell one screen from another."""
+    return {word for line in lines for word in latin(line) if len(word) >= TELLING}
+
+
+def related(a: set[str], b: set[str]) -> bool:
+    """They have a word in common, if a slip of the reading is allowed for."""
+    return any(same(x, y) for x in a for y in b)
 
 
 def dangers(lines: list[str]) -> set[str]:
@@ -286,9 +304,15 @@ class Player:
     def __init__(self, recipe: Recipe, note: Callable[[str, str | None], None]):
         self.recipe, self.note = recipe, note
         self.look, self.screen = Look(0, []), None
-        self.before: set[str] = set()
-        # While a step only waits: nothing is pressed, and `passed` has what would have stopped a press.
-        self.waiting, self.passed = bool(recipe.steps), set()
+        # While a step only waits, nothing is pressed.
+        self.waiting = bool(recipe.steps)
+        # What a look did not read is not known to be safe, so a dangerous word is remembered until other
+        # screens were surely there. `before` is for a question, which may be about any of them; `clean` is
+        # the named screen of the look before, and `unclean` has those that ever showed such a word.
+        self.before, self.clean, self.unclean = set(), None, set()
+        # `passed` would have stopped a press: those words, the telling words of the screens they were on,
+        # and those of each screen since then that is surely another one; `last` has the look before.
+        self.passed, self.risky, self.others, self.last = set(), set(), [], set()
         # The entry it is at, for a stop's report.
         self.at: str | None = recipe.steps[0].name if recipe.steps else None
         self.returned: collections.Counter = collections.Counter()
@@ -296,28 +320,47 @@ class Player:
     def see(self, reply: dict | None, held: bool = True) -> Looks:
         """The next look, and the one screen of the whole recipe it shows. Only that screen's `allow`
         counts. When the pad was not `held` for the recipe, only a `whenever` screen can be dangerous.
-        While a step only waits, a screen the recipe does not name may be: the pad is at rest, and what
-        was dangerous stops the run at a named screen, if no other text came between.
-        "Are you sure?" says nothing of what it is about, so a yes and no also has the dangerous words
-        of the last screen with text before it."""
+        While a step only waits, a screen the recipe does not name may be, but not one just before a
+        named screen. "Are you sure?" says nothing of what it is about, so a screen that should ask
+        also has the dangerous words of the screens before it."""
         self.look = yield reply
         on = [screen for screen in self.recipe.screens if screen.on(self.look.lines) is not None]
         if len(on) > 1:
             raise Stopped("two screens match", self.at, ", ".join(screen.name for screen in on))
         self.screen = on[0] if on else None
-        shown = dangers(self.look.lines)
-        if CHOICE in shown:
-            shown |= self.before
-        found = shown - (self.screen.allow if self.screen else set())
-        rests = self.waiting and not self.screen
-        if self.screen:
-            found |= self.passed
-        if self.look.lines:
-            self.before, self.passed = shown, found if rests else set()
-        if rests:
+        shown, allow = dangers(self.look.lines), self.screen.allow if self.screen else set()
+        about = self.before if CHOICE in allow else set()
+        # A screen's `allow` says what it shows, read or not.
+        if self.screen and shown | allow:
+            self.unclean.add(self.screen.name)
+        clean = self.screen if self.screen and self.screen.name not in self.unclean else None
+        self.before = set() if clean and clean is self.clean else self.before | shown | allow
+        self.clean = clean
+        found = (shown | about) - allow
+        if self.waiting and not self.screen:
+            self.remember(found)
             return
+        if self.screen and self.just_before(telling(self.look.lines)):
+            found |= self.passed
+        self.passed, self.risky, self.others, self.last = set(), set(), [], set()
         if found and (held or self.screen in self.recipe.whenever):
             raise Stopped("dangerous words", self.at, ", ".join(sorted(found)))
+
+    def remember(self, found: set[str]) -> None:
+        """A look at a screen the recipe does not name, while a step only waits."""
+        words = telling(self.look.lines)
+        if found:
+            self.passed, self.risky, self.others, self.last = found, self.risky | words, [], set()
+        elif self.passed:
+            other = set() if related(words, self.risky) else words
+            if other & self.last:
+                self.others.append(other | self.last)
+            self.last = other
+
+    def just_before(self, words: set[str]) -> bool:
+        """Whether nothing shows that another screen came between `passed` and the one with these words:
+        two looks in a row, with a word in common, and with none of either screen's."""
+        return all(related(words, other) for other in self.others)
 
     def twice(self, wanted: Wanted, until: int, every: int = LOOK) -> Generator[dict | None, Look, Screen | bool | None]:
         """What `wanted` says of two looks in a row: one screen, with its signs, or True. The first

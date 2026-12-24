@@ -175,9 +175,9 @@ class Lab(unittest.TestCase):
                 self.assertNotIn({"text": None}, [line for look in looks for line in look["lines"]])
 
     def test_the_recorded_pad_is_at_rest_while_a_step_waits(self):
-        legal, clock = "All bells reserved", "page += field in (60, 120)"
+        legal, clock = "All bells reserved", "page += field in (60, 180)"
         result, looks = self.play([legal, self.HALL, self.LAMP, self.HALL], look=clock)
-        self.assertEqual((result["outcome"], result["presses"], [look["field"] for look in looks[:4]]), ("finished", 1, [60, 120, 180, 210]))
+        self.assertEqual((result["outcome"], result["presses"], [look["field"] for look in looks[:4]]), ("finished", 1, [60, 120, 180, 240]))
         result, _ = self.play([legal, self.LAMP, self.HALL], look=clock, out="before")
         self.assertEqual((result["outcome"], result["presses"]), ("dangerous words", 0))
         # Buttons or stick, whoever held them; and the press itself, longer, another or not there.

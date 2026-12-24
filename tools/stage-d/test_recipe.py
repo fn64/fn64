@@ -182,10 +182,13 @@ class Matching(unittest.TestCase):
             self.assertEqual(recipes.dangers([line]), set(), line)
 
     def test_a_yes_and_a_no_are_a_dangerous_choice(self):
-        for lines in (["Yes", "No"], ["\u2022 N0", "YES"], ["VES", "NO"], ["YE5", "NO"], ["Yes No"], ["NO / YES"], ["Yes, wake him", "No, let him nap"]):
+        for lines in (["Yes"], ["Yes", "DNO"], ["Yes", "D NO"], ["D YES", "NO"], ["A: Yes", "B: No"], ["YES DNO"], ["DYES NO"], ["VES / NO"], ["YES D NO"],
+                      ["YES", "NQ"], ["YCS", "DNO"], ["DVES", "N0"], ["YE5 DN0"], ["A: Ves", "B: Na"], ["Yes", "No", "Back"], ["Yes No Back"],
+                      ["Yes, wake him", "DNO"], ["VES", "No lamp"], ["Yes", "Nobody"],
+                      ["Yes", "No"], ["\u2022 N0", "YES"], ["VES", "NO"], ["YE5", "NO"], ["Yes No"], ["NO / YES"], ["Yes, wake him", "No, let him nap"]):
             self.assertEqual(recipes.dangers(["Wake him?", *lines, "12:30"]), {recipes.CHOICE}, lines)
         self.assertEqual(recipes.dangers(["Quit?", "Yes", "No"]), {recipes.CHOICE, "quit"})
-        for lines in (["Yes"], ["No", "Lamp"], ["Bells: yes", "Clocks: no"], ["VES", "No lamp"], ["Eyesight", "No"], ["Yes", "Nobody"], ["Yes and no and maybe"], []):
+        for lines in (["No", "Lamp"], ["Bells: yes", "Clocks: no"], ["Eyesight", "No"], ["Yes and no and maybe"], ["Yes, the lamp"], ["No", "Lamp", "D"], []):
             self.assertEqual(recipes.dangers(lines), set(), lines)
 
     def test_a_choice_under_the_cursor_stops_the_run_before_a_press(self):
@@ -367,7 +370,7 @@ class EveryLook(unittest.TestCase):
         lamp = recipe(table(), table(**DOOR), table("whenever", **GUARD))
         quiet = lambda *fields: [(field, "-") for field in fields]  # noqa: E731
         for risky in (ERASE, ["All bells reserved"], ["Wake him?", "Yes", "No"]):
-            self.assertEqual(shown(lamp, risky, HALL, LAMP, LAMP), [*quiet(60, 120, 180), (210, "B")])
+            self.assertEqual(shown(lamp, risky, HALL, HALL, LAMP, LAMP), [*quiet(60, 120, 180, 240), (270, "B")])
             # The last words before the screen count, over an empty picture and whichever screen it is, at either look.
             for there in (LAMP, NAP, DOORS):
                 self.assertEqual(shown(lamp, HALL, risky, there), [*quiet(60, 120), (180, "dangerous words")])
@@ -378,7 +381,7 @@ class EveryLook(unittest.TestCase):
             pressed = [(60, "-"), (90, "B")]
             self.assertEqual(shown(lamp, *SAFE, risky), [*pressed, (126, "dangerous words")])
             self.assertEqual(shown(lamp, *SAFE, HALL, risky), [*pressed, (126, "-"), (156, "dangerous words")])
-            self.assertEqual(shown(lamp, *SAFE, HALL, HALL, risky, HALL, DOORS, DOORS)[2:], [*quiet(126, 156, 216, 276, 336), (366, "A")])
+            self.assertEqual(shown(lamp, *SAFE, HALL, HALL, risky, HALL, HALL, DOORS, DOORS)[2:], [*quiet(126, 156, 216, 276, 336, 396), (426, "A")])
             self.assertEqual(shown(lamp, NAP, NAP, risky), [(60, "-"), (90, "START"), (126, "dangerous words")])
             self.assertEqual(shown(lamp, NAP, NAP, HALL, HALL, risky, HALL)[2:], quiet(126, 156, 216, 276))
         # What a screen allows on itself says nothing of the words before it.
@@ -388,6 +391,49 @@ class EveryLook(unittest.TestCase):
         self.assertEqual(shown(named, *SAFE, HALL, ERASE, DOORS)[-1], (156, "dangerous words"))
         # It waits no longer than it did, and never presses there.
         self.assertEqual(shown(recipe(table(wait=100)), ERASE, ERASE, ERASE), [*quiet(60, 120), (160, "screen not seen")])
+
+    def test_what_a_look_failed_to_read_is_not_safe(self):
+        lamp, stops = recipe(table()), lambda *pages, of: self.assertEqual(shown(of, *pages)[-1][1], "dangerous words", pages)
+        # Nothing on the picture, or nothing that says which screen it is.
+        for blank in ([], [""], ["12:30"], ["\u25b6"], ["---"], ["12:3O"], ["x 1 y"], ["Go on"]):
+            stops(ERASE, blank, *SAFE, of=lamp)
+            stops(ERASE, *3 * (blank,), *SAFE, of=lamp)
+        # The same screen, with the word itself or most of it misread, or half of the screen that is waited for.
+        risky = ["Old lanterns", "Erase them"]
+        for half in (["Old lanterns", "E5a5e them"], ["Old lantems"], ["0ld lanterns", "12:30"], LAMP[:1], ["Go on without 1ight"]):
+            stops(risky, *3 * (half,), *SAFE, of=lamp)
+        # Another screen, but only once, not in a row, or never the same words twice.
+        for looks in ([HALL], [HALL, [], HALL], [HALL, ["12:30"], HALL], [HALL, risky, HALL], [HALL, DOORS], [HALL, LAMP[:1], HALL],
+                      # Other words, but beside some of the screen that is waited for, or of one of the dangerous two.
+                      [HALL + LAMP[:1], HALL], [HALL, HALL + LAMP[:1]], [["Quit?"], *2 * (risky[:1],)], [HALL, HALL, ["Quit?"]]):
+            stops(risky, *looks, *SAFE, of=lamp)
+        for looks in ([HALL, HALL], [["12:30"], HALL, ["Ha11 of clocks", "12:31"]], [HALL, HALL, LAMP[:1]], [HALL, HALL, []], 2 * [["Bell tent"]]):
+            self.assertEqual(shown(lamp, risky, *looks, *SAFE)[-1][1], "B", looks)
+
+    def test_a_question_keeps_the_words_before_it_until_a_named_screen_is_there_twice(self):
+        asked, menu = [*NAP, "Yes", "No"], ["The guard's menu", "Quit the hall"]
+        named = {**GUARD, "question": "Wake him?", "answer": "no"}
+        after = recipe(table(words=menu, allow=["quit"], then="nap"), table(**named))
+        onward = recipe(table("whenever", **named), table("whenever", name="doors", words=DOORS, press="A"), last=ONWARD)
+        half = ([*NAP, "Yes"], [*NAP, "Yes", "DNO"], [*NAP, "No"], [*NAP, "Yes", "Nq"], [*NAP, "YCS", "NO"], [*NAP, "Y3S"], NAP)
+        for first in half:
+            self.assertEqual(shown(after, menu, menu, first, asked), [(60, "-"), (90, "B"), (126, "dangerous words")], first)
+            self.assertEqual(shown(onward, menu, first, asked), [(60, "plays on"), (120, "dangerous words")], first)
+        for first in ([], ["12:30"], HALL, NAP[:1], ["Yes"], ["Wake h1m?", "No"]):
+            for looks in ([first], [first, first]):
+                self.assertIn((shown(after, menu, menu, *looks, asked, asked)[-1][1]), ("dangerous words", "unexpected screen"), looks)
+                self.assertEqual(shown(onward, menu, *looks, asked, asked)[-1][1], "dangerous words", looks)
+        # Only another screen the recipe names clears them, seen in two looks that follow each other.
+        self.assertEqual(shown(onward, menu, DOORS, HALL, DOORS, HALL, asked, asked)[-1][1], "dangerous words")
+        self.assertEqual(shown(onward, menu, DOORS, DOORS, HALL, HALL, asked, asked)[-1][1], "START")
+        self.assertEqual(shown(onward, menu, DOORS, DOORS + ERASE)[-1][1], "dangerous words")
+        # A screen that has shown such a word, or should by its `allow`, clears none, however it is read.
+        listed = recipe(table(words=["The guard's menu", "Bells"], allow=["quit"], press=["UP", "UP", "B"], then="nap"), table(**named))
+        bells = ["The guard's menu", "Bells", "Qxxt the hall"]
+        self.assertEqual(shown(listed, *4 * (bells,), asked), [(60, "-"), (90, "UP"), (126, "UP"), (162, "B"), (198, "dangerous words")])
+        played = recipe(table(), table("whenever", **named), last=ONWARD)
+        self.assertEqual(shown(played, *SAFE, HALL, HALL, LAMP + ERASE, LAMP, LAMP, asked)[-1][1], "dangerous words")
+        self.assertEqual(shown(played, *SAFE, HALL, HALL, LAMP, LAMP, asked, asked)[-1][1], "START")
 
     def test_only_a_screen_that_names_question_and_answer_may_be_answered(self):
         asked, menu = [*NAP, "Yes", "No"], ["The guard's menu", "Quit the hall"]
@@ -401,14 +447,15 @@ class EveryLook(unittest.TestCase):
         came = [(60, "-"), (90, "B")]
         self.assertEqual(shown(after, menu, menu, asked), [*came, (126, "dangerous words")])
         self.assertEqual(shown(after, menu, menu, [], asked), [*came, (126, "-"), (156, "dangerous words")])
-        self.assertEqual(shown(after, menu, menu, HALL, asked, asked), [*came, (126, "-"), (156, "-"), (186, "START")])
+        self.assertEqual(shown(after, menu, menu, HALL, asked), [*came, (126, "-"), (156, "dangerous words")])
         both = recipe(table(words=menu, allow=["quit"], then="nap"), table(**named, allow=["quit"]))
         self.assertEqual(shown(both, menu, menu, asked, asked), [*came, (126, "-"), (156, "START")])
         # The generic player may open the menu; the recipe still does not answer, even if one look misses the question.
         onward = recipe(table("whenever", **named), last=ONWARD)
         self.assertEqual(shown(onward, menu, asked), [(60, "plays on"), (120, "dangerous words")])
         self.assertEqual(shown(onward, menu, asked[1:], asked), [(60, "plays on"), (120, "plays on"), (180, "dangerous words")])
-        self.assertEqual(shown(onward, menu, HALL, asked, asked)[-1], (210, "START"))
+        self.assertEqual(shown(onward, menu, HALL, HALL, asked)[-1], (240, "dangerous words"))
+        self.assertEqual(shown(onward, HALL, asked, asked)[-1], (150, "START"))
 
     def test_another_try_needs_two_new_looks_and_the_signs(self):
         again = recipe(table(tries=2, within=36, moving=True))
