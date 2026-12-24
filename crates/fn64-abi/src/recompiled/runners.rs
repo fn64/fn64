@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(all(test, feature = "dynamic-mapped-runtime"))]
+mod stepper;
+
 /// Catalog-resolution and unified-dispatch failures raised while running a
 /// canonical live block program. Each variant's rendered text is
 /// byte-identical to the `format!`/`.to_string()` call it replaces; the
@@ -1542,6 +1545,16 @@ fn run_catalog_block_program_dynamic(
             Some(&crate::task_dispatch::RESUME_RECONCILE_CALLS),
         );
         let current = target.key();
+        #[cfg(test)]
+        if stepper::selected() {
+            let Some(next) = stepper::step(live, target, ctx, mem) else {
+                live.publish_returned(ctx);
+                return;
+            };
+            target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)
+                .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+            continue;
+        }
         if let Some(vector) = sample_authorized_pending_interrupt(ctx, current.pc) {
             target = resolve_unified_catalog_target(live, current.bank, vector, ctx, mem)
                 .unwrap_or_else(|error| {
