@@ -608,10 +608,11 @@ fn dynamic_compare_deadline_bounds_ip7_delivery() {
 
 #[test]
 fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
-    // The entry stub and EPC write retire before the Count read. A budget
-    // of two suspends the guest between the write and read, four does not.
+    // The entry stub and EPC write retire before the Count read. The first
+    // budget of each clock suspends the guest between the write and the read,
+    // the second does not. On the issue clock the stub is a turn of its own.
     use fn64_runtime::TimingRevision::{Block, Issue};
-    for (budget, revision) in [(2, Block), (4, Block), (2, Issue), (4, Issue)] {
+    for (budget, revision) in [(2, Block), (4, Block), (1, Issue), (4, Issue)] {
         let guest = Guest::boot(
             &[
                 (LOOP_PC, 0x4080_7000),
@@ -625,10 +626,8 @@ fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
         super::super::execution::select_clock(revision);
         warm_icache(&[GuestPc::new(LOOP_PC)]);
         let end = guest.step_to(4);
-        // Only the issue clock ends a turn after the EPC write whatever the
-        // budget is, so the longer one runs on.
         let at = if (budget, revision) == (4, Issue) {
-            6
+            5
         } else {
             4
         };
@@ -637,7 +636,7 @@ fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
         // instruction in either case, so the issue clock must read one.
         assert_eq!(
             end.cpu.gprs[T0],
-            u64::from(budget == 2 || revision == Issue)
+            u64::from(budget != 4 || revision == Issue)
         );
     }
 }

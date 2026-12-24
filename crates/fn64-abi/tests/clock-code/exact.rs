@@ -109,6 +109,31 @@ pub fn emit_all(out: &mut String) {
         spin_after(&[0, 0, 0x4085_5800, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     );
     all("xstatus", spin_after(&[0, 0, 0x4085_6000, 0, 0, 0, 0]));
+    // An interrupt gate, shut and opened three times: ori t2,zero,0x401 /
+    // ori t3,zero,0x8401, which admits one more line / mtc0 zero,Status /
+    // mtc0 t2,Status / mtc0 t1,EPC / mfc0 t0,EPC
+    let (off, on) = (0x4080_6000, 0x408a_6000);
+    all(
+        "xgate",
+        spin_after(&[
+            0x340a_0401,
+            0x340b_8401,
+            off,
+            ADDIU_T1,
+            on,
+            ADDIU_T1,
+            off,
+            on,
+            off,
+            0x4089_7000,
+            0x4008_7000,
+            on,
+            ADDIU_T1,
+            0x408b_6000,
+            ADDIU_T1,
+            ADDIU_T1,
+        ]),
+    );
     all(
         "xcount",
         spin_after(&[0, 0, 0x4085_4800, 0, 0x4009_4800, 0, 0]),

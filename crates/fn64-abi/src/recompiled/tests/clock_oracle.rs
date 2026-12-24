@@ -183,7 +183,16 @@ fn native_spans(
         };
         let target = resolve_unified_catalog_target(live, at.bank, at.pc, cpu, mem).unwrap();
         let mut run = fn64_cpu_runtime::with_mmio_turn(total.instructions, || {
-            dispatch_unified_catalog_slice_within(live, target, budget, Some(u32::MAX), cpu, mem)
+            fn64_cpu_runtime::span::sampled(cpu.cop0_status, || {
+                dispatch_unified_catalog_slice_within(
+                    live,
+                    target,
+                    budget,
+                    Some(u32::MAX),
+                    cpu,
+                    mem,
+                )
+            })
         })
         .unwrap();
         if run.instructions == 0 {

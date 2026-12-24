@@ -3899,9 +3899,18 @@ together or not at all.
 
 Not plain (`fn64-cpu-runtime/src/span.rs`) are
 - a data access that is misaligned or does not land in RDRAM,
-- MTC0, DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
+- MTC0 to any register but EPC and Status, a write to Status that changes more
+  than IE and IM or admits a line (below), and any MTC0 in a delay slot,
+- DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
 - CACHE on the instruction cache, COP2, SYSCALL and BREAK,
 - a jump to a misaligned target, and a word that cannot be fetched.
+
+A guest shuts and opens its interrupts around every critical section, so a span
+runs those writes (`span::may_write_status`). When it began, no line was pending
+that its Status admitted, and no thread switch waited for one. No line changes
+before the span ends. So a Status that admits only lines which that first one
+admitted has nothing to answer either. One that admits another line is stepped,
+and the lane then samples the lines before the next word.
 
 Whether a word still fits is decided from the static stalls and the lines
 resident now. A dynamic block asks `DynamicBasicBlockRef::fitting`. A native turn

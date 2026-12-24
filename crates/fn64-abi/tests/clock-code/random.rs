@@ -53,6 +53,8 @@ const CODE: u32 = 20;
 const CODE_WORD: u32 = 21;
 const MIDDLE: u32 = 22;
 const MISALIGNED: u32 = 23;
+/// [`STATUS_ON`] without the RCP line.
+const STATUS_PART: u32 = 24;
 const FCSR_TRAPS: u32 = 30;
 
 /// Any word but a control transfer.
@@ -109,8 +111,8 @@ fn word(rng: &mut Rng, len: u32, rewrites: bool) -> u32 {
         65..=66 => i_type(0x23, 6, a, 0x08),                              // MI_INTR
         67 => i_type(0x23, 7, a, 0x10),                                   // VI_CURRENT
         68 => i_type(0x2b, 4, 5, 0x10),                                   // clears PI
-        69..=71 => 0x4000_0000 | a << 16 | rng.pick(&[1, 9, 9, 11, 12, 13]) << 11, // mfc0
-        72 => 0x4080_6000 | rng.pick(&[STATUS_ON, STATUS_ON, STATUS_OFF]) << 16,
+        69..=70 => 0x4000_0000 | a << 16 | rng.pick(&[1, 9, 9, 11, 12, 13, 14]) << 11, // mfc0
+        71..=72 => 0x4080_6000 | rng.pick(&[STATUS_ON, STATUS_ON, STATUS_OFF, STATUS_PART]) << 16,
         73 => 0x4080_0000 | a << 16 | rng.pick(&[9, 14]) << 11, // mtc0 Count, EPC
         74 => rng.pick(&[0x4200_0001, 0x4200_0008]),            // tlbr, tlbp
         // cache on the instruction and the data cache, over the program
@@ -120,7 +122,7 @@ fn word(rng: &mut Rng, len: u32, rewrites: bool) -> u32 {
             rng.pick(&[0x00, 0x10, 0x01, 0x15]),
             4 * rng.below(len),
         ),
-        77 if rewrites => i_type(0x2b, CODE, CODE_WORD, 4 * (16 + rng.below(len - 16))), // over itself
+        77 if rewrites => i_type(0x2b, CODE, CODE_WORD, 4 * (18 + rng.below(len - 18))), // over itself
         78 => a << 21 | b << 16 | rng.pick(&[0x34, 0x36, 0x32]), // teq, tne, tlt
         79 => rng.pick(&[SYSCALL, 0x0000_000d, 0x0000_000f]),    // syscall, break, sync
         80..=83 => 0x4480_0000 | a << 16 | fa << 11,             // mtc1
@@ -195,6 +197,7 @@ pub fn random(seed: u64, rewrites: bool) -> Random {
     let mut words = [
         load(STATUS_ON, on),
         load(STATUS_OFF, on & !1),
+        load(STATUS_PART, on & !IM_RCP),
         load(CODE, at),
         load(CODE_WORD, ADDIU_T1),
         load(MIDDLE, at + 4 * (30 + rng.below(30))),
@@ -225,7 +228,7 @@ pub fn random(seed: u64, rewrites: bool) -> Random {
         words.push(word(&mut rng, LEN, rewrites));
     }
     // An interrupt on one of these jumps returns behind it.
-    let again = 0x0800_0000 | (PC >> 2 & 0x03ff_ffff) + 14;
+    let again = 0x0800_0000 | (PC >> 2 & 0x03ff_ffff) + 16;
     words.extend([again, 0].repeat(64));
     Random {
         at,

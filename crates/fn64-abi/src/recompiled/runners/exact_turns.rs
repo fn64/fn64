@@ -70,8 +70,11 @@ fn span(
     clean_handoff::clear_proven_clean_for_next_reconcile();
     let tlb_at_start = load_shared_tlb(ctx);
     let budget = live.next_dispatch_budget();
-    let mut run = dispatch_unified_catalog_slice_within(live, target, budget, Some(room), ctx, mem)
-        .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+    // `span_room` found nothing to answer with this Status.
+    let slice = fn64_cpu_runtime::span::sampled(ctx.cop0_status, || {
+        dispatch_unified_catalog_slice_within(live, target, budget, Some(room), ctx, mem)
+    });
+    let mut run = slice.unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
     if run.instructions == 0 {
         return None;
     }

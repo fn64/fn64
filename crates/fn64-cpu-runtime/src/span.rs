@@ -7,7 +7,7 @@
 
 use crate::cpi::{self, ICacheLine, TransferPolicy};
 use crate::execution::{BankId, BlockExit, BlockRun, ExecutionKey, GuestPc, InstructionBudget};
-use crate::runtime::{with_execution, DataAccessKind, Rdram, RecompContext};
+use crate::runtime::{with_execution, DataAccessKind, RecompContext};
 use crate::{decode, Instruction};
 
 /// Let `run` dispatch generated code for a span that has `room` cycles, counted
@@ -23,6 +23,55 @@ pub fn within<R>(room: Option<u32>, run: impl FnOnce() -> R) -> R {
         execution.clock.room.replace(room)
     }));
     run()
+}
+
+/// Let `run` be a span that starts with `status`, for which nothing interrupts
+/// the first word: no line is pending that it admits, and no thread switch waits
+/// for it. No line changes before the span ends, so the same holds later for
+/// each Status that admits no other line ([`may_write_status`]).
+pub fn sampled<R>(status: u32, run: impl FnOnce() -> R) -> R {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            with_execution(|execution| execution.clock.sampled_lines.set(self.0));
+        }
+    }
+    let _restore = Restore(with_execution(|execution| {
+        execution
+            .clock
+            .sampled_lines
+            .replace(admitted_lines(status))
+    }));
+    run()
+}
+
+/// The bits of Status.IM that `status` lets through (UM 6.3).
+fn admitted_lines(status: u32) -> u32 {
+    const IE_EXL_ERL: u32 = 0b111;
+    if status & IE_EXL_ERL == 1 {
+        status & 0xff << 8
+    } else {
+        0
+    }
+}
+
+/// Whether a span may write `value` to Status: it changes only IE and IM, and
+/// after it no interrupt or thread switch can come that the span did not ask for
+/// when it started.
+#[inline]
+pub fn may_write_status(ctx: &RecompContext, value: u32) -> bool {
+    const IE_IM: u32 = 0xff01;
+    (ctx.cop0_status ^ value) & !IE_IM == 0
+        && admitted_lines(value) & !with_execution(|execution| execution.clock.sampled_lines.get())
+            == 0
+}
+
+/// The register that `instr` writes to Status.
+pub fn written_to_status(instr: Instruction) -> Option<u8> {
+    match instr {
+        Instruction::Mtc0 { rt, cop0d: 12 } => Some(rt),
+        _ => None,
+    }
 }
 
 /// The cycles that are left to the span at the start of a turn, or `None`
@@ -45,11 +94,20 @@ pub fn never_runs(instr: Instruction) -> bool {
     use Instruction::*;
     match instr {
         // CTC1 can select another rounding mode and then raise.
-        Mtc0 { .. } | Dmtc0 { .. } | Tlbwi | Tlbwr | Tlbr | Eret | Ctc1 { .. } => true,
+        Ctc1 { .. } => true,
+        // EPC is read only by ERET. Status: see `may_write_status`.
+        Mtc0 { cop0d, .. } => !matches!(cop0d, 12 | 14),
+        Dmtc0 { .. } | Tlbwi | Tlbwr | Tlbr | Eret => true,
         Syscall { .. } | Break { .. } | Unknown { .. } => true,
         Cache { op, .. } => cpi::is_icache_op(op),
         instr => instr.optional_coprocessor() == Some(2),
     }
+}
+
+/// [`never_runs`] for a slot. Its branch may still change what an MTC0 there
+/// writes.
+pub fn never_runs_in_slot(instr: Instruction) -> bool {
+    never_runs(instr) || matches!(instr, Instruction::Mtc0 { .. })
 }
 
 /// The kind and width in bytes of the data access `instr` makes.
@@ -451,6 +509,7 @@ pub fn exit_after_plain_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Rdram;
 
     const START: u32 = 0x8000_2000;
     const LW_T0: u32 = 0x8fa8_0000; // lw t0,0(sp)
@@ -471,6 +530,46 @@ mod tests {
         let fetch = cpi::block_fetch_cost(pc, pc & 0x1fff_ffff, words.len() as u32);
         cpi::reset_icache();
         incoming + words.len() as u32 + stalls[words.len() - 1] + fetch
+    }
+
+    #[test]
+    fn a_span_opens_only_the_lines_it_found_quiet() {
+        const IE: u32 = 1;
+        const EXL: u32 = 2;
+        const RCP: u32 = 1 << 10;
+        const TIMER: u32 = 1 << 15;
+        const CU1: u32 = 1 << 29;
+        let mut ctx = RecompContext::new();
+        let mut may = |start: u32, from: u32, to: u32| {
+            ctx.cop0_status = from;
+            sampled(start, || may_write_status(&ctx, to))
+        };
+        let on = IE | RCP;
+        for (start, from, to, want) in [
+            (on, on, RCP, true),
+            (on, RCP, on, true),
+            (on, on, IE | RCP | TIMER, false),
+            (on, on, RCP | TIMER, true),
+            (on, RCP | TIMER, IE | TIMER, false),
+            (on | TIMER, 0, IE | TIMER, true),
+            // Shut when the span began, so nobody asked for the line.
+            (RCP, RCP, on, false),
+            (on | EXL, on | EXL, on | TIMER | EXL, true),
+            (RCP, RCP, RCP | TIMER, true),
+            // More than IE and IM.
+            (on, on, on | EXL, false),
+            (on | EXL, on | EXL, on, false),
+            (on, on, on | CU1, false),
+            (on | CU1, on | CU1, on, false),
+            (on, on, on | 4, false),
+            (on, on, on | 0x18, false),
+            (on, on, on | 1 << 16, false),
+        ] {
+            assert_eq!(may(start, from, to), want, "{start:#x} {from:#x} {to:#x}");
+        }
+        sampled(on, || sampled(0, || ()));
+        ctx.cop0_status = RCP;
+        assert!(!may_write_status(&ctx, on), "outside a span");
     }
 
     #[test]

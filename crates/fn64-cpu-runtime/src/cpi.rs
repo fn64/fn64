@@ -105,6 +105,8 @@ pub(crate) struct ClockState {
     pub(crate) predecessor: Cell<Option<u32>>,
     /// See [`crate::span::within`].
     pub(crate) room: Cell<Option<u32>>,
+    /// See [`crate::span::sampled`].
+    pub(crate) sampled_lines: Cell<u32>,
     icache: [Cell<u32>; ICACHE_LINES],
 }
 
@@ -114,6 +116,7 @@ impl ClockState {
             issue_timing: Cell::new(None),
             predecessor: Cell::new(None),
             room: Cell::new(None),
+            sampled_lines: Cell::new(0),
             icache: [const { Cell::new(0) }; ICACHE_LINES],
         }
     }

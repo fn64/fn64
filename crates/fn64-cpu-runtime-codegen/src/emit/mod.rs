@@ -1459,26 +1459,30 @@ enum SpanWord {
 /// it, and note what the word changes before it can raise. `slot` is the word
 /// behind it, which a branch takes along.
 fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord {
-    use fn64_cpu_runtime::span::{encoded_base, link_register, never_runs, Traces};
+    use fn64_cpu_runtime::span::{
+        encoded_base, link_register, never_runs, never_runs_in_slot, written_to_status, Traces,
+    };
     let instr = decode(word);
-    let mut misaligned_target = None;
+    let mut refusal = None;
     let mut access = None;
     let refused;
     if instr.has_delay_slot() {
         if let Instruction::Jr { rs } | Instruction::Jalr { rs, .. } = instr {
-            misaligned_target = Some(format!("ctx.r_u32({rs}) & 3 != 0"));
+            refusal = Some(format!("ctx.r_u32({rs}) & 3 != 0"));
         }
         match slot.map(|slot| (slot, decode(slot))) {
             Some((slot_word, slot)) if !slot.is_prohibited_in_delay_slot() => {
                 access = span_address(slot_word);
                 // The slot sees the new link, so its address is not known yet.
                 let on_link = link_register(instr) == Some(encoded_base(slot_word));
-                refused = never_runs(slot) || on_link && access.is_some();
+                refused = never_runs_in_slot(slot) || on_link && access.is_some();
             }
             _ => refused = true,
         }
     } else {
         refused = never_runs(instr);
+        refusal = written_to_status(instr)
+            .map(|rt| format!("!fn64_cpu_runtime::span::may_write_status(ctx, ctx.r_u32({rt}))"));
         access = span_address(word);
     }
     let stop =
@@ -1487,8 +1491,8 @@ fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord 
         let _ = writeln!(out, "            {stop}");
         return SpanWord::Refused;
     }
-    if let Some(misaligned) = misaligned_target {
-        let _ = writeln!(out, "            if {misaligned} {{ {stop} }}");
+    if let Some(refusal) = refusal {
+        let _ = writeln!(out, "            if {refusal} {{ {stop} }}");
     }
     if let Some(access) = access {
         let _ = writeln!(

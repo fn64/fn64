@@ -433,6 +433,44 @@ fn s6_a_waiting_loop_ends_between_any_two_passes() {
     report.finish();
 }
 
+/// Status writes that shut and open the interrupts, with an event at each cycle.
+#[test]
+fn s7b_an_interrupt_gate_equals_the_stepper() {
+    let mut report = Report::default();
+    let program = program!(XGATE, xgate, xgate_sparse, xgate_fixed);
+    for warm in [0, u32::MAX] {
+        let name = format!("a gate, {warm} warm");
+        agrees_with_stepper(&name, &program, warm, 1..200, &mut report);
+    }
+    report.finish();
+}
+
+/// The gate only takes a turn of its own where it admits a line that it did not
+/// admit when the span began.
+#[test]
+fn s7b_an_interrupt_gate_does_not_end_a_span() {
+    /// The word that also admits the timer. The first word runs at 1.
+    const ADMITS_MORE: u64 = 13;
+    let program = program!(XGATE, xgate, xgate_sparse, xgate_fixed);
+    for lane in [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed] {
+        let setup = Setup {
+            pi_latency: 200,
+            ..Setup::default()
+        };
+        let guest = Guest::boot(lane, &program, &setup).unwrap();
+        guest.arm_pi();
+        let mut ends = Vec::new();
+        while crate::sim_time() < 30 {
+            assert!(crate::run_one_step());
+            if crate::sim_time() > 1 && ends.last() != Some(&crate::sim_time()) {
+                ends.push(crate::sim_time());
+            }
+        }
+        let wanted = [ADMITS_MORE + 1, ADMITS_MORE + 2];
+        assert_eq!(ends[..2], wanted, "{lane:?}");
+    }
+}
+
 const HOST: u32 = 0x8000_7000;
 
 thread_local! {

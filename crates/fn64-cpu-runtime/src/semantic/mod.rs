@@ -698,6 +698,9 @@ fn is_plain(
         let place = mem.span_address(ctx, address, access, width, true);
         return place.is_some();
     }
+    if let Some(rt) = crate::span::written_to_status(item.instr) {
+        return crate::span::may_write_status(ctx, ctx.r_u32(rt));
+    }
     !crate::span::never_runs(item.instr)
 }
 
@@ -719,7 +722,7 @@ fn is_plain_pair(
     // The slot sees the new link, so no address based on it is known yet.
     let on_link =
         data_access(slot.instr).is_some() && link_register(branch) == Some(encoded_base(slot.word));
-    !on_link && is_plain(slot, ctx, mem)
+    !on_link && !crate::span::never_runs_in_slot(slot.instr) && is_plain(slot, ctx, mem)
 }
 
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
