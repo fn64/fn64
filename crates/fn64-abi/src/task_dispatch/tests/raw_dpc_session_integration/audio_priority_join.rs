@@ -1460,6 +1460,61 @@ fn lle_poll_resuming_at_a_device_boundary_schedules_retirement_from_that_boundar
     teardown_gated();
 }
 
+#[cfg(feature = "field-costs")]
+#[test]
+fn field_costs_charge_the_real_drawing_join_inside_sound() {
+    use fn64_runtime::field_costs::{begin, finish, Sound};
+    use fn64_runtime::{RspMemAddr, RspMemoryBank, M_AUDTASK, OS_TASK_DMEM_OFFSET};
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+
+    // An audio-tagged raw kick that changes DP_END without a new submission
+    // must join the prior batch while committing the register write.
+    with_host(|host| {
+        let end = host.device_fabric.snapshot().dpc_end.checked_sub(8).unwrap();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Dmem, OS_TASK_DMEM_OFFSET as u16),
+                &M_AUDTASK.to_be_bytes(),
+            )
+            .unwrap();
+        write_imem_program(memory, &[addiu_zero(2, end), mtc0(2, 9), 0x0000_000d]);
+    });
+    crate::pi::set_live_sp_pc(0);
+    crate::task_dispatch::set_before_blocking_render_join_hook(|| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    });
+    crate::record_pump_stages(true);
+    let before = crate::pump_totals();
+    begin(crate::thread_cpu_time);
+    unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
+    let field = finish();
+    let after = crate::pump_totals();
+    crate::record_pump_stages(false);
+    teardown_gated();
+
+    let terminal = &field.audio[1];
+    let join = terminal.parts[Sound::Join as usize];
+    assert_eq!(join.calls, 1);
+    assert!(join.wall_ns >= 30_000_000);
+    assert!(join.wall_ns <= after.join_ns - before.join_ns);
+    assert_eq!(
+        terminal.parts.iter().map(|p| p.wall_ns).sum::<u64>(),
+        terminal.enclosing.wall_ns
+    );
+}
+
 #[test]
 fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     crate::load_rom(Vec::new());

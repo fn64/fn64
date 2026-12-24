@@ -18,6 +18,7 @@ struct Row {
     window: Video,
     end_ns: u64,
     deadline_ns: u64,
+    stages_timed: bool,
     deadline: Option<(u64, u64)>,
 }
 
@@ -40,6 +41,7 @@ impl Rows {
             window: Video::default(),
             end_ns: end.saturating_duration_since(origin).as_nanos() as u64,
             deadline_ns: deadline.saturating_duration_since(origin).as_nanos() as u64,
+            stages_timed: fn64_abi::pump_stages_timed(),
             deadline: self.deadline.take(),
         });
     }
@@ -55,7 +57,7 @@ impl Rows {
     pub fn report(&self, samples: &[super::PumpSample]) {
         assert_eq!(self.rows.len(), samples.len());
         for (index, (row, sample)) in self.rows.iter().zip(samples).enumerate() {
-            println!("[field-cost-v1] {}", row.json(index, sample.wall_ns));
+            println!("[field-cost-v1] {}", row.json(index, sample));
         }
     }
 }
@@ -94,7 +96,7 @@ fn video(value: &Video) -> Value {
 }
 
 impl Row {
-    fn json(&self, index: usize, pump_ns: u64) -> Value {
+    fn json(&self, index: usize, sample: &super::PumpSample) -> Value {
         let mut sound = Map::new();
         for (i, name) in BUCKET_NAMES.into_iter().enumerate() {
             let mut stats = breakdown(&self.field.audio[i], SOUND_NAMES);
@@ -104,7 +106,9 @@ impl Row {
         }
         json!({
             "index": index,
-            "pump_ns": pump_ns,
+            "pump_ns": sample.wall_ns,
+            "executor_join_ns": self.stages_timed.then_some(sample.render_join_wait_ns),
+            "deadline_join_ns": self.stages_timed.then_some(sample.render_join_wait_rdp_deadline_ns),
             "end_ns": self.end_ns,
             "deadline_ns": self.deadline_ns,
             "deadline_cycle": self.deadline.map(|d| d.0),
@@ -147,6 +151,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drawing_waits_outside_sound_are_distinct_from_unmeasured_joins() {
+        let mut rows = Rows::default();
+        let now = Instant::now();
+        for timed in [true, false] {
+            fn64_abi::record_pump_stages(timed);
+            rows.before(2);
+            rows.after(now, now, now);
+        }
+        let sample = super::super::PumpSample {
+            wall_ns: 50_000_000,
+            render_join_wait_ns: 30_000_000,
+            render_join_wait_rdp_deadline_ns: 11_000_000,
+            ..Default::default()
+        };
+        let measured = rows.rows[0].json(0, &sample);
+        assert_eq!(measured["executor_join_ns"], 30_000_000);
+        assert_eq!(measured["deadline_join_ns"], 11_000_000);
+        for name in BUCKET_NAMES {
+            assert_eq!(measured["sound"][name]["total"]["calls"], 0);
+        }
+        let zero = rows.rows[0].json(0, &Default::default());
+        let disabled = rows.rows[1].json(1, &sample);
+        for key in ["executor_join_ns", "deadline_join_ns"] {
+            assert_eq!(zero[key], 0);
+            assert_eq!(disabled.get(key), Some(&Value::Null));
+        }
+    }
+
+    #[test]
     fn full_window_preserves_empty_fields_and_delayed_presentation_by_origin() {
         let mut rows = Rows::default();
         let start = Instant::now();
@@ -163,8 +196,8 @@ mod tests {
         drop(field_costs::upload(256));
         rows.presented(0, capture.finish());
         assert_eq!(rows.rows.len(), 600);
-        let first = rows.rows[0].json(0, 1);
-        let last = rows.rows[599].json(599, 2);
+        let first = rows.rows[0].json(0, &Default::default());
+        let last = rows.rows[599].json(599, &Default::default());
         assert_eq!(first["vi"]["cpu_filter"]["calls"], 1);
         assert_eq!(first["window"]["upload_bytes"], 256);
         assert_eq!(last["deadline_cycle"], 600);

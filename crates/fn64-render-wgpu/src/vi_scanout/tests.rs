@@ -3615,6 +3615,8 @@ fn gpu_vi_scanout_packed_rdram_buffer_matches_cpu_golden_oracle() {
     )
     .expect("validated GPU packed RDRAM handle");
 
+    #[cfg(feature = "field-costs")]
+    fn64_runtime::field_costs::begin(|| None);
     let mut gpu_out = Vec::new();
     gpu_pass
         .execute(
@@ -3627,6 +3629,13 @@ fn gpu_vi_scanout_packed_rdram_buffer_matches_cpu_golden_oracle() {
         )
         .unwrap();
     assert_eq!(gpu_out, cpu_out);
+    #[cfg(feature = "field-costs")]
+    {
+        use fn64_runtime::field_costs::{finish, Picture};
+        let video = finish().video;
+        assert_eq!(video.time.parts[Picture::GpuWait as usize].calls, 1);
+        assert_eq!(gpu_pass.sync_wait_total(), 1);
+    }
 }
 
 #[cfg(feature = "host-gpu-tests")]

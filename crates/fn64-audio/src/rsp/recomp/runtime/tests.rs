@@ -397,18 +397,7 @@ fn dma_read_copies_rdram_into_dmem() {
     let mut m = RspMachine::new(&mut rdram);
     m.set_dma_dram(0x200);
     m.set_dma_mem(0x080);
-    #[cfg(feature = "field-costs")]
-    {
-        fn64_runtime::field_costs::begin(|| None);
-        fn64_runtime::field_costs::begin_segment();
-    }
     let swap = m.dma_read(63); // 63+1 = 64 bytes
-    #[cfg(feature = "field-costs")]
-    {
-        use fn64_runtime::field_costs::{finish, finish_segment, Sound};
-        finish_segment(true, false, false, 1);
-        assert_eq!(finish().audio[3].parts[Sound::Dma as usize].calls, 1);
-    }
     assert!(swap.is_none());
     // DMA copies FLAT bytes into DMEM (no swizzle at the DMA layer —
     // the ^3/^2 swizzle is imposed only by the sub-word RSP_MEM_*
@@ -437,6 +426,35 @@ fn dma_read_preserves_guest_byte_order_between_native_word_stores() {
         [0xAA, 0xBB, 0xCC, 0xDD],
         "raw DMA is correct only if RSP DMEM and RDRAM expose the same logical byte order"
     );
+}
+
+#[cfg(feature = "field-costs")]
+#[test]
+fn field_costs_track_dma_reads_writes_and_deferred_imem_completions() {
+    use fn64_runtime::field_costs::{begin, begin_segment, finish, finish_segment, Sound};
+
+    let mut rdram = vec![0u8; 0x1000];
+    let mut machine = RspMachine::new(&mut rdram);
+    let mut imem = [0u8; DMEM_SIZE];
+    let mut check = |operation: fn(&mut RspMachine<'_>, &mut [u8; DMEM_SIZE])| {
+        begin(|| None);
+        begin_segment();
+        operation(&mut machine, &mut imem);
+        finish_segment(true, false, false, 1);
+        assert_eq!(finish().audio[3].parts[Sound::Dma as usize].calls, 1);
+    };
+    check(|m, _| assert_eq!(m.dma_read(7), None));
+    check(|m, _| assert_eq!(m.dma_write(7), None));
+    check(|m, _| {
+        m.set_dma_mem(0x1020);
+        assert_eq!(m.dma_read(7), Some(RspExitReason::SwapOverlay));
+    });
+    check(|m, imem| m.complete_imem_dma(imem));
+    check(|m, _| {
+        m.set_dma_mem(0x1020);
+        assert_eq!(m.dma_write(7), Some(RspExitReason::ImemDmaWrite));
+    });
+    check(|m, imem| m.complete_imem_dma_write(imem));
 }
 
 #[test]

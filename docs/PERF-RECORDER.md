@@ -180,6 +180,8 @@ are compiled out of the default build. Keep it out of recorder overhead
 comparisons. A native launch needs a native executable built with the same
 feature.
 
+Keep the default DPC readback mode. With `deferred-gpu-resident`, a
+sound DMA can include a GPU readback. Leave `--perf-probe` unset.
 Use `FN64_PUMP_CENSUS=1`, `FN64_PUMP_CENSUS_WARMUP=120` and
 `FN64_PUMP_CENSUS_PUMPS=3600` for a bounded measurement. On exit, each
 `[field-cost-v1] ` line contains one JSON object. A positive pump limit
@@ -191,6 +193,12 @@ logs. Only the separate `--perf-report` file is intended for sharing.
 - `end_ns` and `deadline_ns` share the census wall origin. Pair the later
   of them with `deadline_cycle` for progress. `pump_ns` and `budget_ns`
   are the completed pump work and live field budget.
+- `executor_join_ns` and `deadline_join_ns` cover drawing worker waits
+  during execution and at retirement deadlines, including waits outside
+  sound. They are null when pump stage timing is off. Sum the two for
+  drawing waits. The executor figure already includes `sound.*.join`.
+  Subtract each sound join from its enclosing sound total before comparing
+  sound with drawing waits.
 - `vi` covers emulation-thread VI presentation attempts. `prepare` covers
   subsequent emulation-thread frame preparation. `window` covers the first
   staging and presentation attempt for a fresh payload, attributed by its
@@ -222,3 +230,7 @@ logs. Only the separate `--perf-report` file is intended for sharing.
   write publication and suspension or retirement. `dma` and drawing `join`
   are exclusive child phases. Here the enclosing total includes the join.
   Subtract it before comparing with the recorder's sound wall.
+
+Decide which work dominates using wall time. The one-in-sixteen sound CPU
+sample selects the same segments on repeated identical inputs. Repeats
+do not improve sample coverage. A short window can miss an exit entirely.

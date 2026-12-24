@@ -56,5 +56,10 @@ pub use rsp_phase::*;
 pub(crate) use setup::*;
 pub(crate) use sp_halt::*;
 
+#[cfg(feature = "field-costs")]
+pub fn pump_stages_timed() -> bool {
+    time_pump_stages()
+}
+
 #[cfg(test)]
 mod tests;
