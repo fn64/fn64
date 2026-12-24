@@ -167,7 +167,8 @@ mod tests {
                 "fn64-headless-v1:profile-ports:wgpu-320x240-post-vi:raw-dpc:lle:{TIMING_REVISION}{policy_bytes}"
             );
             let digest = Sha256::digest(hashed.as_bytes());
-            let stamp = TimingStamp::current(&"ab".repeat(32), policy.digest()).unwrap();
+            let clock = ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY);
+            let stamp = TimingStamp::current(&"ab".repeat(32), policy.digest(), clock).unwrap();
             assert_eq!(
                 serde_json::to_string(&stamp).unwrap(),
                 format!(

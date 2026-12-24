@@ -1,7 +1,7 @@
 //! What a run began with, for its record: the cartridge save and what was in controller port 1,
 //! and the timing stamp that binds them to the build's guest clock, its boot policy and the ROM file.
 
-use fn64_boot_harness::field_replay::{HeadlessPolicy, TimingStamp};
+use fn64_boot_harness::field_replay::{HeadlessPolicy, ReplayClock, TimingStamp};
 use serde::Serialize;
 
 /// What a device held. An empty port is written as "none", never left out.
@@ -35,7 +35,8 @@ pub struct PowerOn {
 impl PowerOn {
     pub fn stamp(&self, rom_file_sha256: &str, host_kernel: bool, entry_count: Option<u32>) -> TimingStamp {
         let policy = self.policy(host_kernel, entry_count);
-        TimingStamp::current(rom_file_sha256, policy.digest()).expect("a SHA-256 in hex")
+        let clock = ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY);
+        TimingStamp::current(rom_file_sha256, policy.digest(), clock).expect("a SHA-256 in hex")
     }
 
     fn policy(&self, host_kernel: bool, entry_count: Option<u32>) -> HeadlessPolicy<'_> {

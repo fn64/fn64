@@ -39,7 +39,7 @@ fn image(tag: u8) -> Vec<u8> {
 }
 
 fn stamp(revision: TimingRevision) -> TimingStamp {
-    TimingStamp::for_clock(&"a".repeat(64), [1; 32], ReplayClock::Rust(revision)).unwrap()
+    TimingStamp::current(&"a".repeat(64), [1; 32], ReplayClock::Rust(revision)).unwrap()
 }
 
 /// A valid table for `image(1)` with one part of it replaced.
