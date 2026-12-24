@@ -265,7 +265,9 @@
             "nextest",
             "run",
             "-p",
-            "fn64-cpu-runtime-codegen"
+            "fn64-cpu-runtime-codegen",
+            "--features",
+            "clock-fixtures"
           ]
         }
       ],
