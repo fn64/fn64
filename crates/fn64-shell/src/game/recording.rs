@@ -73,8 +73,26 @@ pub(super) enum End {
     Pak,
     SecondController,
     Restart,
-    Video,
     Error,
+}
+
+impl End {
+    fn warning(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Complete => return None,
+            Self::Limit => "Recording saved. The 54,000-field limit was reached.",
+            Self::Save => "Recording stopped. A state was saved.",
+            Self::Settings => "Recording stopped. Settings were opened.",
+            Self::Load => "Recording stopped. A state was loaded.",
+            Self::Rewind => "Recording stopped. The timeline changed.",
+            Self::Pak => "Recording stopped. The controller accessory changed.",
+            Self::SecondController => {
+                "Recording stopped. Disconnect the second controller and start again."
+            }
+            Self::Restart => "Recording stopped. The game restarted.",
+            Self::Error => "Recording stopped. The game or writer failed.",
+        })
+    }
 }
 
 #[derive(Default)]
@@ -312,7 +330,8 @@ fn stop_reason(command: &EmuCommand) -> Option<End> {
         EmuCommand::SaveState { .. } => End::Save,
         EmuCommand::LoadState { .. } => End::Load,
         EmuCommand::UndoLoad { .. } | EmuCommand::RedoLoad { .. } => End::Rewind,
-        EmuCommand::Video(_) => End::Video,
+        // The drawer changes presentation after the recorded native post-VI image.
+        EmuCommand::Video(_) => return None,
         EmuCommand::Presented(r) if r.overlay_open_before || r.overlay_open_after => End::Settings,
         EmuCommand::Shutdown {
             path: "dropped-rom" | "restart-native" | "user-restart-now",
@@ -332,17 +351,7 @@ impl Shell {
                     Warning::RecordingStopped,
                     "Recording cut short. Check free space.",
                 );
-            } else if end == End::Limit {
-                self.save_state_board.post(
-                    "Recording saved. Limit of 54,000 fields reached.".into(),
-                    false,
-                );
-            } else if end != End::Complete {
-                let text = if end == End::SecondController {
-                    "Recording stopped. Disconnect the second controller and start again."
-                } else {
-                    "Recording cut short. Close the window and start again."
-                };
+            } else if let Some(text) = end.warning() {
                 self.save_state_board.warn(Warning::RecordingStopped, text);
             }
         }
@@ -442,8 +451,11 @@ fn drive(synthetic: bool, end: End) {
         assert_eq!(cart.unwrap(), vec![0xff; 32 << 10]);
         assert_eq!(pak.unwrap(), fn64_runtime::ControllerPak::new().raw_image());
     }
+    use crate::video_config::{FrameRateTarget, RenderResolution};
+    assert_eq!(shell.video.game_resolution(), RenderResolution::Quadruple);
     let mut slots = crate::gamepad::PortSlots::default();
     slots.assign(0);
+    let mut video_commands = 0;
     while let Some(r) = &shell.recording {
         let Some(&state) = pads.get(r.fields as usize) else {
             break;
@@ -453,6 +465,24 @@ fn drive(synthetic: bool, end: End) {
             slots.remove(0);
         } else if synthetic && r.fields == 10 {
             slots.assign(0);
+        }
+        if synthetic && end == End::Complete && matches!(r.fields, 4 | 7 | 11 | 14 | 17 | 20) {
+            use fn64_ui::couch::ViewFilter;
+            let mut video = shell.video.clone();
+            let id = video.resolution_key().unwrap().to_owned();
+            match r.fields {
+                4 => video.set_game_resolution(&id, RenderResolution::Double),
+                7 => video.set_game_resolution(&id, RenderResolution::Quadruple),
+                11 => video.zoom_fill = !video.zoom_fill,
+                14 => crate::couch_dock::apply_filter(&mut video, ViewFilter::N64Blur),
+                17 => crate::couch_dock::apply_filter(&mut video, ViewFilter::CrtScanlines),
+                20 => video.set_frame_rate(FrameRateTarget::Hz30),
+                _ => unreachable!(),
+            }
+            shell.play_command(&EmuCommand::Video(Box::new(video.clone())));
+            assert!(shell.recording.is_some());
+            shell.update_video(video);
+            video_commands += 1;
         }
         shell.port_mask.store_mask(slots.occupied_mask());
         shell
@@ -464,6 +494,9 @@ fn drive(synthetic: bool, end: End) {
             shell.pump_one_frame();
             let _ = shell.prepare_frame();
         }
+    }
+    if synthetic && end == End::Complete {
+        assert_eq!(video_commands, 6);
     }
     if end == End::Error {
         shell.exit_code = Some(1);
@@ -577,6 +610,9 @@ mod tests {
     #[test]
     fn stop_before_timeline_or_settings_commands() {
         use EmuCommand::*;
+        assert_eq!(stop_reason(&Video(Default::default())), None);
+        assert_eq!(End::Complete.warning(), None);
+        assert!(End::Limit.warning().unwrap().contains("limit"));
         let slot = Default::default();
         for (cmd, end) in [
             (
@@ -595,7 +631,6 @@ mod tests {
             ),
             (UndoLoad { thumbnail: None }, End::Rewind),
             (RedoLoad { thumbnail: None }, End::Rewind),
-            (Video(Default::default()), End::Video),
             (
                 Shutdown {
                     path: "dropped-rom",
@@ -605,6 +640,7 @@ mod tests {
             ),
         ] {
             assert_eq!(stop_reason(&cmd), Some(end));
+            assert!(end.warning().unwrap().starts_with("Recording stopped."));
         }
         assert_eq!(
             stop_reason(&Shutdown {

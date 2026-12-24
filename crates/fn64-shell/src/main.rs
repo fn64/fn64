@@ -1411,6 +1411,10 @@ mod game {
             video.resolution_override = session_video
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            if recorded_file.is_some() {
+                video.resolution_override = Some(crate::video_config::RenderResolution::Quadruple);
+            }
             video.upscale_style_override = session_video.upscale_style;
             video.sprite_filter_override = session_video.sprite_filter;
             video.msaa_override = session_video.msaa;
@@ -2487,6 +2491,22 @@ mod game {
                 controller_pak_file,
             });
             Ok((shell, abi, offline_replay))
+        }
+
+        fn update_video(&mut self, video: crate::video_config::VideoConfig) {
+            // The window owns the settings (and is the sole live writer
+            // to `interpolation_control` after boot, preventing queued
+            // `EmuCommand::Video` messages from transiently reverting a
+            // rapid double-F6 toggle); this thread owns the per-field
+            // camera derived from guest state.
+            let field_camera = self.video.field_camera;
+            self.video = video;
+            self.video.field_camera = field_camera;
+            if self.video.interpolation_control.is_none() {
+                if let Some(ctrl) = &self.wgpu_control {
+                    ctrl.set_frame_rate_target(self.video.effective_frame_rate().presentation());
+                }
+            }
         }
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
@@ -4603,23 +4623,7 @@ mod game {
                     self.worker_presentation = worker_presentation;
                 }
                 EmuCommand::Ui(ui) => self.ui = ui,
-                EmuCommand::Video(video) => {
-                    // The window owns the settings (and is the sole live writer
-                    // to `interpolation_control` after boot, preventing queued
-                    // `EmuCommand::Video` messages from transiently reverting a
-                    // rapid double-F6 toggle); this thread owns the per-field
-                    // camera derived from guest state.
-                    let field_camera = self.video.field_camera;
-                    self.video = *video;
-                    self.video.field_camera = field_camera;
-                    if self.video.interpolation_control.is_none() {
-                        if let Some(ctrl) = &self.wgpu_control {
-                            ctrl.set_frame_rate_target(
-                                self.video.effective_frame_rate().presentation(),
-                            );
-                        }
-                    }
-                }
+                EmuCommand::Video(video) => self.update_video(*video),
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
                 EmuCommand::SaveState { slot, thumbnail } => self.save_state(slot, thumbnail),
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),

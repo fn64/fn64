@@ -608,9 +608,12 @@ under `logs/` private too. They may include paths. A second launch creates
 a separate session. Disconnect additional controllers before launching.
 During recording, the shell ignores F1, F3, F4, F5, F6, F9 and the Start+Select
 drawer shortcut. Esc, Cmd-Q and closing the window still quit. Opening
-settings, changing video or paks, adding another controller, restarting,
+settings, changing paks, adding another controller, restarting,
 saving/loading a state or undoing/redoing a load ends the recording early.
-A warning stays on screen if the game continues. Unplugging the only controller leaves port one present
+Recording starts at 4× geometry resolution where supported. Drawer resolution,
+aspect and filter changes and presentation rate changes leave recording active.
+The writer hashes the native post-VI picture before presentation scaling.
+A standing warning names the stop reason if the game continues. Unplugging the only controller leaves port one present
 with neutral input unless the keyboard supplies input. Recording stops at
 54,000 fields and posts a notice. The game can continue.
 
