@@ -22,11 +22,24 @@ trait Disk {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> io::Result<()>;
     /// Change a part of the file, which is there already. Returns what that
     /// part held before.
-    fn write_at(&self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>>;
+    fn write_at(&self, offset: usize, data: &[u8]) -> Result<Vec<u8>, Refused>;
     fn sync(&self) -> io::Result<()>;
     /// Make the file, which is [`io::ErrorKind::AlreadyExists`] if there is
     /// anything at its path.
     fn create(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+/// A write that failed.
+struct Refused {
+    error: io::Error,
+    /// What that part of the file should hold now, if the disk took any of it.
+    left: Option<Vec<u8>>,
+}
+
+impl From<io::Error> for Refused {
+    fn from(error: io::Error) -> Self {
+        Self { error, left: None }
+    }
 }
 
 /// Opens the file each time: another window with the same game may have made
@@ -107,14 +120,27 @@ impl Disk for SaveFile {
         read_part(&mut self.open()?, offset, buf)
     }
 
-    fn write_at(&self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+    fn write_at(&self, offset: usize, data: &[u8]) -> Result<Vec<u8>, Refused> {
         let (mut file, mut before) = (self.open()?, vec![0; data.len()]);
         read_part(&mut file, offset, &mut before)?;
-        write_part(&mut file, offset, data).inspect_err(|_| {
-            // The disk may have taken the first part.
-            let _ = write_part(&mut file, offset, &before);
-        })?;
-        Ok(before)
+        let Err(error) = write_part(&mut file, offset, data) else {
+            return Ok(before);
+        };
+        // The position moves with every byte that the disk takes.
+        if file.stream_position().is_ok_and(|at| at == offset as u64) {
+            return Err(error.into());
+        }
+        let _ = write_part(&mut file, offset, &before);
+        let mut held = vec![0; data.len()];
+        let left = match read_part(&mut file, offset, &mut held) {
+            Ok(()) => held,
+            // If the old bytes are not back, a retry takes it for a conflict.
+            Err(_) => before,
+        };
+        Err(Refused {
+            error,
+            left: Some(left),
+        })
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -160,10 +186,13 @@ pub struct CartridgeFile {
     /// What the chip holds, as far as this session knows.
     image: Vec<u8>,
     stored: Vec<Stored>,
-    /// What the file held before the bytes that are not stored durably.
-    before: Vec<u8>,
+    /// What the file should hold as far as this session knows. A retry writes
+    /// only over exactly this.
+    expected: Vec<u8>,
     /// Whether any byte is only in memory.
     behind: Rc<Cell<bool>>,
+    /// Whether the last retry found something else than expected.
+    contested: bool,
 }
 
 impl CartridgeFile {
@@ -194,9 +223,10 @@ impl CartridgeFile {
         Self {
             disk,
             stored: vec![Stored::Durably; image.len()],
-            before: image.clone(),
+            expected: image.clone(),
             image,
             behind: Rc::default(),
+            contested: false,
         }
     }
 
@@ -205,23 +235,37 @@ impl CartridgeFile {
         self.behind.clone()
     }
 
-    fn put(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        let before = self.disk.write_at(offset, data)?;
-        for (at, (&new, old)) in (offset..).zip(data.iter().zip(before)) {
-            // After a failed sync the file can go back to what it held at the
-            // last one that worked, however often it was written since.
-            if self.stored[at] == Stored::Durably {
-                self.before[at] = old;
+    fn expect(&mut self, offset: usize, bytes: &[u8]) {
+        self.expected[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Returns what the file held there before.
+    fn write_part(&mut self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+        match self.disk.write_at(offset, data) {
+            Ok(before) => {
+                self.expect(offset, data);
+                Ok(before)
             }
-            self.image[at] = new;
-            self.stored[at] = Stored::Unsynced;
+            Err(Refused { error, left }) => {
+                if let Some(left) = left {
+                    self.expect(offset, &left);
+                }
+                Err(error)
+            }
         }
-        Ok(())
+    }
+
+    fn put(&mut self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+        let before = self.write_part(offset, data)?;
+        let range = offset..offset + data.len();
+        self.image[range.clone()].copy_from_slice(data);
+        self.stored[range].fill(Stored::Unsynced);
+        Ok(before)
     }
 
     fn create(&mut self, image: Vec<u8>) -> io::Result<()> {
         self.disk.create(&image)?;
-        self.before.clone_from(&image);
+        self.expect(0, &image);
         self.image = image;
         self.stored.fill(Stored::Unsynced);
         self.sync()
@@ -250,10 +294,12 @@ impl CartridgeFile {
         synced
     }
 
-    /// Store what is only in memory. If another window has changed any of it in
-    /// the file, nothing is written: the file keeps that window's save, and
-    /// this game keeps its own until it ends.
+    /// Store what is only in memory, all of it or nothing. If the file holds
+    /// anything else there than expected, it counts as another window's save:
+    /// the file keeps that, and this game keeps its own until it ends. If the
+    /// game itself writes there again, that reaches the file at the next flush.
     fn catch_up(&mut self) -> io::Result<()> {
+        self.contested = false;
         if !self.behind.get() {
             return Ok(());
         }
@@ -273,21 +319,36 @@ impl CartridgeFile {
             }
             read => read?,
         }
-        let refused = |at: &usize| self.stored[*at] == Stored::No;
-        if (0..file.len())
-            .filter(refused)
-            .any(|at| file[at] != self.before[at] && file[at] != self.image[at])
-        {
+        self.contested = (0..file.len())
+            .any(|at| self.stored[at] == Stored::No && self.expected[at] != file[at]);
+        if self.contested {
             return Err(io::Error::other(
-                "another window has changed the same part of the save",
+                "the save file holds something else there than this game left in it",
             ));
         }
+        let mut written = Vec::new();
         while let Some(range) = self.first_refused() {
-            self.put(range.start, &self.image[range].to_vec())?;
+            match self.put(range.start, &self.image[range.clone()].to_vec()) {
+                Ok(before) => written.push((range, before)),
+                Err(error) => {
+                    self.undo(written);
+                    return Err(error);
+                }
+            }
         }
         self.sync()?;
         self.behind.set(false);
         Ok(())
+    }
+
+    /// Half of a save can be worth less than the one from before.
+    fn undo(&mut self, written: Vec<(Range<usize>, Vec<u8>)>) {
+        for (range, before) in written.into_iter().rev() {
+            if let Err(error) = self.write_part(range.start, &before) {
+                eprintln!("[fn64-shell] ERROR: the cartridge save is half stored: {error}");
+            }
+            self.stored[range].fill(Stored::No);
+        }
     }
 
     fn first_refused(&self) -> Option<Range<usize>> {
@@ -303,13 +364,15 @@ impl CartridgeFile {
         self.catch_up()?;
         match self.put(offset, data) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            put => return put,
+            put => return put.map(drop),
         }
         let mut image = self.image.clone();
         image[offset..offset + data.len()].copy_from_slice(data);
         match self.create(image) {
             // Another window was first, and may have stored more than this.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => self.put(offset, data),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.put(offset, data).map(drop)
+            }
             created => created,
         }
     }
@@ -329,7 +392,10 @@ impl fn64_runtime::SaveStorage for CartridgeFile {
         }
         for (at, byte) in (offset..).zip(buf) {
             match self.stored[at] {
-                Stored::Durably if read.is_ok() => self.image[at] = *byte,
+                Stored::Durably if read.is_ok() => {
+                    self.image[at] = *byte;
+                    self.expected[at] = *byte;
+                }
                 Stored::Unsynced if read.is_ok() => {}
                 _ => *byte = self.image[at],
             }
@@ -341,14 +407,11 @@ impl fn64_runtime::SaveStorage for CartridgeFile {
             return;
         };
         let range = offset..offset + data.len();
-        let mut held = vec![0; data.len()];
-        if self.disk.read_at(offset, &mut held).is_ok() {
-            self.before[range.clone()].copy_from_slice(&held);
-        } else {
-            for at in range.clone() {
-                if self.stored[at] != Stored::No {
-                    self.before[at] = self.image[at];
-                }
+        if self.contested {
+            // The game has decided: this is newer than what is there now.
+            let mut held = vec![0; data.len()];
+            if self.disk.read_at(offset, &mut held).is_ok() {
+                self.expect(offset, &held);
             }
         }
         self.image[range.clone()].copy_from_slice(data);
@@ -384,6 +447,11 @@ mod tests {
         file: Rc<RefCell<Option<Vec<u8>>>>,
         fails: Rc<RefCell<Vec<Step>>>,
         steps: Rc<RefCell<Vec<Step>>>,
+        /// After so many more writes each one fails.
+        writes_left: Rc<Cell<Option<usize>>>,
+        /// A write that fails leaves its first byte, and the file can be read
+        /// after that or not.
+        torn: Rc<Cell<Option<bool>>>,
     }
 
     impl Fake {
@@ -418,10 +486,28 @@ mod tests {
             Ok(())
         }
 
-        fn write_at(&self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+        fn write_at(&self, offset: usize, data: &[u8]) -> Result<Vec<u8>, Refused> {
             let mut file = self.file.borrow_mut();
-            let part = &mut file.as_mut().ok_or(io::ErrorKind::NotFound)?[offset..][..data.len()];
-            self.step(Step::Write)?;
+            let file = file
+                .as_mut()
+                .ok_or(io::Error::from(io::ErrorKind::NotFound))?;
+            let part = &mut file[offset..][..data.len()];
+            let mut step = self.step(Step::Write);
+            if let Some(left) = self.writes_left.get() {
+                self.writes_left.set(Some(left.saturating_sub(1)));
+                if left == 0 {
+                    step = Err(io::Error::other("no more writes"));
+                }
+            }
+            if let Err(error) = step {
+                let Some(readable) = self.torn.get() else {
+                    return Err(error.into());
+                };
+                let before = part.to_vec();
+                part[0] = data[0];
+                let left = Some(if readable { part.to_vec() } else { before });
+                return Err(Refused { error, left });
+            }
             let before = part.to_vec();
             part.copy_from_slice(data);
             Ok(before)
@@ -484,26 +570,38 @@ mod tests {
     /// A disk that failed to sync may say that the next sync worked.
     #[test]
     fn after_a_failed_sync_the_bytes_are_written_again() {
-        // The second time the disk has lost them.
-        for lost in [false, true] {
-            let disk = Fake::default();
-            let mut save = disk.open(Some(7));
-            save.write_from(8, &[6; 4]);
-            save.write_from(8, &NEW);
-            *disk.fails.borrow_mut() = vec![Step::Sync];
-            assert!(save.flush().is_err());
-            save.write_from(100, &[7]);
-            assert!(save.behind().get(), "written, but not synced");
-            if lost {
-                *disk.file.borrow_mut() = Some(vec![7; 512]);
-            }
-            disk.fails.borrow_mut().clear();
-            disk.steps.borrow_mut().clear();
-            save.flush().unwrap();
-            let steps = [Step::Read, Step::Write, Step::Write, Step::Sync];
-            assert_eq!(*disk.steps.borrow(), steps, "{lost}");
-            assert_eq!(disk.held(), Some(with_new(7)), "{lost}");
-        }
+        let disk = Fake::default();
+        let mut save = disk.open(Some(7));
+        save.write_from(8, &NEW);
+        disk.fails.borrow_mut().push(Step::Sync);
+        assert!(save.flush().is_err());
+        save.write_from(100, &[7]);
+        assert!(save.behind().get(), "written, but not synced");
+        disk.fails.borrow_mut().clear();
+        disk.steps.borrow_mut().clear();
+        save.flush().unwrap();
+        let steps = [Step::Read, Step::Write, Step::Write, Step::Sync];
+        assert_eq!(*disk.steps.borrow(), steps);
+        assert_eq!(disk.held(), Some(with_new(7)));
+    }
+
+    /// This session cannot tell it from another window that put them back.
+    #[test]
+    fn bytes_that_a_failed_sync_lost_wait_until_the_game_saves_again() {
+        let disk = Fake::default();
+        let mut save = disk.open(Some(7));
+        save.write_from(8, &NEW);
+        disk.fails.borrow_mut().push(Step::Sync);
+        assert!(save.flush().is_err());
+        *disk.file.borrow_mut() = Some(vec![7; 512]);
+        disk.fails.borrow_mut().clear();
+        assert!(save.flush().is_err() && save.behind().get());
+        assert_eq!(disk.held(), Some(vec![7; 512]));
+        assert!(save.snapshot_bytes() == with_new(7));
+        save.write_from(8, &NEW);
+        save.flush().unwrap();
+        assert!(!save.behind().get());
+        assert_eq!(disk.held(), Some(with_new(7)));
     }
 
     #[test]
@@ -562,19 +660,70 @@ mod tests {
         }
     }
 
-    /// The disk took a part of a write, and then neither the rest nor the old
-    /// bytes. That part is this window's own.
+    /// The disk took a part of a write, and then not even the old bytes.
     #[test]
-    fn half_a_write_is_not_another_window() {
+    fn half_a_write_is_stored_over_only_if_it_could_be_read() {
+        for (readable, comes_back) in [(true, false), (false, false), (false, true)] {
+            let disk = Fake::default();
+            let mut save = disk.open(Some(7));
+            // Another window did this before the write, so it is no conflict.
+            disk.change(9, 6);
+            disk.torn.set(Some(readable));
+            disk.fails.borrow_mut().push(Step::Write);
+            save.write_from(8, &NEW);
+            assert_eq!(disk.held().unwrap()[8..12], [1, 6, 7, 7]);
+            disk.fails.borrow_mut().clear();
+            if comes_back {
+                disk.change(8, 7);
+            }
+            let known = readable || comes_back;
+            assert_eq!(save.flush().is_ok(), known);
+            assert_eq!(save.behind().get(), !known);
+            if !known {
+                assert_eq!(disk.held().unwrap()[8..12], [1, 6, 7, 7]);
+                save.write_from(8, &NEW);
+                save.flush().unwrap();
+            }
+            assert_eq!(disk.held(), Some(with_new(7)));
+        }
+    }
+
+    #[test]
+    fn what_the_game_has_read_is_no_conflict() {
         let disk = Fake::default();
         let mut save = disk.open(Some(7));
+        disk.change(9, 6);
+        assert_eq!(save.snapshot_bytes()[9], 6);
         disk.fails.borrow_mut().push(Step::Write);
         save.write_from(8, &NEW);
-        disk.change(8, NEW[0]);
-        save.write_from(8, &[5; 4]);
         disk.fails.borrow_mut().clear();
         save.flush().unwrap();
-        assert_eq!(disk.held().unwrap()[7..13], [7, 5, 5, 5, 5, 7]);
+        assert_eq!(disk.held(), Some(with_new(7)));
+    }
+
+    /// The second write of a retry fails, and so does taking the first back.
+    #[test]
+    fn a_retry_that_cannot_be_undone_knows_what_it_left() {
+        for (torn, theirs) in [(None, false), (Some(true), false), (None, true)] {
+            let disk = Fake::default();
+            let mut save = disk.open(Some(7));
+            disk.fails.borrow_mut().push(Step::Write);
+            save.write_from(8, &NEW);
+            save.write_from(80, &NEW);
+            disk.fails.borrow_mut().clear();
+            disk.writes_left.set(Some(1));
+            disk.torn.set(torn);
+            assert!(save.flush().is_err() && save.behind().get());
+            disk.writes_left.set(None);
+            if theirs {
+                disk.change(8, 7);
+            }
+            let left = disk.held();
+            assert_eq!(save.flush().is_err(), theirs, "{torn:?}");
+            let mut both = with_new(7);
+            both[80..84].copy_from_slice(&NEW);
+            assert_eq!(disk.held(), if theirs { left } else { Some(both) });
+        }
     }
 
     #[test]
@@ -632,7 +781,7 @@ mod tests {
             self.file.read_at(offset, buf)
         }
 
-        fn write_at(&self, offset: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+        fn write_at(&self, offset: usize, data: &[u8]) -> Result<Vec<u8>, Refused> {
             self.file.write_at(offset, data)
         }
 
@@ -827,6 +976,109 @@ mod tests {
             save.flush().unwrap();
             assert_eq!(fs::read(two.join("game.sav")).unwrap(), [2; 512]);
             assert_eq!(fs::read(one.join("game.sav")).unwrap(), with_new(1));
+        }
+
+        /// The other window's save can be any mixture of the old bytes and those
+        /// that this one has not stored.
+        fn another_window_saves_after(sync_failed: bool) {
+            for theirs in [[0, 1, 0, 1, 1, 0, 0, 1], [9; 8]] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("game.sav");
+                fs::write(&path, [0; 512]).unwrap();
+                let mut save = CartridgeFile::open(&path, EEPROM).unwrap();
+                let mut other = CartridgeFile::open(&path, EEPROM).unwrap();
+                if !sync_failed {
+                    allow(&path, 0o400);
+                }
+                save.write_from(8, &[1; 8]);
+                allow(&path, 0o400);
+                assert!(save.flush().is_err());
+                assert!(save.behind().get());
+                allow(&path, 0o600);
+                other.write_from(8, &theirs);
+                other.flush().unwrap();
+                let stored = save.flush();
+                assert_eq!(fs::read(&path).unwrap()[8..16], theirs, "{stored:?}");
+                assert!(stored.is_err() && save.behind().get());
+            }
+        }
+
+        #[test]
+        fn another_windows_save_after_a_failed_sync_is_kept() {
+            another_window_saves_after(true);
+        }
+
+        #[test]
+        fn another_windows_save_after_a_refused_write_is_kept() {
+            another_window_saves_after(false);
+        }
+
+        #[test]
+        fn what_the_game_saves_over_a_conflict_is_stored_by_the_next_flush() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("game.sav");
+            fs::write(&path, [0; 512]).unwrap();
+            let mut save = CartridgeFile::open(&path, EEPROM).unwrap();
+            let mut other = CartridgeFile::open(&path, EEPROM).unwrap();
+            allow(&path, 0o400);
+            save.write_from(8, &[1; 8]);
+            allow(&path, 0o600);
+            other.write_from(8, &[2; 8]);
+            other.flush().unwrap();
+            assert!(save.flush().is_err());
+            save.write_from(8, &[3; 8]);
+            assert!(save.behind().get(), "the player goes on being warned");
+            save.flush().unwrap();
+            assert_eq!(fs::read(&path).unwrap()[8..16], [3; 8]);
+        }
+
+        fn limit_files(to: Option<libc::rlim_t>) {
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let mut limit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+                limit.rlim_cur = to.unwrap_or(limit.rlim_max);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+        }
+
+        /// In its own process, because the limit is one of the process.
+        #[test]
+        fn a_retry_that_fails_half_way_leaves_the_old_save() {
+            const CHILD: &str = "HALF_A_RETRY_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let name = "a_retry_that_fails_half_way_leaves_the_old_save";
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--nocapture", name])
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                let ran = output.status.success() && said.contains("1 passed");
+                assert!(ran, "{output:?}");
+                return;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("game.sav");
+            fs::write(&path, [7; 512]).unwrap();
+            let mut save = CartridgeFile::open(&path, EEPROM).unwrap();
+            allow(&path, 0o400);
+            save.write_from(8, &[1; 8]);
+            save.write_from(80, &[2; 8]);
+            allow(&path, 0o600);
+            // The second time the disk takes half of the second range.
+            for room in [64, 84] {
+                limit_files(Some(room));
+                for _ in 0..3 {
+                    assert!(save.flush().is_err());
+                }
+                limit_files(None);
+                assert!(save.behind().get());
+                assert_eq!(fs::read(&path).unwrap(), [7; 512], "{room}");
+            }
+            save.flush().unwrap();
+            let held = fs::read(&path).unwrap();
+            assert_eq!((held[8], held[80], held[87]), (1, 2, 2));
         }
 
         /// The place that the game started with is itself a link now, or gone.
