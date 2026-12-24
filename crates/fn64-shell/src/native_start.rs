@@ -134,6 +134,7 @@ pub fn begin(game: &Path) -> bool {
 }
 
 /// Counts a game's fields up to [`EARLY_PLAY`].
+#[derive(Debug, PartialEq, Eq)]
 pub struct EarlyPlay {
     left: u32,
 }

@@ -36,6 +36,7 @@ use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use fn64_ui::couch::EngineMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -2071,12 +2072,15 @@ impl AotManager {
         let _ = spawn("fn64-aot-recheck", move || drop(shared.recheck(&rom)));
     }
 
-    /// Remember whether the player wants `rom` on the dynamic engine although
-    /// it has a native build. The next build is another question.
-    pub fn decline(&self, rom: &Path, decline: bool) -> Result<(), String> {
-        let sha = rom_sha256(rom)?;
-        let saved = self.shared.cache.decline(&sha, decline);
-        saved.map_err(|error| error.to_string())?;
+    /// Remember which engine the player wants for `rom`, which has a native
+    /// build. The next build is another question.
+    pub fn prefer(&self, rom: &Path, mode: EngineMode) -> Result<(), String> {
+        let decline = mode == EngineMode::InstantPlay;
+        let saved = rom_sha256(rom).and_then(|sha| {
+            let saved = self.shared.cache.decline(&sha, decline);
+            saved.map_err(|error| error.to_string())
+        });
+        saved.map_err(|error| format!("Cannot save this choice: {error}"))?;
         self.update(|state| {
             if let Some(phase) = state.phases.get_mut(rom).filter(|phase| phase.is_ready()) {
                 *phase = if decline {
@@ -4159,6 +4163,11 @@ pub(crate) mod tests {
                 &format!("[ $NATIVE = yes ] && {{ {native_flat}; }}"),
                 Err(("no picture", false)),
             ),
+            (
+                // The comparison ran compiled code as well.
+                &native_flat,
+                Err(("could not be compared", false)),
+            ),
             // The executable of another game, say.
             (&says(false, 0), Err(("compiled code", true))),
         ] {
@@ -4247,7 +4256,10 @@ pub(crate) mod tests {
             let record = cache.trials(&sha, &build.executable_sha256);
             assert_eq!(record.attempts, attempt);
         }
-        assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+        let Standing::Failed(reason) = cache.standing(&sha) else {
+            panic!("it may be tried again");
+        };
+        assert!(reason.contains("did not go on after 0 fields"), "{reason}");
         assert!(matches!(try_once(&bench, &rom), Phase::Failed(_)));
         let build = cache.intact(&sha).unwrap();
         let record = cache.trials(&sha, &build.executable_sha256);
@@ -4294,6 +4306,29 @@ pub(crate) mod tests {
             0,
             "the player's request builds nothing"
         );
+    }
+
+    #[test]
+    fn a_build_ruled_out_by_two_forced_quits_is_native_again_if_the_player_asks() {
+        let bench = Bench::new("echo x >> $B/runs");
+        let rom = bench.rom("a.z64", 1);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        let build = cache.read_receipt(&sha).unwrap().executable_sha256;
+        for quit in 0..2 {
+            let marker = format!("starting-{build}-{quit}");
+            std::fs::write(cache.dir(&sha).join(marker), "").unwrap();
+        }
+        let launch = || cache.launch(&rom, None, Some(bench.dir.path()));
+        assert!(launch().is_none());
+        assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+
+        let manager = bench.manager();
+        manager.request([rom.clone()]);
+        until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+        assert_eq!(bench.count("runs"), 0, "it is there, so it is not built");
+        launch().expect("native again").give_up();
     }
 
     /// The limit is on silence, so no speed is too slow.

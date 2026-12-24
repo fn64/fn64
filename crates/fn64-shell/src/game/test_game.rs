@@ -407,6 +407,8 @@ fn early_play(knobs: &Knobs) {
     let knobs = knobs.clone();
     let session = EmuSession::spawn(Arc::new(|_| {}), move |endpoint| {
         let (mut shell, _abi) = boot(&knobs);
+        let whole = EarlyPlay::of(native_start::EARLY_PLAY);
+        assert_eq!(shell.early_play, whole, "what a player's game gets");
         shell.early_play = EarlyPlay::of(3);
         let fields = || fn64_abi::device_trace_summary().vi_interrupts;
         let deadline = Instant::now() + Duration::from_secs(20);

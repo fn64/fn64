@@ -454,6 +454,9 @@ mod tests {
         let before = warning();
         assert!(!watch.before_quit(Ok(()), &board));
         assert_ne!(warning(), before, "the player reads why the game goes on");
+        for part in ["your saves are only in memory", "Leave again to quit without them"] {
+            assert!(warning().contains(part), "{}", warning());
+        }
         assert!(watch.before_quit(Ok(()), &board), "the player chose");
     }
 

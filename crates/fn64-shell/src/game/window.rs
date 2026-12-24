@@ -163,9 +163,7 @@ impl NativeBuild {
     /// launch. A refused restart changes nothing.
     fn prefer(&self, mode: EngineMode, restart: &Restart) -> Result<(), String> {
         restart.allowed()?;
-        let decline = mode == EngineMode::InstantPlay;
-        let saved = self.builds.decline(&self.rom, decline);
-        saved.map_err(|error| format!("Cannot save this choice: {error}"))
+        self.builds.prefer(&self.rom, mode)
     }
 }
 

@@ -283,9 +283,8 @@ impl RomDropApp {
             }
             CouchCommand::ChooseEngine { id, mode } => {
                 if let Some(rom) = self.shelf_path(&id) {
-                    let decline = mode == fn64_ui::couch::EngineMode::InstantPlay;
-                    if let Err(error) = self.native.decline(&rom, decline) {
-                        self.error = Some(format!("Cannot save this choice: {error}"));
+                    if let Err(error) = self.native.prefer(&rom, mode) {
+                        self.error = Some(error);
                     }
                 }
             }
