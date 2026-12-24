@@ -17,6 +17,36 @@ mod emitted {
     use fn64_cpu_runtime::RecompContext;
     include!("emitted.rs");
 }
+/// The driver of a desktop game with one overlay, as fn64-discover writes it,
+/// under a shell that only builds the program.
+#[allow(unused, clippy::all)]
+#[rustfmt::skip]
+mod driver {
+    use crate as fn64_abi;
+    include!("../../../../../../docs/samples/aot-shell-driver.rs");
+
+    mod fn64_shell_play {
+        pub const ENGINE_REVISION: &[u8] = b"0123abcd";
+        pub struct GeneratedProgram {
+            pub rom_digest: [u8; 32],
+            pub code: super::CodeBank,
+            pub runner: fn64_cpu_runtime::GeneratedBankFn,
+            pub artifact: fn64_cpu_runtime::ProgramArtifactIdentity,
+        }
+        pub enum NativeCode { Resident, ResidentAndOverlays }
+        thread_local! {
+            pub static BUILT: std::cell::RefCell<Option<GeneratedProgram>> = const { std::cell::RefCell::new(None) };
+        }
+        pub fn run_native(_: [u8; 32], _: NativeCode, program: fn() -> GeneratedProgram) {
+            BUILT.set(Some(program()));
+        }
+    }
+
+    pub fn build() -> fn64_shell_play::GeneratedProgram {
+        main();
+        fn64_shell_play::BUILT.take().unwrap()
+    }
+}
 use crate::recompiled::generated_overlays::SkippedStage;
 use crate::recompiled::live_program::FORCE_NATIVE_IMAGE_DISPATCH;
 use emitted::{
@@ -975,6 +1005,33 @@ fn overlays_staged_for_another_program_are_dropped() {
         CatalogGenerationInstallV1::new(resident_resolver(RESIDENT_ARTIFACT), no_generations())
             .unwrap();
     assert!(install.generations.generations().is_empty());
+}
+
+/// From the generated `main` to the install, so an overlay that the driver
+/// compiles in and then drops on the way does not go unnoticed.
+#[test]
+fn a_shell_drivers_overlays_are_adopted() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let program = driver::build();
+    let entry = ExecutionKey::new(program.code.id(), GuestPc::new(0x8000_0400));
+    let mut resident = BlockProgram::new();
+    let runner = GeneratedBankRunner::new_with_artifact_identity(
+        program.code.id(),
+        program.runner,
+        program.artifact,
+    );
+    resident.register(program.code, runner).unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(resident, entry, InstructionBudget::new(64).unwrap()).unwrap(),
+        HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+        ProgramArtifactIdentity::new([0xe3; 32]),
+    );
+    let install = CatalogGenerationInstallV1::new(resolver, no_generations()).unwrap();
+    assert!(install.resolver.overlays.is_some());
+    let adopted = install.generations.generations();
+    let shards: Vec<_> = adopted.iter().flat_map(|image| image.shards()).collect();
+    let banks: Vec<BankId> = shards.iter().map(|shard| shard.bank()).collect();
+    assert_eq!(banks, [BankId::new(2)]);
 }
 
 #[test]

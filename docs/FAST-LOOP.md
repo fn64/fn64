@@ -338,6 +338,10 @@ say how it was built. The shell stores a game only if all four are what it asked
 for. The `overlays` object only counts. A test in fn64-discover writes
 [one report of each kind](samples/aot-build-report.jsonl) through the code above,
 and a test in fn64-shell reads the same file as its builder's output.
+The same test compares the driver it renders for the shell with
+[a sample driver](samples/aot-shell-driver.rs). fn64-abi compiles and runs that
+sample to show that a game's overlays are adopted. After a change to the driver,
+write the new text to the sample.
 
 | Refusal reason | Meaning |
 | --- | --- |

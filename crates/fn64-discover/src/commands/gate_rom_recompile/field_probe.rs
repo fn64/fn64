@@ -799,7 +799,9 @@ mod tests {
     }
 
     /// Online play refuses a player whose build compiled something else, so
-    /// what a driver says it compiled is what it has to hand over.
+    /// what a driver says it compiled is what it has to hand over. That the
+    /// runtime then adopts it is up to fn64-abi's
+    /// `a_shell_drivers_overlays_are_adopted`, which runs the sample.
     #[test]
     fn a_shell_driver_says_what_was_compiled() {
         use clap::Parser;
@@ -834,6 +836,15 @@ mod tests {
             let banks = &banks[..1 + usize::from(overlays)];
             let driver =
                 render_field_driver(&[], &[], banks, &plan, [7; 32], &args, "0123abcd", "false");
+            if overlays {
+                // A driver that differs here needs a new sample, which that
+                // test then has to accept.
+                const SAMPLE: &str = include_str!("../../../../../docs/samples/aot-shell-driver.rs");
+                // `include!` takes no inner attributes.
+                let (attributes, rest) = driver.split_once('\n').expect("a driver has lines");
+                assert_eq!(attributes, "#![allow(clippy::all, unused)]");
+                assert_eq!(rest, SAMPLE);
+            }
             let call = format!(", fn64_shell_play::NativeCode::{code}, program);");
             assert!(driver.contains(&call), "{policy}: {driver}");
 
