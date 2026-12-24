@@ -2207,10 +2207,10 @@ pub(crate) mod tests {
 
     impl Bench {
         /// An engine whose builder is `script`; `$ROM` is its input, `$SHA` that
-        /// file's digest, `$OUT` the requested output, and `$AS_PROFILE` and
-        /// `$AS_OVERLAYS` how to build it. `game NAME` makes that output: a
-        /// game that passes its trial, unless `$B/plays` does something else,
-        /// where `$NATIVE` is `no` on the dynamic engine.
+        /// file's digest, `$OUT` the requested output, and `$AS_PROFILE`,
+        /// `$AS_OVERLAYS` and `$AS_CLOCK` how to build it. `game NAME` makes that
+        /// output: a game that passes its trial, unless `$B/plays` does something
+        /// else, where `$NATIVE` is `no` on the dynamic engine.
         pub(crate) fn new(script: &str) -> Self {
             let bench = Self {
                 dir: tempfile::tempdir().unwrap(),
@@ -2223,10 +2223,11 @@ pub(crate) mod tests {
                  [ \"$1\" = --out ] && OUT=$2; [ \"$1\" = --rom ] && ROM=$2\n\
                  [ \"$1\" = --profile ] && AS_PROFILE=$2\n\
                  [ \"$1\" = --overlays ] && AS_OVERLAYS=$2; shift; done\n\
-                 SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\nB={}\n\
+                 SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\nB={}\nAS_CLOCK={}\n\
                  game() {{ cp $B/game.sh $OUT; echo \"# $1\" >> $OUT; chmod +x $OUT; }}\n\
                  {script}\n",
-                bench.dir.path().display()
+                bench.dir.path().display(),
+                fn64_boot_harness::field_replay::TIMING_REVISION
             );
             std::fs::write(&builder, text).unwrap();
             std::fs::set_permissions(&builder, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2509,7 +2510,7 @@ pub(crate) mod tests {
     const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
     /// Reports what this engine should, except what the script has set.
-    pub(crate) const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"overlays\":{\"compiled\":3}}""#;
+    pub(crate) const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"timing_revision\":\"${CLOCK-$AS_CLOCK}\",\"overlays\":{\"compiled\":3}}""#;
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {
@@ -2598,6 +2599,8 @@ pub(crate) mod tests {
             "PROFILE=play-o2",
             "OVERLAYS=dynamic",
             "OVERLAYS=",
+            "CLOCK=other",
+            "CLOCK=",
         ] {
             std::fs::write(bench.dir.path().join("claims"), claim).unwrap();
             manager.request([rom.clone()]);
@@ -2621,7 +2624,8 @@ pub(crate) mod tests {
         assert_eq!(cache.standing(&sha), Standing::Stale);
         receipt.as_object_mut().unwrap().remove("timing_revision");
         std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
-        assert!(cache.lookup(&sha).is_some());
+        let of_play = legacy_timing() == fn64_boot_harness::field_replay::TIMING_REVISION;
+        assert_eq!(cache.lookup(&sha).is_some(), of_play);
         receipt.as_object_mut().unwrap().remove("overlays");
         std::fs::write(cache.receipt(&sha), receipt.to_string()).unwrap();
         assert_eq!(cache.standing(&sha), Standing::Stale);
@@ -2734,7 +2738,13 @@ pub(crate) mod tests {
     #[test]
     fn the_builders_own_report_is_understood() {
         const REPORT: &str = include_str!("../../../docs/samples/aot-build-report.jsonl");
-        let (stages, ends): (Vec<_>, Vec<_>) = REPORT
+        // The sample names the block clock.
+        let clock = |name| format!("\"timing_revision\":\"{name}\"");
+        let report = REPORT.replace(
+            &clock("block"),
+            &clock(fn64_boot_harness::field_replay::TIMING_REVISION),
+        );
+        let (stages, ends): (Vec<_>, Vec<_>) = report
             .lines()
             .partition(|line| line.contains("fn64.aot-probe.stage.v1"));
         let stages_read: Vec<_> = stages.iter().map(|line| BuildLine::parse(line)).collect();

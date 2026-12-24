@@ -784,7 +784,7 @@ mod tests {
                 with_identity(record, &args, "0123abcd", "false"),
                 json!({
                     "overlays": {"compiled": 3},
-                    "timing_revision": "block",
+                    "timing_revision": fn64_runtime::TimingRevision::PLAY.name(),
                     "overlay_policy": policy,
                     "profile": "play-native",
                     "fn64_sha": "0123abcd",
@@ -948,7 +948,15 @@ mod tests {
         let text = lines.each_ref().map(Value::to_string).join("\n");
         let sample: Vec<Value> = SAMPLE
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| {
+                let mut line: Value = serde_json::from_str(line).unwrap();
+                // The sample names the block clock.
+                if let Some(clock) = line.get_mut("timing_revision") {
+                    assert_eq!(*clock, "block");
+                    *clock = fn64_runtime::TimingRevision::PLAY.name().into();
+                }
+                line
+            })
             .collect();
         assert_eq!(lines[..], sample, "the sample would have to be:\n{text}\n");
     }

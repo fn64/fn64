@@ -36,6 +36,18 @@ def simulation_protocol(source: Path = WIRE) -> int:
 PROTOCOL = simulation_protocol()
 
 
+def play_clock(source: str) -> str:
+    """The name of the clock play uses, from fn64-runtime's timing.rs."""
+    selected = re.search(r"pub const PLAY: Self = Self::(\w+);", source)
+    name = selected and re.search(rf'Self::{selected[1]} => "([^"]+)"', source)
+    if not name:
+        raise ValueError("timing.rs no longer names the play clock where this script reads it")
+    return name[1]
+
+
+PLAY_CLOCK = play_clock((ROOT / "crates/fn64-runtime/src/timing.rs").read_text())
+
+
 def cpu_keys(args: argparse.Namespace) -> tuple[str, ...]:
     return CPU_KEYS if getattr(args, "cpu_trace", False) else ()
 
@@ -146,7 +158,8 @@ def current(record: dict) -> bool:
     return (
         isinstance(stamp, dict)
         and set(stamp) == {"protocol", "timing_revision", "policy_digest", "raw_file_key"}
-        and type(stamp["protocol"]) is int and stamp["protocol"] == PROTOCOL and stamp["timing_revision"] == "block"
+        and type(stamp["protocol"]) is int and stamp["protocol"] == PROTOCOL
+        and stamp["timing_revision"] == PLAY_CLOCK
         and isinstance(record.get("file_sha256"), str)
         and stamp["raw_file_key"] == record["file_sha256"][:12]
         and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)

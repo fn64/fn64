@@ -28,7 +28,7 @@ impl TimingRevision {
 
 #[cfg(test)]
 mod tests {
-    use super::TimingRevision::{self, Block, Issue};
+    use super::TimingRevision::{Block, Issue};
 
     #[test]
     fn no_artifact_of_the_first_issue_clock_matches_this_one() {
@@ -38,7 +38,6 @@ mod tests {
 
     #[test]
     fn block_artifacts_keep_their_names_and_keys() {
-        assert_eq!(TimingRevision::PLAY, Block);
         assert_eq!((Block.name(), Block.cache_suffix()), ("block", &b""[..]));
     }
 }

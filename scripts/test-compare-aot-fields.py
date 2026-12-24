@@ -13,6 +13,7 @@ from pathlib import Path
 SPEC = importlib.util.spec_from_file_location("fields", Path(__file__).with_name("compare-aot-fields.py"))
 fields = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fields)
+CLOCKS = {"block", "issue-v2"}
 
 
 class ComparisonTests(unittest.TestCase):
@@ -22,7 +23,8 @@ class ComparisonTests(unittest.TestCase):
                                                      "present_hash": "a" * 16, "rdram": "b" * 16}
             for i in (1, 2)
         ]
-        self.stamp = dict(protocol=fields.PROTOCOL, timing_revision="block", policy_digest="e"*64, raw_file_key="1"*12)
+        self.stamp = dict(protocol=fields.PROTOCOL, timing_revision=fields.PLAY_CLOCK, policy_digest="e"*64, raw_file_key="1"*12)
+        self.other, = CLOCKS - {fields.PLAY_CLOCK}
         self.record = dict(timing_stamp=self.stamp, paired_policy="e"*64, input_provenance="built-in",
                            rc=0, schema="fn64.k10-probe.run.v1", path="aot", profile="gate", timed_out=False,
                            first_nonuniform_field=1, blank=True,
@@ -36,7 +38,7 @@ class ComparisonTests(unittest.TestCase):
         del old["timing_stamp"]
         self.assertFalse(fields.same_inputs(old, old))
         self.assertFalse(fields.complete(old, self.rows, "aot", 2))
-        for change in (dict(protocol=fields.PROTOCOL + 1), dict(timing_revision="issue"), dict(policy_digest="a"*64),
+        for change in (dict(protocol=fields.PROTOCOL + 1), dict(timing_revision="issue"), dict(timing_revision=self.other), dict(policy_digest="a"*64),
                        dict(raw_file_key="f"*12)):
             self.assertFalse(fields.same_inputs(self.record, self.record | {"timing_stamp":self.stamp | change}))
         diagnostic = self.record | {"input_provenance":"unstamped diagnostic input"}
@@ -64,6 +66,20 @@ class ComparisonTests(unittest.TestCase):
                 source.write_text(text)
                 with self.assertRaisesRegex(SystemExit, "readable SIMULATION_PROTOCOL_VERSION"):
                     fields.simulation_protocol(source)
+
+    def test_only_the_clock_play_uses_makes_a_complete_record(self):
+        timing = (fields.ROOT / "crates/fn64-runtime/src/timing.rs").read_text()
+        declared = f"PLAY: Self = Self::{'Block' if fields.PLAY_CLOCK == 'block' else 'Issue'};"
+        self.assertIn(declared, timing)
+        for variant, clock in (("Block", "block"), ("Issue", "issue-v2")):
+            source = timing.replace(declared, f"PLAY: Self = Self::{variant};")
+            with patch.object(fields, "PLAY_CLOCK", fields.play_clock(source)):
+                for stamped in CLOCKS:
+                    record = self.record | {"timing_stamp": self.stamp | {"timing_revision": stamped}}
+                    self.assertEqual(fields.complete(record, self.rows, "aot", 2), stamped == clock)
+        for gone in ("", timing.replace("PLAY", "PLAYS"), timing.replace('=> "', '=> b"')):
+            with self.assertRaises(ValueError):
+                fields.play_clock(gone)
 
     def test_trace_header_must_match_even_when_both_arms_finish(self):
         with tempfile.TemporaryDirectory() as folder:

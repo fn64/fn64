@@ -462,6 +462,7 @@ fn a_state_holds_what_the_rdp_policy_charges_by_and_loads_only_under_it() {
 /// they decode but can never load, each with part of the reason.
 fn states_that_cannot_fit() -> [(Vec<u8>, &'static str); 3] {
     use fn64_cpu_runtime::cpi;
+    cpi::set_issue_timing(None);
     let other_clock = capture_session().expect("capture");
     cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));
     let state = capture_session().expect("capture");
