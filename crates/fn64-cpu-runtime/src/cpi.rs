@@ -84,18 +84,52 @@ pub fn fetch_is_uncached(va: u32) -> bool {
     (0xA000_0000..0xC000_0000).contains(&va)
 }
 
+/// Whether a completed control transfer keeps its last executed word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferPolicy {
+    Carry,
+    Clear,
+}
+
 thread_local! {
-    static ISSUE_TIMING: Cell<bool> = const { Cell::new(false) };
+    static ISSUE_TIMING: Cell<Option<TransferPolicy>> = const { Cell::new(None) };
+    static PREDECESSOR: Cell<Option<u32>> = const { Cell::new(None) };
     static ICACHE: [Cell<u32>; ICACHE_LINES] = const { [const { Cell::new(0) }; ICACHE_LINES] };
 }
 
 /// Installed beside the CPU's tags when a block program is selected.
-pub fn set_issue_timing(enabled: bool) {
-    ISSUE_TIMING.set(enabled);
+pub fn set_issue_timing(policy: Option<TransferPolicy>) {
+    ISSUE_TIMING.set(policy);
+    flush_predecessor();
 }
 
 pub fn issue_timing() -> bool {
-    ISSUE_TIMING.get()
+    ISSUE_TIMING.get().is_some()
+}
+
+pub fn predecessor() -> Option<u32> {
+    PREDECESSOR.get()
+}
+
+pub fn flush_predecessor() {
+    PREDECESSOR.set(None);
+}
+
+/// Static prefixes already contain every interlock except the one at entry.
+#[inline]
+pub fn incoming_stall(first: u32) -> u32 {
+    predecessor().map_or(0, |word| interlock_stall(word, first))
+}
+
+#[inline]
+pub fn retire_straight(word: u32) {
+    PREDECESSOR.set(Some(word));
+}
+
+/// The slot is the predecessor only if it executed. An annul leaves the branch.
+#[inline]
+pub fn retire_transfer(last: u32) {
+    PREDECESSOR.set((ISSUE_TIMING.get() == Some(TransferPolicy::Carry)).then_some(last));
 }
 
 fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
@@ -186,6 +220,7 @@ pub fn cache_instruction(op: u8, va: u32) {
 
 /// Start a new run with a cold instruction cache.
 pub fn reset_icache() {
+    flush_predecessor();
     ICACHE.with(|tags| tags.iter().for_each(|slot| slot.set(0)));
 }
 

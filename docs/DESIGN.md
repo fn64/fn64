@@ -3805,6 +3805,15 @@ executed delay slots. Fetch is still charged at turn exit in this stage,
 so invalidation of a line fetched by that same turn can be undone by the
 exit charge. The separate fetch-at-issue change owns that ordering.
 
+The experimental issue clock keeps one previous instruction beside the
+CPU's cache tags. A turn adds only its incoming interlock to the precomputed
+stalls inside that turn. This state survives a checkpoint, same-thread
+resume or lane change. A taken exception or interrupt, ERET, thread switch,
+opaque host call or reset clears it. The two experimental transfer policies
+either retain the last executed word (the branch for an annul, otherwise the
+slot) or clear it after the pair. The block clock keeps neither history nor
+an incoming charge. These are model choices for the #1096 comparison.
+
 The dynamic catalog runner also batches a self-branch whose delay slot is
 `ADDIU r,r,1` or `DADDIU r,r,1` (`r` not `$zero`), under the same stopping
 rule. The count is guest-visible, so the bytes alone are not enough: a longer

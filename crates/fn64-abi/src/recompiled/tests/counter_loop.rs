@@ -679,3 +679,56 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
         }
     }
 }
+
+#[test]
+fn clock_oracle_load_interlock_survives_a_real_resume() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for revision in [Block, Issue] {
+        let guest = Guest::boot(
+            &[
+                (LOOP_PC, 0x8d09_0000),
+                (LOOP_PC + 4, 0x0129_5021),
+                (LOOP_PC + 8, 0),
+            ],
+            LOOP_PC,
+            0x8000_4000,
+            2,
+        );
+        super::super::execution::select_clock(revision);
+        warm_icache(&[GuestPc::new(LOOP_PC)]);
+        assert_eq!(guest.step().at, 2);
+        assert_eq!(guest.step().at, if revision == Issue { 5 } else { 4 });
+    }
+}
+
+#[test]
+fn clock_oracle_actual_thread_switch_drops_the_load() {
+    use fn64_cpu_runtime::cpi;
+    let guest = Guest::boot(
+        &[
+            (LOOP_PC - 8, 0x340a_8001), // ori t2,zero,IM7|IE
+            (LOOP_PC - 4, 0x408a_6000), // mtc0 t2,Status
+            (LOOP_PC, 0x8d09_0000),
+            (LOOP_PC + 4, 0x0129_5021),
+            (LOOP_PC + 8, 0),
+        ],
+        LOOP_PC - 8,
+        0x8000_4000,
+        4,
+    );
+    super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+    warm_icache(&[GuestPc::new(LOOP_PC - 8), GuestPc::new(LOOP_PC)]);
+    assert_eq!(guest.step().at, 4);
+    assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
+    with_executor(|e| {
+        e.create_thread(THREAD + 1, 11, |_, _| {
+            assert_eq!(cpi::predecessor(), None);
+            cpi::retire_straight(0x8d09_0000);
+        });
+        e.start_thread(THREAD + 1);
+    });
+    assert!(crate::run_one_step());
+    assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
+    let before = crate::sim_time();
+    assert_eq!(guest.step().at - before, 4);
+}

@@ -807,6 +807,8 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
                             switch.saved_rcp_interrupt_mask.bits(),
                         ));
                         #[cfg(feature = "recomp-rs")]
+                        fn64_cpu_runtime::cpi::flush_predecessor();
+                        #[cfg(feature = "recomp-rs")]
                         crate::recompiled::exception_forensics::note_host_thread_switch(
                             switch.from,
                             switch.to,

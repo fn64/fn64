@@ -1196,6 +1196,7 @@ impl RecompContext {
     /// fn64's PC is 32 bits wide, so the target is the register's low word.
     #[inline]
     pub fn exception_return_pc(&mut self) -> u32 {
+        crate::cpi::flush_predecessor();
         const STATUS_EXL: u32 = 1 << 1;
         const STATUS_ERL: u32 = 1 << 2;
 

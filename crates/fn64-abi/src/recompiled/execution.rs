@@ -1,7 +1,11 @@
 use super::*;
 
 pub(super) fn select_clock(revision: fn64_runtime::TimingRevision) {
-    fn64_cpu_runtime::cpi::set_issue_timing(revision == fn64_runtime::TimingRevision::Issue);
+    use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
+    set_issue_timing(match revision {
+        fn64_runtime::TimingRevision::Block => None,
+        fn64_runtime::TimingRevision::Issue => Some(TransferPolicy::Carry),
+    });
 }
 
 /// Return the static link-time vram for a callback pointer relocated into a

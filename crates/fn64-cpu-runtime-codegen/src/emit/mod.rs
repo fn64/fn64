@@ -726,6 +726,7 @@ fn emit_dense_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
+    out.push_str(TURN_CLOCK);
     let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
@@ -918,7 +919,7 @@ fn emit_dense_bank_runner_inner(
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
             emit_arm_stall(&mut out, pair_stall(words[index], delay_word), dense_prev, instr_word);
             let _ = writeln!(out, "            executed += 2;");
-            emit_bank_control_transfer(&mut out, instr, vram, Some(delay), vram + 4, bank, &domain);
+            emit_bank_control_transfer(&mut out, instr, vram, Some(delay), [instr_word, delay_word], bank, &domain);
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
             if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
@@ -940,6 +941,7 @@ fn emit_dense_bank_runner_inner(
                     },
                 );
             }
+            let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
             let next = vram + 4;
@@ -1118,6 +1120,7 @@ fn emit_sparse_bank_runner_inner(
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
     let _ = writeln!(out, "    let mut stall = 0u32;");
+    out.push_str(TURN_CLOCK);
     let _ = writeln!(out, "    let mut unfetched = 0u32;");
     let _ = writeln!(out, "    use fn64_cpu_runtime::{{generated_support::{{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}}, DataAccessKind}};");
     let _ = writeln!(out, "    macro_rules! finish {{");
@@ -1189,7 +1192,7 @@ fn emit_sparse_bank_runner_inner(
             emit_arm_stall(&mut out, pair_stall(raw[&vram], raw[&delay_vram]), sparse_prev, raw[&vram]);
             let _ = writeln!(out, "            executed += 2;");
             emit_bank_control_transfer(
-                &mut out, instr, vram, delay, delay_vram, bank.bank, &domain,
+                &mut out, instr, vram, delay, [raw[&vram], raw[&delay_vram]], bank.bank, &domain,
             );
         } else {
             emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
@@ -1214,6 +1217,7 @@ fn emit_sparse_bank_runner_inner(
                     },
                 );
             }
+            let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             let _ = writeln!(out, "            executed += 1;");
             let next = vram
@@ -1263,6 +1267,16 @@ fn emit_sparse_bank_runner_inner(
     out
 }
 
+// Keep clock bookkeeping shared across all arms of a generated shard.
+const TURN_CLOCK: &str = r#"    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
+"#;
+
 /// Book a runner turn's CPU cycle model when it exits: the static stalls its
 /// arms added to `stall`, and the I-cache lines (or KSEG1 word reads) of the
 /// instructions it fetched. Every turn runs straight from `entry` until its
@@ -1277,6 +1291,7 @@ const CHARGE_CPI: &str = "fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), exe
 /// means it did. The dynamic lane counts both for every attempted
 /// instruction, including one that faults.
 fn emit_arm_stall(out: &mut String, own: u32, previous: Option<u32>, word: u32) {
+    let _ = writeln!(out, "            clock!(entry {word:#010X});");
     if own != 0 {
         let _ = writeln!(out, "            stall += {own};");
     }
@@ -1425,11 +1440,12 @@ fn emit_bank_control_transfer(
     instr: Instruction,
     vram: u32,
     delay: Option<Instruction>,
-    delay_vram: u32,
+    [branch_word, slot_word]: [u32; 2],
     bank: BankId,
     domain: &ExecutionDomain<'_>,
 ) {
     use Instruction::*;
+    let delay_vram = vram + 4;
     let target = branch_target(&instr, vram);
     let fallthrough = delay_vram + 4;
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
@@ -1459,6 +1475,7 @@ fn emit_bank_control_transfer(
                         },
                     );
                 }
+                let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             }
         }
@@ -1526,6 +1543,7 @@ fn emit_bank_control_transfer(
                 emit_delay(out);
                 emit_call_transfer(out, bank, target, fallthrough, domain, 16);
                 let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "            clock!(transfer {branch_word:#010X});");
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
                 emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
             } else {
@@ -1550,6 +1568,7 @@ fn emit_bank_control_transfer(
             let exit = static_target_expression(bank, target, domain);
             let _ = writeln!(out, "                finish!({exit});");
             let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "            clock!(transfer {branch_word:#010X});");
             let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
         }

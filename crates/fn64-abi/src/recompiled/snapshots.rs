@@ -938,7 +938,10 @@ pub(super) fn invoke_observed_block_host(
 ) {
     super::spin_telemetry::record_host_call(target.get(), resume.pc.get());
     observe_block_host_boundary(BlockHostBoundaryPhase::Enter, target, resume, ctx);
+    fn64_cpu_runtime::cpi::flush_predecessor();
     host(ctx, mem);
+    // An opaque call can itself re-enter translated guest code.
+    fn64_cpu_runtime::cpi::flush_predecessor();
     observe_block_host_boundary(BlockHostBoundaryPhase::Exit, target, resume, ctx);
 }
 

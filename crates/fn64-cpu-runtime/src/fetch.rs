@@ -1119,6 +1119,12 @@ impl DynamicMappedUnitCatalogV1 {
 
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
+        let issue = crate::cpi::issue_timing();
+        let incoming = if issue {
+            crate::cpi::incoming_stall(block.instrs[0].word)
+        } else {
+            0
+        };
         let run = match run_predecoded_basic_block_with_memory_port(
             bank,
             attempted_entry.pc,
@@ -1141,7 +1147,18 @@ impl DynamicMappedUnitCatalogV1 {
             } else {
                 crate::cpi::fetch_lines(&block.icache_lines[..usize::from(block.lines_spanned[last])])
             };
-            crate::charge_cpu_stall_cycles(block.static_stalls[last] + fetch);
+            crate::charge_cpu_stall_cycles(block.static_stalls[last] + fetch + incoming);
+            // The transfer itself knows whether a likely branch annulled its
+            // slot. A budget cut immediately before it still ends straight.
+            let pair = last + 1 == block.instrs.len()
+                && block.terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot;
+            if issue
+                && !pair
+                && !matches!(block.instrs[last].instr, crate::Instruction::Eret)
+                && !matches!(run.exit, BlockExit::Fault(_))
+            {
+                crate::cpi::retire_straight(block.instrs[last].word);
+            }
         }
 
         Ok(DynamicMappedBlockViewV1 {

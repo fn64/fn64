@@ -13,6 +13,13 @@ pub(super) const CALLED_AT_PAGE_END_WORDS: [u32; 5] = [0x24020009, 0x8FA80000, 0
 pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -46,12 +53,14 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         match pc {
         0x80009000 => {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009000), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009000), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009004), executed, budget, true) { finish!(exit); }
@@ -62,8 +71,10 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009004 => {
             // 0x80009004: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009008), executed, budget, true) { finish!(exit); }
@@ -71,7 +82,9 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009008 => {
             // 0x80009008: Addiu { rt: 2, rs: 0, imm: 7 }
+            clock!(entry 0x24020007);
             ctx.set_r32(2, (0i32).wrapping_add(7));
+            clock!(straight 0x24020007);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000900C), executed, budget, true) { finish!(exit); }
@@ -82,16 +95,20 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009010: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80007000) });
         }
         0x80009010 => {
             // 0x80009010: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009014), executed, budget, true) { finish!(exit); }
@@ -99,7 +116,9 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009014 => {
             // 0x80009014: Addiu { rt: 2, rs: 0, imm: 8 }
+            clock!(entry 0x24020008);
             ctx.set_r32(2, (0i32).wrapping_add(8));
+            clock!(straight 0x24020008);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009018), executed, budget, true) { finish!(exit); }
@@ -110,16 +129,20 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000901C: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80007000) });
         }
         0x8000901C => {
             // 0x8000901C: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009020), executed, budget, true) { finish!(exit); }
@@ -130,6 +153,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
@@ -138,17 +162,20 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
                 finish!(address_error(FaultSite::delay(expected_bank, 0x80009024, 0x80009020), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::delay(expected_bank, 0x80009024, 0x80009020), executed, (executed - 2)); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(transfer 0xAFA0F000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
         0x80009024 => {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(entry 0xAFA0F000);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009024), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009024), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAFA0F000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009028), executed, budget, true) { finish!(exit); }
@@ -159,6 +186,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009028 => {
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             if executed != 0 { stall += 1; }
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
@@ -166,6 +194,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009028), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009028), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000902C), executed, budget, true) { finish!(exit); }
@@ -179,16 +208,20 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009030: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
         0x80009030 => {
             // 0x80009030: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009034), executed, budget, true) { finish!(exit); }
@@ -196,12 +229,14 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         }
         0x80009034 => {
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(entry 0xAFA0F000);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009034), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009034), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAFA0F000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009038), executed, budget, true) { finish!(exit); }
@@ -215,6 +250,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
@@ -223,17 +259,20 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(4), 0), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), executed, (executed - 2)); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(transfer 0xAC800000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
         0x8000903C => {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(entry 0xAC800000);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000903C), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(4), 0), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000903C), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAC800000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009040), executed, budget, true) { finish!(exit); }
@@ -247,10 +286,12 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x0800247C);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009044: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x800091F0) });
         }
@@ -267,6 +308,13 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
 pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -300,12 +348,14 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         match pc {
         0x80009000 => {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009000), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009000), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009004), executed, budget, true) { finish!(exit); }
@@ -316,8 +366,10 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009004 => {
             // 0x80009004: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009008), executed, budget, true) { finish!(exit); }
@@ -325,7 +377,9 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009008 => {
             // 0x80009008: Addiu { rt: 2, rs: 0, imm: 7 }
+            clock!(entry 0x24020007);
             ctx.set_r32(2, (0i32).wrapping_add(7));
+            clock!(straight 0x24020007);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000900C), executed, budget, true) { finish!(exit); }
@@ -336,16 +390,20 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009010: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80007000) });
         }
         0x80009010 => {
             // 0x80009010: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009014), executed, budget, true) { finish!(exit); }
@@ -353,7 +411,9 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009014 => {
             // 0x80009014: Addiu { rt: 2, rs: 0, imm: 8 }
+            clock!(entry 0x24020008);
             ctx.set_r32(2, (0i32).wrapping_add(8));
+            clock!(straight 0x24020008);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009018), executed, budget, true) { finish!(exit); }
@@ -364,16 +424,20 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000901C: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80007000) });
         }
         0x8000901C => {
             // 0x8000901C: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009020), executed, budget, true) { finish!(exit); }
@@ -384,6 +448,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
@@ -392,17 +457,20 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
                 finish!(address_error(FaultSite::delay(expected_bank, 0x80009024, 0x80009020), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::delay(expected_bank, 0x80009024, 0x80009020), executed, (executed - 2)); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(transfer 0xAFA0F000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
         0x80009024 => {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(entry 0xAFA0F000);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009024), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009024), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAFA0F000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009028), executed, budget, true) { finish!(exit); }
@@ -413,6 +481,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009028 => {
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             if executed != 0 { stall += 1; }
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
@@ -420,6 +489,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009028), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009028), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000902C), executed, budget, true) { finish!(exit); }
@@ -433,16 +503,20 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009030: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
         0x80009030 => {
             // 0x80009030: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009034), executed, budget, true) { finish!(exit); }
@@ -450,12 +524,14 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         }
         0x80009034 => {
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
+            clock!(entry 0xAFA0F000);
             let effective_address = Rdram::eff_addr(ctx.r(29), -4096);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009034), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(29), -4096), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009034), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAFA0F000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009038), executed, budget, true) { finish!(exit); }
@@ -469,6 +545,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08002405);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
@@ -477,17 +554,20 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(4), 0), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::delay(expected_bank, 0x8000903C, 0x80009038), executed, (executed - 2)); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(transfer 0xAC800000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
         0x8000903C => {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
+            clock!(entry 0xAC800000);
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000903C), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(4), 0), 0u32) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000903C), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAC800000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009040), executed, budget, true) { finish!(exit); }
@@ -501,10 +581,12 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x0800247C);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009044: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x800091F0) });
         }
@@ -521,6 +603,13 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
 pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -554,12 +643,14 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         match pc {
         0x800091F0 => {
             // 0x800091F0: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x800091F0), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x800091F0), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x800091F4), executed, budget, true) { finish!(exit); }
@@ -570,7 +661,9 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         }
         0x800091F4 => {
             // 0x800091F4: Addiu { rt: 9, rs: 9, imm: 1 }
+            clock!(entry 0x25290001);
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
+            clock!(straight 0x25290001);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x800091F8), executed, budget, true) { finish!(exit); }
@@ -578,12 +671,14 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         }
         0x800091F8 => {
             // 0x800091F8: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x800091F8), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x800091F8), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x800091FC), executed, budget, true) { finish!(exit); }
@@ -594,7 +689,9 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         }
         0x800091FC => {
             // 0x800091FC: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009200), executed, budget, false) { finish!(exit); }
@@ -613,6 +710,13 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
 pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -646,12 +750,14 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         match pc {
         0x8000AFF0 => {
             // 0x8000AFF0: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000AFF0), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000AFF0), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000AFF4), executed, budget, true) { finish!(exit); }
@@ -662,8 +768,10 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x8000AFF4 => {
             // 0x8000AFF4: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000AFF8), executed, budget, true) { finish!(exit); }
@@ -671,7 +779,9 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x8000AFF8 => {
             // 0x8000AFF8: Addiu { rt: 2, rs: 0, imm: 5 }
+            clock!(entry 0x24020005);
             ctx.set_r32(2, (0i32).wrapping_add(5));
+            clock!(straight 0x24020005);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000AFFC), executed, budget, true) { finish!(exit); }
@@ -682,6 +792,7 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x10000002);
             executed += 2;
             ctx.advance_cop0_random(1);
             let take = 0i64 as u64 == 0i64 as u64;
@@ -691,17 +802,20 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
                 finish!(address_error(FaultSite::delay(expected_bank, 0x8000B000, 0x8000AFFC), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::delay(expected_bank, 0x8000B000, 0x8000AFFC), executed, (executed - 2)); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(transfer 0x8FA80000);
             ctx.advance_cop0_random(1);
             finish!(if take { BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x8000B008))) } else { BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x8000B004))) });
         }
         0x8000B000 => {
             // 0x8000B000: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000B000), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000B000), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B004), executed, budget, true) { finish!(exit); }
@@ -712,7 +826,9 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x8000B004 => {
             // 0x8000B004: Addiu { rt: 2, rs: 0, imm: 6 }
+            clock!(entry 0x24020006);
             ctx.set_r32(2, (0i32).wrapping_add(6));
+            clock!(straight 0x24020006);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B008), executed, budget, true) { finish!(exit); }
@@ -720,7 +836,9 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x8000B008 => {
             // 0x8000B008: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B00C), executed, budget, true) { finish!(exit); }
@@ -731,10 +849,12 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000B010: Addiu { rt: 9, rs: 9, imm: 1 }
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
+            clock!(transfer 0x25290001);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x80007000) });
         }
@@ -751,6 +871,13 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
 pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -784,12 +911,14 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         match pc {
         0x8000B100 => {
             // 0x8000B100: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000B100), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000B100), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B104), executed, budget, true) { finish!(exit); }
@@ -800,6 +929,7 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000B104 => {
             // 0x8000B104: Sw { rt: 8, base: 4, off: 0 }
+            clock!(entry 0xAC880000);
             if executed != 0 { stall += 1; }
             let effective_address = Rdram::eff_addr(ctx.r(4), 0);
             if effective_address & 0x00000003 != 0 {
@@ -807,6 +937,7 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000B104), DataAccessKind::Store, effective_address));
             }
             if let Err(__fa) = mem.try_store_w_translated(ctx, Rdram::eff_addr(ctx.r(4), 0), ctx.r_u32(8)) { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000B104), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } }
+            clock!(straight 0xAC880000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B108), executed, budget, true) { finish!(exit); }
@@ -817,7 +948,9 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000B108 => {
             // 0x8000B108: Nop
+            clock!(entry 0x00000000);
             // nop
+            clock!(straight 0x00000000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B10C), executed, budget, true) { finish!(exit); }
@@ -825,7 +958,9 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000B10C => {
             // 0x8000B10C: Addiu { rt: 2, rs: 0, imm: 11 }
+            clock!(entry 0x2402000B);
             ctx.set_r32(2, (0i32).wrapping_add(11));
+            clock!(straight 0x2402000B);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B110), executed, budget, true) { finish!(exit); }
@@ -836,10 +971,12 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000B114: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x80007000) });
         }
@@ -856,6 +993,13 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
 pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -889,7 +1033,9 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         match pc {
         0x8000BFF8 => {
             // 0x8000BFF8: Addiu { rt: 2, rs: 0, imm: 9 }
+            clock!(entry 0x24020009);
             ctx.set_r32(2, (0i32).wrapping_add(9));
+            clock!(straight 0x24020009);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000BFFC), executed, budget, true) { finish!(exit); }
@@ -897,12 +1043,14 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000BFFC => {
             // 0x8000BFFC: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x8000BFFC), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x8000BFFC), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000C000), executed, budget, false) { finish!(exit); }
@@ -910,8 +1058,10 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         }
         0x8000C000 => {
             // 0x8000C000: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000C004), executed, budget, true) { finish!(exit); }
@@ -922,10 +1072,12 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x8000C008: Nop
             // nop
+            clock!(transfer 0x00000000);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x80007000) });
         }
@@ -942,6 +1094,13 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
 pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {
     let mut executed = 0u32;
     let mut stall = 0u32;
+    let issue = fn64_cpu_runtime::cpi::issue_timing();
+    #[allow(unused_macros)]
+    macro_rules! clock {
+        (entry $word:expr) => { if issue && executed == 0 { stall += fn64_cpu_runtime::cpi::incoming_stall($word); } };
+        (straight $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_straight($word); } };
+        (transfer $word:expr) => { if issue { fn64_cpu_runtime::cpi::retire_transfer($word); } };
+    }
     let mut unfetched = 0u32;
     use fn64_cpu_runtime::{generated_support::{address_error, finish_data_access_error, ArchitecturalFaultSite as FaultSite}, DataAccessKind};
     macro_rules! finish {
@@ -969,12 +1128,14 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         match pc {
         0x80009200 => {
             // 0x80009200: Lw { rt: 8, base: 29, off: 0 }
+            clock!(entry 0x8FA80000);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
             if effective_address & 0x00000003 != 0 {
                 executed += 1;
                 finish!(address_error(FaultSite::straight(expected_bank, 0x80009200), DataAccessKind::Load, effective_address));
             }
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { { let __run = finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009200), executed, executed); fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), __run.instructions, stall); return __run; } } }; ctx.set_r32(8, __mv);
+            clock!(straight 0x8FA80000);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009204), executed, budget, true) { finish!(exit); }
@@ -982,8 +1143,10 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x80009204 => {
             // 0x80009204: Addu { rd: 9, rs: 8, rt: 8 }
+            clock!(entry 0x01084821);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
+            clock!(straight 0x01084821);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009208), executed, budget, true) { finish!(exit); }
@@ -991,7 +1154,9 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x80009208 => {
             // 0x80009208: Addiu { rt: 2, rs: 0, imm: 3 }
+            clock!(entry 0x24020003);
             ctx.set_r32(2, (0i32).wrapping_add(3));
+            clock!(straight 0x24020003);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000920C), executed, budget, true) { finish!(exit); }
@@ -1003,16 +1168,20 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
                 finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
             }
+            clock!(entry 0x08001C00);
             executed += 2;
             ctx.advance_cop0_random(1);
             // delay: 0x80009210: Addiu { rt: 9, rs: 9, imm: 1 }
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
+            clock!(transfer 0x25290001);
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x80007000))));
         }
         0x80009210 => {
             // 0x80009210: Addiu { rt: 9, rs: 9, imm: 1 }
+            clock!(entry 0x25290001);
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
+            clock!(straight 0x25290001);
             ctx.advance_cop0_random(1);
             executed += 1;
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009214), executed, budget, false) { finish!(exit); }

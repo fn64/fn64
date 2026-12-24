@@ -591,6 +591,7 @@ pub fn enter_pending_interrupt(
         return None;
     }
 
+    crate::cpi::flush_predecessor();
     ctx.provenance.interrupt(interrupted_pc);
     ctx.cop0_epc = interrupted_pc.sign_extended();
     ctx.cop0_cause &= !(CAUSE_BD | CAUSE_EXCCODE_MASK);
@@ -772,6 +773,7 @@ impl CpuFault {
         else {
             return None;
         };
+        crate::cpi::flush_predecessor();
         const STATUS_EXL: u32 = 1 << 1;
         const STATUS_BEV: u32 = 1 << 22;
         const CAUSE_BD: u32 = 1 << 31;

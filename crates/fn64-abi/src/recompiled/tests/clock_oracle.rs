@@ -383,6 +383,10 @@ fn cache_in_a_slot_only_invalidates_when_executed() {
             let victim = 0x8000_4000;
             warm_icache(&[GuestPc::new(victim)]);
             m.slice(2);
+            assert_eq!(
+                cpi::predecessor(),
+                (revision == Issue).then_some(code::SLOTS[1])
+            );
             let expected = if revision == Block && lane == Lane::Resident {
                 0
             } else {
@@ -394,7 +398,129 @@ fn cache_in_a_slot_only_invalidates_when_executed() {
                 "{revision:?} {lane:?}"
             );
             m.slice(2);
+            assert_eq!(
+                cpi::predecessor(),
+                (revision == Issue).then_some(code::SLOTS[2])
+            );
             assert_eq!(cpi::block_fetch_cost(victim, 0x4000, 1), 0);
         }
     }
+}
+
+#[test]
+fn m5_retains_each_dependency_across_cuts_and_reversals() {
+    for policy in [cpi::TransferPolicy::Carry, cpi::TransferPolicy::Clear] {
+        for lane in LANES {
+            for budget in [19, 25, 32, 35, 48, 49, 50, 51, 52, 53] {
+                let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+                cpi::set_issue_timing(Some(policy));
+                m.warm(55);
+                let first = m.slice(budget);
+                m.slice(60 - m.cycles);
+                assert_eq!(
+                    (m.index, m.cycles),
+                    (55, 60),
+                    "{lane:?} {policy:?} {budget}"
+                );
+                assert_eq!(m.cycles, slip_cycles(&[first.0], true));
+                assert_eq!(with_executor(|e| e.cp0_count()), 30);
+            }
+            for prefix in [49, 51] {
+                let mut m = Machine::new(lane, code::SLIP, code::slip, code::slip_fixed);
+                cpi::set_issue_timing(Some(policy));
+                m.warm(55);
+                m.start = 4;
+                m.index = 4;
+                m.slice(prefix - 4);
+                assert_eq!(m.index, prefix);
+                m.slice(55 - m.cycles);
+                assert_eq!((m.index, m.cycles), (55, 55));
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_policy_changes_only_the_slot_to_target_dependency() {
+    use cpi::TransferPolicy::{Carry, Clear};
+    for lane in LANES {
+        for policy in [Carry, Clear] {
+            let mut m = Machine::new(lane, code::PAIR, code::pair, code::pair_fixed);
+            cpi::set_issue_timing(Some(policy));
+            m.warm(3);
+            m.slice(2);
+            assert_eq!((m.index, m.cycles), (2, 2));
+            assert_eq!(
+                cpi::predecessor(),
+                (policy == Carry).then_some(code::PAIR[1])
+            );
+            m.slice(1);
+            assert_eq!(
+                (m.index, m.cycles),
+                (3, if policy == Carry { 4 } else { 3 })
+            );
+            assert_eq!(cpi::predecessor(), Some(code::PAIR[2]));
+        }
+    }
+}
+
+#[test]
+fn lane_changes_keep_a_load_interlock_on_the_same_cpu() {
+    for source in LANES {
+        for destination in LANES {
+            let next = Machine::new(destination, code::SLIP, code::slip, code::slip_fixed);
+            let mut m = Machine::new(source, code::SLIP, code::slip, code::slip_fixed);
+            super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+            m.warm(4);
+            m.slice(3);
+            assert_eq!(cpi::predecessor(), Some(code::SLIP[2]));
+            m.live = next.live;
+            m.lane = destination;
+            m.slice(1);
+            assert_eq!(m.cycles, 5, "{source:?} to {destination:?}");
+            assert_eq!(cpi::predecessor(), Some(code::SLIP[3]));
+        }
+    }
+}
+
+#[test]
+fn flushes_at_architectural_entries_return_reset_and_opaque_calls() {
+    let mut m = Machine::new(Lane::Dynamic, code::SLIP, code::slip, code::slip_fixed);
+    super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+    let at = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC));
+    let load = code::SLIP[2];
+    cpi::retire_straight(load);
+    assert_eq!(
+        fn64_cpu_runtime::enter_pending_interrupt(&mut m.cpu, at.pc),
+        None
+    );
+    assert_eq!(cpi::predecessor(), Some(load));
+    m.cpu.cop0_status = 0x8001;
+    m.cpu.cop0_cause = 0x8000;
+    assert!(fn64_cpu_runtime::enter_pending_interrupt(&mut m.cpu, at.pc).is_some());
+    assert_eq!(cpi::predecessor(), None);
+    cpi::retire_straight(load);
+    assert_eq!(m.cpu.exception_return_pc(), PC);
+    assert_eq!(cpi::predecessor(), None);
+    cpi::retire_straight(load);
+    let fault = fn64_cpu_runtime::CpuFault::instruction_address_error(at);
+    assert!(fault.enter_exception(&mut m.cpu).is_some());
+    assert_eq!(cpi::predecessor(), None);
+    cpi::retire_straight(load);
+    cpi::reset_icache();
+    assert_eq!(cpi::predecessor(), None);
+    cpi::retire_straight(load);
+    let enabled = BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.replace(false);
+    invoke_observed_block_host(
+        at.pc,
+        at,
+        |_, _| {
+            assert_eq!(cpi::predecessor(), None);
+            cpi::retire_straight(code::SLIP[2]);
+        },
+        &mut m.cpu,
+        &mut Rdram::new(&mut m.ram),
+    );
+    BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.set(enabled);
+    assert_eq!(cpi::predecessor(), None);
 }

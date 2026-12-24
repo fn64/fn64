@@ -804,6 +804,12 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
         let delay = instrs[straight_count + 1];
         let delay_pc = pc.wrapping_add(4);
         let attempt_runtime_fetch = retired.saturating_add(2) < budget.get();
+        // Resolve a likely condition before a link write or the slot can
+        // overwrite either operand. The target can equal the fallthrough.
+        let issue = crate::cpi::issue_timing();
+        let annulled = issue
+            && branch.instr.is_branch_likely()
+            && branch_condition(&branch.instr, ctx) == Some(false);
         return match interp.control_transfer(
             pc,
             branch.instr,
@@ -819,14 +825,19 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port(
             Ok(Step::Exit {
                 exit,
                 retired: step_retired,
-            }) => Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit_after(
-                    bank,
-                    exit,
-                    || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
-                ),
-                retired.saturating_add(step_retired),
-            )),
+            }) => {
+                if issue {
+                    crate::cpi::retire_transfer(if annulled { branch.word } else { delay.word });
+                }
+                Ok(BlockRun::new(
+                    crate::execution::finalize_executable_write_exit_after(
+                        bank,
+                        exit,
+                        || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                    ),
+                    retired.saturating_add(step_retired),
+                ))
+            }
             Ok(Step::Fallthrough { .. }) => {
                 unreachable!("a control transfer never falls through")
             }
