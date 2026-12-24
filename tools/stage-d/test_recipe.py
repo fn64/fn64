@@ -147,8 +147,34 @@ class Matching(unittest.TestCase):
     def test_dangerous_words(self):
         for line, found in (("Quit game", {"quit"}), ("QUITTING", {"quit"}), ("Formatted", {"format"}),
                             ("Deiete it?", {"delete"}), ("0verwrite", {"overwrite"}),
-                            ("Information", set()), ("Start", set()), ("quiet", set()), ("rest", set())):
+                            ("Start", set()), ("quiet", set()), ("rest", set())):
             self.assertEqual(recipes.dangers([line]), found, line)
+
+    def test_a_dangerous_word_is_seen_however_the_reader_has_written_it(self):
+        for word in recipes.DANGER:
+            upper = word.upper()
+            # The cursor in front of a choice is read as one or two letters, or as a mark.
+            for cursor in ("D", "P", "O", "T", "I", "ID", "\u00dcD", "\u2022", "\u25b6", "D ", ""):
+                with self.subTest(word=word, cursor=cursor):
+                    self.assertEqual(recipes.dangers([f"{cursor}{upper} LAMP"]) & {word}, {word})
+            # Any first letter may be another one, except of the shortest word, where only these are known.
+            for first in "O0CW" if word == "quit" else "O0CWXFBKPHI8":
+                with self.subTest(word=word, first=first):
+                    self.assertEqual(recipes.dangers([first + upper[1:]]) & {word}, {word})
+            for cut in range(1, len(word)):
+                self.assertIn(word, recipes.dangers([f"{upper[:cut]} {upper[cut:]}"]), cut)
+        for line, word in (("DOUIT LAMP", "quit"), ("ID0UIT", "quit"), ("O UIT", "quit"), ("QUTT", "quit"), ("QUI\u20ba", "quit"), ("QU1T", "quit"), ("QULT", "quit"),
+                           ("WILL BE OVERNRITTEN", "overwrite"), ("ERAS\u0415", "erase"), ("D\u00c9L\u00c9TE", "delete"), ("\u0420ESET", "reset")):
+            self.assertIn(word, recipes.dangers([line]), line)
+        for line in ("Suit", "Fruit", "Button", "Built", "Built-in unit", "Quick", "Equip", "Select", "Selected", "Please", "Headset", "Forest",
+                     "For match play", "Normal", "Overtime", "Biscuit", "Culture", "Cutter", "Performance", "Press START", "Result", "Resume"):
+            self.assertEqual(recipes.dangers([line]), set(), line)
+        # The price of the cursor's two letters: a stop too many.
+        self.assertEqual(recipes.dangers(["Information"]), {"format"})
+
+    def test_a_choice_under_the_cursor_stops_the_run_before_a_press(self):
+        self.assertEqual(shown(recipe(table()), LAMP + ["CANCEL", "DOUIT LAMP"]), [(60, "dangerous words")])
+        self.assertEqual(shown(recipe(table()), LAMP, LAMP + ["IDERASE"]), [(60, "-"), (90, "dangerous words")])
 
 
 class Playing(unittest.TestCase):

@@ -14,6 +14,7 @@ import difflib
 import re
 import sys
 import tomllib
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "corpus-reel"))
@@ -27,6 +28,9 @@ LOOK, AGAIN, TAP, GAP = 60, 30, 6, 30
 MAX_FIELDS = 54_000
 # Words that can cost a save or the run. A screen that shows one must say it expects to.
 DANGER = ("quit", "erase", "delete", "overwrite", "format", "restart", "reset")
+# Too short for `alike`: how the reader was seen to write it, also after a cursor.
+QUIT = re.compile(r".{0,2}(?:qu[il1t]t|[o0cw]uit|qui$)|uit")
+LOOKALIKES = str.maketrans("\u0430\u0432\u0435\u043a\u043c\u043d\u043e\u0440\u0441\u0442\u0443\u0445", "abekmhopctyx")
 STICK = 80
 PADS = {name: [bits, 0, 0] for name, bits in {
     "A": 0x8000, "B": 0x4000, "Z": 0x2000, "START": 0x1000, "UP": 0x0800, "DOWN": 0x0400, "LEFT": 0x0200,
@@ -126,14 +130,29 @@ def on_lines(phrases: list[str], lines: list[str]) -> list[int] | None:
     return sorted(owner, key=owner.__getitem__)
 
 
-def dangers(lines: list[str]) -> set[str]:
-    """The `DANGER` words that begin a word of `lines`, allowing a slip in the reading."""
-    def begins(word: str, stem: str) -> bool:
-        return word.startswith(stem) or (
-            len(stem) > 4 and len(word) >= len(stem) and alike(stem, word[:len(stem)]) >= FUZZY_MIN)
+def plain(text: str) -> str:
+    """In small latin letters without accents; the reader mixes in others that look the same."""
+    text = unicodedata.normalize("NFKD", text.lower().translate(LOOKALIKES))
+    return "".join(c for c in text if not unicodedata.combining(c))
 
-    words = re.findall(r"[a-z0-9]+", " ".join(lines).lower())
-    return {stem for stem in DANGER if any(begins(word, stem) for word in words)}
+
+def dangers(lines: list[str]) -> set[str]:
+    """The `DANGER` words that begin a word of `lines`, also as the reader was seen to miswrite them. A stop
+    too many is cheap here, a missed word is not."""
+    def begins(word: str, stem: str) -> bool:
+        # A cursor in front of a choice is read as up to two more letters of its first word.
+        if any(word.startswith(stem, at) for at in range(3)) or (stem == "quit" and QUIT.match(word)):
+            return True
+        # Not the ending, which can be another: "overwritten".
+        stem = stem[:8]
+        return len(word) >= len(stem) and alike(stem, word[:len(stem)]) >= FUZZY_MIN
+
+    found = set()
+    for line in lines:
+        words = re.findall(r"[a-z0-9]+", plain(line))
+        joined = {a + b for a, b in zip(words, words[1:])}
+        found |= {stem for stem in DANGER if stem in joined or any(begins(word, stem) for word in words)}
+    return found
 
 
 @dataclass(frozen=True)

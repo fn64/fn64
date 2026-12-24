@@ -476,7 +476,10 @@ slack at any length, because a slip there only costs a press.
   a list, or between two tries.
 - `screen kept returning`: a `whenever` screen came more often than its `limit`.
 - `dangerous words`: a word that begins with quit, erase, delete, overwrite,
-  format, restart or reset. A screen that is meant to show one lists it in
+  format, restart or reset, also when a cursor in front of it was read as one or
+  two more letters ("DQUIT"), its first letter was read wrongly ("OUIT") or it was
+  split in two. This stops too often rather than too rarely ("Information" holds
+  "format"), but a word misread in several places still gets through. A screen that is meant to show one lists it in
   `allow`. While the generic player has the pad, this holds only for the
   `whenever` screens.
 
@@ -502,7 +505,9 @@ command fails. `steps_done` and `presses` still say how far the recipe got.
 
 `check` comes before any run. Its report lists where each screen was found, missed
 or found without being meant, and every picture of another game that it matches.
-Choose the phrases on one night's pictures and check them on another's.
+**Use a phrase only if the reader found it in every look at that screen, in two
+separate runs or nights.** Much text is misread, above all in menus with outlined
+letters and on busy pictures, and it is misread the same way every time.
 
 `run` holds one Studio `run` slot. It always leaves `result.json` (the outcome, with the
 digests of the recipe and the reader and the macOS version), `looks.jsonl` (every
