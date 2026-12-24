@@ -1765,17 +1765,40 @@ impl RecompContext {
             ));
         }
 
-        match self.translate_data_address(vaddr, DataAccessKind::Load)? {
-            TranslatedDataAddress::Direct(_) => {
-                Ok(TranslatedInstructionAddress::new(low & 0x1fff_ffff))
-            }
-            TranslatedDataAddress::DirectPhysical(physical) => {
-                Ok(TranslatedInstructionAddress::new(physical))
-            }
-            TranslatedDataAddress::Mapped(physical) => {
-                Ok(TranslatedInstructionAddress::new(physical))
-            }
+        self.translate_fetch(vaddr, || {
+            self.translate_data_address(vaddr, DataAccessKind::Load)
+        })
+    }
+
+    /// The physical address `scan` gives for a fetch from `vaddr`. Skips the
+    /// scan of the TLB if an earlier one translated the page.
+    ///
+    /// Only a success is remembered, so every fault and trap comes from `scan`.
+    #[inline]
+    fn translate_fetch<E>(
+        &self,
+        vaddr: u64,
+        scan: impl Fn() -> Result<TranslatedDataAddress, E>,
+    ) -> Result<TranslatedInstructionAddress, E> {
+        let address = FetchAddress::new(vaddr, self.cop0_status, self.cop0_entry_hi);
+        if let Some(physical) = address.and_then(|to| self.tlb_entries.remembered_fetch(to)) {
+            debug_assert!(
+                matches!(scan(), Ok(TranslatedDataAddress::Mapped(live)) if live == physical),
+                "fetch from {vaddr:#x} no longer translates to {physical:#x}"
+            );
+            return Ok(TranslatedInstructionAddress::new(physical));
         }
+        let physical = match scan()? {
+            TranslatedDataAddress::Direct(_) => vaddr as u32 & 0x1fff_ffff,
+            TranslatedDataAddress::DirectPhysical(physical) => physical,
+            TranslatedDataAddress::Mapped(physical) => {
+                if let Some(address) = address {
+                    self.tlb_entries.remember_fetch(address, physical);
+                }
+                physical
+            }
+        };
+        Ok(TranslatedInstructionAddress::new(physical))
     }
 
     /// Translate one 32-bit instruction address for diagnostic tooling.
@@ -1787,15 +1810,9 @@ impl RecompContext {
         vaddr: u32,
     ) -> Result<TranslatedInstructionAddress, InstructionTranslationDiagnosticErrorV1> {
         let vaddr64 = crate::GuestPc::new(vaddr).sign_extended();
-        match self.translate_data_address_diagnostic(vaddr64, DataAccessKind::Load)? {
-            TranslatedDataAddress::Direct(_) => {
-                Ok(TranslatedInstructionAddress::new(vaddr & 0x1fff_ffff))
-            }
-            TranslatedDataAddress::DirectPhysical(physical)
-            | TranslatedDataAddress::Mapped(physical) => {
-                Ok(TranslatedInstructionAddress::new(physical))
-            }
-        }
+        self.translate_fetch(vaddr64, || {
+            self.translate_data_address_diagnostic(vaddr64, DataAccessKind::Load)
+        })
     }
 
     /// Physical address of a load from the full 64-bit `vaddr`, for diagnostic
@@ -2000,6 +2017,7 @@ mod tlb;
 mod write_watch;
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
+use tlb::FetchAddress;
 pub use tlb::{TLB_ENTRIES, Tlb};
 pub use write_watch::{
     set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,

@@ -2869,6 +2869,36 @@ mod shared_tlb_tests {
     }
 
     #[test]
+    fn a_resumed_thread_fetches_through_the_tlb_another_thread_wrote() {
+        reset_for_session();
+        let mapped = entry(0x0010_8000);
+        let moved = fn64_cpu_runtime::TlbEntryRaw {
+            entry_lo0: 0x287,
+            ..mapped
+        };
+        let fetch = |ctx: &RsContext| {
+            let translated = ctx.translate_instruction_address(0x0010_8040);
+            translated.expect("the page is mapped").get()
+        };
+        let mut suspended = new_osthread_context(None);
+        let mut other = new_osthread_context(None);
+
+        let started = load_shared_tlb(&mut suspended);
+        suspended.tlb_entries.write(0, mapped);
+        assert_eq!(fetch(&suspended), 0x8040);
+        publish_shared_tlb(&suspended, &started);
+
+        let started = load_shared_tlb(&mut other);
+        assert_eq!(fetch(&other), 0x8040);
+        other.tlb_entries.write(0, moved);
+        publish_shared_tlb(&other, &started);
+
+        load_shared_tlb(&mut suspended);
+        assert_eq!(fetch(&suspended), 0xa040);
+        reset_for_session();
+    }
+
+    #[test]
     fn a_slice_that_wrote_no_tlb_entry_keeps_a_newer_shared_tlb() {
         reset_for_session();
         let mut suspended = new_osthread_context(None);
