@@ -438,7 +438,9 @@ impl Start<'_> {
                 // Not a block: a pair that does not fit.
                 let stayed = run.instructions == 0 && matches!(run.exit, BlockExit::Checkpoint(_));
                 blocks += u32::from(!stayed);
-                window.set(fn64_cpu_runtime::take_interrupt_window_boundary());
+                // A block that stops with room for more served a request inside it.
+                let served = matches!(run.exit, BlockExit::Checkpoint(_)) && self.room(done, limit);
+                window.set(served || fn64_cpu_runtime::take_interrupt_window_boundary());
                 let straight_on = matches!(
                     run.exit,
                     BlockExit::Transfer(_)
@@ -1297,6 +1299,56 @@ fn run_thread_returns(program: usize) {
         let result = compare_native(&start, shard, &native, "thread return", &mut catalog, seen);
         assert!(result.as_ref().is_ok_and(|ran| *ran), "{:?}", result.err().map(|e| e.0));
         println!("{} {}", native.exit, native.retired);
+    }
+}
+
+thread_local! {
+    /// Whether a device store raises the interrupt line.
+    static STORES_RAISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A store to a device, in the middle of a block, that raises the interrupt line
+/// or not. Each lane has to stop behind it exactly if it does. The program at
+/// `program` stores with its second word.
+fn run_raised_line(program: usize) {
+    let program = &PROGRAMS[program];
+    let (pc, shard) = (program.code_va, &program.shards[0]);
+    let mut storage = vec![0; STORAGE];
+    for (index, &word) in program.code.iter().enumerate() {
+        Rdram::new(&mut storage).store_w(direct(pc + 4 * index as u32), word);
+    }
+    let mut ctx = RecompContext::new();
+    ctx.set_r(29, DEVICE.start);
+    ctx.set_r(31, direct(0x8000_7f00));
+    let mut catalog = cold_catalog();
+    let raised = || STORES_RAISE.get() && ACCESSES.with_borrow(|log| !log.is_empty());
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(raised));
+    let machine = Machine {
+        ctx,
+        storage,
+        icache: cpi::icache_tags().to_vec(),
+        count_phase: 0,
+        open: 0,
+        log: None,
+    };
+    for budget in [2, 64] {
+        let start = Start {
+            program,
+            machine: &machine,
+            pc,
+            budget,
+        };
+        for (native, dynamic) in [(true, true), (true, false), (false, true), (false, false)] {
+            STORES_RAISE.set(native);
+            let left = start.native(shard);
+            STORES_RAISE.set(dynamic);
+            let seen = &mut Seen::default();
+            let result = compare_native(&start, shard, &left, "store", &mut catalog, seen);
+            let found = result
+                .err()
+                .map(|(_, found)| found.machine.contains("retired"));
+            println!("{budget} {native} {dynamic}: {} {found:?}", left.retired);
+        }
     }
 }
 

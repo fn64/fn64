@@ -2,6 +2,7 @@
 
 use super::super::{DynamicTurnEnd, DynamicTurnStart};
 use super::*;
+use std::cell::Cell;
 
 const DATA: u32 = 0x8000_6000;
 const DEVICE_AT: u64 = 0xffff_ffff_a460_0010;
@@ -47,6 +48,14 @@ enum Wrong {
     DeclinesAndWrites,
     /// The return address is that of the thread.
     ThreadReturn,
+    /// Stops behind the device store, as if that raised the interrupt line.
+    Interrupted,
+}
+
+thread_local! {
+    /// Whether a device store of the game raises the interrupt line.
+    static STORES_RAISE: Cell<bool> = const { Cell::new(false) };
+    static LINE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn tables() -> &'static [BankTable] {
@@ -98,6 +107,15 @@ fn turn(wrong: Wrong, entry: ExecutionKey, ctx: &mut RecompContext, mem: &mut Rd
     ctx.set_r(8, value);
     let stored = sum as u32 ^ u32::from(wrong == Wrong::DeviceStore);
     mem.store_w(ctx.r(5) + 4, stored);
+    if wrong == Wrong::Interrupted {
+        const BEHIND: u32 = 3;
+        fn64_cpu_runtime::take_interrupt_window_boundary();
+        ctx.advance_cop0_random(BEHIND);
+        cpi::charge_turn(entry.pc.get(), BEHIND, 0);
+        let next = GuestPc::new(entry.pc.get() + 4 * BEHIND);
+        let stay = BlockExit::Checkpoint(ExecutionKey::new(entry.bank, next));
+        return BlockRun::new(stay, BEHIND);
+    }
     mem.store_b(ctx.r(6), sum as u8);
     match wrong {
         Wrong::Undeclared => mem.as_mut_slice()[0x7000] ^= 1,
@@ -134,10 +152,14 @@ fn game_read(address: u64) -> Option<u32> {
 
 fn game(ctx: &mut RecompContext, storage: &mut [u8]) {
     LIVE.set(None);
-    fn64_cpu_runtime::set_mmio_hooks(Some(game_read), Some(|_, _| true));
+    let write = |_, _| {
+        LINE.set(STORES_RAISE.get());
+        true
+    };
+    fn64_cpu_runtime::set_mmio_hooks(Some(game_read), Some(write));
     fn64_cpu_runtime::set_write_observer(Some(|_| {}));
     // The dynamic lane asks for the line twice on either side of a device store.
-    fn64_cpu_runtime::set_rcp_interrupt_line(Some(|| false));
+    fn64_cpu_runtime::set_rcp_interrupt_line(Some(|| LINE.get()));
     for start in [RESIDENT, FIXED] {
         for (at, &word) in WORDS.iter().enumerate() {
             let pc = start.pc.get() + 4 * at as u32;
@@ -161,6 +183,7 @@ fn compared(wrong: Wrong) -> (Report, Ended) {
     for wrong in [Wrong::Nothing, wrong] {
         for entry in [RESIDENT, FIXED] {
             before_first_turn();
+            LINE.set(false);
             let (mut ctx, mut mem) = (ctx.clone(), Rdram::new(&mut storage));
             if wrong == Wrong::ThreadReturn {
                 ctx.set_thread_return_pc(Some(ctx.r(31) as u32));
@@ -320,6 +343,25 @@ fn a_thread_return_is_equal_in_both_kinds_of_code() {
     let (report, ended) = compared(Wrong::ThreadReturn);
     assert_eq!((report.compared, report.findings), ([2, 2], vec![]));
     assert_eq!((ended.error, ended.end), (None, None));
+}
+
+/// Two of the four turns run on behind the store and two stop there. Which two are
+/// right depends on the line.
+#[test]
+fn a_turn_stops_behind_a_device_store_exactly_if_that_raises_the_line() {
+    for raises in [false, true] {
+        STORES_RAISE.set(raises);
+        let (report, ended) = compared(Wrong::Interrupted);
+        STORES_RAISE.set(false);
+        assert_eq!(report.compared, [1, 1], "{raises}: {:?}", report.findings);
+        assert_eq!(report.findings.len(), 2, "{raises}");
+        let stops = if raises { "retired 5" } else { "retired 3" };
+        for finding in &report.findings {
+            let native = finding.split("native").nth(1).unwrap();
+            assert!(native.contains(stops), "{raises}: {finding}");
+        }
+        assert_eq!(ended.end, Some(super::super::End::Found));
+    }
 }
 
 #[test]

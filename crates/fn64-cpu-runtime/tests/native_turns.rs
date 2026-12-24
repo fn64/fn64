@@ -1289,6 +1289,40 @@ fn a_thread_return_is_a_valid_end_of_a_resident_turn() {
     assert_eq!(stdout, "ThreadReturn 3\nto 0x80007F00 3\n");
 }
 
+/// A lane serves the request at once, so the block ends there with room for more.
+/// With a budget of 2 it ends there anyway.
+#[test]
+fn both_lanes_stop_behind_a_store_that_raises_the_line() {
+    const SW_T0: u32 = 0xAFA8_0000; // sw t0, 0(sp)
+    let code = [
+        0x2508_0001,
+        SW_T0,
+        ADDIU_T1,
+        ADDIU_T1,
+        ADDIU_T1,
+        JR_RA,
+        NOP,
+        NOP,
+    ];
+    let program = Program::new("raised_line", 0x8000_1000, &code, 0..8);
+    let stdout = harness(
+        "fn64_resident_raised_line",
+        Form::Resident,
+        &[program],
+        32,
+        "    run_raised_line(0);",
+    );
+    let expected = "2 true true: 2 None\n\
+                    2 true false: 2 None\n\
+                    2 false true: 2 None\n\
+                    2 false false: 2 None\n\
+                    64 true true: 2 None\n\
+                    64 true false: 2 Some(true)\n\
+                    64 false true: 7 Some(true)\n\
+                    64 false false: 7 None\n";
+    assert_eq!(stdout, expected);
+}
+
 /// Hand-written cases missed two wrong alarms here, and a wrong Count (#1122).
 #[test]
 fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
