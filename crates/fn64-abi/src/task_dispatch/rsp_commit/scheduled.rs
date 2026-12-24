@@ -250,14 +250,14 @@ impl CutRawDpcCommand {
     }
 }
 
-/// Scan an admitted raw-DPC range and return the command it ends inside, or
-/// `None` when the range is whole. A malformed opcode still panics, as it
-/// always has.
-unsafe fn find_cut_raw_dpc_command(
+/// The command words of an admitted raw-DPC range: the retained tail, then the
+/// bytes this END exposed. They are captured here once and are the only source
+/// of commands from here on. Memory under the tail may have changed since.
+unsafe fn capture_raw_dpc_words(
     rdram: *mut u8,
     submission: fn64_runtime::DpcSubmission,
     retained_tail: Vec<u32>,
-) -> Option<CutRawDpcCommand> {
+) -> Vec<u32> {
     let start = submission.start;
     let end = submission.end;
     let retained_bytes = u32::try_from(retained_tail.len() * size_of::<u32>())
@@ -306,8 +306,13 @@ unsafe fn find_cut_raw_dpc_command(
             words.extend(exposed);
         }
     }
+    words
+}
 
-    match fn64_render::count_raw_rdp_full_sync_sites(&words)
+/// Take the command that `words` ends inside off its end, or return `None`
+/// when the range is whole. A malformed opcode still panics, as it always has.
+fn take_cut_raw_dpc_command(start: u32, words: &mut Vec<u32>) -> Option<CutRawDpcCommand> {
+    match fn64_render::count_raw_rdp_full_sync_sites(words)
         .unwrap_or_else(|error| panic!("dispatch_raw_rdp: {error}"))
     {
         fn64_render::RawRdpScan::Complete(_) => None,
@@ -318,15 +323,12 @@ unsafe fn find_cut_raw_dpc_command(
         } => {
             let offset =
                 u32::try_from(command_start).expect("stalled raw-DPC command offset exceeds u32");
-            let command_start = start
-                .checked_add(offset)
-                .expect("stalled raw-DPC command address overflow");
-            let retained_words =
-                words[command_start.saturating_sub(start) as usize / size_of::<u32>()..].to_vec();
             Some(CutRawDpcCommand {
-                start: command_start,
+                start: start
+                    .checked_add(offset)
+                    .expect("stalled raw-DPC command address overflow"),
                 bytes_required,
-                retained_words,
+                retained_words: words.split_off(offset as usize / size_of::<u32>()),
             })
         }
     }
@@ -342,6 +344,13 @@ pub(crate) unsafe fn dispatch_dpc_submission(
     submission: fn64_runtime::DpcSubmission,
     retained_tail: Vec<u32>,
 ) {
+    // A CPU-direct DPC_END write must wait for any earlier threaded RSP batch
+    // before borrowing `RENDER_BACKEND`, and before its commands are captured:
+    // that batch may still write the memory they are in.
+    if crate::task_dispatch::async_lle_render_pending() {
+        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
+
     // **Stall before routing.** The DPC accepts END extensions in 8-byte
     // increments, so a multiword command straddles several END writes.
     // Hardware parks CURRENT at that command's start rather than decoding a
@@ -353,8 +362,9 @@ pub(crate) unsafe fn dispatch_dpc_submission(
     // The retained tail arrives from the fabric rather than being reread:
     // XBUS DMEM can change between END writes, so the bytes admitted with the
     // first END are the bytes that must be decoded.
-    let Some(cut) = (unsafe { find_cut_raw_dpc_command(rdram, submission, retained_tail) }) else {
-        unsafe { dispatch_whole_dpc_submission(rdram, submission) };
+    let mut words = unsafe { capture_raw_dpc_words(rdram, submission, retained_tail) };
+    let Some(cut) = take_cut_raw_dpc_command(submission.start, &mut words) else {
+        unsafe { dispatch_whole_dpc_submission(rdram, submission, words) };
         return;
     };
     if cut.start == submission.start {
@@ -366,7 +376,7 @@ pub(crate) unsafe fn dispatch_dpc_submission(
             .shorten_dpc_submission(submission.token, cut.start)
     })
     .unwrap_or_else(|error| panic!("splitting raw DPC transaction before a cut command: {error}"));
-    unsafe { dispatch_whole_dpc_submission(rdram, whole) };
+    unsafe { dispatch_whole_dpc_submission(rdram, whole, words) };
     let rest = with_host(|host| {
         host.device_fabric
             .readmit_cut_dpc_command(submission.source, submission.end)
@@ -376,14 +386,14 @@ pub(crate) unsafe fn dispatch_dpc_submission(
 }
 
 /// Render and commit an admitted range that ends on a command boundary.
-unsafe fn dispatch_whole_dpc_submission(rdram: *mut u8, submission: fn64_runtime::DpcSubmission) {
+/// `words` are its captured commands.
+unsafe fn dispatch_whole_dpc_submission(
+    rdram: *mut u8,
+    submission: fn64_runtime::DpcSubmission,
+    words: Vec<u32>,
+) {
     let start = submission.start;
     let end = submission.end;
-    // A CPU-direct DPC_END write must wait for any earlier threaded RSP batch
-    // before borrowing `RENDER_BACKEND`.
-    if crate::task_dispatch::async_lle_render_pending() {
-        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
-    }
     // T4 routing decision, made BEFORE `LiveDpcTransaction::new` ever runs:
     // whether a production raw-DPC session is registered is read once, up
     // front, so there is exactly one fabric-owning `LiveDpcTransaction` for
@@ -393,23 +403,6 @@ unsafe fn dispatch_whole_dpc_submission(rdram: *mut u8, submission: fn64_runtime
     if session_registered {
         let owned_submission = match submission.source {
             fn64_runtime::DpcSubmissionSource::Rdram => {
-                let real_len = unsafe { renderer_rdram_slice(rdram) }.len();
-                let start_usize = start as usize;
-                let end_usize = end as usize;
-                assert!(
-                    start_usize < end_usize
-                        && start_usize.is_multiple_of(8)
-                        && end_usize.is_multiple_of(8),
-                    "DRAM DPC range [{start:#010x}, {end:#010x}) must be nonempty and 8-byte aligned"
-                );
-                assert!(
-                    end_usize <= real_len,
-                    "DRAM DPC range end {end:#010x} exceeds registered RDRAM length {real_len:#x}"
-                );
-                let words = unsafe { renderer_rdram_slice(rdram) }[start_usize..end_usize]
-                    .chunks_exact(4)
-                    .map(|word| u32::from_ne_bytes(word.try_into().expect("four RDRAM bytes")))
-                    .collect::<Vec<_>>();
                 fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words)
                     .unwrap_or_else(|error| {
                         panic!(
@@ -419,13 +412,7 @@ unsafe fn dispatch_whole_dpc_submission(rdram: *mut u8, submission: fn64_runtime
                     })
             }
             fn64_runtime::DpcSubmissionSource::Dmem => {
-                let dmem = with_host(|host| {
-                    *host
-                        .device_fabric
-                        .rsp_memory()
-                        .bank(fn64_runtime::RspMemoryBank::Dmem)
-                });
-                let payload = dmem[start as usize..end as usize].to_vec();
+                let payload = words.iter().flat_map(|word| word.to_be_bytes()).collect();
                 fn64_render::OwnedRawDpcSubmission::from_xbus_payload(start, end, payload)
                     .unwrap_or_else(|error| {
                         panic!(
@@ -458,88 +445,48 @@ unsafe fn dispatch_whole_dpc_submission(rdram: *mut u8, submission: fn64_runtime
     }
 
     let (mut transaction, ack) = LiveDpcTransaction::new(submission);
-    let (full_sync, observation, operation) = match submission.source {
-        fn64_runtime::DpcSubmissionSource::Rdram => {
-            let (words, full_sync) = {
-                let real = unsafe { renderer_rdram_slice(rdram) };
-                let start_usize = start as usize;
-                let end_usize = end as usize;
-                assert!(
-                    start_usize < end_usize
-                        && start_usize.is_multiple_of(8)
-                        && end_usize.is_multiple_of(8),
-                    "DRAM DPC range [{start:#010x}, {end:#010x}) must be nonempty and 8-byte aligned"
-                );
-                assert!(
-                    end_usize <= real.len(),
-                    "DRAM DPC range end {end:#010x} exceeds registered RDRAM length {:#x}",
-                    real.len()
-                );
-                let words = real[start_usize..end_usize]
-                    .chunks_exact(4)
-                    .map(|word| u32::from_ne_bytes(word.try_into().expect("four RDRAM bytes")))
-                    .collect::<Vec<_>>();
-                let mut image = real.to_vec();
-                let inspected =
-                    preflight_raw_dpc_completion(&image, start, end, "dispatch_raw_rdp");
-                let result = with_render_backend("dispatch_raw_rdp", |backend| {
-                    // `true`: this call site is single-shot per invocation,
-                    // not the coalesced-submission loop in
-                    // `dispatch_captured_raw_rdp` below, which is the one
-                    // this session measured and verified safe to defer.
-                    // Preserve existing (always-wait) behavior here.
-                    let status = backend.process_rdp_commands(
-                        &mut image,
-                        start,
-                        end,
-                        render_output_addr(),
-                        true,
-                    )?;
-                    Ok(RenderDispatchResult {
-                        status,
-                        dp_full_sync: backend.last_dp_full_sync(),
-                    })
-                });
-                let rendered = require_committed_full_sync_evidence(result, "dispatch_raw_rdp");
-                let full_sync = require_matching_raw_dpc_completion(
-                    require_complete_raw_dpc_scan(inspected, "dispatch_raw_rdp"),
-                    rendered,
-                    "dispatch_raw_rdp",
-                );
-                transaction.validate_atomic_completion(ack);
-                track_rdp_renderer_mutation(real, |real| real.copy_from_slice(&image));
-                (words, full_sync)
-            };
-            (
-                full_sync,
-                dpc_observation(false, start, end, &words),
-                "dispatch_raw_rdp",
-            )
-        }
-        fn64_runtime::DpcSubmissionSource::Dmem => {
-            let dmem = with_host(|host| {
-                *host
-                    .device_fabric
-                    .rsp_memory()
-                    .bank(fn64_runtime::RspMemoryBank::Dmem)
-            });
-            let words = dmem[start as usize..end as usize]
-                .chunks_exact(4)
-                .map(|word| u32::from_be_bytes(word.try_into().expect("four DMEM bytes")))
-                .collect::<Vec<_>>();
-            let (full_sync, observation) = unsafe {
-                dispatch_captured_raw_rdp(
-                    rdram,
-                    &words,
-                    start,
-                    end,
-                    true,
-                    true,
-                    &mut transaction,
-                    ack,
-                )
-            };
-            (full_sync, observation, "dispatch_raw_rdp_xbus")
+    let xbus = submission.source == fn64_runtime::DpcSubmissionSource::Dmem;
+    let operation = if xbus {
+        "dispatch_raw_rdp_xbus"
+    } else {
+        "dispatch_raw_rdp"
+    };
+    // This backend reads commands from the memory image it is given. RDRAM
+    // that still holds them is that image. Otherwise they are staged past it.
+    let in_rdram = !xbus
+        && unsafe { renderer_rdram_slice(rdram) }[start as usize..end as usize]
+            .chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().expect("four RDRAM bytes")))
+            .eq(words.iter().copied());
+    let (full_sync, observation) = if in_rdram {
+        let real = unsafe { renderer_rdram_slice(rdram) };
+        let mut image = real.to_vec();
+        let inspected = preflight_raw_dpc_completion(&image, start, end, "dispatch_raw_rdp");
+        let result = with_render_backend("dispatch_raw_rdp", |backend| {
+            // `true`: this call site is single-shot per invocation,
+            // not the coalesced-submission loop in
+            // `dispatch_captured_raw_rdp` below, which is the one
+            // this session measured and verified safe to defer.
+            // Preserve existing (always-wait) behavior here.
+            let status =
+                backend.process_rdp_commands(&mut image, start, end, render_output_addr(), true)?;
+            Ok(RenderDispatchResult {
+                status,
+                dp_full_sync: backend.last_dp_full_sync(),
+            })
+        });
+        let rendered = require_committed_full_sync_evidence(result, "dispatch_raw_rdp");
+        let full_sync = require_matching_raw_dpc_completion(
+            require_complete_raw_dpc_scan(inspected, "dispatch_raw_rdp"),
+            rendered,
+            "dispatch_raw_rdp",
+        );
+        transaction.validate_atomic_completion(ack);
+        track_rdp_renderer_mutation(real, |real| real.copy_from_slice(&image));
+        (full_sync, dpc_observation(false, start, end, &words))
+    } else {
+        unsafe {
+            dispatch_captured_raw_rdp(rdram, &words, start, end, xbus, true, &mut transaction, ack)
         }
     };
     complete_committed_dpc(transaction, full_sync, observation, operation);

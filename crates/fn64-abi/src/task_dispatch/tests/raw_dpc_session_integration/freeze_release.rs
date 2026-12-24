@@ -19,6 +19,7 @@ const CLR_FREEZE: u32 = 0x04;
 /// CLR_HALT | CLR_BROKE | CLR_SSTEP | SET_INTR_BREAK.
 const START_RSP: u32 = 0x125;
 const CLR_SP_INTERRUPT: u32 = 0x08;
+const SET_XBUS: u32 = 0x02;
 const RING_BASE: u32 = 0x0800;
 const RING_END: u32 = 0x1000;
 const M_GFXTASK: u32 = 1;
@@ -306,4 +307,225 @@ fn commands_before_a_cut_one_run_at_once() {
     );
     assert!(dp_pending(), "the FullSync before the cut must raise DP");
     teardown();
+}
+
+fn dpc_write(register: u64, value: u32) {
+    assert!(crate::pi::write_live_device_mmio(register, value));
+}
+
+fn register_process_rdram(rdram: &mut [u8]) {
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+}
+
+/// Where the DP fetches a list from.
+#[derive(Clone, Copy, Debug)]
+enum Bus {
+    Rdram,
+    Xbus,
+}
+
+impl Bus {
+    fn select(self) {
+        if matches!(self, Self::Xbus) {
+            dpc_write(DPC_STATUS, SET_XBUS);
+        }
+    }
+
+    fn write(self, rdram: &mut [u8], start: u32, words: &[u32]) {
+        match self {
+            Self::Rdram => {
+                let bytes = words_to_rdram_bytes(words);
+                rdram[start as usize..start as usize + bytes.len()].copy_from_slice(&bytes);
+            }
+            Self::Xbus => with_host(|host| {
+                host.device_fabric
+                    .rsp_memory_mut()
+                    .write_bytes(
+                        fn64_runtime::RspMemAddr::from_parts(
+                            fn64_runtime::RspMemoryBank::Dmem,
+                            start as u16,
+                        ),
+                        &words_to_be_bytes(words),
+                    )
+                    .unwrap();
+            }),
+        }
+    }
+}
+
+/// Expose `setup` and the first eight bytes of a rectangle, put a FullSync
+/// where those eight bytes were if `overwrite`, then expose the rest and half
+/// of the next rectangle.
+fn resume_rectangle(rdram: &mut [u8], bus: Bus, setup: &[u32], frozen: bool, overwrite: bool) {
+    let rectangle = RING_BASE + (setup.len() * 4) as u32;
+    let mut words = setup.to_vec();
+    words.extend(texrect_words_at(7, 4, 2, 11, 4));
+    words.extend(&texrect_words_at(7, 0, 0, 3, 3)[..2]);
+    bus.write(rdram, RING_BASE, &words);
+    bus.select();
+    dpc_write(DPC_START, RING_BASE);
+    dpc_write(DPC_END, rectangle + 8);
+    settle();
+    assert_eq!(parked(), Some(rectangle));
+    if overwrite {
+        bus.write(rdram, rectangle, &[word(FULL_SYNC, 0), 0]);
+    }
+    if frozen {
+        dpc_write(DPC_STATUS, SET_FREEZE);
+    }
+    dpc_write(DPC_END, rectangle + 24);
+    if frozen {
+        assert_eq!(parked(), Some(rectangle), "FREEZE only latches END");
+        dpc_write(DPC_STATUS, CLR_FREEZE);
+    }
+    settle();
+    assert_eq!(parked(), Some(rectangle + 16));
+    let stopped = dpc();
+    assert_eq!(
+        (stopped.current, stopped.end),
+        (rectangle + 16, rectangle + 24)
+    );
+}
+
+/// The bytes exposed by an END are fetched then. What the guest writes over
+/// them before the next END is not part of the command.
+#[test]
+fn a_resumed_command_keeps_the_bytes_it_was_exposed_with() {
+    let mut setup = fill_load_and_copy_texrect_words();
+    let after_load = setup.len() - 8;
+    setup.splice(
+        after_load..after_load,
+        set_tile_size_words(7, 7 << 2, 7 << 2),
+    );
+    setup.truncate(setup.len() - 4);
+    let draw = |bus, frozen, overwrite| {
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        register_session_backend_for_fills(rdram.len());
+        register_process_rdram(&mut rdram);
+        poison_fill_target(&mut rdram);
+        resume_rectangle(&mut rdram, bus, &setup, frozen, overwrite);
+        let result = (read_fill_target_logical(&rdram), dp_pending());
+        teardown();
+        result
+    };
+    for bus in [Bus::Rdram, Bus::Xbus] {
+        for frozen in [false, true] {
+            let kept = draw(bus, frozen, false);
+            assert_ne!(kept.0, expected_whole_target_image(0x0842_1085));
+            assert!(
+                draw(bus, frozen, true) == kept && !kept.1,
+                "{bus:?}, frozen {frozen}: the overwritten bytes were drawn"
+            );
+        }
+    }
+}
+
+type CapturedLists = std::rc::Rc<std::cell::RefCell<Vec<Vec<u32>>>>;
+
+/// A backend without a raw-DPC session. It keeps the commands it is given and
+/// marks guest memory, so a test sees what ran and that its output lands.
+struct CommandLog(CapturedLists);
+
+const LOG_MARK: usize = 0x9000;
+
+impl fn64_render::RenderBackend for CommandLog {
+    fn create(&mut self, _: &fn64_render::RenderConfig) -> Result<(), fn64_render::RenderError> {
+        Ok(())
+    }
+
+    fn observe_non_rdp_write16(
+        &mut self,
+        _: fn64_render::NonRdpWrite16,
+    ) -> fn64_render::NonRdpWrite16Disposition {
+        fn64_render::NonRdpWrite16Disposition::NoRustHiddenSidecar
+    }
+
+    fn process_task(
+        &mut self,
+        _: &mut [u8],
+        _: &mut fn64_runtime::RspMemory,
+        _: &fn64_render::OsTask,
+        _: u32,
+    ) -> Result<fn64_render::FrameStatus, fn64_render::RenderError> {
+        unreachable!("this test sends no RSP task")
+    }
+
+    fn last_dp_full_sync(&self) -> fn64_render::DpFullSyncStatus {
+        let sync = word(FULL_SYNC, 0);
+        if self.0.borrow().last().unwrap().contains(&sync) {
+            fn64_render::DpFullSyncStatus::Reached
+        } else {
+            fn64_render::DpFullSyncStatus::NotReached
+        }
+    }
+
+    fn present(
+        &mut self,
+        _: fn64_render::PresentRequest<'_>,
+    ) -> Result<(), fn64_render::RenderError> {
+        Ok(())
+    }
+
+    fn resize(&mut self, _: u32, _: u32) {}
+
+    fn supported_ucodes(&self) -> &[fn64_render::UcodeId] {
+        &[]
+    }
+}
+
+impl fn64_render::RawDpcBackend for CommandLog {
+    fn process_rdp_commands(
+        &mut self,
+        rdram: &mut [u8],
+        start: u32,
+        end: u32,
+        _: u32,
+        _: bool,
+    ) -> Result<fn64_render::FrameStatus, fn64_render::RenderError> {
+        let commands = rdram[start as usize..end as usize]
+            .chunks_exact(4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect();
+        self.0.borrow_mut().push(commands);
+        rdram[LOG_MARK] += 1;
+        Ok(fn64_render::FrameStatus::Complete)
+    }
+}
+
+impl fn64_render::SettingsSink for CommandLog {}
+
+#[test]
+fn a_resumed_command_keeps_its_bytes_on_the_route_without_a_session() {
+    for bus in [Bus::Rdram, Bus::Xbus] {
+        for frozen in [false, true] {
+            crate::load_rom(Vec::new());
+            let mut rdram = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+            let lists = CapturedLists::default();
+            set_render_backend(
+                Box::new(CommandLog(std::rc::Rc::clone(&lists))),
+                rdram.len(),
+            );
+            register_process_rdram(&mut rdram);
+            resume_rectangle(&mut rdram, bus, &load_sync(), frozen, true);
+            assert_eq!(
+                *lists.borrow(),
+                [
+                    load_sync().to_vec(),
+                    texrect_words_at(7, 4, 2, 11, 4).to_vec()
+                ],
+                "{bus:?}, frozen {frozen}"
+            );
+            assert_eq!(rdram[LOG_MARK], 2, "both lists' output reaches the guest");
+            if matches!(bus, Bus::Rdram) {
+                let first = u32::from_ne_bytes(rdram[0x808..0x80c].try_into().unwrap());
+                assert_eq!(first, word(FULL_SYNC, 0), "guest memory keeps its bytes");
+            }
+            assert!(!dp_pending());
+            teardown();
+        }
+    }
 }
