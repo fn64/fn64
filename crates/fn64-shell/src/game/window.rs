@@ -1525,7 +1525,7 @@ impl WindowApp {
         if dock.is_some_and(CouchDock::take_room_change) {
             self.request_redraw_if_visible();
         }
-        self.gamepads.poll();
+        self.overlay.poll_gamepads(&mut self.gamepads);
         let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
         let pad_press = self.gamepads.take_pressed();
         if pad_capture_active {
@@ -1563,10 +1563,12 @@ impl WindowApp {
         }
         if self.overlay.before_game {
             if self.overlay.open {
-                if pad_press.is_some() && !self.surface_occluded {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                if pad_press.is_some()
+                    || self
+                        .overlay
+                        .stick_changed(self.gamepads.raw_stick(), self.gamepads.sticks.status())
+                {
+                    self.request_redraw_if_visible();
                 }
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(32),

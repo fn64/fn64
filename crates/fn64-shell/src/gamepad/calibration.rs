@@ -65,14 +65,16 @@ pub(crate) struct Profile {
     range: Calibration,
 }
 
+const MIN_TRAVEL: f32 = 0.4;
+
 impl Calibration {
     fn valid(self) -> bool {
         [self.x, self.y].into_iter().all(|axis| {
             axis.center.abs() <= 0.2
                 && axis.negative >= -1.
                 && axis.positive <= 1.
-                && axis.center - axis.negative >= 0.5
-                && axis.positive - axis.center >= 0.5
+                && axis.center - axis.negative >= MIN_TRAVEL
+                && axis.positive - axis.center >= MIN_TRAVEL
         })
     }
 }
@@ -194,8 +196,9 @@ impl Session {
             .chain(observed.lows)
             .map(f32::abs)
             .fold(0., f32::max);
-        let suggest =
-            self.profile(id).is_none() && observed.samples >= 20 && (0.4..0.8).contains(&largest);
+        let suggest = self.profile(id).is_none()
+            && observed.samples >= 20
+            && (MIN_TRAVEL..0.8).contains(&largest);
         Status::Idle {
             suggest,
             saved: self.device.saved,
@@ -204,13 +207,20 @@ impl Session {
         }
     }
 
+    pub(crate) fn sync_overlay(&mut self, overlay: &mut fn64_ui::Overlay) {
+        if overlay.take_input_exit() || !overlay.open || overlay.tab() != fn64_ui::Tab::Input {
+            self.device.sweep = None;
+        }
+    }
+
     pub(crate) fn command(&mut self, command: &UiCommand, config: &mut InputConfig) {
+        if matches!(command, UiCommand::RestoreInputDefaults) {
+            self.device = Device::default();
+            self.reset = true;
+            return;
+        }
         let Some((_, id)) = self.player else { return };
         match (command, self.status()) {
-            (UiCommand::RestoreInputDefaults, _) => {
-                self.device = Device::default();
-                self.reset = true;
-            }
             (UiCommand::CalibrateStick, Status::Idle { centered: true, .. }) => {
                 self.device.sweep = Some((self.device.raw, Travel::default()));
             }
@@ -537,5 +547,102 @@ mod tests {
         s.select(Some((2, id)));
         assert!(matches!(s.status(), Status::Idle { .. }));
         assert!(config.stick_calibrations.is_empty());
+    }
+
+    #[test]
+    fn short_stick_suggestions_stop_at_eighty_percent_and_can_be_saved() {
+        for (reach, suggest) in [
+            (0.39, false),
+            (0.4, true),
+            (0.45, true),
+            (0.799, true),
+            (0.8, false),
+            (1., false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = InputConfig::load_in(Some(dir.path()));
+            let mut s = Session::default();
+            let id = [3; 16];
+            s.start(&config, true);
+            s.select(Some((1, id)));
+            for _ in 0..20 {
+                s.observe(1, id, Axis::LeftStickX, reach);
+            }
+            assert!(
+                matches!(s.status(), Status::Idle { suggest: shown, .. } if shown == suggest),
+                "{reach}"
+            );
+            if !suggest {
+                continue;
+            }
+            s.observe(1, id, Axis::LeftStickX, 0.);
+            s.observe(1, id, Axis::LeftStickY, 0.);
+            s.command(&UiCommand::CalibrateStick, &mut config);
+            for axis in [Axis::LeftStickX, Axis::LeftStickY] {
+                for v in [-reach, reach] {
+                    for _ in 0..3 {
+                        s.observe(1, id, axis, v);
+                    }
+                }
+            }
+            s.command(&UiCommand::SaveStick, &mut config);
+            assert!(
+                matches!(s.status(), Status::Idle { saved: true, .. }),
+                "{reach}"
+            );
+            let profile = InputConfig::load_in(Some(dir.path())).stick_calibrations[0];
+            assert!(profile.range.valid());
+            assert!(profile.range.x.scale(reach) <= 2. * reach);
+        }
+    }
+
+    #[test]
+    fn leaving_input_discards_the_sweep_even_if_reopened_between_polls() {
+        use fn64_ui::{GamepadNavEvent, Overlay, Tab};
+        let mut config = InputConfig::default();
+        let mut s = Session::default();
+        let id = [3; 16];
+        s.start(&config, true);
+        s.select(Some((1, id)));
+        let mut overlay = Overlay::new();
+        for leave in [
+            Overlay::close as fn(&mut Overlay),
+            Overlay::toggle,
+            |o| o.select_tab(Tab::Video),
+            |o| {
+                o.handle_gamepad_nav(GamepadNavEvent::Back);
+            },
+            |o| {
+                o.handle_gamepad_nav(GamepadNavEvent::ToggleOverlay);
+            },
+            |o| {
+                o.handle_gamepad_nav(GamepadNavEvent::NextTab);
+            },
+            |o| {
+                o.handle_gamepad_nav(GamepadNavEvent::PrevTab);
+            },
+        ] {
+            overlay.open = true;
+            overlay.select_tab(Tab::Input);
+            s.sync_overlay(&mut overlay);
+            s.command(&UiCommand::CalibrateStick, &mut config);
+            s.sync_overlay(&mut overlay);
+            assert!(matches!(s.status(), Status::Measuring { .. }));
+            leave(&mut overlay);
+            overlay.open = true;
+            overlay.select_tab(Tab::Input);
+            s.sync_overlay(&mut overlay);
+            assert!(matches!(s.status(), Status::Idle { .. }));
+        }
+    }
+
+    #[test]
+    fn reset_before_connection_disables_auto_widening() {
+        let mut config = InputConfig::default();
+        let mut s = Session::default();
+        s.start(&config, true);
+        s.command(&UiCommand::RestoreInputDefaults, &mut config);
+        s.select(Some((1, NSO_N64)));
+        assert!(s.reset);
     }
 }

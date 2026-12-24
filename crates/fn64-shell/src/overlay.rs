@@ -171,6 +171,7 @@ pub enum DebugCommand {
 /// helpers.
 pub struct Overlay {
     inner: fn64_ui::Overlay,
+    drawn_stick: ((f32, f32), fn64_ui::StickCalibration),
     restart_requested: bool,
     simulation_locked: bool,
     debug_commands: Vec<DebugCommand>,
@@ -205,6 +206,7 @@ impl Overlay {
     pub fn with_relay_url(relay_url: String) -> Self {
         Self {
             inner: fn64_ui::Overlay::new(),
+            drawn_stick: Default::default(),
             restart_requested: false,
             simulation_locked: false,
             debug_commands: Vec::new(),
@@ -292,6 +294,15 @@ impl Overlay {
         println!("[fn64-shell] input: bound gamepad {button:?} via settings overlay");
     }
 
+    pub fn poll_gamepads(&mut self, gamepads: &mut Gamepads) {
+        gamepads.sticks.sync_overlay(&mut self.inner);
+        gamepads.poll();
+    }
+
+    pub fn stick_changed(&self, raw: (f32, f32), status: fn64_ui::StickCalibration) -> bool {
+        self.tab() == Tab::Input && self.drawn_stick != (raw, status)
+    }
+
     /// Run the UI and paint it over the just-blitted framebuffer. Call from
     /// `Shell::present` INSTEAD of the plain blit path when open.
     #[allow(clippy::too_many_arguments)]
@@ -369,7 +380,9 @@ impl Overlay {
             restart_pending,
             debug,
         );
+        gamepads.sticks.sync_overlay(&mut self.inner);
         snapshot.input.calibration = gamepads.sticks.status();
+        self.drawn_stick = (snapshot.input.raw_stick, snapshot.input.calibration);
         let frame = self
             .inner
             .run_frame((width, height), scale_factor, &snapshot);
@@ -393,6 +406,7 @@ impl Overlay {
                 _ => {}
             }
         }
+        gamepads.sticks.sync_overlay(&mut self.inner);
         if apply_commands_with_lock(
             &frame.commands,
             config,
@@ -1406,6 +1420,30 @@ mod tests {
         assert_eq!(title_settings.simulation_digest(), before);
         assert!(!crate::widescreen::enabled());
         assert!(video.hud_visible());
+    }
+
+    #[test]
+    fn input_scope_repaints_for_motion_and_readiness_without_buttons() {
+        use fn64_ui::StickCalibration::{Idle, Measuring};
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.before_game = true;
+        let rest = (0., 0.);
+        let pending = Measuring { ready: false };
+        overlay.drawn_stick = (rest, pending);
+        assert!(!overlay.stick_changed(rest, pending));
+        assert!(overlay.stick_changed((0.4, 0.), pending));
+        assert!(overlay.stick_changed(rest, Measuring { ready: true }));
+        let idle = |centered| Idle {
+            centered,
+            suggest: false,
+            saved: false,
+            failed: false,
+        };
+        overlay.drawn_stick = (rest, idle(false));
+        assert!(overlay.stick_changed(rest, idle(true)));
+        overlay.select_tab(Tab::Video);
+        assert!(!overlay.stick_changed((0.4, 0.), pending));
     }
 
     #[test]

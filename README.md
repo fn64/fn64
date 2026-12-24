@@ -491,14 +491,17 @@ this GUID. A USB unit with wider travel can reach full speed early. A
 second controller with the same GUID shares the measured center, while a
 different firmware GUID can miss the calibration entirely.
 
-To calibrate P1, open **Input**, release the stick and select **Calibrate
-stick**. Circle the edge slowly and hold each direction briefly, then select
-**Save for next game**. Identical controllers share a calibration. The input
-settings suggest calibration after repeated short travel. A sustained larger
-range on a calibrated pad can widen the next game's range. This takes at
-least three consecutive axis reports. Calibration never changes mid-game.
-Recording and netplay cannot update it. Restore defaults clears saved
-calibrations for the next game.
+To calibrate P1, open **Input** in Settings (including standalone
+`--settings`), release the stick and select **Calibrate stick**. Circle the
+edge slowly and hold each direction briefly, then select **Save for next
+game**. Leaving Input discards an unfinished sweep. Identical controllers
+share a calibration. Each direction needs at least 40% travel from center.
+The 2× gain limit means travel below 50% can still fall short of full speed.
+Input suggests calibration after repeated short travel below 80%.
+A sustained larger range on a calibrated pad can widen the next game's
+range. This takes at least three consecutive axis reports. Calibration
+never changes mid-game. Recording and netplay cannot update it. Restore
+defaults clears saved calibrations for the next game.
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /

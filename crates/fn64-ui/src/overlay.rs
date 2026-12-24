@@ -92,6 +92,7 @@ pub struct Overlay {
     pub before_game: bool,
     /// Selected settings tab, persisted across redraws (not to disk).
     tab: Tab,
+    input_exited: bool,
     pub capture: Option<Capture>,
     ctx: egui::Context,
     #[cfg(feature = "wgpu-renderer")]
@@ -164,6 +165,7 @@ impl Overlay {
             open: false,
             before_game: false,
             tab: Tab::default(),
+            input_exited: false,
             capture: None,
             ctx,
             #[cfg(feature = "wgpu-renderer")]
@@ -231,7 +233,13 @@ impl Overlay {
         self.open && self.capture.is_none() && self.ctx.egui_wants_keyboard_input()
     }
 
+    /// Remember even a close and reopen between two controller polls.
+    pub fn take_input_exit(&mut self) -> bool {
+        std::mem::take(&mut self.input_exited)
+    }
+
     pub fn toggle(&mut self) {
+        self.input_exited |= self.open && self.tab == Tab::Input;
         self.open = !self.open;
         self.capture = None;
         self.reset_armed = false;
@@ -241,6 +249,7 @@ impl Overlay {
     }
 
     pub fn close(&mut self) {
+        self.input_exited |= self.tab == Tab::Input;
         self.open = false;
         self.capture = None;
         self.reset_armed = false;
@@ -253,8 +262,13 @@ impl Overlay {
         if tab == Tab::Debug && !self.debug_tab_enabled {
             return;
         }
-        self.tab = tab;
+        self.set_tab(tab);
         self.capture = None;
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        self.input_exited |= self.tab == Tab::Input && tab != Tab::Input;
+        self.tab = tab;
     }
 
     /// Drive the overlay 100% from gamepad navigation events (no mouse or
@@ -276,14 +290,14 @@ impl Overlay {
             GamepadNavEvent::PrevTab if self.open && self.capture.is_none() => {
                 let tabs = self.available_tabs();
                 let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
-                self.tab = tabs[(idx + tabs.len() - 1) % tabs.len()];
+                self.set_tab(tabs[(idx + tabs.len() - 1) % tabs.len()]);
                 self.reset_armed = false;
                 true
             }
             GamepadNavEvent::NextTab if self.open && self.capture.is_none() => {
                 let tabs = self.available_tabs();
                 let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
-                self.tab = tabs[(idx + 1) % tabs.len()];
+                self.set_tab(tabs[(idx + 1) % tabs.len()]);
                 self.reset_armed = false;
                 true
             }
@@ -466,7 +480,7 @@ impl Overlay {
 
         self.capture = capture;
         self.reset_armed = reset_armed;
-        self.tab = tab;
+        self.set_tab(tab);
         if commands.iter().any(|cmd| matches!(cmd, UiCommand::CloseOverlay)) {
             self.close();
         }
@@ -1989,7 +2003,7 @@ fn stick_scope(ui: &mut egui::Ui, input: &InputSnapshot<'_>, commands: &mut Vec<
             }
         }
         crate::StickCalibration::Measuring { ready } => {
-            ui.label("Circle the stick along the edge, then hold each direction briefly.");
+            ui.label("Circle the edge slowly, then hold each direction briefly.");
             if ui
                 .add_enabled(ready, egui::Button::new("Save for next game"))
                 .clicked()

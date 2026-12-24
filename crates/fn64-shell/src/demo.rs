@@ -388,7 +388,7 @@ impl ApplicationHandler for Demo {
         }
         // gilrs only advances its state when its queue is drained, so the
         // overlay's pad-rebind capture needs this even with no pad attached.
-        self.gamepads.poll();
+        self.overlay.poll_gamepads(&mut self.gamepads);
         // Drain the press and feed an armed pad capture, as the game path
         // does. Polling without draining leaves pad rebinding permanently
         // inert while the UI says it is listening.
@@ -537,10 +537,12 @@ pub fn run(knobs: &crate::cli::Knobs) {
         frame: 0,
         max_frames,
     };
+    demo.gamepads.sticks.start(&demo.config, demo.settings_only);
     if let Err(e) = event_loop.run_app(&mut demo) {
         eprintln!("[fn64-demo] event loop error: {e}");
         std::process::exit(1);
     }
+    demo.gamepads.sticks.finish(&mut demo.config);
 }
 
 #[cfg(test)]
