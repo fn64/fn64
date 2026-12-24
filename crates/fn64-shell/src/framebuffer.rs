@@ -829,6 +829,14 @@ pub fn is_uniform(region: &[u8]) -> bool {
     }
 }
 
+/// Whether every pixel of a decoded picture is the same. [`is_uniform`] is for
+/// the guest's own bytes: decoded black is `00 00 00 ff`.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn is_flat(rgba: &[u8]) -> bool {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    pixels.iter().all(|pixel| *pixel == pixels[0])
+}
+
 /// Replace a decoded framebuffer with opaque black VI output.
 pub fn fill_opaque_black(rgba: &mut [u8]) {
     assert!(
@@ -1760,6 +1768,24 @@ mod tests {
         assert!(is_uniform(&[0, 0, 0, 0]));
         assert!(is_uniform(&[]));
         assert!(!is_uniform(&[0, 0, 1, 0]));
+    }
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    #[test]
+    fn a_flat_picture_has_one_colour_and_black_is_one() {
+        let mut picture = vec![0x55; 320 * 240 * 4];
+        fill_opaque_black(&mut picture);
+        assert!(is_flat(&picture), "black");
+        for pixel in picture.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        assert!(is_flat(&picture), "red");
+        for at in [0, 160 * 240 * 4 + 1, 320 * 240 * 4 - 2] {
+            let mut picture = picture.clone();
+            picture[at] ^= 0x80;
+            assert!(!is_flat(&picture), "one pixel, at byte {at}");
+        }
+        assert!(is_flat(&[]));
     }
 
     #[test]

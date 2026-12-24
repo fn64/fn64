@@ -801,6 +801,8 @@ mod game {
     mod restart;
     #[cfg(not(fn64_game_linked))]
     mod trial;
+    #[cfg(all(test, not(fn64_game_linked)))]
+    mod test_game;
     mod window;
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;
@@ -1375,6 +1377,9 @@ mod game {
             let manifest = crate::title::LINKED_TITLE_MANIFEST.as_ref();
             #[cfg(not(fn64_game_linked))]
             let (prepared_rom, manifest) = {
+                #[cfg(test)]
+                let discover = test_game::discover;
+                #[cfg(not(test))]
                 let discover = fn64_session::PreparedRom::discover;
                 #[cfg(all(test, feature = "play-recording"))]
                 let discover = |rom: &[u8], options| {
@@ -1382,6 +1387,9 @@ mod game {
                         Ok(fn64_session::PreparedRom::from_boot_bank_for_test(
                             rom.to_vec(), 0x1000, 0x101000, 0x8000_0400, options,
                         ))
+                    } else if recorded_file.is_some() {
+                        // `recording::desktop_trial` plays a real cartridge.
+                        fn64_session::PreparedRom::discover(rom, options)
                     } else {
                         discover(rom, options)
                     }
@@ -3094,6 +3102,14 @@ mod game {
                 r.suppress_redraw = suppress;
             }
             (receipt, suppress)
+        }
+
+        /// Whether the picture last prepared is one colour, so black is too.
+        #[cfg(not(fn64_game_linked))]
+        fn picture_is_flat(&self) -> bool {
+            // A picture that stayed on the GPU was never looked at.
+            assert!(self.rgba_holds_a_frame, "no unpacked picture to judge");
+            framebuffer::is_flat(&self.rgba)
         }
 
         /// Consume the ABI's newest presented field (or the owned frame) and

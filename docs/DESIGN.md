@@ -1177,8 +1177,8 @@ first 600 fields, the first picture that is not one flat colour came by field
 - **What decides.** All fields played and a picture seen: passed. A crash is
   held against the same executable with `--no-native`: if that plays, the build
   is refused and recorded like a compiler's failure; if not, nothing is decided.
-  So is a trial that only ever showed one flat colour, unless the dynamic engine
-  shows no more by then, which passes. No report for 60 seconds, or an end by
+  So is a trial that only ever showed one flat colour, black included, unless
+  the dynamic engine shows no more by then, which passes. No report for 60 seconds, or an end by
   SIGKILL, SIGTERM, SIGINT or SIGHUP, is undecided too: that can be the
   computer. Each report, one per ten fields, starts the 60 seconds anew, so a
   slow computer is not a hang.
