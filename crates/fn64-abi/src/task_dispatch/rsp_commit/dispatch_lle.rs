@@ -1268,9 +1268,17 @@ fn perf_paced_audio_accounts_for_both_exits_without_recounting_steps() {
     {
         use fn64_runtime::field_costs::{finish, Sound};
         let field = finish();
-        assert_eq!(field.steps, [4096, 4202 - 4096, 0, 0]);
+        let recorded = [
+            after.paced_audio.suspended,
+            after.paced_audio.terminal,
+            after.other_audio.suspended,
+            after.other_audio.terminal,
+        ];
+        assert_eq!(field.steps, recorded.map(|part| part.steps));
+        for (bucket, part) in field.audio.iter().zip(recorded) {
+            assert_eq!(bucket.enclosing.calls, part.segments);
+        }
         for bucket in &field.audio[..2] {
-            assert_eq!(bucket.enclosing.calls, 1);
             assert_eq!(bucket.parts[Sound::Execute as usize].calls, 1);
             assert_eq!(bucket.parts[Sound::Commit as usize].calls, 1);
             assert_eq!(

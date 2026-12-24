@@ -3447,14 +3447,19 @@ mod game {
                         ),
                     )
                 });
-            let prepared = self.prepare_frame();
             #[cfg(feature = "field-costs")]
-            if let Some((index, capture)) = capture {
-                self.pump_census.costs.prepared(index, capture.finish());
-            }
-            let Some(payload) = prepared else {
+            let finish = |app: &mut Self| {
+                if let Some((index, capture)) = capture {
+                    app.pump_census.costs.prepared(index, capture.finish());
+                }
+            };
+            let Some(payload) = self.prepare_frame() else {
+                #[cfg(feature = "field-costs")]
+                finish(self);
                 return;
             };
+            #[cfg(feature = "field-costs")]
+            finish(self);
             let replaced = endpoint.publish_frame_merging(payload, |older, mut newer| {
                 // A Keep frame means "what the presenter already holds"; when
                 // the window never took the frame it depended on, carry that
