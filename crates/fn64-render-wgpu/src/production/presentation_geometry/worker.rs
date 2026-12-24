@@ -1,8 +1,9 @@
-//! One active raster, one replaceable pending field, and one complete paired result.
+//! One active raster, one replaceable pending field, and two finished fields.
 
 use super::trace::{self, Kind, NONE};
 use super::{PublishedGeometry, Refusal};
 use fn64_render::PresentedPostViField;
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex, OnceLock,
@@ -24,17 +25,21 @@ pub(super) struct Job {
     pub geometry: PublishedGeometry,
 }
 
+const READY_CAPACITY: usize = 2;
+
 #[derive(Default)]
 struct Slots {
     pending: Option<Job>,
     running: Option<(Epoch, PresentedPostViField)>,
-    ready: Option<(Epoch, PresentedPostViField)>,
+    ready: VecDeque<(Epoch, PresentedPostViField)>,
 }
 
 #[derive(Default)]
 pub(super) struct Shared {
     pub stamp: AtomicU64,
     scene: AtomicU64,
+    pub(super) finished_images: AtomicU64,
+    pub(super) ready_overwrites: AtomicU64,
     closed: AtomicBool,
     slots: Mutex<Slots>,
     changed: Condvar,
@@ -98,17 +103,35 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn take(&self) -> Option<PresentedPostViField> {
+    pub(super) fn take(&self, due: Option<&PresentedPostViField>) -> Option<PresentedPostViField> {
         let Ok(mut slots) = self.slots.try_lock() else {
             trace::record(Kind::Take, NONE, 1, NONE);
             return None;
         };
-        let Some((epoch, field)) = slots.ready.take() else {
-            drop(slots);
+        // A late job can be queued ahead of the one due now. Retire it in
+        // this same take or every subsequent field will miss its deadline.
+        let epoch = self.epoch();
+        let mut expired = [const { None }; READY_CAPACITY];
+        for old in &mut expired {
+            let Some((stamp, field)) = slots.ready.front() else {
+                break;
+            };
+            if *stamp == epoch && due.is_none_or(|want| tick(field) >= tick(want)) {
+                break;
+            }
+            *old = slots.ready.pop_front();
+        }
+        let ready = slots
+            .ready
+            .pop_front_if(|(_, field)| due.is_none_or(|want| field.same_native_field(want)));
+        drop(slots);
+        for (_, old) in expired.into_iter().flatten() {
+            trace::record(Kind::Take, tick(&old), 3, NONE);
+        }
+        let Some((epoch, field)) = ready else {
             trace::record(Kind::Take, NONE, 0, NONE);
             return None;
         };
-        drop(slots);
         let fresh = self.epoch() == epoch && !self.closed.load(Ordering::Acquire);
         trace::record(Kind::Take, tick(&field), if fresh { 2 } else { 3 }, NONE);
         fresh.then_some(field)
@@ -131,13 +154,15 @@ impl Shared {
                 return Err(Refusal::WorkerUnavailable);
             }
             let epoch = self.epoch();
-            if let Some((stamp, ready)) = &slots.ready {
-                if ready.same_native_field(field) {
-                    if *stamp != epoch {
-                        return Err(Refusal::SettingChanged);
-                    }
-                    return Ok(slots.ready.take().unwrap().1);
+            if let Some(i) = slots
+                .ready
+                .iter()
+                .position(|(_, ready)| ready.same_native_field(field))
+            {
+                if slots.ready[i].0 != epoch {
+                    return Err(Refusal::SettingChanged);
                 }
+                return Ok(slots.ready.remove(i).unwrap().1);
             }
             let still_pending = slots
                 .pending
@@ -211,17 +236,28 @@ impl Shared {
                 .is_some_and(|field| field.presentation_geometry().is_err());
             let mut slots = self.slots.lock().unwrap();
             slots.running.take();
-            let old = if let Some(field) =
-                result.filter(|_| self.epoch() == epoch && !self.closed.load(Ordering::Acquire))
-            {
-                slots.ready.replace((epoch, field))
-            } else {
-                None
-            };
-            let published = slots
-                .ready
-                .as_ref()
-                .is_some_and(|(_, field)| tick(field) == job_tick);
+            let result =
+                result.filter(|_| self.epoch() == epoch && !self.closed.load(Ordering::Acquire));
+            let published = result.is_some();
+            let mut old = None;
+            if let Some(field) = result {
+                // N+1 can reuse a raster and finish after N but before the
+                // window takes N. Keep both. A stalled window cannot block
+                // the worker or make its backlog unbounded.
+                if slots.ready.len() == READY_CAPACITY {
+                    old = slots.ready.pop_front();
+                    if old
+                        .as_ref()
+                        .is_some_and(|(_, image)| image.presentation_geometry().is_ok())
+                    {
+                        self.ready_overwrites.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if !refused_image {
+                    self.finished_images.fetch_add(1, Ordering::Relaxed);
+                }
+                slots.ready.push_back((epoch, field));
+            }
             drop(slots);
             if let Some(started) = started {
                 let outcome = match (published, refused_image) {
@@ -260,6 +296,10 @@ mod tests {
     use std::sync::mpsc;
 
     fn native() -> PresentedPostViField {
+        native_at(0)
+    }
+
+    fn native_at(tick: u64) -> PresentedPostViField {
         let mut regs = [0; 14];
         regs[0] = 2;
         regs[1] = 0x100;
@@ -268,6 +308,7 @@ mod tests {
         regs[10] = 2;
         let mut field = PresentedPostViField::rgba8888(
             fn64_render::ViPresentation {
+                noise_seed: tick,
                 scanout: fn64_render::ViScanoutState::Registers(
                     fn64_render::ViScanoutRegisters::from_words(regs),
                 ),
@@ -399,5 +440,105 @@ mod tests {
                 state.close()
             }
         }
+    }
+    // The worker cannot enter the sentinel until all earlier publications have
+    // finished. Block there so the window sees exactly the burst under test.
+    fn with_burst(
+        count: usize,
+        inspect: impl FnOnce(&PresentationGeometryControl, &[PresentedPostViField]),
+    ) {
+        let control = PresentationGeometryControl::default();
+        control.set_scale(Some(PresentationGeometryScale::X2));
+        let state = &control.0;
+        let frames: Vec<_> = (0..=count).map(|i| native_at(i as u64)).collect();
+        let (entered, started) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        state.submit(job(state, &frames[0])).unwrap();
+        state
+            .start(move |mut work| {
+                entered.send(()).unwrap();
+                if proceed.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return work.native;
+                }
+                work.native.set_presentation_geometry(Ok(
+                    fn64_render::PresentationGeometry::rgba8888(0x100, 2, 4, 2, vec![8; 32])
+                        .unwrap(),
+                ));
+                work.native
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        for frame in &frames[1..] {
+            state.submit(job(state, frame)).unwrap();
+            resume.send(()).unwrap();
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        inspect(&control, &frames[..count]);
+        state.close();
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn two_results_finished_between_takes_are_delivered_in_order() {
+        with_burst(2, |control, frames| {
+            for frame in frames {
+                let ready = control.take_completed().unwrap();
+                assert!(ready.same_native_field(frame));
+                assert_eq!(ready.presentation_geometry().unwrap().scale(), 2);
+            }
+            assert!(control.take_completed().is_none());
+        });
+    }
+
+    #[test]
+    fn an_exact_capture_of_the_second_result_leaves_the_first_for_playback() {
+        with_burst(2, |control, frames| {
+            let captured = control.wait_for_field(&frames[1], Duration::ZERO).unwrap();
+            assert!(captured.same_native_field(&frames[1]));
+            assert!(control
+                .take_completed()
+                .unwrap()
+                .same_native_field(&frames[0]));
+            assert!(control.take_completed().is_none());
+        });
+    }
+    #[test]
+    fn overflow_retains_the_last_two_and_counts_only_the_eviction() {
+        with_burst(3, |control, frames| {
+            assert_eq!(control.finished_images(), 3);
+            assert_eq!(control.ready_overwrites(), 1);
+            assert_eq!(
+                control.wait_for_field(&frames[0], Duration::ZERO),
+                Err(Refusal::Superseded)
+            );
+            assert!(control.take_completed_for(&frames[0]).is_none());
+            for frame in &frames[1..] {
+                assert!(control
+                    .take_completed_for(frame)
+                    .unwrap()
+                    .same_native_field(frame));
+            }
+        });
+    }
+
+    #[test]
+    fn late_results_cannot_block_a_due_result_or_escape_epoch_invalidation() {
+        with_burst(2, |control, frames| {
+            assert!(control
+                .take_completed_for(&frames[1])
+                .unwrap()
+                .same_native_field(&frames[1]));
+            assert!(control.take_completed().is_none());
+            assert_eq!(control.ready_overwrites(), 0);
+        });
+        with_burst(2, |control, frames| {
+            control.0.invalidate_scene();
+            assert_eq!(
+                control.wait_for_field(&frames[1], Duration::ZERO),
+                Err(Refusal::SettingChanged)
+            );
+            assert!(control.take_completed_for(&frames[0]).is_none());
+            assert!(control.take_completed().is_none());
+        });
     }
 }

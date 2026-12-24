@@ -164,9 +164,27 @@ impl std::fmt::Debug for PresentationGeometryControl {
 }
 
 impl PresentationGeometryControl {
-    /// Take a complete image together with the native VI field that produced it.
+    /// Take the oldest finished result for this scene and settings.
     pub fn take_completed(&self) -> Option<fn64_render::PresentedPostViField> {
-        self.0.take()
+        self.0.take(None)
+    }
+
+    /// Nonblocking playback. Leave early results queued until their field is due.
+    pub fn take_completed_for(
+        &self,
+        due: &fn64_render::PresentedPostViField,
+    ) -> Option<fn64_render::PresentedPostViField> {
+        self.0.take(Some(due))
+    }
+
+    /// Successful GPU images published, including those still waiting for the window.
+    pub fn finished_images(&self) -> u64 {
+        self.0.finished_images.load(Ordering::Relaxed)
+    }
+
+    /// Successful images evicted because both finished slots were occupied.
+    pub fn ready_overwrites(&self) -> u64 {
+        self.0.ready_overwrites.load(Ordering::Relaxed)
     }
 
     /// Opt-in `FN64_GEOMETRY_TRACE` row for one shell playback selection.
@@ -183,7 +201,7 @@ impl PresentationGeometryControl {
         trace::flush()
     }
 
-    /// Bounded diagnostic wait for one exact native field. Player presentation uses take_completed.
+    /// Bounded diagnostic wait for one exact native field. Playback uses `take_completed_for`.
     pub fn wait_for_field(
         &self,
         field: &fn64_render::PresentedPostViField,

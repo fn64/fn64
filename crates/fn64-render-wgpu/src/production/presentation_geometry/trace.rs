@@ -32,7 +32,7 @@ pub enum Kind {
     JobEnd,
     /// Worker: publishing replaced an untaken ready result. a = dropped tick.
     ReadyReplaced,
-    /// Shell: take attempt. a = 0 empty, 1 lock busy, 2 taken, 3 stale epoch/closed.
+    /// Shell: take attempt. a = 0 none due, 1 lock busy, 2 taken, 3 stale/expired/closed.
     Take,
     /// Shell: one playback selection. See [`SelectRow`].
     Select,
@@ -54,8 +54,9 @@ pub struct SelectRow {
     pub completed_tick: u64,
     /// 0 enhanced, 1 native, 2 hold, 3 current.
     pub choice: u8,
-    /// 0 no completion, 1 used, 2 not in pending window, 3 older than displayed,
-    /// 4 scale mismatch, 5 refused image, 6 pending image.
+    /// 0 no completion, 1 used, 2 wrong allocation, 3 older than due,
+    /// 4 scale mismatch, 5 refused image, 6 pending image, 7 discontinuity,
+    /// 8 on time, held back during the run of good fields required for recovery.
     pub completion: u8,
     pub eligible: u64,
     pub displayed_tick: u64,

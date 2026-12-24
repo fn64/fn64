@@ -659,18 +659,18 @@ mod tests {
             height: 1,
         };
         assert_eq!(pics.stage(Some(&a), Some(at), &buffered), Some(at));
-        assert_eq!(pics.stage(Some(&b), Some(later), &Stage::Keep), Some(at));
+        assert_eq!(pics.stage(None, Some(later), &Stage::Keep), Some(at));
         a.set_presentation_geometry(Ok(
-            PresentationGeometry::rgba8888(0, 4, 4, 4, vec![1; 64]).unwrap(),
+            PresentationGeometry::rgba8888(0, 4, 4, 4, vec![1; 64]).unwrap()
         ));
         let geometry = Stage::Geometry { field: a, width: 4 };
-        assert_eq!(pics.stage(Some(&c), Some(last), &geometry), Some(at));
+        assert_eq!(pics.stage(Some(&b), Some(later), &geometry), Some(at));
         let fallback = Stage::NativeField {
             field: b,
             width: 1,
             height: 1,
         };
-        assert_eq!(pics.stage(None, Some(last), &fallback), Some(later));
+        assert_eq!(pics.stage(Some(&c), Some(last), &fallback), Some(later));
         assert_eq!(pics.stage(None, Some(last), &Stage::Keep), Some(later));
         assert_eq!(pics.stage(Some(&field(4)), Some(last), &geometry), None);
     }

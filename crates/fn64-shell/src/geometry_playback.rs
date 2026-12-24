@@ -2,9 +2,8 @@
 use crate::video_config::CameraAspect;
 use fn64_render::{PresentationGeometryUnavailable, PresentedPostViField};
 use fn64_render_wgpu::{GeometryTraceSelect, PresentationGeometryControl};
-use std::collections::VecDeque;
 
-pub(crate) const MAX_LAG_FIELDS: usize = 2;
+pub(crate) const MAX_LAG_FIELDS: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DisplayMode {
@@ -14,12 +13,62 @@ struct DisplayMode {
     interval: u64,
 }
 
+// Prime quickly on a stable scene. After a miss require about two seconds
+// at 60 Hz, doubling for repeated short runs of enhanced playback.
+const PRIME: u16 = 8;
+const RECOVER: u16 = 120;
+const MAX_RECOVER: u16 = RECOVER * 4;
+
+struct Recovery {
+    required: u16,
+    consecutive: u16,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            required: PRIME,
+            consecutive: 0,
+        }
+    }
+}
+
+impl Recovery {
+    fn on_time(&mut self) -> bool {
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive >= self.required
+    }
+
+    fn miss(&mut self) {
+        if self.consecutive >= self.required {
+            self.required = if self.consecutive - self.required < RECOVER {
+                (self.required * 2).clamp(RECOVER, MAX_RECOVER)
+            } else {
+                RECOVER
+            };
+        }
+        self.consecutive = 0;
+    }
+}
+
+struct QueuedField {
+    native: PresentedPostViField,
+    refusal: Option<PresentationGeometryUnavailable>,
+}
+
 #[derive(Default)]
 pub struct GeometryPlayback {
-    pending: VecDeque<PresentedPostViField>,
+    pending: Option<QueuedField>,
     mode: Option<DisplayMode>,
     displayed_tick: Option<u64>,
-    native_until_recovery: bool,
+    recovery: Recovery,
+    unavailable: u64,
+    late: u64,
+    rejected: u64,
+    warming: u64,
+    last_sharp: Option<bool>,
+    switches: u64,
+    shown: u64,
     pub eligible: u64,
     pub last_native_reason: Option<PresentationGeometryUnavailable>,
     pub enhanced: u64,
@@ -35,10 +84,38 @@ pub enum FrameChoice {
 
 impl GeometryPlayback {
     pub fn reset(&mut self) {
-        self.pending.clear();
+        self.pending = None;
         self.displayed_tick = None;
         self.mode = None;
-        self.native_until_recovery = false;
+        self.recovery = Recovery::default();
+    }
+
+    pub fn due(&self) -> Option<&PresentedPostViField> {
+        self.pending
+            .as_ref()
+            .filter(|f| f.refusal.is_none())
+            .map(|f| &f.native)
+    }
+
+    // Count what reached the game surface, excluding skipped presents and overlays.
+    pub fn submitted(&mut self, scale: u32) {
+        let sharp = scale > 1;
+        if self
+            .last_sharp
+            .replace(sharp)
+            .is_some_and(|was| was != sharp)
+        {
+            self.switches += 1;
+        }
+        self.shown += 1;
+    }
+
+    pub fn final_counters(&self, finished: u64, overwrites: u64, distinct: u64) -> String {
+        format!(
+            "shown={} switches={} unavailable={} late={} rejected={} warming={} finished={} ready_overwrites={} finished_unshown={}",
+            self.shown, self.switches, self.unavailable, self.late, self.rejected, self.warming,
+            finished, overwrites, finished.saturating_sub(distinct)
+        )
     }
 
     pub fn select(
@@ -79,8 +156,8 @@ impl GeometryPlayback {
             completion,
             eligible: self.eligible,
             displayed_tick: self.displayed_tick.unwrap_or(none),
-            pending_front: self.pending.front().map_or(none, tick),
-            pending_back: self.pending.back().map_or(none, tick),
+            pending_front: self.pending.as_ref().map_or(none, |q| tick(&q.native)),
+            pending_back: self.pending.as_ref().map_or(none, |q| tick(&q.native)),
         });
         choice
     }
@@ -108,85 +185,90 @@ impl GeometryPlayback {
             self.reset();
             self.mode = Some(mode);
         }
-        if let Some(field) = current {
-            if let Err(reason) = field.presentation_geometry() {
-                if reason != PresentationGeometryUnavailable::Pending {
-                    self.last_native_reason = Some(reason);
-                    self.reset();
-                    return FrameChoice::Current;
-                }
+        use PresentationGeometryUnavailable as Reason;
+        let Some(current) = current else {
+            if self.pending.is_some() {
+                self.held += 1;
+                return FrameChoice::Hold;
             }
-            if self.pending.back().is_some_and(|last| {
-                (last.width(), last.height()) != (field.width(), field.height())
-            }) {
-                self.pending.clear();
-                self.displayed_tick = None;
-                self.native_until_recovery = false;
-            }
-            self.eligible += 1;
-            self.pending.push_back(field.share_native_field());
-            while self.pending.len() > MAX_LAG_FIELDS + 1 {
-                self.pending.pop_front();
-            }
-        }
-        let Some(newest) = self.pending.back() else {
             return FrameChoice::Current;
         };
+
         let tick = |field: &PresentedPostViField| field.presentation().noise_seed;
-        let oldest_tick =
-            tick(newest).saturating_sub(interval.saturating_mul(MAX_LAG_FIELDS as u64));
-        while self.pending.front().is_some_and(|f| tick(f) < oldest_tick) {
-            self.pending.pop_front();
+        let next = QueuedField {
+            native: current.share_native_field(),
+            refusal: current
+                .presentation_geometry()
+                .err()
+                .filter(|reason| *reason != Reason::Pending),
+        };
+        if next.refusal.is_none() {
+            self.eligible += 1;
         }
-        // Only a completion from the same native allocation, camera and settings can win.
-        if completed.is_some() {
-            *completion = 2;
+        let Some(QueuedField {
+            native: due,
+            refusal,
+        }) = self.pending.replace(next)
+        else {
+            self.displayed_tick = Some(tick(current));
+            return FrameChoice::Current;
+        };
+
+        // Keep exactly one offered field, including its original pixels. A
+        // resize or skipped retrace must never stage the old size or timeline.
+        let elapsed = tick(current).checked_sub(tick(&due));
+        if (current.width(), current.height()) != (due.width(), due.height())
+            || elapsed.is_none_or(|d| d == 0 || d > interval.saturating_mul(MAX_LAG_FIELDS as u64))
+        {
+            self.recovery.miss();
+            self.displayed_tick = Some(tick(current));
+            return FrameChoice::Current;
         }
-        if let Some(field) = completed.filter(|field| {
-            self.pending
-                .iter()
-                .any(|candidate| field.same_native_field(candidate))
-        }) {
-            let time = tick(&field);
-            let current_or_newer = self.displayed_tick.is_none_or(|previous| time >= previous);
-            *completion = match field.presentation_geometry() {
-                Ok(image) if image.scale() != scale => 4,
-                _ if !current_or_newer => 3,
-                Ok(_) => 1,
-                Err(PresentationGeometryUnavailable::Pending) => 6,
-                Err(_) => 5,
-            };
+
+        if let Some(result) = &completed {
+            *completion = if tick(result) < tick(&due) { 3 } else { 2 };
+        }
+        if let Some(reason) = refusal {
+            self.unavailable += 1;
+            self.last_native_reason = Some(reason);
+            self.recovery.miss();
+        } else if let Some(field) = completed.filter(|field| field.same_native_field(&due)) {
             match field.presentation_geometry() {
                 Ok(image) if image.scale() == scale => {
-                    self.native_until_recovery = false;
-                    if current_or_newer {
-                        self.displayed_tick = Some(time);
+                    if self.recovery.on_time() {
+                        *completion = 1;
+                        self.displayed_tick = Some(tick(&due));
                         self.enhanced += 1;
                         return FrameChoice::Buffered(field);
                     }
+                    self.warming += 1;
+                    *completion = 8;
                 }
-                Err(reason)
-                    if current_or_newer && reason != PresentationGeometryUnavailable::Pending =>
-                {
+                other => {
+                    let (code, reason) = match other {
+                        Ok(_) => (4, Reason::SettingChanged),
+                        Err(Reason::Pending) => (6, Reason::Pending),
+                        Err(reason) => (5, reason),
+                    };
+                    *completion = code;
+                    self.rejected += 1;
                     self.last_native_reason = Some(reason);
-                    self.native_until_recovery = true;
+                    self.recovery.miss();
                 }
-                _ => {}
             }
-        }
-        let native = if self.native_until_recovery {
-            self.pending.back()
         } else {
-            self.pending.front()
+            self.late += 1;
+            self.last_native_reason = Some(Reason::TimedOut);
+            self.recovery.miss();
         }
-        .expect("the newest field is always in bounds");
-        if self.displayed_tick.is_none_or(|time| time < tick(native)) {
-            self.displayed_tick = Some(tick(native));
-            self.native += 1;
-            return FrameChoice::Buffered(native.share_native_field());
+
+        if self.displayed_tick == Some(tick(&due)) {
+            self.held += 1;
+            return FrameChoice::Hold;
         }
-        self.held += 1;
-        FrameChoice::Hold
+        self.displayed_tick = Some(tick(&due));
+        self.native += 1;
+        FrameChoice::Buffered(due)
     }
 }
 
@@ -225,74 +307,196 @@ mod tests {
         copy
     }
 
-    #[test]
-    fn worker_rejection_advances_native_until_a_matching_gpu_result_recovers() {
-        use PresentationGeometryUnavailable::{GpuRenderFailed, UnsupportedTask};
-        let frames: Vec<_> = (0..8).map(|i| field(10 * i)).collect();
+    fn enhanced(choice: &FrameChoice) -> bool {
+        matches!(choice, FrameChoice::Buffered(f) if f.presentation_geometry().is_ok())
+    }
+
+    // A result is due at the next field. Lost jobs stay lost even when the
+    // following one is quick. Count real choice changes, ignoring repeats.
+    fn switches(pattern: &[u8], count: usize) -> usize {
         let mut buffer = GeometryPlayback::default();
-        let select = |buffer: &mut GeometryPlayback, i: usize, result| {
-            buffer.select(Some(&frames[i]), result, 2, 1, CameraAspect::Original, 10)
-        };
-        assert!(matches!(
-            select(&mut buffer, 0, None),
-            FrameChoice::Buffered(_)
-        ));
-        assert!(matches!(
-            select(&mut buffer, 1, Some(rejected(&field(0), UnsupportedTask))),
-            FrameChoice::Hold
-        ));
-        assert_eq!(buffer.last_native_reason, None);
-        for (i, result) in [
-            (2, Some(rejected(&frames[0], GpuRenderFailed))),
-            (3, None),
-            (4, Some(rejected(&frames[3], GpuRenderFailed))),
-        ] {
-            assert!(matches!(
-                select(&mut buffer, i, result), FrameChoice::Buffered(f)
-                    if f.same_native_field(&frames[i]) && f.presentation_geometry().is_err()
-            ));
-            assert_eq!(buffer.last_native_reason, Some(GpuRenderFailed));
+        let mut ready = None;
+        let mut last = false;
+        let mut switches = 0;
+        for i in 0..count {
+            let kind = pattern[i % pattern.len()];
+            let mut current = field(i as u64 * 10);
+            if kind == b'N' {
+                current.set_presentation_geometry(Err(
+                    PresentationGeometryUnavailable::UnsupportedTask,
+                ));
+            }
+            let choice = buffer.select(Some(&current), ready, 2, 1, CameraAspect::Original, 10);
+            if !matches!(choice, FrameChoice::Hold) {
+                switches += usize::from(last != enhanced(&choice));
+                last = enhanced(&choice);
+            }
+            ready = (kind == b'G').then(|| complete(&current));
         }
-        assert!(matches!(
-            select(&mut buffer, 5, Some(complete(&frames[4]))), FrameChoice::Buffered(f)
-                if f.same_native_field(&frames[4]) && f.presentation_geometry().is_ok()
-        ));
-        assert!(matches!(
-            select(&mut buffer, 6, Some(complete(&frames[6]))), FrameChoice::Buffered(f)
-                if f.same_native_field(&frames[6]) && f.presentation_geometry().is_ok()
-        ));
-        assert!(matches!(
-            select(&mut buffer, 7, Some(rejected(&frames[5], UnsupportedTask))),
-            FrameChoice::Hold
-        ));
-        assert_eq!(buffer.last_native_reason, Some(GpuRenderFailed));
+        switches
     }
+
     #[test]
-    fn selects_only_the_original_field_and_never_reverses_or_exceeds_two_retraces() {
-        let mut buffer = GeometryPlayback::default();
-        let frames: Vec<_> = (0..8).map(|i| field(10 * i)).collect();
-        let mut select = |i: usize, result| {
-            buffer.select(Some(&frames[i]), result, 2, 1, CameraAspect::Original, 10)
-        };
-        assert!(matches!(select(0, None), FrameChoice::Buffered(_)));
-        assert!(matches!(
-            select(1, Some(complete(&field(0)))),
-            FrameChoice::Hold
-        ));
-        assert!(
-            matches!(select(2,Some(complete(&frames[1]))), FrameChoice::Buffered(f) if f.same_native_field(&frames[1]) && f.presentation_geometry().is_ok())
-        );
-        assert!(matches!(
-            select(3, Some(complete(&frames[0]))),
-            FrameChoice::Hold
-        ));
-        assert!(
-            matches!(select(4,None), FrameChoice::Buffered(f) if f.same_native_field(&frames[2]) && f.presentation_geometry().is_err())
-        );
-        assert!(
-            matches!(select(7,Some(complete(&frames[3]))), FrameChoice::Buffered(f) if f.same_native_field(&frames[7]))
-        );
+    fn brief_sharpenable_stretches_do_not_flash() {
+        assert_eq!(switches(b"NNGG", 120), 0);
     }
+
+    #[test]
+    fn a_missed_deadline_cannot_flash_back_to_sharp_on_the_next_result() {
+        assert_eq!(switches(b"GGGGGGGGGGGGGGGG---", 380), 2);
+    }
+
+    fn choose(
+        buffer: &mut GeometryPlayback,
+        current: &PresentedPostViField,
+        result: Option<PresentedPostViField>,
+    ) -> FrameChoice {
+        buffer.select(Some(current), result, 2, 1, CameraAspect::Original, 10)
+    }
+
+    #[test]
+    fn steady_stream_shows_each_result_one_field_later_and_ignores_redraws() {
+        let mut buffer = GeometryPlayback::default();
+        let mut previous = field(0);
+        assert!(matches!(
+            choose(&mut buffer, &previous, None),
+            FrameChoice::Current
+        ));
+        for i in 1..=40 {
+            let current = field(i * 10);
+            assert!(matches!(
+                buffer.select(None, None, 2, 1, CameraAspect::Original, 10),
+                FrameChoice::Hold
+            ));
+            assert!(buffer.due().unwrap().same_native_field(&previous));
+            let choice = choose(&mut buffer, &current, Some(complete(&previous)));
+            assert_eq!(enhanced(&choice), i >= u64::from(PRIME));
+            if i > 1 {
+                assert!(
+                    matches!(choice, FrameChoice::Buffered(f) if f.same_native_field(&previous))
+                );
+            }
+            previous = current;
+        }
+        assert_eq!(buffer.warming, u64::from(PRIME) - 1);
+        assert_eq!(buffer.late, 0);
+    }
+
+    #[test]
+    fn rejection_and_unavailable_fields_reset_the_run_without_resetting_backoff() {
+        use PresentationGeometryUnavailable::{GpuRenderFailed, UnsupportedTask};
+        let mut buffer = GeometryPlayback::default();
+        let mut current = field(0);
+        choose(&mut buffer, &current, None);
+        let mut next_tick = 0;
+        let mut advance = |buffer: &mut GeometryPlayback, fail, unsupported| {
+            next_tick += 10;
+            let mut next = field(next_tick);
+            if unsupported {
+                next.set_presentation_geometry(Err(UnsupportedTask));
+            }
+            let completed = buffer.due().map(|due| {
+                if fail {
+                    rejected(due, GpuRenderFailed)
+                } else {
+                    complete(due)
+                }
+            });
+            let choice = choose(buffer, &next, completed);
+            if next_tick > 10 {
+                assert!(
+                    matches!(&choice, FrameChoice::Buffered(f) if f.same_native_field(&current))
+                );
+            }
+            current = next;
+            enhanced(&choice)
+        };
+        for i in 1..=PRIME {
+            assert_eq!(advance(&mut buffer, false, false), i == PRIME);
+        }
+        assert!(!advance(&mut buffer, true, false));
+        assert_eq!(buffer.last_native_reason, Some(GpuRenderFailed));
+        for i in 1..=RECOVER {
+            assert_eq!(advance(&mut buffer, false, i == RECOVER), i == RECOVER);
+        }
+        assert!(!advance(&mut buffer, false, false));
+        assert_eq!(buffer.last_native_reason, Some(UnsupportedTask));
+        for _ in 1..RECOVER * 2 {
+            assert!(!advance(&mut buffer, false, false));
+        }
+        assert!(!advance(&mut buffer, true, false));
+        for i in 1..=RECOVER * 2 {
+            assert_eq!(advance(&mut buffer, false, false), i == RECOVER * 2);
+        }
+        assert_eq!((buffer.rejected, buffer.unavailable), (2, 1));
+    }
+
+    #[test]
+    fn misses_back_off_to_a_bound_and_a_stable_run_restores_the_shorter_retry() {
+        let mut recovery = Recovery::default();
+        for expected in [RECOVER, RECOVER * 2, MAX_RECOVER, MAX_RECOVER] {
+            for _ in 0..recovery.required {
+                recovery.on_time();
+            }
+            recovery.miss();
+            assert_eq!(recovery.required, expected);
+        }
+        for _ in 0..MAX_RECOVER + RECOVER {
+            recovery.on_time();
+        }
+        recovery.miss();
+        assert_eq!(recovery.required, RECOVER);
+    }
+
+    #[test]
+    fn switches_count_submitted_quality_changes_and_unshown_counts_finished_images() {
+        let mut buffer = GeometryPlayback::default();
+        for scale in [1, 1, 2, 4, 4, 1] {
+            buffer.submitted(scale);
+        }
+        buffer.reset();
+        let counters = buffer.final_counters(9, 2, 3);
+        assert!(counters.contains("shown=6 switches=2 "));
+        assert!(counters.ends_with("finished=9 ready_overwrites=2 finished_unshown=6"));
+    }
+
+    #[test]
+    fn camera_change_skipped_retrace_and_reset_cannot_reuse_a_completion() {
+        let mut buffer = GeometryPlayback::default();
+        let old = field(10);
+        let now = field(20);
+        choose(&mut buffer, &old, None);
+        assert!(matches!(
+            buffer.select(
+                Some(&now),
+                Some(complete(&old)),
+                2,
+                1,
+                CameraAspect::Widescreen,
+                10
+            ),
+            FrameChoice::Current
+        ));
+        assert!(matches!(
+            buffer.select(
+                Some(&field(50)),
+                Some(complete(&now)),
+                2,
+                1,
+                CameraAspect::Widescreen,
+                10
+            ),
+            FrameChoice::Current
+        ));
+        buffer.reset();
+        assert!(buffer.due().is_none());
+        assert!(matches!(
+            choose(&mut buffer, &field(60), Some(complete(&now))),
+            FrameChoice::Current
+        ));
+        assert_eq!(buffer.enhanced, 0);
+    }
+
     #[test]
     fn trace_completion_codes_name_why_a_completion_did_not_win() {
         let frames: Vec<_> = (0..6).map(|i| field(10 * i)).collect();
@@ -321,15 +525,15 @@ mod tests {
             "a different allocation is never in the pending window"
         );
         assert!(matches!(
-            select(&mut buffer, 2, Some(complete(&frames[2])), &mut code),
+            select(&mut buffer, 2, Some(complete(&frames[1])), &mut code),
             FrameChoice::Buffered(_)
         ));
-        assert_eq!(code, 1);
+        assert_eq!(code, 8, "on time during warm-up");
         assert!(matches!(
             select(&mut buffer, 3, Some(complete(&frames[1])), &mut code),
-            FrameChoice::Hold
+            FrameChoice::Buffered(_)
         ));
-        assert_eq!(code, 3, "older than the displayed enhanced field");
+        assert_eq!(code, 3, "older than the due field");
         let mut wrong_scale = frames[3].share_native_field();
         wrong_scale.set_presentation_geometry(Ok(PresentationGeometry::rgba8888(
             0,
@@ -341,28 +545,5 @@ mod tests {
         .unwrap()));
         select(&mut buffer, 4, Some(wrong_scale), &mut code);
         assert_eq!(code, 4);
-    }
-
-    #[test]
-    fn a_camera_change_or_native_scene_invalidates_a_ready_completion() {
-        let mut buffer = GeometryPlayback::default();
-        let old = field(10);
-        let now = field(20);
-        buffer.select(Some(&old), None, 2, 1, CameraAspect::Original, 10);
-        assert!(
-            matches!(buffer.select(Some(&now),Some(complete(&old)),2,1,CameraAspect::Widescreen,10),FrameChoice::Buffered(f) if f.same_native_field(&now))
-        );
-        let menu = field(30).share_native_field();
-        assert!(matches!(
-            buffer.select(
-                Some(&menu),
-                Some(complete(&now)),
-                2,
-                1,
-                CameraAspect::Widescreen,
-                10
-            ),
-            FrameChoice::Current
-        ));
     }
 }

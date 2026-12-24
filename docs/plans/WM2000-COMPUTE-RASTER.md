@@ -489,14 +489,35 @@ and `installed-native/edge-pair-4x`.
 The first window implementation waited for GPU readback during the guest
 retrace. A fresh process returned the captured field in 94.42 ms at 2× and
 101.05 ms at 4×. Moving this work onto a separate worker reduced that same
-call to 1.44–1.47 ms. The worker can replace a pending field and delivers
-each result with its exact immutable native pixels. The player accepts a
-completed field only within two retraces of its current input and resets the
-buffer when the camera or resolution changes. Diagnostic capture waits for
-one particular field. The archived native and enhanced images are
+call to 1.44–1.47 ms. The archived native and enhanced images are
 byte-identical across the two execution paths. These isolated timings
 measure latency at the guest boundary. The live window gate separately
 checks enhancement delivery, host cadence and audio.
+
+The worker can replace a pending job. It keeps two finished results in order
+so a fast second job cannot overwrite the first between window reads. A third
+evicts the oldest. Diagnostic capture can take either by exact native identity.
+The player leaves early results in the queue. It shows the first original
+right away, then displays the preceding field at each new retrace. It matches
+the enhanced result to the original by the original's storage identity. A
+gap, resize, camera change or setting change discards incompatible work.
+
+The shell starts sharpening after eight consecutive on-time results. A late,
+unsupported or refused result returns to original pixels at once. Recovery
+requires 120 consecutive on-time results. Another miss within 120 enhanced
+fields doubles that requirement up to 480. A stable run restores the 120-field
+threshold for the next recovery. These are presentation policy choices in
+`geometry_playback.rs`. They do not change guest timing or the chosen scale.
+
+The final `fn64-geometry-playback` line counts quality `switches` across
+`shown` successful game-surface submissions. Divide the changes by elapsed
+play time for switches per second. `unavailable`, `late`, `rejected` and
+`warming` count original selections due to an unsupported offer, no matching
+result at the deadline, a rejected result and recovery respectively.
+`finished` counts successful worker publications. `ready_overwrites` counts
+those evicted by a full queue. `finished_unshown` subtracts distinct enhanced
+submissions from publications, so it includes warm-up, stale and still-queued
+images at exit. The original may still show the same game content.
 
 In the WM2000 player, F3 opens the in-game HUD. Select Native, 2× or 4×
 under 3D resolution. Select Original 4:3 to disable the widened camera, or

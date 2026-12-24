@@ -3009,18 +3009,32 @@ mod game {
         ) {
             // Read back by the window from the staged image it submitted.
             let stage_hash = stage_sha256.filter(|_| game_surface && self.pump_census.armed());
-            println!(
-                "{}",
-                geometry_heartbeat_line(
-                    phase,
-                    geometry,
-                    self.geometry_submitted,
-                    self.distinct_geometry_submitted,
-                    self.ui.window_open && !self.ui.surface_occluded,
-                    self.ui.occlusion_epoch,
-                    stage_hash,
-                )
+            let line = geometry_heartbeat_line(
+                phase,
+                geometry,
+                self.geometry_submitted,
+                self.distinct_geometry_submitted,
+                self.ui.window_open && !self.ui.surface_occluded,
+                self.ui.occlusion_epoch,
+                stage_hash,
             );
+            if phase == "final" {
+                let (finished, overwrites) = self
+                    .video
+                    .geometry_control
+                    .as_ref()
+                    .map_or((0, 0), |control| {
+                        (control.finished_images(), control.ready_overwrites())
+                    });
+                let counters = self.geometry_playback.final_counters(
+                    finished,
+                    overwrites,
+                    self.distinct_geometry_submitted.iter().sum(),
+                );
+                println!("{line} {counters}");
+            } else {
+                println!("{line}");
+            }
         }
 
         fn needs_every_presentation(&self) -> bool {
@@ -3434,11 +3448,15 @@ mod game {
                 && !native_diagnostic
                 && (presented_post_vi.is_some() || reuse_owned_rgba || reuse_resident_post_vi)
             {
-                let completed = self
-                    .video
-                    .geometry_control
+                let completed = presented_post_vi
                     .as_ref()
-                    .and_then(|c| c.take_completed());
+                    .and_then(|_| self.geometry_playback.due())
+                    .and_then(|due| {
+                        self.video
+                            .geometry_control
+                            .as_ref()?
+                            .take_completed_for(due)
+                    });
                 self.geometry_playback.select(
                     presented_post_vi.as_ref(),
                     completed,
@@ -3710,6 +3728,9 @@ mod game {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if game_surface {
                 self.play_submitted(record.picture_at);
+            }
+            if game_surface {
+                self.geometry_playback.submitted(record.staged_render_scale);
             }
             if record.staged_render_scale > 1 && game_surface {
                 let index = geometry_scale_slot(record.staged_render_scale);
