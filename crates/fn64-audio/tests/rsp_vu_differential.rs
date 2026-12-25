@@ -897,8 +897,8 @@ impl ReferenceMemory {
                     VLoadOp::Ldv => 8,
                     _ => unreachable!(),
                 };
-                for index in 0..count {
-                    bytes[(e + index) & 15] = self.byte(address + index as u32);
+                for index in 0..count.min(16 - e) {
+                    bytes[e + index] = self.byte(address + index as u32);
                 }
                 self.regs[vt] = vector_from_bytes(bytes);
             }
@@ -919,34 +919,33 @@ impl ReferenceMemory {
                 }
                 self.regs[vt] = vector_from_bytes(bytes);
             }
-            VLoadOp::Lpv | VLoadOp::Luv => {
+            VLoadOp::Lpv | VLoadOp::Luv | VLoadOp::Lhv => {
+                let stride = if op == VLoadOp::Lhv { 2 } else { 1 };
+                let shift = if op == VLoadOp::Lpv { 8 } else { 7 };
                 for lane in 0..LANES {
-                    let source = address + ((16 - e + lane) & 15) as u32;
+                    let source = (16 - e + lane * stride + (address as usize & 7)) & 15;
                     self.regs[vt][lane] =
-                        i16::from(self.byte(source)) << if op == VLoadOp::Lpv { 8 } else { 7 };
-                }
-            }
-            VLoadOp::Lhv => {
-                for lane in 0..LANES {
-                    let source = address + ((16 - e + lane * 2) & 15) as u32;
-                    self.regs[vt][lane] = i16::from(self.byte(source)) << 7;
+                        ((self.byte((address & !7) + source as u32) as u16) << shift) as i16;
                 }
             }
             VLoadOp::Lfv => {
-                for index in 0..4 {
-                    self.regs[vt][e / 2 + index] =
-                        i16::from(self.byte(address + (index * 4) as u32)) << 7;
-                }
+                let position = |start: usize| (16 + start + (address as usize & 7) - e) & 15;
+                let lanes = [0, 4, 8, 12, 8, 12, 0, 4].map(|start| {
+                    (u16::from(self.byte((address & !7) + position(start) as u32)) << 7) as i16
+                });
+                let filled = vector_bytes(lanes);
+                let end = (e + 8).min(16);
+                bytes[e..end].copy_from_slice(&filled[e..end]);
+                self.regs[vt] = vector_from_bytes(bytes);
             }
             VLoadOp::Ltv => {
-                let mut source = address.wrapping_add(8) & !15;
-                for register in vt..(vt + LANES).min(32) {
-                    let element = ((8usize.wrapping_sub(e / 2) + register - vt) * 2) & 15;
-                    let mut destination = vector_bytes(self.regs[register]);
-                    destination[element] = self.byte(source);
-                    destination[(element + 1) & 15] = self.byte(source + 1);
-                    self.regs[register] = vector_from_bytes(destination);
-                    source += 2;
+                let half = address as usize & 8;
+                for lane in 0..LANES {
+                    let register = (vt & !7) + ((e / 2 + lane) & 7);
+                    let source = |byte: usize| {
+                        self.byte((address & !7) + ((half + e + lane * 2 + byte) & 15) as u32)
+                    };
+                    self.regs[register][lane] = i16::from_be_bytes([source(0), source(1)]);
                 }
             }
         }
@@ -1011,40 +1010,41 @@ impl ReferenceMemory {
                 for index in 0..LANES {
                     let first = bytes[(e + index * 2) & 15];
                     let second = bytes[(e + index * 2 + 1) & 15];
-                    self.write_byte(address + (index * 2) as u32, (first << 1) | (second >> 7));
+                    let target = ((address as usize & 7) + index * 2) & 15;
+                    self.write_byte((address & !7) + target as u32, (first << 1) | (second >> 7));
                 }
             }
             VStoreOp::Sfv => {
-                let row = address & !15;
-                let mut row_offset = address & 15;
-                for lane in e / 2..e / 2 + 4 {
-                    self.write_byte(
-                        row + (row_offset & 15),
-                        (self.regs[vt][lane] as u16 >> 7) as u8,
-                    );
-                    row_offset += 4;
+                let lanes = match e {
+                    0 | 15 => Some([0, 1, 2, 3]),
+                    1 => Some([6, 7, 4, 5]),
+                    4 => Some([1, 2, 3, 0]),
+                    5 => Some([7, 4, 5, 6]),
+                    8 => Some([4, 5, 6, 7]),
+                    11 => Some([3, 0, 1, 2]),
+                    12 => Some([5, 6, 7, 4]),
+                    _ => None,
+                };
+                for index in 0..4 {
+                    let value = lanes.map_or(0, |lanes: [usize; 4]| {
+                        (self.regs[vt][lanes[index]] as u16 >> 7) as u8
+                    });
+                    let target = ((address as usize & 7) + index * 4) & 15;
+                    self.write_byte((address & !7) + target as u32, value);
                 }
             }
             VStoreOp::Swv => {
-                let row = address & !15;
-                let row_offset = address & 15;
                 for index in 0..16 {
-                    self.write_byte(
-                        row + ((row_offset + index) & 15),
-                        bytes[(e + index as usize) & 15],
-                    );
+                    let target = ((address as usize & 7) + index) & 15;
+                    self.write_byte((address & !7) + target as u32, bytes[(e + index) & 15]);
                 }
             }
             VStoreOp::Stv => {
-                let row = address & !15;
-                let first_element = 8usize.wrapping_sub(e / 2);
-                let mut row_offset = (address & 15) + (first_element * 2) as u32;
-                for (offset, register) in (vt..(vt + LANES).min(32)).enumerate() {
-                    let element = first_element + offset;
-                    let value = self.regs[register][element & 7] as u16;
-                    self.write_byte(row + (row_offset & 15), (value >> 8) as u8);
-                    self.write_byte(row + ((row_offset + 1) & 15), value as u8);
-                    row_offset += 2;
+                for index in 0..16 {
+                    let register = (vt & !7) + ((index / 2 + e / 2) & 7);
+                    let value = vector_bytes(self.regs[register])[index];
+                    let target = ((address as usize & 7) + index) & 15;
+                    self.write_byte((address & !7) + target as u32, value);
                 }
             }
         }
@@ -1109,7 +1109,7 @@ fn assert_memory_matches(machine: &RspMachine<'_>, reference: &ReferenceMemory, 
 }
 
 #[test]
-fn all_23_vector_load_store_ops_match_reference_at_alignment_boundaries() {
+fn all_23_vector_load_store_ops_match_reference_at_every_element_and_alignment() {
     let loads = [
         VLoadOp::Lbv,
         VLoadOp::Lsv,
@@ -1137,21 +1137,16 @@ fn all_23_vector_load_store_ops_match_reference_at_alignment_boundaries() {
         VStoreOp::Swv,
         VStoreOp::Stv,
     ];
-    let addresses = [0x100, 0x101, 0x107, 0x108, 0x10F, 0xFFF];
+    let addresses = || (0x100..0x110u32).chain(0xFF0..0x1000);
     for op in loads {
-        let elements: &[usize] = match op {
-            VLoadOp::Lbv => &[0, 7, 15],
-            VLoadOp::Lsv => &[0, 7, 14],
-            VLoadOp::Llv => &[0, 6, 12],
-            VLoadOp::Ldv => &[0, 4, 8],
-            VLoadOp::Lfv => &[0, 8],
-            VLoadOp::Ltv => &[0, 2, 8, 14],
-            _ => &[0, 1, 7, 8, 15],
+        let registers: &[usize] = if op == VLoadOp::Ltv {
+            &[8, 13, 31]
+        } else {
+            &[8]
         };
-        let registers: &[usize] = if op == VLoadOp::Ltv { &[8, 29] } else { &[8] };
         for &vt in registers {
-            for &e in elements {
-                for &address in &addresses {
+            for e in 0..16 {
+                for address in addresses() {
                     let mut reference = memory_fixture();
                     let mut rdram = [0; 1];
                     let mut actual = actual_machine(&reference, &mut rdram);
@@ -1167,19 +1162,14 @@ fn all_23_vector_load_store_ops_match_reference_at_alignment_boundaries() {
         }
     }
     for op in stores {
-        let elements: &[usize] = match op {
-            VStoreOp::Sbv => &[0, 7, 15],
-            VStoreOp::Ssv => &[0, 7, 14],
-            VStoreOp::Slv => &[0, 6, 12],
-            VStoreOp::Sdv => &[0, 4, 8],
-            VStoreOp::Sfv => &[0, 8],
-            VStoreOp::Stv => &[0, 2, 8, 14],
-            _ => &[0, 1, 7, 8, 15],
+        let registers: &[usize] = if op == VStoreOp::Stv {
+            &[8, 13, 31]
+        } else {
+            &[8]
         };
-        let registers: &[usize] = if op == VStoreOp::Stv { &[8, 29] } else { &[8] };
         for &vt in registers {
-            for &e in elements {
-                for &address in &addresses {
+            for e in 0..16 {
+                for address in addresses() {
                     let mut reference = memory_fixture();
                     let mut rdram = [0; 1];
                     let mut actual = actual_machine(&reference, &mut rdram);

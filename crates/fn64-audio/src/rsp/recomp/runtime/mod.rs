@@ -1309,13 +1309,16 @@ impl<'a> RspMachine<'a> {
     }
 
     /// `mtc2 rt, vs[e]`: write the low 16 bits of `val` into the byte pair at
-    /// byte-element `e` of vector `vs` (n64brew MTC2).
+    /// byte-element `e` of vector `vs`. At element 15 the low byte is dropped;
+    /// unlike MFC2, the pair does not wrap (nemu64-test `op_mfc2_mtc2.rs`).
     pub fn mtc2(&mut self, vs: u8, e: u8, val: u32) {
         let mut bytes = vec_to_bytes(&self.ctx.rsp.regs.r[vs as usize]);
-        let hi = (val >> 8) as u8;
-        let lo = val as u8;
-        bytes[(e as usize) & 0xF] = hi;
-        bytes[(e as usize + 1) & 0xF] = lo;
+        for (byte, value) in bytes[(e as usize) & 0xF..]
+            .iter_mut()
+            .zip((val as u16).to_be_bytes())
+        {
+            *byte = value;
+        }
         self.ctx.rsp.regs.r[vs as usize] = bytes_to_vec(&bytes);
     }
 
@@ -1675,19 +1678,12 @@ impl<'a> RspMachine<'a> {
         if let Some((addr, len)) = halfword_transfer(TransferLen::of_load(op), e, base_val, off) {
             let reg = &mut self.ctx.rsp.regs.r[vt as usize];
             let first = (e as usize & 0xF) / 2;
-            if op == VLoadOp::Lqv {
-                if first == 0 && len == 16 {
-                    *reg = self.dmem.read_row(addr);
-                } else {
-                    // A quad load stops at the end of the register.
-                    let end = (first + len / 2).min(LANES);
-                    self.dmem.read_aligned_halves(addr, &mut reg[first..end]);
-                }
+            if first == 0 && len == 16 {
+                *reg = self.dmem.read_row(addr);
             } else {
-                for i in 0..len / 2 {
-                    let lane = std::slice::from_mut(&mut reg[(first + i) & 7]);
-                    self.dmem.read_aligned_halves(addr.wrapping_add(2 * i as u32), lane);
-                }
+                // A load stops at the end of the register.
+                let end = (first + len / 2).min(LANES);
+                self.dmem.read_aligned_halves(addr, &mut reg[first..end]);
             }
             return;
         }
@@ -1695,7 +1691,8 @@ impl<'a> RspMachine<'a> {
         let e = e as usize & 0xF;
         match op {
             // Elementwise byte-count loads: fill `n` bytes starting at element
-            // `e`, from DMEM starting at addr. Address = base + off*n.
+            // `e`, from DMEM starting at addr, stopping at the end of the
+            // register. Address = base + off*n.
             VLoadOp::Lbv => self.load_bytes(&mut bytes, e, 1, base_val, off, 1),
             VLoadOp::Lsv => self.load_bytes(&mut bytes, e, 2, base_val, off, 2),
             VLoadOp::Llv => self.load_bytes(&mut bytes, e, 4, base_val, off, 4),
@@ -1722,60 +1719,35 @@ impl<'a> RspMachine<'a> {
                     a = a.wrapping_add(1);
                 }
             }
-            VLoadOp::Lpv | VLoadOp::Luv => {
-                // Packed load: 8 bytes -> 8 lanes, each byte placed in the
-                // high (LPV) or << 7 (LUV) part of the lane.
-                let addr = base_val.wrapping_add((off as i32 * 8) as u32);
-                let mut lanes = [0i16; LANES];
-                for (i, lane) in lanes.iter_mut().enumerate() {
-                    let source = ((16 - e + i) & 0xF) as u32;
-                    let b = self.dmem.read_bu(addr.wrapping_add(source)) as i16;
-                    *lane = match op {
-                        VLoadOp::Lpv => b << 8,
-                        _ => b << 7, // LUV
-                    };
-                }
-                self.ctx.rsp.regs.r[vt as usize] = lanes;
-                return;
-            }
-            VLoadOp::Lhv => {
-                // Half load: 8 bytes at stride 2 -> lanes << 7.
-                let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let mut lanes = [0i16; LANES];
-                for (i, lane) in lanes.iter_mut().enumerate() {
-                    let source = ((16 - e + i * 2) & 0xF) as u32;
-                    let b = self.dmem.read_bu(addr.wrapping_add(source)) as i16;
-                    *lane = b << 7;
-                }
-                self.ctx.rsp.regs.r[vt as usize] = lanes;
+            VLoadOp::Lpv | VLoadOp::Luv | VLoadOp::Lhv => {
+                // One byte to a lane, in bits 15..8 (LPV) or 14..7. LHV takes
+                // every other byte.
+                let (scale, stride) = if op == VLoadOp::Lhv { (16, 2) } else { (8, 1) };
+                let shift = if op == VLoadOp::Lpv { 8 } else { 7 };
+                let window = ByteWindow::new(base_val, off, scale).before_element(e);
+                self.ctx.rsp.regs.r[vt as usize] = std::array::from_fn(|lane| {
+                    (u16::from(self.dmem.read_bu(window.at(lane * stride))) << shift) as i16
+                });
                 return;
             }
             VLoadOp::Lfv => {
-                // Fourth load: partial packed load (elements 0..4 filled).
-                let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let mut lanes = self.ctx.rsp.regs.r[vt as usize];
-                for i in 0..4usize {
-                    let lane = ((e >> 1) + i) & 7;
-                    let b = self.dmem.read_bu(addr.wrapping_add((i as u32) * 4)) as i16;
-                    lanes[lane] = b << 7;
-                }
-                self.ctx.rsp.regs.r[vt as usize] = lanes;
-                return;
+                // Every fourth byte fills a whole register image, of which
+                // the eight bytes from `e` are written.
+                let window = ByteWindow::new(base_val, off, 16).before_element(e);
+                let image = vec_to_bytes(&std::array::from_fn(|lane| {
+                    let position = (lane & 3) * 4 + (lane & 4) * 2;
+                    (u16::from(self.dmem.read_bu(window.at(position))) << 7) as i16
+                }));
+                let end = (e + 8).min(16);
+                bytes[e..end].copy_from_slice(&image[e..end]);
             }
             VLoadOp::Ltv => {
-                // SGI Guide pp. 54-55 / MAME `LTV`: load at most eight
-                // consecutive registers, rotating the destination element.
-                // The +8 alignment rule is observable when the effective
-                // address is in the upper half of a 16-byte row.
-                let effective = base_val.wrapping_add((off as i32 * 16) as u32);
-                let mut addr = effective.wrapping_add(8) & !0xF;
-                for reg in vt as usize..(vt as usize + LANES).min(32) {
-                    let element = ((8usize.wrapping_sub(e >> 1) + reg - vt as usize) << 1) & 0xF;
-                    let mut reg_bytes = vec_to_bytes(&self.ctx.rsp.regs.r[reg]);
-                    reg_bytes[element] = self.dmem.read_bu(addr);
-                    reg_bytes[(element + 1) & 0xF] = self.dmem.read_bu(addr.wrapping_add(1));
-                    self.ctx.rsp.regs.r[reg] = bytes_to_vec(&reg_bytes);
-                    addr = addr.wrapping_add(2);
+                // Lane `i` of the register `e / 2 + i` places into the group.
+                let window = ByteWindow::transposed(base_val, off, e);
+                for lane in 0..LANES {
+                    let reg = transpose_group(vt) + ((e / 2 + lane) & 7);
+                    let value = [0, 1].map(|byte| self.dmem.read_bu(window.at(lane * 2 + byte)));
+                    self.ctx.rsp.regs.r[reg][lane] = i16::from_be_bytes(value);
                 }
                 return;
             }
@@ -1785,7 +1757,8 @@ impl<'a> RspMachine<'a> {
 
     /// Helper for the elementwise byte-count loads (LBV/LSV/LLV/LDV): copy
     /// `n` bytes from DMEM `base+off*scale` into the register's byte image
-    /// starting at byte-element `e` (wrapping within the 16-byte register).
+    /// starting at byte-element `e`. Bytes past the end of the register are
+    /// not loaded, where a store wraps to its first byte.
     fn load_bytes(
         &self,
         bytes: &mut [u8; 16],
@@ -1796,8 +1769,8 @@ impl<'a> RspMachine<'a> {
         scale: i32,
     ) {
         let addr = base_val.wrapping_add((off as i32 * scale) as u32);
-        for i in 0..n {
-            bytes[(e + i) & 0xF] = self.dmem.read_bu(addr.wrapping_add(i as u32));
+        for (i, byte) in bytes[e..].iter_mut().take(n).enumerate() {
+            *byte = self.dmem.read_bu(addr.wrapping_add(i as u32));
         }
     }
 
@@ -1856,51 +1829,37 @@ impl<'a> RspMachine<'a> {
                 }
             }
             VStoreOp::Shv => {
-                let addr = base_val.wrapping_add((off as i32 * 16) as u32);
+                let window = ByteWindow::new(base_val, off, 16);
                 for i in 0..LANES {
                     let hi = bytes[(e + i * 2) & 0xF];
                     let lo = bytes[(e + i * 2 + 1) & 0xF];
-                    let b = (hi << 1) | (lo >> 7);
-                    self.dmem.write_bu(addr.wrapping_add((i as u32) * 2), b);
+                    self.dmem.write_bu(window.at(i * 2), (hi << 1) | (lo >> 7));
                 }
             }
             VStoreOp::Sfv => {
-                let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let row = addr & !0xF;
-                let mut row_offset = addr & 0xF;
-                for i in 0..4usize {
-                    let lane = ((e >> 1) + i) & 7;
-                    let b = (reg[lane] as u16 >> 7) as u8;
-                    self.dmem.write_bu(row + (row_offset & 0xF), b);
-                    row_offset += 4;
+                let window = ByteWindow::new(base_val, off, 16);
+                let values = sfv_lanes(e).map_or([0; 4], |lanes| {
+                    lanes.map(|lane| (reg[lane] as u16 >> 7) as u8)
+                });
+                for (i, value) in values.into_iter().enumerate() {
+                    self.dmem.write_bu(window.at(i * 4), value);
                 }
             }
             VStoreOp::Swv => {
-                // Wrapped store remains within the addressed aligned DMEM row.
-                let addr = base_val.wrapping_add((off as i32 * 16) as u32);
-                let row = addr & !0xF;
-                let row_offset = addr & 0xF;
-                for i in 0..16usize {
-                    self.dmem
-                        .write_bu(row + ((row_offset + i as u32) & 0xF), bytes[(e + i) & 0xF]);
+                let window = ByteWindow::new(base_val, off, 16);
+                for i in 0..16 {
+                    self.dmem.write_bu(window.at(i), bytes[(e + i) & 0xF]);
                 }
             }
             VStoreOp::Stv => {
-                // SGI Guide pp. 54-55 / MAME `STV`: walk consecutive vector
-                // registers while rotating both the source element and byte
-                // position within the addressed 16-byte row.
-                let effective = base_val.wrapping_add((off as i32 * 16) as u32);
-                let row = effective & !0xF;
-                let first_element = 8usize.wrapping_sub(e >> 1);
-                let mut row_offset = (effective & 0xF).wrapping_add((first_element * 2) as u32);
-                for (offset, reg_idx) in (vt as usize..(vt as usize + LANES).min(32)).enumerate() {
-                    let element = first_element + offset;
-                    let value = self.ctx.rsp.regs.r[reg_idx][element & 7] as u16;
-                    self.dmem
-                        .write_bu(row + (row_offset & 0xF), (value >> 8) as u8);
-                    self.dmem
-                        .write_bu(row + ((row_offset + 1) & 0xF), value as u8);
-                    row_offset += 2;
+                // Lane `i` of the register `e / 2 + i` places into the group.
+                let window = ByteWindow::new(base_val, off, 16);
+                for lane in 0..LANES {
+                    let reg = transpose_group(vt) + ((e / 2 + lane) & 7);
+                    let value = self.ctx.rsp.regs.r[reg][lane].to_be_bytes();
+                    for (byte, value) in value.into_iter().enumerate() {
+                        self.dmem.write_bu(window.at(lane * 2 + byte), value);
+                    }
                 }
             }
         }
@@ -2591,6 +2550,70 @@ fn checksum_rsp_memory(
         mem = (mem + line_len) & (DMEM_SIZE - 1);
     }
     checksum
+}
+
+/// The DMEM the packed loads, SHV and the fourth, wrap and transpose
+/// transfers address: 16 bytes from the 8-byte boundary at or below the
+/// effective address, within which every byte position wraps.
+#[derive(Clone, Copy)]
+struct ByteWindow {
+    base: u32,
+    offset: u32,
+}
+
+impl ByteWindow {
+    fn new(base_val: u32, off: i16, scale: i32) -> Self {
+        let addr = base_val.wrapping_add((i32::from(off) * scale) as u32);
+        Self {
+            base: addr & !7,
+            offset: addr & 7,
+        }
+    }
+
+    /// The window as a transpose load sees it. The low three address bits are
+    /// ignored, and element `e` moves the first byte forward.
+    fn transposed(base_val: u32, off: i16, e: usize) -> Self {
+        let addr = base_val.wrapping_add((i32::from(off) * 16) as u32);
+        Self {
+            base: addr & !7,
+            offset: (addr & 8) + e as u32,
+        }
+    }
+
+    /// The window of a load into byte element `e`, whose bytes move back by it.
+    fn before_element(self, e: usize) -> Self {
+        Self {
+            offset: self.offset + 16 - e as u32,
+            ..self
+        }
+    }
+
+    /// DMEM address of byte `position`.
+    fn at(self, position: usize) -> u32 {
+        self.base
+            .wrapping_add((self.offset + position as u32) & 0xF)
+    }
+}
+
+/// The four lanes SFV stores for element `e`. Every other element stores
+/// zeros.
+const fn sfv_lanes(e: usize) -> Option<[usize; 4]> {
+    match e {
+        0 | 15 => Some([0, 1, 2, 3]),
+        1 => Some([6, 7, 4, 5]),
+        4 => Some([1, 2, 3, 0]),
+        5 => Some([7, 4, 5, 6]),
+        8 => Some([4, 5, 6, 7]),
+        11 => Some([3, 0, 1, 2]),
+        12 => Some([5, 6, 7, 4]),
+        _ => None,
+    }
+}
+
+/// The first of the eight registers a transpose transfer to or from `vt`
+/// touches.
+const fn transpose_group(vt: u8) -> usize {
+    (vt & 0x18) as usize
 }
 
 /// How far a contiguous vector transfer reaches from its first DMEM byte.

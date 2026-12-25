@@ -376,14 +376,14 @@ fn mtc2_mfc2_roundtrip_lane() {
 }
 
 #[test]
-fn mtc2_and_mfc2_wrap_byte_element_15() {
+fn mfc2_wraps_from_byte_element_15_and_mtc2_does_not() {
     let mut rdram = vec![0u8; 16];
     let mut m = RspMachine::new(&mut rdram);
+    m.mtc2(7, 0, 0x5678);
     m.mtc2(7, 15, 0x1234);
-    assert_eq!(m.mfc2(7, 15) as u16, 0x1234);
     let bytes = vec_to_bytes(&m.ctx.rsp.regs.r[7]);
-    assert_eq!(bytes[15], 0x12);
-    assert_eq!(bytes[0], 0x34);
+    assert_eq!((bytes[15], bytes[0]), (0x12, 0x56));
+    assert_eq!(m.mfc2(7, 15) as u16, 0x1256);
 }
 
 #[test]

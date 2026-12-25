@@ -1709,3 +1709,21 @@ that path.
 - **Capture.** Read both registers in a loop during a long transfer, after a
   reset halfway through one, and after a transfer in each direction. Then read 61
   bytes into an address ending in 0x7c2.
+
+## 47. LFV into element 1
+
+- **Decision** (`RspMachine::vload` in `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`).
+  LFV fills a whole register image from every fourth byte of its 16-byte window
+  and writes eight bytes of it, from byte element `e`. The window position moves
+  back by `e` for every lane.
+- **Sources.** They agree on everything but one byte. MIT nemu64-test 3.0.0
+  ([op_vector_loads.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp/op_vector_loads.rs),
+  `LFV`) moves the position of lane 0 forward by `e` and that of the other lanes
+  back. ISC `ares` (`n64/rsp/interpreter-vpu.cpp`, `RSP::LFV`, read 2026-12-25)
+  moves all of them back. Lane 0 is written only for `e` 0 and 1, so the two
+  differ in the low byte of lane 0 for `e` = 1: bit 0 of the byte loaded. The
+  data in the suite's tests gives the same bit both ways.
+- **Alternatives.** Move lane 0 forward, as the suite's formula does.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** LFV with element 1 from a window whose bytes 1 and 15 differ in
+  bit 0.
