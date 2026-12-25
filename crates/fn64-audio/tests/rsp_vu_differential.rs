@@ -264,7 +264,7 @@ impl ReferenceVu {
                 for (lane, &value) in vt.iter().enumerate() {
                     self.write_lo(lane, value as u16);
                 }
-                self.regs[inv.vd][inv.de & 7] = self.regs[inv.vt][inv.e & 7];
+                self.regs[inv.vd][inv.de & 7] = vt[inv.de & 7];
             }
             VuOp::Vrndn | VuOp::Vrndp => {
                 for (lane, &value) in vt.iter().enumerate() {

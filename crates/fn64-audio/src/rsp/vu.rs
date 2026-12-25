@@ -435,9 +435,9 @@ fn element_select_into(vt: &Vec8, e: usize, selected: &mut Vec8) {
     };
 }
 
-/// The single source lane a scalar op (VRCP/VRSQ/VMOV) reads from `vt` for a
-/// given element field `e`. Scalar VMOV/VRCP/VRSQ instructions interpret the
-/// field as a direct element number, independent of the destination element
+/// The single source lane a scalar op (VRCP/VRSQ) reads from `vt` for a
+/// given element field `e`. VRCP and VRSQ interpret the field as a direct
+/// element number, independent of the destination element
 /// (`de`), so the source is simply `e & 7` rather than the arithmetic-op
 /// element-selection shuffle.
 #[inline]

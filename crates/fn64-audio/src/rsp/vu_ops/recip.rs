@@ -25,16 +25,20 @@ use crate::rsp::vu::{clamp_signed, element_select, scalar_source_lane, VuState};
 // §6.10 VMOV — move one element/lane
 // ---------------------------------------------------------------------------
 
-/// `VMOV` (§6.10): write scalar element `vt[e & 7]` into the
-/// single destination lane `de`, and broadcast the whole element-selected `vt`
-/// into `acc_lo` (the hardware side effect). Flags: none.
+/// `VMOV` (§6.10): write lane `de` of the element-selected `vt` into lane `de`
+/// of `vd`, and the whole element-selected `vt` into `acc_lo` (the hardware
+/// side effect). Flags: none.
+///
+/// The Programmer's Guide calls `e` a direct lane number, which holds only from
+/// 8 up. Below that the source lane follows `de` (n64brew "Single-lane
+/// instructions", nemu64-test `op_vmov_vrcp.rs`). VRCP and VRSQ do read `e & 7`.
 pub fn vmov(state: &mut VuState, vd: usize, de: usize, vt: usize, e: usize) {
     let de = de & 7;
     // Hardware loads the whole broadcasted vt_e into acc_lo across all lanes.
     let vt_e = element_select(&state.regs.r[vt], e);
     state.acc.write_lo_lanes(&vt_e);
     // Only the de lane of vd is written.
-    state.regs.r[vd][de] = state.regs.r[vt][e & 7];
+    state.regs.r[vd][de] = vt_e[de];
 }
 
 // ---------------------------------------------------------------------------
@@ -285,14 +289,20 @@ mod tests {
     }
 
     #[test]
-    fn vmov_scalar_element_is_independent_of_destination_element() {
-        let mut st = VuState::new();
-        st.regs.r[2] = [0, 1, 2, 3, 4, 5, 6, 7];
-        // Programmer's Guide p. 272: vd[de] <- vt[e].  The destination
-        // element must not feed back into source selection.
-        vmov(&mut st, 5, 6, 2, 3);
-        assert_eq!(st.regs.r[5][6], 3);
-        assert_ne!(st.regs.r[5][6], 6, "de must not select the source lane");
+    fn vmov_takes_the_destination_lane_of_the_broadcast_source() {
+        for (e, de, source) in [
+            (0, 6, 6),
+            (1, 6, 6),
+            (2, 7, 6),
+            (3, 6, 7),
+            (5, 6, 5),
+            (15, 2, 7),
+        ] {
+            let mut st = VuState::new();
+            st.regs.r[2] = [0, 1, 2, 3, 4, 5, 6, 7];
+            vmov(&mut st, 5, de, 2, e);
+            assert_eq!(st.regs.r[5][de], source, "e={e} de={de}");
+        }
     }
 
     // -- VRNDN / VRNDP --------------------------------------------------------
