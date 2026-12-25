@@ -80,6 +80,9 @@ pub struct RspContext {
     pub dma_current_dram_address: u32,
     /// What `SP_MEM_ADDR` reads return: the end of the last transfer.
     pub dma_current_mem_address: u32,
+    /// What `SP_RD_LEN` and `SP_WR_LEN` reads return: the length word the last
+    /// transfer left.
+    pub dma_current_length: u32,
     /// The pending indirect-jump target (`jr`/`jalr` store into it before
     /// `goto do_indirect_jump`, lines 492, 497), saved across an overlay swap.
     pub jump_target: u32,
@@ -106,6 +109,7 @@ impl Default for RspContext {
             dma_mem_address: 0,
             dma_current_dram_address: 0,
             dma_current_mem_address: 0,
+            dma_current_length: 0,
             jump_target: 0,
             resume_address: 0,
             resume_delay: false,

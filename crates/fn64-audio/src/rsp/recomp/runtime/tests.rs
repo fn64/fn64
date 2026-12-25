@@ -42,6 +42,7 @@ fn populate_distinct_architectural_state(machine: &mut RspMachine<'_>) {
     machine.ctx.dma_mem_address = 0x1112_1314;
     machine.ctx.dma_current_dram_address = 0x0506_0708;
     machine.ctx.dma_current_mem_address = 0x1516_1718;
+    machine.ctx.dma_current_length = 0x2526_2728;
     machine.ctx.jump_target = 0x2122_2324;
     machine.ctx.resume_address = 0x3132_3334;
     machine.ctx.resume_delay = true;
@@ -88,6 +89,7 @@ fn architectural_snapshot_round_trips_every_future_visible_field() {
     assert_eq!(state.dma_mem_address(), 0x1112_1314);
     assert_eq!(state.dma_current_dram_address(), 0x0506_0708);
     assert_eq!(state.dma_current_mem_address(), 0x1516_1718);
+    assert_eq!(state.dma_current_length(), 0x2526_2728);
     assert_eq!(state.jump_target(), 0x2122_2324);
     assert_eq!(state.resume_address(), 0x3132_3334);
     assert!(state.resume_delay());
@@ -140,8 +142,11 @@ fn device_overlay_replaces_only_fabric_owned_registers() {
         sp_semaphore: false,
         sp_dma_mem_addr: fn64_runtime::RspMemAddr::from_register(0x1234),
         sp_dma_dram_addr: fn64_runtime::RdramAddr::from_offset(0x456788),
-        sp_dma_read_length: 0x1112_1314,
-        sp_dma_write_length: 0x2122_2324,
+        sp_dma_readback: fn64_runtime::SpDmaReadback {
+            mem_addr: fn64_runtime::RspMemAddr::from_register(0x0238),
+            dram_addr: fn64_runtime::RdramAddr::from_offset(0x56_7890),
+            length: 0x1110_0ff8,
+        },
         dpc_start: 0x100,
         dpc_end: 0x180,
         dpc_current: 0x140,
@@ -164,8 +169,9 @@ fn device_overlay_replaces_only_fabric_owned_registers() {
     assert_eq!(state.sp_semaphore(), fabric.sp_semaphore);
     assert_eq!(state.dma_mem_address(), 0x1234);
     assert_eq!(state.dma_dram_address(), 0x456788);
-    assert_eq!(state.dma_read_length(), fabric.sp_dma_read_length);
-    assert_eq!(state.dma_write_length(), fabric.sp_dma_write_length);
+    assert_eq!(state.dma_current_mem_address(), 0x0238);
+    assert_eq!(state.dma_current_dram_address(), 0x56_7890);
+    assert_eq!(state.dma_current_length(), 0x1110_0ff8);
     assert_eq!(state.dp_start(), fabric.dpc_start);
     assert_eq!(state.dp_end(), fabric.dpc_end);
     assert_eq!(state.dp_current(), fabric.dpc_current);
@@ -299,6 +305,7 @@ fn architectural_equality_distinguishes_each_owned_field() {
     assert_distinct!(|state: &mut RspArchitecturalState| state.dma_mem_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.dma_current_dram_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.dma_current_mem_address ^= 1);
+    assert_distinct!(|state: &mut RspArchitecturalState| state.dma_current_length ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.jump_target ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.resume_address ^= 1);
     assert_distinct!(|state: &mut RspArchitecturalState| state.resume_delay = false);
@@ -1429,7 +1436,31 @@ fn capture_without_current_dma_addresses_reads_back_the_latched_ones() {
 }
 
 #[test]
-fn device_overlay_keeps_current_addresses_unless_the_latch_was_rewritten() {
+fn dma_length_registers_both_read_what_the_transfer_left() {
+    let mut rdram = vec![0u8; 0x1000];
+    let mut m = RspMachine::new(&mut rdram);
+    let mut imem = [0u8; DMEM_SIZE];
+    let lengths = |m: &mut RspMachine<'_>| (m.read_cp0(2), m.read_cp0(3));
+    assert_eq!(lengths(&mut m), (0, 0));
+    m.write_cp0(1, 0x200);
+    m.write_cp0(2, 0x00f0_1003);
+    assert_eq!(lengths(&mut m), (0x0080_0ff8, 0x0080_0ff8));
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x010, 0x218));
+    m.write_cp0(3, 0x0010_0007);
+    assert_eq!(lengths(&mut m), (0x0000_0ff8, 0x0000_0ff8));
+
+    m.write_cp0(0, 0x1ff8);
+    assert_eq!(m.write_cp0(2, 0x0180_000f), Some(RspExitReason::SwapOverlay));
+    m.complete_imem_dma(&mut imem);
+    assert_eq!(lengths(&mut m), (0x0180_0ff8, 0x0180_0ff8));
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x1008, 0x210));
+    assert_eq!(m.write_cp0(3, 0x0280_000f), Some(RspExitReason::ImemDmaWrite));
+    m.complete_imem_dma_write(&imem);
+    assert_eq!(lengths(&mut m), (0x0280_0ff8, 0x0280_0ff8));
+}
+
+#[test]
+fn device_overlay_installs_the_latches_and_what_reads_return() {
     let mut rdram = vec![0u8; 0x1000];
     let mut m = RspMachine::new(&mut rdram);
     m.restore_state(state_with_retired_and_pending_dma());
@@ -1439,8 +1470,11 @@ fn device_overlay_keeps_current_addresses_unless_the_latch_was_rewritten() {
         sp_semaphore: false,
         sp_dma_mem_addr: fn64_runtime::RspMemAddr::from_register(0x080),
         sp_dma_dram_addr: fn64_runtime::RdramAddr::from_offset(0x300),
-        sp_dma_read_length: 7,
-        sp_dma_write_length: 0,
+        sp_dma_readback: fn64_runtime::SpDmaReadback {
+            mem_addr: fn64_runtime::RspMemAddr::from_register(0x088),
+            dram_addr: fn64_runtime::RdramAddr::from_offset(0x208),
+            length: 0xff8,
+        },
         dpc_start: 0,
         dpc_end: 0,
         dpc_current: 0,
@@ -1455,7 +1489,9 @@ fn device_overlay_keeps_current_addresses_unless_the_latch_was_rewritten() {
 
     fabric.sp_dma_dram_addr = fn64_runtime::RdramAddr::from_offset(0x400);
     m.overlay_device_execution_state(fabric);
-    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x400));
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x208));
+    m.write_cp0(3, 7);
+    assert_eq!((m.read_cp0(0), m.read_cp0(1)), (0x088, 0x408));
 }
 
 /// `(base, offset)` pairs whose effective addresses are -16, -8, -8 and -1.

@@ -178,8 +178,11 @@ pub(crate) fn rsp_execution_state_from_architectural(
         sp_semaphore: state.sp_semaphore(),
         sp_dma_mem_addr: fn64_runtime::RspMemAddr::from_register(state.dma_mem_address()),
         sp_dma_dram_addr: RdramAddr::from_offset(state.dma_dram_address() & 0x00ff_ffff),
-        sp_dma_read_length: state.dma_read_length(),
-        sp_dma_write_length: state.dma_write_length(),
+        sp_dma_readback: fn64_runtime::SpDmaReadback {
+            mem_addr: fn64_runtime::RspMemAddr::from_register(state.dma_current_mem_address()),
+            dram_addr: RdramAddr::from_offset(state.dma_current_dram_address() & 0x00ff_ffff),
+            length: state.dma_current_length(),
+        },
         dpc_start: state.dp_start(),
         dpc_end: state.dp_end(),
         dpc_current: state.dp_current(),

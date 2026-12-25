@@ -1019,9 +1019,9 @@ macro_rules! encode_rsp_architectural_state {
     }};
 }
 
-/// Tags 1 and 2 predate the split between pending and current SP DMA addresses,
-/// so they mean "readback equals the pending latch". A split state uses its own
-/// tag and appends the readback values, which leaves the older layouts intact.
+/// Tags 1 and 2 mean that both SP DMA addresses read back as their pending
+/// latch and the length as 0. Any other state uses its own tag and appends the
+/// readback values, which leaves the older layout intact.
 fn encode_rsp_registers(
     out: &mut Vec<u8>,
     equal_tag: u8,
@@ -1031,13 +1031,14 @@ fn encode_rsp_registers(
     let current = [
         state.dma_current_dram_address(),
         state.dma_current_mem_address(),
+        state.dma_current_length(),
     ];
-    let split = current != [state.dma_dram_address(), state.dma_mem_address()];
+    let split = current != [state.dma_dram_address(), state.dma_mem_address(), 0];
     out.push(if split { split_tag } else { equal_tag });
     encode_rsp_architectural_state!(&mut *out, state);
     if split {
-        for address in current {
-            push_u32(out, address);
+        for value in current {
+            push_u32(out, value);
         }
     }
 }
@@ -1505,6 +1506,7 @@ fn try_encode_device_component(
         DeviceComponentWire::CurrentV23 => b"fn64.device-evidence.v23\0",
         DeviceComponentWire::OperationalV1V19 => b"fn64.device-evidence.v19\0",
     });
+    let sp_latches = (snapshot.guest.sp_mem_addr, snapshot.guest.sp_dram_addr);
     encode_guest_device_snapshot(&mut out, snapshot.guest);
     push_bytes(&mut out, &snapshot.pi_timing_policy);
     if matches!(wire, DeviceComponentWire::CurrentV23) {
@@ -1610,10 +1612,19 @@ fn try_encode_device_component(
 
     out.extend_from_slice(&snapshot.rsp_dmem);
     out.extend_from_slice(&snapshot.rsp_imem);
-    for value in [snapshot.sp_rd_len, snapshot.sp_wr_len, snapshot.sp_pc] {
+    // `SP_RD_LEN` and `SP_WR_LEN` read the same value. Bit 1 of the semaphore
+    // byte says that the addresses do not read back as their pending latches,
+    // and then both follow.
+    let readback = snapshot.sp_dma_readback;
+    for value in [readback.length, readback.length, snapshot.sp_pc] {
         push_u32(&mut out, value);
     }
-    out.push(snapshot.sp_semaphore as u8);
+    let split = (readback.mem_addr, readback.dram_addr) != sp_latches;
+    out.push(snapshot.sp_semaphore as u8 | (split as u8) << 1);
+    if split {
+        push_u32(&mut out, readback.mem_addr.get().into());
+        push_u32(&mut out, readback.dram_addr.offset());
+    }
     match snapshot.active_sp_dma {
         Some(pending) => {
             out.push(1);

@@ -80,8 +80,7 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) rsp_memory: RspMemory,
     pub(crate) sp_mem_addr: RspMemAddr,
     pub(crate) sp_dram_addr: RdramAddr,
-    pub(crate) sp_rd_len: u32,
-    pub(crate) sp_wr_len: u32,
+    pub(crate) sp_dma_readback: SpDmaReadback,
     pub(crate) sp_status: u32,
     pub(crate) sp_pc: u32,
     pub(crate) sp_semaphore: bool,
@@ -154,8 +153,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             rsp_memory: RspMemory::new(),
             sp_mem_addr: RspMemAddr::default(),
             sp_dram_addr: RdramAddr::from_offset(0),
-            sp_rd_len: 0,
-            sp_wr_len: 0,
+            sp_dma_readback: SpDmaReadback::RESET,
             sp_status: SP_STATUS_HALT,
             sp_pc: 0,
             sp_semaphore: false,
@@ -486,8 +484,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             joybus_frame_configured: self.pif_latch.joybus_frame_configured,
             rsp_dmem: *self.rsp_memory.bank(RspMemoryBank::Dmem),
             rsp_imem: *self.rsp_memory.bank(RspMemoryBank::Imem),
-            sp_rd_len: self.sp_rd_len,
-            sp_wr_len: self.sp_wr_len,
+            sp_dma_readback: self.sp_dma_readback,
             sp_pc: self.sp_pc,
             sp_semaphore: self.sp_semaphore,
             active_sp_dma: self.active_sp_dma.map(|pending| PendingSpDmaSnapshot {
@@ -2245,6 +2242,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         self.active_sp_dma = Some(PendingSpDma { token, request });
+        self.sp_dma_readback = request.readback_at_start();
         self.events
             .insert((deadline, token), DeviceEvent::SpDma { token });
         self.record(DeviceTraceKind::SpDmaStarted(request));

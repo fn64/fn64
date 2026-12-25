@@ -438,6 +438,7 @@ pub struct RspArchitecturalState {
     dma_mem_address: u32,
     dma_current_dram_address: u32,
     dma_current_mem_address: u32,
+    dma_current_length: u32,
     jump_target: u32,
     resume_address: u32,
     resume_delay: bool,
@@ -484,6 +485,11 @@ impl RspArchitecturalState {
     /// The `SP_MEM_ADDR` readback value.
     pub const fn dma_current_mem_address(&self) -> u32 {
         self.dma_current_mem_address
+    }
+
+    /// The `SP_RD_LEN` and `SP_WR_LEN` readback value.
+    pub const fn dma_current_length(&self) -> u32 {
+        self.dma_current_length
     }
 
     pub const fn jump_target(&self) -> u32 {
@@ -579,6 +585,7 @@ fn64_runtime::state_owner! {
             dma_mem_address: u32,
             dma_current_dram_address: u32,
             dma_current_mem_address: u32,
+            dma_current_length: u32,
             jump_target: u32,
             resume_address: u32,
             resume_delay: bool,
@@ -643,6 +650,9 @@ pub(crate) struct RspMachineCaptureV1 {
     pub(crate) dma_current_dram_address: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dma_current_mem_address: Option<u32>,
+    /// Present only when it is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dma_current_length: Option<u32>,
     pub(crate) jump_target: u32,
     pub(crate) resume_address: u32,
     pub(crate) resume_delay: bool,
@@ -696,6 +706,7 @@ impl RspMachineState {
                 .then_some(state.dma_current_dram_address),
             dma_current_mem_address: (state.dma_current_mem_address != state.dma_mem_address)
                 .then_some(state.dma_current_mem_address),
+            dma_current_length: (state.dma_current_length != 0).then_some(state.dma_current_length),
             jump_target: state.jump_target,
             resume_address: state.resume_address,
             resume_delay: state.resume_delay,
@@ -776,6 +787,7 @@ impl RspMachineState {
                 dma_current_mem_address: wire
                     .dma_current_mem_address
                     .unwrap_or(wire.dma_mem_address),
+                dma_current_length: wire.dma_current_length.unwrap_or(0),
                 jump_target: wire.jump_target,
                 resume_address: wire.resume_address,
                 resume_delay: wire.resume_delay,
@@ -1025,6 +1037,7 @@ impl<'a> RspMachine<'a> {
             dma_mem_address: self.ctx.dma_mem_address,
             dma_current_dram_address: self.ctx.dma_current_dram_address,
             dma_current_mem_address: self.ctx.dma_current_mem_address,
+            dma_current_length: self.ctx.dma_current_length,
             jump_target: self.ctx.jump_target,
             resume_address: self.ctx.resume_address,
             resume_delay: self.ctx.resume_delay,
@@ -1068,6 +1081,7 @@ impl<'a> RspMachine<'a> {
         self.ctx.dma_mem_address = state.dma_mem_address;
         self.ctx.dma_current_dram_address = state.dma_current_dram_address;
         self.ctx.dma_current_mem_address = state.dma_current_mem_address;
+        self.ctx.dma_current_length = state.dma_current_length;
         self.ctx.jump_target = state.jump_target;
         self.ctx.resume_address = state.resume_address;
         self.ctx.resume_delay = state.resume_delay;
@@ -1178,20 +1192,11 @@ impl<'a> RspMachine<'a> {
             self.dp_submissions.is_empty(),
             "cannot overlay device-owned RSP registers with queued interpreter DPC submissions"
         );
-        // The fabric holds one latch per address: the pending value. Current
-        // addresses survive unless the CPU replaced the matching latch.
-        let mem = u32::from(state.sp_dma_mem_addr.get());
-        if self.ctx.dma_mem_address != mem {
-            self.set_dma_mem(mem);
-        }
-        let dram = state.sp_dma_dram_addr.offset();
-        if self.ctx.dma_dram_address != dram {
-            self.set_dma_dram(dram);
-        }
+        self.ctx.dma_mem_address = state.sp_dma_mem_addr.get().into();
+        self.ctx.dma_dram_address = state.sp_dma_dram_addr.offset();
+        self.publish_dma_readback(state.sp_dma_readback);
         self.sp_status = state.sp_status;
         self.sp_semaphore = state.sp_semaphore;
-        self.dma_read_length = state.sp_dma_read_length;
-        self.dma_write_length = state.sp_dma_write_length;
         self.dp_start = state.dpc_start;
         self.dp_end = state.dpc_end;
         self.dp_current = state.dpc_current;
@@ -1350,8 +1355,7 @@ impl<'a> RspMachine<'a> {
         match reg {
             0 => self.ctx.dma_current_mem_address,
             1 => self.ctx.dma_current_dram_address,
-            2 => self.dma_read_length,
-            3 => self.dma_write_length,
+            2 | 3 => self.ctx.dma_current_length,
             4 => self.sp_status,
             5 | 6 => 0, // synchronous DMA: FULL and BUSY are clear at boundaries
             7 => {
@@ -1936,15 +1940,28 @@ impl<'a> RspMachine<'a> {
         self.ctx.dma_current_mem_address = addr;
     }
 
-    /// Publish the addresses a finished transfer leaves readable. `dram` is
-    /// where a further row would start, one `skip` past the last byte moved.
+    /// Publish the registers a finished transfer leaves readable.
     ///
     /// The pending latches keep the last written values, so a length write
     /// that rewrites neither address repeats from there (n64brew RSP
     /// interface, "Double buffering"; ISC ares `n64/rsp/dma.cpp`).
-    fn retire_dma(&mut self, dram: usize, skip: usize, mem: usize) {
-        self.ctx.dma_current_dram_address = dram.wrapping_sub(skip) as u32 & 0x00FF_FFF8;
-        self.ctx.dma_current_mem_address = self.ctx.dma_mem_address & 0x1000 | mem as u32;
+    fn retire_dma(&mut self, direction: fn64_runtime::SpDmaDirection, encoded_len: u32) {
+        let request = fn64_runtime::SpDmaRequest {
+            direction,
+            mem_addr: fn64_runtime::RspMemAddr::from_register(self.ctx.dma_mem_address)
+                .dma_aligned(),
+            dram_addr: fn64_runtime::RdramAddr::from_offset(
+                self.ctx.dma_dram_address & 0x00FF_FFF8,
+            ),
+            encoded_len,
+        };
+        self.publish_dma_readback(request.readback_at_end());
+    }
+
+    fn publish_dma_readback(&mut self, readback: fn64_runtime::SpDmaReadback) {
+        self.ctx.dma_current_mem_address = readback.mem_addr.get().into();
+        self.ctx.dma_current_dram_address = readback.dram_addr.offset();
+        self.ctx.dma_current_length = readback.length;
     }
 
     /// `DO_DMA_READ` (`SP_RD_LEN` write): copy `len+1` bytes from rdram at
@@ -2025,7 +2042,7 @@ impl<'a> RspMachine<'a> {
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
         }
-        self.retire_dma(dram, skip, mem);
+        self.retire_dma(fn64_runtime::SpDmaDirection::RdramToRsp, len);
         None
     }
 
@@ -2099,7 +2116,7 @@ impl<'a> RspMachine<'a> {
         for logical in 0..DMEM_SIZE {
             imem[logical] = backing[logical ^ 3];
         }
-        self.retire_dma(dram, skip, mem);
+        self.retire_dma(fn64_runtime::SpDmaDirection::RdramToRsp, self.dma_read_length);
     }
 
     /// `DO_DMA_WRITE` (`SP_WR_LEN` write): copy `len+1` bytes from DMEM at
@@ -2240,7 +2257,7 @@ impl<'a> RspMachine<'a> {
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
         }
-        self.retire_dma(dram, skip, mem);
+        self.retire_dma(fn64_runtime::SpDmaDirection::RspToRdram, len);
     }
 
     fn note_unpopulated(&mut self, direction: RspDmaDirection, span: Option<UnpopulatedSpan>) {

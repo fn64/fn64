@@ -198,8 +198,8 @@ fn with_peer<R>(
     check(&|| crate::simulation_state_digest().unwrap())
 }
 
-/// The value is the one the code before #1087 gives. It may change only with
-/// the digest's domain, because recordings hold such digests.
+/// The value may change only with the digest's domain, because recordings hold
+/// such digests. This is the one of version 2 (#1150).
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -211,7 +211,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "76ca5b999ed6074b2bfd9f9d0b8214b9990bd463bd7232794db77d3435304ad9"
+            "c51b953a9f16bad5166c050dfcf7cab00f445fa8a13f75172fec1be332ba9d6a"
         );
     });
 }

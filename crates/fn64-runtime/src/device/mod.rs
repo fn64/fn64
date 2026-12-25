@@ -459,8 +459,7 @@ pub struct RspExecutionState {
     pub sp_semaphore: bool,
     pub sp_dma_mem_addr: RspMemAddr,
     pub sp_dma_dram_addr: RdramAddr,
-    pub sp_dma_read_length: u32,
-    pub sp_dma_write_length: u32,
+    pub sp_dma_readback: SpDmaReadback,
     pub dpc_start: u32,
     pub dpc_end: u32,
     pub dpc_current: u32,
@@ -559,12 +558,54 @@ impl SpDmaRequest {
     }
 
     pub const fn skip(self) -> usize {
-        ((self.encoded_len >> 20) & 0x0fff) as usize
+        ((self.encoded_len >> 20) & 0x0ff8) as usize
     }
 
     pub const fn total_bytes(self) -> usize {
         self.line_len() * self.line_count()
     }
+
+    /// The registers of this transfer before it moves its first word.
+    pub const fn readback_at_start(self) -> SpDmaReadback {
+        SpDmaReadback {
+            mem_addr: self.mem_addr.dma_aligned(),
+            dram_addr: RdramAddr::from_offset(self.dram_addr.offset() & 0x00ff_fff8),
+            length: self.encoded_len & 0xff8f_fff8,
+        }
+    }
+
+    /// The registers this transfer leaves: each address is one past the last
+    /// byte moved, COUNT is 0 and the row length has counted down to -8.
+    pub const fn readback_at_end(self) -> SpDmaReadback {
+        let last_row = (self.line_count() - 1) * (self.line_len() + self.skip());
+        let dram = self.dram_addr.offset() as usize + last_row + self.line_len();
+        let mem = self.mem_addr.offset() + self.total_bytes();
+        SpDmaReadback {
+            mem_addr: RspMemAddr::from_parts(self.mem_addr.bank(), (mem & 0x0ff8) as u16),
+            dram_addr: RdramAddr::from_offset(dram as u32 & 0x00ff_fff8),
+            length: self.encoded_len & 0xff80_0000 | 0x0ff8,
+        }
+    }
+}
+
+/// What the SP DMA registers read as: the running transfer, or the end of the
+/// last one. A write is latched for the next transfer and cannot be read back
+/// before that transfer begins, and `SP_RD_LEN` and `SP_WR_LEN` read the same
+/// value (n64brew RSP Interface, "Double buffering" and "SP_DMA_RDLEN"; ISC
+/// ares `n64/rsp/{io,dma}.cpp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpDmaReadback {
+    pub mem_addr: RspMemAddr,
+    pub dram_addr: RdramAddr,
+    pub length: u32,
+}
+
+impl SpDmaReadback {
+    pub const RESET: Self = Self {
+        mem_addr: RspMemAddr::from_parts(RspMemoryBank::Dmem, 0),
+        dram_addr: RdramAddr::from_offset(0),
+        length: 0,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1484,8 +1525,7 @@ pub struct DeviceEvidenceSnapshot {
     pub joybus_frame_configured: bool,
     pub rsp_dmem: [u8; RSP_MEMORY_BANK_SIZE],
     pub rsp_imem: [u8; RSP_MEMORY_BANK_SIZE],
-    pub sp_rd_len: u32,
-    pub sp_wr_len: u32,
+    pub sp_dma_readback: SpDmaReadback,
     pub sp_pc: u32,
     pub sp_semaphore: bool,
     pub active_sp_dma: Option<PendingSpDmaSnapshot>,

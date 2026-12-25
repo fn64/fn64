@@ -300,6 +300,15 @@ fn device_evidence_wire_binds_every_future_state_family() {
     changed!("SP registers", |value: &mut DeviceEvidenceSnapshot| {
         value.sp_pc = 4
     });
+    changed!("SP DMA length readback", |value: &mut DeviceEvidenceSnapshot| {
+        value.sp_dma_readback.length = 0xff8
+    });
+    changed!("SP DMA RSP address readback", |value: &mut DeviceEvidenceSnapshot| {
+        value.sp_dma_readback.mem_addr = RspMemAddr::from_register(8)
+    });
+    changed!("SP DMA RDRAM address readback", |value: &mut DeviceEvidenceSnapshot| {
+        value.sp_dma_readback.dram_addr = RdramAddr::from_offset(8)
+    });
     changed!("SP semaphore", |value: &mut DeviceEvidenceSnapshot| {
         value.sp_semaphore = true
     });
@@ -1258,14 +1267,19 @@ fn device_state_v16_wire_binds_complete_rsp_interpreter_state() {
         state.sp_semaphore = true;
         machine.overlay_device_execution_state(state);
     });
-    changed!("SP read length", |machine| {
+    changed!("SP DMA length readback", |machine| {
         let mut state = rsp_execution_state();
-        state.sp_dma_read_length = 7;
+        state.sp_dma_readback.length = 0xff8;
         machine.overlay_device_execution_state(state);
     });
-    changed!("SP write length", |machine| {
+    changed!("SP DMA RSP address readback", |machine| {
         let mut state = rsp_execution_state();
-        state.sp_dma_write_length = 7;
+        state.sp_dma_readback.mem_addr = RspMemAddr::from_register(8);
+        machine.overlay_device_execution_state(state);
+    });
+    changed!("SP DMA RDRAM address readback", |machine| {
+        let mut state = rsp_execution_state();
+        state.sp_dma_readback.dram_addr = RdramAddr::from_offset(8);
         machine.overlay_device_execution_state(state);
     });
     changed!("DPC START", |machine| {
@@ -1368,16 +1382,29 @@ fn rsp_interpreter_wire_binds_completed_dma_addresses() {
         assert_ne!(base, encoded(wrap(after_dma_at(0x108, 0x200))));
         assert_ne!(base, encoded(wrap(after_dma_at(0x100, 0x208))));
 
-        // Equal addresses keep the v13 layout byte for byte. A split state
-        // appends its two readback words under its own tag.
-        let equal = encoded(wrap(after_dma_at(0x38, 0x3f8)));
+        // Addresses that read back as their latches, with a length of 0, keep
+        // the v13 layout byte for byte. A split state appends its three
+        // readback words under its own tag.
+        let reading = |dram, mem, length| {
+            encoded(wrap(rsp_architectural_state(|machine| {
+                assert_eq!(machine.write_cp0(2, 7), None);
+                (machine.ctx.dma_dram_address, machine.ctx.dma_mem_address) = (0x400, 0x40);
+                machine.ctx.dma_current_dram_address = dram;
+                machine.ctx.dma_current_mem_address = mem;
+                machine.ctx.dma_current_length = length;
+            })))
+        };
+        let equal = reading(0x400, 0x40, 0);
         assert_eq!((equal[0], base[0]), (equal_tag, split_tag));
-        assert_eq!(base.len(), equal.len() + 8);
+        assert_eq!(base.len(), equal.len() + 12);
         assert_eq!(base[1..equal.len()], equal[1..]);
-        assert_eq!(base[equal.len()..], [0, 0, 2, 8, 0, 0, 1, 8]);
-        let mem_only = encoded(wrap(after_dma_at(0x100, 0x3f8)));
-        let dram_only = encoded(wrap(after_dma_at(0x38, 0x200)));
-        assert_eq!((mem_only[0], dram_only[0]), (split_tag, split_tag));
+        assert_eq!(
+            base[equal.len()..],
+            [0, 0, 2, 8, 0, 0, 1, 8, 0, 0, 0x0f, 0xf8]
+        );
+        for split in [(0x408, 0x40, 0), (0x400, 0x48, 0), (0x400, 0x40, 0xff8)] {
+            assert_eq!(reading(split.0, split.1, split.2)[0], split_tag);
+        }
     }
 }
 

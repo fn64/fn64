@@ -4372,13 +4372,18 @@ batch counting loops.
   double-buffered SP DMA. DMA forces public 64-bit alignment, decodes
   length/count/skip rows, wraps inside its 4 KiB bank, commits at an eight-setup-cycle plus one-cycle-per-
   64-bit-beat deterministic deadline, and increments an IMEM generation only
-  after commit. In the RSP interpreter, `MTC0` to `SP_MEM_ADDR` or
-  `SP_DRAM_ADDR` changes only a pending latch. Every length write starts from
-  that latch, and `MFC0` returns the end of the last transfer, with no skip after
-  the final row. The fabric keeps one value per address, so an RSP phase commits
-  its pending latches there. CPU readback of the two registers therefore returns
-  the last written value, not the end of the transfer. Provenance: n64brew RSP
-  interface, "Double buffering", and ISC ares `n64/rsp`.
+  after commit. A CPU or RSP write to `SP_MEM_ADDR` or `SP_DRAM_ADDR` changes
+  only a pending latch, and every length write starts from that latch. Reads of
+  the four DMA registers never return a latch. They return the transfer that is
+  running, or what the last one left: each address one past the last byte moved,
+  with no skip after the final row and the RSP address wrapped inside its bank;
+  and in both length registers a row length of `0xFF8`, a count of 0 and the skip
+  unchanged. The fabric owns the latches and these values (`SpDmaReadback`), an RSP
+  phase starts from both and commits both, and `osSpTaskLoad` leaves those of the
+  rspboot transfer. A CPU read during a transfer returns the values it started
+  with, because the fabric moves all rows at the deadline; the console counts
+  them along. Provenance: n64brew RSP interface, "Double buffering" and
+  "SP_DMA_RDLEN", and ISC ares `n64/rsp`.
   RSP execution admits the installed physical RDRAM (8 MiB in
   the current console profile) plus only the static-storage ranges of overlays
   the registry proves are loaded. The latter are a static-recompiler seam:

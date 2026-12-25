@@ -35,8 +35,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             sp_semaphore: self.sp_semaphore,
             sp_dma_mem_addr: self.sp_mem_addr,
             sp_dma_dram_addr: self.sp_dram_addr,
-            sp_dma_read_length: self.sp_rd_len,
-            sp_dma_write_length: self.sp_wr_len,
+            sp_dma_readback: self.sp_dma_readback,
             dpc_start: self.dpc.start,
             dpc_end: self.dpc.end,
             dpc_current: self.dpc.current,
@@ -167,8 +166,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.sp_semaphore = state.sp_semaphore;
         self.sp_mem_addr = state.sp_dma_mem_addr;
         self.sp_dram_addr = RdramAddr::from_offset(state.sp_dma_dram_addr.offset() & 0x00ff_ffff);
-        self.sp_rd_len = state.sp_dma_read_length;
-        self.sp_wr_len = state.sp_dma_write_length;
+        self.sp_dma_readback = state.sp_dma_readback;
     }
 
     /// Commit architectural state produced by a synchronous RSP execution.
@@ -247,8 +245,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.rsp_memory
             .write_bytes(RspMemAddr::from_register(0x1000), boot)
             .map_err(DeviceFault::SpDmaMemory)?;
-        self.sp_mem_addr = RspMemAddr::from_register(0x1000);
-        self.sp_dram_addr = RdramAddr::from_offset(boot_addr);
+        let boot_dma = SpDmaRequest {
+            direction: SpDmaDirection::RdramToRsp,
+            mem_addr: RspMemAddr::from_register(0x1000),
+            dram_addr: RdramAddr::from_offset(boot_addr),
+            encoded_len: boot_size as u32 - 1,
+        };
+        self.sp_mem_addr = boot_dma.mem_addr;
+        self.sp_dram_addr = boot_dma.dram_addr;
+        self.sp_dma_readback = boot_dma.readback_at_end();
         self.sp_pc = 0;
         self.record(DeviceTraceKind::SpTaskAdmitted { task_addr, header });
         Ok(())
@@ -500,10 +505,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 .rsp_memory
                 .read_word(RspMemAddr::from_register(addr.get() - SP_DMEM_START))
                 .map_err(DeviceFault::SpDmaMemory),
-            SP_MEM_ADDR_REG => Ok(self.sp_mem_addr.get() as u32),
-            SP_DRAM_ADDR_REG => Ok(self.sp_dram_addr.offset()),
-            SP_RD_LEN_REG => Ok(self.sp_rd_len),
-            SP_WR_LEN_REG => Ok(self.sp_wr_len),
+            SP_MEM_ADDR_REG => Ok(self.sp_dma_readback.mem_addr.get() as u32),
+            SP_DRAM_ADDR_REG => Ok(self.sp_dma_readback.dram_addr.offset()),
+            SP_RD_LEN_REG | SP_WR_LEN_REG => Ok(self.sp_dma_readback.length),
             SP_STATUS_REG => {
                 let value = self.sp_status();
                 crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
@@ -927,7 +931,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(())
             }
             SP_RD_LEN_REG => {
-                self.sp_rd_len = value;
                 self.start_sp_dma(SpDmaRequest {
                     direction: SpDmaDirection::RdramToRsp,
                     mem_addr: self.sp_mem_addr.dma_aligned(),
@@ -936,7 +939,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 })
             }
             SP_WR_LEN_REG => {
-                self.sp_wr_len = value;
                 self.start_sp_dma(SpDmaRequest {
                     direction: SpDmaDirection::RspToRdram,
                     mem_addr: self.sp_mem_addr.dma_aligned(),
@@ -1600,6 +1602,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                     self.record(DeviceTraceKind::SpDmaBytesCommitted(request));
                     self.active_sp_dma = None;
+                    self.sp_dma_readback = request.readback_at_end();
                     if let Some(next) = self.queued_sp_dma.take() {
                         // The public guide requires a pending request to begin
                         // before DMA_BUSY clears. Starting it in this same

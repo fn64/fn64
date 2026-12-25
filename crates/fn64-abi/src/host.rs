@@ -2417,7 +2417,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v1");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v2");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {
@@ -2755,8 +2755,7 @@ mod simulation_digest {
         joybus_frame_configured,
         rsp_dmem,
         rsp_imem,
-        sp_rd_len,
-        sp_wr_len,
+        sp_dma_readback,
         sp_pc,
         sp_semaphore,
         active_sp_dma,
@@ -2836,6 +2835,11 @@ mod simulation_digest {
     });
     variants!(InterruptSource { 0 => Sp, 1 => Si, 2 => Ai, 3 => Vi, 4 => Pi, 5 => Dp });
     structure!(PendingSpDmaSnapshot { token, request });
+    structure!(SpDmaReadback {
+        mem_addr,
+        dram_addr,
+        length,
+    });
     structure!(SpDmaRequest {
         direction,
         mem_addr,
@@ -3262,6 +3266,7 @@ mod simulation_digest {
             out.field(&self.dma_mem_address());
             out.field(&self.dma_current_dram_address());
             out.field(&self.dma_current_mem_address());
+            out.field(&self.dma_current_length());
             out.field(&self.jump_target());
             out.field(&self.resume_address());
             out.field(&self.resume_delay());

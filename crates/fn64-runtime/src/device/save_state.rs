@@ -10,6 +10,7 @@ state_struct!(AiDmaRequest { dram_addr, len, sample_rate_hz });
 state_struct!(PiDmaRequest { direction, dram_addr, device, len });
 state_struct!(SiDmaRequest { kind, dram_addr });
 state_struct!(SpDmaRequest { direction, mem_addr, dram_addr, encoded_len });
+state_struct!(SpDmaReadback { mem_addr, dram_addr, length });
 state_struct!(PiDomainTiming { latency, pulse_width, page_size, release });
 state_struct!(PiCartWrite { word, expires_at });
 state_struct!(InterruptOccurrence { source, at, event_sequence });
@@ -81,8 +82,7 @@ state_owner! {
             rsp_memory: RspMemory,
             sp_mem_addr: RspMemAddr,
             sp_dram_addr: RdramAddr,
-            sp_rd_len: u32,
-            sp_wr_len: u32,
+            sp_dma_readback: SpDmaReadback,
             sp_status: u32,
             sp_pc: u32,
             sp_semaphore: bool,

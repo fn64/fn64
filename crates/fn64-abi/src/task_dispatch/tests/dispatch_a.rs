@@ -170,8 +170,11 @@ fn rsp_interpreter_owner_preserves_core_state_and_overlays_device_latches() {
         state.sp_semaphore = true;
         state.sp_dma_mem_addr = fn64_runtime::RspMemAddr::from_register(0x1230);
         state.sp_dma_dram_addr = RdramAddr::from_offset(0x456788);
-        state.sp_dma_read_length = 0x0102_0304;
-        state.sp_dma_write_length = 0x1112_1314;
+        state.sp_dma_readback = fn64_runtime::SpDmaReadback {
+            mem_addr: fn64_runtime::RspMemAddr::from_register(0x0238),
+            dram_addr: RdramAddr::from_offset(0x56_7890),
+            length: 0x1110_0ff8,
+        };
         state.dpc_start = 0x100;
         state.dpc_end = 0x180;
         state.dpc_current = 0x140;
@@ -211,8 +214,9 @@ fn rsp_interpreter_owner_preserves_core_state_and_overlays_device_latches() {
         restored.dma_dram_address(),
         fabric.sp_dma_dram_addr.offset()
     );
-    assert_eq!(restored.dma_read_length(), fabric.sp_dma_read_length);
-    assert_eq!(restored.dma_write_length(), fabric.sp_dma_write_length);
+    assert_eq!(restored.dma_current_mem_address(), 0x0238);
+    assert_eq!(restored.dma_current_dram_address(), 0x56_7890);
+    assert_eq!(restored.dma_current_length(), 0x1110_0ff8);
     assert_eq!(restored.dp_start(), fabric.dpc_start);
     assert_eq!(restored.dp_end(), fabric.dpc_end);
     assert_eq!(restored.dp_current(), fabric.dpc_current);
@@ -589,8 +593,14 @@ fn verified_audio_rsp_mapping_covers_every_runtime_register() {
         mapped.sp_dma_dram_addr,
         RdramAddr::from_offset(architectural.dma_dram_address() & 0x00ff_ffff)
     );
-    assert_eq!(mapped.sp_dma_read_length, architectural.dma_read_length());
-    assert_eq!(mapped.sp_dma_write_length, architectural.dma_write_length());
+    assert_eq!(
+        mapped.sp_dma_readback,
+        fn64_runtime::SpDmaReadback {
+            mem_addr: fn64_runtime::RspMemAddr::from_register(0x290),
+            dram_addr: RdramAddr::from_offset(0x210),
+            length: 0xff8,
+        }
+    );
     assert_eq!(mapped.dpc_start, architectural.dp_start());
     assert_eq!(mapped.dpc_end, architectural.dp_end());
     assert_eq!(mapped.dpc_current, architectural.dp_current());

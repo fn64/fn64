@@ -44,8 +44,11 @@
             sp_semaphore: true,
             sp_dma_mem_addr: RspMemAddr::from_register(0x1a5b),
             sp_dma_dram_addr: RdramAddr::from_offset(0x00ab_cdef),
-            sp_dma_read_length: 0x1234_5678,
-            sp_dma_write_length: 0x9abc_def0,
+            sp_dma_readback: SpDmaReadback {
+                mem_addr: RspMemAddr::from_register(0x0a58),
+                dram_addr: RdramAddr::from_offset(0x0012_3458),
+                length: 0x1280_0ff8,
+            },
             dpc_start: 0x0012_3400,
             dpc_end: 0x0012_3480,
             dpc_current: 0x0012_3440,

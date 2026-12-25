@@ -872,6 +872,93 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
 
+    fn sp_dma_registers(fabric: &mut DeviceFabric<InMemoryRom, TestTiming>) -> [u32; 4] {
+        [SP_MEM_ADDR_REG, SP_DRAM_ADDR_REG, SP_RD_LEN_REG, SP_WR_LEN_REG]
+            .map(|register| fabric.read_mmio(register).unwrap())
+    }
+
+    /// nemu64-test's "spmem: DMA" tests read these after each transfer. What
+    /// they read before and during one is n64brew's RSP Interface.
+    #[test]
+    fn sp_dma_registers_read_the_transfer_and_not_the_last_write() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        assert_eq!(sp_dma_registers(&mut fabric), [0; 4]);
+        fabric.write_mmio(SP_MEM_ADDR_REG, 0x1003).unwrap();
+        fabric.write_mmio(SP_DRAM_ADDR_REG, 0xff00_0023).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), [0; 4]);
+
+        // Two rows of eight bytes, eight apart: the low three bits of SKIP and
+        // of the length do not count.
+        let started = [0x1000, 0x20, 0x0080_1000, 0x0080_1000];
+        let ended = [0x1010, 0x38, 0x0080_0ff8, 0x0080_0ff8];
+        fabric.write_mmio(SP_RD_LEN_REG, 0x00f0_1003).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), started);
+        fabric.advance_to(at(10), &mut rdram).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), ended);
+
+        // A length alone repeats from the last addresses written. What is
+        // written during it waits for it.
+        fabric.write_mmio(SP_RD_LEN_REG, 0x00f0_1003).unwrap();
+        fabric.write_mmio(SP_MEM_ADDR_REG, 0x0ff8).unwrap();
+        fabric.write_mmio(SP_DRAM_ADDR_REG, 0x40).unwrap();
+        fabric.write_mmio(SP_WR_LEN_REG, 0x000f).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), started);
+        fabric.advance_to(at(20), &mut rdram).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), [0x0ff8, 0x40, 8, 8]);
+        fabric.advance_to(at(30), &mut rdram).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), [0x0008, 0x50, 0xff8, 0xff8]);
+
+        // The last address of RDRAM's 24 bits is followed by the first.
+        fabric.write_mmio(SP_DRAM_ADDR_REG, 0x00ff_fff8).unwrap();
+        fabric.write_mmio(SP_RD_LEN_REG, 7).unwrap();
+        fabric.advance_to(at(40), &mut rdram).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), [0x0000, 0, 0xff8, 0xff8]);
+    }
+
+    #[test]
+    fn sp_dma_skip_ignores_its_low_three_bits() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        let sent: Vec<u8> = (1..=0x40).collect();
+        rdram.dma_write_bytes(0, &sent);
+        fabric.write_mmio(SP_RD_LEN_REG, 0x00f0_1007).unwrap();
+        fabric.advance_to(at(10), &mut rdram).unwrap();
+        assert_eq!(
+            fabric.rsp_memory().bank(RspMemoryBank::Dmem)[..16],
+            [&sent[..8], &sent[16..24]].concat()
+        );
+        fabric.write_mmio(SP_WR_LEN_REG, 0x00f0_1007).unwrap();
+        rdram.dma_write_bytes(0, &[0; 0x20]);
+        fabric.advance_to(at(20), &mut rdram).unwrap();
+        let mut rows = [0; 0x20];
+        rows[..8].copy_from_slice(&sent[..8]);
+        rows[16..24].copy_from_slice(&sent[16..24]);
+        assert_eq!(rdram.dma_read_bytes_flat(0, 0x20), rows);
+    }
+
+    #[test]
+    fn sp_task_load_leaves_the_registers_of_the_boot_transfer() {
+        for (boot_size, mem_addr) in [(0xd0, 0x10d0), (0xcc, 0x10d0), (0x1000, 0x1000)] {
+            let mut fabric = fabric();
+            let rdram = Rdram::new(0x4000);
+            let header = crate::rsp::OsTaskHeader {
+                ucode_boot: 0x8000_2000,
+                ucode_boot_size: boot_size,
+                ..Default::default()
+            };
+            fabric
+                .admit_sp_task(&rdram, RdramAddr::from_offset(0x100), header)
+                .unwrap();
+            let end = 0x2000 + boot_size.next_multiple_of(8);
+            assert_eq!(
+                sp_dma_registers(&mut fabric),
+                [mem_addr, end, 0xff8, 0xff8],
+                "{boot_size:#x}"
+            );
+        }
+    }
+
     #[test]
     fn cpu_sp_memory_pc_status_semaphore_and_write_dma_share_one_state() {
         let mut fabric = fabric();

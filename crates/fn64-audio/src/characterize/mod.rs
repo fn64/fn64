@@ -1340,6 +1340,11 @@ fn first_architecture_divergence(
             candidate.dma_current_mem_address(),
         ),
         (
+            "dma_current_length",
+            reference.dma_current_length(),
+            candidate.dma_current_length(),
+        ),
+        (
             "jump_target",
             reference.jump_target(),
             candidate.jump_target(),
@@ -1430,7 +1435,7 @@ fn first_architecture_divergence(
 fn architecture_digest(state: &RspMachineState) -> Sha256Digest {
     let state = state.architectural_state();
     let mut wire = Vec::new();
-    push_wire_str(&mut wire, "fn64.audio-abi-characterization-architecture.v3");
+    push_wire_str(&mut wire, "fn64.audio-abi-characterization-architecture.v4");
     for value in state.gprs() {
         wire.extend_from_slice(&value.to_be_bytes());
     }
@@ -1439,6 +1444,7 @@ fn architecture_digest(state: &RspMachineState) -> Sha256Digest {
         state.dma_mem_address(),
         state.dma_current_dram_address(),
         state.dma_current_mem_address(),
+        state.dma_current_length(),
         state.jump_target(),
         state.resume_address(),
         state.sp_status(),

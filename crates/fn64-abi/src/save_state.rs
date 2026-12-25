@@ -42,7 +42,9 @@ use std::collections::HashMap;
 /// Version 9 adds the COP2 latch.
 /// Version 10 adds the CPU's wide PC, and 64-bit addresses in an open step.
 /// Version 11 stores LLbit instead of an address and a width.
-pub const FORMAT_VERSION: u32 = 11;
+/// Version 12 stores what the SP DMA registers read as, instead of the last
+/// lengths written.
+pub const FORMAT_VERSION: u32 = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
