@@ -230,7 +230,8 @@ impl DynamicBasicBlockRef<'_> {
                 // The lines of one block never displace each other: a block and
                 // its slot span less than the cache.
                 while lines < usize::from(spanned) {
-                    fetch += crate::cpi::line_cost(self.icache_lines[lines]);
+                    let va = entry.wrapping_add(crate::cpi::ICACHE_LINE_BYTES * lines as u32);
+                    fetch += crate::cpi::line_cost(va, self.icache_lines[lines]);
                     lines += 1;
                 }
             }

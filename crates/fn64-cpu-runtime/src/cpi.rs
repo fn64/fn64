@@ -13,13 +13,16 @@
 //!   per-instruction constants ([`own_stall`], [`interlock_stall`]).
 //! - **Instruction-cache misses**, from a 16 KiB direct-mapped tag model
 //!   checked per line at block exit or per attempted word on the issue
-//!   clock ([`FetchUnit`]).
+//!   clock ([`FetchUnit`]). The guest reads and writes the tags with `CACHE`
+//!   ([`cache_instruction`]).
 //!
 //! Sources: NEC VR4300 User's Manual U10504EJ7V0UM00 ("UM") and the n64brew
 //! VR4300 page. Data-cache misses, uncached data accesses and FPU early-out
 //! are data-dependent and not modeled here.
 
 use std::cell::Cell;
+
+use crate::runtime::{DataAccessError, DataAccessKind, RecompContext, TranslatedDataAddress};
 
 /// UM Table 11-2: an I-cache refill stalls 14-15 PClocks plus the memory
 /// access time M, counting one cycle per word of the 8-word line. The N64
@@ -46,27 +49,38 @@ pub const UNCACHED_FETCH_EXTRA_CYCLES: u32 = 9 + RDRAM_ACCESS_CYCLES;
 const ICACHE_LINE_SHIFT: u32 = 5;
 pub(crate) const ICACHE_LINE_BYTES: u32 = 1 << ICACHE_LINE_SHIFT;
 const ICACHE_LINES: usize = 512;
+/// Beside the page frame number in a tag. An invalid line keeps its number.
 const ICACHE_TAG_VALID: u32 = 1 << 31;
+const ICACHE_TAG_PFN: u32 = 0xF_FFFF;
 
-/// One I-cache line a block fetches: the virtual index and the physical tag.
+/// The physical address of one I-cache line that a block fetches. Blocks are
+/// stored by physical address, and one may run at several virtual ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ICacheLine {
-    index: u16,
-    tag: u32,
-}
+pub struct ICacheLine(u32);
 
 impl ICacheLine {
-    /// UM p.276: the I-cache is virtually indexed by VA[13:5] and physically
-    /// tagged by PA[31:12]. Blocks are stored by physical address, so the
-    /// model indexes by PA[13:5]: exact for KSEG0 code, and for a TLB-mapped
-    /// 4 KiB page off only in index bits 12-13.
     #[inline]
     pub fn new(pa: u32) -> Self {
-        Self {
-            index: ((pa >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES) as u16,
-            tag: (pa >> 12) | ICACHE_TAG_VALID,
-        }
+        Self(pa & !(ICACHE_LINE_BYTES - 1))
     }
+
+    /// UM p.276: PA[31:12].
+    #[inline]
+    fn tag(self) -> u32 {
+        (self.0 >> 12) | ICACHE_TAG_VALID
+    }
+}
+
+/// UM p.276: the I-cache is virtually indexed, by VA[13:5].
+#[inline]
+fn line_index(va: u32) -> usize {
+    (va >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES
+}
+
+/// The address of each of the lines fetched in a row from `va` on.
+#[inline]
+fn in_a_row(va: u32) -> impl Fn(usize) -> u32 {
+    move |line| va.wrapping_add((line as u32) << ICACHE_LINE_SHIFT)
 }
 
 /// The lines fetched by a block's instructions, given their physical
@@ -107,6 +121,8 @@ pub(crate) struct ClockState {
     pub(crate) room: Cell<Option<u32>>,
     /// See [`crate::span::sampled`].
     pub(crate) sampled_lines: Cell<u32>,
+    /// See [`TurnFetch`].
+    ahead: Cell<Ahead>,
     icache: [Cell<u32>; ICACHE_LINES],
 }
 
@@ -117,6 +133,7 @@ impl ClockState {
             predecessor: Cell::new(None),
             room: Cell::new(None),
             sampled_lines: Cell::new(0),
+            ahead: Cell::new(Ahead { words: 0, stall: 0 }),
             icache: [const { Cell::new(0) }; ICACHE_LINES],
         }
     }
@@ -133,15 +150,25 @@ impl ClockState {
         }
         let first = pa >> ICACHE_LINE_SHIFT;
         let last = pa.wrapping_add(4 * (words - 1)) >> ICACHE_LINE_SHIFT;
+        let at = in_a_row(va);
         (first..=last)
-            .map(|line| fetch_line(&self.icache, ICacheLine::new(line << ICACHE_LINE_SHIFT)))
+            .enumerate()
+            .map(|(nth, line)| {
+                fetch_line(&self.icache, at(nth), ICacheLine(line << ICACHE_LINE_SHIFT))
+            })
             .sum()
     }
 
-    /// Fetch cost of `words` words in order from `va`/`pa` without mutating
-    /// I-cache tags (which [`charge_turn`] updates when the turn finishes).
+    /// Fetch cost of the running turn's first `words` words from `va`/`pa` without
+    /// mutating I-cache tags (which [`charge_turn`] updates when the turn finishes).
     #[inline]
     pub(crate) fn peek_fetch(&self, va: u32, pa: u32, words: u32) -> u32 {
+        let ahead = self.ahead.get();
+        let (va, pa, words) = ahead.behind(va, pa, words);
+        ahead.stall + self.peek(va, pa, words)
+    }
+
+    fn peek(&self, va: u32, pa: u32, words: u32) -> u32 {
         if words == 0 {
             return 0;
         }
@@ -150,35 +177,124 @@ impl ClockState {
         }
         let first = pa >> ICACHE_LINE_SHIFT;
         let last = pa.wrapping_add(4 * (words - 1)) >> ICACHE_LINE_SHIFT;
+        let at = in_a_row(va);
+        let lines = (first..=last)
+            .enumerate()
+            .map(|(nth, line)| (line_index(at(nth)), ICacheLine(line << ICACHE_LINE_SHIFT).tag()));
         if last.wrapping_sub(first) < ICACHE_LINES as u32 {
-            (first..=last)
-                .map(|line| {
-                    let line = ICacheLine::new(line << ICACHE_LINE_SHIFT);
-                    if self.icache[usize::from(line.index)].get() == line.tag {
-                        0
-                    } else {
-                        ICACHE_MISS_CYCLES
-                    }
-                })
+            lines
+                .map(|(index, tag)| if self.icache[index].get() == tag { 0 } else { ICACHE_MISS_CYCLES })
                 .sum()
         } else {
-            let mut tags = [0u32; ICACHE_LINES];
-            for (dst, src) in tags.iter_mut().zip(self.icache.iter()) {
-                *dst = src.get();
-            }
-            (first..=last)
-                .map(|line| {
-                    let line = ICacheLine::new(line << ICACHE_LINE_SHIFT);
-                    let slot = &mut tags[usize::from(line.index)];
-                    if *slot == line.tag {
-                        0
-                    } else {
-                        *slot = line.tag;
-                        ICACHE_MISS_CYCLES
-                    }
-                })
+            let mut tags = self.icache.each_ref().map(Cell::get);
+            lines
+                .map(|(index, tag)| if std::mem::replace(&mut tags[index], tag) == tag { 0 } else { ICACHE_MISS_CYCLES })
                 .sum()
         }
+    }
+
+    /// [`Self::fetch`] at the end of a turn, whose first words `CACHE` may have
+    /// fetched already.
+    #[inline]
+    fn fetch_at_exit(&self, va: u32, pa: u32, words: u32) -> u32 {
+        let ahead = self.ahead.take();
+        if ahead.words == 0 {
+            self.fetch(va, pa, words)
+        } else {
+            self.fetch_behind(ahead, va, pa, words)
+        }
+    }
+
+    #[cold]
+    fn fetch_behind(&self, ahead: Ahead, va: u32, pa: u32, words: u32) -> u32 {
+        let (va, pa, rest) = ahead.behind(va, pa, words);
+        ahead.stall + self.fetch(va, pa, rest)
+    }
+}
+
+/// The words of the running turn that are fetched already, and what that
+/// stalled. The turn books it at its end, with the rest.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ahead {
+    words: u32,
+    stall: u32,
+}
+
+impl Ahead {
+    /// Where the rest of the turn's `words` words from `va`/`pa` starts, and how
+    /// many they are.
+    fn behind(self, va: u32, pa: u32, words: u32) -> (u32, u32, u32) {
+        let rest = words
+            .checked_sub(self.words)
+            .expect("CACHE fetched words that its turn did not run");
+        let bytes = 4 * self.words;
+        (va.wrapping_add(bytes), pa.wrapping_add(bytes), rest)
+    }
+}
+
+/// A turn of the block clock, up to a `CACHE` in it.
+///
+/// Such a turn fetches its lines when it ends. `CACHE` sees and changes the tags,
+/// so the lines up to its own come in first, as on hardware. A line that it
+/// invalidates is then fetched again for the words behind it.
+#[derive(Clone, Copy, Debug)]
+pub struct TurnFetch<'a> {
+    va: u32,
+    words: u32,
+    lines: TurnLines<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")),
+    allow(dead_code)
+)]
+enum TurnLines<'a> {
+    /// All of them follow the one at this physical address.
+    Row { pa: u32 },
+    /// Those of a dynamic block, whose slot can lie in another page, and how many
+    /// of them the words up to each one span. `CACHE` ends such a block.
+    Block(&'a [ICacheLine], &'a [u8]),
+}
+
+impl<'a> TurnFetch<'a> {
+    /// `words` words of a generated bank, which is KSEG0 or KSEG1 code.
+    pub fn generated(entry_pc: u32, words: u32) -> Self {
+        Self {
+            va: entry_pc,
+            words,
+            lines: TurnLines::Row { pa: entry_pc & 0x1FFF_FFFF },
+        }
+    }
+
+    /// No word yet of the dynamic block entered at `va`.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    pub(crate) fn block(va: u32, lines: &'a [ICacheLine], spanned: &'a [u8]) -> Self {
+        Self { va, words: 0, lines: TurnLines::Block(lines, spanned) }
+    }
+
+    /// Up to the word at `pc`, which follows from the first in a row.
+    pub(crate) fn up_to(self, pc: u32) -> Self {
+        Self { words: pc.wrapping_sub(self.va) / 4 + 1, ..self }
+    }
+
+    #[cold]
+    pub(crate) fn fetch_ahead(self) {
+        // An uncached word touches no tag.
+        if fetch_is_uncached(self.va) {
+            return;
+        }
+        with_clock(|clock| {
+            let stall = match self.lines {
+                TurnLines::Row { pa } => clock.fetch_at_exit(self.va, pa, self.words),
+                TurnLines::Block(lines, spanned) => {
+                    assert_eq!(clock.ahead.get().words, 0, "CACHE ends a dynamic block");
+                    let lines = &lines[..usize::from(spanned[self.words as usize - 1])];
+                    fetch_row(&clock.icache, self.va, lines)
+                }
+            };
+            clock.ahead.set(Ahead { words: self.words, stall });
+        });
     }
 }
 
@@ -274,44 +390,69 @@ fn issue_fetch(stalls: &mut u32, va: u32, pa: u32) -> Option<(u16, u32)> {
         *stalls += UNCACHED_FETCH_EXTRA_CYCLES;
         return None;
     }
-    let line = ICacheLine::new(pa);
+    let index = line_index(va);
     with_icache(|tags| {
-        let old = tags[usize::from(line.index)].get();
-        let cost = fetch_line(tags, line);
+        let old = tags[index].get();
+        let cost = fetch_line(tags, va, ICacheLine::new(pa));
         *stalls += cost;
-        (cost != 0).then_some((line.index, old))
+        (cost != 0).then_some((index as u16, old))
     })
 }
 
 #[inline]
-fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], line: ICacheLine) -> u32 {
-    let slot = &tags[usize::from(line.index)];
-    if slot.get() == line.tag {
+fn fetch_line(tags: &[Cell<u32>; ICACHE_LINES], va: u32, line: ICacheLine) -> u32 {
+    let slot = &tags[line_index(va)];
+    if slot.get() == line.tag() {
         0
     } else {
-        slot.set(line.tag);
+        slot.set(line.tag());
         ICACHE_MISS_CYCLES
     }
 }
 
-/// Fetch `lines`, record each miss's refill and return the stall cycles.
-pub fn fetch_lines(lines: &[ICacheLine]) -> u32 {
-    with_icache(|tags| lines.iter().map(|&line| fetch_line(tags, line)).sum())
+/// Fetch `lines` in a row from `va`, record each miss's refill and return the
+/// stall cycles.
+pub fn fetch_lines(va: u32, lines: &[ICacheLine]) -> u32 {
+    with_icache(|tags| fetch_row(tags, va, lines))
 }
 
-/// Whether every one of `lines` would hit, so that [`fetch_lines`] would
-/// charge nothing and change no tag.
-pub(crate) fn lines_resident(lines: &[ICacheLine]) -> bool {
-    with_icache(|tags| {
-        lines
-            .iter()
-            .all(|line| tags[usize::from(line.index)].get() == line.tag)
+#[inline]
+fn fetch_row(tags: &[Cell<u32>; ICACHE_LINES], va: u32, lines: &[ICacheLine]) -> u32 {
+    let at = in_a_row(va);
+    let fetch = |(nth, &line)| fetch_line(tags, at(nth), line);
+    lines.iter().enumerate().map(fetch).sum()
+}
+
+/// The fetch cost of the first `words` words of a dynamic block at its exit.
+/// `lines` are the lines they span.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn fetch_block(va: u32, words: u32, lines: &[ICacheLine]) -> u32 {
+    with_clock(|clock| {
+        let ahead = clock.ahead.take();
+        if ahead.words == 0 {
+            fetch_row(&clock.icache, va, lines)
+        } else {
+            assert_eq!(ahead.words, words, "CACHE ends a dynamic block");
+            ahead.stall
+        }
     })
 }
 
-/// What fetching `line` would cost now. Changes no tag.
-pub(crate) fn line_cost(line: ICacheLine) -> u32 {
-    if lines_resident(&[line]) {
+/// Whether every one of `lines` in a row from `va` would hit, so that
+/// [`fetch_lines`] would charge nothing and change no tag.
+pub(crate) fn lines_resident(va: u32, lines: &[ICacheLine]) -> bool {
+    let at = in_a_row(va);
+    with_icache(|tags| {
+        lines
+            .iter()
+            .enumerate()
+            .all(|(nth, line)| tags[line_index(at(nth))].get() == line.tag())
+    })
+}
+
+/// What fetching `line` at `va` would cost now. Changes no tag.
+pub(crate) fn line_cost(va: u32, line: ICacheLine) -> u32 {
+    if lines_resident(va, &[line]) {
         0
     } else {
         ICACHE_MISS_CYCLES
@@ -324,7 +465,10 @@ pub(crate) fn line_cost(line: ICacheLine) -> u32 {
 /// `entry_pc & 0x1FFF_FFFF`.
 #[inline(never)]
 pub fn charge_turn(entry_pc: u32, fetched: u32, stall: u32) {
-    let owed = stall + block_fetch_cost(entry_pc, entry_pc & 0x1FFF_FFFF, fetched);
+    let fetch = |clock: &ClockState| {
+        clock.fetch_at_exit(entry_pc, entry_pc & 0x1FFF_FFFF, fetched)
+    };
+    let owed = stall + with_clock(fetch);
     if owed != 0 {
         crate::charge_cpu_stall_cycles(owed);
     }
@@ -347,48 +491,84 @@ pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
 
 /// The part of [`block_fetch_cost`] for one word that goes through the cache.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-pub(crate) fn cached_fetch_cost(pa: u32) -> u32 {
-    fetch_lines(&[ICacheLine::new(pa)])
+pub(crate) fn cached_fetch_cost(va: u32, pa: u32) -> u32 {
+    fetch_lines(va, &[ICacheLine::new(pa)])
 }
 
-/// Whether a `CACHE` operation works on the instruction cache.
-pub(crate) const fn is_icache_op(op: u8) -> bool {
-    op & 3 == 0
-}
-
-/// Apply a `CACHE` instruction to the I-cache model. `op` is the instruction's
-/// 5-bit operation field, `va` its effective address and `pa` the translated
-/// address when one exists (the model indexes by it, see [`ICacheLine::new`]).
-/// UM p.405: bits [1:0] select the cache (0 = primary instruction), bits
-/// [4:2] the operation. Index Invalidate (0) and Index Store Tag (2, which
-/// libultra uses with TagLo = 0) clear the indexed line; Hit Invalidate (4)
-/// clears it only when the tag matches, so it does nothing without `pa`.
-pub fn icache_op(op: u8, va: u32, pa: Option<u32>) {
-    if !is_icache_op(op) {
-        return;
+/// The physical address of the operand of a `CACHE`, or the exception it
+/// raises. UM p.405 lists TLB Refill, TLB Invalid and Address Error for every
+/// operation, those by index included. The last means a load (nemu64-test,
+/// `address_error_exception`): the operand has to be word-aligned.
+pub(crate) fn cache_operand(ctx: &RecompContext, vaddr: u64) -> Result<u32, DataAccessError> {
+    let access = DataAccessKind::Load;
+    if vaddr & 3 != 0 {
+        return Err(DataAccessError::AddressError { vaddr, access });
     }
-    let index = (pa.unwrap_or(va) >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES;
+    Ok(match ctx.translate_data_address(vaddr, access)? {
+        TranslatedDataAddress::Direct(address) => address as u32 & 0x1FFF_FFFF,
+        TranslatedDataAddress::DirectPhysical(pa) | TranslatedDataAddress::Mapped(pa) => pa,
+    })
+}
+
+/// TagLo for the instruction cache (UM 5.3.15): the page frame number above
+/// PState, whose upper bit means valid.
+const TAG_LO_VALID: u32 = 1 << 7;
+const TAG_LO_PFN_SHIFT: u32 = 8;
+
+/// Run `CACHE op, vaddr`. A fault changes nothing. RDRAM holds what every cache
+/// line would, so only the tags of the instruction cache change; the data cache
+/// has none here. `turn` is the running turn of the block clock up to this
+/// instruction; on the issue clock its line is in already.
+///
+/// UM p.405: bits [1:0] select the cache (0 = primary instruction), bits [4:2]
+/// the operation. `docs/HARDWARE-AMBIGUITY.md`, entry 57, has the source of what
+/// each one leaves in the tag.
+pub fn cache_instruction(
+    ctx: &mut RecompContext,
+    op: u8,
+    vaddr: u64,
+    turn: Option<TurnFetch<'_>>,
+) -> Result<(), DataAccessError> {
+    let pa = cache_operand(ctx, vaddr)?;
+    if op & 3 != 0 {
+        return Ok(());
+    }
+    if let Some(turn) = turn {
+        turn.fetch_ahead();
+    }
+    let (pfn, valid) = (pa >> 12, (pa >> 12) | ICACHE_TAG_VALID);
     with_icache(|tags| {
-        let slot = &tags[index];
+        let slot = &tags[line_index(vaddr as u32)];
         match op >> 2 {
-            0 | 2 => slot.set(0),
-            4 if pa.is_some_and(|pa| slot.get() == ((pa >> 12) | ICACHE_TAG_VALID)) => slot.set(0),
+            // Index Invalidate.
+            0 => slot.set(pfn),
+            // Index Load Tag.
+            1 => {
+                let tag = slot.get();
+                let state = if tag & ICACHE_TAG_VALID != 0 { TAG_LO_VALID } else { 0 };
+                ctx.cop0_tag_lo = (tag & ICACHE_TAG_PFN) << TAG_LO_PFN_SHIFT | state;
+            }
+            // Index Store Tag.
+            2 => {
+                let tag_lo = ctx.cop0_tag_lo;
+                let state = if tag_lo & TAG_LO_VALID != 0 { ICACHE_TAG_VALID } else { 0 };
+                slot.set(tag_lo >> TAG_LO_PFN_SHIFT & ICACHE_TAG_PFN | state);
+            }
+            // Hit Invalidate.
+            4 if slot.get() == valid => slot.set(pfn),
+            // Fill.
+            5 => slot.set(valid),
+            // Hit Write Back stores bytes that RDRAM already has. 3 and 7 name
+            // no operation.
             _ => {}
         }
     });
-}
-
-/// Run a `CACHE` instruction at the untranslated effective address `va` against
-/// the model. Only a direct-mapped address has a known physical tag.
-pub fn cache_instruction(op: u8, va: u32) {
-    let direct = (0x8000_0000..0xC000_0000).contains(&va);
-    icache_op(op, va, direct.then_some(va & 0x1FFF_FFFF));
+    Ok(())
 }
 
 /// Start a new run with a cold instruction cache.
 pub fn reset_icache() {
-    flush_predecessor();
-    with_icache(|tags| tags.iter().for_each(|slot| slot.set(0)));
+    restore_icache_tags(&[0; ICACHE_LINES]);
 }
 
 /// The tag of every instruction-cache line. Later fetches charge cycles by it,
@@ -401,7 +581,10 @@ pub fn icache_tags() -> [u32; ICACHE_LINES] {
 /// its own puts it back with [`restore_predecessor`] afterwards.
 pub fn restore_icache_tags(saved: &[u32; ICACHE_LINES]) {
     flush_predecessor();
-    with_icache(|tags| tags.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
+    with_clock(|clock| {
+        clock.ahead.take();
+        clock.icache.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag));
+    });
 }
 
 fn opcode(word: u32) -> u32 {
@@ -628,24 +811,27 @@ mod tests {
     #[test]
     fn the_icache_misses_once_per_cold_line_and_after_invalidation() {
         reset_icache();
+        let mut ctx = RecompContext::default();
+        let mut cache = |op, vaddr| cache_instruction(&mut ctx, op, vaddr, None);
+        let (first, second) = (0x8000_0FF8, 0x8000_1000);
         let (lines, spanned) = block_lines([0x0FF8, 0x0FFC, 0x1000]);
         assert_eq!(lines.len(), 2);
         assert_eq!(spanned, [1, 1, 2]);
-        assert_eq!(fetch_lines(&lines), 2 * ICACHE_MISS_CYCLES);
-        assert_eq!(fetch_lines(&lines), 0);
+        assert_eq!(fetch_lines(first, &lines), 2 * ICACHE_MISS_CYCLES);
+        assert_eq!(fetch_lines(first, &lines), 0);
         // Same index, different physical page: a conflict miss.
-        assert_eq!(fetch_lines(&block_lines([0x4FF8]).0), ICACHE_MISS_CYCLES);
-        icache_op(0x10, 0x8000_1000, Some(0x1000));
-        assert_eq!(fetch_lines(&lines[1..]), ICACHE_MISS_CYCLES);
-        icache_op(0x00, 0x8000_1000, None);
-        assert_eq!(fetch_lines(&lines[1..]), ICACHE_MISS_CYCLES);
-        // A data-cache op leaves the I-cache alone.
-        icache_op(0x01, 0x8000_1000, None);
-        assert_eq!(fetch_lines(&lines[1..]), 0);
-        // Hit Invalidate on an untranslated mapped address cannot know the
-        // physical tag, so it leaves the line resident.
-        icache_op(0x10, 0x0040_1000, None);
-        assert_eq!(fetch_lines(&lines[1..]), 0);
+        assert_eq!(fetch_lines(0x8000_4FF8, &block_lines([0x4FF8]).0), ICACHE_MISS_CYCLES);
+        let kseg0 = 0xFFFF_FFFF_8000_1000;
+        cache(0x10, kseg0).unwrap();
+        assert_eq!(fetch_lines(second, &lines[1..]), ICACHE_MISS_CYCLES);
+        cache(0x00, kseg0).unwrap();
+        assert_eq!(fetch_lines(second, &lines[1..]), ICACHE_MISS_CYCLES);
+        // A data-cache op leaves the I-cache alone, and so does an operand
+        // that raises.
+        cache(0x01, kseg0).unwrap();
+        cache(0x00, kseg0 + 2).unwrap_err();
+        cache(0x00, 0x0040_1000).unwrap_err();
+        assert_eq!(fetch_lines(second, &lines[1..]), 0);
     }
 
     #[test]
@@ -656,7 +842,7 @@ mod tests {
         assert_eq!(block_fetch_cost(0x8000_0FF8, 0x0FF8, 4), 2 * ICACHE_MISS_CYCLES);
         // The same lines through the per-instruction slab path now hit.
         let (lines, _) = block_lines([0x0FF8, 0x0FFC, 0x1000, 0x1004]);
-        assert_eq!(fetch_lines(&lines), 0);
+        assert_eq!(fetch_lines(0x8000_0FF8, &lines), 0);
         assert_eq!(block_fetch_cost(0xA000_0FF8, 0x0FF8, 3), 3 * UNCACHED_FETCH_EXTRA_CYCLES);
     }
 }

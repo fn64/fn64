@@ -77,6 +77,7 @@
     allow(dead_code)
 )]
 
+use crate::cpi::TurnFetch;
 use crate::decoder::{decode, Instruction};
 use crate::execution::{
     BankId, BlockExit, BlockRun, CodeCatalog, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
@@ -378,6 +379,7 @@ pub(crate) fn execute_word_at(
     Interp {
         instructions: &source,
         bank,
+        turn: None,
     }
     .straight(
         site,
@@ -466,6 +468,7 @@ pub fn run_bank_with_memory_port(
     let interp = Interp {
         instructions: catalog,
         bank,
+        turn: None,
     };
     interp.run(entry, budget, ctx, mem, port)
 }
@@ -494,6 +497,9 @@ pub fn run_jump_chain(
     let interp = Interp {
         instructions: &instructions,
         bank: entry.bank,
+        turn: (!crate::cpi::issue_timing()).then(|| {
+            TurnFetch::generated(entry.pc.get().wrapping_sub(4 * executed), 0)
+        }),
     };
     let [instr, slot] = words.map(decode);
     let pc = entry.pc.get();
@@ -552,6 +558,7 @@ pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>)
     let interp = Interp {
         instructions: &no_words,
         bank,
+        turn: None,
     };
     let site = FaultSite::straight(wide.low().get());
     let run = fetch(InstructionFetchSite::primary(wide.low()), pc, ctx, mem).and_then(|word| {
@@ -681,6 +688,7 @@ pub(crate) fn run_instruction_unit_with_memory_port(
     let interp = Interp {
         instructions: &instructions,
         bank,
+        turn: None,
     };
     interp.run(ExecutionKey::new(bank, entry), budget, ctx, mem, port)
 }
@@ -719,6 +727,7 @@ pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
     let interp = Interp {
         instructions: &instructions,
         bank,
+        turn: None,
     };
     let pc = entry.get();
     if instr0.has_delay_slot() {
@@ -919,6 +928,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     let interp = Interp {
         instructions: &instructions,
         bank,
+        turn: (!ISSUE).then(|| {
+            TurnFetch::block(entry.get(), block.icache_lines, block.lines_spanned)
+        }),
     };
     let straight_count = match terminator {
         crate::dynamic_store::BlockTerminatorKind::StraightOnly => instrs.len(),
@@ -1215,9 +1227,12 @@ fn serve_pending_block_boundary(
 }
 
 /// The interpreter bound to one immutable instruction source.
+#[derive(Clone, Copy)]
 struct Interp<'a> {
     instructions: &'a dyn InstructionSource,
     bank: BankId,
+    /// The turn these words are part of, if its lines are fetched when it ends.
+    turn: Option<TurnFetch<'a>>,
 }
 
 #[cold]
@@ -1296,6 +1311,9 @@ pub(crate) fn raises(word: u32, ctx: &RecompContext, mem: &mut Rdram<'_>) -> boo
             || ctx
                 .translate_data_address(addr, access)
                 .is_err_and(DataAccessError::is_architectural_exception);
+    }
+    if let Cache { base, off, .. } = instr {
+        return crate::cpi::cache_operand(ctx, Rdram::eff_addr(ctx.r(base), off)).is_err();
     }
     let by_its_result = matches!(
         instr,
@@ -1818,8 +1836,18 @@ impl Interp<'_> {
                 pending = Some(jump);
                 continue;
             }
+            // Only the first two words are the turn's own. The last one has been
+            // fetched above, unless it is the second.
+            let last = if step > 1 {
+                if let (Instruction::Cache { .. }, Some(turn)) = (instr, self.turn) {
+                    turn.up_to(first_pc.low().get().wrapping_add(4)).fetch_ahead();
+                }
+                Interp { turn: None, ..*self }
+            } else {
+                *self
+            };
             if let Step::Exit { exit, .. } =
-                self.straight(site, word, instr, ctx, mem, port, retired_before)?
+                last.straight(site, word, instr, ctx, mem, port, retired_before)?
             {
                 return Ok(Step::Exit { exit, retired: 2 });
             }
@@ -2194,6 +2222,18 @@ impl Interp<'_> {
                     }
                 }
                 return Err(mem_fault(DataAccessError::Unbacked { vaddr: addr }));
+            }
+            Instruction::Cache { op, base, off } => {
+                let last = if site.branch_delay {
+                    site.epc.wrapping_add(4)
+                } else {
+                    site.pc
+                };
+                let turn = self.turn.map(|turn| turn.up_to(last));
+                crate::cpi::cache_instruction(ctx, op, Rdram::eff_addr(ctx.r(base), off), turn)
+                    .map_err(mem_fault)?;
+                ctx.advance_cop0_random(1);
+                return ok;
             }
             _ => {}
         }
@@ -2742,10 +2782,7 @@ fn exec_straight(
         Tlbp => ctx.tlbp_probe(),
         ReservedCop0 { .. } => {}
 
-        // --- Cache / sync: no-ops on a coherent host rdram (as the AOT lane) ---
-        Cache { op, base, off } => {
-            crate::cpi::cache_instruction(op, eff(ctx, base, off) as u32);
-        }
+        Cache { .. } => unreachable!("`Interp::straight` runs CACHE"),
         Sync => {}
 
         // ================================================================

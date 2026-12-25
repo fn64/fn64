@@ -241,6 +241,13 @@ fn main() {
         "set_count_post_stalls_sparse",
         &set_count_post_stalls,
     );
+    // CACHE fetches its line and invalidates it, so MTC0 Count behind it in the
+    // same line is fetched once more.
+    let set_count_after_cache = [
+        0x3c0b_8000, 0xbd60_2000, 0x4088_4800, 0x4009_4800, 0, 0x400a_4800, 0x1000_0001, 0,
+    ];
+    emit(&mut out, "set_count_after_cache", &set_count_after_cache);
+    sparse(&mut out, "set_count_after_cache_sparse", &set_count_after_cache);
     let ack = [0, 0, 0x4088_5800, 0x4009_4800, 0, 0x1000_0001, 0];
     emit(&mut out, "ack", &ack);
     sparse(&mut out, "ack_sparse", &ack);

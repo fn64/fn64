@@ -99,7 +99,8 @@ pub fn never_runs(instr: Instruction) -> bool {
         Mtc0 { cop0d, .. } => !matches!(cop0d, 12 | 14),
         Dmtc0 { .. } | Tlbwi | Tlbwr | Tlbr | Eret => true,
         Syscall { .. } | Break { .. } | Unknown { .. } => true,
-        Cache { op, .. } => cpi::is_icache_op(op),
+        // It can raise, and it reads and writes TagLo and the lines a span counts on.
+        Cache { .. } => true,
         instr => instr.optional_coprocessor() == Some(2),
     }
 }
@@ -240,11 +241,12 @@ fn near_the_end(
     let mut line = None;
     let mut fitting = 0;
     for &word in words.iter().take(MAX_SPAN_WORDS) {
-        let next_line = ICacheLine::new((pc + 4 * fitting) & 0x1fff_ffff);
+        let at = pc + 4 * fitting;
+        let next_line = ICacheLine::new(at & 0x1fff_ffff);
         if uncached {
             spent += cpi::UNCACHED_FETCH_EXTRA_CYCLES;
         } else if line.replace(next_line) != Some(next_line) {
-            spent += cpi::line_cost(next_line);
+            spent += cpi::line_cost(at, next_line);
         }
         spent += 1 + cpi::instruction_stall(previous, word);
         if spent > room {
@@ -722,7 +724,7 @@ mod tests {
     #[test]
     fn a_resident_line_costs_nothing_near_the_end() {
         cpi::reset_icache();
-        cpi::fetch_lines(&[ICacheLine::new(START & 0x1fff_ffff)]);
+        cpi::fetch_lines(START, &[ICacheLine::new(START & 0x1fff_ffff)]);
         assert_eq!(budget(8, START, &[0; 16], 0), Some(8));
         assert_eq!(budget(7, START, &[0; 16], 0), Some(7));
         assert_eq!(budget(0, START, &[0; 16], 0), None);
@@ -739,10 +741,10 @@ mod tests {
         cpi::reset_icache();
         let words = [0; 4096 + 8];
         let last = START + 4 * 4096;
-        cpi::fetch_lines(&[ICacheLine::new(last & 0x1fff_ffff)]);
+        cpi::fetch_lines(last, &[ICacheLine::new(last & 0x1fff_ffff)]);
         let end = cost(START, &words, 0);
         cpi::reset_icache();
-        cpi::fetch_lines(&[ICacheLine::new(last & 0x1fff_ffff)]);
+        cpi::fetch_lines(last, &[ICacheLine::new(last & 0x1fff_ffff)]);
         assert_eq!(
             budget(end - 1, START, &words, 0),
             Some(MAX_SPAN_WORDS as u32)

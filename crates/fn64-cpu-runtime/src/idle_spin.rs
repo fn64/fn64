@@ -83,7 +83,11 @@ impl InertIdleSpin {
         let pc = self.at.pc.get();
         match (fetch_is_uncached(pc), fetch_is_uncached(pc.wrapping_add(4))) {
             (true, true) => Some(IDLE_SPIN_ITERATION_INSTRUCTIONS * UNCACHED_FETCH_EXTRA_CYCLES),
-            (false, false) => lines_resident(&self.physical.map(ICacheLine::new)).then_some(0),
+            (false, false) => {
+                let resident = |va, pa| lines_resident(va, &[ICacheLine::new(pa)]);
+                let [first, second] = self.physical;
+                (resident(pc, first) && resident(pc.wrapping_add(4), second)).then_some(0)
+            }
             _ => None,
         }
     }

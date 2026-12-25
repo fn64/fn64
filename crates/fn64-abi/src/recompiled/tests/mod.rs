@@ -83,9 +83,9 @@ fn exact_withhold_normal_budget_runner(
 /// slice-budget arithmetic is not spent by cold-fetch stalls.
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn warm_icache(pcs: &[GuestPc]) {
-    let (lines, _) =
-        fn64_cpu_runtime::cpi::block_lines(pcs.iter().map(|pc| pc.get() & 0x1fff_ffff));
-    fn64_cpu_runtime::cpi::fetch_lines(&lines);
+    for pc in pcs.iter().map(|pc| pc.get()) {
+        fn64_cpu_runtime::cpi::block_fetch_cost(pc, pc & 0x1fff_ffff, 1);
+    }
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]

@@ -613,7 +613,7 @@ pub(super) enum MemFault {
 }
 
 impl MemFault {
-    fn address(self, base: Reg, off: i16) -> String {
+    pub(super) fn address(self, base: Reg, off: i16) -> String {
         match self {
             Self::Fault { in_span: true, .. } => "at".to_string(),
             _ => format!("Rdram::eff_addr({}, {})", r(base), off),
@@ -638,7 +638,7 @@ impl MemFault {
         }
     }
 
-    fn finish(self) -> String {
+    pub(super) fn finish(self) -> String {
         match self {
             Self::Panic => unreachable!("panicking memory accesses do not emit a typed fault"),
             Self::Fault { retired, .. } => format!(

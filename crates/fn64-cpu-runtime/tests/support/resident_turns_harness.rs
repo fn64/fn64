@@ -622,7 +622,7 @@ impl Start<'_> {
     }
 
     /// The time of the instructions that `left` ran, booked at once from the cost
-    /// tables, as a resident turn does it. CACHE costs nothing else there.
+    /// tables, as a resident turn without a CACHE does it.
     fn timed(&self, left: &Left) -> Left {
         let unfetched = left
             .fault()
@@ -1085,10 +1085,13 @@ fn compare_native(
     let dynamic = start.dynamic(catalog, until);
     let first = (start.pc - program.code_va) as usize / 4;
     let end = (first + native.retired as usize).min(program.code.len());
-    // Resident code leaves the I-cache model alone at CACHE (#1096).
     let words = &program.code[first..end];
     let cache_op = words.iter().any(|word| word >> 26 == 0x2f);
-    let mut found = compare_turn(native, &dynamic, cache_op);
+    let mut found = compare_turn(native, &dynamic, false);
+    // CACHE cuts a dynamic run and works on the lines fetched up to it.
+    if cache_op && found.is_empty() && native.machine.icache != dynamic.machine.icache {
+        found.time.insert("icache".to_owned());
+    }
     let mut own = TurnDifference::default();
     // A turn books its time at its end, which a panic never reaches. Where
     // only the native lane panics, the other one may owe the time of what
@@ -1098,7 +1101,7 @@ fn compare_native(
         Err(_) => start.untouched(),
     };
     timed.stall += native.device_stall;
-    if !start.ends_in_chain(native) {
+    if !start.ends_in_chain(native) && !cache_op {
         own.compare_time(native, &timed);
     }
     for left in [native, &dynamic] {

@@ -3045,7 +3045,7 @@ mod tests {
         //   offset from 0x8000_041c to 0x8000_0444 is (0x44 - 0x1c) / 4 = 0x28 / 4 = 10 (0x000a).
         //   And at 0x8000_043c: `j 0x8000_0414` (0x0800_0105), 0x8000_0440: `nop`.
         //   done (0x8000_0444):
-        //   0x8000_0444: cache 0x10, 0($zero)      (0xbc10_0000)  [Hit Invalidate I-cache]
+        //   0x8000_0444: cache 0x10, -4($a1)       (0xbcb0_fffc)  [Hit Invalidate I-cache]
         //   0x8000_0448: lw    $ra, 12($sp)        (0x8fbf_000c)
         //   0x8000_044c: addiu $sp, $sp, 16        (0x27bd_0010)
         //   0x8000_0450: j     0x8020_0000         (0x0808_0000)
@@ -3068,7 +3068,7 @@ mod tests {
             0x24a5_0001,
             0x0800_0105,
             0x0000_0000,
-            0xbc10_0000,
+            0xbcb0_fffc,
             0x8fbf_000c,
             0x27bd_0010,
             0x0808_0000,

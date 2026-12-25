@@ -3638,9 +3638,14 @@ each block pays two kinds of stall:
   30 PCycles, the upper end of n64brew's "10-20+" MasterClocks. KSEG1 fetches
   pay an uncached word read per instruction instead.
 
-`CACHE` I-cache invalidates clear the modeled tags; a Hit Invalidate on a
-TLB-mapped address has no physical tag to match and leaves them alone. The data cache, uncached data
-accesses and FPU early-out are not modeled.
+`CACHE` runs on those tags in every bank lane (`cpi::cache_instruction`): the
+invalidates, Index Load and Store Tag with TagLo, and Fill. The index comes from
+the virtual address and the tag from the physical one. The operand of any `CACHE`,
+one for the data cache included, is translated like that of a load word. It can
+raise Address Error or a TLB exception, and then nothing has changed
+([entry 57](HARDWARE-AMBIGUITY.md#57-tags-and-operands-of-cache)). The bytes of
+the lines, the data cache, uncached data accesses and FPU early-out are not
+modeled.
 
 The dynamic lane and the AOT bank runners (dense and sparse) charge the model
 identically, when a block exits, for what it retired; `tests/cpi_parity.rs`
@@ -3656,10 +3661,13 @@ lanes still differ by a few cycles where only one of them splits a straight
 run: the dynamic lane at 64 instructions or a 4 KiB page, AOT at a shard or
 span end. The interlock across the split is the one that goes uncharged. A
 long AOT turn also checks its budget only against retired instructions, as
-a dynamic block does within its at most 64. Booking at exit leaves a line
-valid that a `CACHE` op inside the same block invalidated. The whole-function
+a dynamic block does within its at most 64. A `CACHE` on the instruction cache
+sees and changes the tags in the middle of a turn, so the turn fetches the lines
+up to that instruction first (`TurnFetch::fetch_ahead`). Its exit charges those
+fetches and does not repeat them. The whole-function
 Rust and generated-C lanes count no instructions (their time comes from
-back-edge and OS-call charges), so the model does not apply to them.
+back-edge and OS-call charges), so the model does not apply to them. `CACHE`
+does nothing there.
 
 `FN64_PRESENTATION_TRACE` plus a unique `FN64_PRESENTATION_TRACE_ID` writes a
 separate bounded JSONL stream at clean exit. It correlates continuity changes,
@@ -3953,7 +3961,7 @@ Not plain (`fn64-cpu-runtime/src/span.rs`) are
 - MTC0 to any register but EPC and Status, a write to Status that changes more
   than IE and IM or admits a line (below), and any MTC0 in a delay slot,
 - DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
-- CACHE on the instruction cache, COP2, SYSCALL and BREAK,
+- CACHE, COP2, SYSCALL and BREAK,
 - a jump to a misaligned target, and a word that cannot be fetched.
 
 A guest shuts and opens its interrupts around every critical section, so a span

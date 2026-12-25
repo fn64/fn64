@@ -82,7 +82,7 @@ impl CodeAddress {
         if self.uncached() {
             cpi::UNCACHED_FETCH_EXTRA_CYCLES
         } else {
-            cpi::cached_fetch_cost(physical)
+            cpi::cached_fetch_cost(self.0 as u32, physical)
         }
     }
 

@@ -494,14 +494,9 @@ fn cache_invalidates_a_separate_warm_line() {
             warm_icache(&[GuestPc::new(victim)]);
             assert_eq!(cpi::block_fetch_cost(victim, 0x4000, 1), 0);
             assert_eq!(m.slice(1), (1, 0, 1));
-            let expected = if revision == Block && lane == Lane::Resident {
-                0
-            } else {
-                49
-            };
             assert_eq!(
                 cpi::block_fetch_cost(victim, 0x4000, 1),
-                expected,
+                49,
                 "{revision:?} {lane:?}"
             );
             assert_eq!(cpi::block_fetch_cost(PC, 0x2000, 1), 0);
@@ -528,14 +523,9 @@ fn cache_in_a_slot_only_invalidates_when_executed() {
                 cpi::predecessor(),
                 (revision == Issue).then_some(code::SLOTS[1])
             );
-            let expected = if revision == Block && lane == Lane::Resident {
-                0
-            } else {
-                49
-            };
             assert_eq!(
                 cpi::block_fetch_cost(victim, 0x4000, 1),
-                expected,
+                49,
                 "{revision:?} {lane:?}"
             );
             m.slice(2);
@@ -1239,7 +1229,7 @@ fn a_refused_fixed_entry_preserves_the_preceding_turns() {
 }
 
 #[test]
-fn cache_hit_invalidate_uses_a_direct_operand_and_the_selected_fetch_order() {
+fn cache_hit_invalidate_leaves_even_its_own_line_out() {
     use fn64_runtime::TimingRevision::{Block, Issue};
     for revision in [Block, Issue] {
         for (lane, runner) in [
@@ -1248,27 +1238,18 @@ fn cache_hit_invalidate_uses_a_direct_operand_and_the_selected_fetch_order() {
             (Lane::Sparse, code::invalidate_sparse),
             (Lane::Fixed, code::invalidate_fixed),
         ] {
-            for va in [PC, 0x2000, 0x4000, 0x8000_4000] {
+            for va in [PC, 0x8000_4000] {
                 let mut m = Machine::new(lane, code::INVALIDATE, runner, code::invalidate_fixed);
                 super::super::execution::select_clock(revision);
                 m.cpu.set_r32(29, va as i32);
                 m.warm(1);
                 warm_icache(&[GuestPc::new(0x8000_4000)]);
                 let before = cpi::icache_tags();
-                let applies = revision == Issue || matches!(lane, Lane::Dynamic | Lane::Fixed);
-                let refilled = applies && va == PC && revision == Block;
-                let cleared = applies && va >= PC && !refilled;
                 m.slice(1);
-                assert_eq!(
-                    m.cycles,
-                    if refilled { 50 } else { 1 },
-                    "{lane:?} {revision:?} {va:x}"
-                );
-                assert_eq!(cpi::icache_tags() != before, cleared);
-                assert_eq!(
-                    cpi::block_fetch_cost(va, va & 0x1fff_ffff, 1),
-                    if cleared { 49 } else { 0 }
-                );
+                let at = format!("{lane:?} {revision:?} {va:x}");
+                assert_eq!(m.cycles, 1, "{at}");
+                assert_ne!(cpi::icache_tags(), before, "{at}");
+                assert_eq!(cpi::block_fetch_cost(va, va & 0x1fff_ffff, 1), 49, "{at}");
                 assert_eq!(cpi::icache_tags(), before);
             }
         }

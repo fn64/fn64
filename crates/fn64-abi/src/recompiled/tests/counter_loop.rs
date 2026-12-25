@@ -1397,7 +1397,7 @@ fn native_and_dynamic_commit_the_same_count_behind_dynamic_turns() {
     use fn64_runtime::TimingRevision::Block;
     const BANK_PC: u32 = 0x8000_2000;
     const ENTRY: u32 = 0x8000_3000;
-    let fixtures: [(&str, &[u32], [GeneratedBankFn; 3]); 2] = [
+    let fixtures: [(&str, &[u32], [GeneratedBankFn; 3]); 3] = [
         (
             "set_count",
             code::SET_COUNT,
@@ -1414,6 +1414,15 @@ fn native_and_dynamic_commit_the_same_count_behind_dynamic_turns() {
                 code::set_count_post_stalls as GeneratedBankFn,
                 code::set_count_post_stalls_fixed,
                 code::set_count_post_stalls_sparse,
+            ],
+        ),
+        (
+            "set_count_after_cache",
+            code::SET_COUNT_AFTER_CACHE,
+            [
+                code::set_count_after_cache as GeneratedBankFn,
+                code::set_count_after_cache_fixed,
+                code::set_count_after_cache_sparse,
             ],
         ),
     ];

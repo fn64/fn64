@@ -1218,10 +1218,12 @@ impl DynamicMappedUnitCatalogV1 {
                 }
                 clock.static_stalls[last.min(clock.static_stalls.len() - 1)] + clock.extra
             } else {
+                let fetched = last as u32 + 1;
                 let fetch = if crate::cpi::fetch_is_uncached(attempted_entry.pc.get()) {
-                    run.instructions * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
+                    fetched * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
                 } else {
-                    crate::cpi::fetch_lines(&block.icache_lines[..usize::from(block.lines_spanned[last])])
+                    let lines = &block.icache_lines[..usize::from(block.lines_spanned[last])];
+                    crate::cpi::fetch_block(attempted_entry.pc.get(), fetched, lines)
                 };
                 block.static_stalls[last] + fetch
             };
@@ -1639,7 +1641,7 @@ impl DynamicMappedUnitCatalogV1 {
 
         let fetch_stall = if crate::cpi::fetch_is_uncached(at.pc.get()) {
             block.instrs.len() as u32 * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
-        } else if crate::cpi::lines_resident(block.icache_lines) {
+        } else if crate::cpi::lines_resident(at.pc.get(), block.icache_lines) {
             0
         } else {
             // The next iteration pays a refill the ones after it do not.

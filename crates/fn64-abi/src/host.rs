@@ -2398,11 +2398,13 @@ mod simulation_digest {
         if let Some(drawing) = crate::task_dispatch::rdp_work::charged_drawing_state() {
             state.field(&drawing.registers());
         }
-        // Under issue timing the next word can stall on both. The fields exist
-        // only there, so digests recorded on the block clock still verify.
+        // The next fetch can stall on a tag, and `CACHE` Index Load Tag reads it.
+        #[cfg(feature = "recomp-rs")]
+        state.field(&fn64_cpu_runtime::cpi::icache_tags());
+        // Under issue timing the next word can stall on the last one, too. The
+        // fields exist only there.
         #[cfg(feature = "recomp-rs")]
         if fn64_cpu_runtime::cpi::issue_timing() {
-            state.field(&fn64_cpu_runtime::cpi::icache_tags());
             state.field(&fn64_cpu_runtime::cpi::predecessor());
             // Peers can stop inside a step. The field exists only then.
             #[cfg(feature = "dynamic-mapped-runtime")]
@@ -2417,7 +2419,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v2");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v3");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {

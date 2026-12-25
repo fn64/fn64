@@ -999,7 +999,14 @@ fn emit_dense_bank_runner_inner(
                     domain.dynamic_turns,
                 );
             }
-            if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
+            let fault = MemFault::Fault {
+                pc: vram,
+                epc: vram,
+                branch_delay: false,
+                retired: "executed",
+                in_span: domain.issue_clock,
+            };
+            if !emit_cache(&mut out, instr, "executed + 1", fault)
                 && !emit_bank_eret(&mut out, instr, bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
@@ -1009,18 +1016,7 @@ fn emit_dense_bank_runner_inner(
                         &mut out, instr, vram, vram, false, bank, false,
                     ))
             {
-                emit_straight(
-                    &mut out,
-                    instr,
-                    vram,
-                    &MemFault::Fault {
-                        pc: vram,
-                        epc: vram,
-                        branch_delay: false,
-                        retired: "executed",
-                        in_span: domain.issue_clock,
-                    },
-                );
+                emit_straight(&mut out, instr, vram, &fault);
             }
             let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
             let next = vram + 4;
@@ -1338,7 +1334,14 @@ fn emit_sparse_bank_runner_inner(
                     domain.dynamic_turns,
                 );
             }
-            if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
+            let fault = MemFault::Fault {
+                pc: vram,
+                epc: vram,
+                branch_delay: false,
+                retired: "executed",
+                in_span: domain.issue_clock,
+            };
+            if !emit_cache(&mut out, instr, "executed + 1", fault)
                 && !emit_bank_eret(&mut out, instr, bank.bank)
                 && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank.bank, false)
                 && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank.bank, false)
@@ -1348,18 +1351,7 @@ fn emit_sparse_bank_runner_inner(
                         &mut out, instr, vram, vram, false, bank.bank, false,
                     ))
             {
-                emit_straight(
-                    &mut out,
-                    instr,
-                    vram,
-                    &MemFault::Fault {
-                        pc: vram,
-                        epc: vram,
-                        branch_delay: false,
-                        retired: "executed",
-                        in_span: domain.issue_clock,
-                    },
-                );
+                emit_straight(&mut out, instr, vram, &fault);
             }
             let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
             let next = vram
@@ -1862,22 +1854,19 @@ fn emit_resolve_transfer(out: &mut String, bank: BankId, target: u32, indent: us
     );
 }
 
-/// Fixed turns already model CACHE under the block clock. Resident code
-/// joins them under the issue clock, including executed delay slots.
-fn emit_cache_model(out: &mut String, instr: Instruction, dynamic_turns: bool) -> bool {
+/// `CACHE`, which reads and writes the tags of the instruction cache. `words` is
+/// how many words of the turn it is the last of. A span never runs one, so there
+/// is no such arm on the issue clock.
+fn emit_cache(out: &mut String, instr: Instruction, words: &str, fault: MemFault) -> bool {
     let Instruction::Cache { op, base, off } = instr else {
         return false;
     };
-    if !dynamic_turns {
-        out.push_str("            clock!(only_issue {\n");
-    }
     let _ = writeln!(
         out,
-        "            fn64_cpu_runtime::cpi::cache_instruction({op}, Rdram::eff_addr(ctx.r({base}), {off}) as u32);"
+        "            if let Err(__fa) = fn64_cpu_runtime::cpi::cache_instruction(ctx, {op}, {}, Some(fn64_cpu_runtime::cpi::TurnFetch::generated(entry.pc.get(), {words}))) {{ {} }}",
+        fault.address(base, off),
+        fault.finish()
     );
-    if !dynamic_turns {
-        out.push_str("            });\n");
-    }
     true
 }
 
@@ -1970,25 +1959,21 @@ fn emit_bank_control_transfer(
                     domain.dynamic_turns,
                 );
             }
-            if !emit_cache_model(out, delay, domain.dynamic_turns)
+            let fault = MemFault::Fault {
+                pc: delay_vram,
+                epc: vram,
+                branch_delay: true,
+                retired: "(executed - 2)",
+                in_span: domain.issue_clock,
+            };
+            if !emit_cache(out, delay, "executed", fault)
                 && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                 && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
                 && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
                 && (domain.issue_clock
                     || !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true))
             {
-                emit_straight(
-                    out,
-                    delay,
-                    delay_vram,
-                    &MemFault::Fault {
-                        pc: delay_vram,
-                        epc: vram,
-                        branch_delay: true,
-                        retired: "(executed - 2)",
-                        in_span: domain.issue_clock,
-                    },
-                );
+                emit_straight(out, delay, delay_vram, &fault);
             }
             if !domain.issue_clock {
                 let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");

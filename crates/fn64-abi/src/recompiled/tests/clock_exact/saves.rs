@@ -198,32 +198,20 @@ fn with_peer<R>(
     check(&|| crate::simulation_state_digest().unwrap())
 }
 
-/// Recordings pin the v2 digest for the same state. The post-IPL3 chip
-/// defaults changed in #1157, so also recreate the original #1150 state.
+/// Recordings hold such digests, so the value for the same state may change only
+/// with the digest's domain. This is the one of version 3 (#1160).
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
         select_clock(TimingRevision::Block);
-        let hex = || {
-            digest()
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
+        let hex: String = digest()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         assert_eq!(
-            hex(),
-            "139567c8a698c0dab05bb6adae73a40fe171d1d5be3442c015bd21d5a974d6b3"
-        );
-        // Broadcast the old DELAY and RAS_INTERVAL to all four chips.
-        assert!(crate::pi::write_raw_mmio_word(
-            0xffff_ffff_a3f8_0008,
-            0x1808_1808
-        ));
-        assert!(crate::pi::write_raw_mmio_word(0xffff_ffff_a3f8_0018, 0));
-        assert_eq!(
-            hex(),
-            "c51b953a9f16bad5166c050dfcf7cab00f445fa8a13f75172fec1be332ba9d6a"
+            hex,
+            "5d03771b06bbb8acbdaf5241e8c0ac05094bceea9c7f9d9e8667299a74d92292"
         );
     });
 }
@@ -238,13 +226,14 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
         assert_ne!(base, after_load);
         cpi::flush_predecessor();
         assert_eq!(base, digest());
-        cpi::icache_op(0, PC, None);
+        warm_icache(&[GuestPc::new(PC + 0x4000)]);
         assert_ne!(base, digest());
 
+        // `CACHE` Index Load Tag reads a tag on either clock.
         select_clock(TimingRevision::Block);
-        let block = digest();
-        cpi::reset_icache();
-        assert_eq!(block, digest());
+        let cold = digest();
+        warm_icache(&[GuestPc::new(PC + 0x8000)]);
+        assert_ne!(cold, digest());
     });
 }
 

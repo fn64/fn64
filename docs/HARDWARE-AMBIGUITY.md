@@ -1924,3 +1924,32 @@ that path.
   games run in Kernel mode with `RE=0`, where the fast path is unchanged.
 - **Capture.** Run nemu64-test's `RE` suite on a console, plus an `RE=1` User
   mode `LW` to a mapped device word.
+
+## 57. Tags and operands of CACHE
+
+- **Decision** (`cache_instruction` in `crates/fn64-cpu-runtime/src/cpi.rs`).
+  The instruction cache keeps a page frame number and a valid bit per line.
+  Index Invalidate leaves the page of its own operand there, invalid. Hit
+  Invalidate keeps the page. Index Store Tag takes the page from TagLo and the
+  valid bit from the upper bit of PState, so state 1 is invalid and state 3
+  valid. Index Load Tag returns that page with PState 2 or 0. MTC0 and MFC0 keep
+  all 32 bits of TagLo. The operand of every operation has to be word-aligned and
+  mapped, or raises what a load word raises, before any effect.
+- **Sources.** The *VR4300 User's Manual* (CACHE, p.405) gives the operations and
+  lists TLB Refill, TLB Invalid and Address Error for all of them. MIT
+  nemu64-test 3.0.0
+  ([icache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cache/icache.rs),
+  [icache_cache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/icache_cache.rs))
+  checks the tags after each operation. ISC ares
+  ([interpreter-ipu.cpp](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/cpu/interpreter-ipu.cpp))
+  does the same with the tags and translates every operand as a word read.
+- **Not settled.** Operations 3 and 7 on the instruction cache have no name in the
+  manual; here they check the operand and do nothing else.
+- **Not modelled.** The bytes of a line, so stale instructions never run. The
+  data cache: its operations check the operand and leave TagLo alone. The time a
+  Fill or a write back takes on the bus. The whole-function lanes, where `CACHE`
+  does nothing.
+- **Affected ROMs.** None known. The corpus was not searched for operands that
+  are misaligned or unmapped.
+- **Capture.** Run operations 3 and 7 on a line with a known tag and load the tag
+  afterwards. Time a Fill with Count.

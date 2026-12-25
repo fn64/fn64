@@ -1033,9 +1033,9 @@ pub enum Instruction {
     },
 
     // --- Cache / synchronization ---
-    /// Cache operation. `CACHE op, off(base)`. On a recompiled title the host
-    /// rdram is already coherent, so this is a semantic no-op (emitted with a
-    /// comment), matching how every N64 static/dynamic recompiler treats it.
+    /// Cache operation. `CACHE op, off(base)`. The host rdram is always
+    /// coherent, so it moves no data. It checks its operand and works on the
+    /// instruction-cache tags (`cpi::cache_instruction`).
     Cache {
         op: u8,
         base: Reg,

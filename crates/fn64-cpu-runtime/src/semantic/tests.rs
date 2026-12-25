@@ -858,7 +858,8 @@
             // fn64 instead, such as a TLB entry that equals another.
             let reserved =
                 decode(word).is_64_bit_operation() && ctx.reserves_64_bit_operations();
-            if decode(word).requires_cop0() && ctx.cop0_usable() && !reserved {
+            let cache = matches!(decode(word), Instruction::Cache { .. });
+            if decode(word).requires_cop0() && ctx.cop0_usable() && !reserved && !cache {
                 assert!(!foretold, "{word:#010x}");
                 continue;
             }

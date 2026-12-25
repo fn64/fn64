@@ -3688,7 +3688,7 @@ mod tests {
             0x24a5_0001, // addiu $a1, $a1, 1
             0x0800_0105, // j     0x8000_0414 (loop)
             0x0000_0000, // nop
-            0xbc10_0000, // done: cache 0x10, 0($zero)
+            0xbcb0_fffc, // done: cache 0x10, -4($a1)
             0x8fbf_000c, // lw    $ra, 12($sp)
             0x27bd_0010, // addiu $sp, $sp, 16
             0x0808_0000, // j     0x8020_0000
