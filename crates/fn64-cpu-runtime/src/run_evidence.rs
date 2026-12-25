@@ -126,7 +126,9 @@ pub(crate) fn rejected(ctx: &mut RecompContext, run: BlockRun) -> BlockRun {
 
 #[derive(Default, Debug)]
 pub(crate) struct Provenance {
-    pub local_chain: Option<crate::c_turn::Chain>,
+    pub c_runner: bool,
+    pub local_range: Range<u32>,
+    pub extra_turns: u32,
     pub indirect: Option<PendingTransfer>,
     interrupted: Option<PendingTransfer>,
     failed_fetch: Option<FailedFetch>,
@@ -311,14 +313,15 @@ pub(crate) fn generated_with_origin(
     observe(|state| {
         let origin_counts = state.counts.native.origin_mut(origin);
         origin_counts.instructions += u64::from(result.instructions);
-        origin_counts.entries += 1;
+        let turns = 1 + u64::from(ctx.provenance.extra_turns);
+        origin_counts.entries += turns;
         if identified {
-            state.counts.verified_aot_entries += 1;
+            state.counts.verified_aot_entries += turns;
             if pending.is_some_and(|pending| pending.run == state.id) {
                 state.counts.verified_indirect_transfers += 1;
             }
         } else {
-            state.counts.unidentified_runner_entries += 1;
+            state.counts.unidentified_runner_entries += turns;
         }
     });
     result

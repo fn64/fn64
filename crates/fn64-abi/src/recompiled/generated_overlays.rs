@@ -172,6 +172,15 @@ impl AdoptedOverlays {
         self.banks.binary_search(&bank).is_err() && !self.in_resident_gap(start.get())
     }
 
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn only_resident(&self, range: Range<u32>) -> bool {
+        self.banks.is_empty()
+            && !self
+                .resident_gaps
+                .iter()
+                .any(|gap| gap.start < range.end && range.start < gap.end)
+    }
+
     pub(super) fn in_resident_gap(&self, pc: u32) -> bool {
         let after = self.resident_gaps.partition_point(|gap| gap.start <= pc);
         after > 0 && pc < self.resident_gaps[after - 1].end

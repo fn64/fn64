@@ -693,6 +693,10 @@ struct CatalogGenerationTransferResolverV1<'a, G> {
 impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferResolverV1<'_, G> {
     const RETIRES_NATIVE_IMAGES: bool = G::RETIRES_NATIVE_IMAGES;
 
+    fn local_transfers_settled(&self, range: std::ops::Range<u32>) -> bool {
+        self.late_hosts.local_transfers_settled(range)
+    }
+
     #[inline]
     fn needs_caller(&self, target_pc: GuestPc, ctx: &RecompContext, mem: &Rdram<'_>) -> bool {
         self.late_hosts.entry_unsettled(target_pc, ctx, mem)

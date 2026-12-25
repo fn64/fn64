@@ -111,6 +111,7 @@ command. The private result includes source hashes for replay.
 
 The opt-in C shard check compares resident and fixed turns with the Rust
 emitters and checks synthetic programs against dynamic blocks. It includes
-local jump loops, faulting slots, live code changes and budget limits. See
+local jump loops with runner invocation counts, write-observer timing,
+run evidence, faulting slots, live code changes and budget limits. See
 [the fast loop](../../docs/FAST-LOOP.md#experimental-c-fixed-turns).
 This is a compiler experiment and grants no compatibility stage.

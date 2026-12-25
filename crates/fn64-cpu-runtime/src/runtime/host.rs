@@ -529,6 +529,16 @@ impl ExecutionState {
         self.read_observer.get().is_some()
     }
 
+    pub(crate) fn native_lookup_pending(&self) -> bool {
+        self.native_image_written.get()
+    }
+
+    pub(crate) fn unobserved_epochs(&self) -> Option<(*mut u64, *const std::cell::Cell<u64>)> {
+        let writes = &self.guest_writes;
+        (writes.write_observer.get().is_none() && writes.boundary_observer.get().is_none())
+            .then(|| (writes.epoch.as_ptr(), writes.page_epochs.as_ptr()))
+    }
+
     fn retired(&self) -> (u32, u32) {
         (self.retired_before_turn.get(), self.retired_in_turn.get())
     }
@@ -1409,6 +1419,18 @@ pub fn notify_bootstrap_or_import_write(offset: u32, len: u32) {
     notify_attributed_guest_write(WriterChannel::BootstrapOrImport, offset, len);
 }
 
+pub(crate) fn c_store_allowed() -> bool {
+    WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) == WATCH_DISABLED
+}
+
+pub(crate) fn publish_c_store(offset: u32, width: u32, value: u32) {
+    if width == 2 {
+        notify_cpu_instruction_store16(offset, value as u16);
+    } else {
+        notify_cpu_instruction_store_aligned(offset, width);
+    }
+}
+
 /// Notify one aligned CPU halfword store after the visible bytes commit.
 #[inline]
 fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
@@ -1508,6 +1530,11 @@ impl<'a> Rdram<'a> {
                 external_writers: state.external_writers.get(),
             })
         })
+    }
+
+    /// C stores publish to the same page journal before the next instruction.
+    pub(crate) fn c_turn_storage(&mut self) -> &mut [u8] {
+        self.mem
     }
 
     /// Borrow the shared backing allocation at the runtime ABI seam. Normal

@@ -1,43 +1,58 @@
 //! Block-clock host for C resident and fixed turns. Generated code borrows
-//! writable GPRs and returns an effect. Memory and typed exits stay in Rust.
+//! GPRs, RDRAM and clock cells. Rust owns checked operations and typed exits.
 use crate::semantic::{self, FaultSite, Step, StepFault};
 use crate::{
     cpi, finalize_executable_write_exit, post_straight_instruction_exit, BankId, BlockExit,
-    BlockRun, CpuFault, CpuFaultKind, DispatchError, DispatchRun, ExecutionKey, GuestPc,
-    InstructionBudget, Rdram, RecompContext, VerifiedTurn, WidePc,
+    BlockRun, CpuFault, CpuFaultKind, ExecutionKey, GuestPc, InstructionBudget, Rdram,
+    RecompContext, VerifiedTurn, WidePc,
 };
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
-/// A generated loop receives no execution authority. Its callback performs
-/// the same dispatcher iteration as an unlinked turn, including admission.
-pub type Chain = fn(&mut dyn FnMut() -> u32);
-type Decision = Result<ControlFlow<DispatchRun, Option<(Chain, u32)>>, DispatchError>;
+/// Synchronous borrow used by the paired C unit only. The pointers into TLS
+/// address Cell storage, never the surrounding execution state.
+#[repr(C)]
+pub struct Hot {
+    regs: *mut u64,
+    ram: *mut u8,
+    tags: *mut u32,
+    epoch: *mut u64,
+    pages: *mut u64,
+    publish: extern "C-unwind" fn(u32, u32, u32, u32, u32) -> u32,
+    exit: Effect,
+    len: u32,
+    lo: u32,
+    hi: u32,
+    cond: u32,
+    stores: u32,
+    pc: u32,
+    budget: u32,
+    completed: u32,
+    turns: u32,
+    stalls: u32,
+    prefix: u32,
+}
 
-pub(crate) fn dispatch(
-    mut step: impl FnMut(bool) -> Decision,
-) -> Result<DispatchRun, DispatchError> {
-    let mut decision = step(false);
-    loop {
-        let drive = match decision? {
-            ControlFlow::Break(run) => return Ok(run),
-            ControlFlow::Continue(None) => {
-                decision = step(false);
-                continue;
-            }
-            ControlFlow::Continue(Some((drive, _))) => drive,
-        };
-        let mut result = None;
-        drive(&mut || {
-            let next = step(true);
-            let pc = match &next {
-                Ok(ControlFlow::Continue(Some((_, pc)))) => *pc,
-                _ => u32::MAX,
-            };
-            result = Some(next);
-            pc
-        });
-        decision = result.expect("generated chain must attempt the linked turn");
+// An installed observer must see the committed bytes, exact instruction time,
+// and all preceding fetch charges before it can request a boundary.
+extern "C-unwind" fn publish(
+    offset: u32,
+    width: u32,
+    value: u32,
+    retired: u32,
+    stalls: u32,
+) -> u32 {
+    use crate::runtime::*;
+    if stalls != 0 {
+        crate::charge_cpu_stall_cycles(stalls);
     }
+    let before = mmio_stall_cycles();
+    set_mmio_turn_retired(retired);
+    publish_c_store(offset, width, value);
+    with_execution(|e| {
+        u32::from(
+            post_instruction_boundaries_pending() || e.reads_are_observed() || !c_store_allowed(),
+        ) | (u32::from(e.native_lookup_pending() || mmio_stall_cycles() != before) << 1)
+    })
 }
 
 pub const NEEDS_COP1: u16 = 1 << 8;
@@ -104,10 +119,10 @@ pub struct Shard<'a> {
     pub extent: Range<u32>,
     pub base: u32,
     pub words: &'a [u32],
-    pub chain: Option<Chain>,
+    pub hot: fn(&mut Hot),
     pub entries: Entries<'a>,
     pub costs: &'a [Cost],
-    pub operation: fn(u32, &mut [u64; 31], u32, u32) -> Effect,
+    pub operation: extern "C" fn(u32, &mut [u64; 31], u32, u32) -> Effect,
 }
 
 impl Shard<'_> {
@@ -159,9 +174,138 @@ impl Shard<'_> {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> BlockRun {
+        let range = std::mem::take(&mut ctx.provenance.local_range);
+        ctx.provenance.c_runner = true;
+        let pc = entry.pc.get();
+        let len = mem.as_slice().len().min(crate::runtime::RDRAM_LEN) as u32 & !3;
+        let fast = entry.bank == self.bank
+            && pc & 3 == 0
+            && ctx.in_kernel_mode()
+            && self.base.wrapping_sub(0x8000_0000) < len
+            && self.words.len() <= (len - (self.base - 0x8000_0000)) as usize / 4
+            && !cfg!(feature = "diagnostic-targeted-checkpoint");
+        if fast {
+            let outcome = crate::runtime::with_execution(|e| {
+                if e.reads_are_observed() || crate::runtime::post_instruction_boundaries_pending() {
+                    return None;
+                }
+                let tags = e.clock.c_turn_tags()?;
+                let (epoch, pages) = e
+                    .unobserved_epochs()
+                    .unwrap_or((std::ptr::null_mut(), std::ptr::null()));
+                let chain = !e.native_lookup_pending() && ctx.count_is_settled();
+                let mut hot = Hot {
+                    regs: ctx.writable_gprs().as_mut_ptr(),
+                    ram: mem.c_turn_storage().as_mut_ptr(),
+                    tags: tags.cast_mut().cast(),
+                    epoch,
+                    pages: pages.cast_mut().cast(),
+                    publish,
+                    exit: Effect {
+                        value: 0,
+                        dest: 0,
+                        kind: Kind::Write as u32,
+                    },
+                    len,
+                    lo: range.start,
+                    hi: if chain { range.end } else { 0 },
+                    cond: u32::from(ctx.fpu_cond)
+                        | (u32::from(ctx.cop0_cond) << 1)
+                        | (u32::from(ctx.cop0_status & (1 << 29) != 0) << 2),
+                    stores: u32::from(crate::runtime::c_store_allowed()),
+                    pc,
+                    budget: budget.get(),
+                    completed: 0,
+                    turns: 0,
+                    stalls: 0,
+                    prefix: 0,
+                };
+                (self.hot)(&mut hot);
+                Some(hot)
+            });
+            if let Some(h) = outcome {
+                if h.stalls != 0 {
+                    crate::charge_cpu_stall_cycles(h.stalls);
+                }
+                ctx.advance_cop0_random(h.completed + h.prefix);
+                if h.turns != 0 && h.prefix == 0 {
+                    ctx.provenance.extra_turns = h.turns - 1;
+                    return BlockRun::new(self.transfer(h.pc), h.completed);
+                }
+                let budget = InstructionBudget::new(h.budget).unwrap();
+                if h.exit.kind >= Kind::Transfer as u32 {
+                    let first = ((h.pc - self.base) / 4) as usize;
+                    let last = first + h.prefix as usize - 1;
+                    let stall = self.costs[last].through - self.costs[first].through
+                        + u32::from(self.costs[first].own);
+                    let mut retired = h.prefix;
+                    let exit = self.pair_exit(
+                        h.exit,
+                        h.pc + 4 * (h.prefix - 2),
+                        self.words[last - 1],
+                        budget,
+                        ctx,
+                        &mut retired,
+                    );
+                    cpi::charge_turn(h.pc, h.prefix, stall);
+                    ctx.provenance.extra_turns = h.turns;
+                    return BlockRun::new(
+                        finalize_executable_write_exit(self.bank, exit),
+                        h.completed + retired,
+                    );
+                }
+                if h.prefix != 0
+                    && h.exit.kind == Kind::Write as u32
+                    && !crate::runtime::post_instruction_boundaries_pending()
+                {
+                    let first = ((h.pc - self.base) / 4) as usize;
+                    let more = match self.entries {
+                        Entries::Resident(n) => first + (h.prefix as usize) < n,
+                        Entries::Fixed(table) => h.prefix < u32::from(table[first] & 255),
+                    };
+                    if !more || h.prefix == h.budget {
+                        let last = first + h.prefix as usize - 1;
+                        let stall = self.costs[last].through - self.costs[first].through
+                            + u32::from(self.costs[first].own);
+                        let next = h.pc + 4 * h.prefix;
+                        let exit = if more {
+                            BlockExit::Checkpoint(self.key(next))
+                        } else {
+                            self.transfer(next)
+                        };
+                        cpi::charge_turn(h.pc, h.prefix, stall);
+                        ctx.provenance.extra_turns = h.turns;
+                        return BlockRun::new(exit, h.completed + h.prefix);
+                    }
+                }
+                let finish =
+                    || self.finish_turn(self.key(h.pc), budget, ctx, mem, h.prefix, Some(h.exit));
+                let mut result = if h.completed == 0 {
+                    finish()
+                } else {
+                    crate::with_mmio_turn(h.completed, finish)
+                };
+                result.instructions += h.completed;
+                ctx.provenance.extra_turns = h.turns;
+                return result;
+            }
+        }
+        self.finish_turn(entry, budget, ctx, mem, 0, None)
+    }
+
+    #[inline]
+    fn finish_turn(
+        &self,
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        mut retired: u32,
+        hot_exit: Option<Effect>,
+    ) -> BlockRun {
         let base = entry.pc.get();
         let mut stall = 0;
-        let mut retired = 0;
+
         let mut unfetched = 0;
         let exit = 'run: {
             if entry.bank != self.bank {
@@ -203,15 +347,40 @@ impl Shard<'_> {
                     }
                     let checked =
                         &self.words[first..first + len + usize::from(flags & CHECK_NEXT != 0)];
-                    let code = match VerifiedTurn::begin(entry, checked, mem) {
-                        Ok(code) => code,
-                        Err(exit) => break 'run exit,
+                    let code = if retired != 0 {
+                        VerifiedTurn::after_c_prefix()
+                    } else {
+                        match VerifiedTurn::begin(entry, checked, mem) {
+                            Ok(code) => code,
+                            Err(exit) => break 'run exit,
+                        }
                     };
                     (&checked[..len], Some(code))
                 }
             };
             // Remove the prefix including the incoming interlock at this entry.
             let before = self.costs[first].through - u32::from(self.costs[first].own);
+            if retired != 0 {
+                stall = self.costs[first + retired as usize - 1].through - before;
+                let op = hot_exit.unwrap();
+                let more = (retired as usize) < turn.len();
+                let next = base + retired * 4;
+                if let Some(exit) = post_straight_instruction_exit(
+                    self.bank,
+                    GuestPc::new(next),
+                    retired,
+                    budget,
+                    more,
+                ) {
+                    break 'run exit;
+                }
+                if !more {
+                    break 'run self.transfer(next);
+                }
+                if op.kind() == Kind::Checked {
+                    break 'run self.resolve(next);
+                }
+            }
             loop {
                 let i = retired as usize;
                 let pc = base + retired * 4;
@@ -355,66 +524,74 @@ impl Shard<'_> {
                     }
                 }
                 retired += 2;
-                let target = op.value as u32;
-                if kind == Kind::Yield {
-                    break 'run BlockExit::Yield(self.key(pc));
-                }
-                if matches!(kind, Kind::Jump | Kind::JumpLink) {
-                    if let Some(wide) = WidePc::new(op.value) {
-                        ctx.wide_pc = Some(wide);
-                        break 'run BlockExit::WideTransfer {
-                            source_bank: self.bank,
-                        };
-                    }
-                    ctx.record_indirect_transfer(
-                        self.bank.get(),
-                        pc,
-                        (word >> 21 & 31) as u8,
-                        target,
-                        (kind == Kind::JumpLink).then_some(resume),
-                    );
-                    if kind == Kind::Jump && ctx.is_thread_return(target) {
-                        break 'run BlockExit::ThreadReturn;
-                    }
-                    if target & 3 != 0 {
-                        let at = self.key(target);
-                        if retired >= budget.get() {
-                            break 'run BlockExit::Checkpoint(at);
-                        }
-                        retired += 1;
-                        unfetched = 1;
-                        break 'run BlockExit::Fault(CpuFault::instruction_address_error(at));
-                    }
-                }
-                if matches!(kind, Kind::Transfer | Kind::Call) {
-                    if let Some(region) = crate::execution::UnbackedFetchRegion::classify(target) {
-                        break 'run BlockExit::Fault(CpuFault {
-                            at: self.key(target),
-                            kind: CpuFaultKind::UnbackedTransferTarget { region },
-                        });
-                    }
-                }
-                if matches!(kind, Kind::Call | Kind::JumpLink) {
-                    break 'run BlockExit::ResolveCall {
-                        source_bank: self.bank,
-                        target_pc: GuestPc::new(target),
-                        resume: self.key(resume),
-                    };
-                }
-                if matches!(kind, Kind::Transfer | Kind::Fallthrough | Kind::Annul) {
-                    let len = match self.entries {
-                        Entries::Fixed(table) => table.len(),
-                        Entries::Resident(n) => n,
-                    };
-                    if target.wrapping_sub(self.base) / 4 < len as u32 {
-                        ctx.provenance.local_chain = self.chain;
-                    }
-                }
-                break 'run self.transfer(target);
+                let fetched = retired;
+                let exit = self.pair_exit(op, pc, word, budget, ctx, &mut retired);
+                unfetched = retired - fetched;
+                break 'run exit;
             }
         };
         cpi::charge_turn(base, retired - unfetched, stall);
         BlockRun::new(finalize_executable_write_exit(self.bank, exit), retired)
+    }
+
+    #[inline(always)]
+    fn pair_exit(
+        &self,
+        op: Effect,
+        pc: u32,
+        word: u32,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        retired: &mut u32,
+    ) -> BlockExit {
+        let kind = op.kind();
+        let resume = pc + 8;
+        let target = op.value as u32;
+        if kind == Kind::Yield {
+            return BlockExit::Yield(self.key(pc));
+        }
+        if matches!(kind, Kind::Jump | Kind::JumpLink) {
+            if let Some(wide) = WidePc::new(op.value) {
+                ctx.wide_pc = Some(wide);
+                return BlockExit::WideTransfer {
+                    source_bank: self.bank,
+                };
+            }
+            ctx.record_indirect_transfer(
+                self.bank.get(),
+                pc,
+                (word >> 21 & 31) as u8,
+                target,
+                (kind == Kind::JumpLink).then_some(resume),
+            );
+            if kind == Kind::Jump && ctx.is_thread_return(target) {
+                return BlockExit::ThreadReturn;
+            }
+            if target & 3 != 0 {
+                let at = self.key(target);
+                if *retired >= budget.get() {
+                    return BlockExit::Checkpoint(at);
+                }
+                *retired += 1;
+                return BlockExit::Fault(CpuFault::instruction_address_error(at));
+            }
+        }
+        if matches!(kind, Kind::Transfer | Kind::Call) {
+            if let Some(region) = crate::execution::UnbackedFetchRegion::classify(target) {
+                return BlockExit::Fault(CpuFault {
+                    at: self.key(target),
+                    kind: CpuFaultKind::UnbackedTransferTarget { region },
+                });
+            }
+        }
+        if matches!(kind, Kind::Call | Kind::JumpLink) {
+            return BlockExit::ResolveCall {
+                source_bank: self.bank,
+                target_pc: GuestPc::new(target),
+                resume: self.key(resume),
+            };
+        }
+        self.transfer(target)
     }
 }
 
@@ -488,6 +665,18 @@ impl Straight {
         if effect.kind() == Kind::Write {
             ctx.advance_cop0_random(effect.value as u32);
             return Ok(effect.value as u32);
+        }
+        // The same typed Status access as the dense emitter. Other COP0
+        // registers retain the semantic kernel's Count/Compare and TLB paths.
+        if word & 0xffe0_ffff == 0x4000_6000 && ctx.cop0_usable() {
+            ctx.set_r32((word >> 16 & 31) as u8, ctx.read_cop0(12) as i32);
+            ctx.advance_cop0_random(1);
+            return Ok(1);
+        }
+        if word & 0xffe0_ffff == 0x4080_6000 && ctx.cop0_usable() {
+            ctx.write_cop0_64_interior(12, ctx.r((word >> 16 & 31) as u8), retired);
+            ctx.advance_cop0_random(1);
+            return Ok(1);
         }
         if let Some(access) = integer_access(word, ctx, mem, retired) {
             return match access {

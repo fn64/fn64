@@ -530,6 +530,7 @@ fn compare_in(
 }
 
 thread_local! {
+    static RUNNER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CHAINED_SHARDS: std::cell::Cell<&'static [Shard]> = const { std::cell::Cell::new(&[]) };
 }
 
@@ -540,6 +541,7 @@ fn run_chained_shard(
     mem: &mut Rdram,
 ) -> BlockRun {
     let pc = entry.pc.get();
+    RUNNER_CALLS.set(RUNNER_CALLS.get() + 1);
     let shard = (CHAINED_SHARDS.get().iter()).find(|shard| (shard.start..shard.end).contains(&pc));
     (shard.expect("the compiled part has no holes").run)(entry, budget, ctx, mem)
 }
@@ -561,12 +563,17 @@ struct Chained {
 
 impl Chained {
     fn new(program: &'static Program) -> Self {
+        Self::with_history(program, false)
+    }
+
+    fn with_history(program: &'static Program, enabled: bool) -> Self {
         let (first, last) = (&program.shards[0], program.shards.last().unwrap());
         let compiled = first.start..last.end;
         let word = |va: u32| (va - program.code_va) as usize / 4;
         let words = program.code[word(compiled.start)..word(compiled.end)].to_vec();
         let start = GuestPc::new(compiled.start);
         let mut blocks = BlockProgram::new();
+        blocks.set_execution_destination_history_enabled(enabled);
         blocks
             .register(
                 CodeBank::new(BANK, start, words).unwrap(),

@@ -18,6 +18,13 @@ pub struct VerifiedTurn {
 }
 
 impl VerifiedTurn {
+    /// C has checked the full turn and rechecked its suffix after each store.
+    pub(crate) fn after_c_prefix() -> Self {
+        Self {
+            writes: GuestWriteMark::now(),
+        }
+    }
+
     /// Compare `words`, compiled for the direct-mapped code at `entry`, with
     /// live memory. The error is the exit that refuses the turn.
     #[inline]

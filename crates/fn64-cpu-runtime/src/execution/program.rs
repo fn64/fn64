@@ -964,6 +964,7 @@ struct Link {
     generation: u32,
     key: ExecutionKey,
     binding: RunnerBinding,
+    local: (u32, u32),
 }
 
 /// A link proves admission to an immutable bank, never residency of guest
@@ -986,16 +987,17 @@ impl Successors {
     }
 
     #[inline]
-    fn lookup(&self, key: ExecutionKey) -> Option<RunnerBinding> {
+    fn lookup(&self, key: ExecutionKey) -> Option<Link> {
         let link = self.slots.get()?[Self::index(key)].get()?;
-        (link.key == key && link.generation == self.generation.get()).then_some(link.binding)
+        (link.key == key && link.generation == self.generation.get()).then_some(link)
     }
 
-    fn insert(&self, key: ExecutionKey, binding: RunnerBinding) {
+    fn insert(&self, key: ExecutionKey, binding: RunnerBinding, local: std::ops::Range<u32>) {
         let slots = self
             .slots
             .get_or_init(|| vec![std::cell::Cell::new(None); Self::SLOTS].into_boxed_slice());
         slots[Self::index(key)].set(Some(Link {
+            local: (local.start, local.end),
             generation: self.generation.get(),
             key,
             binding,
@@ -1076,6 +1078,7 @@ impl BlockProgram {
     /// so runtime accounting separates unproven gap turns from proven resident code.
     pub fn set_resident_gaps(&mut self, bank: BankId, mut gaps: Vec<std::ops::Range<u32>>) {
         gaps.sort_by_key(|gap| (gap.start, gap.end));
+        self.links.invalidate();
         self.resident_gap_bank = Some(bank);
         self.resident_gaps = gaps;
     }
@@ -1093,6 +1096,32 @@ impl BlockProgram {
             }
         }
         runner_origin
+    }
+
+    // A local edge may skip catalog lookup only within one admitted span
+    // and one accounting origin. Gaps can split a dense resident span.
+    fn local_range(&self, entry: ExecutionKey, origin: crate::CodeOrigin) -> std::ops::Range<u32> {
+        let pc = entry.pc.get();
+        let spans = self.code.bank(entry.bank).unwrap().spans();
+        let span = &spans[spans.partition_point(|s| s.vram_start() <= entry.pc) - 1];
+        let mut range = span.vram_start().get()..span.vram_end().get();
+        if origin == crate::CodeOrigin::ProvenResident && self.resident_gap_bank == Some(entry.bank)
+        {
+            let after = self.resident_gaps.partition_point(|gap| gap.start <= pc);
+            if after > 0 {
+                let gap = &self.resident_gaps[after - 1];
+                if pc < gap.end {
+                    range.start = range.start.max(gap.start);
+                    range.end = range.end.min(gap.end);
+                } else {
+                    range.start = range.start.max(gap.end);
+                }
+            }
+            if let Some(next) = self.resident_gaps.get(after) {
+                range.end = range.end.min(next.start);
+            }
+        }
+        range
     }
 
     /// Admit one immutable physical code generation for canonical 32-bit
@@ -1161,6 +1190,7 @@ impl BlockProgram {
     /// Enable or suppress diagnostic execution history. Complete history is
     /// enabled by default; suppressing it also clears any retained entries.
     pub fn set_execution_destination_history_enabled(&mut self, enabled: bool) {
+        self.links.invalidate();
         self.execution_destination_history_suppressed = !enabled;
         if !enabled {
             self.execution_destinations.get_mut().clear();
@@ -1469,7 +1499,14 @@ impl BlockProgram {
                 entry.bank
             )
         });
-        self.links.insert(entry, binding);
+        let local = if self.execution_destination_history_suppressed {
+            self.local_range(entry, binding.2)
+        } else {
+            0..0
+        };
+        // Origin is fixed until set_resident_gaps invalidates these links.
+        let binding = (binding.0, binding.1, self.origin_for(entry, binding.2));
+        self.links.insert(entry, binding, local);
         self.run_generated(entry, budget, ctx, mem, binding)
     }
 
@@ -1485,9 +1522,8 @@ impl BlockProgram {
         budget: InstructionBudget,
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
-        (run, runner_artifact_identity, runner_origin): RunnerBinding,
+        (run, runner_artifact_identity, origin): RunnerBinding,
     ) -> BlockRun {
-        let origin = self.origin_for(entry, runner_origin);
         let result = crate::run_evidence::generated_with_origin(
             ctx,
             entry,
@@ -1599,9 +1635,7 @@ impl BlockProgram {
         let mut blocks = 0u32;
         let stall_at_entry = crate::mmio_stall_cycles();
 
-        use std::ops::ControlFlow;
-        let done = |run| Ok(ControlFlow::Break(run));
-        crate::c_turn::dispatch(|chained| loop {
+        loop {
             // Device-access stalls this dispatch incurs spend its budget like
             // retired instructions; a caller has already counted earlier ones.
             let stalled = crate::mmio_stall_cycles().saturating_sub(stall_at_entry);
@@ -1614,7 +1648,7 @@ impl BlockProgram {
                 || (instructions > 0 && crate::runtime::take_interrupt_window_boundary())
             {
                 ctx.provenance.resolved(entry);
-                return done(DispatchRun {
+                return Ok(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
                     instructions,
                     blocks,
@@ -1622,9 +1656,19 @@ impl BlockProgram {
             }
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
-            ctx.provenance.local_chain = None;
+            ctx.provenance.local_range = 0..0;
+            ctx.provenance.extra_turns = 0;
             let mut run = crate::with_mmio_turn(instructions, || {
-                if let Some(binding) = self.links.lookup(entry) {
+                if let Some(link) = self.links.lookup(entry) {
+                    let binding = link.binding;
+                    if link.local.1 != 0 && ctx.provenance.c_runner {
+                        let range = link.local.0..link.local.1;
+                        if !V::RETIRES_NATIVE_IMAGES
+                            || resolver.local_transfers_settled(range.clone())
+                        {
+                            ctx.provenance.local_range = range;
+                        }
+                    }
                     return self.run_generated(entry, turn_budget, ctx, mem, binding);
                 }
                 #[cfg(feature = "dev-interpreter")]
@@ -1633,7 +1677,8 @@ impl BlockProgram {
                 }
                 self.run(entry, turn_budget, ctx, mem)
             });
-            let local_chain = ctx.provenance.local_chain.take();
+            ctx.provenance.local_range = 0..0;
+            let extra_turns = std::mem::take(&mut ctx.provenance.extra_turns);
             finalize_executable_write_run(entry.bank, &mut run);
             match run.exit {
                 BlockExit::ExecutableWrite { .. }
@@ -1668,7 +1713,7 @@ impl BlockProgram {
                 //
                 // Only safe because `instructions == 0` -- the unit has not
                 // partially executed, so nothing is torn.
-                return done(DispatchRun {
+                return Ok(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
                     instructions,
                     blocks,
@@ -1701,7 +1746,7 @@ impl BlockProgram {
                 .checked_add(run.instructions)
                 .ok_or(DispatchError::InstructionCountOverflow)?;
             blocks = blocks
-                .checked_add(1)
+                .checked_add(1 + extra_turns)
                 .ok_or(DispatchError::BlockCountOverflow)?;
 
             if V::RETIRES_NATIVE_IMAGES {
@@ -1715,7 +1760,7 @@ impl BlockProgram {
                     _ => false,
                 };
                 if to_caller {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: run.exit,
                         instructions,
                         blocks,
@@ -1728,7 +1773,7 @@ impl BlockProgram {
                     source_bank,
                     resume,
                 } => {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: BlockExit::ExecutableWrite {
                             source_bank,
                             resume,
@@ -1742,7 +1787,7 @@ impl BlockProgram {
                     target_pc,
                     resume,
                 } => {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: BlockExit::ExecutableWriteResolveCall {
                             source_bank,
                             target_pc,
@@ -1753,14 +1798,14 @@ impl BlockProgram {
                     });
                 }
                 BlockExit::ExecutableWriteFault(fault) => {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: BlockExit::ExecutableWriteFault(fault),
                         instructions,
                         blocks,
                     });
                 }
                 BlockExit::ImageChanged { at, miss } => {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: BlockExit::ImageChanged { at, miss },
                         instructions,
                         blocks,
@@ -1768,11 +1813,6 @@ impl BlockProgram {
                 }
                 BlockExit::Transfer(next) => {
                     entry = next;
-                    if chained || local_chain.is_some() {
-                        return Ok(ControlFlow::Continue(
-                            local_chain.map(|drive| (drive, next.pc.get())),
-                        ));
-                    }
                     continue;
                 }
                 BlockExit::ResolveTransfer {
@@ -1786,14 +1826,11 @@ impl BlockProgram {
                 } => match resolver.resolve_call_in(source_bank, target_pc, resume, ctx, mem) {
                     Ok(CallResolution::Guest(next)) => {
                         entry = next;
-                        if chained {
-                            return Ok(ControlFlow::Continue(None));
-                        }
                         continue;
                     }
                     Ok(CallResolution::Host) => {
                         ctx.provenance = Default::default();
-                        return done(DispatchRun {
+                        return Ok(DispatchRun {
                             exit: BlockExit::HostCall {
                                 vram: target_pc,
                                 resume,
@@ -1803,7 +1840,7 @@ impl BlockProgram {
                         });
                     }
                     Ok(CallResolution::Revalidate) => {
-                        return done(DispatchRun {
+                        return Ok(DispatchRun {
                             exit: BlockExit::ResolveCall {
                                 source_bank,
                                 target_pc,
@@ -1817,14 +1854,14 @@ impl BlockProgram {
                 },
                 BlockExit::Fault(fault) => {
                     if !vector_exceptions && matches!(fault.kind, CpuFaultKind::Exception { .. }) {
-                        return done(DispatchRun {
+                        return Ok(DispatchRun {
                             exit: BlockExit::Fault(fault),
                             instructions,
                             blocks,
                         });
                     }
                     let Some(vector) = fault.enter_exception(ctx) else {
-                        return done(DispatchRun {
+                        return Ok(DispatchRun {
                             exit: run.exit,
                             instructions,
                             blocks,
@@ -1833,7 +1870,7 @@ impl BlockProgram {
                     resolver.resolve(fault.at.bank, vector)
                 }
                 exit => {
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit,
                         instructions,
                         blocks,
@@ -1842,24 +1879,19 @@ impl BlockProgram {
             };
 
             match resolution {
-                Ok(next) => {
-                    entry = next;
-                    if chained {
-                        return Ok(ControlFlow::Continue(None));
-                    }
-                }
+                Ok(next) => entry = next,
                 Err(fault) => {
                     if fault.kind != CpuFaultKind::NoActiveGeneration {
                         crate::run_evidence::unsupported(ctx, fault);
                     }
-                    return done(DispatchRun {
+                    return Ok(DispatchRun {
                         exit: BlockExit::Fault(fault),
                         instructions,
                         blocks,
                     });
                 }
             }
-        })
+        }
     }
 }
 

@@ -322,25 +322,35 @@ above and a fresh private output path for each build. This experiment requires
 Clang on PATH and rejects `--driver-cache`.
 
 The C99 emitter follows this repository's `TurnBlock`, dense `emit/mod.rs`,
-`ops.rs` and `semantic/mod.rs`. It uses the same shard cuts, architectural
-lookahead and live image rules. Each unit owns immutable words, cumulative
-stall costs and, for fixed turns, entry flags. C computes integer results,
-branch decisions, links and indirect targets. It borrows GPRs 1 through 31
-and returns a `repr(C)` effect. A pure integer sequence can run together
-within the verified prefix and remaining budget when no per-instruction
-boundary is pending. A stale resident prefix falls back to checking each
-word so the first changed PC and preceding effects stay precise.
+`ops.rs` and `semantic/mod.rs`. Shard cuts, lookahead and turn boundaries
+follow the Rust emitters. Fixed entries check the full turn before starting
+and recheck the suffix after writes. Resident entries compare live words
+before retiring them. If a pure run differs, the checked path locates the
+first changed word and retires the preceding instructions.
 
-`fn64_cpu_runtime::c_turn` owns preflight, post-access checks, delay slots,
-Random advances, clock accounting and typed exits. It uses the same translated
-memory accessors and single-word semantic kernel as the Rust runtime, including
-the generated fetch prefix for CACHE. A local direct branch or fallthrough can
-enter a generated C loop. Its synchronous callback runs one iteration of
-`execution/program.rs` with the usual admission, interrupt, budget, fault and
-executable-write checks. The C bank runner remembers the last immutable shard
-range per thread to avoid searching it again. Calls, indirect jumps and exits
-leave the loop. The callback state is opaque to C. No dynamic block runs in
-this adapter.
+The generated loop in `turns/hot.h` borrows GPRs 1 through 31, the installed
+RDRAM slice and clock cells synchronously. Its direct accesses follow
+`runtime/host.rs`: aligned, sign-extended kernel KSEG0 addresses within both
+the backing and device bounds, native words, halfword XOR 2, byte XOR 3 and
+high word first in a doubleword. Unobserved stores advance the same global
+and page epochs. Installed write observers require a synchronous Rust
+notification after commit, including the halfword value. Read observers,
+watched stores, unaligned and device accesses use the checked path.
+Short resident blocks can specialize constant operation indices. A dense
+bank of at most 262,144 words can index static shard descriptors directly.
+C compile units cap the number of shards at 96 in addition to the word cap.
+
+Only the dispatcher can authorize an internal direct edge. It caches the
+admitted span and accounting origin on each successor link. The target must
+also be in the same C shard. Destination history, unresolved late bindings,
+pending lookups and interrupt requests prevent chaining. Raw runner calls
+retain a single turn. Calls, indirect targets, trapping operations, COP0,
+COP1 and crossed shard boundaries return to Rust. The C loop charges
+completed turns using the Block-clock prefix and I-cache rules in `cpi.rs`
+and spends those stalls before admitting the next turn. Rust applies the
+accumulated Random advance, preserves the current turn's offset on a checked
+exit and credits all completed blocks and native entries. No dynamic block
+runs inside the adapter.
 
 The private shard cache holds C objects beside the Rust archives. The key
 covers the generated source, exact C flags, compiler path and binary digest,
@@ -433,6 +443,49 @@ keys. Sampling `c2e8d6f62dc7` showed active C chain frames, with the largest
 non-wait leaf count in `c_turn::Shard::run`. The loop still crosses into
 the Rust dispatcher on every linked turn. Moving more work into generated
 code while preserving those boundaries remains open.
+
+#### Inline C turns
+
+The C v3 loop removes the checked-dispatcher callback on admitted local
+edges. In the synthetic direct loop, a budget of 257 ran more than 50
+blocks with fewer than eight runner entries for both resident and fixed
+code. Enabling destination history restored one entry per block. The
+paired tests compare 960 raw Rust/C exits and 792 local dispatch cases
+(11 programs, two forms, three dispatcher modes and 12 budgets), including
+observer timing and native entry counts. The generated fixed-turn sweep
+checked 97,415 turns without a difference, of which 46,709 ran natively
+and 8,373 exercised chaining. The resident versus dynamic tests still
+distinguish their known discrepancies, including Count in a delay slot.
+
+The three lanes repeat the previous pilot protocol on the same machine.
+Rust O2 used the original pilot gate, C v2 used its release gate, and
+C v3 used a freshly rebuilt release gate and K10 libraries. Build times
+exclude building those tools. The cold runs start with separate empty
+shard caches. Warm runs reuse the cache and link a new executable.
+The fields/s medians use six rotating, untraced 120-field runs per lane.
+
+| Key | Lane | Cold (s) | Warm (s) | Warm hits / units | Fields/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `c2e8d6f62dc7` | Rust O2 | 39.79 | 3.53 | 17 / 17 | 81.11 |
+| `c2e8d6f62dc7` | C v2 | 4.55 | 3.89 | 17 / 17 | 46.28 |
+| `c2e8d6f62dc7` | C v3 | 5.05 | 3.93 | 28 / 28 | 76.74 |
+| `49acd3885f13` | Rust O2 | 17.40 | 5.14 | 2 / 2 | 164.56 |
+| `49acd3885f13` | C v2 | 6.04 | 5.54 | 2 / 2 | 145.09 |
+| `49acd3885f13` | C v3 | 5.63 | 5.42 | 10 / 10 | 165.84 |
+
+Separate CPU and field traces matched all 120 data rows byte for byte
+on each key across all three lanes. Headers agreed after removing only
+the artifact policy digest. All runs matched Rust's instruction counts
+by origin. Neither key executed a proven overlay image.
+
+Both C v3 cold builds took under six seconds. Relative to the Rust runs
+in this sample, C v3 trailed by 5.4% on `c2e8d6f62dc7` and led by 0.8%
+on `49acd3885f13`. Neither reached the earlier 84.94 and 170.02 fields/s
+respectively. A separate 1 ms sampling profile of the first key found
+245 leaf samples in thread-local access (`_tlv_get_addr`), 141 in
+`run_hot`, 140 in `Shard::finish_turn` and 117 in `Shard::run`. This
+identifies remaining work on checked exits and host access, without
+attributing the throughput gap to a single function.
 
 ### Reuse an exact field link
 

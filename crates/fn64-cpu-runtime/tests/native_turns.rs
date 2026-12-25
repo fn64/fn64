@@ -2103,6 +2103,36 @@ fn c_turn_local_jumps_match_rust_dispatch() {
         vec![ADDIU_T1, 0x1000_0002, NOP, NOP, 0x8fa8_0001, JR_RA, NOP],
         vec![ADDIU_T1, 0x1000_fffe, 0xae12_0000],
         vec![0x1000_0002, NOP, NOP, ADDIU_T1, 0x1000_fffb, NOP],
+        vec![0xafa9_0004, LW_T0_AGAIN, ADDIU_T1, 0x1000_fffc, NOP],
+        vec![
+            0xa7a9_0002,
+            0x87a8_0002,
+            0xa3a8_0001,
+            0x93a9_0001,
+            0x1000_fffb,
+            ADDIU_T1,
+        ],
+        vec![
+            ADDIU_T1,
+            0x1000_0001,
+            NOP,
+            ADDIU_T1,
+            0x400a_4800,
+            JR_RA,
+            NOP,
+        ],
+        vec![
+            ADDIU_T1,
+            0x1000_0001,
+            NOP,
+            ADDIU_T1,
+            0x8fa8_0001,
+            JR_RA,
+            NOP,
+        ],
+        vec![0xffa9_0000, 0xdfa8_0000, 0x1000_fffd, ADDIU_T1],
+        vec![0xafa9_0004, ADDIU_T1, 0x1000_fffd, 0xa7a9_0002],
+        vec![ADDIU_T1, 0x1000_fffe, 0xa3a9_0001],
     ]
     .into_iter()
     .enumerate()
@@ -2127,16 +2157,43 @@ fn c_turn_local_jumps_match_rust_dispatch() {
         }
         writeln!(main, "static REFERENCE:&[Program]=&[{table}];").unwrap();
         main.push_str(r#"
+        thread_local! {
+            static LOG: std::cell::RefCell<Vec<(GuestWriteEvent, u64)>> = Default::default();
+        }
+        fn remember(event: GuestWriteEvent) {
+            if event.range().0 >= DATA_VA - 0x8000_0000 {
+                LOG.with(|log| log.borrow_mut().push((event,fn64_cpu_runtime::mmio_elapsed_cycles())));
+            }
+        }
         for (index,(reference,candidate)) in REFERENCE.iter().zip(PROGRAMS).enumerate(){
             for budget in [1,2,3,4,5,7,8,15,16,31,64,257] {
                 let mut script=form_script(candidate,index,0,0);
                 script.instructions=budget;
                 for dispatcher in [Dispatcher::Plain,Dispatcher::NativeImages,Dispatcher::NativeImagesAfterRequest] {
                     let run=|p:&'static Program|Chained::new(p).run(p,&script,dispatcher);
-                    let a=run(reference);
-                    let b=run(candidate);
+                    let observed = index >= 8;
+                    if observed { fn64_cpu_runtime::set_write_observer(Some(remember)); }
+                    let (a, a_receipt)=fn64_cpu_runtime::measure_cpu_run(|| run(reference));
+                    let writes=LOG.take();
+                    RUNNER_CALLS.set(0);
+                    let (b, b_receipt)=fn64_cpu_runtime::measure_cpu_run(|| run(candidate));
+                    assert_eq!(a_receipt.counts(), b_receipt.counts(), "run evidence case {index}, budget {budget}");
+                    let calls=RUNNER_CALLS.get();
+                    if observed {
+                        fn64_cpu_runtime::set_write_observer(None);
+                        assert_eq!(writes, LOG.take(), "write times at {index}, budget {budget}");
+                    }
                     assert!(a==b,"case {index}, budget {budget}, {dispatcher:?}");
-                    if index==3 && budget==257 {assert!(b.1>50);}
+                    if index==3 && budget==257 {
+                        assert!(b.1>50);
+                        if dispatcher != Dispatcher::NativeImagesAfterRequest {
+                            assert!(calls < 8, "expected local chaining, saw {calls} runner calls");
+                        }
+                        RUNNER_CALLS.set(0);
+                        let single=Chained::with_history(candidate,true).run(candidate,&script,dispatcher);
+                        assert_eq!(single,b);
+                        assert_eq!(RUNNER_CALLS.get(),b.1);
+                    }
                 }
             }
         }

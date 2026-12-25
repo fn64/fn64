@@ -1519,7 +1519,7 @@ fn emit_bank_shards_with_backend(
                         preceding_word_has_delay_slot,
                         image.link_calls(),
                     )?;
-                    (c.source, Some(c.wrapper))
+                    (c.source, Some(c.descriptor))
                 }
                 ShardBackend::Rust => {
                     let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
@@ -1586,8 +1586,12 @@ fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Ve
         }
         let changes_language =
             index > 0 && shards[index - 1].c_wrapper.is_some() != shard.c_wrapper.is_some();
+        // Tiny resident blocks otherwise put hundreds of functions on
+        // one clang worker while the other cores finish early.
+        let many_functions = shard.c_wrapper.is_some() && current.len() >= 96;
         if !current.is_empty()
             && (crosses_split
+                || many_functions
                 || changes_language
                 || current_words + shard_words > MAX_COMPILE_UNIT_WORDS)
         {
@@ -1727,16 +1731,24 @@ fn render_bank_dispatchers(
         // `bank_shards` is sorted by ascending non-overlapping `[start_va,
         // end_va)`, so a PC in a gap between blocks returns `Err` and faults
         // with `UnmappedPc`, matching the single-function emitter's `_ =>` arm.
+        let c_bank =
+            !bank_shards.is_empty() && bank_shards.iter().all(|(_, s)| s.c_wrapper.is_some());
+        let runner = if c_bank {
+            "&fn64_cpu_runtime::c_turn::Shard<'static>"
+        } else {
+            "ShardRunner"
+        };
+        let borrow = if c_bank { "&" } else { "" };
         writeln!(
             source,
-            "const SHARDS_{bank_index}: &[(u32, u32, ShardRunner)] = &["
+            "const SHARDS_{bank_index}: &[(u32, u32, {runner})] = &["
         )
         .expect("writing generated shard dispatch table header");
         for &(flat_index, shard) in &bank_shards {
             let unit_index = unit_of_shard[flat_index];
             writeln!(
                 source,
-                "    ({:#010X}, {:#010X}, shard_{unit_index}::{}),",
+                "    ({:#010X}, {:#010X}, {borrow}shard_{unit_index}::{}),",
                 shard.start_va,
                 shard.end_va,
                 shard.fn_name(),
@@ -1752,25 +1764,32 @@ fn render_bank_dispatchers(
         .expect("writing generated dispatcher wrapper header");
         writeln!(source, "    let pc = entry.pc.get();")
             .expect("writing generated dispatcher wrapper body");
-        let remember = if bank_shards
-            .iter()
-            .any(|(_, shard)| shard.c_wrapper.is_some())
-        {
-            source.push_str(r#"
-    thread_local! {
-        static LOCAL: std::cell::Cell<Option<(u32,u32,ShardRunner)>> = const { std::cell::Cell::new(None) };
-    }
-    if let Some((lo,hi,run))=LOCAL.get() {
-        if (lo..hi).contains(&pc) { return run(entry,budget,ctx,mem); }
-    }
-"#);
-            format!("LOCAL.set(Some(SHARDS_{bank_index}[index]));\n        ")
-        } else {
-            String::new()
-        };
+        // C banks use a compact direct index for dense geometry. A zero
+        // denotes a hole; sparse banks retain the bounded binary search.
+        let call = if c_bank { ".run" } else { "" };
+        if c_bank && bank_shards.len() < u16::MAX as usize {
+            let start = bank_shards.first().unwrap().1.start_va;
+            let len = ((bank_shards.last().unwrap().1.end_va - start) / 4) as usize;
+            if len <= 1 << 18 {
+                let mut index = vec![0u16; len];
+                for (i, (_, shard)) in bank_shards.iter().enumerate() {
+                    let lo = ((shard.start_va - start) / 4) as usize;
+                    let hi = ((shard.end_va - start) / 4) as usize;
+                    index[lo..hi].fill(i as u16 + 1);
+                }
+                writeln!(
+                    source,
+                    "    static INDEX: &[u16] = &{index:?};
+    if let Some(&id) = INDEX.get((pc.wrapping_sub({start}) / 4) as usize) {{
+        if id != 0 {{ return SHARDS_{bank_index}[id as usize - 1].2.run(entry,budget,ctx,mem); }}
+    }}"
+                )
+                .unwrap();
+            }
+        }
         writeln!(
             source,
-            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        {remember}return (SHARDS_{bank_index}[index].2)(entry, budget, ctx, mem);\n    }}"
+            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        return (SHARDS_{bank_index}[index].2){call}(entry, budget, ctx, mem);\n    }}"
         )
         .expect("writing generated dispatcher wrapper binary search");
         writeln!(

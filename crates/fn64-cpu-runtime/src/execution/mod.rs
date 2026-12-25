@@ -1317,6 +1317,12 @@ where
 /// executable mapping. A virtual PC alone is never enough to choose between
 /// overlapping banks.
 pub trait TransferResolver {
+    /// True only when no direct edge within this interval needs a caller
+    /// lookup, including after stores, until an explicit lookup request.
+    fn local_transfers_settled(&self, _range: std::ops::Range<u32>) -> bool {
+        false
+    }
+
     /// Whether the program holds native images that a write can retire under a
     /// running turn. The dispatcher then returns the transfer at the end of a turn
     /// that asked for a lookup ([`crate::request_native_image_lookup`]).
@@ -1365,6 +1371,12 @@ pub trait TransferResolver {
 /// host catalog cannot list them, so a call resolver asks this before
 /// treating a call target as guest code.
 pub trait LateHostBindings {
+    /// True only when no direct edge within this interval needs a caller
+    /// lookup, including after stores, until an explicit lookup request.
+    fn local_transfers_settled(&self, _range: std::ops::Range<u32>) -> bool {
+        false
+    }
+
     /// What a call to `target_pc` is now. The implementor revalidates
     /// whatever binding owns the target against the current memory first;
     /// this runs once per call whose target the installed catalog does not
@@ -1400,6 +1412,10 @@ pub enum LateCall {
 pub struct NoLateHostBindings;
 
 impl LateHostBindings for NoLateHostBindings {
+    fn local_transfers_settled(&self, _: std::ops::Range<u32>) -> bool {
+        true
+    }
+
     fn late_call(&self, _: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {
         LateCall::Unbound
     }

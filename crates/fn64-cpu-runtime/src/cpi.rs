@@ -140,6 +140,13 @@ impl ClockState {
         }
     }
 
+    pub(crate) fn c_turn_tags(&self) -> Option<*const Cell<u32>> {
+        (self.ahead.get().words == 0
+            && self.room.get().is_none()
+            && self.issue_timing.get().is_none())
+        .then_some(self.icache.as_ptr())
+    }
+
     /// Fetch `words` words in order from `va`, whose physical address is `pa`,
     /// and return the stall cycles.
     #[inline]

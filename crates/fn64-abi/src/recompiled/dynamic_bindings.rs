@@ -1062,6 +1062,10 @@ impl CanonicalLiveBlockProgramV1 {
         RUNNING_THREAD_PUBLISH_PENDING.with(Cell::get)
     }
 
+    pub(super) fn local_bindings_quiet(&self) -> bool {
+        !self.running_thread_publish_pending() && !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.get()
+    }
+
     pub(super) fn dynamic_host_bindings_installed(&self) -> bool {
         self.dynamic_host_bindings.borrow().is_some()
     }

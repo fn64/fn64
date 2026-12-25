@@ -1552,6 +1552,17 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
         }
     }
 
+    fn local_transfers_settled(&self, range: std::ops::Range<u32>) -> bool {
+        if self.local_bindings_quiet() {
+            return true;
+        }
+        // Native overlay and gap entries can stand in for a dynamic block.
+        self.install
+            .overlays
+            .as_ref()
+            .is_none_or(|o| o.only_resident(range))
+    }
+
     fn entry_unsettled(&self, target_pc: GuestPc, ctx: &RsContext, mem: &Rdram<'_>) -> bool {
         !self.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
             && self.stands_in_for_a_dynamic_block(target_pc)

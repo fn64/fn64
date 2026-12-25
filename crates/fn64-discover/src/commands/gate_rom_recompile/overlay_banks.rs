@@ -322,7 +322,7 @@ fn emit_turns(
             .emit_c(&turn_bank, SHARD_TARGET_WORDS, name)?
             .into_iter()
             .enumerate()
-            .map(|(i, s)| make(i, s.words, s.source, Some(s.wrapper)))
+            .map(|(i, s)| make(i, s.words, s.source, Some(s.descriptor)))
             .collect()),
     }
 }

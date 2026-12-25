@@ -1160,6 +1160,12 @@ impl RecompContext {
         }
     }
 
+    pub(crate) fn count_is_settled(&self) -> bool {
+        self.cop0_count_write_anchor
+            .as_ref()
+            .is_none_or(|anchor| anchor.settled)
+    }
+
     /// The C operation borrows only writable GPRs. Register zero is never exposed.
     pub(crate) fn writable_gprs(&mut self) -> &mut [u64; 31] {
         (&mut self.r[1..]).try_into().unwrap()

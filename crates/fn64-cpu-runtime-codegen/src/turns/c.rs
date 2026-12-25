@@ -11,6 +11,7 @@ pub struct CShard {
     pub words: Range<usize>,
     pub source: String,
     pub wrapper: String,
+    pub descriptor: String,
 }
 
 pub const C_FLAGS: &[&str] = &[
@@ -31,7 +32,10 @@ static inline uint64_t sx(uint32_t x) {
     return (uint64_t)(x ^ 0x80000000u) - UINT64_C(0x80000000);
 }
 static inline uint64_t ordered(uint64_t x) { return x ^ (UINT64_C(1) << 63); }
-#endif
+static inline uint64_t asr(uint64_t t, unsigned n) {
+    uint64_t mask = 0 - (t >> 63);
+    return ((t ^ mask) >> n) ^ mask;
+}
 "#;
 
 impl TurnBlock<'_> {
@@ -147,6 +151,14 @@ fn emit(
     table: Option<&[u16]>,
 ) -> CShard {
     let mut source = HEADER.to_owned();
+    writeln!(
+        source,
+        "#define C_TURN_MISS_CYCLES {}",
+        cpi::ICACHE_MISS_CYCLES
+    )
+    .unwrap();
+    source.push_str(include_str!("hot.h"));
+    source.push_str("#endif\n");
     let (decl, entries) = if let Some(table) = table {
         writeln!(
             source,
@@ -234,75 +246,147 @@ fn emit(
         source.push_str("}\n");
     }
     source.push_str("default: __builtin_trap(); } }\n");
-    let end = base + words.len() as u32 * 4;
-    let local = code[..words.len()].iter().enumerate().any(|(i, &word)| {
-        let pc = base + i as u32 * 4;
-        branch_target(&decode(word), pc)
-            .is_some_and(|target| (base..end).contains(&target) || pc.wrapping_add(8) < end)
-    });
-    let (bridge, chain) = if local {
-        writeln!(
-            source,
-            r#"void c_{name}_chain(void *state, uint32_t (*step)(void *)) {{
-    uint32_t next;
-    do {{ next = step(state); }} while (next - {base}u < {bytes}u);
-}}"#,
-            bytes = end - base
-        )
-        .unwrap();
-        (
-            format!(
-                r#"
-    fn drive(mut step: &mut dyn FnMut() -> u32) {{
-        use std::ffi::c_void;
-        unsafe extern "C-unwind" {{
-            fn c_{name}_chain(state: *mut c_void, step: unsafe extern "C-unwind" fn(*mut c_void) -> u32);
-        }}
-        unsafe extern "C-unwind" fn call(state: *mut c_void) -> u32 {{
-            // SAFETY: the paired loop passes this stack slot back synchronously
-            // and never accesses or retains the pointer itself.
-            unsafe {{ (*state.cast::<&mut dyn FnMut() -> u32>())() }}
-        }}
-        unsafe {{ c_{name}_chain(std::ptr::from_mut(&mut step).cast(), call) }}
-    }}
-"#
-            ),
-            "Some(drive)",
-        )
+    let fixed = if table.is_some() {
+        format!("c_{name}_turns")
     } else {
-        (String::new(), "None")
+        "0".to_owned()
     };
-    let wrapper = format!(
+    let fast = if table.is_none() {
+        short_entry(name, base, &code[..words.len()], &ops)
+    } else {
+        String::new()
+    };
+    writeln!(source, "void c_{name}_hot(fn64_hot *h) {{ {fast} run_hot(h, {base}u, {}, c_{name}_words, c_{name}_costs, {fixed}, c_{name}, {}); }}", words.len(), code.len()).unwrap();
+    let descriptor = format!(
         r#"
-pub fn {name}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
-    use fn64_cpu_runtime::c_turn::{{Cost, Effect, Entries, Shard}};
-    {bridge}
+#[allow(non_upper_case_globals)]
+pub static {name}: fn64_cpu_runtime::c_turn::Shard<'static> = {{
+    use fn64_cpu_runtime::c_turn::{{Cost, Effect, Entries, Hot, Shard}};
+    unsafe extern "C-unwind" {{ fn c_{name}_hot(state: *mut Hot); }}
     unsafe extern "C" {{
         static c_{name}_words: [u32; {n}];
         static c_{name}_costs: [Cost; {n}];
         {decl}
-        fn c_{name}(i: u32, regs: *mut u64, cond: u32, limit:u32) -> Effect;
+        safe fn c_{name}(i: u32, regs: &mut [u64;31], cond: u32, limit:u32) -> Effect;
     }}
     // SAFETY: the paired C unit defines these immutable arrays at the exact
-    // lengths above. GPR indices 1..=31 map to 0..31. C only borrows
-    // those 31 words for this call and returns the repr(C) effect by value.
+    // lengths above. Hot is built by the runtime for a synchronous call.
+    // C uses only the 31 GPRs, bounded RAM and clock/journal cells during it.
     unsafe {{ Shard {{
         bank: BankId::new({id}), extent: {lo}..{hi}, base: {base},
-        chain: {chain}, words: &c_{name}_words, costs: &c_{name}_costs, entries: {entries},
-        operation: |i,regs,cond,limit| c_{name}(i,regs.as_mut_ptr(),cond,limit),
-    }} }}.run(entry, budget, ctx, mem)
-}}
+        hot: |h| c_{name}_hot(h), words: &c_{name}_words, costs: &c_{name}_costs, entries: {entries},
+        operation: c_{name},
+    }} }}
+}};
 "#,
         n = code.len(),
         id = bank.bank.get(),
         lo = bank.extent.start,
         hi = bank.extent.end
     );
+    let wrapper = format!(
+        r#"
+pub fn {name}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
+    {descriptor}
+    {name}.run(entry, budget, ctx, mem)
+}}
+"#
+    );
     CShard {
         words,
         source,
         wrapper,
+        descriptor,
     }
+}
+
+// A short dense shard often consists of one basic block. Give clang the
+// constant indices for that entry. Budget tails, local edges and interior
+// entries use the shared loop, with the same operation and memory helpers.
+fn short_entry(name: &str, base: u32, code: &[u32], ops: &[Operation]) -> String {
+    let n = code.len();
+    let Some(branch) = n.checked_sub(2) else {
+        return String::new();
+    };
+    let pc = base + branch as u32 * 4;
+    let instr = decode(code[branch]);
+    let memory = |i: usize| {
+        matches!(
+            code[i] >> 26,
+            32 | 33 | 35 | 36 | 37 | 39 | 40 | 41 | 43 | 55 | 63
+        )
+    };
+    let plain = |i| matches!(ops[i], Operation::Write(..)) || memory(i);
+    if base < 0x8000_0000
+        || n > 16
+        || !matches!(ops[branch], Operation::Stop(_))
+        || matches!(code[branch] >> 26, 16 | 17)
+        || branch_target(&instr, pc).is_some_and(|to| (base..pc + 8).contains(&to))
+        || !(0..branch).all(plain)
+        || !plain(branch + 1)
+        || code[..branch]
+            .iter()
+            .any(|w| matches!(w >> 26, 40 | 41 | 43 | 63))
+    {
+        return String::new();
+    }
+    let mut body = format!(
+        "if (h->pc == {base}u && h->budget >= {n} && h->len >= {end}u && unchanged(h->ram, {}u, c_{name}_words, {n})) {{\n",
+        base.wrapping_sub(0x8000_0000), end = (pc+8).wrapping_sub(0x8000_0000)
+    );
+    let mut i = 0;
+    while i < branch {
+        if memory(i) {
+            let word = code[i];
+            writeln!(
+                body,
+                "{{ int a = access_kseg0(h, {word}u, {i}); if (!a) return;"
+            )
+            .unwrap();
+            i += 1;
+            writeln!(body, "h->prefix = {i};").unwrap();
+            body.push_str("}\n");
+        } else {
+            let start = i;
+            while i < branch && !memory(i) {
+                i += 1;
+            }
+            writeln!(
+                body,
+                "c_{name}({start}, h->regs, h->cond, {}); h->prefix = {i};",
+                i - start
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        body,
+        "fn64_effect edge = c_{name}({branch}, h->regs, h->cond, 1);"
+    )
+    .unwrap();
+    body.push_str("if (edge.kind != ANNUL) {\n");
+    if memory(branch + 1) {
+        body.push_str("uint64_t old = reg(h->regs, edge.dest);\n");
+    }
+    writeln!(
+        body,
+        "if (edge.dest) h->regs[edge.dest - 1] = sx({}u);",
+        pc + 8
+    )
+    .unwrap();
+    if memory(branch + 1) {
+        writeln!(body, "if (!access_kseg0(h, {}u, {branch})) {{ if (edge.dest) h->regs[edge.dest - 1] = old; return; }}", code[branch+1]).unwrap();
+    } else {
+        writeln!(body, "c_{name}({}, h->regs, h->cond, 1);", branch + 1).unwrap();
+    }
+    writeln!(
+        body,
+        "}} else if (edge.dest) h->regs[edge.dest - 1] = sx({}u);",
+        pc + 8
+    )
+    .unwrap();
+    writeln!(body, "h->prefix = {n}; h->exit = edge; return; }}").unwrap();
+    body
 }
 
 fn numbers<T: ToString>(values: &[T]) -> String {
@@ -349,6 +433,11 @@ fn operation(instr: Instruction, pc: u32) -> Operation {
         Slt { rd, .. } => (rd, "ordered(s) < ordered(t)".into()),
         Sltu { rd, .. } => (rd, "s < t".into()),
         Sll { rd, sa, .. } => (rd, format!("sx(t << {sa})")),
+        Sra { rd, sa, .. } => (rd, format!("sx(asr(t, {sa}))")),
+        Srav { rd, .. } => (rd, "sx(asr(t, s & 31))".into()),
+        Dsra { rd, sa, .. } => (rd, format!("asr(t, {sa})")),
+        Dsra32 { rd, sa, .. } => (rd, format!("asr(t, {})", sa + 32)),
+        Dsrav { rd, .. } => (rd, "asr(t, s & 63)".into()),
         Srl { rd, sa, .. } => (rd, format!("sx((uint32_t)t >> {sa})")),
         Sllv { rd, .. } => (rd, "sx(t << (s & 31))".into()),
         Srlv { rd, .. } => (rd, "sx((uint32_t)t >> (s & 31))".into()),
