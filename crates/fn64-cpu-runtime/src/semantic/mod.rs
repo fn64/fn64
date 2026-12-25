@@ -1891,8 +1891,9 @@ impl Interp<'_> {
             None => self.instructions.resolve(self.key(site.pc)).ok(),
             Some(_) => None,
         };
+        let fetch_pa = physical_address ^ (ctx.re_xor(4) as u32);
         in_bank
-            .or_else(|| mem.try_load_physical_w(physical_address))
+            .or_else(|| mem.try_load_physical_w(fetch_pa))
             .map(|word| (word, pc.fetch_cost(physical_address)))
             .ok_or(StepFault::Cpu {
                 fault: CpuFault {
@@ -2092,7 +2093,7 @@ impl Interp<'_> {
                     | TranslatedDataAddress::Mapped(physical)
                         if physical < 0x2000_0000 =>
                     {
-                        Some(0xffff_ffff_a000_0000 | u64::from(physical))
+                        Some((0xffff_ffff_a000_0000 | u64::from(physical)) ^ ctx.re_xor(4))
                     }
                     TranslatedDataAddress::DirectPhysical(_) | TranslatedDataAddress::Mapped(_) => {
                         None
@@ -2154,7 +2155,7 @@ impl Interp<'_> {
                     | TranslatedDataAddress::Mapped(physical)
                         if physical < 0x2000_0000 =>
                     {
-                        Some(0xffff_ffff_a000_0000 | u64::from(physical))
+                        Some((0xffff_ffff_a000_0000 | u64::from(physical)) ^ ctx.re_xor(4))
                     }
                     TranslatedDataAddress::DirectPhysical(_) | TranslatedDataAddress::Mapped(_) => {
                         None

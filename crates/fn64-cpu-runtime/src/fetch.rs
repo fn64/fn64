@@ -885,12 +885,15 @@ impl DynamicMappedUnitCatalogV1 {
         let pa0 = PhysicalWordAddr::try_new(primary.physical_address)
             .expect("translated primary instruction PA is word-aligned");
 
+        let re_active = ctx.reverse_endian_active();
+        let re_xor = ctx.re_xor(4) as u32;
         let current = BlockValidation {
             admission: revision.map(|revision| StaticAdmission {
                 entry: attempted_entry,
                 revision,
             }),
             words: mem.code_page_stamp(pa0.get()),
+            reverse_endian: re_active,
         };
 
         // Fast L1 probe: verify same-page geometry, `stop_before_pc` boundaries,
@@ -903,9 +906,14 @@ impl DynamicMappedUnitCatalogV1 {
             let (proven, end) = self.block_store.validation(cached_idx);
             let admission_proven =
                 current.admission.is_some() && proven.admission == current.admission;
-            let words_proven = current.words.is_some() && proven.words == current.words;
+            let words_proven = current.words.is_some()
+                && proven.words == current.words
+                && proven.reverse_endian == current.reverse_endian;
             let candidate = self.block_store.get(cached_idx).and_then(|block| {
-                if block.instrs[0].pa != pa0 || block.instrs[0].word != primary.word {
+                if proven.reverse_endian != current.reverse_endian
+                    || block.instrs[0].pa != pa0
+                    || block.instrs[0].word != primary.word
+                {
                     return None;
                 }
                 let non_delay_len = match block.terminator {
@@ -929,7 +937,8 @@ impl DynamicMappedUnitCatalogV1 {
                     }
                 }
                 let word_changed = |item: &DecodedDynamicInstr| {
-                    let changed = mem.try_load_physical_w(item.pa.get()) != Some(item.word);
+                    let changed =
+                        mem.try_load_physical_w(item.pa.get() ^ re_xor) != Some(item.word);
                     assert!(
                         !(changed && words_proven),
                         "RDRAM code word {:#010x} changed without a write epoch",
@@ -954,7 +963,8 @@ impl DynamicMappedUnitCatalogV1 {
                         }
                     }
                     BlockEnd::ExcludedPair(word) | BlockEnd::MissingDelay(word) => {
-                        if check_words && mem.try_load_physical_w(pa0.get() + offset) != Some(word)
+                        if check_words
+                            && mem.try_load_physical_w((pa0.get() + offset) ^ re_xor) != Some(word)
                         {
                             assert!(!words_proven, "excluded branch changed without a write epoch");
                             return None;
@@ -1763,8 +1773,9 @@ pub(crate) fn snapshot_live_word(
             fault,
             attempted_instructions: attempted_fetches(fault, site.branch_delay()),
         })?;
+    let fetch_pa = physical_address ^ (ctx.re_xor(4) as u32);
     let word = mem
-        .try_load_physical_w(physical_address)
+        .try_load_physical_w(fetch_pa)
         .ok_or(DynamicMappedErrorV1::Fetch {
             fault: CpuFault {
                 at: ExecutionKey::new(fault_bank, virtual_pc),

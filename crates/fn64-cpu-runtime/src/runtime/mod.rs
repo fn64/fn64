@@ -1525,6 +1525,27 @@ impl RecompContext {
             || self.cop0_status & STATUS_KSU_MASK == 0
     }
 
+    /// Whether Status.RE (bit 25) reverses endianness: active only in User
+    /// mode (KSU >= 2 with EXL and ERL clear).
+    #[inline]
+    pub fn reverse_endian_active(&self) -> bool {
+        const STATUS_RE: u32 = 1 << 25;
+
+        self.cop0_status & STATUS_RE != 0 && self.cpu_mode() == CpuMode::User
+    }
+
+    /// Low-address XOR applied after translation under Reverse Endian: 7 for
+    /// byte or partial word/dword accesses, 6 for halfwords, 4 for words and
+    /// instruction fetches, and 0 when Reverse Endian is inactive.
+    #[inline]
+    pub fn re_xor(&self, mask: u64) -> u64 {
+        if self.reverse_endian_active() {
+            mask
+        } else {
+            0
+        }
+    }
+
     /// Classify one effective address before translation.
     ///
     /// VR4300 User's Manual chapter 3, Tables 3-2 through 3-4, define the

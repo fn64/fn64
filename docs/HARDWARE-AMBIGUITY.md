@@ -1896,3 +1896,31 @@ that path.
 - **Affected ROMs.** None known. The corpus was not searched.
 - **Capture.** Poll STATUS and CURRENT across two queued lists, varying
   FullSync placement, FREEZE and END timing. Record the DP interrupt edge.
+
+## 56. Status.RE (Reverse Endian) in User mode
+
+- **Decision** (`RecompContext::reverse_endian_active` and `re_xor` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`, `runtime/host.rs`, `fetch.rs`,
+  `semantic/mod.rs`). When `Status.RE` (bit 25) is set and the CPU is in User
+  mode (`EXL=0`, `ERL=0`, `KSU >= 2`, including reserved `KSU=3` as in entry
+  51), fn64 XORs the post-translation physical/backing address by 7 for byte
+  and partial word/doubleword accesses (`LB`/`LBU`/`SB`/`LWL`/`LWR`/`SWL`/`SWR`/
+  `LDL`/`LDR`/`SDL`/`SDR`), 6 for halfwords (`LH`/`LHU`/`SH`), 4 for words
+  (`LW`/`LWU`/`SW`/`LL`/`SC`/`LWC1`/`SWC1`), mapped `Lw`/`Sw` MMIO addresses,
+  and instruction fetches, and 0 for doublewords (`LD`/`SD`/`LLD`/`SCD`/
+  `LDC1`/`SDC1`). Alignment, TLB lookup, and `BadVAddr`/`Context`/`XContext`/
+  `EntryHi` always use the raw virtual address before the XOR.
+- **Sources.** The *VR4300 User's Manual* (sections 2.4 and 6.3.1) defines
+  `Status.RE` as reversing endianness in User mode only. MIT nemu64-test 3.0.0
+  ([endian_re/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/endian_re/mod.rs))
+  confirms User-mode instruction fetch (`^ 4`), all loads/stores including COP1
+  and `LL`/`LLD`/`SC`/`SCD`, all partial load/store offsets, and raw `BadVAddr`
+  on unmapped faults. ISC `ares` (`n64/cpu/context.cpp`, `memory.cpp`,
+  `interpreter-ipu.cpp`, read 2026-12-25) agrees on all of those, treats
+  `KSU=3` as User mode, and applies `^ 4` to physical word bus accesses.
+- **Alternatives.** Ignore `Status.RE`, as fn64 did. Leave `Lw`/`Sw` MMIO
+  addresses un-XORed in User `RE=1` mode.
+- **Affected ROMs.** None known; the corpus was not searched. Commercial N64
+  games run in Kernel mode with `RE=0`, where the fast path is unchanged.
+- **Capture.** Run nemu64-test's `RE` suite on a console, plus an `RE=1` User
+  mode `LW` to a mapped device word.

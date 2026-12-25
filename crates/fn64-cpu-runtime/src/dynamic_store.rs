@@ -326,6 +326,7 @@ impl BlockEnd {
 pub(crate) struct BlockValidation {
     pub(crate) admission: Option<StaticAdmission>,
     pub(crate) words: Option<CodePageStamp>,
+    pub(crate) reverse_endian: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

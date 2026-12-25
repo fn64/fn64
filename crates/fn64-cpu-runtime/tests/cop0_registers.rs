@@ -2446,3 +2446,294 @@ fn cop1_misaligned_wide_address_matches_across_dynamic_bank_and_fixed_turn() {
     }
     assert!(wrong.is_empty(), "\n{wrong}");
 }
+
+/// Status.RE (bit 25) reverses endianness in User mode only (EXL=ERL=0,
+/// KSU>=2): instruction fetches XOR PA by 4, byte and partial accesses by 7,
+/// halfwords by 6, words by 4, doublewords by 0, and unmapped faults keep the
+/// raw virtual address in BadVAddr. Verified on the dynamic lane (block +
+/// issue fetch, RE=1 -> RE=0 on the same page, jump-in-delay-slot fetch,
+/// plain/partial/LL loads and stores, non-User inactivity, and raw BadVAddr)
+/// and on the stepper for RE=1 instruction fetch.
+#[test]
+fn reverse_endian_user_mode_matches_across_lanes() {
+    const RE: u32 = 1 << 25;
+    const USER_RE_32: u32 = CU1 | RE | (2 << 3);
+    const USER_RE_64: u32 = CU1 | RE | (2 << 3) | (1 << 5); // UX=1
+    const SUP_RE: u32 = CU1 | RE | (1 << 3);
+    const KERN_RE: u32 = CU1 | RE;
+    const USER_RE_EXL: u32 = USER_RE_32 | EXL;
+    const FIXTURE: [u8; 8] = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+
+    let swap_pairs = |words: &[u32]| -> Vec<u32> {
+        let mut out = words.to_vec();
+        if out.len() & 1 != 0 {
+            out.push(NOP);
+        }
+        for pair in out.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        out
+    };
+
+    // 1. Instruction fetch ^ 4 + RE=1 -> RE=0 cache-coherence toggle on the same page.
+    let prog = [
+        0x2402_0001u32, // addiu v0, zero, 1
+        0x0002_1040,    // sll   v0, v0, 1   -> 2
+        0x2442_0003,    // addiu v0, v0, 3   -> 5
+        0x0000_000c,    // syscall
+    ];
+    let swapped = swap_pairs(&prog);
+    for status in [USER_RE_32, USER_RE_64] {
+        for issue_clock in [None, Some(TransferPolicy::Carry)] {
+            set_issue_timing(issue_clock);
+            let mut ctx = context(status, [0; 4]);
+            let mut storage = vec![0u8; 0x4000];
+            for (i, &w) in swapped.iter().enumerate() {
+                Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+            }
+            let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+            let run = catalog
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                    InstructionBudget::new(64).unwrap(),
+                    &mut ctx,
+                    &mut Rdram::new(&mut storage),
+                    |_| false,
+                    |_| false,
+                )
+                .expect("RE=1 dynamic fetch")
+                .run;
+            assert!(matches!(
+                run.exit,
+                BlockExit::Fault(CpuFault {
+                    kind: CpuFaultKind::Exception {
+                        exception: CpuException::Syscall,
+                        ..
+                    },
+                    ..
+                })
+            ));
+            assert_eq!(ctx.r(2), 5, "RE=1 dynamic fetch result ({issue_clock:?})");
+
+            // Now clear RE on the SAME catalog and page, overwrite with unswapped
+            // code returning 9, and verify the L1 cache does not reuse the RE=1 block.
+            let prog_re0 = [0x2402_0009u32, 0x0000_000c]; // addiu v0, zero, 9; syscall
+            for (i, &w) in prog_re0.iter().enumerate() {
+                Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+            }
+            ctx.cop0_status &= !RE;
+            ctx.set_r(2, 0);
+            let run0 = catalog
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                    InstructionBudget::new(64).unwrap(),
+                    &mut ctx,
+                    &mut Rdram::new(&mut storage),
+                    |_| false,
+                    |_| false,
+                )
+                .expect("RE=0 dynamic fetch after RE=1")
+                .run;
+            assert!(matches!(
+                run0.exit,
+                BlockExit::Fault(CpuFault {
+                    kind: CpuFaultKind::Exception {
+                        exception: CpuException::Syscall,
+                        ..
+                    },
+                    ..
+                })
+            ));
+            assert_eq!(ctx.r(2), 9, "RE=0 dynamic fetch must not reuse RE=1 block");
+        }
+        set_issue_timing(None);
+    }
+
+    // Stepper agrees on RE=1 instruction fetch.
+    {
+        let mut ctx = context(USER_RE_32, [0; 4]);
+        let mut storage = vec![0u8; 0x4000];
+        for (i, &w) in swapped.iter().enumerate() {
+            Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+        }
+        let mut pc = CodeAddress::current(&ctx, GuestPc::new(MAPPED_VRAM));
+        for _ in 0..4 {
+            let mut mem = Rdram::new(&mut storage);
+            let Stepped::Done(run) = SteppedWord::fetch(&ctx, &mem, BankId::new(BANK), pc)
+                .expect("stepper RE=1 fetch")
+                .execute(&mut ctx, &mut mem)
+            else {
+                panic!("unexpected delay slot");
+            };
+            match run.exit {
+                BlockExit::Checkpoint(next) => pc = CodeAddress::current(&ctx, next.pc),
+                BlockExit::Fault(CpuFault {
+                    kind: CpuFaultKind::Exception {
+                        exception: CpuException::Syscall,
+                        ..
+                    },
+                    ..
+                }) => break,
+                other => panic!("unexpected exit {other:?}"),
+            }
+        }
+        assert_eq!(ctx.r(2), 5);
+    }
+
+    // 2. Data loads, stores, partial loads/stores, COP1, LL/SC, unmapped raw BadVAddr,
+    //    and non-User modes (Kernel/Supervisor/EXL) where RE must be inactive.
+    let load_cases: &[(&str, u32, u32, u64, u64)] = &[
+        // (name, status, word, initial_v0, expected_v0)
+        ("LB RE=1", USER_RE_32, 0x8082_0000, 0, 0x01),
+        ("LBU RE=1", USER_RE_32, 0x9082_0000, 0, 0x01),
+        ("LH RE=1", USER_RE_32, 0x8482_0000, 0, 0x0201),
+        ("LHU RE=1", USER_RE_32, 0x9482_0000, 0, 0x0201),
+        ("LW RE=1", USER_RE_32, 0x8c82_0000, 0, 0x0403_0201),
+        ("LWU RE=1", USER_RE_64, 0x9c82_0000, 0, 0x0403_0201),
+        ("LD RE=1", USER_RE_64, 0xdc82_0000, 0, 0x0807_0605_0403_0201),
+        ("LL RE=1", USER_RE_32, 0xc082_0000, 0, 0x0403_0201),
+        ("LLD RE=1", USER_RE_64, 0xd082_0000, 0, 0x0807_0605_0403_0201),
+        ("LWL+0 RE=1", USER_RE_32, 0x8882_0000, 0x00ef_0102, 0x01ef_0102),
+        ("LWR+1 RE=1", USER_RE_32, 0x9882_0001, 0x00ef_0102, 0x0004_0302),
+        ("LDL+0 RE=1", USER_RE_64, 0x6882_0000, 0x1122_3344_5566_7788, 0x0122_3344_5566_7788),
+        ("LDR+1 RE=1", USER_RE_64, 0x6c82_0001, 0x1122_3344_5566_7788, 0x1108_0706_0504_0302),
+        // Non-User modes must NOT reverse endianness even when Status.RE=1.
+        ("LB Kernel RE=1", KERN_RE, 0x8082_0000, 0, 0x08),
+        ("LB Supervisor RE=1", SUP_RE, 0x8082_0000, 0, 0x08),
+        ("LB User EXL=1 RE=1", USER_RE_EXL, 0x8082_0000, 0, 0x08),
+    ];
+    for &(name, status, word, init_v0, want) in load_cases {
+        let mut ctx = context(status, [MAPPED, 0, 0, 0]);
+        ctx.set_r(2, init_v0);
+        let mut storage = vec![0u8; 0x4000];
+        for (i, &b) in FIXTURE.iter().enumerate() {
+            Rdram::new(&mut storage).store_b(0xffff_ffff_8000_2000 + i as u64, u32::from(b));
+        }
+        let words = [word, 0x0000_000c]; // op; syscall
+        let is_re = ctx.reverse_endian_active();
+        let stored = if is_re { swap_pairs(&words) } else { words.to_vec() };
+        for (i, &w) in stored.iter().enumerate() {
+            Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+        }
+        let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+        let _ = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                InstructionBudget::new(64).unwrap(),
+                &mut ctx,
+                &mut Rdram::new(&mut storage),
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(ctx.r(2), want, "{name}");
+    }
+
+    // 3. Unmapped access under RE=1 keeps raw BadVAddr (no ^7 / ^6 / ^4 tweak).
+    {
+        let unmapped = MAPPED + 0x4000;
+        let mut ctx = context(USER_RE_32, [unmapped, 0, 0, 0]);
+        let mut storage = vec![0u8; 0x4000];
+        let words = swap_pairs(&[0x8082_0000, NOP]); // lb v0, 0(a0)
+        for (i, &w) in words.iter().enumerate() {
+            Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+        }
+        let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+        let run = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                InstructionBudget::new(64).unwrap(),
+                &mut ctx,
+                &mut Rdram::new(&mut storage),
+                |_| false,
+                |_| false,
+            )
+            .unwrap()
+            .run;
+        let BlockExit::Fault(fault) = run.exit else {
+            panic!("expected TLBL fault, got {:?}", run.exit);
+        };
+        fault.enter_exception(&mut ctx);
+        assert_eq!(ctx.cop0_badvaddr, unmapped);
+    }
+
+    // 4. Partial stores (SWL, SWR, SDL, SDR) and plain stores (SB, SH, SW, SD) under RE=1.
+    let store_cases: &[(&str, u32, u32, u64, u64)] = &[
+        ("SB RE=1", USER_RE_32, 0xa082_0000, 0x81, 0xaaaa_aaaa_aaaa_aa81),
+        ("SH RE=1", USER_RE_32, 0xa482_0000, 0x92a3, 0xaaaa_aaaa_aaaa_92a3),
+        ("SW RE=1", USER_RE_32, 0xac82_0000, 0xb4c5_d6e7, 0xaaaa_aaaa_b4c5_d6e7),
+        ("SD RE=1", USER_RE_64, 0xfc82_0000, 0x1122_3344_5566_7788, 0x1122_3344_5566_7788),
+        ("SWL+0 RE=1", USER_RE_32, 0xa882_0000, 0x5060_7080, 0xaaaa_aaaa_aaaa_aa50),
+        ("SWR+1 RE=1", USER_RE_32, 0xb882_0001, 0x5060_7080, 0xaaaa_aaaa_6070_80aa),
+        ("SDL+0 RE=1", USER_RE_64, 0xb082_0000, 0x1020_3040_5060_7080, 0xaaaa_aaaa_aaaa_aa10),
+        ("SDR+1 RE=1", USER_RE_64, 0xb482_0001, 0x1020_3040_5060_7080, 0x2030_4050_6070_80aa),
+    ];
+    for &(name, status, word, val, want_qword) in store_cases {
+        let mut ctx = context(status, [MAPPED, 0, 0, 0]);
+        ctx.set_r(2, val);
+        let mut storage = vec![0u8; 0x4000];
+        storage[0x2000..0x2008].fill(0xaa);
+        let words = swap_pairs(&[word, 0x0000_000c]);
+        for (i, &w) in words.iter().enumerate() {
+            Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+        }
+        let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+        let _ = catalog
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                InstructionBudget::new(64).unwrap(),
+                &mut ctx,
+                &mut Rdram::new(&mut storage),
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        let actual = Rdram::new(&mut storage).load_d(0xffff_ffff_8000_2000);
+        assert_eq!(actual, want_qword, "{name}");
+    }
+
+    // 5. N1: a jump in a jump's delay slot under User+RE must fetch the target
+    //    word through ^ 4 on both Block and Issue dynamic clocks.
+    {
+        let target_a = MAPPED_VRAM + 0x20;
+        let target_b = MAPPED_VRAM + 0x40;
+        let j = |va: u32| 0x0800_0000 | ((va >> 2) & 0x03ff_ffff);
+        for issue_clock in [None, Some(TransferPolicy::Carry)] {
+            set_issue_timing(issue_clock);
+            let mut ctx = context(USER_RE_32, [0; 4]);
+            let mut storage = vec![0u8; 0x4000];
+            // Entry at MAPPED_VRAM: j target_a; j target_b (swapped pair for RE=1).
+            let entry_words = swap_pairs(&[j(target_a), j(target_b)]);
+            for (i, &w) in entry_words.iter().enumerate() {
+                Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1000 + i as u64 * 4, w);
+            }
+            // target_a (0x1020): word 0 = addiu v0, zero, 1; word 1 = addiu v0, zero, 0x10
+            // Stored swapped for RE=1 so fetching target_a reads addiu v0, zero, 1.
+            let target_a_words = swap_pairs(&[0x2402_0001, 0x2402_0010]);
+            for (i, &w) in target_a_words.iter().enumerate() {
+                Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1020 + i as u64 * 4, w);
+            }
+            let target_b_words = swap_pairs(&[0x0000_000c, NOP]);
+            for (i, &w) in target_b_words.iter().enumerate() {
+                Rdram::new(&mut storage).store_w(0xffff_ffff_8000_1040 + i as u64 * 4, w);
+            }
+            let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+            let _ = catalog
+                .activate_and_run_basic_block_fast(
+                    ExecutionKey::new(BankId::new(BANK), GuestPc::new(MAPPED_VRAM)),
+                    InstructionBudget::new(64).unwrap(),
+                    &mut ctx,
+                    &mut Rdram::new(&mut storage),
+                    |_| false,
+                    |_| false,
+                )
+                .expect("User+RE jump-in-delay-slot");
+            assert_eq!(
+                ctx.r(2),
+                1,
+                "User+RE jump-in-delay-slot fetched wrong target word ({issue_clock:?})"
+            );
+        }
+        set_issue_timing(None);
+    }
+}

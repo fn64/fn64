@@ -2525,6 +2525,9 @@ impl<'a> Rdram<'a> {
         access: DataAccessKind,
         width: u64,
     ) -> Option<u64> {
+        if ctx.reverse_endian_active() {
+            return None;
+        }
         let below = vaddr & (width - 1);
         let address = Self::translated_backing_address(ctx, vaddr - below, access).ok()?;
         let offset = Self::physical_rdram_offset(address)?;
@@ -2585,7 +2588,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i32, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(4);
         let value = self
             .try_load_w(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2612,7 +2615,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i16, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(6);
         let value = self
             .try_load_h(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2631,7 +2634,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<u16, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(6);
         let value = self
             .try_load_hu(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2657,7 +2660,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i8, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_b(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2683,7 +2686,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<u8, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_bu(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2709,7 +2712,7 @@ impl<'a> Rdram<'a> {
         initial: u64,
         vaddr: u64,
     ) -> Result<i32, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_wl(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2735,7 +2738,7 @@ impl<'a> Rdram<'a> {
         initial: u64,
         vaddr: u64,
     ) -> Result<u64, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_wr(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2784,7 +2787,7 @@ impl<'a> Rdram<'a> {
         initial: u64,
         vaddr: u64,
     ) -> Result<u64, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_dl(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2810,7 +2813,7 @@ impl<'a> Rdram<'a> {
         initial: u64,
         vaddr: u64,
     ) -> Result<u64, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)?;
+        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_dr(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -2839,7 +2842,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u32,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(4);
         self.try_store_w(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -2865,7 +2868,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         rt: u32,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(6);
         self.try_store_h(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -2890,7 +2893,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         rt: u32,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_b(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -2912,7 +2915,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u32,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_wl(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -2934,7 +2937,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u32,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_wr(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -2980,7 +2983,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u64,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_dl(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
@@ -3002,7 +3005,7 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u64,
     ) -> Result<(), DataAccessError> {
-        let translated = Self::translated_store_address(ctx, vaddr)?;
+        let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_dr(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
