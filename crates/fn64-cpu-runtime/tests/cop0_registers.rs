@@ -781,6 +781,34 @@ fn cop1_operand_cases() -> Vec<Case> {
     cases
 }
 
+/// ROUND, TRUNC, CEIL and FLOOR to L and to W, then CVT.W and CVT.L.
+const TO_FIXED: [u32; 10] = [8, 9, 10, 11, 12, 13, 14, 15, 36, 37];
+
+/// A NaN has no integer. Whichever kind it is, the conversion raises
+/// Unimplemented Operation (nemu64-test `cop1`).
+fn cop1_nan_to_fixed_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for double in [false, true] {
+        let (_, _, quiet, signaling) = operand_classes(double);
+        for (function, nan) in TO_FIXED.into_iter().flat_map(|function| {
+            [quiet, signaling]
+                .concat()
+                .into_iter()
+                .map(move |nan| (function, nan))
+        }) {
+            for fcsr in [COP1_FCSR, COP1_FCSR | ENABLE_V] {
+                cases.push(cop1_raises(
+                    format!("to fixed {function} double {double} of {nan:#x}, FCSR {fcsr:#x}"),
+                    cop1_op(double, function) & !(0x1f << 16),
+                    [nan, 0, fcsr],
+                    fcsr | CAUSE_E,
+                ));
+            }
+        }
+    }
+    cases
+}
+
 /// COP1 loads and stores check their alignment, once COP1 is usable.
 fn cop1_alignment_cases() -> Vec<Case> {
     const LOAD: Raised = ("AddressErrorLoad None", 4, 0);
@@ -1464,6 +1492,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(cop0_control_move_cases());
     cases.extend(reserved_cop1_cases());
     cases.extend(cop1_operand_cases());
+    cases.extend(cop1_nan_to_fixed_cases());
     cases
 }
 

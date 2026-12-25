@@ -277,8 +277,10 @@ whole-ROM recompiler count these words as undecodable.
 
 FCR0 reports VR4300 implementation `0x0A` (`docs/HARDWARE-AMBIGUITY.md`,
 entry 43); FCR31 preserves FS, condition, Cause, Enable, Flag, and RM fields. CVT.W/L and all fixed rounding instructions
-obey RM/fixed direction, return the integer-indefinite value on invalid, set
-Cause and sticky Flag bits, and trap loudly when enabled.
+obey RM/fixed direction, set Inexact's Cause and sticky Flag bits, and trap
+loudly when it is enabled. A NaN of either kind, an infinity, a denormal or a
+result out of range raises Unimplemented Operation, never Invalid (VR4300 User's
+Manual 8.2.7, nemu64-test `cop1`).
 
 The FGR file is 32 physical 64-bit registers. FR=1 exposes all of them as
 independent FPRs, including odd doubleword operands. FR=0 moves, loads and
@@ -325,8 +327,7 @@ while the reset thread starts from zero.
 
 All sixteen S/D comparison predicates classify raw legacy NaNs and implement
 their quiet/signaling Invalid rules. S/D-to-W/L conversions implement every
-fixed and FCSR-selected rounding form, integer-indefinite Invalid results, and
-typed E/V/I destination suppression. W/L-to-S/D uses an integer-only encoder
+fixed and FCSR-selected rounding form, and typed E/I destination suppression. W/L-to-S/D uses an integer-only encoder
 for all four rounding modes, including signed-56 Cause.E admission and enabled
 Inexact suppression. CVT.D.S/CVT.S.D also use raw-bit integer conversion for
 all rounding modes, legacy NaN and denormal precedence, atomic O+I/U+I, FS

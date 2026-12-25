@@ -35,18 +35,17 @@
 //!
 //! The brief requires the random operands to include the classes the C
 //! reference handles. The VR4300 does NOT treat them all as ordinary values,
-//! and the runtime's own conversion (`runtime/fpu_ops.rs:315-340`,
-//! `:371-383`) partitions every `f32` bit pattern into exactly four arms:
+//! and the runtime's own conversion (`try_fpu_to_i32_s`) partitions every `f32`
+//! bit pattern into exactly three arms:
 //!
 //! | class | arm |
 //! |---|---|
 //! | finite, rounds inside `i32` | Ok(value), Inexact if it rounded |
-//! | signaling NaN | Invalid, result `i32::MAX` |
-//! | quiet NaN, subnormal, infinity | **Unimplemented** -- traps |
+//! | NaN, subnormal, infinity | **Unimplemented** -- traps |
 //! | finite, rounds outside `i32` | **Unimplemented** -- traps |
 //!
 //! The C oracle `(int32_t)x` is only a faithful reference on the FIRST arm.
-//! On the other three the hardware raises an exception where C has undefined
+//! On the other two the hardware raises an exception where C has undefined
 //! behaviour, so asserting C equality there would assert something the
 //! reference does not actually say.
 //!
@@ -58,9 +57,8 @@
 //!   totality property over ARBITRARY 32-bit patterns, including every
 //!   special class. **Every arm runs the conversion and asserts the concrete
 //!   value the reference specifies** -- the convertible arm its truncation,
-//!   the sNaN arm `i32::MAX`, and the two Unimplemented arms the exception
-//!   itself. This is what covers zero, negative zero, subnormals, infinities
-//!   and NaN payloads.
+//!   and the two Unimplemented arms the exception itself. This is what covers
+//!   zero, negative zero, subnormals, infinities and NaN payloads.
 //!
 //! # The vacuity trap
 //!
@@ -78,12 +76,11 @@
 //! |---|---|
 //! | `rounded_for_mode` mode 1 `trunc()` -> `floor()` (branch swap) | C differential |
 //! | `try_fpu_to_i32_raw` range low `-2_147_483_648.0` -> `-2_147_483_647.0` (boundary) | totality |
-//! | `try_fpu_to_i32_raw` sNaN result `i32::MAX` -> `i32::MIN` | totality (sNaN arm) |
 //!
 //! # Blast radius
 //!
 //! These properties see the conversion's rounding mode, its range gate, its
-//! NaN classification and the CVT.S.W back-conversion. They do NOT see the
+//! refused operands and the CVT.S.W back-conversion. They do NOT see the
 //! DECODE of the ROM words into those operations -- the golden pin covers
 //! that -- nor the FCSR flag bits, which the existing typed tests in
 //! `fpu_oracle.rs` own.
@@ -118,14 +115,12 @@ fn truncf_c_oracle(x: f32) -> u32 {
     (truncated as f32).to_bits()
 }
 
-/// The four documented arms of the float-to-fixed conversion.
+/// The three documented arms of the float-to-fixed conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arm {
     /// Finite and rounds inside `i32`: the C oracle applies.
     Convertible,
-    /// Signaling NaN: Invalid, result `i32::MAX`.
-    SignalingNan,
-    /// Quiet NaN, subnormal, or infinity: Unimplemented.
+    /// NaN, subnormal, or infinity: Unimplemented.
     UnimplementedOperand,
     /// Finite but rounds outside `i32`: Unimplemented.
     OutOfRange,
@@ -139,29 +134,8 @@ fn classify(bits: u32) -> Arm {
     let exponent = (bits >> 23) & 0xff;
     let mantissa = bits & 0x7f_ffff;
 
-    let is_nan = exponent == 0xff && mantissa != 0;
-    if is_nan {
-        // **The VR4300 uses the LEGACY NaN convention**, opposite the modern
-        // IEEE host one: fraction MSB SET denotes SIGNALING, per the User's
-        // Manual p.151 as cited at `runtime/fpu_ops.rs:10-12`.
-        //
-        // This transcription originally had it backwards -- the modern
-        // convention -- and the property caught it: `0x7FC00000` (MSB set,
-        // "quiet" on a host) was predicted to raise Unimplemented but the
-        // kernel produced `Ok(i32::MAX)`, the signaling result. The kernel is
-        // right and the oracle was wrong; corrected here.
-        //
-        // A NaN whose remaining fraction bits are all zero is not `is_qnan32`
-        // either (that predicate masks `0x003F_FFFF`), so it reaches neither
-        // exceptional arm and converts like a signaling NaN.
-        return if mantissa & 0x40_0000 != 0 {
-            Arm::SignalingNan
-        } else {
-            Arm::UnimplementedOperand
-        };
-    }
     let is_subnormal = exponent == 0 && mantissa != 0;
-    if is_subnormal || value.is_infinite() {
+    if is_subnormal || !value.is_finite() {
         return Arm::UnimplementedOperand;
     }
     // TRUNC.W.S rounds toward zero, then the range gate is a half-open
@@ -250,7 +224,7 @@ proptest! {
 
     /// **Totality, and every arm asserts a concrete produced value.**
     ///
-    /// Each of the four arms RUNS the conversion the emitted body performs and
+    /// Each of the three arms RUNS the conversion the emitted body performs and
     /// asserts the result the reference specifies -- none of them merely
     /// re-states `classify`'s own predicate.
     ///
@@ -265,11 +239,6 @@ proptest! {
     /// it returns the typed result instead of trapping. So the exceptional
     /// arms assert the conversion's real product at the only level where that
     /// product is observable.
-    ///
-    /// An earlier version asserted only `value.is_nan()` and the quiet-bit
-    /// position in the `SignalingNan` arm -- a restatement of `classify`,
-    /// which never ran the kernel. A mutant changing the sNaN result from
-    /// `i32::MAX` to `i32::MIN` survived it. The arm below pins that result.
     #[test]
     fn every_float_bit_pattern_lands_in_exactly_one_documented_arm(
         bits in operand_bits(),
@@ -301,19 +270,8 @@ proptest! {
                     "convertible operand {:#010X} did not convert to its truncation", bits
                 );
             }
-            Arm::SignalingNan => {
-                // The documented sNaN result: Invalid is recorded and the
-                // conversion yields i32::MAX. This is the value the mutant
-                // `Ok(i32::MAX) -> Ok(i32::MIN)` changes, and asserting it is
-                // what kills that mutant.
-                prop_assert_eq!(
-                    typed,
-                    Ok(i32::MAX),
-                    "sNaN {:#010X} did not produce the documented i32::MAX", bits
-                );
-            }
             Arm::UnimplementedOperand => {
-                // Quiet NaN, subnormal and infinity all raise Unimplemented,
+                // NaN, subnormal and infinity all raise Unimplemented,
                 // so the typed conversion must report the exception rather
                 // than inventing a value.
                 prop_assert!(
@@ -351,7 +309,7 @@ fn the_generator_reaches_every_special_class() {
     let mut runner = TestRunner::deterministic();
     let strategy = operand_bits();
 
-    let (mut convertible, mut snan, mut unimplemented, mut out_of_range) = (0usize, 0, 0, 0);
+    let (mut convertible, mut unimplemented, mut out_of_range) = (0usize, 0, 0);
     let (mut zero, mut negative_zero, mut subnormal, mut infinite, mut quiet_nan) =
         (0usize, 0, 0, 0, 0);
 
@@ -363,7 +321,6 @@ fn the_generator_reaches_every_special_class() {
             .current();
         match classify(bits) {
             Arm::Convertible => convertible += 1,
-            Arm::SignalingNan => snan += 1,
             Arm::UnimplementedOperand => unimplemented += 1,
             Arm::OutOfRange => out_of_range += 1,
         }
@@ -390,9 +347,9 @@ fn the_generator_reaches_every_special_class() {
 
     // Every arm of the conversion must be exercised.
     assert!(
-        convertible > 0 && snan > 0 && unimplemented > 0 && out_of_range > 0,
+        convertible > 0 && unimplemented > 0 && out_of_range > 0,
         "generator missed a conversion arm over {CASES} cases: convertible={convertible} \
-         snan={snan} unimplemented={unimplemented} out_of_range={out_of_range}"
+         unimplemented={unimplemented} out_of_range={out_of_range}"
     );
     // Every special class the brief names must appear.
     assert!(

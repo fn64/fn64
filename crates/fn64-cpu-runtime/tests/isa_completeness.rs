@@ -669,10 +669,8 @@ fn precise_compare_exception_orders_cause_flag_enable_and_condition() {
 #[test]
 fn float_to_fixed_matrix_is_typed_before_destination_commit() {
     const CAUSE_I: u32 = 1 << 12;
-    const CAUSE_V: u32 = 1 << 16;
     const CAUSE_E: u32 = 1 << 17;
     const ENABLE_I: u32 = 1 << 7;
-    const ENABLE_V: u32 = 1 << 11;
     const FLAG_I: u32 = 1 << 2;
     const FLAG_V: u32 = 1 << 6;
 
@@ -700,33 +698,15 @@ fn float_to_fixed_matrix_is_typed_before_destination_commit() {
     assert!(ctx.try_fpu_to_i32_s(0, Some(1)).is_err());
     assert_eq!(ctx.read_fcr(31), CAUSE_I | ENABLE_I | FLAG_V);
 
-    // Legacy SNaN raises V. Disabled V returns the fixed-point QNaN default
-    // for the destination width and accumulates Flag.V; enabled V returns
-    // typed with no new Flag.
-    ctx.set_f_bits(0, 0x7FC0_0001);
-    ctx.write_fcr(31, FLAG_I);
-    assert_eq!(ctx.try_fpu_to_i32_s(0, Some(1)).unwrap(), i32::MAX);
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | FLAG_V | FLAG_I);
-    ctx.write_fcr(31, FLAG_I);
-    assert_eq!(ctx.try_fpu_to_i64_s(0, Some(1)).unwrap(), i64::MAX);
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | FLAG_V | FLAG_I);
-    ctx.write_fcr(31, ENABLE_V | FLAG_I);
-    assert!(ctx.try_fpu_to_i64_s(0, Some(1)).is_err());
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | ENABLE_V | FLAG_I);
-    ctx.set_d_bits(0, 0x7FF8_0000_0000_0001);
-    ctx.write_fcr(31, FLAG_I);
-    assert_eq!(ctx.try_fpu_to_i32_d(0, Some(1)).unwrap(), i32::MAX);
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | FLAG_V | FLAG_I);
-    ctx.write_fcr(31, FLAG_I);
-    assert_eq!(ctx.try_fpu_to_i64_d(0, Some(1)).unwrap(), i64::MAX);
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | FLAG_V | FLAG_I);
-    ctx.write_fcr(31, ENABLE_V | FLAG_I);
-    assert!(ctx.try_fpu_to_i64_d(0, Some(1)).is_err());
-    assert_eq!(ctx.read_fcr(31), CAUSE_V | ENABLE_V | FLAG_I);
-
-    // QNaN, denormal, infinity, and post-rounding out-of-range are E-only.
+    // NaN, denormal, infinity, and post-rounding out-of-range are E-only.
     // Cause.E has no Flag/Enable lane and always returns typed.
-    for bits in [0x7F80_0001, 0x0000_0001, 0x7F80_0000, 0x5F00_0000] {
+    for bits in [
+        0x7F80_0001,
+        0x7FC0_0001,
+        0x0000_0001,
+        0x7F80_0000,
+        0x5F00_0000,
+    ] {
         ctx.set_f_bits(0, bits);
         ctx.write_fcr(31, FLAG_I | FLAG_V);
         assert!(
@@ -743,6 +723,7 @@ fn float_to_fixed_matrix_is_typed_before_destination_commit() {
     }
     for bits in [
         0x7FF0_0000_0000_0001,
+        0x7FF8_0000_0000_0001,
         0x0000_0000_0000_0001,
         0x7FF0_0000_0000_0000,
         0x43E0_0000_0000_0000,

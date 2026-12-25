@@ -7,16 +7,6 @@
 use super::*;
 use crate::fpu::{is_denormal_d, is_denormal_s, is_snan_d, is_snan_s};
 
-#[inline]
-fn is_qnan32(bits: u32) -> bool {
-    bits & 0x7F80_0000 == 0x7F80_0000 && bits & 0x003F_FFFF != 0
-}
-
-#[inline]
-fn is_qnan64(bits: u64) -> bool {
-    bits & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 && bits & 0x0007_FFFF_FFFF_FFFF != 0
-}
-
 /// Round an `f32` to the nearest integer, ties to even — the FPU's default
 /// (FCSR round-to-nearest) rounding mode, which every OoT thread boots into.
 /// This is the `CVT.W.S`/`CVT.L.S` rounding: N64Recomp routes it through
@@ -315,18 +305,16 @@ impl RecompContext {
         Self::whole_function_float_to_float(result)
     }
 
+    /// Conversion to W. An infinite, NaN or denormal operand raises
+    /// Unimplemented Operation, and so does a signaling NaN, which is Invalid
+    /// everywhere else (VR4300 User's Manual 8.2.7, nemu64-test `cop1`).
     fn try_fpu_to_i32_raw(
         &mut self,
         value: f64,
-        signaling_nan: bool,
         unimplemented_operand: bool,
         fixed_mode: Option<u8>,
     ) -> Result<i32, FpuException> {
         self.fcsr &= !(0x3F << 12);
-        if signaling_nan {
-            self.record_fpu_exception(SingleFpuCause::Invalid)?;
-            return Ok(i32::MAX);
-        }
         if unimplemented_operand {
             self.fcsr |= 1 << 17;
             return Err(FpuException);
@@ -342,18 +330,14 @@ impl RecompContext {
         Ok(rounded as i32)
     }
 
+    /// Conversion to L; see [`Self::try_fpu_to_i32_raw`].
     fn try_fpu_to_i64_raw(
         &mut self,
         value: f64,
-        signaling_nan: bool,
         unimplemented_operand: bool,
         fixed_mode: Option<u8>,
     ) -> Result<i64, FpuException> {
         self.fcsr &= !(0x3F << 12);
-        if signaling_nan {
-            self.record_fpu_exception(SingleFpuCause::Invalid)?;
-            return Ok(i64::MAX);
-        }
         if unimplemented_operand {
             self.fcsr |= 1 << 17;
             return Err(FpuException);
@@ -379,8 +363,7 @@ impl RecompContext {
         let bits = self.fs_bits(fs);
         self.try_fpu_to_i32_raw(
             f32::from_bits(bits) as f64,
-            is_snan_s(bits),
-            is_qnan32(bits) || is_denormal_s(bits) || f32::from_bits(bits).is_infinite(),
+            is_denormal_s(bits) || !f32::from_bits(bits).is_finite(),
             fixed_mode,
         )
     }
@@ -394,8 +377,7 @@ impl RecompContext {
         let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i32_raw(
             f64::from_bits(bits),
-            is_snan_d(bits),
-            is_qnan64(bits) || is_denormal_d(bits) || f64::from_bits(bits).is_infinite(),
+            is_denormal_d(bits) || !f64::from_bits(bits).is_finite(),
             fixed_mode,
         )
     }
@@ -409,8 +391,7 @@ impl RecompContext {
         let bits = self.fs_bits(fs);
         self.try_fpu_to_i64_raw(
             f32::from_bits(bits) as f64,
-            is_snan_s(bits),
-            is_qnan32(bits) || is_denormal_s(bits) || f32::from_bits(bits).is_infinite(),
+            is_denormal_s(bits) || !f32::from_bits(bits).is_finite(),
             fixed_mode,
         )
     }
@@ -424,8 +405,7 @@ impl RecompContext {
         let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i64_raw(
             f64::from_bits(bits),
-            is_snan_d(bits),
-            is_qnan64(bits) || is_denormal_d(bits) || f64::from_bits(bits).is_infinite(),
+            is_denormal_d(bits) || !f64::from_bits(bits).is_finite(),
             fixed_mode,
         )
     }
