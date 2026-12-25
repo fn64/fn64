@@ -544,12 +544,14 @@ caps) is passed under `--overlays native`, the record also carries
 `observed_report` (plan digest, limits, page count, missing/corrupt blobs,
 staged/native word counts, exclusions, and lost words). The shell
 stores a game only if its build identity matches all of them (including any
-bound `observed_plan_digest`). When an attended solo session flushes a newer
-`observed/plan.json` on clean exit, the shell keeps any existing working native
-build active under `Standing::RefreshObserved` / `Standing::RefreshUntried`,
-stages and trials the upgraded build in `refresh/`, promotes it atomically only
-on trial pass, and binds any failure record to the exact `observed_plan_digest`
-that was built. The `cold` object preserves cold-discovery counts
+bound `observed_plan_digest`). When an attended solo session flushes a newer `observed/plan.json` on clean
+exit, the shell preserves any intact `Untried` build of the same engine so its
+trial finishes first, keeps any trial-passed working native build active under
+`Standing::RefreshObserved` / `Standing::RefreshUntried`, stages and trials the
+upgraded build in `refresh/`, promotes it atomically only on trial pass, binds
+build/trial failure records in `failed.json` to the exact `observed_plan_digest`
+that was built, and stores active-build early-crash verdicts separately in
+`crashed.json`. The `cold` object preserves cold-discovery counts
 (`composed_banks`, `unsupported`), `overlays` counts proven overlays and
 resident gaps, and `capture_report` (present when `--boot-capture` is passed)
 records the receipt digest, limits, staged/native/Tier-A word counts,
