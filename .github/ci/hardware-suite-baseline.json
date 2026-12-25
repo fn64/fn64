@@ -10,60 +10,6 @@
   "Unaligned CACHE (instruction) address": [
    ""
   ],
-  "LW with address not sign extended": [
-   ""
-  ],
-  "SW with address not sign extended": [
-   ""
-  ],
-  "Address error vs TLB miss (32 bit addressing, upper address bits)": [
-   "(false, 0)",
-   "(false, 1)",
-   "(false, 2)",
-   "(false, 3)",
-   "(false, 6)",
-   "(false, 7)",
-   "(false, 8)",
-   "(true, 0)",
-   "(true, 1)",
-   "(true, 2)",
-   "(true, 3)",
-   "(true, 6)",
-   "(true, 7)",
-   "(true, 8)"
-  ],
-  "Mapped kuseg address with upper address bits set (32 bit addressing)": [
-   "(false, 2000)",
-   "(false, 400000)",
-   "(false, 40002000)",
-   "(false, 7fffe000)",
-   "(true, 2000)",
-   "(true, 400000)",
-   "(true, 40002000)",
-   "(true, 7fffe000)"
-  ],
-  "MULT": [
-   "(ffffffff, 10, ffffffffffffffff0)",
-   "(eeffffffff, 10, eeffffffffffffffff0)",
-   "(10, eeffffffff, ffffffffffffffeffffffffffffffff0)",
-   "(ff012345678, 12334, 122121750000000030ebf860)",
-   "(f70000001, 10, f70000000000000010)",
-   "(10, f70000001, fffffffffffffff70000000000000010)",
-   "(f00000000, 10, f00000000000000000)",
-   "(10, f00000000, fffffffffffffff00000000000000000)",
-   "(c00000000, 1, c0000000000000000)",
-   "(1, c00000000, fffffffffffffffc0000000000000000)",
-   "(200000000, 1, 20000000000000000)",
-   "(1, 200000000, 20000000000000000)",
-   "(400000000, 1, 40000000000000000)",
-   "(1, 400000000, fffffffffffffffc0000000000000000)",
-   "(800000000, 1, 80000000000000000)",
-   "(4000000000, 1, 400000000000000000)",
-   "(800000000, 1, 80000000000000000) #2"
-  ],
-  "MULT (randomized)": [
-   ""
-  ],
   "cache: Read cached vs uncached": [
    ""
   ],
@@ -205,15 +151,6 @@
   "CACHE dcache hit writeback invalidate (0x15)": [
    ""
   ],
-  "Privilege: 32-bit upper address bits and TLB matching": [
-   ""
-  ],
-  "Privilege: 32-bit user fault address fields": [
-   ""
-  ],
-  "Privilege: 64-bit instructions reserved in non-kernel mode": [
-   ""
-  ],
   "RE user mode execute from uncached and cached code pages": [
    ""
   ],
@@ -278,6 +215,10 @@
   "Unaligned SW exception",
   "Unaligned jump exception",
   "Unaligned jump exception with delay slot",
+  "LW with address not sign extended",
+  "SW with address not sign extended",
+  "Address error vs TLB miss (32 bit addressing, upper address bits)",
+  "Mapped kuseg address with upper address bits set (32 bit addressing)",
   "LUIOpcodeTest1",
   "LUIOpcodeTest2",
   "LUIOpcodeTestIntoR0",
@@ -660,6 +601,8 @@
   "DIVU",
   "DDIV",
   "DDIVU",
+  "MULT",
+  "MULT (randomized)",
   "MULTU",
   "DMULT",
   "DMULTU",
@@ -837,6 +780,9 @@
   "Privilege: COP0 unusable in user mode",
   "Privilege: COP0 unusable in supervisor mode",
   "Privilege: memory accesses",
+  "Privilege: 32-bit upper address bits and TLB matching",
+  "Privilege: 32-bit user fault address fields",
+  "Privilege: 64-bit instructions reserved in non-kernel mode",
   "RE dcache single-pass: fill(RE=1) then writeback(RE=0)",
   "RE icache single-pass: fill(RE=1) then writeback(RE=0)",
   "Break",
