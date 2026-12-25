@@ -18,6 +18,7 @@ pub const C_FLAGS: &[&str] = &[
     "-std=c99",
     "-O2",
     "-ffreestanding",
+    "-funwind-tables",
     "--no-default-config",
     "-c",
 ];

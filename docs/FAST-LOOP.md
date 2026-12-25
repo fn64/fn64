@@ -319,7 +319,9 @@ Pass `--overlays native --shard-backend c` to `build-aot-probe` on a Block-clock
 host to compile both proven resident shards and fixed turns in gaps, overlay
 images and boot captures. Rust remains the default. Use the K10 instructions
 above and a fresh private output path for each build. This experiment requires
-Clang on PATH and rejects `--driver-cache`.
+Clang on PATH and rejects `--driver-cache`. The session refuses generated
+programs with `--exact-cache` before dispatch. Exact caches require the
+stepper (`fn64-session/src/start.rs`).
 
 The C99 emitter follows this repository's `TurnBlock`, dense `emit/mod.rs`,
 `ops.rs` and `semantic/mod.rs`. Shard cuts, lookahead and turn boundaries
@@ -351,6 +353,14 @@ and spends those stalls before admitting the next turn. Rust applies the
 accumulated Random advance, preserves the current turn's offset on a checked
 exit and credits all completed blocks and native entries. No dynamic block
 runs inside the adapter.
+
+For `CACHE`, the checked path passes the current turn's start to
+`semantic/mod.rs`. The fetch includes the instruction at the current PC
+or, in a delay slot, the word after the branch. Fixed turns refuse a
+branch with `CACHE` in its slot. Resident turns execute that pair.
+The raw tests invalidate the line containing the last word in both cases
+and check the final tags and stall charges. They also catch an observer
+panic across the generated C frame, built with `-funwind-tables`.
 
 The private shard cache holds C objects beside the Rust archives. The key
 covers the generated source, exact C flags, compiler path and binary digest,
@@ -450,7 +460,7 @@ The C v3 loop removes the checked-dispatcher callback on admitted local
 edges. In the synthetic direct loop, a budget of 257 ran more than 50
 blocks with fewer than eight runner entries for both resident and fixed
 code. Enabling destination history restored one entry per block. The
-paired tests compare 960 raw Rust/C exits and 792 local dispatch cases
+paired tests compare 2,520 raw Rust/C exits and 792 local dispatch cases
 (11 programs, two forms, three dispatcher modes and 12 budgets), including
 observer timing and native entry counts. The generated fixed-turn sweep
 checked 97,415 turns without a difference, of which 46,709 ran natively

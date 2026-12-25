@@ -742,7 +742,7 @@ impl Straight {
                 _ => {}
             }
         }
-        let fetch = cpi::TurnStart::generated(base);
+        let turn = cpi::TurnStart::generated(base);
         match semantic::execute_word_with_fetch(
             self.bank,
             site,
@@ -750,7 +750,7 @@ impl Straight {
             offset,
             ctx,
             mem,
-            Some(fetch),
+            Some(turn),
         ) {
             Ok(Step::Fallthrough { .. }) => {
                 if self.resident

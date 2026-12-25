@@ -2028,6 +2028,23 @@ fn raw_exits(resident: bool) {
         NOP,
         B_SELF,
         NOP,
+        // CACHE invalidates its own line at words 24 and 32. Fetching
+        // one word too few would refill that line after invalidation.
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        0xbe00_0060,
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        NOP,
+        0x1000_0001,
+        0xbe00_0080,
     ];
     let mut program = Program::new("raw_rust", 0x8000_1000, &words, 0..words.len());
     let mut main = if resident {
@@ -2047,8 +2064,8 @@ fn raw_exits(resident: bool) {
         assert!(native > 0 && outcome.turns[0].exit.starts_with("fault "), "index {index}");
     }
     }
-    for offset in (0..p.code.len() as u32 * 4).step_by(4).chain([1, 128]) {
-        for budget in [1, 2, 3, 64] {
+    for offset in (0..p.code.len() as u32 * 4).step_by(4).chain([1, 256]) {
+        for budget in [1, 2, 3, 7, 8, 64] {
             for mode in 0..6 {
                 let pc = p.code_va + offset;
                 let bank = if mode == 1 { BankId::new(2) } else { BANK };
@@ -2078,9 +2095,37 @@ fn raw_exits(resident: bool) {
                 assert_eq!(rust.2, c.2);
                 assert_eq!(rust.3, c.3);
                 assert!(rust.4 == c.4);
+                if mode == 0 && matches!((offset / 4, budget), (18, 7) | (25, 8)) {
+                    let slot = offset / 4 == 25;
+                    if slot && !RESIDENT {
+                        assert!(matches!(c.0.exit, BlockExit::Fault(CpuFault {
+                            kind: CpuFaultKind::MissingAotEntry, ..
+                        })));
+                        assert_eq!(c.0.instructions, 0);
+                    } else {
+                        let fetched = if slot { 8 } else { 7 };
+                        assert_eq!(c.0.instructions, fetched);
+                        let line = (pc + 4 * (fetched - 1)) as usize / 32 % c.3.len();
+                        assert_eq!(c.3[line], 1, "CACHE must leave its own tag invalid");
+                        assert_eq!(c.2, 2 * cpi::ICACHE_MISS_CYCLES);
+                    }
+                }
             }
         }
     }
+
+    // The observed store at word 3 calls Rust through a live C frame.
+    struct ObserverPanic;
+    let panic = std::panic::catch_unwind(|| {
+        let script = form_script(p, 0, 3, 0);
+        let mut ctx = context(p, &script);
+        let mut bytes = memory(p, &script);
+        fn64_cpu_runtime::set_write_observer(Some(|_| std::panic::panic_any(ObserverPanic)));
+        raw_c_0(ExecutionKey::new(BANK, GuestPc::new(p.code_va + 12)),
+            InstructionBudget::new(1).unwrap(), &mut ctx, &mut Rdram::new(&mut bytes))
+    });
+    fn64_cpu_runtime::set_write_observer(None);
+    assert!(panic.unwrap_err().is::<ObserverPanic>());
     "#);
     writeln!(main, "const RESIDENT: bool = {resident};").unwrap();
     harness(
