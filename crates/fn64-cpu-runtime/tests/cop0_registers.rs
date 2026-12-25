@@ -844,6 +844,59 @@ fn cop1_long_range_cases() -> Vec<Case> {
     cases
 }
 
+/// A single or a W clears the high word of `fd`, and MOV.S copies it, in either
+/// FR mode (nemu64-test `UpperBitsOf32BitOperationFull`,
+/// `UpperBitsOf32BitOperationHalf` and `UpperBitsOf32BitConversionHalf`).
+fn cop1_high_word_cases() -> Vec<Case> {
+    const HIGH: u64 = 0x0123_4567_0000_0000;
+    let (s, d, w, l) = (16, 17, 20, 21);
+    let single = |value: f32| u64::from(value.to_bits());
+    let (four, two) = (HIGH | single(4.0), HIGH | single(2.0));
+    // Format and function, f2, then the result. f4 is 2.0.
+    let mut rows = vec![
+        (s, 0, four, single(6.0)),
+        (s, 1, four, single(2.0)),
+        (s, 2, four, single(8.0)),
+        (s, 3, four, single(2.0)),
+        (s, 4, four, single(2.0)),
+        (s, 5, four, single(4.0)),
+        (s, 6, four, four),
+        (s, 7, four, single(-4.0)),
+        (d, 32, 4f64.to_bits(), single(4.0)),
+        (w, 32, HIGH | 4, single(4.0)),
+        (l, 32, 4, single(4.0)),
+    ];
+    for function in [12, 13, 14, 15, 36] {
+        rows.push((s, function, four, 4));
+        rows.push((d, function, 4f64.to_bits(), 4));
+    }
+    let mut cases = Vec::new();
+    for (format, function, f2, result) in rows {
+        let ft = if format == s && function < 4 { 4 } else { 0 };
+        // FR=0 ignores the low bit of `fs`, so f3 there is f2.
+        for (status, fs, fd) in [(CU1 | FR, 2, 6), (CU1 | FR, 2, 7), (CU1, 3, 6)] {
+            let op = 0x4400_0000 | format << 21 | ft << 16 | fs << 11 | fd << 6 | function;
+            cases.push(Case {
+                name: format!("{op:#010x} of {f2:#x}, status {status:#x}"),
+                words: vec![
+                    DMTC1 | A0 << 16 | 2 << 11,
+                    DMTC1 | A1 << 16 | 4 << 11,
+                    DMTC1 | A2 << 16 | fd << 11,
+                    op,
+                    DMFC1 | V0 << 16 | fd << 11,
+                    DMFC1 | V1 << 16 | 2 << 11,
+                    JR_RA,
+                    NOP,
+                ],
+                status,
+                args: [f2, two, 0x5555_5555_6666_6666, 0],
+                want: returns(result, f2),
+            });
+        }
+    }
+    cases
+}
+
 /// COP1 loads and stores check their alignment, once COP1 is usable.
 fn cop1_alignment_cases() -> Vec<Case> {
     const LOAD: Raised = ("AddressErrorLoad None", 4, 0);
@@ -883,7 +936,8 @@ fn cop1_alignment_cases() -> Vec<Case> {
 }
 
 /// FR=0 doubles in odd registers: `fs` means the even register below, `ft` and
-/// `fd` the odd one itself. FR=1 then reads f3 and f2 as they are.
+/// `fd` the odd one itself. Singles in `fd` are here too, for its high word.
+/// FR=1 then reads f3 and f2 as they are.
 fn odd_double_cases() -> Vec<Case> {
     let op = |fmt: u32, funct: u32, fd: u32, fs: u32, ft: u32| {
         0x4400_0000 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct
@@ -891,9 +945,10 @@ fn odd_double_cases() -> Vec<Case> {
     let (s, d, w, l) = (16, 17, 20, 21);
     let (one, two) = (1f64.to_bits(), 2f64.to_bits());
     let nine = 9f64.to_bits();
+    let two_s = u64::from(2f32.to_bits());
     let mov = op(d, 6, 3, 4, 0);
     // f2 and f4 before, then f3 and f2 after.
-    let rows: [(&str, Vec<u32>, [u64; 2], [u64; 2]); 15] = [
+    let rows: [(&str, Vec<u32>, [u64; 2], [u64; 2]); 18] = [
         ("mov.d", vec![op(d, 6, 3, 5, 0)], [one, two], [two, one]),
         (
             "abs.d",
@@ -959,6 +1014,25 @@ fn odd_double_cases() -> Vec<Case> {
             [two, 1 << 23],
         ),
         ("ldc1", vec![mov, 0xd4e3_0000], [one, two], [two, 0]),
+        // These clear the high word that MOV.D gave f3, or copy it.
+        (
+            "add.s",
+            vec![mov, op(s, 0, 3, 5, 4)],
+            [one, two | two_s],
+            [4f32.to_bits().into(), one],
+        ),
+        (
+            "trunc.w.s",
+            vec![mov, op(s, 13, 3, 5, 0)],
+            [one, two | two_s],
+            [2, one],
+        ),
+        (
+            "mov.s",
+            vec![op(s, 6, 3, 5, 0)],
+            [one, two | two_s],
+            [two | two_s, one],
+        ),
     ];
     rows.map(|(name, ops, [f2, f4], [f3_after, f2_after])| {
         let mut words = vec![DMTC1 | A0 << 16 | 2 << 11, DMTC1 | A1 << 16 | 4 << 11];
@@ -1529,6 +1603,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(cop1_operand_cases());
     cases.extend(cop1_nan_to_fixed_cases());
     cases.extend(cop1_long_range_cases());
+    cases.extend(cop1_high_word_cases());
     cases
 }
 

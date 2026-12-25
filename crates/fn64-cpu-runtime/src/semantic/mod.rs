@@ -2902,7 +2902,6 @@ fn exec_straight(
         NegS { .. } => {}
         SqrtS { fd, fs } if ctx.fpu_sqrt_s(fd, fs) => return Err(fpu_trap()),
         SqrtS { .. } => {}
-        MovS { fd, fs } => ctx.set_fd_bits(fd, ctx.fs_bits(fs)),
 
         // Double-precision arithmetic (shim; may trap ExcCode 15).
         AddD { fd, fs, ft } if ctx.fpu_add_d(fd, fs, ft) => return Err(fpu_trap()),
@@ -2919,7 +2918,9 @@ fn exec_straight(
         NegD { .. } => {}
         SqrtD { fd, fs } if ctx.fpu_sqrt_d(fd, fs) => return Err(fpu_trap()),
         SqrtD { .. } => {}
-        MovD { fd, fs } => ctx.set_d_bits(fd, ctx.fs_d_bits(fs)),
+        // MOV.S copies the high word too (nemu64-test
+        // `UpperBitsOf32BitOperationFull`).
+        MovS { fd, fs } | MovD { fd, fs } => ctx.set_d_bits(fd, ctx.fs_d_bits(fs)),
 
         ReservedCop1 { .. } => {
             ctx.fpu_reserved();

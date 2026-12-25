@@ -1309,8 +1309,6 @@ pub(super) fn emit_straight(
         AbsS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_abs_s({fd}, {fs})"))),
         NegS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_neg_s({fd}, {fs})"))),
         SqrtS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_s({fd}, {fs})"))),
-        // MOV.S is a bit-exact copy (not an arithmetic op): move the raw word.
-        MovS { fd, fs } => line(out, format!("ctx.set_fd_bits({}, ctx.fs_bits({}));", fd, fs)),
 
         // --- Double-precision arithmetic (routed through the shim). ---
         AddD { fd, fs, ft } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_add_d({fd}, {fs}, {ft})"))),
@@ -1320,7 +1318,9 @@ pub(super) fn emit_straight(
         AbsD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_abs_d({fd}, {fs})"))),
         NegD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_neg_d({fd}, {fs})"))),
         SqrtD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_d({fd}, {fs})"))),
-        MovD { fd, fs } => line(out, format!("ctx.set_d_bits({}, ctx.fs_d_bits({}));", fd, fs)),
+        // MOV.S copies the high word too (nemu64-test
+        // `UpperBitsOf32BitOperationFull`).
+        MovS { fd, fs } | MovD { fd, fs } => line(out, format!("ctx.set_d_bits({}, ctx.fs_d_bits({}));", fd, fs)),
         ReservedCop1 { word } => unsupported(
             out,
             format!("reserved COP1 instruction {word:#010x} in recompiled code"),

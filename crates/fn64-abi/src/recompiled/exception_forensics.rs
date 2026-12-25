@@ -1099,10 +1099,12 @@ enum FprAccess {
     MoveDouble,
     /// `fs` of single and W arithmetic, MOV.S, conversions and compares.
     SourceSingle,
-    /// Their `ft` and `fd`.
+    /// Their `ft`.
     PhysicalSingle,
-    /// Any operand or result of D and L arithmetic.
+    /// Any operand of D and L arithmetic.
     Double,
+    /// `fd` of all of these. A word clears the high half, and MOV.S copies it.
+    Result,
 }
 
 type Operands = [Option<(&'static str, Register)>; 2];
@@ -1180,7 +1182,8 @@ enum Part {
 /// FR=1 reaches every FGR by its number. With FR=0 a move, load or store of a
 /// word reaches the low half of an even FGR, or its high half by the odd
 /// number after it, and one of a doubleword ignores the low bit. Arithmetic on
-/// words reads `fs` without that bit, and takes `ft` and `fd` as they are.
+/// words reads `fs` without that bit and takes `ft` as it is, and a result of
+/// either width fills the FGR that `fd` numbers.
 /// This is `FprFile`'s rule in `fn64_cpu_runtime`, which cites the sources. An
 /// odd doubleword operand of FR=0 arithmetic has no defined place.
 fn parts(register: Register, fr: bool) -> [Option<Part>; 2] {
@@ -1198,7 +1201,7 @@ fn parts(register: Register, fr: bool) -> [Option<Part>; 2] {
         }
         FprAccess::MoveDouble if !fr => [fgr(even, false), fgr(even, true)],
         FprAccess::Double if !fr && odd => [None, None],
-        FprAccess::MoveDouble | FprAccess::Double => [fgr(encoded, false), fgr(encoded, true)],
+        FprAccess::MoveDouble | FprAccess::Double | FprAccess::Result => [fgr(encoded, false), fgr(encoded, true)],
     }
 }
 
@@ -1363,10 +1366,7 @@ fn written_register(word: u32) -> Option<Register> {
             // MTC1 DMTC1, then arithmetic and conversions.
             0x04 => fpr(field(11), FprAccess::MoveSingle),
             0x05 => fpr(field(11), FprAccess::MoveDouble),
-            0x10 | 0x11 | 0x14 | 0x15 if word & 0x3f < 0x30 => {
-                let double = computes_doubleword(word);
-                fpr(field(6), if double { FprAccess::Double } else { FprAccess::PhysicalSingle })
-            }
+            0x10 | 0x11 | 0x14 | 0x15 if word & 0x3f < 0x30 => fpr(field(6), FprAccess::Result),
             _ => return None,
         },
         0x31 => fpr(field(16), FprAccess::MoveSingle),
@@ -1406,19 +1406,6 @@ fn loaded(word: u32) -> Option<Load> {
         upper: true,
         lower: true,
     })
-}
-
-/// Whether the `fd` of a COP1 computation is a doubleword. Conversions and
-/// roundings name their result's format in the function, the rest have the
-/// operands'.
-const fn computes_doubleword(word: u32) -> bool {
-    match word & 0x3f {
-        // ROUND.L TRUNC.L CEIL.L FLOOR.L, CVT.D CVT.L.
-        0x08..=0x0b | 0x21 | 0x25 => true,
-        // ROUND.W TRUNC.W CEIL.W FLOOR.W, CVT.S CVT.W.
-        0x0c..=0x0f | 0x20 | 0x24 => false,
-        _ => matches!((word >> 21) & 31, 0x11 | 0x15),
-    }
 }
 
 #[cfg(test)]
@@ -1517,16 +1504,16 @@ mod tests {
             (false, LWC1_F12_0_A0, &[low(12)][..]),
             (false, LWC1_F13_4_A0, &[high(12)]),
             (false, MTC1_A0_F12, &[low(12)]),
-            (false, CVT_S_D_F12_F2, &[low(12)]),
-            (false, TRUNC_W_D_F12_F2, &[low(12)]),
-            (false, MOV_S_F13_F2, &[low(13)]),
+            (false, CVT_S_D_F12_F2, &[low(12), high(12)]),
+            (false, TRUNC_W_D_F12_F2, &[low(12), high(12)]),
+            (false, MOV_S_F13_F2, &[low(13), high(13)]),
             (false, LDC1_F12_8_A0, &[low(12), high(12)]),
             (false, LDC1_F13_8_A0, &[low(12), high(12)]),
             (false, CVT_D_S_F12_F2, &[low(12), high(12)]),
             (false, ADD_D_F12_F2_F4, &[low(12), high(12)]),
-            (false, ADD_D_F13_F2_F4, &[]),
+            (false, ADD_D_F13_F2_F4, &[low(13), high(13)]),
             (true, LWC1_F13_4_A0, &[low(13)]),
-            (true, MOV_S_F13_F2, &[low(13)]),
+            (true, MOV_S_F13_F2, &[low(13), high(13)]),
             (true, LDC1_F12_8_A0, &[low(12), high(12)]),
             (true, LDC1_F13_8_A0, &[low(13), high(13)]),
             (true, CVT_D_S_F12_F2, &[low(12), high(12)]),
@@ -1553,17 +1540,14 @@ mod tests {
         // `<move>.<fmt> f12,f14` on condition 0 or `$zero`.
         for word in [0x4600_7311, 0x4601_7311, 0x4600_7312, 0x4600_7313] {
             for fr in [false, true] {
-                let single = [0, LDC1_F12_8_A0, LDC1_F2_8_A0, word];
-                assert_eq!(defined(&single, false, low(12), fr), None, "{word:08x} fr={fr}");
-                let double = [0, LDC1_F12_8_A0, LDC1_F2_8_A0, word | 1 << 21];
-                for part in [low(12), high(12)] {
-                    assert_eq!(defined(&double, false, part, fr), None, "{word:08x}.d {part:?} fr={fr}");
-                }
-                // What it cannot write is still found behind it.
-                for words in [single, double] {
+                for word in [word, word | 1 << 21] {
+                    let words = [0, LDC1_F12_8_A0, LDC1_F2_8_A0, word];
+                    for part in [low(12), high(12)] {
+                        assert_eq!(defined(&words, false, part, fr), None, "{word:08x} {part:?} fr={fr}");
+                    }
+                    // What it cannot write is still found behind it.
                     assert_eq!(defined(&words, false, low(2), fr), Some((2, Some((4, 8)))));
                 }
-                assert_eq!(defined(&single, false, high(12), fr), Some((1, Some((4, 8)))));
             }
         }
     }

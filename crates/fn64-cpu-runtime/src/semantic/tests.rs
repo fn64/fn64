@@ -2339,31 +2339,31 @@
     }
 
     #[test]
-    fn all_float_to_fixed_opcodes_map_and_commit_the_destination_width() {
+    fn all_float_to_fixed_opcodes_map_and_commit_the_whole_destination() {
         let cases = [
-            ("round.l.s", 0x4600_0008, true, false),
-            ("trunc.l.s", 0x4600_0009, true, false),
-            ("ceil.l.s", 0x4600_000A, true, false),
-            ("floor.l.s", 0x4600_000B, true, false),
-            ("round.w.s", 0x4600_000C, false, false),
-            ("trunc.w.s", 0x4600_000D, false, false),
-            ("ceil.w.s", 0x4600_000E, false, false),
-            ("floor.w.s", 0x4600_000F, false, false),
-            ("cvt.w.s", 0x4600_0024, false, false),
-            ("cvt.l.s", 0x4600_0025, true, false),
-            ("round.l.d", 0x4620_0008, true, true),
-            ("trunc.l.d", 0x4620_0009, true, true),
-            ("ceil.l.d", 0x4620_000A, true, true),
-            ("floor.l.d", 0x4620_000B, true, true),
-            ("round.w.d", 0x4620_000C, false, true),
-            ("trunc.w.d", 0x4620_000D, false, true),
-            ("ceil.w.d", 0x4620_000E, false, true),
-            ("floor.w.d", 0x4620_000F, false, true),
-            ("cvt.w.d", 0x4620_0024, false, true),
-            ("cvt.l.d", 0x4620_0025, true, true),
+            ("round.l.s", 0x4600_0008, false),
+            ("trunc.l.s", 0x4600_0009, false),
+            ("ceil.l.s", 0x4600_000A, false),
+            ("floor.l.s", 0x4600_000B, false),
+            ("round.w.s", 0x4600_000C, false),
+            ("trunc.w.s", 0x4600_000D, false),
+            ("ceil.w.s", 0x4600_000E, false),
+            ("floor.w.s", 0x4600_000F, false),
+            ("cvt.w.s", 0x4600_0024, false),
+            ("cvt.l.s", 0x4600_0025, false),
+            ("round.l.d", 0x4620_0008, true),
+            ("trunc.l.d", 0x4620_0009, true),
+            ("ceil.l.d", 0x4620_000A, true),
+            ("floor.l.d", 0x4620_000B, true),
+            ("round.w.d", 0x4620_000C, true),
+            ("trunc.w.d", 0x4620_000D, true),
+            ("ceil.w.d", 0x4620_000E, true),
+            ("floor.w.d", 0x4620_000F, true),
+            ("cvt.w.d", 0x4620_0024, true),
+            ("cvt.l.d", 0x4620_0025, true),
         ];
 
-        for (name, encoding, long, double) in cases {
+        for (name, encoding, double) in cases {
             let catalog = catalog_of(&[encoding | (4 << 6)]);
             let mut ctx = RecompContext::new();
             ctx.cop0_status = 1 << 29;
@@ -2376,15 +2376,7 @@
 
             let result = run(&catalog, VA, 2, &mut ctx).unwrap();
             assert_eq!(result.instructions, 1, "{name}");
-            if long {
-                assert_eq!(ctx.d_bits(4), 1, "{name} must commit all 64 bits");
-            } else {
-                assert_eq!(
-                    ctx.d_bits(4),
-                    0xA5A5_5A5A_0000_0001,
-                    "{name} must preserve the paired high word"
-                );
-            }
+            assert_eq!(ctx.d_bits(4), 1, "{name} must commit all 64 bits");
         }
     }
 

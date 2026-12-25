@@ -1043,10 +1043,13 @@ impl RecompContext {
         self.fpr.physical_word(ft)
     }
 
-    /// Write single/W arithmetic result `fd`; see [`Self::fs_bits`].
+    /// Write single/W arithmetic result `fd`; see [`Self::fs_bits`]. Hardware
+    /// clears the high word of the FGR, in either FR mode (nemu64-test
+    /// `UpperBitsOf32BitOperationFull`, `UpperBitsOf32BitOperationHalf`,
+    /// `UpperBitsOf32BitConversionHalf`).
     #[inline]
     pub fn set_fd_bits(&mut self, fd: u8, bits: u32) {
-        self.fpr.set_physical_word(fd, bits);
+        self.fpr.set_doubleword(fd, bits.into());
     }
 
     /// Read single-precision FPR `idx` as an `f32`.

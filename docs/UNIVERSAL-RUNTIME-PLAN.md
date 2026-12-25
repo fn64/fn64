@@ -929,24 +929,21 @@ consecutive clean runs.
 Status.FR is now a lossless view switch over all 32 physical FGRs:
 FR=0 moves, loads and stores reach only the 16 even registers (a doubleword is
 the whole register, an odd single its high word), while FR=1 exposes each full
-64-bit register. FR=0 single arithmetic masks an odd `fs` to the even register
-and uses the physical low word of `ft` and `fd`.
+64-bit register. FR=0 arithmetic masks an odd `fs` to the even register and uses
+the physical `ft` and `fd`. A single or W result clears the high word of `fd`, and
+MOV.S copies it.
 COP1 doubleword transfers (LDC1, SDC1, DMTC1, DMFC1) under FR=0 ignore the
 register index's low bit, so an odd index names its even pair. The manual
 leaves this undefined; n64-systemtest (MIT) records it on hardware
 (`LDC1InHalfMode`, `SDC1InHalfMode`, `HalfMode`). Some guest kernels' context
-save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. Odd arithmetic
-doubleword operands under FR=0 stay loud. Hardware masks an odd `fs` the same
-way, but an odd `ft` or `fd` uses the odd physical FGR, which is hidden under
-FR=0 and not modeled as an operand
-(`HalfMode64BitOperationsWithOddIndex`). The generated-C lane still asserts on
+save and restore issue `sdc1`/`ldc1` on all 32 FPRs with FR=0. The generated-C lane still asserts on
 any odd FR=0 doubleword (`CHECK_FR`). After a mode switch, FR=0 odd singles
 appear in the even FGR's high word and odd FGRs are unchanged, as n64-systemtest
 `MixedMode` records.
 
 S/D ADD, SUB, MUL, DIV, SQRT, ABS, and NEG use the host-independent soft-float
 path in both arbitrary-PC lanes. They honor FCSR.RM, report modeled IEEE
-conditions and trap on denormal operands with unmaskable Cause.E. For
+conditions and trap on denormal and quiet NaN operands with unmaskable Cause.E. For
 ADD, SUB, MUL, DIV and CVT.S.D, a tiny result raises E unless FCSR.FS is set
 and both Underflow and Inexact are masked. In that case the shared context
 sets U and I in Cause and sticky Flags and writes signed zero, or signed
@@ -954,8 +951,7 @@ minimum normal when rounding away from zero in the directed mode. An exact
 zero stays exact. SQRT of a normal operand cannot produce a subnormal.
 An enabled or unimplemented exception returns FloatingPoint/ExcCode 15 before
 destination commit (VR4300 User's Manual §§8.2.6–7, Tables 8-1 and 8-2).
-MOVF/MOVT and MOVZ/MOVN preserve raw S/D bits and predicate destination
-mutation. Float-to-float and fixed-to-float conversion boundaries, complete
+Float-to-float and fixed-to-float conversion boundaries, complete
 privileged/RI behavior, cache effects, cycle timing, and 64-bit instruction
 identity remain open.
 

@@ -298,15 +298,15 @@ bridges, coroutine ownership, and deterministic state snapshots.
 FR=0 arithmetic, MOV, conversions and compares
 select registers differently from COP1 loads, stores and moves. `fs` ignores its
 low index bit, while `ft` and `fd` name the physical register, odd ones
-included, and no operand uses a high word. ADD.S f4,f0,f3 therefore reads the
-low word of physical f3, and LDC1 f26 leaves physical f27 untouched
+included, and no operand is a high word on its own. ADD.S f4,f0,f3 therefore reads
+the low word of physical f3, and LDC1 f26 leaves physical f27 untouched
 (n64-systemtest `UpperBitsOf32BitOperationHalf`,
 `UpperBitsOf32BitConversionHalf`, `ComparisonInHalfModeWithOddRegisters`).
 The generated-C lane still names odd singles through `f_odd`.
 
-One hardware detail is not modeled: hardware clears the destination's high word
-on single-precision arithmetic and copies it on MOV.S, while both preserve it
-here (`UpperBitsOf32BitOperationFull`/`Half`).
+A single or W result clears the high word of `fd`'s register, and MOV.S copies all
+64 bits (`UpperBitsOf32BitOperationFull`/`Half`). LWC1 and MTC1 leave the other
+word alone. The generated-C lane keeps the high word in every case.
 
 S/D ADD, SUB, MUL, DIV, and SQRT use the host-independent soft-float shim,
 honor all four FCSR rounding modes, and produce the modeled IEEE Cause/Flag

@@ -416,11 +416,6 @@ impl FprFile {
     }
 
     #[inline]
-    fn set_physical_word(&mut self, idx: u8, bits: u32) {
-        self.set_word(idx, bits, true);
-    }
-
-    #[inline]
     fn source_word(&self, fs: u8, fr: bool) -> u32 {
         self.physical_word(if fr { fs } else { fs & !1 })
     }
