@@ -4499,7 +4499,11 @@ batch counting loops.
   and custom tasks execute from that persistent image through the clean-room
   scalar/vector interpreter: IMEM DMA replaces a generation and resumes at the
   saved PC. BREAK commits DMEM, RDRAM DMA writes, status (subject to the raw
-  signal timing above), and DRAM/XBUS DPC submissions before the guest resumes. Each submission owns exactly one
+  signal timing above), and DRAM/XBUS DPC submissions before the guest resumes.
+  It leaves SP_PC on the instruction that would run next: the word after the
+  BREAK, or the target of a taken branch whose delay slot holds it. Clearing
+  HALT without a new SP_PC continues there (n64-systemtest `RSP BREAK`, ISC
+  ares `n64/rsp/rsp.cpp` `instructionBranchEpilogue`). Each submission owns exactly one
   source-typed command image: logical XBUS bytes
   or canonical RDRAM words captured at CMD_END, never independently mutable
   copies of both. XBUS capture follows `DeviceFabric::validate_dpc_range`

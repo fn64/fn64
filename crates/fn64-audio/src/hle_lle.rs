@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(result.ucode_steps().get(), 1);
         assert_eq!(result.rspboot_steps().get(), 3);
         assert_eq!(result.terminal(), AudioTaskTerminalReason::Broke);
-        assert_eq!(result.pc_low12(), 0);
+        assert_eq!(result.pc_low12(), 4);
         assert!(result.imem_replacements().is_empty());
         let mut imem = [0; DMEM_SIZE];
         imem[0..4].copy_from_slice(&BREAK.to_be_bytes());

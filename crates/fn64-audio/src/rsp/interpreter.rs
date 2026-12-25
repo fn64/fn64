@@ -370,6 +370,7 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
         let reason = match instr {
             Instr::Break => {
                 machine.break_rsp();
+                pc = next_pc(pc);
                 Some(RspExitReason::Broke)
             }
             Instr::Nop => {
@@ -975,7 +976,7 @@ mod tests {
         // Resuming from the returned PC (and passing through unaligned JALR) completes.
         let second = run_imem(&words, first.pc, &mut machine, 10);
         assert_eq!(second.reason, RspExitReason::Broke);
-        assert_eq!(second.pc, 0x1030);
+        assert_eq!(second.pc, 0x1034);
         assert_eq!(machine.reg(5), 0x028);
         assert_eq!(machine.reg(6), 2);
         assert_eq!(machine.reg(7), 3);
@@ -985,11 +986,11 @@ mod tests {
         machine.ctx.resume_address = 0x1ffe;
         let resumed = run_imem(&words, 0, &mut machine, 4);
         assert_eq!(resumed.reason, RspExitReason::Broke);
-        assert_eq!(resumed.pc, 0x1ffc);
+        assert_eq!(resumed.pc, 0x1000);
 
         let direct = run_imem(&words, 0x1ffe, &mut machine, 4);
         assert_eq!(direct.reason, RspExitReason::Broke);
-        assert_eq!(direct.pc, 0x1ffc);
+        assert_eq!(direct.pc, 0x1000);
     }
 
     #[test]
@@ -1007,7 +1008,28 @@ mod tests {
         assert_eq!(first.pc, 0x1000);
         let second = run_imem(&words, first.pc, &mut machine, 2);
         assert_eq!(second.reason, RspExitReason::Broke);
-        assert_eq!(second.pc, 0x1000);
+        assert_eq!(second.pc, 0x1004);
+    }
+
+    #[test]
+    fn break_leaves_the_pc_on_the_next_instruction_to_run() {
+        const BREAK: u32 = 0x0000_000d;
+        let run = |program: &[(usize, u32)], entry: u32| {
+            let mut words = vec![0u32; IMEM_WORDS];
+            for &(index, word) in program {
+                words[index] = word;
+            }
+            let mut rdram = vec![0u8; 0x100];
+            let mut machine = RspMachine::new(&mut rdram);
+            let result = run_imem(&words, entry, &mut machine, 8);
+            assert_eq!(result.reason, RspExitReason::Broke);
+            result.pc
+        };
+        assert_eq!(run(&[(1, BREAK)], 0), 0x1008);
+        assert_eq!(run(&[(1023, BREAK)], 0xffc), 0x1000);
+        let (beq, bne) = ((0x04 << 26) | 6, (0x05 << 26) | 6);
+        assert_eq!(run(&[(0, beq), (1, BREAK)], 0), 0x101c);
+        assert_eq!(run(&[(0, bne), (1, BREAK)], 0), 0x1008);
     }
 
     #[test]

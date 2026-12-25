@@ -1469,7 +1469,7 @@ fn graphics_hle_unsupported_fallback_records_then_replays_untouched_ucode_throug
             0x0000_7777,
             "LLE fallback must retain the rspboot jump-delay scalar register state"
         );
-        assert_eq!(fabric.sp_pc(), 0x88);
+        assert_eq!(fabric.sp_pc(), 0x8c);
         assert!(
             fabric.snapshot().sp_busy,
             "the LLE BREAK schedules externally visible SP completion"
@@ -1929,6 +1929,11 @@ fn raw_sp_status_clear_halt_runs_the_rsp_without_the_task_shim() {
                 .unwrap(),
             0x0000_3456,
             "the raw kick executed the IMEM program and its store landed"
+        );
+        assert_eq!(
+            fabric.sp_pc(),
+            0x00c,
+            "a kick that leaves SP_PC alone continues after the BREAK"
         );
         assert!(
             fabric.snapshot().sp_busy,

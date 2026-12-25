@@ -231,9 +231,10 @@ fn behavioral_branch_delay_and_link_flow_matches_pre_change_constants() {
     let mut machine = RspMachine::new(&mut rdram);
     let result = run_imem(&words, 0, &mut machine, 100);
 
-    // Constants from the pre-change per-step-decode interpreter semantics.
+    // Constants from the pre-change per-step-decode interpreter semantics,
+    // except the PC, which BREAK leaves on the word after it.
     assert_eq!(result.reason, RspExitReason::Broke);
-    assert_eq!(result.pc, 0x1020);
+    assert_eq!(result.pc, 0x1024);
     assert_eq!(result.steps, 7);
     assert_eq!(machine.reg(1), 15);
     assert_eq!(machine.reg(2), 7);
@@ -256,7 +257,7 @@ fn behavioral_sequential_wrap_from_1ffc_to_1000() {
     let result = run_imem(&words, 0xFFC, &mut machine, 10);
 
     assert_eq!(result.reason, RspExitReason::Broke);
-    assert_eq!(result.pc, 0x1000);
+    assert_eq!(result.pc, 0x1004);
     assert_eq!(result.steps, 2);
     assert_eq!(machine.reg(5), 3);
 }
@@ -298,7 +299,7 @@ fn behavioral_mtc0_swap_in_delay_slot_then_resume_mid_imem() {
     // starting idx.
     let second = run_imem(&words, 0, &mut machine, 100);
     assert_eq!(second.reason, RspExitReason::Broke);
-    assert_eq!(second.pc, 0x101c);
+    assert_eq!(second.pc, 0x1020);
     assert_eq!(second.steps, 2);
     assert_eq!(machine.reg(9), 42);
     assert_eq!(machine.ctx.resume_address, 0);
