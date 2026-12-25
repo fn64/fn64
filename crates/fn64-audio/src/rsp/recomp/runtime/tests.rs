@@ -691,7 +691,10 @@ fn cp0_status_break_semaphore_and_dp_registers_are_observable() {
     let mut m = RspMachine::new(&mut rdram);
 
     // SP_STATUS write commands: set HALT, set SIG0, then clear HALT.
-    assert_eq!(m.write_cp0(4, (1 << 1) | (1 << 10)), None);
+    assert_eq!(
+        m.write_cp0(4, (1 << 1) | (1 << 10)),
+        Some(RspExitReason::Halted)
+    );
     assert_eq!(m.read_cp0(4) & ((1 << 0) | (1 << 7)), (1 << 0) | (1 << 7));
     m.write_cp0(4, 1 << 0);
     assert_eq!(m.read_cp0(4) & 1, 0);

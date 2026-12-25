@@ -413,7 +413,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if self
             .events
             .values()
-            .any(|event| matches!(event, DeviceEvent::Sp { token } if *token == sp_token))
+            .any(|event| event.stops_sp_task(sp_token))
         {
             self.observe_sp(crate::rcp_trace::SpEdge::BusyFinish, None);
             return Err(DeviceFault::SpBusy);
@@ -425,8 +425,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .now
             .checked_add(sp_latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
-        self.events
-            .insert((sp_deadline, sp_token), DeviceEvent::Sp { token: sp_token });
+        let stop = if plan.halts_itself() {
+            DeviceEvent::SpSignal {
+                token: sp_token,
+                command: SP_SET_HALT,
+            }
+        } else {
+            DeviceEvent::Sp { token: sp_token }
+        };
+        self.events.insert((sp_deadline, sp_token), stop);
         self.observe_sp(crate::rcp_trace::SpEdge::Schedule, None);
         crate::rcp_trace::record(crate::rcp_trace::Event::Deadline {
             token: sp_token,

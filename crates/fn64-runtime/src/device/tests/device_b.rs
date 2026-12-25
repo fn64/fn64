@@ -1228,6 +1228,35 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
     #[test]
+    fn a_task_that_halts_itself_sets_halt_alone_and_still_completes_the_dp() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        fabric
+            .start_rcp_task_with_latency(
+                RcpTaskCompletionPlan::SpThenDpFullSync.by_self_halt(),
+                Cycles::new(5),
+            )
+            .unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(5)));
+        assert_eq!(
+            fabric.finish_rcp_task(RcpTaskCompletionPlan::SpOnly, Cycles::new(1)),
+            Err(DeviceFault::SpBusy)
+        );
+        assert!(fabric.advance_to(at(4), &mut rdram).unwrap().is_empty());
+        assert_eq!(fabric.sp_status(), 0);
+        assert!(fabric.advance_to(at(5), &mut rdram).unwrap().is_empty());
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
+        assert_eq!(fabric.sp_status(), SP_STATUS_HALT);
+        assert_eq!(
+            fabric.advance_to(at(6), &mut rdram).unwrap(),
+            [DeviceNotification::RcpTaskComplete(RcpTaskCompletion::Dp)]
+        );
+        assert!(fabric.interrupt_pending(InterruptSource::Dp));
+        assert!(!fabric.interrupt_pending(InterruptSource::Sp));
+        assert_eq!(fabric.sp_status(), SP_STATUS_HALT);
+    }
+
+    #[test]
     fn sp_status_ignores_a_pair_with_both_bits_set() {
         let mut fabric = fabric();
         let pairs = [(5, SP_STATUS_SINGLE_STEP), (7, SP_STATUS_INTERRUPT_ON_BREAK)]

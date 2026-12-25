@@ -322,6 +322,7 @@ unsafe fn run_segment(
     trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
     let (mut cached_program, mut pending_rebuilt_words) = cached_imem_program(&imem);
     let mut wait = None;
+    let mut stop = RspStop::Break;
     loop {
         let chunk = if debug_dir.is_some() {
             let tail_start = MAX_TASK_STEPS - DEBUG_TAIL_STEPS;
@@ -400,6 +401,10 @@ unsafe fn run_segment(
         pc = result.pc;
         match result.reason {
             fn64_audio::rsp::RspExitReason::Broke => break,
+            fn64_audio::rsp::RspExitReason::Halted => {
+                stop = RspStop::SelfHalt;
+                break;
+            }
             fn64_audio::rsp::RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
             fn64_audio::rsp::RspExitReason::SwapOverlay => {
                 machine.complete_imem_dma(&mut imem);
@@ -752,6 +757,7 @@ unsafe fn run_segment(
         steps: total_steps.max(1),
         rsp_cycles: total_rsp_cycles.max(1),
         signal_writes,
+        stop,
         dp_full_sync,
         pending_raw_dpc_task_batch,
     })

@@ -152,6 +152,7 @@ fn unknown_task_lle_resolves_rspboot_style_imem_overlay_and_resumes() {
             signal_writes: Vec::new(),
             steps: 9,
             rsp_cycles: 12,
+            stop: RspStop::Break,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,
             pending_raw_dpc_task_batch: None,
         }

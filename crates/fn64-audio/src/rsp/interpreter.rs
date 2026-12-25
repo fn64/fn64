@@ -428,7 +428,7 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
                     value,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
-                if reason.is_some() {
+                if waits_for_host(reason) {
                     machine.ctx.resume_address = next_pc(pc);
                 } else {
                     pc = next_pc(pc);
@@ -681,6 +681,13 @@ fn next_pc(pc: u32) -> u32 {
     canonical_rsp_pc(pc.wrapping_add(4))
 }
 
+/// Whether an MTC0 left the program waiting for a host step (an IMEM DMA) that
+/// resumes at `resume_address`. A halted RSP has really stopped: SP_PC says
+/// where, and the CPU may move it.
+fn waits_for_host(reason: Option<RspExitReason>) -> bool {
+    !matches!(reason, None | Some(RspExitReason::Halted))
+}
+
 fn run_delay(
     machine: &mut RspMachine<'_>,
     delay: Option<(Instr, impl std::borrow::Borrow<OpTiming>)>,
@@ -734,7 +741,7 @@ fn run_delay(
                 machine.record_signal_write(value);
             }
             let reason = machine.write_cp0_at_step(cop0, value, step);
-            if reason.is_some() {
+            if waits_for_host(reason) {
                 machine.ctx.resume_address = resume_pc;
             }
             reason
@@ -1030,6 +1037,37 @@ mod tests {
         let (beq, bne) = ((0x04 << 26) | 6, (0x05 << 26) | 6);
         assert_eq!(run(&[(0, beq), (1, BREAK)], 0), 0x101c);
         assert_eq!(run(&[(0, bne), (1, BREAK)], 0), 0x1008);
+    }
+
+    #[test]
+    fn setting_halt_through_mtc0_stops_before_the_next_instruction() {
+        const SET_HALT: u32 = 0x3401_0002; // ori r1, r0, SP_SET_HALT
+        const CLR_AND_SET_HALT: u32 = 0x3401_0003;
+        const STATUS: u32 = 0x4081_2000; // mtc0 r1, c4
+        const MARK: u32 = 0x3402_005a; // ori r2, r0, 0x5a
+        const BREAK: u32 = 0x0000_000d;
+        const J_0X20: u32 = (0x02 << 26) | 8;
+        let run = |program: &[u32]| {
+            let mut words = program.to_vec();
+            words.resize(IMEM_WORDS, 0);
+            words[12] = BREAK;
+            let mut rdram = vec![0u8; 0x100];
+            let mut machine = RspMachine::new(&mut rdram);
+            let result = run_imem(&words, 0, &mut machine, 32);
+            (
+                result.pc,
+                result.steps,
+                machine.sp_status(),
+                machine.reg(2),
+                machine.ctx.resume_address,
+            )
+        };
+        assert_eq!(run(&[SET_HALT, STATUS, MARK]), (0x1008, 2, 1, 0, 0));
+        assert_eq!(run(&[SET_HALT, J_0X20, STATUS, MARK]), (0x1020, 2, 1, 0, 0));
+        assert_eq!(
+            run(&[CLR_AND_SET_HALT, STATUS, MARK]),
+            (0x1034, 13, 3, 0x5a, 0)
+        );
     }
 
     #[test]

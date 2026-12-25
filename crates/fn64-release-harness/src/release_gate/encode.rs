@@ -1371,11 +1371,18 @@ fn validate_sp_signal_writes(
     wire: DeviceComponentWire,
 ) -> Result<(), GateError> {
     use ScheduledDeviceEventKind::{Sp, SpSignal};
+    // Microcode that sets its own HALT ends the task with this command in place
+    // of the BREAK completion.
+    const SELF_HALT: ScheduledDeviceEventKind = SpSignal(fn64_runtime::device::SP_SET_HALT);
     let events = &snapshot.scheduled_events;
-    let count = events.iter().filter(|e| matches!(e.kind, SpSignal(_))).count();
-    if count == 0 {
+    let signals = events
+        .iter()
+        .filter(|e| matches!(e.kind, SpSignal(_)))
+        .count();
+    if signals == 0 {
         return Ok(());
     }
+    let count = signals - events.iter().filter(|e| e.kind == SELF_HALT).count();
     if matches!(wire, DeviceComponentWire::OperationalV1V19) {
         return Err(GateError::LegacyPendingSpSignalWrites);
     }
@@ -1397,6 +1404,12 @@ fn validate_sp_signal_writes(
         }
         previous = Some(key);
         match event.kind {
+            Sp | SELF_HALT => {
+                if completed || next != token || event.sequence != token || event.token != token {
+                    return Err(invalid());
+                }
+                completed = true;
+            }
             SpSignal(command) => {
                 if command == 0
                     || command & !fn64_runtime::device::SP_SIGNAL_COMMANDS != 0
@@ -1409,12 +1422,6 @@ fn validate_sp_signal_writes(
                     return Err(invalid());
                 }
                 next += 1;
-            }
-            Sp => {
-                if completed || next != token || event.sequence != token || event.token != token {
-                    return Err(invalid());
-                }
-                completed = true;
             }
             _ if (first..=token).contains(&event.sequence) => return Err(invalid()),
             _ => {}

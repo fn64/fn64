@@ -639,11 +639,27 @@ pub enum RcpTaskCompletion {
 pub enum RcpTaskCompletionPlan {
     SpOnly,
     SpThenDpFullSync,
+    /// The microcode set its own HALT: no BROKE, no SP interrupt.
+    SelfHaltOnly,
+    SelfHaltThenDpFullSync,
 }
 
 impl RcpTaskCompletionPlan {
     const fn reaches_dp_full_sync(self) -> bool {
-        matches!(self, Self::SpThenDpFullSync)
+        matches!(self, Self::SpThenDpFullSync | Self::SelfHaltThenDpFullSync)
+    }
+
+    const fn halts_itself(self) -> bool {
+        matches!(self, Self::SelfHaltOnly | Self::SelfHaltThenDpFullSync)
+    }
+
+    /// The same completions for a task that ended by setting its own HALT.
+    pub const fn by_self_halt(self) -> Self {
+        if self.reaches_dp_full_sync() {
+            Self::SelfHaltThenDpFullSync
+        } else {
+            Self::SelfHaltOnly
+        }
     }
 }
 
@@ -1339,6 +1355,20 @@ pub(crate) enum DeviceEvent {
     SpSignal { token: u64, command: u32 },
     Dp { token: u64 },
     DpcRetire { token: u64 },
+}
+
+impl DeviceEvent {
+    /// Whether this event halts the RSP task `task`: by BREAK, or by the
+    /// SET_HALT the microcode wrote itself.
+    pub(crate) const fn stops_sp_task(&self, task: u64) -> bool {
+        match *self {
+            Self::Sp { token } => token == task,
+            Self::SpSignal { token, command } => {
+                token == task && sp_status_command_sets_halt(command)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

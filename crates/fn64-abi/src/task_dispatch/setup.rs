@@ -718,8 +718,36 @@ pub(crate) struct LleTaskResult {
     /// RCP cycles the executed microcode takes (`fn64_audio::rsp::pipeline`).
     pub(crate) rsp_cycles: u64,
     pub(crate) signal_writes: Vec<fn64_runtime::device::SpSignalWrite>,
+    pub(crate) stop: RspStop,
     pub(crate) dp_full_sync: fn64_render::DpFullSyncStatus,
     pub(crate) pending_raw_dpc_task_batch: Option<PendingRawDpcTaskBatch>,
+}
+
+/// How microcode that ran to its end stopped the RSP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RspStop {
+    Break,
+    /// It set its own HALT through `SP_STATUS`.
+    SelfHalt,
+}
+
+impl LleTaskResult {
+    /// What the RSP's stop completes. A DPC batch still with the renderer
+    /// completes its own FullSync, so it must not be taken out before this.
+    pub(crate) fn completion_plan(
+        &self,
+        operation: &'static str,
+    ) -> fn64_runtime::RcpTaskCompletionPlan {
+        let plan = if self.pending_raw_dpc_task_batch.is_some() {
+            fn64_runtime::RcpTaskCompletionPlan::SpOnly
+        } else {
+            rcp_completion_plan(self.dp_full_sync, operation)
+        };
+        match self.stop {
+            RspStop::Break => plan,
+            RspStop::SelfHalt => plan.by_self_halt(),
+        }
+    }
 }
 
 impl core::fmt::Debug for LleTaskResult {
@@ -728,6 +756,7 @@ impl core::fmt::Debug for LleTaskResult {
             .field("steps", &self.steps)
             .field("rsp_cycles", &self.rsp_cycles)
             .field("signal_writes", &self.signal_writes)
+            .field("stop", &self.stop)
             .field("dp_full_sync", &self.dp_full_sync)
             .field(
                 "pending_raw_dpc_task_batch",
@@ -742,6 +771,7 @@ impl PartialEq for LleTaskResult {
         self.steps == other.steps
             && self.rsp_cycles == other.rsp_cycles
             && self.signal_writes == other.signal_writes
+            && self.stop == other.stop
             && self.dp_full_sync == other.dp_full_sync
             && self.pending_raw_dpc_task_batch.is_none()
             && other.pending_raw_dpc_task_batch.is_none()

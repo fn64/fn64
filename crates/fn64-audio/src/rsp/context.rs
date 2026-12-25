@@ -33,6 +33,9 @@ use super::vu::VuState;
 pub enum RspExitReason {
     /// A `break` instruction ran — the normal "ucode task finished" exit.
     Broke,
+    /// The ucode set its own HALT through `SP_STATUS` and stopped before the
+    /// next instruction, without BROKE. Clearing HALT continues from there.
+    Halted,
     /// An instruction the recompiler was told (via config) not to support
     /// was reached; the generated code early-returns here.
     Unsupported,

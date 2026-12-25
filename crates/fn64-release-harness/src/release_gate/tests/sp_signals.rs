@@ -6,10 +6,14 @@ use fn64_runtime::{
 };
 
 fn running() -> DeviceFabric<InMemoryRom, RcpPiTiming> {
+    running_to(RcpTaskCompletionPlan::SpOnly)
+}
+
+fn running_to(plan: RcpTaskCompletionPlan) -> DeviceFabric<InMemoryRom, RcpPiTiming> {
     let mut fabric = DeviceFabric::new(PiDma::new(InMemoryRom::new(Vec::new())), RcpPiTiming);
     fabric
         .start_rcp_task_with_signals(
-            RcpTaskCompletionPlan::SpOnly,
+            plan,
             Cycles::new(48),
             &[
                 (4, SP_SET_YIELD),
@@ -109,6 +113,52 @@ fn reject_stale_malformed_or_detached_signal_events() {
     reject(|s| {
         s.scheduled_events.pop();
     });
+}
+
+#[test]
+fn a_task_that_halts_itself_is_captured_with_and_without_signals() {
+    let mut fabric = running_to(RcpTaskCompletionPlan::SelfHaltOnly);
+    let state = fabric.evidence_snapshot();
+    assert_eq!(
+        state.scheduled_events[3].kind,
+        SpSignal(fn64_runtime::device::SP_SET_HALT)
+    );
+    verify_capture(state.clone());
+    let reject = |edit: fn(&mut DeviceEvidenceSnapshot)| {
+        let mut other = state.clone();
+        edit(&mut other);
+        assert!(matches!(
+            try_encode_device_component_v16(other),
+            Err(GateError::InvalidSpSignalWrites)
+        ));
+    };
+    reject(|s| s.scheduled_events[3].token += 1);
+    reject(|s| s.scheduled_events[3].sequence += 1);
+    reject(|s| s.scheduled_events[2].kind = SpSignal(fn64_runtime::device::SP_SET_HALT));
+    reject(|s| {
+        s.scheduled_events.pop();
+    });
+
+    let mut memory = Rdram::new(4096);
+    fabric
+        .advance_to(EmulatedInstant::new(47), &mut memory)
+        .unwrap();
+    let last = fabric.evidence_snapshot();
+    assert_eq!(last.scheduled_events.len(), 2);
+    verify_capture(last);
+    fabric
+        .advance_to(EmulatedInstant::new(48), &mut memory)
+        .unwrap();
+    let done = fabric.evidence_snapshot();
+    assert_eq!(
+        (done.pending_sp_token, done.scheduled_events.len()),
+        (None, 0)
+    );
+
+    let mut bare = DeviceFabric::new(PiDma::new(InMemoryRom::new(Vec::new())), RcpPiTiming);
+    bare.start_rcp_task_with_latency(RcpTaskCompletionPlan::SelfHaltOnly, Cycles::new(9))
+        .unwrap();
+    verify_capture(bare.evidence_snapshot());
 }
 
 fn verify_capture(state: DeviceEvidenceSnapshot) {

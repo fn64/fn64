@@ -1415,6 +1415,9 @@ impl<'a> RspMachine<'a> {
                     });
                 }
                 self.write_sp_status(value);
+                if fn64_runtime::device::sp_status_command_sets_halt(value) {
+                    return Some(RspExitReason::Halted);
+                }
             }
             5 | 6 | 10 | 12 | 13 | 14 | 15 => {
                 // Architecturally read-only registers ignore writes.

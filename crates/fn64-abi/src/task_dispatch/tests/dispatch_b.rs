@@ -1795,6 +1795,7 @@ fn unknown_task_lle_executes_persistent_imem_through_break() {
             signal_writes: Vec::new(),
             steps: 3,
             rsp_cycles: 3,
+            stop: RspStop::Break,
             dp_full_sync: fn64_render::DpFullSyncStatus::NotReached,
             pending_raw_dpc_task_batch: None,
         }
@@ -2822,5 +2823,85 @@ mod sig2_order {
         assert_eq!(finish(break_at.get()), (STOP, true));
         with_host(|h| *h = crate::HostState::default());
         with_executor(|e| *e = fn64_runtime::Executor::new());
+    }
+
+    fn marker() -> u32 {
+        with_host(|host| {
+            let dmem = host
+                .device_fabric
+                .rsp_memory()
+                .bank(fn64_runtime::RspMemoryBank::Dmem);
+            u32::from_be_bytes(dmem[0x10..0x14].try_into().unwrap())
+        })
+    }
+
+    /// The RSP stopped at `halt_at` by its own MTC0: HALT alone, no interrupt,
+    /// nothing after the MTC0 ran, and clearing HALT continues from there.
+    fn halted_itself_then_continues(running: u32, halt_at: u64, pc: u32) {
+        crate::advance_virtual_time(halt_at - 1);
+        assert_ne!(crate::pi::live_sp_halt_wait(), SpHaltWait::Halted);
+        assert!(!sample().1);
+        crate::advance_virtual_time(halt_at);
+        assert_eq!(crate::pi::live_sp_halt_wait(), SpHaltWait::Halted);
+        assert_eq!(sample(), (running | fn64_runtime::SP_STATUS_HALT, false));
+        assert_eq!(marker(), 0);
+        assert_eq!(with_host(|host| host.device_fabric.sp_pc()), pc);
+        crate::advance_virtual_time(halt_at + 1_000);
+        assert_eq!(sample(), (running | fn64_runtime::SP_STATUS_HALT, false));
+
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::device::SP_CLR_HALT
+        ));
+        let break_at = crate::next_device_deadline().expect("the rest reaches BREAK");
+        assert_eq!(finish(break_at), (running | STOP, true));
+    }
+
+    #[test]
+    fn raw_kick_that_halts_itself_leaves_broke_and_the_interrupt_alone() {
+        // ori r1, r0, SP_SET_HALT; mtc0 r1, c4; nops; sw r1, 0x10(r0); break
+        let words = [0x3401_0002, 0x4081_2000, 0, 0, 0xac01_0010, 0x0000_000d];
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        assert_eq!(sample(), (0, false));
+        let SpHaltWait::CompletesAt(halt_at) = crate::pi::live_sp_halt_wait() else {
+            panic!(
+                "the halt is scheduled: {:?}",
+                crate::pi::live_sp_halt_wait()
+            );
+        };
+        halted_itself_then_continues(0, halt_at.get(), 8);
+    }
+
+    #[test]
+    fn polling_rsp_that_halts_itself_after_a_resume_leaves_broke_alone() {
+        // Wait for SIG0, then halt and set SIG2 with one command.
+        let words = [
+            0x4005_2000,
+            0x30a5_0080,
+            0x10a0_fffd,
+            0,
+            0x3401_4002,
+            0x4081_2000,
+            0,
+            0xac01_0010,
+            0x0000_000d,
+        ];
+        let mut rdram = [0u8; 4096];
+        start(&mut rdram, &words);
+        assert!(crate::task_dispatch::lle_poll_pending());
+        assert!(crate::pi::write_live_device_mmio(
+            STATUS,
+            fn64_runtime::SP_SET_YIELD
+        ));
+        crate::advance_virtual_time(crate::sim_time() + 1);
+        assert!(!crate::task_dispatch::lle_poll_pending());
+        let SpHaltWait::CompletesAt(halt_at) = crate::pi::live_sp_halt_wait() else {
+            panic!(
+                "the halt is scheduled: {:?}",
+                crate::pi::live_sp_halt_wait()
+            );
+        };
+        halted_itself_then_continues(fn64_runtime::SP_STATUS_YIELD | SIG2, halt_at.get(), 0x18);
     }
 }

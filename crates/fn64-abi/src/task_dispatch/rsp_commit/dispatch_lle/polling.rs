@@ -220,11 +220,7 @@ fn resume(mut task: Box<PollingTask>) {
         )
     };
     let Some(mut result) = result else { return };
-    let plan = if result.pending_raw_dpc_task_batch.is_some() {
-        fn64_runtime::RcpTaskCompletionPlan::SpOnly
-    } else {
-        rcp_completion_plan(result.dp_full_sync, "resumed RSP")
-    };
+    let plan = result.completion_plan("resumed RSP");
     crate::pi::publish_live_sp_signals(result.rsp_cycles, &result.signal_writes)
         .unwrap_or_else(|error| panic!("resumed RSP signals: {error}"));
     crate::pi::finish_live_rcp_task(plan, result.rsp_cycles)

@@ -3587,15 +3587,12 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     guest_task_observation.take(),
                 )
             }) else { return };
+            let plan = lle.completion_plan("gfx accuracy LLE");
             if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
                 let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
-                crate::pi::start_live_rcp_task_with_latency(
-                    fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                    sp_rsp_cycles,
-                )
-                .unwrap_or_else(|error| {
-                    panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}")
-                });
+                crate::pi::start_live_rcp_task_with_latency(plan, sp_rsp_cycles).unwrap_or_else(
+                    |error| panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}"),
+                );
                 schedule_raw_dpc_task_batch(pending, sp_rsp_cycles);
                 retire_rsp_task_lineage_after_synchronous_result(
                     task_addr,
@@ -3604,7 +3601,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                 return;
             }
             crate::pi::start_live_rcp_task_with_latency(
-                rcp_completion_plan(lle.dp_full_sync, "gfx accuracy LLE"),
+                plan,
                 pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
             )
             .unwrap_or_else(|error| {
@@ -3752,10 +3749,11 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                             guest_task_observation.take(),
                         )
                     }) else { return };
+                    let plan = lle.completion_plan("gfx LLE fallback");
                     if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
                         let sp_rsp_cycles = pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles);
                         crate::pi::start_live_rcp_task_with_latency(
-                            fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+                            plan,
                             sp_rsp_cycles,
                         )
                         .unwrap_or_else(|error| {
@@ -3771,7 +3769,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                         return;
                     }
                     crate::pi::start_live_rcp_task_with_latency(
-                        rcp_completion_plan(lle.dp_full_sync, "gfx LLE fallback"),
+                        plan,
                         pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
                     )
                     .unwrap_or_else(|error| {
@@ -3821,7 +3819,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     );
                     unsafe { audio_task_diagnostic_dump(audio_task_index, rdram, header, "post") };
                     crate::pi::start_live_rcp_task_with_latency(
-                        rcp_completion_plan(lle.dp_full_sync, "audio accuracy LLE"),
+                        lle.completion_plan("audio accuracy LLE"),
                         pre_ucode_rsp_cycles.saturating_add(lle.rsp_cycles),
                     )
                     .unwrap_or_else(|error| {
@@ -3853,7 +3851,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                 "a custom non-graphics RSP task cannot produce a graphics raw-DPC worker batch"
             );
             crate::pi::start_live_rcp_task_with_latency(
-                rcp_completion_plan(lle.dp_full_sync, "custom-task LLE"),
+                lle.completion_plan("custom-task LLE"),
                 lle.rsp_cycles,
             )
             .unwrap_or_else(|error| panic!("osSpTaskStartGo_recomp LLE completion: {error}"));
@@ -4397,11 +4395,7 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
     // Counted only once the interpreter accepted and ran the kick.
     with_executor(|exec| exec.start_raw_kick(header, admission));
     let Some(mut lle) = result else { return };
-    let plan = if lle.pending_raw_dpc_task_batch.is_some() {
-        fn64_runtime::RcpTaskCompletionPlan::SpOnly
-    } else {
-        rcp_completion_plan(lle.dp_full_sync, "raw SP kick")
-    };
+    let plan = lle.completion_plan("raw SP kick");
     let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(lle.rsp_cycles));
     with_host(|host| {
         host.device_fabric

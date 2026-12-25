@@ -1687,13 +1687,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         };
         self.events
             .iter()
-            .find_map(|(&(at, _), event)| match event {
-                DeviceEvent::Sp { token: event } if *event == token => {
-                    Some(SpHaltWait::CompletesAt(at))
-                }
-                _ => None,
+            .find(|(_, event)| event.stops_sp_task(token))
+            .map_or(SpHaltWait::RunningUnscheduled, |(&(at, _), _)| {
+                SpHaltWait::CompletesAt(at)
             })
-            .unwrap_or(SpHaltWait::RunningUnscheduled)
     }
 
     /// Exact pending VI interrupt deadline. Hosts use this rather than adding

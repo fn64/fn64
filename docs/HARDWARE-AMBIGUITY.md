@@ -1743,3 +1743,20 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** Write both bits of each `DPC_STATUS` pair with the flag clear, then
   with it set.
+
+## 49. When the RSP stops after it sets its own HALT
+
+- **Decision** (`RspMachine::write_cp0_at_step` in
+  `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`). An MTC0 to `SP_STATUS` that
+  sets HALT stops the RSP before the next instruction. In a delay slot the branch
+  has been taken. BROKE and the SP interrupt stay as they were, and clearing HALT
+  continues from `SP_PC`.
+- **Sources.** n64brew
+  ([RSP Interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface),
+  "HALT") says that HALT pauses the pipeline with its PC and delay slots, but not
+  how many instructions still run after the MTC0. ISC `ares` (`n64/rsp/rsp.cpp`,
+  `RSP::main`, read 2026-12-25) tests HALT before each instruction. MIT nemu64-test 3.0.0 (`src/tests/rsp/registers.rs`, "SP halt itself
+  through Status.halt") checks the status only.
+- **Alternatives.** Run one or more instructions after the MTC0.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** Follow the MTC0 with a row of stores and count them.
