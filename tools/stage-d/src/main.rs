@@ -1375,15 +1375,17 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             }
         });
         for k in 0..delta {
+            let second_end = (field + k + 1).is_multiple_of(driver::FIELDS_PER_SECOND);
             input.observe(
                 field + k,
                 FieldObservation {
                     polled: k == 0 && field_reads > 0,
                     frame_changed: k == 0 && changed,
                     lit_hash: latest.hash.filter(|_| latest.lit),
-                    si_total: (field + k + 1).is_multiple_of(driver::FIELDS_PER_SECOND).then_some(si_dma),
-                    audible: (field + k + 1).is_multiple_of(driver::FIELDS_PER_SECOND)
-                        && audio_stats.nonzero_samples > 0,
+                    si_total: second_end.then_some(si_dma),
+                    audible: second_end && audio_stats.nonzero_samples > 0,
+                    audio_nonzero_total: second_end.then_some(audio_stats.nonzero_samples),
+                    ai_buffers_total: second_end.then_some(audio_stats.ai_buffers),
                 },
             );
         }

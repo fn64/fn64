@@ -240,6 +240,8 @@ pub struct FieldObservation {
     pub lit_hash: Option<u64>,
     pub audible: bool,
     pub si_total: Option<u64>,
+    pub audio_nonzero_total: Option<u64>,
+    pub ai_buffers_total: Option<u64>,
 }
 
 /// Why the driver started a hold; recorded so a reader can audit decisions.
@@ -253,9 +255,12 @@ pub enum Reason {
     /// Wander phase exploration.
     Wander,
     Prompt,
+    EarlyStart,
     MenuExit,
     ConfirmSelection,
+    Shoulder,
     Resume,
+    AudioResume,
     Skip,
     /// A `--pad-from` reader's press.
     #[allow(dead_code)] // as below

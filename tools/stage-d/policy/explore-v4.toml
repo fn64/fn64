@@ -57,6 +57,13 @@ menu_taps = ["B", "DUP", "A"]
 selection_blank = 450
 selection_max_frames = 48
 selection_taps = ["A", "A"]
+# Ignored static or long-period looping dialogue: try shoulder buttons once,
+# cancelling immediately if frames diverge from the loop.
+shoulder_taps = ["R", "L"]
+shoulder_loop_window = 1200
+shoulder_loop_min_period = 120
+shoulder_loop_max_period = 900
+shoulder_loop_min_frames = 250
 tap_spacing = 45
 # Abandon remaining taps once the scene starts moving.
 cancel_frames = 12
@@ -66,6 +73,20 @@ pause_window = 180
 pause_min_frames = 120
 pause_grace = 30
 skip_tap = "START"
+# Late-D1 prompt: a moving intro settling onto a polled prompt (or re-probing
+# the controller bus before settling back to steady cadence) gets one START
+# before field 5,400 when no START was delivered recently.
+early_start_from = 5100
+early_start_until = 5340
+early_start_motion = 600
+early_start_static = 45
+early_start_cooldown = 300
+early_start_steady_si = 5
+# A wander START that drops active nonzero PCM to zero while AI buffers keep
+# flowing suggests a pause menu that mutes audio; unpause once with START.
+audio_drop_pre_fields = 60
+audio_drop_grace = 120
+audio_drop_silence = 90
 fade_fields = 300
 poll_gap = 120
 gap_blank = 60

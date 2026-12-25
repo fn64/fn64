@@ -10,6 +10,16 @@ fn live(f: u64) -> FieldObservation {
         lit_hash: Some(f),
         audible: true,
         si_total: (f % 60 == 59).then_some(f + 1),
+        audio_nonzero_total: None,
+        ai_buffers_total: None,
+    }
+}
+
+fn live_with_audio(f: u64) -> FieldObservation {
+    FieldObservation {
+        audio_nonzero_total: Some((f + 1) * 100),
+        ai_buffers_total: Some(f + 1),
+        ..live(f)
     }
 }
 
@@ -182,9 +192,14 @@ fn reject_unbounded_or_empty_recovery_configuration() {
     for bad in [
         NEW.replace("check_every = 600", "check_every = 0"),
         NEW.replace("selection_taps = [\"A\", \"A\"]", "selection_taps = []"),
+        NEW.replace("shoulder_taps = [\"R\", \"L\"]", "shoulder_taps = []"),
+        NEW.replace("shoulder_loop_window = 1200", "shoulder_loop_window = 0"),
+        NEW.replace("shoulder_loop_min_period = 120", "shoulder_loop_min_period = 901"),
+        NEW.replace("early_start_from = 5100", "early_start_from = 5400"),
+        NEW.replace("audio_drop_silence = 90", "audio_drop_silence = 0"),
         NEW.replace("tap_spacing = 45", "tap_spacing = 1"),
     ] {
-        assert!(Policy::parse(&bad).is_err());
+        assert!(Policy::parse(&bad).is_err(), "accepted invalid policy:\n{bad}");
     }
 }
 
@@ -211,4 +226,216 @@ fn queued_taps_expire_if_polling_stops_during_the_release_gap() {
         ..menu(f)
     });
     assert_eq!(interventions(&new), [(Reason::MenuExit, 0x4000)]);
+}
+
+#[test]
+fn shoulder_recovery_taps_r_then_l_on_ignored_dialogue() {
+    let r_btn = button_mask("R").unwrap();
+    let l_btn = button_mask("L").unwrap();
+
+    // Static dialogue ignored by A/B/START emits R then L once, then resumes wander.
+    let static_dialogue = |f| {
+        if f < 4500 {
+            live(f)
+        } else {
+            FieldObservation {
+                frame_changed: false,
+                lit_hash: Some(42),
+                ..live(f)
+            }
+        }
+    };
+    let full = holds(NEW, static_dialogue);
+    assert_eq!(
+        interventions(&full),
+        [(Reason::Shoulder, r_btn), (Reason::Shoulder, l_btn)]
+    );
+    assert_eq!(full, holds(NEW, static_dialogue));
+
+    // When R immediately advances the dialogue into moving frames, L is cancelled.
+    let first_r = full
+        .iter()
+        .find(|h| h.reason == Reason::Shoulder)
+        .unwrap()
+        .from_field;
+    let cancelled = holds(NEW, |f| {
+        if f < first_r {
+            static_dialogue(f)
+        } else {
+            live(f)
+        }
+    });
+    assert_eq!(interventions(&cancelled), [(Reason::Shoulder, r_btn)]);
+
+    // Long-period repeating animated dialogue loop also triggers R then L,
+    // and cancels L if R causes frames to diverge from the loop.
+    let loop_dialogue = |f| {
+        if f < 5400 {
+            live(f)
+        } else {
+            FieldObservation {
+                lit_hash: Some(10_000 + (f % 512)),
+                ..live(f)
+            }
+        }
+    };
+    let looped = holds(NEW, loop_dialogue);
+    assert_eq!(
+        interventions(&looped),
+        [(Reason::Shoulder, r_btn), (Reason::Shoulder, l_btn)]
+    );
+    let loop_r = looped
+        .iter()
+        .find(|h| h.reason == Reason::Shoulder)
+        .unwrap()
+        .from_field;
+    assert!(
+        (6000..7200).contains(&loop_r),
+        "loop shoulder tap should land inside late probe window, got {loop_r}"
+    );
+    let loop_cancelled = holds(NEW, |f| {
+        if f < loop_r {
+            loop_dialogue(f)
+        } else {
+            live(f + 100_000)
+        }
+    });
+    assert_eq!(interventions(&loop_cancelled), [(Reason::Shoulder, r_btn)]);
+}
+
+#[test]
+fn early_prompt_start_fires_before_d1_cutoff() {
+    let start = button_mask("START").unwrap();
+
+    // Moving intro settling onto a polled prompt at field 5,180 triggers START before 5,400.
+    let settled = |f| {
+        if f < 5180 {
+            live(f)
+        } else if f < 5400 {
+            FieldObservation {
+                frame_changed: false,
+                lit_hash: Some(5180),
+                ..live(f)
+            }
+        } else {
+            live(f)
+        }
+    };
+    let new = holds(NEW, settled);
+    assert_eq!(interventions(&new), [(Reason::EarlyStart, start)]);
+    let tap = new.iter().find(|h| h.reason == Reason::EarlyStart).unwrap();
+    assert!(tap.from_field >= 5180 && tap.to_field < 5400, "unexpected early START: {tap:?}");
+    assert!(holds(OLD, settled)
+        .iter()
+        .all(|h| !(5180..5400).contains(&h.from_field) || h.pad.buttons != start));
+
+    // Control trace that already responded earlier (or never settles there) is byte-identical.
+    let earlier = |f| {
+        if (4800..4920).contains(&f) {
+            FieldObservation {
+                frame_changed: false,
+                lit_hash: Some(4800),
+                ..live(f)
+            }
+        } else {
+            live(f)
+        }
+    };
+    assert_eq!(holds(OLD, earlier), holds(NEW, earlier));
+    assert_eq!(holds(OLD, live), holds(NEW, live));
+
+    // Animated prompt announced by an SI burst after steady cadence also fires START before 5,400.
+    let si_burst = |f: u64| {
+        let sec = (f + 1) / 60;
+        let si_total = (f % 60 == 59).then(|| {
+            let extra = if sec >= 85 { 124 } else { 0 };
+            (f + 1) + extra
+        });
+        FieldObservation {
+            si_total,
+            ..live(f)
+        }
+    };
+    let burst_holds = holds(NEW, si_burst);
+    assert_eq!(interventions(&burst_holds), [(Reason::EarlyStart, start)]);
+    let burst_tap = burst_holds.iter().find(|h| h.reason == Reason::EarlyStart).unwrap();
+    assert!(burst_tap.to_field < 5400, "SI-burst early START missed D1 cutoff: {burst_tap:?}");
+}
+
+#[test]
+fn audio_drop_after_wander_start_unpauses_once() {
+    let start_btn = button_mask("START").unwrap();
+    let wander_start = holds(OLD, live_with_audio)
+        .into_iter()
+        .find(|h| h.from_field >= 4500 && h.pad.buttons == start_btn)
+        .unwrap();
+
+    // Wander START followed by 90 fields of zero PCM with active AI emits a single unpause START.
+    let silence_from = wander_start.from_field + 1;
+    let drop_after_start = |f: u64| {
+        let audio_nonzero = if f < silence_from {
+            (f + 1) * 100
+        } else {
+            silence_from * 100
+        };
+        FieldObservation {
+            audio_nonzero_total: Some(audio_nonzero),
+            ai_buffers_total: Some(f + 1),
+            ..live(f)
+        }
+    };
+    let unpaused = holds(NEW, drop_after_start);
+    assert_eq!(interventions(&unpaused), [(Reason::AudioResume, start_btn)]);
+    let resume = unpaused
+        .iter()
+        .find(|h| h.reason == Reason::AudioResume)
+        .unwrap();
+    assert!(
+        resume.from_field >= silence_from + 89,
+        "unpause fired before 90 silent fields: {resume:?}"
+    );
+
+    // Silence not preceded by START (well past the grace window) must not trigger.
+    let late_silence = wander_start.from_field + 240;
+    let non_start_silence = |f: u64| {
+        let audio_nonzero = if f < late_silence {
+            (f + 1) * 100
+        } else if f < late_silence + 90 {
+            late_silence * 100
+        } else {
+            late_silence * 100 + (f - late_silence - 89) * 100
+        };
+        FieldObservation {
+            audio_nonzero_total: Some(audio_nonzero),
+            ai_buffers_total: Some(f + 1),
+            ..live(f)
+        }
+    };
+    assert_eq!(holds(OLD, non_start_silence), holds(NEW, non_start_silence));
+
+    // If AI buffers also stop alongside silence, do not mistake a stall for a pause.
+    let ai_stopped = |f: u64| {
+        let capped = f.min(silence_from.saturating_sub(1));
+        FieldObservation {
+            audio_nonzero_total: Some((capped + 1) * 100),
+            ai_buffers_total: Some(capped + 1),
+            ..live(f)
+        }
+    };
+    assert_eq!(holds(OLD, ai_stopped), holds(NEW, ai_stopped));
+}
+
+#[test]
+fn unpolled_guest_never_triggers_recovery() {
+    assert!(holds(NEW, |_| FieldObservation::default()).is_empty());
+    let unpolled_static = |f: u64| FieldObservation {
+        polled: false,
+        frame_changed: false,
+        lit_hash: Some(42),
+        audible: true,
+        si_total: (f % 60 == 59).then_some(f + 1),
+        audio_nonzero_total: Some(100),
+        ai_buffers_total: Some(f + 1),
+    };
+    assert!(holds(NEW, unpolled_static).is_empty());
 }

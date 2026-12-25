@@ -23,6 +23,7 @@ struct Trace {
     flags: Vec<u8>,
     frame: Vec<String>,
     polls: Vec<u16>,
+    ai_buffers: Vec<u64>,
     audio_nonzero: Vec<u64>,
     si_dma: Vec<u64>,
 }
@@ -45,6 +46,7 @@ fn compare(run: Capture, old: &Policy, new: &Policy, chips: &[u8]) -> String {
         || t.flags.len() != n
         || t.polls.len() != n
         || t.si_dma.len() != n / 60
+        || t.ai_buffers.len() != n / 60
         || t.audio_nonzero.len() != n / 60
     {
         return "unknown".into();
@@ -71,13 +73,16 @@ fn compare(run: Capture, old: &Policy, new: &Policy, chips: &[u8]) -> String {
                 return "unknown".into();
             }
         }
+        let second_end = (i + 1) % 60 == 0;
         let obs = FieldObservation {
             polled: t.polls[i] != 0,
             frame_changed: t.flags[i] & 1 != 0,
             lit_hash: (t.flags[i] & 2 != 0)
                 .then(|| u64::from_str_radix(&t.frame[i], 16).expect("frame hash")),
-            si_total: ((i + 1) % 60 == 0).then(|| t.si_dma[i / 60]),
-            audible: (i + 1) % 60 == 0 && t.audio_nonzero[i / 60] > 0,
+            si_total: second_end.then(|| t.si_dma[i / 60]),
+            audible: second_end && t.audio_nonzero[i / 60] > 0,
+            audio_nonzero_total: second_end.then(|| t.audio_nonzero[i / 60]),
+            ai_buffers_total: second_end.then(|| t.ai_buffers[i / 60]),
         };
         control.observe(field, obs);
         if change.is_none() && run.mute_from.is_none_or(|mute| field < mute) {
