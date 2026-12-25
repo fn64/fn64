@@ -556,6 +556,7 @@ pub struct RecompContextEvidenceSnapshotV1 {
 }
 
 /// See [`RecompContext::before_attempt`].
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy)]
 pub struct BeforeAttempt {
     random_phase: u64,
@@ -1266,6 +1267,7 @@ impl RecompContext {
 
     /// Everything a word that raises, or a branch whose slot raises, may have
     /// changed before it did. `link` is the register the branch writes.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
     pub fn before_attempt(&self, link: u8) -> BeforeAttempt {
         BeforeAttempt {
@@ -1275,6 +1277,7 @@ impl RecompContext {
         }
     }
 
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     pub(crate) fn undo_attempt(&mut self, before: BeforeAttempt) {
         self.cop0_random_phase = before.random_phase;
         self.fcsr = before.fcsr;
