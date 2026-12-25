@@ -2666,6 +2666,12 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i32, DataAccessError> {
+        if ctx.maps_kseg_directly(vaddr) {
+            if let Some(word) = self.try_load_physical_w(vaddr as u32 & 0x1fff_ffff) {
+                Self::notify_translated_rdram_read(vaddr, 4);
+                return Ok(word as i32);
+            }
+        }
         let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(4);
         let value = self
             .try_load_w(translated)

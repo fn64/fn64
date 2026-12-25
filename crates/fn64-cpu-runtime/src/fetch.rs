@@ -810,6 +810,14 @@ impl DynamicMappedUnitCatalogV1 {
     ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let mut no_mmio = NoMmio;
         let mut port = MemoryPort::mmio_only(&mut no_mmio);
+        if !cfg!(debug_assertions) {
+            if let Some(index) = self.proven_direct_block(attempted_entry, revision, ctx, mem) {
+                return self.run_admitted_block(
+                    attempted_entry, budget, ctx, mem, &mut port, None, index,
+                    AdmissionDisposition::Reused,
+                );
+            }
+        }
         self.activate_and_run_basic_block_view_with_memory_port(
             attempted_entry,
             budget,
@@ -821,6 +829,34 @@ impl DynamicMappedUnitCatalogV1 {
             stop_before_pc,
             reserved_by_static_program,
         )
+    }
+
+    /// A direct fetch has no TLB side effects. Reuse its admission only when
+    /// the stamp covers every fetched word and the end needs no new fetch.
+    #[inline]
+    fn proven_direct_block(
+        &self,
+        entry: ExecutionKey,
+        revision: StaticCatalogRevision,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+    ) -> Option<UnitIndex> {
+        if !ctx.maps_kseg_directly(entry.pc.sign_extended()) {
+            return None;
+        }
+        let pa = PhysicalWordAddr::try_new(entry.pc.get() & 0x1fff_ffff)?;
+        let index = self.block_store.lookup_l1(pa)?;
+        let (proof, end) = self.block_store.validation(index);
+        if proof.admission != Some(StaticAdmission { entry, revision })
+            || proof.reverse_endian
+            || matches!(end, BlockEnd::MissingInstruction | BlockEnd::MissingDelay(_))
+            || proof.words? != mem.code_page_stamp(pa.get())?
+        {
+            return None;
+        }
+        let block = self.block_store.get(index)?;
+        (block.instrs[0].pa == pa && (pa.get() & 0xfff) + 4 * block.instrs.len() as u32 <= 4096)
+            .then_some(index)
     }
 
     /// The plain words of one block that end within `room` cycles, for the issue
@@ -1170,10 +1206,28 @@ impl DynamicMappedUnitCatalogV1 {
             }
         };
 
+        self.run_admitted_block(
+            attempted_entry, budget, ctx, mem, port, span_room, unit_index, disposition,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_admitted_block(
+        &self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        port: &mut MemoryPort<'_>,
+        span_room: Option<u32>,
+        unit_index: UnitIndex,
+        disposition: AdmissionDisposition,
+    ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let block = self
             .block_store
             .get(unit_index)
             .expect("admitted basic block index is valid");
+        let pa0 = block.instrs[0].pa;
         let bank = block.bank;
         let block_key = block.key;
         let identity = block.identity;
@@ -3644,6 +3698,71 @@ mod dynamic_mapped_tests {
         mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_1);
         assert_eq!(execute(&mut mem), second);
         measure_block_admissions(false);
+    }
+
+    #[test]
+    fn register_delay_slot_runs_once_after_the_full_width_comparison() {
+        let mut bytes = vec![0; 0x2000];
+        put_word(&mut bytes, 0x1000, 0x1040_0002); // beq v0, zero, +2
+        put_word(&mut bytes, 0x1004, 0x2442_0001); // addiu v0, v0, 1
+        let mut mem = Rdram::new(&mut bytes);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_1000));
+        for (value, target) in [(0, 0x8000_100c), (1 << 32, 0x8000_1008)] {
+            let mut ctx = RecompContext::new();
+            let mut reference = RecompContext::new();
+            reference.advance_cop0_random(2);
+            ctx.set_r(2, value);
+            let run = catalog
+                .activate_and_run_basic_block_view_at_revision(
+                    entry,
+                    InstructionBudget::new(2).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    StaticCatalogRevision::new(0),
+                    |_| false,
+                    |_| false,
+                )
+                .unwrap()
+                .run;
+            assert_eq!(run.instructions, 2);
+            assert_eq!(ctx.r(2), 1);
+            assert_eq!(ctx.cop0_random(), reference.cop0_random());
+            assert!(matches!(
+                run.exit,
+                BlockExit::ResolveTransfer { target_pc, .. } if target_pc.get() == target
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_reuse_requires_a_current_single_page_kernel_fetch() {
+        let mut bytes = vec![0; 0x4000];
+        put_straight_block(&mut bytes, 0x2000, 0);
+        put_word(&mut bytes, 0xffc, 0x1000_0001); // beq zero, zero, +1
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let pc = 0x8000_2000;
+        let pair = 0x8000_0ffc;
+        run_at_revision(&mut catalog, pc, 7, None, &mut ctx, &mut mem);
+        run_at_revision(&mut catalog, pair, 7, None, &mut ctx, &mut mem);
+        let hit = |pc, revision, ctx: &RecompContext, mem: &Rdram<'_>| {
+            let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc));
+            catalog.proven_direct_block(entry, StaticCatalogRevision::new(revision), ctx, mem)
+                .is_some()
+        };
+        assert!(hit(pc, 7, &ctx, &mem));
+        assert!(!hit(pair, 7, &ctx, &mem));
+        assert!(!hit(pc, 8, &ctx, &mem));
+        assert!(!hit(0xa000_2000, 7, &ctx, &mem));
+        ctx.cop0_status = 2 << 3;
+        assert!(!hit(pc, 7, &ctx, &mem));
+        ctx.cop0_status = 0;
+        mem.store_w(0xffff_ffff_8000_3000, 1);
+        assert!(hit(pc, 7, &ctx, &mem));
+        mem.store_w(0xffff_ffff_8000_2004, ADDIU_V0_99);
+        assert!(!hit(pc, 7, &ctx, &mem));
     }
 
     #[test]

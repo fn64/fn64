@@ -2303,10 +2303,18 @@ could have run. Epochs are per thread, so `Rdram` is not `Send`. The count matte
 because `guest_write_token` sees only declarations, and renderer, HLE and
 C-shim writers declare only watched ranges. `note_external_rdram_writer` moves
 it at every MMIO hook call, new `Rdram` view, mutable backing borrow, renderer
-or HLE publication, dispatch-slice entry and static turn. The TLB needs no key:
-each entry translates the first word live, the other words share its page, and
-a delay slot on the next page is translated and compared every time. Debug
-builds repeat the full checks and assert that they agree.
+or HLE publication, dispatch-slice entry and static turn.
+
+A release build can reuse the direct-mapped block without fetching its first
+word when `maps_kseg_directly` confirms the current kernel mapping and both
+proofs match. The block must fit on one page and its end cannot depend on a
+missing fetch. Mapped entries translate the first word live. A delay slot on
+the next page is translated and compared every time. Debug builds retain the
+full checks. On the block clock an ordinary BEQ or BNE with a register-only
+slot can use the same register executor as straight instructions. It samples
+the predicate before the slot and leaves a self-pause to the Yield path.
+Direct word loads still publish read observations. See `fetch.rs`,
+`semantic/mod.rs` and `runtime/host.rs` in `fn64-cpu-runtime`.
 
 The catalog holds at most 131,072 units. It grows with every distinct word
 sequence and with every address a slice resumes at inside a block, so a long

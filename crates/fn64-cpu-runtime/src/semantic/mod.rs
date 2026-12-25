@@ -1122,6 +1122,33 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         let annulled = timing.is_some()
             && branch.instr.is_branch_likely()
             && branch_condition(&branch.instr, ctx) == Some(false);
+        // Neither half can trap. Resolve before the slot mutates the operands,
+        // keeping the cooperative self-branch on the ordinary Yield path.
+        if !ISSUE
+            && delay.register_only
+            && matches!(branch.instr, Instruction::Beq { .. } | Instruction::Bne { .. })
+            && !crate::idle_spin::is_self_pause(&branch.instr, pc)
+        {
+            let taken = branch_condition(&branch.instr, ctx).expect("integer condition");
+            let target = if taken {
+                branch_target(&branch.instr, pc).expect("relative target")
+            } else {
+                delay_pc.wrapping_add(4)
+            };
+            crate::runtime::set_mmio_turn_retired(slot_offset);
+            exec_register_only(delay.instr, ctx);
+            ctx.advance_cop0_random(2);
+            let exit = BlockExit::ResolveTransfer {
+                source_bank: bank,
+                target_pc: GuestPc::new(target),
+            };
+            return Ok(BlockRun::new(
+                crate::execution::finalize_executable_write_exit_after(bank, exit, || {
+                    crate::StoreSite::Exact(GuestPc::new(delay_pc))
+                }),
+                retired + 2,
+            ));
+        }
         return match interp.control_transfer(
             pc,
             branch.instr,
@@ -2334,6 +2361,7 @@ pub(crate) fn coprocessor_unusable(bank: BankId, site: FaultSite, unit: u8) -> C
 
 /// The static (in-bank) branch/jump target, if one exists. Byte-identical to
 /// the AOT emitter's `branch_target`: `jr`/`jalr` return `None` (computed).
+#[inline]
 pub(crate) fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
     use Instruction::*;
     let rel = |off: i16| vram.wrapping_add(4).wrapping_add((off as i32 as u32) << 2);
@@ -2360,6 +2388,7 @@ pub(crate) fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
 /// 64-bit register (`r_s64`), and the equality branches compare full registers.
 /// Returns `None` for instructions that carry no condition (the unconditional
 /// jumps handled separately by the caller).
+#[inline]
 pub(crate) fn branch_condition(instr: &Instruction, ctx: &RecompContext) -> Option<bool> {
     use Instruction::*;
     Some(match *instr {

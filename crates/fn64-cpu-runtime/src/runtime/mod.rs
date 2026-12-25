@@ -1740,7 +1740,7 @@ impl RecompContext {
     /// 32-bit kernel mode through sign-extended KSEG0/KSEG1, where nearly
     /// every access goes. `classify_data_address` gives the same route.
     #[inline(always)]
-    fn maps_kseg_directly(&self, vaddr: u64) -> bool {
+    pub(crate) fn maps_kseg_directly(&self, vaddr: u64) -> bool {
         const STATUS_KSU_MASK: u32 = 0b11 << 3;
         const STATUS_KX: u32 = 1 << 7;
         self.cop0_status & (STATUS_KSU_MASK | STATUS_KX) == 0
