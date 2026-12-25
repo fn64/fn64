@@ -172,36 +172,6 @@
   "RE user mode partial stores matrix (all offsets)": [
    ""
   ],
-  "MI Repeat: SB": [
-   ""
-  ],
-  "MI Repeat: SH": [
-   ""
-  ],
-  "MI Repeat: SW": [
-   ""
-  ],
-  "MI Repeat: SD": [
-   ""
-  ],
-  "MI Repeat: Wrap2KiB": [
-   ""
-  ],
-  "RDP STATUS: Flags during a run": [
-   ""
-  ],
-  "RDP STATUS: Run from DMEM (xbus)": [
-   ""
-  ],
-  "RDP STATUS: Run from DMEM (xbus) (end of dmem)": [
-   ""
-  ],
-  "RDP STATUS: Run from DMEM (xbus) (overflowing dmem)": [
-   ""
-  ],
-  "rdram-regs: Read more": [
-   ""
-  ],
   "RSP running in parallel to the CPU": [
    ""
   ]
@@ -892,6 +862,11 @@
   "ADDI (overflow, into R0)",
   "DADDI (overflow)",
   "DADDI (overflow, into R0)",
+  "MI Repeat: SB",
+  "MI Repeat: SH",
+  "MI Repeat: SW",
+  "MI Repeat: SD",
+  "MI Repeat: Wrap2KiB",
   "pifram: SW",
   "pifram: SH (offset 0)",
   "pifram: SH (offset 2)",
@@ -903,6 +878,10 @@
   "pifram: LH",
   "RDP START & END REG (masking)",
   "RSP STATUS: start-valid",
+  "RDP STATUS: Flags during a run",
+  "RDP STATUS: Run from DMEM (xbus)",
+  "RDP STATUS: Run from DMEM (xbus) (end of dmem)",
+  "RDP STATUS: Run from DMEM (xbus) (overflowing dmem)",
   "rdram: LWL",
   "rdram: LWR",
   "rdram: LDL",
@@ -912,6 +891,7 @@
   "rdram: SDL",
   "rdram: SDR",
   "rdram-regs: Read 0x00",
+  "rdram-regs: Read more",
   "RSP PC REG",
   "RSP BREAK",
   "RSP BREAK (within delay slot)",
