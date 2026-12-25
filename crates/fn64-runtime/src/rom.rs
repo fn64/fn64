@@ -60,6 +60,8 @@ mod dma_memory_sealed {
 }
 
 pub trait DmaMemory: dma_memory_sealed::Sealed {
+    /// Bytes of installed RDRAM. A transfer past them is out of range.
+    fn installed_len(&self) -> usize;
     fn dma_write_bytes(&mut self, channel: DmaWriterChannel, offset: usize, data: &[u8]);
     fn dma_read_bytes_flat(&self, offset: usize, len: usize) -> Vec<u8>;
 }
@@ -67,6 +69,10 @@ pub trait DmaMemory: dma_memory_sealed::Sealed {
 impl dma_memory_sealed::Sealed for crate::rdram::Rdram {}
 
 impl DmaMemory for crate::rdram::Rdram {
+    fn installed_len(&self) -> usize {
+        self.len()
+    }
+
     fn dma_write_bytes(&mut self, _channel: DmaWriterChannel, offset: usize, data: &[u8]) {
         Self::dma_write_bytes(self, offset, data);
     }
@@ -79,6 +85,10 @@ impl DmaMemory for crate::rdram::Rdram {
 impl dma_memory_sealed::Sealed for crate::rdram::RdramViewMut<'_> {}
 
 impl DmaMemory for crate::rdram::RdramViewMut<'_> {
+    fn installed_len(&self) -> usize {
+        self.len()
+    }
+
     fn dma_write_bytes(&mut self, _channel: DmaWriterChannel, offset: usize, data: &[u8]) {
         Self::dma_write_bytes(self, offset, data);
     }
@@ -143,6 +153,10 @@ impl<'call> ProcessDmaMemory<'call> {
 impl dma_memory_sealed::Sealed for ProcessDmaMemory<'_> {}
 
 impl DmaMemory for ProcessDmaMemory<'_> {
+    fn installed_len(&self) -> usize {
+        self.len
+    }
+
     fn dma_write_bytes(&mut self, channel: DmaWriterChannel, offset: usize, data: &[u8]) {
         self.checked_logical_range(offset, data.len(), "process DMA write");
         // SAFETY: construction checked a live non-null allocation, and the

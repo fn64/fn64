@@ -5025,7 +5025,7 @@ batch counting loops.
   with read-merge-write subword stores, since fn64 models no data cache, while
   cached RCP registers stay unbacked):
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
-  discarded; an RSP SP DMA whose 24-bit DRAM address runs past the backing
+  discarded; an SP DMA, started by the RSP or the CPU, whose 24-bit DRAM address runs past the backing
   completes the same way, zero-filling reads and dropping writes, populated
   bytes of a straddling line still transfer, and the transfer is counted by the
   unmodeled census), Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`,

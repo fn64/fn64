@@ -1,5 +1,19 @@
 use super::*;
 
+/// How many of one SP DMA row's bytes are in installed RDRAM.
+fn installed_sp_dma_bytes(
+    rdram: &(impl DmaMemory + ?Sized),
+    offset: usize,
+    line_len: usize,
+) -> usize {
+    rdram.installed_len().saturating_sub(offset).min(line_len)
+}
+
+/// Keyed by 1 MiB region, like the ids of the RSP's own DMA.
+fn count_sp_dma_past_rdram(id: &'static str, first: usize) {
+    fn64_diag::hit_words(fn64_diag::Kind::Unmodeled, id, &[first as u64 & !0xf_ffff]);
+}
+
 impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     pub fn set_sp_pc(&mut self, pc: u32) {
         self.sp_pc = pc & 0x0ffc;
@@ -1547,7 +1561,17 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                             let mut bytes = Vec::with_capacity(request.total_bytes());
                             for row in 0..request.line_count() {
                                 let offset = request.dram_addr.offset() as usize + row * row_stride;
-                                bytes.extend(rdram.dma_read_bytes_flat(offset, line_len));
+                                let installed = installed_sp_dma_bytes(rdram, offset, line_len);
+                                if installed < line_len {
+                                    count_sp_dma_past_rdram(
+                                        "read.sp_dma_unpopulated_zero",
+                                        offset + installed,
+                                    );
+                                }
+                                if installed > 0 {
+                                    bytes.extend(rdram.dma_read_bytes_flat(offset, installed));
+                                }
+                                bytes.resize((row + 1) * line_len, 0);
                             }
                             self.rsp_memory.write_wrapped(request.mem_addr, &bytes);
                         }
@@ -1557,11 +1581,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                                 .read_wrapped(request.mem_addr, request.total_bytes());
                             for (row, line) in bytes.chunks_exact(line_len).enumerate() {
                                 let offset = request.dram_addr.offset() as usize + row * row_stride;
-                                rdram.dma_write_bytes(
-                                    crate::rom::DmaWriterChannel::Sp,
-                                    offset,
-                                    line,
-                                );
+                                let installed = installed_sp_dma_bytes(rdram, offset, line_len);
+                                if installed < line_len {
+                                    count_sp_dma_past_rdram(
+                                        "write.sp_dma_unpopulated_drop",
+                                        offset + installed,
+                                    );
+                                }
+                                if installed > 0 {
+                                    rdram.dma_write_bytes(
+                                        crate::rom::DmaWriterChannel::Sp,
+                                        offset,
+                                        &line[..installed],
+                                    );
+                                }
                             }
                         }
                     }

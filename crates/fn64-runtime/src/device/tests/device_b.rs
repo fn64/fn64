@@ -907,6 +907,38 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         );
     }
 
+    /// nemu64-test's "spmem: DMA (nowhere) -> IMEM", and the RSP's own rule.
+    #[test]
+    fn sp_dma_past_installed_rdram_reads_zero_and_drops_writes() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x1000);
+        rdram.dma_write_bytes(0xff8, &[0x11; 8]);
+        let transfer = |fabric: &mut DeviceFabric<_, _>, rdram: &mut Rdram, dram, length, by| {
+            fabric.write_mmio(SP_MEM_ADDR_REG, 0x100).unwrap();
+            fabric.write_mmio(SP_DRAM_ADDR_REG, dram).unwrap();
+            fabric.write_mmio(length, 15).unwrap();
+            fabric.advance_to(at(by), rdram).unwrap();
+        };
+        let dmem = |fabric: &DeviceFabric<InMemoryRom, TestTiming>| {
+            fabric.rsp_memory().bank(RspMemoryBank::Dmem)[0x100..0x110].to_vec()
+        };
+        transfer(&mut fabric, &mut rdram, 0xff8, SP_RD_LEN_REG, 100);
+        assert_eq!(dmem(&fabric), [[0x11; 8], [0; 8]].concat());
+
+        rdram.dma_write_bytes(0xff8, &[0x22; 8]);
+        transfer(&mut fabric, &mut rdram, 0xff8, SP_WR_LEN_REG, 200);
+        assert_eq!(rdram.dma_read_bytes_flat(0xff8, 8), [0x11; 8]);
+
+        for (address, by) in [(0x1000, 300), (0x00c0_0000, 500)] {
+            rdram.dma_write_bytes(0, &[0x33; 16]);
+            transfer(&mut fabric, &mut rdram, 0, SP_RD_LEN_REG, by);
+            assert_eq!(dmem(&fabric), [0x33; 16]);
+            transfer(&mut fabric, &mut rdram, address, SP_WR_LEN_REG, by + 50);
+            transfer(&mut fabric, &mut rdram, address, SP_RD_LEN_REG, by + 100);
+            assert_eq!(dmem(&fabric), [0; 16], "{address:#x}");
+            assert_eq!(rdram.dma_read_bytes_flat(0, 16), [0x33; 16]);
+        }
+    }
 
     /// nemu64-test's "spmem: DMA RDRAM -> IMEM (overflow)" and its siblings.
     #[test]
