@@ -123,8 +123,9 @@ enable the FPU lazily. The fields are:
   `12.lo` but `ft` from `13.lo`. An odd doubleword operand of FR=0 arithmetic
   has no defined place and prints `undefined`.
 - `<name>.def`: the instruction that produced that register's value, as
-  `<pc>:<word>`. Plain moves are followed. A conditional move that may have
-  written the register ends the search, and nothing is printed. For a delay
+  `<pc>:<word>`. Plain moves are followed. A reserved COP1 encoding that
+  names the register as `fd` ends the search, because the guest's handler may
+  have emulated it, and nothing is printed. For a delay
   slot it can be the linking branch or jump before it.
 - `<name>.mem`: when that instruction is a load whose base register still
   holds the same value, each word it took a wanted byte from, as

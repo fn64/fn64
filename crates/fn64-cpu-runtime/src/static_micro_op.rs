@@ -23,6 +23,7 @@ pub const STATIC_MICRO_OP_SPAN_HEADER_V2_BYTES: usize = 8 + 4 + 4 + 1;
 
 pub const STATIC_MICRO_OP_OPCODE_RESERVED_INSTRUCTION_V1: u16 = 205;
 const STATIC_MICRO_OP_OPCODE_RESERVED_COP0_V1: u16 = 206;
+const STATIC_MICRO_OP_OPCODE_RESERVED_COP1_V1: u16 = 207;
 
 const FLAG_DELAY_SLOT: u8 = 1 << 0;
 const FLAG_BRANCH_LIKELY: u8 = 1 << 1;
@@ -346,9 +347,7 @@ fn opcode_v1(instruction: Instruction) -> u16 {
         Instruction::NegS { .. } => 110,
         Instruction::SqrtS { .. } => 111,
         Instruction::MovS { .. } => 112,
-        Instruction::MovcfS { .. } => 113,
-        Instruction::MovzS { .. } => 114,
-        Instruction::MovnS { .. } => 115,
+        // 113 to 115 and 124 to 126 were moves that the VR4300 does not have.
         Instruction::AddD { .. } => 116,
         Instruction::SubD { .. } => 117,
         Instruction::MulD { .. } => 118,
@@ -357,9 +356,6 @@ fn opcode_v1(instruction: Instruction) -> u16 {
         Instruction::NegD { .. } => 121,
         Instruction::SqrtD { .. } => 122,
         Instruction::MovD { .. } => 123,
-        Instruction::MovcfD { .. } => 124,
-        Instruction::MovzD { .. } => 125,
-        Instruction::MovnD { .. } => 126,
         Instruction::CvtSW { .. } => 127,
         Instruction::CvtDW { .. } => 128,
         Instruction::CvtSD { .. } => 129,
@@ -440,6 +436,7 @@ fn opcode_v1(instruction: Instruction) -> u16 {
         Instruction::Break { .. } => 204,
         Instruction::Unknown { .. } => STATIC_MICRO_OP_OPCODE_RESERVED_INSTRUCTION_V1,
         Instruction::ReservedCop0 { .. } => STATIC_MICRO_OP_OPCODE_RESERVED_COP0_V1,
+        Instruction::ReservedCop1 { .. } => STATIC_MICRO_OP_OPCODE_RESERVED_COP1_V1,
     }
 }
 

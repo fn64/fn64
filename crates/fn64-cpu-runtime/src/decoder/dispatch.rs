@@ -779,13 +779,14 @@ fn decode_cop1(w: u32) -> Instruction {
             rt: ft(w),
             fs: fs(w),
         },
-        // BC1: ft field carries tf (bit 0) and nd (bit 1, branch-likely).
-        0x08 => match ft(w) & 0x3 {
+        // BC1: ft field carries tf (bit 0) and nd (bit 1, branch-likely). The
+        // rest of it is not a condition code before MIPS IV.
+        0x08 => match ft(w) {
             0x00 => Bc1f { off: imm_s(w) },
             0x01 => Bc1t { off: imm_s(w) },
             0x02 => Bc1fl { off: imm_s(w) },
             0x03 => Bc1tl { off: imm_s(w) },
-            _ => Unknown { word: w },
+            _ => ReservedCop1 { word: w },
         },
         // Single-precision format.
         0x10 => decode_cop1_s(w),
@@ -801,7 +802,7 @@ fn decode_cop1(w: u32) -> Instruction {
                 fd: fd(w),
                 fs: fs(w),
             },
-            _ => Unknown { word: w },
+            _ => ReservedCop1 { word: w },
         },
         0x15 => match funct(w) {
             0x20 => CvtSL {
@@ -812,9 +813,9 @@ fn decode_cop1(w: u32) -> Instruction {
                 fd: fd(w),
                 fs: fs(w),
             },
-            _ => Unknown { word: w },
+            _ => ReservedCop1 { word: w },
         },
-        _ => Unknown { word: w },
+        _ => ReservedCop1 { word: w },
     }
 }
 
@@ -857,23 +858,6 @@ fn decode_cop1_s(w: u32) -> Instruction {
         0x07 => NegS {
             fd: fd(w),
             fs: fs(w),
-        },
-        // Conditional moves. MOVF/MOVT share funct 0x11; the `tf` bit is bit 16
-        // (the low bit of the ft field). MOVZ=0x12, MOVN=0x13 name a GPR in ft.
-        0x11 => MovcfS {
-            fd: fd(w),
-            fs: fs(w),
-            tf: (w >> 16) & 1 != 0,
-        },
-        0x12 => MovzS {
-            fd: fd(w),
-            fs: fs(w),
-            rt: ft(w),
-        },
-        0x13 => MovnS {
-            fd: fd(w),
-            fs: fs(w),
-            rt: ft(w),
         },
         0x08 => RoundLS {
             fd: fd(w),
@@ -936,7 +920,7 @@ fn decode_cop1_s(w: u32) -> Instruction {
             ft: ft(w),
             cond: (funct(w) & 0x0F) as u8,
         },
-        _ => Unknown { word: w },
+        _ => ReservedCop1 { word: w },
     }
 }
 
@@ -979,21 +963,6 @@ fn decode_cop1_d(w: u32) -> Instruction {
         0x07 => NegD {
             fd: fd(w),
             fs: fs(w),
-        },
-        0x11 => MovcfD {
-            fd: fd(w),
-            fs: fs(w),
-            tf: (w >> 16) & 1 != 0,
-        },
-        0x12 => MovzD {
-            fd: fd(w),
-            fs: fs(w),
-            rt: ft(w),
-        },
-        0x13 => MovnD {
-            fd: fd(w),
-            fs: fs(w),
-            rt: ft(w),
         },
         0x08 => RoundLD {
             fd: fd(w),
@@ -1056,6 +1025,6 @@ fn decode_cop1_d(w: u32) -> Instruction {
             ft: ft(w),
             cond: (funct(w) & 0x0F) as u8,
         },
-        _ => Unknown { word: w },
+        _ => ReservedCop1 { word: w },
     }
 }

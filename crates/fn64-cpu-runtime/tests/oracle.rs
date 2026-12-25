@@ -427,10 +427,8 @@ fn decode_nop_and_unknown() {
     // A COP2 sub-op we do not model (rs=0x08 = BC2) is still Unknown, not a
     // wrong op: 0x49000000 (opcode 0x12, rs 0x08).
     assert_eq!(decode(0x49000000), Instruction::Cop2Op { word: 0x49000000 });
-    // A COP1 word with an unimplemented `funct` (e.g. RECIP.S, funct 0x15,
-    // which OoT does not emit) is likewise Unknown, not a silent mis-decode.
-    // recip.s $f0,$f2 = 0x46001015 (fmt=S, funct=0x15).
-    assert!(matches!(decode(0x46001015), Instruction::Unknown { .. }));
+    // recip.s $f0,$f2 is a later addition to MIPS, so its word is reserved here.
+    assert_eq!(decode(0x46001015), Instruction::ReservedCop1 { word: 0x46001015 });
     // MTC1, now covered, must NOT be Unknown (guards against a regression that
     // drops the whole COP1 family back to Unknown).
     assert_eq!(decode(0x44856000), Instruction::Mtc1 { rt: 5, fs: 12 });

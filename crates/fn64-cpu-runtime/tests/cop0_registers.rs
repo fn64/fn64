@@ -19,9 +19,9 @@ use support::current_dev_interpreter_link_spec;
 use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
 use fn64_cpu_runtime::step::{CodeAddress, Stepped, SteppedWord};
 use fn64_cpu_runtime::{
-    run_bank, BankId, BlockExit, BlockRun, CodeBank, CodeCatalog, CpuFault, CpuFaultKind,
-    DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
-    TlbEntryRaw,
+    run_bank, BankId, BlockExit, BlockRun, CodeBank, CodeCatalog, CpuException, CpuFault,
+    CpuFaultKind, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram,
+    RecompContext, TlbEntryRaw,
 };
 use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 
@@ -576,7 +576,67 @@ fn cause_cases() -> Vec<Case> {
                 status,
                 // FCSR with the overflow enable and cause.
                 args: [TOP, 1, 1 << 9 | 1 << 14, 0],
-                want: raises(fault, slot),
+                want: if fault.1 == 15 {
+                    format!("{} fcsr 0x4200", raises(fault, slot))
+                } else {
+                    raises(fault, slot)
+                },
+            });
+        }
+    }
+    cases
+}
+
+/// A COP1 encoding with no operation raises Unimplemented Operation: Cause.E
+/// becomes the only cause in FCSR, and the flags, enables, condition, FS and RM
+/// stay. Coprocessor Unusable comes first.
+fn reserved_cop1_cases() -> Vec<Case> {
+    const CTC1_A2_FCSR: u32 = 0x44c6_f800;
+    const FCSR: u32 = 0x0180_0fff;
+    const UNUSABLE: Raised = ("CoprocessorUnusable Some(1)", 11, 1);
+    // DCFC1 and DCTC1, then the other sub-opcodes.
+    let mut words: Vec<u32> = [3, 7, 9, 15, 18, 19, 22, 31]
+        .iter()
+        .map(|rs| rs << 21 | V0 << 16 | 4 << 11)
+        .collect();
+    // BC1 on a condition that is not there.
+    words.extend([4, 5, 6, 7, 31].map(|condition| 8 << 21 | condition << 16 | 4));
+    // `<function>.<fmt> f6,f4,v0`, on registers that MOVF, MOVT, MOVZ and MOVN
+    // of later MIPS would move between.
+    for (format, functions) in [
+        (16, &[0x10, 0x11, 0x12, 0x13, 0x1f, 0x20, 0x22, 0x2f][..]),
+        (17, &[0x10, 0x11, 0x12, 0x13, 0x1f, 0x21, 0x26, 0x2f]),
+        (20, &[0x00, 0x06, 0x0c, 0x12, 0x22, 0x24, 0x25, 0x30, 0x3f]),
+        (21, &[0x00, 0x06, 0x08, 0x12, 0x22, 0x24, 0x25, 0x30, 0x3f]),
+    ] {
+        for function in functions {
+            words.push(format << 21 | V0 << 16 | 4 << 11 | 6 << 6 | function);
+        }
+    }
+
+    let mut cases = Vec::new();
+    for word in words.into_iter().map(|word| 0x11 << 26 | word) {
+        for slot in [false, true] {
+            let end = if slot { vec![JR_RA, word] } else { vec![word, JR_RA, NOP] };
+            cases.push(Case {
+                name: format!("{word:#010x} without COP1, slot {slot}"),
+                words: end.clone(),
+                status: 0,
+                args: [0; 4],
+                want: raises(UNUSABLE, slot),
+            });
+            cases.push(Case {
+                name: format!("{word:#010x} with COP1, slot {slot}"),
+                words: [vec![CTC1_A2_FCSR], end].concat(),
+                status: CU1,
+                args: [0, 0, FCSR.into(), 0],
+                want: format!(
+                    "FloatingPoint None at {:#x} epc 0x80001004 cause {:#x} after {} fcsr {:#x}",
+                    VRAM + 4 + 4 * u32::from(slot),
+                    u32::from(slot) << 31 | 0xfc00 | 15 << 2,
+                    2 + u32::from(slot),
+                    FCSR | 1 << 17,
+                ),
             });
         }
     }
@@ -1267,6 +1327,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(unaligned_word_cases());
     cases.extend(fcr_cases());
     cases.extend(cop0_control_move_cases());
+    cases.extend(reserved_cop1_cases());
     cases
 }
 

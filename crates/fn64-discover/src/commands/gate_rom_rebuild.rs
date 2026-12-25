@@ -303,20 +303,6 @@ fn run_impl() -> Result<(), String> {
                             return AsmWord::raw(word);
                         }
                     }
-                    // FPU conditional moves are MIPS IV; `as -mips3` (the
-                    // VR4300's ISA) cannot express them, so their words are
-                    // retained numerically wherever they appear.
-                    if matches!(
-                        instruction,
-                        fn64_cpu_runtime::Instruction::MovzS { .. }
-                            | fn64_cpu_runtime::Instruction::MovnS { .. }
-                            | fn64_cpu_runtime::Instruction::MovzD { .. }
-                            | fn64_cpu_runtime::Instruction::MovnD { .. }
-                            | fn64_cpu_runtime::Instruction::MovcfS { .. }
-                            | fn64_cpu_runtime::Instruction::MovcfD { .. }
-                    ) {
-                        return AsmWord::raw(word);
-                    }
                     // A branch-and-link whose source is the link register
                     // itself clobbers its own comparison operand; gas
                     // refuses the mnemonic outright.

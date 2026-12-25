@@ -912,6 +912,7 @@ fn instruction_may_write_memory(instruction: Instruction) -> bool {
             | Instruction::Sdc1 { .. }
             | Instruction::Unknown { .. }
             | Instruction::ReservedCop0 { .. }
+            | Instruction::ReservedCop1 { .. }
     )
 }
 

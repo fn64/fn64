@@ -213,6 +213,35 @@ fn decode_all_cop1_rounding_and_compare_functions() {
     }
 }
 
+/// Every selector of the COP1 opcode map, with other operands filled in. VR4300
+/// User's Manual, Table 17-1 and 17.6: anything outside it is unimplemented.
+#[test]
+fn cop1_encodings_with_no_operation_decode_as_reserved() {
+    for format in 0..32u32 {
+        for target in 0..32u32 {
+            for function in 0..64u32 {
+                let word = 0x11 << 26 | format << 21 | target << 16 | 0x1180 | function;
+                let defined = match format {
+                    0..=2 | 4..=6 => true,
+                    8 => target < 4,
+                    16 => matches!(function, 0..=0x0f | 0x21 | 0x24 | 0x25 | 0x30..),
+                    17 => matches!(function, 0..=0x0f | 0x20 | 0x24 | 0x25 | 0x30..),
+                    20 | 21 => matches!(function, 0x20 | 0x21),
+                    _ => false,
+                };
+                let instruction = decode(word);
+                assert_eq!(
+                    instruction == Instruction::ReservedCop1 { word },
+                    !defined,
+                    "{word:#010x} is {instruction:?}"
+                );
+                assert_eq!(instruction.is_unassigned_encoding(), !defined, "{word:#010x}");
+                assert!(instruction.requires_cop1(), "{word:#010x} is {instruction:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn unaligned_word_pairs_cover_every_byte_offset() {
     let mut raw = vec![0u8; 128];

@@ -18,8 +18,8 @@
 use super::{machine_snapshot, RsContext};
 use crate::rdram_view::ProcessRdram;
 use fn64_cpu_runtime::{
-    CpuException, CpuFault, CpuFaultKind, GuestPc, Rdram, StoreSite, WatchedWrite as WriteEvent,
-    WriteWatchHooks, WriterChannel, EXCEPTION_VECTOR_REGION_BYTES,
+    CpuException, CpuFault, CpuFaultKind, GuestPc, Instruction, Rdram, StoreSite,
+    WatchedWrite as WriteEvent, WriteWatchHooks, WriterChannel, EXCEPTION_VECTOR_REGION_BYTES,
 };
 use fn64_diag::exception::{ExceptionStorm, RdramWriter, StorePc, WatchLog, WatchedWrite};
 use fn64_runtime::RdramView;
@@ -1135,6 +1135,7 @@ fn source_operands(word: u32) -> Operands {
         0x04 | 0x05 | 0x14 | 0x15 => [rs, rt],
         // MTC0 DMTC0.
         0x10 if matches!(field(21), 0x04 | 0x05) => [rt, None],
+        0x11 if is_reserved_cop1(word) => [None, None],
         0x11 => match field(21) {
             // MFC1 DMFC1.
             0x00 => [fs(FprAccess::MoveSingle), None],
@@ -1244,9 +1245,10 @@ impl Load {
 /// Find what produced `wanted` in the straight line that ends before `end`,
 /// following plain moves. The search stops at a control transfer or its delay
 /// slot, so nothing on the way can have run in another order, except by a
-/// jump into the middle. It also stops at a conditional move into `wanted`:
-/// whether that moved is not in the words. `in_delay_slot` says `end` itself is one: then the
-/// transfer before it ran first, and writes at most its link register.
+/// jump into the middle. It also stops at a reserved COP1 encoding that names
+/// `wanted` as `fd`: what the guest's handler did for it is not in the words.
+/// `in_delay_slot` says `end` itself is one: then the transfer before it ran
+/// first, and writes at most its link register.
 fn definition(
     end: GuestPc,
     in_delay_slot: bool,
@@ -1286,7 +1288,7 @@ fn definition(
         let Some(half) = written.iter().position(|&part| part == Some(wanted)) else {
             continue;
         };
-        if is_conditional_move(word) {
+        if is_reserved_cop1(word) {
             return None;
         }
         if let Some(source) = move_source(word) {
@@ -1374,10 +1376,8 @@ fn written_register(word: u32) -> Option<Register> {
     (written != Register::Gpr(0)).then_some(written)
 }
 
-/// MOVF MOVT MOVZ MOVN, `.S` or `.D`. The CPU core has no integer ones: they
-/// raise Reserved Instruction.
-const fn is_conditional_move(word: u32) -> bool {
-    word >> 26 == 0x11 && matches!((word >> 21) & 31, 0x10 | 0x11) && matches!(word & 0x3f, 0x11..=0x13)
+fn is_reserved_cop1(word: u32) -> bool {
+    matches!(fn64_cpu_runtime::decode(word), Instruction::ReservedCop1 { .. })
 }
 
 /// The source of `move rd, rs`: OR, ADDU or DADDU with `$zero`.
@@ -1542,10 +1542,10 @@ mod tests {
         }
     }
 
-    /// MOVF MOVT MOVZ MOVN leave `fd` alone when their condition fails, which
-    /// the words do not say.
+    /// A guest's handler may emulate MOVF, MOVT, MOVZ and MOVN and step over
+    /// them, which the words do not say.
     #[test]
-    fn a_conditional_move_ends_the_search_for_what_it_may_have_written() {
+    fn a_reserved_cop1_encoding_ends_the_search_for_what_it_may_have_written() {
         const LDC1_F12_8_A0: u32 = 0xd48c_0008;
         const LDC1_F2_8_A0: u32 = 0xd482_0008;
         let low = |index| Part::Fgr { index, high: false };

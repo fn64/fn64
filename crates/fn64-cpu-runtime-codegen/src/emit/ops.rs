@@ -761,7 +761,8 @@ pub(super) fn emit_fpu_arith_call(call: &str) -> String {
     format!("if {call} {{ fn64_cpu_runtime::trap_unsupported(\"enabled COP1 exception\"); }}")
 }
 
-/// If `instr` is a COP1 arithmetic op that can raise an enabled FP exception,
+/// If `instr` is a COP1 arithmetic op that can raise an enabled FP exception, or
+/// a COP1 encoding with no operation, which always raises one,
 /// emit the bank-lane trap check and return `true` (short-circuiting
 /// `emit_straight`, exactly as [`emit_bank_overflow`] does for integer
 /// arithmetic). The emitted `ctx.fpu_*` call returns `true` when an enabled
@@ -793,6 +794,7 @@ pub(super) fn emit_bank_fpu_trap(
         AbsD { fd, fs } => format!("ctx.fpu_abs_d({fd}, {fs})"),
         NegD { fd, fs } => format!("ctx.fpu_neg_d({fd}, {fs})"),
         SqrtD { fd, fs } => format!("ctx.fpu_sqrt_d({fd}, {fs})"),
+        ReservedCop1 { .. } => "ctx.fpu_reserved()".to_owned(),
         _ => return false,
     };
     let _ = writeln!(out, "            if {call} {{");
@@ -1309,10 +1311,6 @@ pub(super) fn emit_straight(
         SqrtS { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_s({fd}, {fs})"))),
         // MOV.S is a bit-exact copy (not an arithmetic op): move the raw word.
         MovS { fd, fs } => line(out, format!("ctx.set_fd_bits({}, ctx.fs_bits({}));", fd, fs)),
-        // Conditional moves: pure register copies, never trap (no `if`-guard).
-        MovcfS { fd, fs, tf } => line(out, format!("ctx.fpu_movcf_s({fd}, {fs}, {tf});")),
-        MovzS { fd, fs, rt } => line(out, format!("ctx.fpu_movz_s({fd}, {fs}, {rt});")),
-        MovnS { fd, fs, rt } => line(out, format!("ctx.fpu_movn_s({fd}, {fs}, {rt});")),
 
         // --- Double-precision arithmetic (routed through the shim). ---
         AddD { fd, fs, ft } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_add_d({fd}, {fs}, {ft})"))),
@@ -1323,9 +1321,10 @@ pub(super) fn emit_straight(
         NegD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_neg_d({fd}, {fs})"))),
         SqrtD { fd, fs } => line(out, emit_fpu_arith_call(&format!("ctx.fpu_sqrt_d({fd}, {fs})"))),
         MovD { fd, fs } => line(out, format!("ctx.set_d_bits({}, ctx.fs_d_bits({}));", fd, fs)),
-        MovcfD { fd, fs, tf } => line(out, format!("ctx.fpu_movcf_d({fd}, {fs}, {tf});")),
-        MovzD { fd, fs, rt } => line(out, format!("ctx.fpu_movz_d({fd}, {fs}, {rt});")),
-        MovnD { fd, fs, rt } => line(out, format!("ctx.fpu_movn_d({fd}, {fs}, {rt});")),
+        ReservedCop1 { word } => unsupported(
+            out,
+            format!("reserved COP1 instruction {word:#010x} in recompiled code"),
+        ),
 
         // --- Conversions. Float-to-float and fixed-to-float use shared
         //     integer-only IEEE encoders and typed FCSR results.

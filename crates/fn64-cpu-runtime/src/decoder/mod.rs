@@ -723,26 +723,6 @@ pub enum Instruction {
         fd: Reg,
         fs: Reg,
     },
-    /// `MOVF.S fd, fs, cc` / `MOVT.S fd, fs, cc` — copy fs->fd (single) iff the
-    /// FPU condition flag equals `tf`. `tf` = true for MOVT (move-if-true),
-    /// false for MOVF (move-if-false). No rounding, no IEEE exception.
-    MovcfS {
-        fd: Reg,
-        fs: Reg,
-        tf: bool,
-    },
-    /// `MOVZ.S fd, fs, rt` — copy fs->fd (single) iff GPR `rt` == 0.
-    MovzS {
-        fd: Reg,
-        fs: Reg,
-        rt: Reg,
-    },
-    /// `MOVN.S fd, fs, rt` — copy fs->fd (single) iff GPR `rt` != 0.
-    MovnS {
-        fd: Reg,
-        fs: Reg,
-        rt: Reg,
-    },
 
     // --- Double-precision (fmt = D = 0x11) arithmetic ---
     /// `ADD.D fd, fs, ft`.
@@ -788,25 +768,6 @@ pub enum Instruction {
     MovD {
         fd: Reg,
         fs: Reg,
-    },
-    /// `MOVF.D fd, fs, cc` / `MOVT.D fd, fs, cc` — copy fs->fd (double) iff the
-    /// FPU condition flag equals `tf`. See [`Instruction::MovcfS`].
-    MovcfD {
-        fd: Reg,
-        fs: Reg,
-        tf: bool,
-    },
-    /// `MOVZ.D fd, fs, rt` — copy fs->fd (double) iff GPR `rt` == 0.
-    MovzD {
-        fd: Reg,
-        fs: Reg,
-        rt: Reg,
-    },
-    /// `MOVN.D fd, fs, rt` — copy fs->fd (double) iff GPR `rt` != 0.
-    MovnD {
-        fd: Reg,
-        fs: Reg,
-        rt: Reg,
     },
 
     // --- Conversions. Naming: `Cvt<To><From>`. `W`=32-bit int, `L`=64-bit int,
@@ -1064,6 +1025,13 @@ pub enum Instruction {
         word: u32,
     },
 
+    /// A COP1 sub-opcode, BC1 condition, format or function code the VR4300
+    /// does not assign. It needs COP1 access and then raises Unimplemented
+    /// Operation (VR4300 User's Manual, 8.2.7 and 17.1).
+    ReservedCop1 {
+        word: u32,
+    },
+
     // --- Cache / synchronization ---
     /// Cache operation. `CACHE op, off(base)`. On a recompiled title the host
     /// rdram is already coherent, so this is a semantic no-op (emitted with a
@@ -1252,7 +1220,9 @@ impl Instruction {
     pub const fn is_unassigned_encoding(&self) -> bool {
         matches!(
             self,
-            Instruction::Unknown { .. } | Instruction::ReservedCop0 { .. }
+            Instruction::Unknown { .. }
+                | Instruction::ReservedCop0 { .. }
+                | Instruction::ReservedCop1 { .. }
         )
     }
 
@@ -1282,9 +1252,6 @@ impl Instruction {
                 | NegS { .. }
                 | SqrtS { .. }
                 | MovS { .. }
-                | MovcfS { .. }
-                | MovzS { .. }
-                | MovnS { .. }
                 | AddD { .. }
                 | SubD { .. }
                 | MulD { .. }
@@ -1293,9 +1260,6 @@ impl Instruction {
                 | NegD { .. }
                 | SqrtD { .. }
                 | MovD { .. }
-                | MovcfD { .. }
-                | MovzD { .. }
-                | MovnD { .. }
                 | CvtSW { .. }
                 | CvtDW { .. }
                 | CvtSD { .. }
@@ -1334,6 +1298,7 @@ impl Instruction {
                 | Bc1f { .. }
                 | Bc1tl { .. }
                 | Bc1fl { .. }
+                | ReservedCop1 { .. }
         )
     }
 

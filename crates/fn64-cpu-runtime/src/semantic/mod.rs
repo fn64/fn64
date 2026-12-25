@@ -2903,9 +2903,6 @@ fn exec_straight(
         SqrtS { fd, fs } if ctx.fpu_sqrt_s(fd, fs) => return Err(fpu_trap()),
         SqrtS { .. } => {}
         MovS { fd, fs } => ctx.set_fd_bits(fd, ctx.fs_bits(fs)),
-        MovcfS { fd, fs, tf } => ctx.fpu_movcf_s(fd, fs, tf),
-        MovzS { fd, fs, rt } => ctx.fpu_movz_s(fd, fs, rt),
-        MovnS { fd, fs, rt } => ctx.fpu_movn_s(fd, fs, rt),
 
         // Double-precision arithmetic (shim; may trap ExcCode 15).
         AddD { fd, fs, ft } if ctx.fpu_add_d(fd, fs, ft) => return Err(fpu_trap()),
@@ -2923,9 +2920,11 @@ fn exec_straight(
         SqrtD { fd, fs } if ctx.fpu_sqrt_d(fd, fs) => return Err(fpu_trap()),
         SqrtD { .. } => {}
         MovD { fd, fs } => ctx.set_d_bits(fd, ctx.fs_d_bits(fs)),
-        MovcfD { fd, fs, tf } => ctx.fpu_movcf_d(fd, fs, tf),
-        MovzD { fd, fs, rt } => ctx.fpu_movz_d(fd, fs, rt),
-        MovnD { fd, fs, rt } => ctx.fpu_movn_d(fd, fs, rt),
+
+        ReservedCop1 { .. } => {
+            ctx.fpu_reserved();
+            return Err(fpu_trap());
+        }
 
         // Conversions — mirror the AOT emit arms exactly (same casts, same
         // `fpu_to_i32`/`i64` rounding through FCSR.RM or the fixed mode).

@@ -189,6 +189,13 @@ impl RecompContext {
         FpuException
     }
 
+    /// Execute a COP1 encoding with no operation. Like the arithmetic helpers it
+    /// returns `true` for a trap, and it always traps.
+    pub fn fpu_reserved(&mut self) -> bool {
+        self.fpu_unimplemented();
+        true
+    }
+
     /// Exact CVT.D.S result. VR4300 treats a denormal or legacy QNaN operand
     /// as Unimplemented; an SNaN raises Invalid and otherwise produces the
     /// MIPS-IV canonical double QNaN. Every finite normal single widens
@@ -956,64 +963,6 @@ impl RecompContext {
         }
         self.set_d_bits(fd, bits);
         false
-    }
-
-    // --- FP conditional moves (MOVF/MOVT/MOVZ/MOVN.fmt). ---
-    //
-    // These copy the source FPR to the destination FPR only when a predicate
-    // holds; when it does not, the destination is left UNCHANGED. They are pure
-    // bit copies — no rounding, no IEEE exception, no FCSR effect (VR4300
-    // User's Manual, MOVF/MOVT/MOVZ/MOVN.fmt). The move width follows the format
-    // (single copies 32 bits through the FR-aware single accessor; double copies
-    // 64 bits through the double accessor), so the FR even/odd model applies
-    // uniformly.
-
-    /// `MOVF.S`/`MOVT.S`: `fd = fs` (single) iff `fpu_cond == tf`.
-    #[inline]
-    pub fn fpu_movcf_s(&mut self, fd: u8, fs: u8, tf: bool) {
-        if self.fpu_cond == tf {
-            self.set_fd_bits(fd, self.fs_bits(fs));
-        }
-    }
-
-    /// `MOVF.D`/`MOVT.D`: `fd = fs` (double) iff `fpu_cond == tf`.
-    #[inline]
-    pub fn fpu_movcf_d(&mut self, fd: u8, fs: u8, tf: bool) {
-        if self.fpu_cond == tf {
-            self.set_d_bits(fd, self.fs_d_bits(fs));
-        }
-    }
-
-    /// `MOVZ.S`: `fd = fs` (single) iff GPR `rt` reads zero (full 64 bits).
-    #[inline]
-    pub fn fpu_movz_s(&mut self, fd: u8, fs: u8, rt: u8) {
-        if self.r(rt) == 0 {
-            self.set_fd_bits(fd, self.fs_bits(fs));
-        }
-    }
-
-    /// `MOVN.S`: `fd = fs` (single) iff GPR `rt` reads nonzero.
-    #[inline]
-    pub fn fpu_movn_s(&mut self, fd: u8, fs: u8, rt: u8) {
-        if self.r(rt) != 0 {
-            self.set_fd_bits(fd, self.fs_bits(fs));
-        }
-    }
-
-    /// `MOVZ.D`: `fd = fs` (double) iff GPR `rt` reads zero.
-    #[inline]
-    pub fn fpu_movz_d(&mut self, fd: u8, fs: u8, rt: u8) {
-        if self.r(rt) == 0 {
-            self.set_d_bits(fd, self.fs_d_bits(fs));
-        }
-    }
-
-    /// `MOVN.D`: `fd = fs` (double) iff GPR `rt` reads nonzero.
-    #[inline]
-    pub fn fpu_movn_d(&mut self, fd: u8, fs: u8, rt: u8) {
-        if self.r(rt) != 0 {
-            self.set_d_bits(fd, self.fs_d_bits(fs));
-        }
     }
 
     /// Evaluate any of the sixteen C.cond.fmt predicates. The low three funct

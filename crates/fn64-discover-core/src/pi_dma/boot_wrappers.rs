@@ -1344,6 +1344,7 @@ fn is_non_eret_trap_instruction(inst: &Instruction) -> bool {
         inst,
         Instruction::Unknown { .. }
             | Instruction::ReservedCop0 { .. }
+            | Instruction::ReservedCop1 { .. }
             | Instruction::Syscall { .. }
             | Instruction::Break { .. }
             | Instruction::Tge { .. }

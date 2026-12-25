@@ -144,8 +144,12 @@ fn report<E: std::fmt::Debug>(
                 },
             ) => {
                 fault.enter_exception(&mut ctx);
+                let fcsr = match exception {
+                    CpuException::FloatingPoint => format!(" fcsr {:#x}", ctx.read_fcr(31)),
+                    _ => String::new(),
+                };
                 format!(
-                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}{written}",
+                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}{fcsr}{written}",
                     at.pc.get(),
                     epc.get(),
                     ctx.cop0_cause,

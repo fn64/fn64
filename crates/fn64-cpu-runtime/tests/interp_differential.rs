@@ -600,33 +600,6 @@ fn programs() -> Vec<Program> {
             rdram_len: 0,
             init_mem: &[],
         },
-        // Conditional moves: a C.LT.S sets the flag, then MOVT/MOVF/MOVZ/MOVN.S.
-        Program {
-            name: "p_fpu_condmove",
-            bank: 0x15,
-            vram: BASE,
-            words: &[
-                0x4488_0000, // mtc1  $t0,$f0     (2.0)
-                0x4489_1000, // mtc1  $t1,$f2     (7.0)
-                0x4602_003C, // c.lt.s $f0,$f2    -> cond = (2<7) = true
-                0x4601_1111, // movt.s $f4,$f2    (tf=1, cond set -> moves)
-                0x4600_1191, // movf.s $f6,$f2    (tf=0, cond set -> no move)
-                0x460B_1212, // movz.s $f8,$f2,$t3 ($t3!=0 -> no move)
-                0x460B_1293, // movn.s $f10,$f2,$t3 ($t3!=0 -> moves)
-                0x03E0_0008, // jr $ra
-                0x0000_0000, // nop
-            ],
-            entry: BASE,
-            budget: 64,
-            init_regs: &[
-                (31, 0xffff_ffff_8000_9000),
-                (8, 0x4000_0000), // 2.0f
-                (9, 0x40E0_0000), // 7.0f
-                (11, 1),          // $t3 nonzero
-            ],
-            rdram_len: 0,
-            init_mem: &[],
-        },
         // Double-precision arithmetic parity (DMTC1 builds 64-bit operands).
         Program {
             name: "p_fpu_double",

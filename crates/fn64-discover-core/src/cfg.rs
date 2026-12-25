@@ -123,7 +123,7 @@ pub fn classify_control(word: u32) -> ControlOp {
         },
         Syscall { .. } | Break { .. } => ControlOp::Trap,
         Eret => ControlOp::Eret,
-        Unknown { word } | ReservedCop0 { word } => ControlOp::Invalid { word },
+        Unknown { word } | ReservedCop0 { word } | ReservedCop1 { word } => ControlOp::Invalid { word },
         _ => ControlOp::Plain,
     }
 }

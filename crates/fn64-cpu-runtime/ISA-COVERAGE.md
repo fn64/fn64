@@ -257,6 +257,7 @@ a same-value write) clears both the block-local Cause bit and executor latch.
 | 11 | D format | all MIPS III functs | P |
 | 14 | W source: CVT.S.W, CVT.D.W | yes | C |
 | 15 | L source: CVT.S.L, CVT.D.L | yes | C |
+| 03, 07, 09–0F, 12, 13, 16–1F | no operation | `ReservedCop1` | C |
 
 For both S and D, funct 00–07 (ADD, SUB, MUL, DIV, SQRT, ABS, MOV, NEG),
 08–0B (ROUND.L, TRUNC.L, CEIL.L, FLOOR.L), 0C–0F (ROUND.W, TRUNC.W,
@@ -264,6 +265,15 @@ CEIL.W, FLOOR.W), applicable CVT.S/CVT.D, CVT.W (24), CVT.L (25), and every
 compare funct 30–3F decode. The compare low nibble implements all sixteen
 F/UN/EQ/UEQ/OLT/ULT/OLE/ULE/SF/NGLE/SEQ/NGL/LT/NGE/LE/NGT predicates,
 including unordered/signaling invalid behavior.
+
+Every other encoding decodes as `ReservedCop1`: the sub-opcodes with no
+operation, BC1 with an `ft` above 3, and the functions that a format does not
+have, such as CVT.S.S, ADD.W, and the MOVF, MOVT, MOVZ and MOVN of MIPS IV. It
+needs COP1 access and then raises Floating-Point Exception (ExcCode 15) with
+Unimplemented Operation as the only cause in FCR31. The flags, the enables and
+the FPRs stay (VR4300 User's Manual, 8.2.7 and 17.1; MIT nemu64-test
+"Reserved COP1 encodings raise FPE (unimplemented)"). Code discovery and the
+whole-ROM recompiler count these words as undecodable.
 
 FCR0 reports VR4300 implementation `0x0A` (`docs/HARDWARE-AMBIGUITY.md`,
 entry 43); FCR31 preserves FS, condition, Cause, Enable, Flag, and RM fields. CVT.W/L and all fixed rounding instructions
@@ -282,7 +292,7 @@ index names its even pair (n64-systemtest `LDC1InHalfMode`, `SDC1InHalfMode`,
 `PhysicalFgrState` is the view-independent import/export currency for ABI
 bridges, coroutine ownership, and deterministic state snapshots.
 
-FR=0 arithmetic, MOV, conditional moves, conversions and compares
+FR=0 arithmetic, MOV, conversions and compares
 select registers differently from COP1 loads, stores and moves. `fs` ignores its
 low index bit, while `ft` and `fd` name the physical register, odd ones
 included, and no operand uses a high word. ADD.S f4,f0,f3 therefore reads the
@@ -302,7 +312,6 @@ non-NaN bits while applying their sign operation and canonicalize NaNs. A
 denormal operand or result raises the unmaskable Unimplemented Operation cause.
 Enabled IEEE conditions and Unimplemented Operation return typed
 FloatingPoint/ExcCode 15 before destination commit in both arbitrary-PC lanes.
-MOVF/MOVT and MOVZ/MOVN copy raw S/D bits only when their condition is true.
 
 CFC1 reads are admitted only for FCR0 and FCR31. CTC1 writes only FCR31, and to
 any other register it does nothing (`docs/HARDWARE-AMBIGUITY.md`, entry 36).
