@@ -253,6 +253,7 @@ fn run_impl() -> Result<(), String> {
         unreached_overlay_banks,
         physical: _,
         overlay_text: _,
+        timings: _,
     } = prepared;
     let snapshots = composed.snapshots();
 
@@ -523,6 +524,14 @@ fn collect_whole_rom_block_pack(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct PrepareStageTimings {
+    overlay_recovery_secs: f64,
+    overlay_recovery_reused: bool,
+    composition_closure_secs: f64,
+    pack_and_materialize_secs: f64,
+}
+
 struct PreparedRomRecompile {
     resident: String,
     physical: Vec<PhysicalBank>,
@@ -538,6 +547,7 @@ struct PreparedRomRecompile {
     materialized: Vec<MaterializedPackedBank>,
     emitted_bank_snapshot_indices: Vec<usize>,
     unreached_overlay_banks: Vec<String>,
+    timings: PrepareStageTimings,
 }
 
 impl PreparedRomRecompile {
@@ -673,20 +683,24 @@ fn prepare_rom_recompile(
     // resident banks beside the topology, which first proves no generation can
     // write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    let (composed, overlay_text) = if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks
-    {
-        let captured_banks = boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
-        compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs, captured_banks)?
-    } else {
-        let composed = compose_materialized_banks_validated_v2_with_limits(
-            rom,
-            &facts,
-            &inputs,
-            MultiBankCompositionLimits::default(),
-        )
-        .map_err(|error| format!("composing snapshot banks: {error}"))?;
-        (composed, TextExtents::new())
-    };
+    let compose_start = std::time::Instant::now();
+    let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
+        if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks {
+            let captured_banks =
+                boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
+            compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs, captured_banks)?
+        } else {
+            let composed = compose_materialized_banks_validated_v2_with_limits(
+                rom,
+                &facts,
+                &inputs,
+                MultiBankCompositionLimits::default(),
+            )
+            .map_err(|error| format!("composing snapshot banks: {error}"))?;
+            (composed, TextExtents::new(), 0.0, false)
+        };
+    let composition_closure_secs =
+        (compose_start.elapsed().as_secs_f64() - overlay_recovery_secs).max(0.0);
     let board = scoreboard(composed.snapshots());
     let audit = unsupported_destination_audit_v1(composed.snapshots());
     let unsupported_reasons = summarize_blocking_unsupported(&audit);
@@ -703,6 +717,7 @@ fn prepare_rom_recompile(
         )
     })?;
 
+    let pack_start = std::time::Instant::now();
     let CollectedWholeRomPack {
         whole_pack,
         emitted_bank_snapshot_indices,
@@ -710,6 +725,7 @@ fn prepare_rom_recompile(
     } = collect_whole_rom_block_pack(&composed, rom, &resident)?;
     let materialized = materialize_block_pack_with_facts(&whole_pack, rom, Some(&facts))
         .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
+    let pack_and_materialize_secs = pack_start.elapsed().as_secs_f64();
 
     let composed_bank_count = inputs.len();
     Ok(PreparedRomRecompile {
@@ -727,6 +743,12 @@ fn prepare_rom_recompile(
         materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
+        timings: PrepareStageTimings {
+            overlay_recovery_secs,
+            overlay_recovery_reused,
+            composition_closure_secs,
+            pack_and_materialize_secs,
+        },
     })
 }
 
@@ -770,7 +792,7 @@ fn compose_catalog_bound_overlay_snapshots(
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
     captured_banks: &[BootCaptureBankV1],
-) -> Result<(ValidatedComposedSnapshotsV2, TextExtents), String> {
+) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
     let search = SearchConfig::aki_family();
     let overlay_input = RecoveredOverlayInput {
         min_mapped_regions: search.min_records,
@@ -782,8 +804,11 @@ fn compose_catalog_bound_overlay_snapshots(
     // Always feed normalized big-endian `.z64` bytes (`&rom.bytes`) to both
     // recovery and every descriptor reader so `.v64`/`.n64` inputs behave
     // identically to `.z64`.
+    let overlay_recovery_start = std::time::Instant::now();
     let (_, _, recovery) = run_discovery_with_recovered_overlay_regions(&rom.bytes, &overlay_input)
         .map_err(|error| format!("re-deriving overlay recovery: {error:?}"))?;
+    let overlay_recovery_secs = overlay_recovery_start.elapsed().as_secs_f64();
+    let overlay_recovery_reused = false;
     let overlay_banks: Vec<&PhysicalBank> = physical
         .iter()
         .filter(|bank| bank.bank != BOOT_BANK)
@@ -935,7 +960,12 @@ fn compose_catalog_bound_overlay_snapshots(
         CatalogTransferFixedPointLimitsV1::default(),
     )
     .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?;
-    Ok((catalog_fixed_point.into_validated(), text))
+    Ok((
+        catalog_fixed_point.into_validated(),
+        text,
+        overlay_recovery_secs,
+        overlay_recovery_reused,
+    ))
 }
 
 fn resident_capture_conflict(

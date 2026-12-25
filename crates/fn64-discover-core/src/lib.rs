@@ -1120,6 +1120,26 @@ pub struct AutoDiscovery {
     pub outcomes: Vec<StrategyOutcome>,
 }
 
+/// Phase timings recorded during [`run_discovery_auto_with_limits_detailed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AutoDiscoveryTimings {
+    pub normalize_secs: f64,
+    pub baseline_candidate_secs: f64,
+    pub vrom_candidate_secs: f64,
+    pub overlay_candidate_secs: f64,
+    pub candidates_wall_secs: f64,
+    pub selection_and_fallback_secs: f64,
+    pub harvest_secs: f64,
+    pub total_secs: f64,
+}
+
+/// Full automatic discovery result paired with its phase timing breakdown.
+#[derive(Debug, Clone)]
+pub struct AutoDiscoveryDetailed {
+    pub discovery: AutoDiscovery,
+    pub timings: AutoDiscoveryTimings,
+}
+
 /// Transient resource limits applied by automatic discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoDiscoveryLimits {
@@ -1198,17 +1218,75 @@ pub fn run_discovery_auto(rom_bytes: &[u8]) -> Result<AutoDiscovery, RomRejectRe
     run_discovery_auto_with_limits(rom_bytes, AutoDiscoveryLimits::default())
 }
 
+/// [`run_discovery_auto`] returning phase timings alongside [`AutoDiscovery`].
+pub fn run_discovery_auto_detailed(
+    rom_bytes: &[u8],
+) -> Result<AutoDiscoveryDetailed, RomRejectReason> {
+    run_discovery_auto_with_limits_detailed(rom_bytes, AutoDiscoveryLimits::default())
+}
+
 /// [`run_discovery_auto`] with explicit transient VROM materialization limits.
 /// Oversized files leave the VROM strategy open and cannot contribute facts.
 pub fn run_discovery_auto_with_limits(
     rom_bytes: &[u8],
     limits: AutoDiscoveryLimits,
 ) -> Result<AutoDiscovery, RomRejectReason> {
+    run_discovery_auto_with_limits_detailed(rom_bytes, limits).map(|detailed| detailed.discovery)
+}
+
+/// [`run_discovery_auto_with_limits`] returning phase timings alongside
+/// [`AutoDiscovery`].
+pub fn run_discovery_auto_with_limits_detailed(
+    rom_bytes: &[u8],
+    limits: AutoDiscoveryLimits,
+) -> Result<AutoDiscoveryDetailed, RomRejectReason> {
+    let total_start = std::time::Instant::now();
     // The floor every strategy must beat. Each strategy below repeats the same
     // IPL3-bound boot attempt, so this is a like-for-like comparison whether
     // that attempt proves a mapping or records an Open frontier.
+    let normalize_start = std::time::Instant::now();
     let rom = normalize_for_auto(rom_bytes)?;
+    let normalize_secs = normalize_start.elapsed().as_secs_f64();
+
+    let candidates_start = std::time::Instant::now();
+    let baseline_start = std::time::Instant::now();
     let baseline_db = discover_with_load_image_tables(&rom, None, &[]);
+    let baseline_candidate_secs = baseline_start.elapsed().as_secs_f64();
+
+    let vrom_input = RecoveredVromOverlayInput {
+        search: overlay_regions::SearchConfig::vrom_family(),
+        delta_vote: delta_vote::DeltaVoteConfig::default(),
+        file_table_search: file_table::FileTableSearchConfig::n64_family(),
+        vrom_min_records: 2,
+        min_mapped_regions: 2,
+        file_table_name: "recovered_file_table".to_string(),
+        table_name: "recovered_vrom_overlay_descriptors".to_string(),
+        bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
+    };
+    let vrom_start = std::time::Instant::now();
+    let (vrom_db, vrom_recovery, request_dma_report) = discover_with_recovered_vrom_and_request_dma(
+        &rom,
+        &vrom_input,
+        &[],
+        limits.vrom_materialization,
+    );
+    let vrom_candidate_secs = vrom_start.elapsed().as_secs_f64();
+
+    let overlay_search = overlay_regions::SearchConfig::aki_family();
+    let overlay_input = RecoveredOverlayInput {
+        min_mapped_regions: overlay_search.min_records,
+        search: overlay_search,
+        delta_vote: delta_vote::DeltaVoteConfig::default(),
+        table_name: "recovered_overlay_descriptors".to_string(),
+        bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
+    };
+    let overlay_start = std::time::Instant::now();
+    let (overlay_db, overlay_recovery) =
+        discover_with_recovered_overlay_regions(&rom, &overlay_input);
+    let overlay_candidate_secs = overlay_start.elapsed().as_secs_f64();
+    let candidates_wall_secs = candidates_start.elapsed().as_secs_f64();
+
+    let selection_start = std::time::Instant::now();
     let baseline_mappings = baseline_db.proven_rom_mappings().len();
     let baseline_strategy = if baseline_db
         .conclusion("bank:boot")
@@ -1244,22 +1322,6 @@ pub fn run_discovery_auto_with_limits(
     // 1-vs-1 mappings tie to a tableless strategy.
     let mut best: Option<(DiscoveryStrategy, FactDb, usize, usize)> = None;
 
-    let vrom_input = RecoveredVromOverlayInput {
-        search: overlay_regions::SearchConfig::vrom_family(),
-        delta_vote: delta_vote::DeltaVoteConfig::default(),
-        file_table_search: file_table::FileTableSearchConfig::n64_family(),
-        vrom_min_records: 2,
-        min_mapped_regions: 2,
-        file_table_name: "recovered_file_table".to_string(),
-        table_name: "recovered_vrom_overlay_descriptors".to_string(),
-        bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
-    };
-    let (vrom_db, vrom_recovery, request_dma_report) = discover_with_recovered_vrom_and_request_dma(
-        &rom,
-        &vrom_input,
-        &[],
-        limits.vrom_materialization,
-    );
     let vrom_mappings = vrom_db.proven_rom_mappings().len();
     outcomes.push(StrategyOutcome {
         strategy: DiscoveryStrategy::RecoveredVrom,
@@ -1298,16 +1360,6 @@ pub fn run_discovery_auto_with_limits(
         ));
     }
 
-    let overlay_search = overlay_regions::SearchConfig::aki_family();
-    let overlay_input = RecoveredOverlayInput {
-        min_mapped_regions: overlay_search.min_records,
-        search: overlay_search,
-        delta_vote: delta_vote::DeltaVoteConfig::default(),
-        table_name: "recovered_overlay_descriptors".to_string(),
-        bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
-    };
-    let (overlay_db, overlay_recovery) =
-        discover_with_recovered_overlay_regions(&rom, &overlay_input);
     let overlay_mappings = overlay_db.proven_rom_mappings().len();
     outcomes.push(StrategyOutcome {
         strategy: DiscoveryStrategy::RecoveredOverlays,
@@ -1435,12 +1487,14 @@ pub fn run_discovery_auto_with_limits(
     // guarantee that an inferred mapping never displaces a corroborated one.
     if best.is_none() {
         let mut untabled_db = baseline_db;
+        let harvest_start = std::time::Instant::now();
         harvest_for_auto(
             &rom,
             &mut untabled_db,
             "Phase 2 produced a malformed boot-bank mapping",
             limits.vrom_materialization.max_decoded_file_bytes,
         );
+        let harvest_secs = harvest_start.elapsed().as_secs_f64();
         // Extents come from the ledger's UNCLAIMED runs, not fixed windows.
         // That choice is the whole mechanism: WCW World Tour's 352 KiB image
         // scores 328 votes to 25 over its natural extent, and 2-3 votes per
@@ -1623,27 +1677,56 @@ pub fn run_discovery_auto_with_limits(
         } else {
             DiscoveryStrategy::UntabledDeltaVote
         };
-        return Ok(AutoDiscovery {
-            rom,
-            facts: untabled_db,
-            selected,
-            outcomes,
+        let selection_and_fallback_secs =
+            (selection_start.elapsed().as_secs_f64() - harvest_secs).max(0.0);
+        return Ok(AutoDiscoveryDetailed {
+            discovery: AutoDiscovery {
+                rom,
+                facts: untabled_db,
+                selected,
+                outcomes,
+            },
+            timings: AutoDiscoveryTimings {
+                normalize_secs,
+                baseline_candidate_secs,
+                vrom_candidate_secs,
+                overlay_candidate_secs,
+                candidates_wall_secs,
+                selection_and_fallback_secs,
+                harvest_secs,
+                total_secs: total_start.elapsed().as_secs_f64(),
+            },
         });
     }
 
+    let selection_and_fallback_secs = selection_start.elapsed().as_secs_f64();
     let (selected, mut facts, _, _) =
         best.expect("a corroborated table strategy was recorded");
+    let harvest_start = std::time::Instant::now();
     harvest_for_auto(
         &rom,
         &mut facts,
         "Phase 2 produced a malformed recovered mapping",
         limits.vrom_materialization.max_decoded_file_bytes,
     );
-    Ok(AutoDiscovery {
-        rom,
-        facts,
-        selected,
-        outcomes,
+    let harvest_secs = harvest_start.elapsed().as_secs_f64();
+    Ok(AutoDiscoveryDetailed {
+        discovery: AutoDiscovery {
+            rom,
+            facts,
+            selected,
+            outcomes,
+        },
+        timings: AutoDiscoveryTimings {
+            normalize_secs,
+            baseline_candidate_secs,
+            vrom_candidate_secs,
+            overlay_candidate_secs,
+            candidates_wall_secs,
+            selection_and_fallback_secs,
+            harvest_secs,
+            total_secs: total_start.elapsed().as_secs_f64(),
+        },
     })
 }
 

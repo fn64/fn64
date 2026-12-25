@@ -169,15 +169,20 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         }
         .into());
     }
+    let read_start = Instant::now();
     let bytes = fs::read(&args.rom).map_err(|e| format!("reading ROM: {e}"))?;
-    let discovery = fn64_discover::run_discovery_auto(&bytes).map_err(|e| {
+    let rom_read_secs = read_start.elapsed().as_secs_f64();
+    let detailed = fn64_discover::run_discovery_auto_detailed(&bytes).map_err(|e| {
         BuildError::Refused(
             Refusal::DiscoveryRejected,
             format!("automatic discovery rejected the ROM: {e:?}"),
         )
     })?;
+    let discovery = detailed.discovery;
+    let discovery_timings = detailed.timings;
     let prepared = prepare_rom_recompile(&discovery.rom, discovery.facts, discovery.selected, None)
         .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
+    let prepare_timings = prepared.timings;
     if args.overlays == OverlayPolicy::Refuse && prepared.board.unsupported != 0 {
         return Err(Refusal::UnsupportedDestinations {
             count: prepared.board.unsupported,
@@ -190,6 +195,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         &prepared.materialized,
         args.overlays,
     )?;
+    let overlay_plan_start = Instant::now();
     let plan = match args.overlays {
         OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
             rom: &discovery.rom,
@@ -200,6 +206,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         })?,
         OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
     };
+    let overlay_plan_secs = overlay_plan_start.elapsed().as_secs_f64();
     let banks = plan.banks();
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
@@ -207,6 +214,27 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let units = plan_compile_units(&shards);
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
+    if args.prep_timings {
+        let mut shard_hasher = Sha256::new();
+        for unit in &units {
+            let source = super::render_shard_source(unit, &shards);
+            update_len_prefixed(&mut shard_hasher, source.as_bytes());
+        }
+        let shard_sources_sha256 = format!("{:x}", shard_hasher.finalize());
+        let prep_report = json!({
+            "schema": "fn64.aot-probe.prep-timings.v1",
+            "selected_strategy": discovery.selected,
+            "units": units.len(),
+            "shards": shards.len(),
+            "shard_sources_sha256": shard_sources_sha256,
+            "rom_read_secs": rom_read_secs,
+            "discovery": discovery_timings,
+            "prepare": prepare_timings,
+            "overlay_plan_secs": overlay_plan_secs,
+            "preparation_secs": preparation_secs,
+        });
+        eprintln!("{prep_report}");
+    }
     stage("compiling");
     let compile_start = Instant::now();
     let miss = || {
