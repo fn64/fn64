@@ -495,7 +495,9 @@ does with both bits of a pair, and stops an RSP that sets its own HALT (#1153). 
 changes MULT of operands that are not sign-extended words, what the upper half of a 32-bit address
 does, and 64-bit operations in 32-bit User and Supervisor mode (#1154).
 Protocol 20 adds MI repeat stores, changes the RDRAM configuration readback
-and exposes the DPC command buffer, clock and pipeline flags (#1157).
+and exposes the DPC command buffer, clock and pipeline flags (#1157). Protocol 21
+implements User-mode Reverse Endian (`Status.RE`) and applies block-clock
+`MTC0 Count` at the write rather than the start of the slice (#1159).
 
 ### Bridge
 

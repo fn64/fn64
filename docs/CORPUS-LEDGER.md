@@ -1182,6 +1182,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 4be436bf1 | A 64-bit operation raises Reserved Instruction in 32-bit User and Supervisor mode. Only DMFC0 and DMTC0 did (#1154, HARDWARE-AMBIGUITY 52). Simulation protocol 19. | Rows that run outside kernel mode. None known; the corpus was not run. Every script stamped with protocol 18 |
 | cff13df50 | MI repeat fills the selected bytes of an RDRAM row. Boot DELAY, RAS_INTERVAL and uncached RDRAM register selection change (#1157). | Rows that use MI repeat or probe RDRAM configuration. The corpus was not run |
 | cb25aaf29 | DPC_STATUS reports command buffer ready and keeps the clock and pipeline active until FullSync (#1157). Simulation protocol 20. | Rows that poll DPC_STATUS. The corpus was not run. Every script stamped with protocol 19 |
+| e30c67fbc | When `Status.RE` is set in User mode, fn64 reverses byte, halfword, word, partial load/store, and instruction-fetch addresses while keeping raw `BadVAddr` on faults. It used to ignore `Status.RE` (#1159, HARDWARE-AMBIGUITY 56). | Rows that run in User mode with `Status.RE=1`. None known; the corpus was not run |
+| ce6497610 | On the block clock, `MTC0`/`DMTC0 Count` installs the written value at the write's cycle offset rather than the start of the slice, so pre-write stalls are no longer added onto the new `Count` (#1159). Simulation protocol 21. | Rows that write `COP0 Count` on the block clock. None known; the corpus was not run. Every script stamped with protocol 20 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
