@@ -181,8 +181,10 @@ def valid_native_by_origin(record: dict) -> bool:
         entry = by_origin.get(origin)
         if not isinstance(entry, dict):
             return False
-        instructions = entry.get("instructions")
-        staged_words = entry.get("staged_words", 0)
+        if "instructions" not in entry or "staged_words" not in entry:
+            return False
+        instructions = entry["instructions"]
+        staged_words = entry["staged_words"]
         if (type(instructions) is not int or instructions < 0
                 or type(staged_words) is not int or staged_words < 0):
             return False
@@ -203,13 +205,13 @@ def inconclusive_origins(record: dict, build_record: dict | None = None) -> list
                 build_staged["proven_overlay"] = overlays["staged_words"]
             if type(overlays.get("staged_gap_words")) is int:
                 build_staged["resident_gap"] = overlays["staged_gap_words"]
-        capture = build_record.get("capture")
-        if isinstance(capture, dict) and type(capture.get("staged_words")) is int:
-            build_staged["boot_capture"] = capture["staged_words"]
+        capture_report = build_record.get("capture_report")
+        if isinstance(capture_report, dict) and type(capture_report.get("staged_words")) is int:
+            build_staged["boot_capture"] = capture_report["staged_words"]
     unused = []
     for origin in CODE_ORIGINS:
         entry = by_origin[origin]
-        staged = max(entry.get("staged_words", 0), build_staged.get(origin, 0))
+        staged = max(entry["staged_words"], build_staged.get(origin, 0))
         if staged > 0 and entry["instructions"] == 0:
             unused.append(origin)
     return unused

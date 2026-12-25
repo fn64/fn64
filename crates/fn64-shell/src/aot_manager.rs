@@ -124,17 +124,23 @@ fn legacy_timing() -> String {
 
 /// Whether and how the builder compiles startup-capture images.
 /// Defaults to `None` so existing receipts remain compatible with no-capture builds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CapturePolicy {
     #[default]
     None,
     Receipt {
         word_limit: usize,
+        image_limit: usize,
+        receipt_sha256: String,
     },
     LadderV1 {
         word_limit: usize,
+        image_limit: usize,
     },
+    /// Any non-empty stamp that does not match a known capture format. Never
+    /// collides with `None` or any valid policy (including `word_limit: 0`).
+    Unrecognized(String),
 }
 
 impl CapturePolicy {
@@ -142,22 +148,46 @@ impl CapturePolicy {
         matches!(self, Self::None)
     }
 
+    fn is_sha256_hex(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     fn parse_builder_stamp(raw: &str) -> Self {
         if raw.is_empty() || raw == "none" {
             return Self::None;
         }
-        if let Some(words) = raw.strip_prefix("receipt:") {
-            if let Ok(word_limit) = words.parse::<usize>() {
-                return Self::Receipt { word_limit };
+        if let Some(rest) = raw.strip_prefix("receipt:") {
+            let mut parts = rest.split(':');
+            if let (Some(words), Some(images), Some(digest), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(word_limit), Ok(image_limit)) =
+                    (words.parse::<usize>(), images.parse::<usize>())
+                {
+                    if Self::is_sha256_hex(digest) {
+                        return Self::Receipt {
+                            word_limit,
+                            image_limit,
+                            receipt_sha256: digest.to_owned(),
+                        };
+                    }
+                }
             }
         }
-        if let Some(words) = raw.strip_prefix("ladder-v1:") {
-            if let Ok(word_limit) = words.parse::<usize>() {
-                return Self::LadderV1 { word_limit };
+        if let Some(rest) = raw.strip_prefix("ladder-v1:") {
+            let mut parts = rest.split(':');
+            if let (Some(words), Some(images), None) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(word_limit), Ok(image_limit)) =
+                    (words.parse::<usize>(), images.parse::<usize>())
+                {
+                    return Self::LadderV1 {
+                        word_limit,
+                        image_limit,
+                    };
+                }
             }
         }
-        // An unrecognized non-empty capture stamp must never match `None`.
-        Self::Receipt { word_limit: 0 }
+        Self::Unrecognized(raw.to_owned())
     }
 }
 
@@ -291,7 +321,7 @@ impl Cache {
             engine_revision: self.revision.clone(),
             profile: PROFILE.to_owned(),
             overlays: self.overlays.to_owned(),
-            capture_policy: self.capture_policy,
+            capture_policy: self.capture_policy.clone(),
             observed_plan_digest: self.observed_plan_digest.clone(),
         }
     }
@@ -2843,15 +2873,52 @@ pub(crate) mod tests {
         assert_eq!(plain.standing(&sha), Standing::Current);
         assert!(plain.lookup(&sha).is_some());
 
-        // Changing capture_policy or observed_plan_digest produces a clean cache miss.
-        let with_capture = Cache {
-            capture_policy: CapturePolicy::LadderV1 {
+        // Changing capture_policy (word limit, image limit, or receipt digest)
+        // or observed_plan_digest produces a clean cache miss.
+        let digest_a = "1".repeat(64);
+        let digest_b = "2".repeat(64);
+        for policy in [
+            CapturePolicy::LadderV1 {
                 word_limit: 32 * 1024,
+                image_limit: 64,
             },
-            ..plain.clone()
-        };
-        assert_eq!(with_capture.standing(&sha), Standing::Stale);
-        assert!(with_capture.lookup(&sha).is_none());
+            CapturePolicy::Receipt {
+                word_limit: 32 * 1024,
+                image_limit: 64,
+                receipt_sha256: digest_a.clone(),
+            },
+            CapturePolicy::Unrecognized("future-format:1".to_owned()),
+        ] {
+            let candidate = Cache {
+                capture_policy: policy,
+                ..plain.clone()
+            };
+            assert_eq!(candidate.standing(&sha), Standing::Stale);
+            assert!(candidate.lookup(&sha).is_none());
+        }
+
+        // Builder stamps distinguish word_limit, image_limit, receipt_sha256,
+        // and never conflate an unrecognized stamp with a 0-word Receipt policy.
+        let p_base = CapturePolicy::parse_builder_stamp(&format!("receipt:32768:64:{digest_a}"));
+        let p_words = CapturePolicy::parse_builder_stamp(&format!("receipt:8192:64:{digest_a}"));
+        let p_images = CapturePolicy::parse_builder_stamp(&format!("receipt:32768:1:{digest_a}"));
+        let p_receipt = CapturePolicy::parse_builder_stamp(&format!("receipt:32768:64:{digest_b}"));
+        let p_zero = CapturePolicy::parse_builder_stamp(&format!("receipt:0:64:{digest_a}"));
+        let p_unknown = CapturePolicy::parse_builder_stamp("receipt:32768");
+        assert_eq!(
+            p_base,
+            CapturePolicy::Receipt {
+                word_limit: 32768,
+                image_limit: 64,
+                receipt_sha256: digest_a,
+            }
+        );
+        assert_ne!(p_base, p_words);
+        assert_ne!(p_base, p_images);
+        assert_ne!(p_base, p_receipt);
+        assert_eq!(p_unknown, CapturePolicy::Unrecognized("receipt:32768".to_owned()));
+        assert_ne!(p_unknown, p_zero);
+        assert_ne!(p_unknown, CapturePolicy::None);
 
         let with_observed = Cache {
             observed_plan_digest: ObservedPlanDigest(Some("a".repeat(64))),

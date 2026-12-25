@@ -292,10 +292,23 @@ them says how much a game runs. For that, the probe writes machine-readable
 `staged_words`, whose instructions sum to `generated_instructions`) and
 `native_images` (one row per staged image in plan order) into its K10 JSON
 record, and still prints `[aot-overlays] gap_instructions=N overlay_instructions=N images=[…]`.
-`scripts/compare-aot-fields.py` fails a row missing any origin count and marks a
-matching run `inconclusive` (exit 3) when a compiled origin staged words but
-retired zero instructions. If the install can't use the images, it says so on
-stderr with the reason, and they run in the dynamic runtime.
+`scripts/compare-aot-fields.py` fails a row missing any origin count (including
+`staged_words`) and marks a matching run `inconclusive` (exit 3) when a compiled
+origin staged words but retired zero instructions. Pass `--build-record <path>`
+to cross-check staged words from the build receipt's `overlays` and
+`capture_report` objects against the run record. If the install can't use the
+images, it says so on stderr with the reason, and they run in the dynamic runtime.
+
+With `--overlays native`, lab builds also accept `--boot-capture <receipt>`
+(optionally capped by `--capture-words <N>` and `--capture-images <N>`,
+defaulting to 32,768 words and 64 images, executed-root pages first). The
+receipt is validated after cold discovery finishes and never enters discovery or
+mutates proven overlays, gaps, or proven compile-unit boundaries. Direct-mapped
+KSEG0 code pages become guarded `BootCapture` images (TLB-mapped KUSEG/KSEG2
+spans are excluded as `not_direct_mapped`); `--boot-capture` requires
+`--overlays native` and is ineligible for `--driver-cache`. Unset
+`FN64_BOOT_CAPTURE_RECEIPT` regardless: the environment variable remains refused
+so a capture receipt can never leak into cold discovery.
 
 A native build turns off execution-destination history, because the adopted
 program replaces the one `--sample-wait-pc` configured.
@@ -338,9 +351,15 @@ private diagnostics. Count the `refusal.reason` field only when `status` is
 compiler, which says nothing about the ROM) all exit 1. A successful build
 exits 0 with `status` set to `built` and `rom_sha256` set to the digest of the
 normalized ROM it compiled. A missing or malformed record is a tooling failure.
-`fn64_sha`, `dirty`, `profile` and `overlay_policy` (the value of `--overlays`)
-say how it was built. The shell stores a game only if all four are what it asked
-for. The `overlays` object only counts. A test in fn64-discover writes
+`timing_revision`, `fn64_sha`, `dirty`, `profile`, `overlay_policy` (the value
+of `--overlays`), and `capture` (`"none"` or
+`"receipt:<words>:<images>:<receipt_sha256>"`) say how it was built. The shell
+stores a game only if its build identity matches all of them (plus any bound
+`observed_plan_digest`). The `cold` object preserves cold-discovery counts
+(`composed_banks`, `unsupported`), `overlays` counts proven overlays and
+resident gaps, and `capture_report` (present when `--boot-capture` is passed)
+records the receipt digest, limits, staged/native/Tier-A word counts,
+`failed_root_walks`, exclusions, and lost words. A test in fn64-discover writes
 [one report of each kind](samples/aot-build-report.jsonl) through the code above,
 and a test in fn64-shell reads the same file as its builder's output.
 The same test compares the driver it renders for the shell with
@@ -350,7 +369,7 @@ write the new text to the sample.
 
 | Refusal reason | Meaning |
 | --- | --- |
-| `boot_capture_not_supported` | A capture receipt was supplied to the cold-only field builder. |
+| `boot_capture_not_supported` | `FN64_BOOT_CAPTURE_RECEIPT` was set in the environment (cold discovery refuses env receipts; use `--boot-capture` with `--overlays native` for guarded post-plan captures). |
 | `rom_too_large` | The input exceeds the size limit. |
 | `discovery_rejected`, `preparation_rejected` | Discovery or gate preparation rejected the input. |
 | `unsupported_destinations` | The scoreboard has a nonzero unsupported `count`. |

@@ -319,10 +319,23 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(summary["verdict"], "inconclusive")
         self.assertEqual(summary["inconclusive_origins"], ["boot_capture"])
 
-        # Same when staged words come from an external build record.
-        build_record = {"capture": {"staged_words": 128}}
+        # Real builder-emitted JSON shape: `capture` is an identity string and
+        # captured staged words live under `capture_report.staged_words`.
+        builder_sample = {
+            "schema": "fn64.aot-probe.build.v1",
+            "status": "built",
+            "capture": "receipt:32768:64:" + "a" * 64,
+            "cold": {"composed_banks": 1, "unsupported": 1},
+            "overlays": {"staged_words": 0, "staged_gap_words": 0},
+            "capture_report": {
+                "images": 1,
+                "staged_words": 4096,
+                "native_words": 4096,
+                "roots_first_words": 4096,
+            },
+        }
         self.assertEqual(
-            fields.inconclusive_origins(self.record, build_record),
+            fields.inconclusive_origins(self.record, builder_sample),
             ["boot_capture"],
         )
 
@@ -335,6 +348,15 @@ class ComparisonTests(unittest.TestCase):
         del missing_origin["boot_capture"]
         self.assertFalse(
             fields.complete(self.record | {"native_by_origin": missing_origin}, self.rows, "aot", 2)
+        )
+
+        # Missing `staged_words` inside an origin must fail, never default to 0.
+        missing_staged = {
+            **self.native_by_origin,
+            "boot_capture": {"instructions": 0},
+        }
+        self.assertFalse(
+            fields.complete(self.record | {"native_by_origin": missing_staged}, self.rows, "aot", 2)
         )
 
         mismatched_sum = {

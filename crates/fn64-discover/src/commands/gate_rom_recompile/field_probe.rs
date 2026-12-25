@@ -74,18 +74,65 @@ fn capture_rules(args: &Args) -> CandidateRules {
     }
 }
 
-fn capture_identity(args: &Args) -> String {
-    if args.boot_capture.is_some() {
-        format!("receipt:{}", capture_rules(args).words)
+/// Deterministic SHA-256 over the validated boot-capture receipt's metadata,
+/// bank layout, bank content digests, and executed roots.
+fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
+    let mut hasher = Sha256::new();
+    update_len_prefixed(&mut hasher, b"fn64.boot-capture-identity.v1");
+    update_len_prefixed(&mut hasher, receipt.schema.as_bytes());
+    update_len_prefixed(&mut hasher, receipt.normalized_rom_sha256.as_bytes());
+    hasher.update(receipt.instruction_budget.to_be_bytes());
+    hasher.update(receipt.retired_instructions.to_be_bytes());
+    let policy_tag: u8 = if receipt.rsp_launch_policy.is_stop_at_first_launch() {
+        0
     } else {
-        "none".to_owned()
+        1
+    };
+    hasher.update([policy_tag]);
+    hasher.update(receipt.rsp_modeled_tasks.to_be_bytes());
+    hasher.update((receipt.banks.len() as u64).to_be_bytes());
+    for bank in &receipt.banks {
+        update_len_prefixed(&mut hasher, bank.bank.as_bytes());
+        hasher.update(bank.va_start.to_be_bytes());
+        hasher.update(bank.va_end.to_be_bytes());
+        hasher.update(bank.physical_start.to_be_bytes());
+        update_len_prefixed(&mut hasher, bank.bytes_sha256.as_bytes());
+        let mut sorted_roots = bank.seed_roots.clone();
+        sorted_roots.sort_unstable();
+        sorted_roots.dedup();
+        hasher.update((sorted_roots.len() as u64).to_be_bytes());
+        for root in sorted_roots {
+            hasher.update(root.to_be_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn capture_identity(args: &Args, receipt: Option<&BootCaptureReceiptV1>) -> String {
+    match receipt {
+        Some(receipt) => {
+            let rules = capture_rules(args);
+            format!(
+                "receipt:{}:{}:{}",
+                rules.words,
+                rules.images,
+                receipt_digest_hex(receipt)
+            )
+        }
+        None => "none".to_owned(),
     }
 }
 
 /// Add what the build is a build by, under names nothing else in `record` may
 /// use. fn64-shell stores a game only if all of them are what it asked for.
-fn with_identity(mut record: Value, args: &Args, revision: &str, dirty: &str) -> Value {
-    let capture = capture_identity(args);
+fn with_identity(
+    mut record: Value,
+    args: &Args,
+    receipt: Option<&BootCaptureReceiptV1>,
+    revision: &str,
+    dirty: &str,
+) -> Value {
+    let capture = capture_identity(args, receipt);
     for (name, value) in [
         ("timing_revision", fn64_runtime::TimingRevision::PLAY.name()),
         ("fn64_sha", revision),
@@ -469,6 +516,7 @@ impl Built<'_> {
         if let Some(receipt) = self.capture_receipt {
             let cap_words = self.plan.unproven_image_words();
             let rules = capture_rules(args);
+            let receipt_sha256 = receipt_digest_hex(receipt);
             let banks: Vec<Value> = receipt
                 .banks
                 .iter()
@@ -481,6 +529,7 @@ impl Built<'_> {
                 })
                 .collect();
             record["capture_report"] = json!({
+                "receipt_sha256": receipt_sha256,
                 "instruction_budget": receipt.instruction_budget,
                 "retired_instructions": receipt.retired_instructions,
                 "rsp_launch_policy": receipt.rsp_launch_policy,
@@ -495,11 +544,12 @@ impl Built<'_> {
                 "native_words": cap_words.native,
                 "roots_first_words": self.plan.unproven.roots_first_words,
                 "closure_in_refused_pages": self.plan.unproven.closure_in_refused_pages,
+                "failed_root_walks": self.plan.unproven.failed_root_walks,
                 "left_out": self.plan.unproven.left_out,
                 "lost_words": self.plan.unproven.lost,
             });
         }
-        with_identity(record, args, revision, dirty)
+        with_identity(record, args, self.capture_receipt, revision, dirty)
     }
 }
 
@@ -691,7 +741,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     };
     let clock = fn64_runtime::TimingRevision::PLAY;
     let tables = if args.turn_check {
-        render_bank_tables(banks, &plan.proven_extents(), native)
+        render_bank_tables(banks, &plan.bank_extents(), native)
     } else {
         String::new()
     };
@@ -973,7 +1023,7 @@ mod tests {
             assert_eq!(plain.matches(&direct).count(), 1);
             assert_eq!(checked.matches(&direct).count(), 0);
             assert_eq!(checked.matches(&tapped).count(), 1);
-            let proven = format!("proven: {:#010X?}", plan.proven_extents()[index]);
+            let proven = format!("proven: {:#010X?}", plan.bank_extents()[index]);
             assert!(checked.contains(&proven), "{proven}");
         }
         assert_eq!(checked.matches("turn_check::describe(").count(), 1);
@@ -995,7 +1045,7 @@ mod tests {
             ]);
             let record = json!({"overlays": {"compiled": 3}});
             assert_eq!(
-                with_identity(record, &args, "0123abcd", "false"),
+                with_identity(record, &args, None, "0123abcd", "false"),
                 json!({
                     "overlays": {"compiled": 3},
                     "timing_revision": fn64_runtime::TimingRevision::PLAY.name(),
@@ -1398,29 +1448,89 @@ mod tests {
     #[test]
     fn the_environment_receipt_is_still_refused() {
         use clap::Parser;
-        // Validate the refusal check on FN64_BOOT_CAPTURE_RECEIPT directly without
-        // mutating process-wide env vars during parallel test execution: verify the
-        // Refusal::BootCaptureNotSupported contract and failure_record shape.
-        let (record, message) = failure_record(
-            BuildProfile::PlayNative,
-            BuildError::Refused(
-                Refusal::BootCaptureNotSupported,
-                "field probe requires cold discovery; unset FN64_BOOT_CAPTURE_RECEIPT".into(),
-            ),
-        );
-        assert_eq!(record["status"], "refused");
-        assert_eq!(record["refusal"]["reason"], "boot_capture_not_supported");
-        assert!(message.contains("FN64_BOOT_CAPTURE_RECEIPT"));
-        let args = Args::parse_from([
-            "build-aot-probe",
-            "--rom=input",
-            "--probe-artifacts=records",
-            "--out=output",
-            "--overlays=native",
-            "--boot-capture=receipt.json",
-            "--capture-words=8192",
-        ]);
-        assert_eq!(capture_identity(&args), "receipt:8192");
+        use std::{env, process::Command};
+
+        if env::var_os("GATE_ENV_RECEIPT_REFUSAL_CHILD").is_some() {
+            let args = Args::parse_from([
+                "build-aot-probe",
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--overlays=native",
+            ]);
+            match build_impl(&args) {
+                Err(BuildError::Refused(Refusal::BootCaptureNotSupported, msg)) => {
+                    assert!(msg.contains("FN64_BOOT_CAPTURE_RECEIPT"), "{msg}");
+                    return;
+                }
+                other => panic!("expected BootCaptureNotSupported refusal, got {:?}", other.is_ok()),
+            }
+        }
+
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "the_environment_receipt_is_still_refused",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("GATE_ENV_RECEIPT_REFUSAL_CHILD", "1")
+            .env("FN64_BOOT_CAPTURE_RECEIPT", "/nonexistent/receipt.json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn capture_identity_distinguishes_word_limit_image_limit_and_receipt_contents() {
+        use clap::Parser;
+        use fn64_discover::boot_capture::{
+            BootCaptureBankV1, RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+        };
+        let make_receipt = |bytes_sha: &str, roots: Vec<u32>| BootCaptureReceiptV1 {
+            schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
+            normalized_rom_sha256: "a".repeat(64),
+            instruction_budget: 20_000_000,
+            retired_instructions: 1234,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            rsp_modeled_tasks: 0,
+            deterministic_runs: 2,
+            banks: vec![BootCaptureBankV1 {
+                bank: "boot_capture_80100000".to_owned(),
+                va_start: 0x8010_0000,
+                va_end: 0x8010_0008,
+                physical_start: 0x0010_0000,
+                bytes_sha256: bytes_sha.to_owned(),
+                bytes: vec![0; 8],
+                seed_roots: roots,
+            }],
+        };
+        let args_with = |extra: &[&str]| {
+            let base = [
+                "build-aot-probe",
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--overlays=native",
+                "--boot-capture=receipt.json",
+            ];
+            Args::parse_from(base.into_iter().chain(extra.iter().copied()))
+        };
+        let r_a = make_receipt(&"1".repeat(64), vec![0x8010_0000]);
+        let r_b = make_receipt(&"2".repeat(64), vec![0x8010_0000]);
+        let r_c = make_receipt(&"1".repeat(64), vec![0x8010_0004]);
+
+        let id_default = capture_identity(&args_with(&[]), Some(&r_a));
+        let id_words = capture_identity(&args_with(&["--capture-words=8192"]), Some(&r_a));
+        let id_images = capture_identity(&args_with(&["--capture-images=1"]), Some(&r_a));
+        let id_other_bytes = capture_identity(&args_with(&[]), Some(&r_b));
+        let id_other_roots = capture_identity(&args_with(&[]), Some(&r_c));
+
+        assert_ne!(id_default, id_words, "changing --capture-words must change identity");
+        assert_ne!(id_default, id_images, "changing --capture-images must change identity");
+        assert_ne!(id_default, id_other_bytes, "changing receipt bytes must change identity");
+        assert_ne!(id_default, id_other_roots, "changing receipt roots must change identity");
+        assert!(id_default.starts_with("receipt:32768:64:"));
+        assert!(id_images.starts_with("receipt:32768:1:"));
     }
 
     #[test]
@@ -1451,16 +1561,24 @@ mod tests {
             "--overlays=native",
             "--boot-capture=receipt.json",
             "--capture-words=16384",
+            "--capture-images=8",
         ]);
         let mut b = built(&plan, [3; 32]);
         b.cold_unsupported = 7;
         b.cold_composed_banks = 2;
         b.capture_receipt = Some(&receipt);
         let record = b.record(&args, "0123abcd", "false");
-        assert_eq!(record["capture"], "receipt:16384");
+        let expected_digest = receipt_digest_hex(&receipt);
+        assert_eq!(
+            record["capture"],
+            format!("receipt:16384:8:{expected_digest}")
+        );
         assert_eq!(record["cold"], json!({"unsupported": 7, "composed_banks": 2}));
+        assert_eq!(record["capture_report"]["receipt_sha256"], expected_digest);
         assert_eq!(record["capture_report"]["retired_instructions"], 1234);
         assert_eq!(record["capture_report"]["word_limit"], 16384);
+        assert_eq!(record["capture_report"]["image_limit"], 8);
+        assert_eq!(record["capture_report"]["failed_root_walks"], 0);
     }
 
     #[test]

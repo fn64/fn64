@@ -125,9 +125,9 @@ impl OverlayPlan {
             .collect()
     }
 
-    /// The extent of each bank in which compiled code takes a target as proven, in
-    /// driver order. A gap beyond the proven resident code lies outside.
-    pub(super) fn proven_extents(&self) -> Vec<Range<u32>> {
+    /// The extent of each bank (resident, proven overlays, and unproven images)
+    /// in driver order. A gap beyond the proven resident code lies outside.
+    pub(super) fn bank_extents(&self) -> Vec<Range<u32>> {
         std::iter::once(&self.resident)
             .chain(self.all_images().map(|image| &image.bank))
             .map(extent)
@@ -593,7 +593,9 @@ fn image_extent(
 }
 
 fn exclusion(rom: &NormalizedRom, extent: &Range<u32>) -> Option<OverlayExclusion> {
-    let byte_len = extent.end.checked_sub(extent.start)?;
+    let Some(byte_len) = extent.end.checked_sub(extent.start) else {
+        return Some(OverlayExclusion::NotDirectMapped);
+    };
     let Ok(span) = DirectMappedSpan::new(GuestPc::new(extent.start), byte_len) else {
         return Some(OverlayExclusion::NotDirectMapped);
     };
@@ -1348,7 +1350,7 @@ pub(super) mod tests {
     #[test]
     fn a_gap_beyond_the_proven_code_lies_outside_the_proven_extent() {
         let plan = calling(&[0x2fd], &[(0x2fd, &[ADDIU, JR_RA, 0])]).plan();
-        let proven = plan.proven_extents();
+        let proven = plan.bank_extents();
         assert_eq!(proven, [extent(&plan.resident)]);
         let gap = block_extent(&plan.gaps.last().unwrap().block);
         assert!(!overlaps(&proven[0], &gap));

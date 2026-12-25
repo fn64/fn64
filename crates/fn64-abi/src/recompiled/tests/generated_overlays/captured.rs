@@ -394,7 +394,8 @@ fn compiled_but_never_adopted_boot_capture_reports_zero_origin_instructions() {
 }
 
 /// 9. Adopting a `BootCapture` image changes no guest time (instructions, stall
-///    cycles, CP0 Count/Random all identical to dynamic).
+///    cycles, CP0 Count/Random all identical to dynamic) while actually running
+///    the `BootCapture` image natively.
 #[test]
 fn adopting_a_boot_capture_image_changes_no_guest_time() {
     let _reset = PublicSiRuntimeStateTestReset;
@@ -421,5 +422,16 @@ fn adopting_a_boot_capture_image_changes_no_guest_time() {
             ctx.cop0_random(),
         )
     };
-    assert_eq!(run(true), run(false));
+    let dynamic = run(false);
+    let (native, receipt) = measure_cpu_run(|| run(true));
+    assert_eq!(native, dynamic);
+    assert_eq!(
+        NATIVE_TURNS.get()[0],
+        1,
+        "native arm must execute the BootCapture image, not fall back to dynamic"
+    );
+    assert!(
+        receipt.counts().native.origin(CodeOrigin::BootCapture).instructions > 0,
+        "BootCapture origin must retire nonzero native instructions"
+    );
 }

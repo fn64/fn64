@@ -105,6 +105,10 @@ pub(in super::super) struct Unproven {
     /// Words reached from executed roots that landed in pages refused by the
     /// code-page classifier.
     pub(in super::super) closure_in_refused_pages: usize,
+    /// Executed roots whose function walk stopped early (undecodable word,
+    /// end of bank, or walk bound); the root itself and its valid prefix still
+    /// rank as Tier-A executed code.
+    pub(in super::super) failed_root_walks: usize,
     /// Words accepted in Tier A (runs containing at least one executed-closure word).
     pub(in super::super) roots_first_words: usize,
 }
@@ -238,7 +242,9 @@ impl OverlayPlan {
 
         for candidate in candidates {
             let start_va = candidate.span.va_start().get();
-            let closure = executed_closure_words(start_va, &candidate.words, &candidate.roots);
+            let (closure, failed_walks) =
+                executed_closure_words(start_va, &candidate.words, &candidate.roots);
+            self.unproven.failed_root_walks += failed_walks;
             let runs = code_runs_of(start_va, &candidate.words);
             if runs.is_empty() {
                 self.unproven.closure_in_refused_pages +=
@@ -291,7 +297,6 @@ impl OverlayPlan {
                 }
             }
 
-            let mut built_any = false;
             for run in clean_runs {
                 let from = (run.start - start_va) as usize / 4;
                 let to = (run.end - start_va) as usize / 4;
@@ -313,7 +318,6 @@ impl OverlayPlan {
                     ));
                     continue;
                 }
-                built_any = true;
                 for image in images {
                     let img_extent = extent(&image.bank);
                     let img_from = (img_extent.start - start_va) as usize / 4;
@@ -329,14 +333,6 @@ impl OverlayPlan {
                         tier_b.push(staged);
                     }
                 }
-            }
-            if !built_any && candidate.words.is_empty() {
-                self.unproven.left_out.push(LeftOut::new(
-                    candidate.origin,
-                    &candidate.bank,
-                    candidate.span.va_range(),
-                    CandidateExclusion::NothingLeft,
-                ));
             }
         }
 
@@ -412,29 +408,39 @@ impl OverlayPlan {
 /// Deterministic function closure starting from `roots` (sorted internally, so
 /// independent of input order), following direct calls, jumps, and branches
 /// within `start_va..start_va + 4 * words.len()`.
-fn executed_closure_words(start_va: u32, words: &[u32], roots: &[u32]) -> Vec<bool> {
+///
+/// Every in-range root is ALWAYS marked reached together with whatever valid
+/// prefix was walked before any walk failure (e.g. a jump stub followed by
+/// data or end of bank), so executed roots can never be demoted behind cold
+/// pages under `WordLimit`. Returns `(reached, failed_root_walks)`.
+fn executed_closure_words(start_va: u32, words: &[u32], roots: &[u32]) -> (Vec<bool>, usize) {
     let mut reached = vec![false; words.len()];
     if words.is_empty() || roots.is_empty() {
-        return reached;
+        return (reached, 0);
     }
     let instrs: Vec<Instruction> = words.iter().copied().map(decode).collect();
     let mut pending = BTreeSet::new();
+    let mut direct_roots = BTreeSet::new();
     for &root in roots {
         if let Some(off) = root.checked_sub(start_va) {
             if off.is_multiple_of(4) {
                 let idx = (off / 4) as usize;
                 if idx < words.len() {
+                    reached[idx] = true;
                     pending.insert(idx);
+                    direct_roots.insert(idx);
                 }
             }
         }
     }
     let mut seen = pending.clone();
+    let mut failed_root_walks = 0usize;
     while let Some(entry) = pending.pop_first() {
-        let Some(range) = walk_function(&instrs, entry) else {
-            continue;
-        };
-        for at in range.clone() {
+        let (range, completed) = walk_function(&instrs, entry);
+        if !completed && direct_roots.contains(&entry) {
+            failed_root_walks += 1;
+        }
+        for at in range {
             reached[at] = true;
             let instr = &instrs[at];
             if matches!(instr, Instruction::J { .. }) || is_direct_call(instr) {
@@ -451,7 +457,7 @@ fn executed_closure_words(start_va: u32, words: &[u32], roots: &[u32]) -> Vec<bo
             }
         }
     }
-    reached
+    (reached, failed_root_walks)
 }
 
 fn is_direct_call(instr: &Instruction) -> bool {
@@ -462,24 +468,31 @@ fn is_direct_call(instr: &Instruction) -> bool {
     )
 }
 
-fn walk_function(instrs: &[Instruction], entry: usize) -> Option<Range<usize>> {
+/// Walk one function from `entry`. Returns `(walked_range, completed)`.
+/// When a walk stops early (undecodable word, end of bank, or bound reached),
+/// `completed` is `false` and `walked_range` preserves the valid prefix walked.
+fn walk_function(instrs: &[Instruction], entry: usize) -> (Range<usize>, bool) {
     let mut max_target = entry;
     let mut at = entry;
     while at - entry < MAX_CLOSURE_FUNCTION_WORDS {
-        let instr = instrs.get(at)?;
+        let Some(instr) = instrs.get(at) else {
+            return (entry..at, false);
+        };
         if instr.is_unassigned_encoding() {
-            return None;
+            return (entry..at, false);
         }
         if !instr.has_delay_slot() {
             at += 1;
             if matches!(instr, Instruction::Eret) && max_target < at {
-                return Some(entry..at);
+                return (entry..at, true);
             }
             continue;
         }
-        let slot = instrs.get(at + 1)?;
+        let Some(slot) = instrs.get(at + 1) else {
+            return (entry..at, false);
+        };
         if slot.is_unassigned_encoding() {
-            return None;
+            return (entry..at, false);
         }
         let next = at + 2;
         let ends = match instr {
@@ -492,7 +505,10 @@ fn walk_function(instrs: &[Instruction], entry: usize) -> Option<Range<usize>> {
                 false
             }
             branch => {
-                let target = branch_target(branch, at as u32 * 4)? as usize / 4;
+                let Some(target) = branch_target(branch, at as u32 * 4).map(|t| t as usize / 4)
+                else {
+                    return (entry..at, false);
+                };
                 if target < instrs.len() {
                     max_target = max_target.max(target);
                 }
@@ -501,10 +517,10 @@ fn walk_function(instrs: &[Instruction], entry: usize) -> Option<Range<usize>> {
         };
         at = next;
         if ends && max_target < at {
-            return Some(entry..at);
+            return (entry..at, true);
         }
     }
-    None
+    (entry..at, false)
 }
 
 #[cfg(test)]
@@ -833,6 +849,166 @@ mod tests {
         assert_eq!(plan.unproven.left_out.len(), 1);
         assert_eq!(plan.unproven.left_out[0].reason, CandidateExclusion::WordLimit);
         assert_eq!(plan.unproven.left_out[0].va_start, 0x8010_0000);
+    }
+
+    /// Regression for B3: an executed root whose function walk fails (e.g. an
+    /// indirect jump stub `jr $t9; nop` at the end of the bank with no `jr $ra`)
+    /// must still rank in Tier A so a lower-addressed cold page cannot evict it.
+    #[test]
+    fn executed_root_with_failed_walk_still_ranks_ahead_of_cold_pages() {
+        const JR_T9: u32 = 0x0320_0008; // jr $t9
+        let rom = make_rom();
+        let boot = make_boot();
+        let mut plan = OverlayPlan::resident_only(&make_resident());
+        let cold_page = code_page(ADDIU_V0_1);
+        let mut hot_page = code_page(ADDIU_V0_2);
+        // Put `jr $t9; nop` at the very end of the bank (no return follows).
+        let stub_va = 0x8020_0000 + 4 * (PAGE_WORDS - 2) as u32;
+        hot_page[PAGE_WORDS - 2] = JR_T9;
+        hot_page[PAGE_WORDS - 1] = 0;
+
+        let receipt = make_receipt(
+            &rom,
+            vec![
+                capture_bank("cold", 0x8010_0000, 0x0010_0000, &cold_page, vec![]),
+                capture_bank("hot", 0x8020_0000, 0x0020_0000, &hot_page, vec![stub_va]),
+            ],
+        );
+        let (cands, left) = capture_candidates(&receipt, &boot);
+        let cap = CandidateRules {
+            words: PAGE_WORDS,
+            images: 64,
+        };
+        plan.add_candidates(&rom, &cands, left, cap).unwrap();
+
+        assert_eq!(plan.unproven.images.len(), 1);
+        assert_eq!(
+            extent(&plan.unproven.images[0].bank).start,
+            0x8020_0000,
+            "hot page with failed-walk executed root must beat cold page under WordLimit"
+        );
+        assert_eq!(plan.unproven.roots_first_words, PAGE_WORDS);
+        assert_eq!(plan.unproven.failed_root_walks, 1);
+        assert_eq!(plan.unproven.left_out.len(), 1);
+        assert_eq!(plan.unproven.left_out[0].reason, CandidateExclusion::WordLimit);
+        assert_eq!(plan.unproven.left_out[0].va_start, 0x8010_0000);
+    }
+
+    /// Regression for N4: adding candidates to a plan with a proven overlay,
+    /// a resident gap, and a capture overlapping resident code must leave every
+    /// proven field and every proven compile unit byte-identical.
+    #[test]
+    fn a_capture_with_proven_overlays_gaps_and_overlapping_capture_leaves_proven_plan_untouched() {
+        let mut rom_bytes = vec![0u8; 0x8000];
+        rom_bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom_bytes[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        // Boot bank has two proven blocks separated by a code-like resident gap.
+        let gap_code = code_page(ADDIU_V0_1);
+        let overlay_code = code_page(ADDIU_V0_2);
+        let write_words = |buf: &mut [u8], off: usize, ws: &[u32]| {
+            for (i, w) in ws.iter().enumerate() {
+                buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        };
+        write_words(&mut rom_bytes, 0x1000, &[ADDIU_V0_1, JR_RA, 0]);
+        write_words(&mut rom_bytes, 0x1000 + 0x1000, &gap_code);
+        write_words(&mut rom_bytes, 0x1000 + 0x2000, &[ADDIU_V0_2, JR_RA, 0]);
+        write_words(&mut rom_bytes, 0x5000, &overlay_code);
+        let rom = fn64_discover::normalize(&rom_bytes).unwrap();
+
+        let boot = PhysicalBank {
+            bank: "boot".to_owned(),
+            rom_start: 0x1000,
+            rom_end: 0x4000,
+            va_start: ENTRY,
+            va_end: ENTRY + 0x3000,
+        };
+        let overlay_phys = PhysicalBank {
+            bank: "ov0".to_owned(),
+            rom_start: 0x5000,
+            rom_end: 0x6000,
+            va_start: 0x8010_0000,
+            va_end: 0x8010_1000,
+        };
+        let resident = MaterializedPackedBank {
+            bank: "boot".to_owned(),
+            bank_id: 1,
+            blocks: vec![
+                MaterializedPackedBlock {
+                    start_va: ENTRY,
+                    words: vec![ADDIU_V0_1, JR_RA, 0],
+                },
+                MaterializedPackedBlock {
+                    start_va: ENTRY + 0x2000,
+                    words: vec![ADDIU_V0_2, JR_RA, 0],
+                },
+            ],
+        };
+        let overlay_mat = MaterializedPackedBank {
+            bank: "ov0".to_owned(),
+            bank_id: 2,
+            blocks: vec![MaterializedPackedBlock {
+                start_va: 0x8010_0000,
+                words: overlay_code.clone(),
+            }],
+        };
+        let physical = vec![boot, overlay_phys];
+        let materialized = vec![resident.clone(), overlay_mat];
+        let input = OverlayPlanInput {
+            rom: &rom,
+            physical: &physical,
+            resident: &resident,
+            materialized: &materialized,
+            text: &TextExtents::new(),
+        };
+
+        let baseline = overlay_banks::plan(&input).unwrap();
+        assert!(!baseline.images.is_empty(), "fixture needs a proven overlay");
+        assert!(!baseline.gaps.is_empty(), "fixture needs a resident gap");
+        let base_shards = baseline.emit().unwrap();
+        let base_units = plan_compile_units_split(&base_shards, baseline.first_unproven_bank_index());
+        let base_sources: Vec<String> = base_units
+            .iter()
+            .map(|u| render_shard_source(u, &base_shards))
+            .collect();
+
+        let mut with_capture = overlay_banks::plan(&input).unwrap();
+        let cap_code = code_page(0x2402_0003);
+        let receipt = make_receipt(
+            &rom,
+            vec![
+                // Overlaps boot image -> must be rejected as OverBootImage.
+                capture_bank("overlap_boot", ENTRY, ENTRY - 0x8000_0000, &cap_code, vec![]),
+                // Disjoint capture -> admitted after proven overlays.
+                capture_bank("cap1", 0x8020_0000, 0x0020_0000, &cap_code, vec![0x8020_0000]),
+            ],
+        );
+        let (cands, left) = capture_candidates(&receipt, &physical[0]);
+        with_capture
+            .add_candidates(&rom, &cands, left, CandidateRules::CAPTURE)
+            .unwrap();
+
+        assert_eq!(with_capture.banks()[0], baseline.banks()[0]);
+        assert_eq!(with_capture.gaps, baseline.gaps);
+        assert_eq!(with_capture.called, baseline.called);
+        assert_eq!(with_capture.images, baseline.images);
+        assert_eq!(with_capture.excluded, baseline.excluded);
+        assert_eq!(with_capture.lost, baseline.lost);
+        assert_eq!(with_capture.unproven.images.len(), 1);
+        assert!(with_capture
+            .unproven
+            .left_out
+            .iter()
+            .any(|item| item.reason == CandidateExclusion::OverBootImage));
+
+        let cap_shards = with_capture.emit().unwrap();
+        let cap_units =
+            plan_compile_units_split(&cap_shards, with_capture.first_unproven_bank_index());
+        let cap_proven_sources: Vec<String> = cap_units[..base_units.len()]
+            .iter()
+            .map(|u| render_shard_source(u, &cap_shards))
+            .collect();
+        assert_eq!(cap_proven_sources, base_sources);
     }
 
     #[test]
