@@ -1164,6 +1164,11 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | faf5a2d81 | A branch links before the fetch of its slot raises a TLB exception, and a likely branch that is not taken raises none. The block clock used to raise it without running the branch (#1150). | Rows that map code through the TLB. None known; the corpus was not run |
 | eac100559 | The CPU and the RSP read the four SP DMA registers as the running or last transfer left them. The CPU used to read its last write, and the RSP its last lengths. The low three bits of an SP DMA skip from the CPU no longer count (#1150). Simulation protocol 14. Save states are format 12. | Rows that read these registers. None known; the corpus was not run. Every script stamped with protocol 13, and every older save state |
 | 223a01333 | A COP1 encoding that has no operation raises Unimplemented Operation, or Coprocessor Unusable without COP1. It used to raise Reserved Instruction, or to run as a branch (BC1 with `ft` above 3) or a move (MOVF, MOVT, MOVZ and MOVN) (#1150). Simulation protocol 15. | None known; the corpus was not run. Every script stamped with protocol 14 |
+| 482127e10 | ADD, SUB, MUL, DIV, SQRT, ABS and NEG raise Invalid for a signaling NaN and Unimplemented Operation for a quiet one, which were swapped. ABS and NEG of a denormal raise Unimplemented Operation (#1151). | None known; the corpus was not run |
+| 9f49f70ae | A COP1 conversion of a signaling NaN to an integer raises Unimplemented Operation. It used to give the largest integer with Invalid (#1151). | None known; the corpus was not run |
+| f78525bf2 | A COP1 conversion to L of a magnitude of 2^53 or more raises Unimplemented Operation. The limit used to be 2^63 (#1151). | None known; the corpus was not run |
+| 080dd1df8 | A single or W result of COP1 clears the high word of `fd`, and MOV.S copies it. Both used to keep it (#1151). | None known; the corpus was not run |
+| 9f3c4556a | An overflow that a directed rounding mode cuts to the largest finite number raises Overflow with Inexact. It used to raise Inexact alone (#1151). Simulation protocol 16. | None known; the corpus was not run. Every script stamped with protocol 15 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
