@@ -353,9 +353,14 @@ exits 0 with `status` set to `built` and `rom_sha256` set to the digest of the
 normalized ROM it compiled. A missing or malformed record is a tooling failure.
 `timing_revision`, `fn64_sha`, `dirty`, `profile`, `overlay_policy` (the value
 of `--overlays`), and `capture` (`"none"` or
-`"receipt:<words>:<images>:<receipt_sha256>"`) say how it was built. The shell
-stores a game only if its build identity matches all of them (plus any bound
-`observed_plan_digest`). The `cold` object preserves cold-discovery counts
+`"receipt:<words>:<images>:<receipt_sha256>"`) say how it was built. When
+`--observed-store <dir>` (with optional `--observed-words` / `--observed-images`
+caps) is passed under `--overlays native`, the record also carries
+`observed_plan_digest` (bound into `fn64-shell`'s `CacheIdentity`) and
+`observed_report` (plan digest, limits, page count, missing/corrupt blobs,
+staged/native word counts, exclusions, and lost words). The shell
+stores a game only if its build identity matches all of them (including any
+bound `observed_plan_digest`). The `cold` object preserves cold-discovery counts
 (`composed_banks`, `unsupported`), `overlays` counts proven overlays and
 resident gaps, and `capture_report` (present when `--boot-capture` is passed)
 records the receipt digest, limits, staged/native/Tier-A word counts,

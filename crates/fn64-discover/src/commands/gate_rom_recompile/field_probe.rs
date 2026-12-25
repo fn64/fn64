@@ -1,14 +1,16 @@
 //! Link the gate's live-word-checked bank dispatchers to a host library: the
 //! K10 field loop, or the desktop shell.
 
-use super::overlay_banks::candidates::{capture_candidates, CandidateRules};
+use super::overlay_banks::candidates::{capture_candidates, observed_candidates, CandidateRules};
 use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
     cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units_split,
     prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
     CompileUnit, MaterializedPackedBank, TempDirGuard, COMPILER_KILLED, MAX_ROM_BYTES,
 };
+use fn64_cpu_runtime::{CodeOrigin, ObservedPlanLimits, ObservedPlanV1};
 use fn64_discover::boot_capture::{validate_boot_capture_receipt, BootCaptureReceiptV1};
+use fn64_discover::observed_store::{load_observed_plan_and_blobs, LoadedObservedStore};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -74,6 +76,25 @@ fn capture_rules(args: &Args) -> CandidateRules {
     }
 }
 
+fn observed_rules(args: &Args, plan: &ObservedPlanV1) -> CandidateRules {
+    CandidateRules {
+        words: args.observed_words.unwrap_or(plan.word_limit),
+        images: args.observed_images.unwrap_or(plan.image_limit),
+    }
+}
+
+fn observed_limits_override(args: &Args) -> Option<ObservedPlanLimits> {
+    if args.observed_words.is_none() && args.observed_images.is_none() {
+        return None;
+    }
+    let defaults = ObservedPlanLimits::default();
+    Some(ObservedPlanLimits {
+        word_limit: args.observed_words.unwrap_or(defaults.word_limit),
+        image_limit: args.observed_images.unwrap_or(defaults.image_limit),
+        ..defaults
+    })
+}
+
 /// Deterministic SHA-256 over the validated boot-capture receipt's metadata,
 /// bank layout, bank content digests, and executed roots.
 fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
@@ -129,6 +150,7 @@ fn with_identity(
     mut record: Value,
     args: &Args,
     receipt: Option<&BootCaptureReceiptV1>,
+    observed_plan: Option<&ObservedPlanV1>,
     revision: &str,
     dirty: &str,
 ) -> Value {
@@ -144,6 +166,17 @@ fn with_identity(
         let fields = record.as_object_mut().expect("a build record");
         let taken = fields.insert(name.to_owned(), value.into());
         assert!(taken.is_none(), "a build record names {name} twice");
+    }
+    if let Some(plan) = observed_plan {
+        let fields = record.as_object_mut().expect("a build record");
+        let taken = fields.insert(
+            "observed_plan_digest".to_owned(),
+            plan.plan_sha256.clone().into(),
+        );
+        assert!(
+            taken.is_none(),
+            "a build record names observed_plan_digest twice"
+        );
     }
     record
 }
@@ -281,6 +314,32 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
     };
     let overlay_plan_secs = overlay_plan_start.elapsed().as_secs_f64();
+    let mut observed_load_secs = 0.0;
+    let mut observed_plan_secs = 0.0;
+    let mut observed_store: Option<LoadedObservedStore> = None;
+    if let Some(store_dir) = &args.observed_store {
+        let load_start = Instant::now();
+        let loaded = load_observed_plan_and_blobs(
+            store_dir,
+            &rom.sha256,
+            observed_limits_override(args),
+        )
+        .map_err(|e| {
+            BuildError::Failed(format!(
+                "loading observed code store {}: {e}",
+                store_dir.display()
+            ))
+        })?;
+        observed_load_secs = load_start.elapsed().as_secs_f64();
+
+        let plan_start = Instant::now();
+        let (candidates, initial_left_out) =
+            observed_candidates(&loaded.plan, &loaded.page_bytes);
+        let rules = observed_rules(args, &loaded.plan);
+        plan.add_candidates(&rom, &candidates, initial_left_out, rules)?;
+        observed_plan_secs = plan_start.elapsed().as_secs_f64();
+        observed_store = Some(loaded);
+    }
     let mut capture_load_secs = 0.0;
     let mut capture_plan_secs = 0.0;
     let mut capture_receipt: Option<BootCaptureReceiptV1> = None;
@@ -438,6 +497,9 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         capture_receipt: capture_receipt.as_ref(),
         capture_load_secs,
         capture_plan_secs,
+        observed_store: observed_store.as_ref(),
+        observed_load_secs,
+        observed_plan_secs,
         shards: shards.len(),
         units: units.len(),
         cache_hits: compiled.hits,
@@ -462,6 +524,9 @@ struct Built<'a> {
     capture_receipt: Option<&'a BootCaptureReceiptV1>,
     capture_load_secs: f64,
     capture_plan_secs: f64,
+    observed_store: Option<&'a LoadedObservedStore>,
+    observed_load_secs: f64,
+    observed_plan_secs: f64,
     shards: usize,
     units: usize,
     cache_hits: usize,
@@ -514,7 +579,9 @@ impl Built<'_> {
             "build_secs": self.build_secs,
         });
         if let Some(receipt) = self.capture_receipt {
-            let cap_words = self.plan.unproven_image_words();
+            let cap_words = self
+                .plan
+                .unproven_image_words_by_origin(CodeOrigin::BootCapture);
             let rules = capture_rules(args);
             let receipt_sha256 = receipt_digest_hex(receipt);
             let banks: Vec<Value> = receipt
@@ -528,6 +595,13 @@ impl Built<'_> {
                     })
                 })
                 .collect();
+            let cap_left_out: Vec<_> = self
+                .plan
+                .unproven
+                .left_out
+                .iter()
+                .filter(|item| item.origin == CodeOrigin::BootCapture)
+                .collect();
             record["capture_report"] = json!({
                 "receipt_sha256": receipt_sha256,
                 "instruction_budget": receipt.instruction_budget,
@@ -539,17 +613,52 @@ impl Built<'_> {
                 "load_secs": self.capture_load_secs,
                 "plan_secs": self.capture_plan_secs,
                 "banks": banks,
-                "images": self.plan.unproven.images.len(),
+                "images": self.plan.unproven_image_count_by_origin(CodeOrigin::BootCapture),
                 "staged_words": cap_words.staged,
                 "native_words": cap_words.native,
                 "roots_first_words": self.plan.unproven.roots_first_words,
                 "closure_in_refused_pages": self.plan.unproven.closure_in_refused_pages,
                 "failed_root_walks": self.plan.unproven.failed_root_walks,
-                "left_out": self.plan.unproven.left_out,
+                "left_out": cap_left_out,
                 "lost_words": self.plan.unproven.lost,
             });
         }
-        with_identity(record, args, self.capture_receipt, revision, dirty)
+        if let Some(loaded) = self.observed_store {
+            let obs_words = self
+                .plan
+                .unproven_image_words_by_origin(CodeOrigin::PlayObserved);
+            let rules = observed_rules(args, &loaded.plan);
+            let obs_left_out: Vec<_> = self
+                .plan
+                .unproven
+                .left_out
+                .iter()
+                .filter(|item| item.origin == CodeOrigin::PlayObserved)
+                .collect();
+            record["observed_report"] = json!({
+                "plan_sha256": loaded.plan.plan_sha256,
+                "word_limit": rules.words,
+                "image_limit": rules.images,
+                "total_dynamic_instructions": loaded.plan.total_dynamic_instructions,
+                "plan_pages": loaded.plan.pages.len(),
+                "missing_or_corrupt_blobs": loaded.missing_or_corrupt_blobs,
+                "load_secs": self.observed_load_secs,
+                "plan_secs": self.observed_plan_secs,
+                "images": self.plan.unproven_image_count_by_origin(CodeOrigin::PlayObserved),
+                "staged_words": obs_words.staged,
+                "native_words": obs_words.native,
+                "left_out": obs_left_out,
+                "lost_words": self.plan.unproven.lost,
+            });
+        }
+        with_identity(
+            record,
+            args,
+            self.capture_receipt,
+            self.observed_store.map(|s| &s.plan),
+            revision,
+            dirty,
+        )
     }
 }
 
@@ -1045,7 +1154,7 @@ mod tests {
             ]);
             let record = json!({"overlays": {"compiled": 3}});
             assert_eq!(
-                with_identity(record, &args, None, "0123abcd", "false"),
+                with_identity(record, &args, None, None, "0123abcd", "false"),
                 json!({
                     "overlays": {"compiled": 3},
                     "timing_revision": fn64_runtime::TimingRevision::PLAY.name(),
@@ -1068,6 +1177,9 @@ mod tests {
             capture_receipt: None,
             capture_load_secs: 0.0,
             capture_plan_secs: 0.0,
+            observed_store: None,
+            observed_load_secs: 0.0,
+            observed_plan_secs: 0.0,
             shards: 3,
             units: 2,
             cache_hits: 1,
@@ -1603,5 +1715,99 @@ mod tests {
         let (record, _) = failure_record(BuildProfile::PlayNative, BuildError::Failed(err.to_string()));
         assert_eq!(record["status"], "error");
         assert!(record["refusal"].is_null());
+    }
+
+    #[test]
+    fn observed_store_cli_flags_enforce_constraints_and_bind_plan_digest() {
+        use clap::Parser;
+        use fn64_cpu_runtime::{
+            ObservedPlanPageV1, ObservedPlanV1, OBSERVED_PLAN_SCHEMA_V1,
+        };
+        use std::collections::BTreeMap;
+
+        for policy in ["refuse", "dynamic"] {
+            let args = vec![
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--overlays",
+                policy,
+                "--observed-store=/tmp/obs",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+            let err = crate::commands::build_aot_probe::run(args).unwrap_err();
+            assert!(
+                format!("{err:?}").contains("--observed-store needs --overlays native"),
+                "{policy}: {err:?}"
+            );
+        }
+
+        let no_store = vec![
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--overlays=native",
+            "--observed-words=4096",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        let err = crate::commands::build_aot_probe::run(no_store).unwrap_err();
+        assert!(format!("{err:?}").contains("--observed-words/--observed-images require --observed-store"));
+
+        let resident = MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: Vec::new(),
+        };
+        let plan = OverlayPlan::resident_only(&resident);
+        let mut obs_plan = ObservedPlanV1 {
+            schema: OBSERVED_PLAN_SCHEMA_V1.to_owned(),
+            rom_sha256: "a".repeat(64),
+            word_limit: 8192,
+            image_limit: 16,
+            total_dynamic_instructions: 50_000,
+            plan_sha256: String::new(),
+            pages: vec![ObservedPlanPageV1 {
+                va_start: 0x8020_0000,
+                pa_start: 0x0020_0000,
+                byte_len: 4096,
+                page_sha256: "1".repeat(64),
+                executed_instructions: 50_000,
+                executions: 1000,
+                admissions: 1,
+                executed_words: 16,
+                multi_version: false,
+            }],
+        };
+        obs_plan.plan_sha256 = obs_plan.compute_plan_sha256();
+        let expected_digest = obs_plan.plan_sha256.clone();
+
+        let loaded = LoadedObservedStore {
+            plan: obs_plan,
+            stats: None,
+            page_bytes: BTreeMap::new(),
+            missing_or_corrupt_blobs: 0,
+        };
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--overlays=native",
+            "--observed-store=/tmp/obs",
+            "--observed-words=8192",
+            "--observed-images=16",
+        ]);
+        let mut b = built(&plan, [4; 32]);
+        b.observed_store = Some(&loaded);
+        let record = b.record(&args, "0123abcd", "false");
+        assert_eq!(record["observed_plan_digest"], expected_digest);
+        assert_eq!(record["observed_report"]["plan_sha256"], expected_digest);
+        assert_eq!(record["observed_report"]["word_limit"], 8192);
+        assert_eq!(record["observed_report"]["image_limit"], 16);
+        assert_eq!(record["observed_report"]["plan_pages"], 1);
     }
 }

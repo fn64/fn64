@@ -35,7 +35,7 @@ const MAX_CALLED_WORDS: usize = 64 * 1024;
 const SHARD_TARGET_WORDS: usize = 128;
 /// The most pages one digest covers. A store into any of them sends all of them
 /// to the dynamic lane, but every transfer searches the images one by one.
-const MAX_IMAGE_PAGES: usize = 16;
+pub(super) const MAX_IMAGE_PAGES: usize = 16;
 /// Resident code can cut an image into pieces. Each one is another entry in
 /// that search and another digest, so a piece that cannot hold even one longest
 /// dynamic block is left out.
@@ -169,17 +169,26 @@ impl OverlayPlan {
     }
 
     /// Proven overlay image words only (unproven images are reported separately
-    /// via [`Self::unproven_image_words`]).
+    /// via [`Self::unproven_image_words_by_origin`]).
     pub(super) fn image_words(&self) -> StagedWords {
         self.images.iter().map(OverlayImage::block).collect()
     }
 
-    pub(super) fn unproven_image_words(&self) -> StagedWords {
+    pub(super) fn unproven_image_words_by_origin(&self, origin: CodeOrigin) -> StagedWords {
         self.unproven
             .images
             .iter()
+            .filter(|image| image.origin == origin)
             .map(OverlayImage::block)
             .collect()
+    }
+
+    pub(super) fn unproven_image_count_by_origin(&self, origin: CodeOrigin) -> usize {
+        self.unproven
+            .images
+            .iter()
+            .filter(|image| image.origin == origin)
+            .count()
     }
 
     pub(super) fn image_origins(&self) -> Vec<CodeOrigin> {
@@ -642,19 +651,22 @@ fn code_runs(
 }
 
 /// The images of one contiguous run of code words at `run_start`, cut around
-/// proven resident code and tagged with `origin`.
+/// `cut_around` (proven resident code plus any resident gaps in bank 0) and
+/// tagged with `origin`. `code_follows` checks strictly `resident_code`.
+#[allow(clippy::too_many_arguments)]
 fn code_images_of(
     rom: &NormalizedRom,
     bank_name: &str,
     run_start: u32,
     run_words: &[u32],
     resident_code: &[Range<u32>],
+    cut_around: &[Range<u32>],
     origin: CodeOrigin,
     lost: &mut LostWords,
 ) -> Vec<OverlayImage> {
     let run = run_start..run_start + run_words.len() as u32 * 4;
     let mut images = Vec::new();
-    let pieces = without(&run, resident_code);
+    let pieces = without(&run, cut_around);
     let kept: usize = pieces.iter().map(ExactSizeIterator::len).sum();
     lost.under_resident_code += (run.len() - kept) / 4;
     for piece in &pieces {
@@ -710,6 +722,7 @@ fn code_images(
         &mapping.bank,
         run.start,
         &words,
+        resident_code,
         resident_code,
         CodeOrigin::ProvenOverlay,
         lost,

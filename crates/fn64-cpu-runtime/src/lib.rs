@@ -137,6 +137,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/idle_spin.rs", include_bytes!("idle_spin.rs")),
     ("src/interp.rs", include_bytes!("interp.rs")),
     ("src/lib.rs", include_bytes!("lib.rs")),
+    ("src/observed.rs", include_bytes!("observed.rs")),
     ("src/origin.rs", include_bytes!("origin.rs")),
     ("src/primary_cache.rs", include_bytes!("primary_cache.rs")),
     (
@@ -366,6 +367,16 @@ pub mod idle_spin;
 pub mod interp;
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]
 mod interp;
+pub mod observed;
+pub use observed::{
+    ObservedAddrSpace, ObservedCodeIndexV1, ObservedCodeSnapshot, ObservedPageRecord,
+    ObservedPageSnapshot, ObservedPlanBuildStats, ObservedPlanError, ObservedPlanLimits,
+    ObservedPlanPageV1, ObservedPlanV1, DEFAULT_HOTNESS_CUTOFF_PERMILLE,
+    DEFAULT_MIN_OBSERVED_EXECUTED_WORDS, DEFAULT_MIN_OBSERVED_PAGE_INSTRUCTIONS,
+    DEFAULT_OBSERVED_IMAGE_LIMIT, DEFAULT_OBSERVED_WORD_LIMIT, MAX_OBSERVED_IMAGE_PAGES,
+    MAX_OBSERVED_PAGES_IN_MEM, MAX_VERSIONS_PER_VA_PAGE, OBSERVED_CODE_INDEX_SCHEMA_V1,
+    OBSERVED_PAGE0_BYTES, OBSERVED_PAGE0_OFFSET, OBSERVED_PAGE_BYTES, OBSERVED_PLAN_SCHEMA_V1,
+};
 pub mod origin;
 pub use origin::{
     AddressSpan, CodeOrigin, DirectMappedSpan, DirectMappedSpanError, NativeCounts,
@@ -459,6 +470,8 @@ pub use rom_image::{
     normalized_rom_image, normalized_rom_image_published, publish_normalized_rom_image,
     shard_words, RomImageError,
 };
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub use runtime::CodePageStamp;
 pub use runtime::{
     call_host_or_recompiled, discard_executable_write_boundary,
     discard_interrupt_window_boundary, guest_write_epoch, set_held_thread_switch,

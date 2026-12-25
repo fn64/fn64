@@ -8,16 +8,20 @@
 //! not inflate build time.
 
 use super::{
-    ambiguous, code_images_of, code_runs_of, exclusion, extent, merged_extents, overlaps, pages,
-    words, LostWords, OverlayExclusion, OverlayImage, OverlayPlan, MAX_OVERLAY_WORDS,
+    ambiguous, block_extent, code_images_of, code_runs_of, exclusion, extent, merged_extents,
+    overlaps, pages, words, LostWords, OverlayExclusion, OverlayImage, OverlayPlan,
+    MAX_IMAGE_PAGES, MAX_OVERLAY_WORDS, PAGE_BYTES,
 };
 use crate::commands::gate_rom_recompile::PhysicalBank;
-use fn64_cpu_runtime::{decode, CodeOrigin, DirectMappedSpan, GuestPc, Instruction};
+use fn64_cpu_runtime::{decode, CodeOrigin, DirectMappedSpan, GuestPc, Instruction, ObservedPlanV1};
+#[cfg(test)]
+use fn64_cpu_runtime::{DEFAULT_OBSERVED_IMAGE_LIMIT, DEFAULT_OBSERVED_WORD_LIMIT};
 use fn64_cpu_runtime_codegen::emit::branch_target;
 use fn64_discover::boot_capture::BootCaptureReceiptV1;
 use fn64_discover::NormalizedRom;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Low memory written by IPL3/OS boot globals (`0x8000_0000..0x8000_0400`).
@@ -31,12 +35,17 @@ const MAX_CLOSURE_FUNCTION_WORDS: usize = 4096;
 #[derive(Clone, Debug)]
 pub(in super::super) struct CandidateImage {
     pub(super) origin: CodeOrigin,
-    /// Name in receipts and in the bank id: `capture_<index in the receipt>`.
+    /// Name in receipts and in the bank id: `capture_<index>` or `observed_<va>[_v<sha8>]`.
     pub(super) bank: String,
     pub(super) span: DirectMappedSpan,
     pub(super) words: Vec<u32>,
     /// Entries the source saw executed, sorted and deduplicated.
     pub(super) roots: Vec<u32>,
+    /// Measured dynamic instructions retired inside this candidate (`0` for unmeasured sources).
+    pub(super) hot_instructions: u64,
+    /// True for `PlayObserved`: bypasses heuristic `CODE_TRANSFER_SPACING` because
+    /// execution is empirically proven.
+    pub(super) empirically_executed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -53,6 +62,13 @@ impl CandidateRules {
         words: 32 * 1024,
         images: 64,
     };
+
+    /// Hotness-ranked default budget cap for `PlayObserved` runtime-observed pages.
+    #[cfg(test)]
+    pub(in super::super) const OBSERVED: Self = Self {
+        words: DEFAULT_OBSERVED_WORD_LIMIT,
+        images: DEFAULT_OBSERVED_IMAGE_LIMIT,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -64,6 +80,8 @@ pub(in super::super) enum CandidateExclusion {
     BootMemory,
     /// Intersects the resident boot bank's virtual address range.
     OverBootImage,
+    /// Referenced raw page blob was missing or failed SHA-256 verification.
+    MissingBlob,
     /// No page of the candidate looks like executable code.
     NotCode,
     /// Covered by proven resident code or no native turn finishes inside it.
@@ -78,7 +96,7 @@ pub(in super::super) enum CandidateExclusion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(in super::super) struct LeftOut {
-    pub(super) origin: CodeOrigin,
+    pub(in super::super) origin: CodeOrigin,
     pub(super) bank: String,
     pub(super) va_start: u32,
     pub(super) va_end: u32,
@@ -202,6 +220,186 @@ pub(in super::super) fn capture_candidates(
             span: clipped_span,
             words,
             roots,
+            hot_instructions: 0,
+            empirically_executed: false,
+        });
+    }
+
+    (admitted, left_out)
+}
+
+/// Admit direct-mapped [`CandidateImage`]s from a validated hotness-ranked
+/// [`ObservedPlanV1`] and its integrity-verified page blobs.
+///
+/// Anti-Frankenstein rule:
+/// - Single-version pages (`!multi_version`) merge contiguously up to
+///   [`MAX_IMAGE_PAGES`] (16 pages / 64 KiB) when adjacent 4 KiB pages exist,
+///   summing `hot_instructions`.
+/// - Multi-version pages (`multi_version`, swappable overlay slots) NEVER merge
+///   across adjacent pages: each `(va_start, page_sha256)` becomes its own
+///   1-page guarded image.
+pub(in super::super) fn observed_candidates(
+    plan: &ObservedPlanV1,
+    page_bytes: &BTreeMap<String, Vec<u8>>,
+) -> (Vec<CandidateImage>, Vec<LeftOut>) {
+    struct ValidObservedPage {
+        va_start: u32,
+        byte_len: u32,
+        sha256: String,
+        words: Vec<u32>,
+        hot_instructions: u64,
+        multi_version: bool,
+    }
+
+    let mut single_version = Vec::new();
+    let mut multi_version = Vec::new();
+    let mut left_out = Vec::new();
+
+    for page in &plan.pages {
+        let short_sha = &page.page_sha256[..page.page_sha256.len().min(8)];
+        let raw_name = if page.multi_version {
+            format!("observed_{:08x}_v{short_sha}", page.va_start)
+        } else {
+            format!("observed_{:08x}", page.va_start)
+        };
+        let Ok(span) =
+            DirectMappedSpan::from_backed(GuestPc::new(page.va_start), page.pa_start, page.byte_len)
+        else {
+            left_out.push(LeftOut::new(
+                CodeOrigin::PlayObserved,
+                &raw_name,
+                page.va_start..page.va_start.saturating_add(page.byte_len),
+                CandidateExclusion::NotDirectMapped,
+            ));
+            continue;
+        };
+        let Some(bytes) = page_bytes
+            .get(&page.page_sha256)
+            .filter(|b| b.len() == page.byte_len as usize)
+        else {
+            left_out.push(LeftOut::new(
+                CodeOrigin::PlayObserved,
+                &raw_name,
+                span.va_range(),
+                CandidateExclusion::MissingBlob,
+            ));
+            continue;
+        };
+
+        // Clip anything below BOOT_MEMORY_END_VA (0x8000_0400).
+        let clipped_start = span.va_start().get().max(BOOT_MEMORY_END_VA);
+        if span.va_start().get() < BOOT_MEMORY_END_VA {
+            let boot_clip_end = span.va_end().get().min(BOOT_MEMORY_END_VA);
+            left_out.push(LeftOut::new(
+                CodeOrigin::PlayObserved,
+                &raw_name,
+                span.va_start().get()..boot_clip_end,
+                CandidateExclusion::BootMemory,
+            ));
+            if clipped_start >= span.va_end().get() {
+                continue;
+            }
+        }
+        let clip_bytes = (clipped_start - span.va_start().get()) as usize;
+        let clipped_len = span.va_end().get() - clipped_start;
+        let words: Vec<u32> = bytes[clip_bytes..]
+            .chunks_exact(4)
+            .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+            .collect();
+        let entry = ValidObservedPage {
+            va_start: clipped_start,
+            byte_len: clipped_len,
+            sha256: page.page_sha256.clone(),
+            words,
+            hot_instructions: page.executed_instructions.max(1),
+            multi_version: page.multi_version,
+        };
+        if entry.multi_version {
+            multi_version.push(entry);
+        } else {
+            single_version.push(entry);
+        }
+    }
+
+    let mut admitted = Vec::new();
+
+    // Single-version pages: sort by VA and merge adjacent full 4 KiB pages up to MAX_IMAGE_PAGES.
+    single_version.sort_by_key(|p| p.va_start);
+    let mut current: Option<(u32, u32, Vec<u32>, u64, usize)> = None;
+    for page in single_version {
+        let can_merge = match &current {
+            Some((_start, end, _words, _hot, pages_in_run)) => {
+                *end == page.va_start
+                    && page.byte_len == PAGE_BYTES
+                    && *pages_in_run > 0
+                    && *pages_in_run < MAX_IMAGE_PAGES
+            }
+            None => false,
+        };
+        if can_merge {
+            let (_start, end, words, hot, pages_in_run) = current.as_mut().unwrap();
+            *end += page.byte_len;
+            words.extend_from_slice(&page.words);
+            *hot = hot.saturating_add(page.hot_instructions);
+            *pages_in_run += 1;
+        } else {
+            if let Some((start, end, words, hot, _)) = current.take() {
+                let span = DirectMappedSpan::new(GuestPc::new(start), end - start)
+                    .expect("merged observed single-version pages form valid DirectMappedSpan");
+                admitted.push(CandidateImage {
+                    origin: CodeOrigin::PlayObserved,
+                    bank: format!("observed_{start:08x}"),
+                    span,
+                    words,
+                    roots: Vec::new(),
+                    hot_instructions: hot,
+                    empirically_executed: true,
+                });
+            }
+            let pages_in_run = usize::from(page.byte_len == PAGE_BYTES);
+            current = Some((
+                page.va_start,
+                page.va_start + page.byte_len,
+                page.words,
+                page.hot_instructions,
+                pages_in_run,
+            ));
+        }
+    }
+    if let Some((start, end, words, hot, _)) = current {
+        let span = DirectMappedSpan::new(GuestPc::new(start), end - start)
+            .expect("merged observed single-version pages form valid DirectMappedSpan");
+        admitted.push(CandidateImage {
+            origin: CodeOrigin::PlayObserved,
+            bank: format!("observed_{start:08x}"),
+            span,
+            words,
+            roots: Vec::new(),
+            hot_instructions: hot,
+            empirically_executed: true,
+        });
+    }
+
+    // Multi-version pages: NEVER merge across adjacent pages.
+    multi_version.sort_by(|a, b| {
+        (Reverse(a.hot_instructions), a.va_start, &a.sha256).cmp(&(
+            Reverse(b.hot_instructions),
+            b.va_start,
+            &b.sha256,
+        ))
+    });
+    for page in multi_version {
+        let short_sha = &page.sha256[..page.sha256.len().min(8)];
+        let span = DirectMappedSpan::new(GuestPc::new(page.va_start), page.byte_len)
+            .expect("validated multi-version observed page forms valid DirectMappedSpan");
+        admitted.push(CandidateImage {
+            origin: CodeOrigin::PlayObserved,
+            bank: format!("observed_{:08x}_v{short_sha}", page.va_start),
+            span,
+            words: page.words,
+            roots: Vec::new(),
+            hot_instructions: page.hot_instructions,
+            empirically_executed: true,
         });
     }
 
@@ -231,21 +429,48 @@ impl OverlayPlan {
 
         self.unproven.left_out.extend(initial_left_out);
         let resident_code = merged_extents(&self.resident.blocks);
+        // Bank 0 holds both proven resident blocks and resident gaps; cut
+        // candidates around their union so no candidate ever collides with
+        // bank 0 in BlockProgram virtual resolution.
+        let mut occupied_resident: Vec<Range<u32>> = self
+            .resident
+            .blocks
+            .iter()
+            .map(block_extent)
+            .chain(self.gaps.iter().map(|gap| block_extent(&gap.block)))
+            .collect();
+        occupied_resident.sort_by_key(|range| range.start);
+        let mut cut_around: Vec<Range<u32>> = Vec::new();
+        for range in occupied_resident {
+            match cut_around.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => cut_around.push(range),
+            }
+        }
 
         struct StagedCandidate {
             image: OverlayImage,
+            hot_instructions: u64,
             tier_a: bool,
         }
 
+        let mut tier_hot = Vec::new();
         let mut tier_a = Vec::new();
         let mut tier_b = Vec::new();
 
         for candidate in candidates {
             let start_va = candidate.span.va_start().get();
-            let (closure, failed_walks) =
-                executed_closure_words(start_va, &candidate.words, &candidate.roots);
+            let (closure, failed_walks) = if candidate.empirically_executed {
+                (Vec::new(), 0)
+            } else {
+                executed_closure_words(start_va, &candidate.words, &candidate.roots)
+            };
             self.unproven.failed_root_walks += failed_walks;
-            let runs = code_runs_of(start_va, &candidate.words);
+            let runs = if candidate.empirically_executed {
+                vec![candidate.span.va_range()]
+            } else {
+                code_runs_of(start_va, &candidate.words)
+            };
             if runs.is_empty() {
                 self.unproven.closure_in_refused_pages +=
                     closure.iter().filter(|&&reached| reached).count();
@@ -258,18 +483,20 @@ impl OverlayPlan {
                 continue;
             }
 
-            // Track closure words outside admitted code-like pages.
-            let mut in_code_runs = vec![false; candidate.words.len()];
-            for run in &runs {
-                let from = (run.start - start_va) as usize / 4;
-                let to = (run.end - start_va) as usize / 4;
-                in_code_runs[from..to].fill(true);
+            if !candidate.empirically_executed {
+                // Track closure words outside admitted code-like pages.
+                let mut in_code_runs = vec![false; candidate.words.len()];
+                for run in &runs {
+                    let from = (run.start - start_va) as usize / 4;
+                    let to = (run.end - start_va) as usize / 4;
+                    in_code_runs[from..to].fill(true);
+                }
+                self.unproven.closure_in_refused_pages += closure
+                    .iter()
+                    .zip(&in_code_runs)
+                    .filter(|(&reached, &kept)| reached && !kept)
+                    .count();
             }
-            self.unproven.closure_in_refused_pages += closure
-                .iter()
-                .zip(&in_code_runs)
-                .filter(|(&reached, &kept)| reached && !kept)
-                .count();
 
             // Drop pages overlapping IPL3 RSP writeback page by page, splitting runs around them.
             let mut clean_runs = Vec::new();
@@ -306,6 +533,7 @@ impl OverlayPlan {
                     run.start,
                     &candidate.words[from..to],
                     &resident_code,
+                    &cut_around,
                     candidate.origin,
                     &mut self.unproven.lost,
                 );
@@ -319,24 +547,41 @@ impl OverlayPlan {
                     continue;
                 }
                 for image in images {
-                    let img_extent = extent(&image.bank);
-                    let img_from = (img_extent.start - start_va) as usize / 4;
-                    let img_to = (img_extent.end - start_va) as usize / 4;
-                    let hits_closure = closure[img_from..img_to].iter().any(|&reached| reached);
-                    let staged = StagedCandidate {
-                        image,
-                        tier_a: hits_closure,
-                    };
-                    if hits_closure {
-                        tier_a.push(staged);
+                    if candidate.hot_instructions > 0 {
+                        tier_hot.push(StagedCandidate {
+                            image,
+                            hot_instructions: candidate.hot_instructions,
+                            tier_a: false,
+                        });
                     } else {
-                        tier_b.push(staged);
+                        let img_extent = extent(&image.bank);
+                        let img_from = (img_extent.start - start_va) as usize / 4;
+                        let img_to = (img_extent.end - start_va) as usize / 4;
+                        let hits_closure = closure[img_from..img_to].iter().any(|&reached| reached);
+                        let staged = StagedCandidate {
+                            image,
+                            hot_instructions: 0,
+                            tier_a: hits_closure,
+                        };
+                        if hits_closure {
+                            tier_a.push(staged);
+                        } else {
+                            tier_b.push(staged);
+                        }
                     }
                 }
             }
         }
 
-        // Deterministic address order within each tier.
+        // Strict hotness-first order for measured PlayObserved candidates;
+        // deterministic address order within unmeasured Tier A / Tier B.
+        tier_hot.sort_by_key(|staged| {
+            (
+                Reverse(staged.hot_instructions),
+                extent(&staged.image.bank).start,
+                staged.image.bank.bank.clone(),
+            )
+        });
         let sort_key = |staged: &StagedCandidate| {
             (
                 extent(&staged.image.bank).start,
@@ -347,9 +592,12 @@ impl OverlayPlan {
         tier_b.sort_by_key(sort_key);
 
         let proven_words: usize = self.images.iter().map(|img| words(&img.bank)).sum();
-        let mut unproven_words: usize = self.unproven.images.iter().map(|img| words(&img.bank)).sum();
+        let mut total_unproven_words: usize =
+            self.unproven.images.iter().map(|img| words(&img.bank)).sum();
+        let mut batch_words: usize = 0;
+        let mut batch_images: usize = 0;
 
-        for staged in tier_a.into_iter().chain(tier_b) {
+        for staged in tier_hot.into_iter().chain(tier_a).chain(tier_b) {
             let img_words = words(&staged.image.bank);
             let img_extent = extent(&staged.image.bank);
             if self
@@ -364,7 +612,7 @@ impl OverlayPlan {
                 ));
                 continue;
             }
-            if self.unproven.images.len() >= rules.images {
+            if batch_images >= rules.images {
                 self.unproven.left_out.push(LeftOut::new(
                     staged.image.origin,
                     &staged.image.bank.bank,
@@ -373,8 +621,8 @@ impl OverlayPlan {
                 ));
                 continue;
             }
-            if unproven_words + img_words > rules.words
-                || proven_words + unproven_words + img_words > MAX_OVERLAY_WORDS
+            if batch_words + img_words > rules.words
+                || proven_words + total_unproven_words + img_words > MAX_OVERLAY_WORDS
             {
                 self.unproven.left_out.push(LeftOut::new(
                     staged.image.origin,
@@ -384,7 +632,9 @@ impl OverlayPlan {
                 ));
                 continue;
             }
-            unproven_words += img_words;
+            batch_words += img_words;
+            batch_images += 1;
+            total_unproven_words += img_words;
             if staged.tier_a {
                 self.unproven.roots_first_words += img_words;
             }
@@ -1151,5 +1401,175 @@ mod tests {
             }
             assert!(plan.emit().is_ok());
         }
+    }
+
+    fn make_observed_plan(
+        rom: &NormalizedRom,
+        entries: &[(u32, Vec<u32>, u64, bool)],
+    ) -> (ObservedPlanV1, BTreeMap<String, Vec<u8>>) {
+        use fn64_cpu_runtime::{
+            ObservedPlanPageV1, OBSERVED_PLAN_SCHEMA_V1,
+        };
+        let mut pages = Vec::new();
+        let mut blobs = BTreeMap::new();
+        let mut total_dynamic = 0u64;
+        for (va_start, words, instrs, multi_version) in entries {
+            let bytes = words_to_bytes(words);
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            total_dynamic = total_dynamic.saturating_add(*instrs);
+            blobs.insert(sha.clone(), bytes);
+            pages.push(ObservedPlanPageV1 {
+                va_start: *va_start,
+                pa_start: *va_start & 0x1fff_ffff,
+                byte_len: (words.len() * 4) as u32,
+                page_sha256: sha,
+                executed_instructions: *instrs,
+                executions: instrs / 4 + 1,
+                admissions: 1,
+                executed_words: 16,
+                multi_version: *multi_version,
+            });
+        }
+        let mut plan = ObservedPlanV1 {
+            schema: OBSERVED_PLAN_SCHEMA_V1.to_owned(),
+            rom_sha256: rom.sha256.clone(),
+            word_limit: DEFAULT_OBSERVED_WORD_LIMIT,
+            image_limit: DEFAULT_OBSERVED_IMAGE_LIMIT,
+            total_dynamic_instructions: total_dynamic,
+            plan_sha256: String::new(),
+            pages,
+        };
+        plan.plan_sha256 = plan.compute_plan_sha256();
+        (plan, blobs)
+    }
+
+    #[test]
+    fn play_observed_ranks_by_hotness_preserves_proven_plan_and_prevents_frankenstein_merges() {
+        let rom = make_rom();
+        let boot = make_boot();
+        let resident = make_resident();
+        let input = OverlayPlanInput {
+            rom: &rom,
+            physical: std::slice::from_ref(&boot),
+            resident: &resident,
+            materialized: std::slice::from_ref(&resident),
+            text: &TextExtents::new(),
+        };
+        let baseline = overlay_banks::plan(&input).unwrap();
+        let base_shards = baseline.emit().unwrap();
+        let base_units = plan_compile_units_split(&base_shards, baseline.first_unproven_bank_index());
+        let base_sources: Vec<String> = base_units
+            .iter()
+            .map(|u| render_shard_source(u, &base_shards))
+            .collect();
+
+        // Single-version adjacent pages at 0x8010_0000 and 0x8010_1000 merge into 1 image.
+        // Multi-version overlay slot at 0x8020_0000 (two versions) + adjacent 0x8020_1000
+        // MUST NOT merge across versions (Anti-Frankenstein invariant).
+        let (obs_plan, blobs) = make_observed_plan(
+            &rom,
+            &[
+                (0x8010_0000, code_page(ADDIU_V0_1), 50_000, false),
+                (0x8010_1000, code_page(ADDIU_V0_2), 60_000, false),
+                (0x8020_0000, code_page(0x2402_0003), 900_000, true),
+                (0x8020_0000, code_page(0x2402_0004), 800_000, true),
+                (0x8020_1000, code_page(0x2402_0005), 70_000, false),
+            ],
+        );
+        let (cands, left) = observed_candidates(&obs_plan, &blobs);
+        assert!(left.is_empty());
+        // 1 merged single-version run (0x8010_0000..0x8010_2000), 1 single-version page
+        // (0x8020_1000), and 2 separate 1-page multi-version images at 0x8020_0000.
+        assert_eq!(cands.len(), 4);
+        assert!(cands
+            .iter()
+            .any(|c| c.span.va_range() == (0x8010_0000..0x8010_2000)));
+        assert_eq!(
+            cands
+                .iter()
+                .filter(|c| c.span.va_range() == (0x8020_0000..0x8020_1000))
+                .count(),
+            2
+        );
+
+        let mut with_obs = overlay_banks::plan(&input).unwrap();
+        with_obs
+            .add_candidates(&rom, &cands, left, CandidateRules::OBSERVED)
+            .unwrap();
+
+        // Proven plan and proven shard sources are untouched.
+        assert_eq!(with_obs.banks()[0], baseline.banks()[0]);
+        assert_eq!(with_obs.images, baseline.images);
+        assert_eq!(with_obs.gaps, baseline.gaps);
+        let obs_shards = with_obs.emit().unwrap();
+        let obs_units =
+            plan_compile_units_split(&obs_shards, with_obs.first_unproven_bank_index());
+        let obs_proven_sources: Vec<String> = obs_units[..base_units.len()]
+            .iter()
+            .map(|u| render_shard_source(u, &obs_shards))
+            .collect();
+        assert_eq!(obs_proven_sources, base_sources);
+
+        // Strict hotness ordering: 900k -> 800k -> 110k (merged) -> 70k.
+        assert_eq!(with_obs.unproven.images.len(), 4);
+        assert!(with_obs
+            .unproven
+            .images
+            .iter()
+            .all(|img| img.origin == CodeOrigin::PlayObserved));
+        assert_eq!(extent(&with_obs.unproven.images[0].bank), 0x8020_0000..0x8020_1000);
+        assert_eq!(extent(&with_obs.unproven.images[1].bank), 0x8020_0000..0x8020_1000);
+        assert_eq!(extent(&with_obs.unproven.images[2].bank), 0x8010_0000..0x8010_2000);
+        assert_eq!(extent(&with_obs.unproven.images[3].bank), 0x8020_1000..0x8020_2000);
+
+        // Under tight word cap (2 pages = 2048 words), only the two hottest 1-page images win.
+        let mut tight = overlay_banks::plan(&input).unwrap();
+        tight
+            .add_candidates(
+                &rom,
+                &cands,
+                Vec::new(),
+                CandidateRules {
+                    words: 2 * PAGE_WORDS,
+                    images: 64,
+                },
+            )
+            .unwrap();
+        assert_eq!(tight.unproven.images.len(), 2);
+        assert_eq!(extent(&tight.unproven.images[0].bank), 0x8020_0000..0x8020_1000);
+        assert_eq!(extent(&tight.unproven.images[1].bank), 0x8020_0000..0x8020_1000);
+        assert!(tight
+            .unproven
+            .left_out
+            .iter()
+            .any(|item| item.reason == CandidateExclusion::WordLimit));
+    }
+
+    #[test]
+    fn play_observed_bypasses_transfer_spacing_heuristic_and_cuts_around_resident_code() {
+        let rom = make_rom();
+        let resident = make_resident();
+        // A sparse-jump hot page (only 1 JR_RA at the end of 1,024 words — fails
+        // CODE_TRANSFER_SPACING=50 for BootCapture, but is admitted for PlayObserved!).
+        let mut sparse_hot = vec![ADDIU_V0_1; PAGE_WORDS];
+        sparse_hot[PAGE_WORDS - 2] = JR_RA;
+        sparse_hot[PAGE_WORDS - 1] = 0;
+
+        // Place it starting at 0x8000_0400 (overlapping resident [0x8000_0400..0x8000_040c]).
+        let page0_words = sparse_hot[..768].to_vec();
+        let (obs_plan, blobs) =
+            make_observed_plan(&rom, &[(0x8000_0400, page0_words, 100_000, false)]);
+        let (cands, left) = observed_candidates(&obs_plan, &blobs);
+        assert!(left.is_empty());
+
+        let mut plan = OverlayPlan::resident_only(&resident);
+        plan.add_candidates(&rom, &cands, left, CandidateRules::OBSERVED)
+            .unwrap();
+        assert_eq!(plan.unproven.images.len(), 1);
+        assert_eq!(plan.unproven.images[0].origin, CodeOrigin::PlayObserved);
+        // Cut cleanly past proven resident [0x8000_0400..0x8000_040c)!
+        assert_eq!(extent(&plan.unproven.images[0].bank).start, 0x8000_040c);
+        assert_eq!(plan.unproven.lost.under_resident_code, 3);
+        assert!(plan.emit().is_ok());
     }
 }

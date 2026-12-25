@@ -67,6 +67,17 @@ pub(super) struct Args {
     /// Lab calibration cap: maximum captured images to compile (default 64).
     #[arg(long)]
     pub(super) capture_images: Option<usize>,
+    /// Private observed code store directory (`observed/` with `plan.json` or
+    /// `index.json` plus `pages/*.bin`) compiled as guarded `PlayObserved`
+    /// native images strictly after proven overlays.
+    #[arg(long)]
+    pub(super) observed_store: Option<PathBuf>,
+    /// Maximum `PlayObserved` words to compile (default 256 Ki).
+    #[arg(long)]
+    pub(super) observed_words: Option<usize>,
+    /// Maximum `PlayObserved` images to compile (default 256).
+    #[arg(long)]
+    pub(super) observed_images: Option<usize>,
     /// Print one JSON stage line per build phase before the final record.
     #[arg(long)]
     pub(super) progress: bool,
@@ -115,6 +126,23 @@ pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     {
         return Err(crate::CommandError::Message(
             "--capture-words/--capture-images require --boot-capture".to_owned(),
+        ));
+    }
+    if args.observed_store.is_some() && args.overlays != OverlayPolicy::Native {
+        return Err(crate::CommandError::Message(
+            "--observed-store needs --overlays native".to_owned(),
+        ));
+    }
+    if args.observed_store.is_some() && args.driver_cache {
+        return Err(crate::CommandError::Message(
+            "--observed-store builds are ineligible for --driver-cache".to_owned(),
+        ));
+    }
+    if (args.observed_words.is_some() || args.observed_images.is_some())
+        && args.observed_store.is_none()
+    {
+        return Err(crate::CommandError::Message(
+            "--observed-words/--observed-images require --observed-store".to_owned(),
         ));
     }
     super::gate_rom_recompile::field_probe::build(args).map_err(crate::CommandError::Message)

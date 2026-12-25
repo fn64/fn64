@@ -418,6 +418,28 @@ pub struct DynamicMappedBlockViewV1<'a> {
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 impl DynamicMappedBlockViewV1<'_> {
+    #[inline]
+    pub const fn first_pa(&self) -> PhysicalWordAddr {
+        self.first_pa
+    }
+
+    #[inline]
+    pub const fn disposition(&self) -> AdmissionDisposition {
+        self.disposition
+    }
+
+    #[inline]
+    pub fn last_pa(&self) -> Option<PhysicalWordAddr> {
+        self.instrs.last().map(|item| item.pa)
+    }
+
+    #[inline]
+    pub fn instruction_physical_addrs(
+        &self,
+    ) -> impl ExactSizeIterator<Item = PhysicalWordAddr> + Clone + '_ {
+        self.instrs.iter().map(|item| item.pa)
+    }
+
     pub fn instruction_identities(
         &self,
     ) -> impl ExactSizeIterator<Item = InstructionWordIdentity> + Clone + '_ {

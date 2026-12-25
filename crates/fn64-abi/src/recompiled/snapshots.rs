@@ -1609,6 +1609,8 @@ fn track_catalog_nested_mutation<R>(
 /// Replace RDRAM from a save state. Executable generations over changed bytes
 /// are journaled and invalidated like any other host write.
 pub(crate) fn track_save_state_load(rdram: &mut [u8], saved: &[u8]) {
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::observed_code::invalidate_observed_code_active_cache();
     track_catalog_nested_mutation(
         rdram,
         |rdram| rdram.copy_from_slice(saved),

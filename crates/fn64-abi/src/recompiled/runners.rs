@@ -1147,6 +1147,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                             ));
                         }
                         live.record_dynamic_block_execution_fast(attempted, dynamic);
+                        observed_code::record_dynamic_block(attempted.pc, dynamic, ctx, mem);
                         if dynamic.run.instructions > 0
                             && live.dynamic_withheld_static_key.get() == Some(attempted)
                         {

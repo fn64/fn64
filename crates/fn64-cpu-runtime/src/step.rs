@@ -214,6 +214,21 @@ impl PendingSlot {
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 impl SteppedWord {
+    #[inline]
+    pub const fn pc(&self) -> CodeAddress {
+        self.pc
+    }
+
+    #[inline]
+    pub const fn physical(&self) -> u32 {
+        self.physical
+    }
+
+    #[inline]
+    pub const fn word(&self) -> u32 {
+        self.word
+    }
+
     /// Translate and read the word at `pc`. Changes nothing.
     pub fn fetch(
         ctx: &RecompContext,

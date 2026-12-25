@@ -9,6 +9,7 @@ use super::*;
 mod captured;
 #[cfg(feature = "turn-check")]
 mod observed_turns;
+mod play_observed;
 mod turn_writes;
 
 #[allow(unused_variables, unused_mut, unused_labels, unused_parens, clippy::all)]

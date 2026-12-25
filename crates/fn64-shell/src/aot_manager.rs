@@ -206,6 +206,84 @@ impl ObservedPlanDigest {
     }
 }
 
+const OBSERVED_PLAN_SCHEMA: &str = "fn64.observed-plan.v1";
+
+#[derive(Deserialize)]
+struct PersistedObservedPlanPage {
+    va_start: u32,
+    pa_start: u32,
+    byte_len: u32,
+    page_sha256: String,
+    multi_version: bool,
+}
+
+#[derive(Deserialize)]
+struct PersistedObservedPlan {
+    schema: String,
+    rom_sha256: String,
+    word_limit: usize,
+    image_limit: usize,
+    plan_sha256: String,
+    pages: Vec<PersistedObservedPlanPage>,
+}
+
+fn update_len_prefixed_sha256(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn compute_observed_plan_sha256(plan: &PersistedObservedPlan) -> String {
+    let mut hasher = Sha256::new();
+    update_len_prefixed_sha256(&mut hasher, b"fn64.observed-plan-identity.v1");
+    update_len_prefixed_sha256(&mut hasher, plan.schema.as_bytes());
+    update_len_prefixed_sha256(&mut hasher, plan.rom_sha256.as_bytes());
+    hasher.update((plan.word_limit as u64).to_be_bytes());
+    hasher.update((plan.image_limit as u64).to_be_bytes());
+    let mut canonical: Vec<&PersistedObservedPlanPage> = plan.pages.iter().collect();
+    canonical.sort_by(|a, b| {
+        (a.va_start, a.pa_start, a.byte_len, &a.page_sha256, a.multi_version).cmp(&(
+            b.va_start,
+            b.pa_start,
+            b.byte_len,
+            &b.page_sha256,
+            b.multi_version,
+        ))
+    });
+    hasher.update((canonical.len() as u64).to_be_bytes());
+    for page in canonical {
+        hasher.update(page.va_start.to_be_bytes());
+        hasher.update(page.pa_start.to_be_bytes());
+        hasher.update(page.byte_len.to_be_bytes());
+        update_len_prefixed_sha256(&mut hasher, page.page_sha256.as_bytes());
+        hasher.update([u8::from(page.multi_version)]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Read and verify `<observed_dir>/plan.json` for `sha`. Returns `None` if
+/// absent, empty, corrupt, for another ROM, or if `plan_sha256` does not match
+/// the recomputed digest.
+fn read_verified_observed_plan_digest(observed_dir: &Path, sha: &str) -> ObservedPlanDigest {
+    let plan_path = observed_dir.join("plan.json");
+    let Ok(raw) = std::fs::read(&plan_path) else {
+        return ObservedPlanDigest::none();
+    };
+    let Ok(plan) = serde_json::from_slice::<PersistedObservedPlan>(&raw) else {
+        return ObservedPlanDigest::none();
+    };
+    if plan.schema != OBSERVED_PLAN_SCHEMA
+        || plan.rom_sha256 != sha
+        || plan.pages.is_empty()
+        || !CapturePolicy::is_sha256_hex(&plan.plan_sha256)
+    {
+        return ObservedPlanDigest::none();
+    }
+    if compute_observed_plan_sha256(&plan) != plan.plan_sha256 {
+        return ObservedPlanDigest::none();
+    }
+    ObservedPlanDigest(Some(plan.plan_sha256))
+}
+
 /// What a build is a build by. The builder reports it, receipts and failures
 /// record it, and only an equal one counts for this process. Records from
 /// before profile and overlays were kept are another engine's.
@@ -310,19 +388,34 @@ impl Cache {
         self.dir(sha).join("scratch")
     }
 
+    /// Private runtime-observed code store for `sha`.
+    fn observed_dir(&self, sha: &str) -> PathBuf {
+        self.dir(sha).join("observed")
+    }
+
     /// Whether this engine could have stored a build here.
     fn has_any(&self) -> bool {
         !self.revision.is_empty() && exists(&self.root).unwrap_or(false)
     }
 
-    fn identity(&self) -> CacheIdentity {
+    fn observed_plan_digest_for(&self, sha: &str) -> ObservedPlanDigest {
+        if self.observed_plan_digest.0.is_some() {
+            return self.observed_plan_digest.clone();
+        }
+        if self.overlays != "native" {
+            return ObservedPlanDigest::none();
+        }
+        read_verified_observed_plan_digest(&self.observed_dir(sha), sha)
+    }
+
+    fn identity_for(&self, sha: &str) -> CacheIdentity {
         CacheIdentity {
             timing_revision: fn64_boot_harness::field_replay::TIMING_REVISION.to_owned(),
             engine_revision: self.revision.clone(),
             profile: PROFILE.to_owned(),
             overlays: self.overlays.to_owned(),
             capture_policy: self.capture_policy.clone(),
-            observed_plan_digest: self.observed_plan_digest.clone(),
+            observed_plan_digest: self.observed_plan_digest_for(sha),
         }
     }
 
@@ -370,12 +463,11 @@ impl Cache {
     }
 
     fn standing(&self, sha: &str) -> Standing {
+        let expected = self.identity_for(sha);
         let failure = std::fs::read(self.failure(sha))
             .ok()
             .and_then(|text| serde_json::from_slice::<FailureRecord>(&text).ok())
-            .filter(|failure| {
-                failure.schema == FAILURE_SCHEMA && failure.identity == self.identity()
-            });
+            .filter(|failure| failure.schema == FAILURE_SCHEMA && failure.identity == expected);
         // First: a build that crashed at the start is still there.
         if let Some(failure) = failure {
             return Standing::Failed(failure.reason);
@@ -455,7 +547,7 @@ impl Cache {
         use std::io::Write as _;
         let record = FailureRecord {
             schema: FAILURE_SCHEMA.to_owned(),
-            identity: self.identity(),
+            identity: self.identity_for(sha),
             reason: reason.to_owned(),
         };
         new_file(&self.failure(sha))?.write_all(&serde_json::to_vec_pretty(&record)?)
@@ -528,7 +620,7 @@ impl Cache {
     /// is intact.
     fn intact(&self, sha: &str) -> Option<Receipt> {
         let receipt = self.read_receipt(sha)?;
-        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != self.identity() {
+        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != self.identity_for(sha) {
             return None;
         }
         let bytes = std::fs::read(self.executable(sha)).ok()?;
@@ -548,10 +640,10 @@ impl Cache {
 
     /// Write the receipt of the finished build at `built` beside it, so a full
     /// disk leaves the earlier build alone.
-    fn stage(&self, built: &Path, build_secs: f64) -> std::io::Result<()> {
+    fn stage(&self, built: &Path, identity: CacheIdentity, build_secs: f64) -> std::io::Result<()> {
         let receipt = Receipt {
             schema: RECEIPT_SCHEMA.to_owned(),
-            identity: self.identity(),
+            identity,
             executable_sha256: hex_digest(&std::fs::read(built)?),
             build_secs,
         };
@@ -1009,12 +1101,14 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn command(
         &self,
         build: &Identity,
         rom: &Path,
         out: &Path,
         scratch: &Path,
+        observed_store: Option<&Path>,
         jobs: usize,
         pace: Pace,
     ) -> Command {
@@ -1040,6 +1134,9 @@ impl Engine {
             .env("TMPDIR", scratch)
             .env("FN64_RECOMPILE_JOBS", jobs.to_string())
             .env_remove("FN64_BOOT_CAPTURE_RECEIPT");
+        if let Some(store) = observed_store.filter(|_| build.overlays == "native") {
+            command.arg("--observed-store").arg(store);
+        }
         let mut path = vec![self.toolchain_bin.clone()];
         path.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
@@ -1768,7 +1865,11 @@ impl Shared {
         std::fs::write(&staged_rom, &image.bytes).map_err(io("cannot stage the ROM"))?;
         let log = dir.join("build.log");
         let stderr = new_file(&log).map_err(io("cannot create the build log"))?;
-        let identity = self.cache.identity();
+        let expected_identity = self.cache.identity_for(sha);
+        let observed_dir = self.cache.observed_dir(sha);
+        let observed_store = (expected_identity.observed_plan_digest.0.is_some()
+            && observed_dir.join("plan.json").is_file())
+        .then_some(observed_dir.as_path());
         let jobs = {
             let mut state = self.state();
             match self.uninterrupted(&mut state, rom)?.build.job.reason {
@@ -1776,7 +1877,15 @@ impl Shared {
                 _ => (self.cores / self.worker_limit).max(1),
             }
         };
-        let command = engine.command(&identity, &staged_rom, &out, &scratch, jobs, pace);
+        let command = engine.command(
+            &expected_identity,
+            &staged_rom,
+            &out,
+            &scratch,
+            observed_store,
+            jobs,
+            pace,
+        );
 
         let mut last = None;
         let (status, _) = self.supervise(rom, &command, stderr, None, |line| {
@@ -1799,13 +1908,15 @@ impl Shared {
                         "the compiler built {rom_sha256}, not this ROM ({sha})"
                     )));
                 }
-                if identity != self.cache.identity() || dirty != "false" {
+                if identity != expected_identity || dirty != "false" {
                     return Err(Stop::Rejected(format!(
                         "the compiler is not this engine's: it reports {identity:?}, dirty {dirty}"
                     )));
                 }
                 const WHAT: &str = "cannot store the native game";
-                self.cache.stage(&out, build_secs).map_err(io(WHAT))?;
+                self.cache
+                    .stage(&out, expected_identity, build_secs)
+                    .map_err(io(WHAT))?;
                 let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
                 // The interleaving closed here: the build is cancelled while it
                 // waits for a launch to let go of that lock. No cancellation
@@ -2378,7 +2489,8 @@ pub(crate) mod tests {
                 "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n\
                  [ \"$1\" = --out ] && OUT=$2; [ \"$1\" = --rom ] && ROM=$2\n\
                  [ \"$1\" = --profile ] && AS_PROFILE=$2\n\
-                 [ \"$1\" = --overlays ] && AS_OVERLAYS=$2; shift; done\n\
+                 [ \"$1\" = --overlays ] && AS_OVERLAYS=$2\n\
+                 [ \"$1\" = --observed-store ] && AS_OBSERVED_STORE=$2; shift; done\n\
                  SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\nB={}\nAS_CLOCK={}\n\
                  game() {{ cp $B/game.sh $OUT; echo \"# $1\" >> $OUT; chmod +x $OUT; }}\n\
                  {script}\n",
@@ -2495,7 +2607,7 @@ pub(crate) mod tests {
             let built = self.dir.path().join("built");
             std::fs::copy(self.dir.path().join("game.sh"), &built).unwrap();
             std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o755)).unwrap();
-            cache.stage(&built, 1.0).unwrap();
+            cache.stage(&built, cache.identity_for(&sha), 1.0).unwrap();
             cache.commit(&sha, &built).unwrap();
             sha
         }
@@ -2535,7 +2647,7 @@ pub(crate) mod tests {
     impl Cache {
         /// As a build does once it is its turn, and a trial after it.
         fn publish(&self, sha: &str, built: &Path, build_secs: f64) -> std::io::Result<()> {
-            self.stage(built, build_secs)?;
+            self.stage(built, self.identity_for(sha), build_secs)?;
             let lock = self.lock_file(sha, PUBLISH_LOCK)?;
             lock.lock()?;
             self.commit(sha, built)?;
@@ -2926,6 +3038,159 @@ pub(crate) mod tests {
         };
         assert_eq!(with_observed.standing(&sha), Standing::Stale);
         assert!(with_observed.lookup(&sha).is_none());
+    }
+
+    #[test]
+    fn persisted_observed_plan_busts_cache_passes_store_and_matches_runtime_digest() {
+        let write_plan = |observed_dir: &Path, rom_sha: &str, va: u32, page_sha: &str| -> String {
+            std::fs::create_dir_all(observed_dir).unwrap();
+            let persisted = PersistedObservedPlan {
+                schema: OBSERVED_PLAN_SCHEMA.to_owned(),
+                rom_sha256: rom_sha.to_owned(),
+                word_limit: 256 * 1024,
+                image_limit: 256,
+                plan_sha256: String::new(),
+                pages: vec![PersistedObservedPlanPage {
+                    va_start: va,
+                    pa_start: va & 0x1fff_ffff,
+                    byte_len: 4096,
+                    page_sha256: page_sha.to_owned(),
+                    multi_version: false,
+                }],
+            };
+            let digest = compute_observed_plan_sha256(&persisted);
+            #[cfg(feature = "runtime-rom")]
+            {
+                let mut rt_plan = fn64_cpu_runtime::ObservedPlanV1 {
+                    schema: OBSERVED_PLAN_SCHEMA.to_owned(),
+                    rom_sha256: rom_sha.to_owned(),
+                    word_limit: 256 * 1024,
+                    image_limit: 256,
+                    total_dynamic_instructions: 100_000,
+                    plan_sha256: String::new(),
+                    pages: vec![fn64_cpu_runtime::ObservedPlanPageV1 {
+                        va_start: va,
+                        pa_start: va & 0x1fff_ffff,
+                        byte_len: 4096,
+                        page_sha256: page_sha.to_owned(),
+                        executed_instructions: 100_000,
+                        executions: 25_000,
+                        admissions: 1,
+                        executed_words: 32,
+                        multi_version: false,
+                    }],
+                };
+                rt_plan.plan_sha256 = rt_plan.compute_plan_sha256();
+                assert_eq!(
+                    digest, rt_plan.plan_sha256,
+                    "shell and runtime observed plan digests must match byte-for-byte"
+                );
+            }
+            let payload = serde_json::json!({
+                "schema": OBSERVED_PLAN_SCHEMA,
+                "rom_sha256": rom_sha,
+                "word_limit": 256 * 1024,
+                "image_limit": 256,
+                "total_dynamic_instructions": 100_000,
+                "plan_sha256": digest,
+                "pages": [{
+                    "va_start": va,
+                    "pa_start": va & 0x1fff_ffff,
+                    "byte_len": 4096,
+                    "page_sha256": page_sha,
+                    "executed_instructions": 100_000,
+                    "executions": 25_000,
+                    "admissions": 1,
+                    "executed_words": 32,
+                    "multi_version": false,
+                }],
+            });
+            std::fs::write(
+                observed_dir.join("plan.json"),
+                serde_json::to_vec_pretty(&payload).unwrap(),
+            )
+            .unwrap();
+            digest
+        };
+
+        // Builder echoes observed_plan_digest from $AS_OBSERVED_STORE/plan.json when passed.
+        let bench = Bench::new(
+            r#"echo "${AS_OBSERVED_STORE:-none}" >> "$B/stores"
+game obs
+OBS_FIELD=""
+if [ -n "$AS_OBSERVED_STORE" ]; then
+  DIGEST=$(sed -n 's/.*"plan_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$AS_OBSERVED_STORE/plan.json" | head -n 1)
+  OBS_FIELD=",\"observed_plan_digest\":\"$DIGEST\""
+fi
+echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"timing_revision\":\"$AS_CLOCK\",\"fn64_sha\":\"0123abcd\",\"dirty\":\"false\",\"profile\":\"$AS_PROFILE\",\"overlay_policy\":\"$AS_OVERLAYS\",\"build_secs\":1.0${OBS_FIELD}}"
+"#,
+        );
+        let rom = bench.rom("a.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let cache = bench.cache(REVISION);
+
+        // Build 1: no observed/plan.json -> plain native build succeeds.
+        let manager = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager.shelve(shelf(&[(&rom, Source::Played)]));
+        until("ready plain", || manager.phase(&rom) == Some(Phase::Ready));
+        assert_eq!(cache.standing(&sha), Standing::Current);
+        assert!(cache.read_receipt(&sha).unwrap().identity.observed_plan_digest.is_none());
+
+        // Write observed/plan.json (Plan 1) -> CacheIdentity immediately busts!
+        let obs_dir = cache.observed_dir(&sha);
+        let digest_1 = write_plan(&obs_dir, &sha, 0x8020_0000, &"1".repeat(64));
+        assert_eq!(cache.standing(&sha), Standing::Stale);
+        assert!(cache.lookup(&sha).is_none());
+
+        // Build 2: manager rebuilds passing --observed-store and binds digest_1.
+        drop(manager);
+        let manager2 = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager2.shelve(shelf(&[(&rom, Source::Played)]));
+        until("ready obs1", || manager2.phase(&rom) == Some(Phase::Ready));
+        assert_eq!(cache.standing(&sha), Standing::Current);
+        assert_eq!(
+            cache.read_receipt(&sha).unwrap().identity.observed_plan_digest,
+            ObservedPlanDigest(Some(digest_1.clone()))
+        );
+
+        // Update observed/plan.json (Plan 2 with different page digest) -> busts again!
+        let digest_2 = write_plan(&obs_dir, &sha, 0x8020_0000, &"2".repeat(64));
+        assert_ne!(digest_1, digest_2);
+        assert_eq!(cache.standing(&sha), Standing::Stale);
+        assert!(cache.lookup(&sha).is_none());
+
+        // Tampered plan_sha256 is rejected safely (falls back to None, does not trust fake digest).
+        std::fs::write(
+            obs_dir.join("plan.json"),
+            format!(
+                r#"{{"schema":"{OBSERVED_PLAN_SCHEMA}","rom_sha256":"{sha}","word_limit":262144,"image_limit":256,"plan_sha256":"{}","pages":[{{"va_start":2149580800,"pa_start":2097152,"byte_len":4096,"page_sha256":"{}","multi_version":false}}]}}"#,
+                "f".repeat(64),
+                "2".repeat(64)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            cache.observed_plan_digest_for(&sha),
+            ObservedPlanDigest::none()
+        );
+
+        let stores = std::fs::read_to_string(bench.dir.path().join("stores")).unwrap();
+        let lines: Vec<&str> = stores.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "none");
+        assert_eq!(PathBuf::from(lines[1]), obs_dir);
     }
 
     /// Apps before #1041 built with `--overlays dynamic`.
@@ -4386,7 +4651,7 @@ pub(crate) mod tests {
                     let (cache, sha) = (bench.cache(REVISION), rom_sha256(&rom).unwrap());
                     let built = bench.dir.path().join("built");
                     std::fs::write(&built, "better").unwrap();
-                    cache.stage(&built, 1.0).unwrap();
+                    cache.stage(&built, cache.identity_for(&sha), 1.0).unwrap();
                     cache.commit(&sha, &built).unwrap();
                 },
                 "tested",

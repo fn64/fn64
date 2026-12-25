@@ -271,6 +271,7 @@ pub mod load_table_use;
 pub mod loaders;
 pub mod materialized_image;
 pub mod missed_function_attribution;
+pub mod observed_store;
 pub mod oot_reference;
 pub mod overlay_load_mapping;
 pub mod overlay_recipe;

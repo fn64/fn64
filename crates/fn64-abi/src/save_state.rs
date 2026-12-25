@@ -626,6 +626,8 @@ impl LoadableState {
         }
         self.check_session()?;
         apply(self.0)?;
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        crate::recompiled::invalidate_observed_code_active_cache();
         task_dispatch::rdp_cost_shadow::save_state_loaded();
         drop(vi::take_presented_source_field());
         drop(vi::take_presented_post_vi_field());

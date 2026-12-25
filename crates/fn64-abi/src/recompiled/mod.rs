@@ -2172,6 +2172,8 @@ mod execution;
 mod generated_overlays;
 mod host_memory;
 mod live_program;
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub(crate) mod observed_code;
 mod receipts;
 mod runners;
 mod snapshots;
@@ -2217,6 +2219,12 @@ pub use dynamic_bindings::*;
 pub use execution::*;
 pub use generated_overlays::*;
 pub use host_memory::{declare_guest_physical_write, read_guest_physical, write_guest_physical};
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub use observed_code::{
+    invalidate_observed_code_active_cache, is_observed_code_recording_enabled,
+    reset_observed_code_recorder, set_observed_code_recording_enabled, snapshot_observed_code,
+    take_observed_code,
+};
 pub use receipts::*;
 pub use runners::*;
 pub use snapshots::*;

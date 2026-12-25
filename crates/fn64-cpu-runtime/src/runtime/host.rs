@@ -941,7 +941,7 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
 /// change inside the watched executable ranges.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodePageStamp {
+pub struct CodePageStamp {
     view: RdramViewId,
     page_epoch: u64,
     external_writers: u64,
@@ -1499,7 +1499,7 @@ impl<'a> Rdram<'a> {
     /// `None` for a page outside RDRAM, whose bytes no epoch tracks.
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
-    pub(crate) fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
+    pub fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
         EXECUTION.with(|execution| {
             let state = &execution.guest_writes;
             Some(CodePageStamp {
@@ -1563,6 +1563,29 @@ impl<'a> Rdram<'a> {
         (physical_start..physical_end)
             .map(|physical| self.load_physical_bu(physical))
             .collect()
+    }
+
+    /// Snapshot one 4 KiB physical RDRAM page in canonical big-endian guest
+    /// byte order without heap allocation. Returns `false` if `physical_page`
+    /// is not 4 KiB-aligned or lies beyond this view's backing slice.
+    pub fn copy_physical_page_into(&self, physical_page: u32, dst: &mut [u8; 4096]) -> bool {
+        if !physical_page.is_multiple_of(4096) {
+            return false;
+        }
+        let Some(start) = usize::try_from(physical_page).ok() else {
+            return false;
+        };
+        let Some(end) = start.checked_add(4096) else {
+            return false;
+        };
+        let Some(src) = self.mem.get(start..end) else {
+            return false;
+        };
+        for (src_word, dst_word) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            let word = u32::from_ne_bytes(src_word.try_into().unwrap());
+            dst_word.copy_from_slice(&word.to_be_bytes());
+        }
+        true
     }
 
     /// Translate a canonical KSEG0/KSEG1 address to its generated-code backing
