@@ -1446,19 +1446,30 @@ composition binds its materialized banks, digests, and generation identities
 to that actual runtime catalog.
 
 The cold CPU recompile gate's admitted-layout check re-reads the descriptor
-fields and requires the corroborated delta to match each declared destination
-when several physical tables were admitted. Exact duplicates and strict
-subsets can describe one layout. The lowest descriptor offset is retained for
-equivalent records. Combining separate fragments requires disjoint ROM source
-intervals and complete section recipes. As in `overlay_slots::SlotCatalog`,
-images with exactly the same virtual load start share a slot. Reconciliation
-checks the slot through its largest BSS end against every other slot in
-physical memory, including KSEG aliases. Each image retains its own recipe
-and generation. Slot reuse gives no authority to select an active image.
-Load-only records cannot establish those bounds. Conflicting section extents or
-mixed parse-shape mismatches (where one admitted table parses as complete
-section recipes and another does not) retain `NoUniqueAdmittedTable` and cannot
-be flattened through the gate's load-only fallback.
+fields when several physical tables were admitted. A delta vote that contradicts
+a declared destination refuses the layout. A vote that stayed open is accepted
+only for a complete section recipe, whose range equations corroborate the
+destination, as the single-table path already does. Exact duplicates and
+strict subsets can describe one layout. The lowest descriptor offset is retained
+for equivalent records. A table that is not a section recipe is set aside only
+when one admitted recipe table already states every one of its
+`(rom_start, rom_end, load_start)` claims.
+
+Combining separate fragments requires disjoint ROM source intervals and complete
+section recipes. Write extents through BSS may overlap within one KSEG, at equal
+or distinct load starts. Each image retains its own recipe, generation and
+`[load_start, bss_end)` invalidation range. The runtime activates a generation
+only after its text digest matches live memory, and that activation retires
+every overlapping range. It compares virtual ranges, so extents that alias the
+same physical memory through different KSEGs are still refused. Overlap gives no
+authority to select an active image. Load-only records cannot establish those
+bounds.
+
+Each refusal is `NoUniqueAdmittedTable` with an `AdmittedLayoutRefusal` naming
+the cause, such as `MixedNonRecipeTable`, `OpenDeltaConflict`,
+`ConflictingSectionBounds`, `OverlappingRomSource` or `CrossKsegAliasConflict`.
+When at least one admitted table parses as section recipes, a refusal cannot be
+flattened through the gate's load-only fallback.
 
 Re-measured on the local NTSC cartridge revisions listed in the compatibility
 tracker, Wave Race 64 (`NWRE`, revision 1) had two composed overlays starting

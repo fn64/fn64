@@ -8,6 +8,7 @@
 //! agree. A malformed or ambiguous table fails loudly; it never degrades to a
 //! simple linear mapping.
 
+pub use crate::overlay_regions::admitted_layout::AdmittedLayoutRefusal;
 use crate::overlay_regions::admitted_layout::{
     reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
 };
@@ -99,13 +100,29 @@ impl OverlayLoadRecipeV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayRecipeError {
-    NoUniqueAdmittedTable { admitted: usize },
-    DescriptorAddressOverflow { record: usize },
-    DescriptorOutsideRom { record: usize },
-    SourceFieldsChanged { record: usize },
-    UnalignedField { record: usize, value: u32 },
-    InvalidRangeRelations { record: usize },
-    LoadedExtentMismatch { record: usize },
+    NoUniqueAdmittedTable {
+        admitted: usize,
+        refusal: AdmittedLayoutRefusal,
+    },
+    DescriptorAddressOverflow {
+        record: usize,
+    },
+    DescriptorOutsideRom {
+        record: usize,
+    },
+    SourceFieldsChanged {
+        record: usize,
+    },
+    UnalignedField {
+        record: usize,
+        value: u32,
+    },
+    InvalidRangeRelations {
+        record: usize,
+    },
+    LoadedExtentMismatch {
+        record: usize,
+    },
 }
 
 fn read_u32(bytes: &[u8], offset: u32) -> Option<u32> {
@@ -239,7 +256,8 @@ pub fn parse_overlay_load_recipes_v1(
 }
 
 /// Recover recipes from one admitted layout. Multiple tables can describe
-/// the same records or independently proven, physically disjoint slots.
+/// the same records or independent slots, whose write extents may overlap within
+/// one KSEG but never alias across two.
 pub fn admitted_overlay_load_recipes_v1(
     rom_bytes: &[u8],
     recovery: &OverlayRecovery,
@@ -262,7 +280,7 @@ pub fn admitted_overlay_load_recipes_v1(
                 },
             ))
         },
-        |admitted| OverlayRecipeError::NoUniqueAdmittedTable { admitted },
+        |admitted, refusal| OverlayRecipeError::NoUniqueAdmittedTable { admitted, refusal },
     )
 }
 
@@ -478,24 +496,39 @@ mod tests {
         aliased.config.vram_hi = 0xa080_0000;
         assert_eq!(
             admitted_overlay_load_recipes_v1(&rom, &aliased),
-            Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2 })
+            Err(OverlayRecipeError::NoUniqueAdmittedTable {
+                admitted: 2,
+                refusal: AdmittedLayoutRefusal::CrossKsegAliasConflict,
+            })
         );
+        let nested = admitted_overlay_load_recipes_v1(
+            &rom,
+            &recovery(vec![
+                left.clone(),
+                separate_slot_member.clone(),
+                inside_larger_bss,
+            ]),
+        )
+        .unwrap();
         assert_eq!(
-            admitted_overlay_load_recipes_v1(
-                &rom,
-                &recovery(vec![
-                    left.clone(),
-                    separate_slot_member.clone(),
-                    inside_larger_bss
-                ])
-            ),
-            Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 3 })
+            nested
+                .iter()
+                .map(|recipe| (recipe.rom_start, recipe.load_start, recipe.bss_end))
+                .collect::<Vec<_>>(),
+            vec![
+                a,
+                b,
+                (shared_slot.0, a.1, a.2 - 0x40),
+                (0x20c0, a.2 - 0x40, a.2),
+            ],
+            "every overlapping image keeps its own write extent"
         );
         for (right, expected_sources) in [
             (separate_slot_member, vec![a.0, b.0, shared_slot.0]),
             (alias, vec![a.0]),
             (superset, vec![a.0, shared_slot.0]),
             (disjoint, vec![a.0, b.0]),
+            (overlapping_bss, vec![a.0, b.0]),
         ] {
             let parsed = admitted_overlay_load_recipes_v1(
                 &rom,
@@ -516,11 +549,12 @@ mod tests {
             assert_eq!(parsed, reversed);
         }
 
-        for conflict in [different_bss, overlapping_bss] {
-            assert_eq!(
-                admitted_overlay_load_recipes_v1(&rom, &recovery(vec![left.clone(), conflict])),
-                Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2 }),
-            );
-        }
+        assert_eq!(
+            admitted_overlay_load_recipes_v1(&rom, &recovery(vec![left, different_bss])),
+            Err(OverlayRecipeError::NoUniqueAdmittedTable {
+                admitted: 2,
+                refusal: AdmittedLayoutRefusal::ConflictingSectionBounds,
+            }),
+        );
     }
 }

@@ -1052,9 +1052,9 @@ fn admitted_load_only_arenas(
 ///
 /// Recipes with complete section/BSS extents are always preferred. When
 /// `admitted_overlay_load_recipes_v1` fails with
-/// `NoUniqueAdmittedTable { admitted: 2.. }`, at least one admitted table
-/// parsed as complete nine-word section recipes and reconciliation rejected
-/// contradictory or overlapping BSS/section extents; that error is fatal so
+/// `NoUniqueAdmittedTable { admitted: 2.., refusal }`, at least one admitted
+/// table parsed as complete nine-word section recipes and `refusal` names why
+/// the tables could not be combined; that error is fatal so
 /// declared mutable data and BSS bounds are never silently discarded into flat
 /// text. Only when no admitted table carries valid section recipes does this
 /// fall back to load-only mappings (table-wide first, then proven-bank
@@ -1078,7 +1078,7 @@ fn recover_gate_overlay_recipes(
             recipes,
             source: GateOverlayRecipeSource::AdmittedSectionRecipes,
         }),
-        Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.. }) => Err(format!(
+        Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.., .. }) => Err(format!(
             "recovering complete overlay load recipes: {error:?}"
         )),
         Err(recipe_error) => {
@@ -3226,7 +3226,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_gate_overlay_recipes_refuses_overlapping_bss_section_conflict_and_normalizes_v64() {
+    fn recover_gate_overlay_recipes_keeps_overlapping_bss_refuses_conflicts_and_normalizes_v64() {
         use fn64_discover::overlay_regions::{
             CandidateRecord, CandidateTable, DestinationFieldSemantics, SourceEndSemantics,
             TableAdmission,
@@ -3246,9 +3246,10 @@ mod tests {
             admitted: true,
         };
 
-        // 1. Overlapping declared BSS between two admitted 9-word section
-        //    tables (disjoint loaded images, overlapping BSS) must fail loudly
-        //    and NEVER degrade to load-only flat text.
+        // 1. Two admitted 9-word section tables with disjoint loaded images and
+        //    overlapping BSS keep each table's own write extent. Contradictory
+        //    bounds for one image must fail loudly and NEVER degrade to
+        //    load-only flat text.
         let mut rom = vec![0u8; 0x8000];
         let write_recipe = |buf: &mut [u8],
                             off: usize,
@@ -3284,12 +3285,14 @@ mod tests {
         };
         let t1 = mk_section_table(0x100, 0x2000, 0x3000, 0x8010_0000);
         let t2 = mk_section_table(0x200, 0x3000, 0x4000, 0x8010_2000);
-        let conflict_recovery = OverlayRecovery {
+        write_recipe(&mut rom, 0x300, 0x2000, 0x3000, 0x8010_0000, 0x8010_4004);
+        let t1_other_bss = mk_section_table(0x300, 0x2000, 0x3000, 0x8010_0000);
+        let recovery_of = |tables: [CandidateTable; 2]| OverlayRecovery {
             config: SearchConfig::aki_family(),
             delta_config: DeltaVoteConfig::default(),
             min_mapped_regions: 1,
-            candidate_tables: vec![t1.clone(), t2.clone()],
-            admissions: vec![make_admission(t1), make_admission(t2)],
+            candidate_tables: tables.to_vec(),
+            admissions: tables.map(make_admission).to_vec(),
         };
         let bank_a = PhysicalBank {
             bank: "recovered_overlay_0".to_string(),
@@ -3305,11 +3308,27 @@ mod tests {
             va_start: 0x8010_2000,
             va_end: 0x8010_3000,
         };
-        let err = recover_gate_overlay_recipes(&rom, &conflict_recovery, &[&bank_a, &bank_b])
-            .expect_err("overlapping declared BSS section recipes must not degrade to flat text");
+        let combined = recover_gate_overlay_recipes(
+            &rom,
+            &recovery_of([t1.clone(), t2]),
+            &[&bank_a, &bank_b],
+        )
+        .expect("same-KSEG overlapping write extents are per-generation");
+        assert!(matches!(
+            combined.source,
+            GateOverlayRecipeSource::AdmittedSectionRecipes
+        ));
+        assert_eq!(
+            combined.recipes.iter().map(|r| r.bss_end).collect::<Vec<_>>(),
+            [0x8010_4000, 0x8010_5000]
+        );
+        let err = recover_gate_overlay_recipes(&rom, &recovery_of([t1, t1_other_bss]), &[&bank_a])
+            .expect_err("contradictory section recipes must not degrade to flat text");
         assert!(
-            err.contains("NoUniqueAdmittedTable"),
-            "unexpected error for overlapping-BSS section recipes: {err}"
+            err.contains(
+                "NoUniqueAdmittedTable { admitted: 2, refusal: ConflictingSectionBounds }"
+            ),
+            "unexpected error for contradictory section recipes: {err}"
         );
 
         // 2. Byte-swapped `.v64` ROM bytes normalized via `fn64_discover::normalize`

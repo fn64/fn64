@@ -24,7 +24,7 @@
 
 use crate::hardware_address::direct_mapped_physical_span;
 use crate::overlay_regions::admitted_layout::{
-    reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
+    reconcile_admitted_layouts, AdmittedLayoutRefusal, OverlayExtent, OverlayLayout,
 };
 use crate::overlay_regions::{
     normalize_record_source_end, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
@@ -237,6 +237,7 @@ pub fn arena_invalidation_ranges(
 pub enum OverlayLoadMappingError {
     NoUniqueAdmittedTable {
         admitted: usize,
+        refusal: AdmittedLayoutRefusal,
     },
     DescriptorAddressOverflow {
         record: usize,
@@ -478,7 +479,7 @@ pub fn admitted_overlay_load_mappings_v1(
                 },
             ))
         },
-        |admitted| OverlayLoadMappingError::NoUniqueAdmittedTable { admitted },
+        |admitted, refusal| OverlayLoadMappingError::NoUniqueAdmittedTable { admitted, refusal },
     )
 }
 
@@ -510,11 +511,15 @@ pub fn proven_overlay_load_mappings_v1(
 ) -> Result<Vec<OverlayLoadMappingV1>, OverlayLoadMappingError> {
     let mut admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
     let admitted_count = admitted.len();
-    let ambiguous = || OverlayLoadMappingError::NoUniqueAdmittedTable {
+    let refuse = |refusal| OverlayLoadMappingError::NoUniqueAdmittedTable {
         admitted: admitted_count,
+        refusal,
     };
-    if admitted.is_empty() || proven_overlays.is_empty() {
-        return Err(ambiguous());
+    if admitted.is_empty() {
+        return Err(refuse(AdmittedLayoutRefusal::NoAdmittedTable));
+    }
+    if proven_overlays.is_empty() {
+        return Err(refuse(AdmittedLayoutRefusal::UnprovenLoadDestination));
     }
     admitted.sort_by_key(|a| {
         let table = &a.table;
@@ -537,7 +542,7 @@ pub fn proven_overlay_load_mappings_v1(
             let key = (record.rom_start, record.rom_end);
             if let Some(&existing) = agreed_dest.get(&key) {
                 if existing != record.vram_dest {
-                    return Err(ambiguous());
+                    return Err(refuse(AdmittedLayoutRefusal::ConflictingSectionBounds));
                 }
             } else {
                 agreed_dest.insert(key, record.vram_dest);
@@ -551,13 +556,13 @@ pub fn proven_overlay_load_mappings_v1(
         if rom_end <= rom_start
             || requested.insert((rom_start, rom_end), va_start).is_some()
         {
-            return Err(ambiguous());
+            return Err(refuse(AdmittedLayoutRefusal::OverlappingRomSource));
         }
     }
     let mut previous_end = 0u32;
     for &(start, end) in requested.keys() {
         if start < previous_end {
-            return Err(ambiguous());
+            return Err(refuse(AdmittedLayoutRefusal::OverlappingRomSource));
         }
         previous_end = end;
     }
@@ -626,13 +631,13 @@ pub fn proven_overlay_load_mappings_v1(
                 });
             }
             if candidate.vram_dest != expected_va {
-                return Err(ambiguous());
+                return Err(refuse(AdmittedLayoutRefusal::UnprovenLoadDestination));
             }
 
             let allocation_end = allocation_extent(&read, table)?;
             let image_end = expected_va
                 .checked_add(rom_end - rom_start)
-                .ok_or_else(ambiguous)?;
+                .ok_or_else(|| refuse(AdmittedLayoutRefusal::OutsideAddressWindow))?;
             let reach_end = match allocation_end {
                 Some(end) => image_end.max(end),
                 None => image_end,
@@ -641,7 +646,7 @@ pub fn proven_overlay_load_mappings_v1(
                 || reach_end > recovery.config.vram_hi
                 || direct_mapped_physical_span(expected_va, reach_end).is_none()
             {
-                return Err(ambiguous());
+                return Err(refuse(AdmittedLayoutRefusal::OutsideAddressWindow));
             }
 
             let loaded = rom_bytes.get(rom_start as usize..rom_end as usize).ok_or(
@@ -680,7 +685,7 @@ pub fn proven_overlay_load_mappings_v1(
     }
 
     if resolved.len() != requested.len() {
-        return Err(ambiguous());
+        return Err(refuse(AdmittedLayoutRefusal::UnprovenLoadDestination));
     }
     Ok(resolved.into_values().collect())
 }

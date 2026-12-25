@@ -148,7 +148,10 @@ fn cold_frontier_conflicting_destinations_for_the_same_source_are_rejected() {
     for pair in [vec![first.clone(), second.clone()], vec![second, first]] {
         assert_eq!(
             admitted_overlay_load_mappings_v1(&rom, &admitted_tables(pair)),
-            Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }),
+            Err(OverlayLoadMappingError::NoUniqueAdmittedTable {
+                admitted: 2,
+                refusal: AdmittedLayoutRefusal::ConflictingSectionBounds,
+            }),
         );
     }
 }
@@ -172,7 +175,10 @@ fn load_only_layout_accepts_aliases_but_refuses_unbounded_disjoint_writes() {
     let disjoint = admitted_tables(vec![left, right]);
     assert_eq!(
         admitted_overlay_load_mappings_v1(&rom, &disjoint),
-        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }),
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable {
+            admitted: 2,
+            refusal: AdmittedLayoutRefusal::UnboundedLoadOnlyFragments,
+        }),
     );
 }
 
@@ -606,7 +612,10 @@ fn proven_overlay_load_mappings_reconciles_fragments_and_ignores_unproven_record
     let wrong_va = [(0x2000, 0x2100, 0x8010_4000)];
     assert_eq!(
         proven_overlay_load_mappings_v1(&rom, &recovery, &wrong_va),
-        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 })
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable {
+            admitted: 2,
+            refusal: AdmittedLayoutRefusal::UnprovenLoadDestination,
+        })
     );
 
     // Contradicting destinations between two admitted tables are rejected.
@@ -616,7 +625,10 @@ fn proven_overlay_load_mappings_reconciles_fragments_and_ignores_unproven_record
     let conflicting = admitted_tables(vec![first, bad_second]);
     assert_eq!(
         proven_overlay_load_mappings_v1(&rom, &conflicting, &proven),
-        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 })
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable {
+            admitted: 2,
+            refusal: AdmittedLayoutRefusal::ConflictingSectionBounds,
+        })
     );
 }
 
@@ -639,7 +651,10 @@ fn arena_invalidation_ranges_merges_nested_slots_and_preserves_disjoint_arenas()
     ];
 
     let arenas = arena_invalidation_ranges(&mappings).unwrap();
-    assert_eq!(arenas, vec![0x8010_0000..0x8010_6000, 0x8020_0000..0x8020_1000]);
+    assert_eq!(
+        arenas,
+        vec![0x8010_0000..0x8010_6000, 0x8020_0000..0x8020_1000]
+    );
 
     // Missing load_start is still refused.
     let mut missing = mappings.clone();
