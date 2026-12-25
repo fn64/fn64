@@ -1469,7 +1469,7 @@ mod tests {
 
         let output = Command::new(env::current_exe().unwrap())
             .args([
-                "the_environment_receipt_is_still_refused",
+                "commands::gate_rom_recompile::field_probe::tests::the_environment_receipt_is_still_refused",
                 "--exact",
                 "--nocapture",
             ])
@@ -1478,6 +1478,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
     }
 
     #[test]
