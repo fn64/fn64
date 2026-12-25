@@ -1439,7 +1439,7 @@ fn unsupported_wide_and_partial_word_mmio_accesses_trap_before_any_side_effect()
         |mem| {
             let _ = mem.load_d(0xffff_ffff_a400_0000);
         },
-        |mem| mem.store_d(0xffff_ffff_bfc0_07c0, 1),
+        |mem| mem.store_d(0xffff_ffff_8400_0000, 1),
         |mem| mem.store_wl(0xffff_ffff_a440_0001, 1),
         |mem| mem.store_wr(0xffff_ffff_a440_0002, 1),
     ];
@@ -1461,6 +1461,17 @@ fn unsupported_wide_and_partial_word_mmio_accesses_trap_before_any_side_effect()
         MMIO_CALLS.with(std::cell::Cell::get),
         2,
         "full-selector SWL/SWR must issue one write each with no MMIO pre-read"
+    );
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    mem.store_d(0xffff_ffff_bfc0_07c0, 0x1122_3344_5566_7788);
+    mem.store_d(0xffff_ffff_a3f0_0008, 0x1122_3344_5566_7788);
+    assert_eq!(
+        MMIO_WRITES.with(|writes| writes.borrow().clone()),
+        vec![
+            (0xffff_ffff_bfc0_07c0, 0x1122_3344),
+            (0xffff_ffff_a3f0_0008, 0x1122_3344),
+            (0xffff_ffff_a3f0_000c, 0x5566_7788),
+        ]
     );
     assert!(OBSERVED_WRITES.with(|writes| writes.borrow().is_empty()));
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);

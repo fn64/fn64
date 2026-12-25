@@ -677,6 +677,68 @@ fn cop2_cases() -> Vec<Case> {
     cases
 }
 
+/// A device sees the upper word of a doubleword store. The RDRAM registers see
+/// both, and answer reads of every width. A device in the harness reads as its
+/// address and lists what it is sent.
+fn device_cases() -> Vec<Case> {
+    const RDRAM_REGISTERS: u64 = 0xffff_ffff_a3f0_0000;
+    const CACHED_RDRAM_REGISTERS: u64 = 0xffff_ffff_83f0_0000;
+    const PIF_ROM: u64 = 0xffff_ffff_bfc0_0000;
+    const PI_END: u64 = 0x9000_0000_7fff_fff8;
+    const V: u64 = 0x2222_2222_2222_2222;
+    const KX: u32 = 1 << 7;
+    let value = 0x0123_4567_89ab_cdef;
+    let store = |name: &str, op: u32, at: u64, sent: &[(u64, u32)]| Case {
+        name: format!("{name} to {at:#x}"),
+        words: vec![op << 26 | A0 << 21 | A1 << 16, JR_RA, NOP],
+        status: KX,
+        args: [at, value, 0, 0],
+        want: sent
+            .iter()
+            .fold(returns(V, 0x3333_3333_3333_3333), |want, (at, word)| {
+                format!("{want}, {word:#x} sent to {at:#x}")
+            }),
+    };
+    let load = |name: &str, op: u32, at: u64, offset: u32, seen: u64| Case {
+        name: format!("{name} at {at:#x} + {offset}"),
+        words: vec![op << 26 | A0 << 21 | V0 << 16 | offset, JR_RA, NOP],
+        status: KX,
+        args: [at, 0, 0, 0],
+        want: returns(seen, 0x3333_3333_3333_3333),
+    };
+    let mut cases: Vec<Case> = [
+        0xffff_ffff_a400_0000,
+        0xffff_ffff_a440_0000,
+        0xffff_ffff_b000_0000,
+        0xffff_ffff_bfc0_07c0,
+        PI_END,
+    ]
+    .into_iter()
+    .map(|at| store("sd", 0x3f, at, &[(at, 0x0123_4567)]))
+    .collect();
+    for at in [RDRAM_REGISTERS, CACHED_RDRAM_REGISTERS] {
+        let sent = [(at, 0x0123_4567), (at + 4, 0x89ab_cdef)];
+        cases.push(store("sd", 0x3f, at, &sent));
+        let word = at & 0xffff_ffff;
+        let both = word << 32 | (word + 4);
+        cases.extend([
+            load("ld", 0x37, at, 0, both),
+            load("lwl", 0x22, at, 1, sign_extended(word << 8 | 0x22)),
+            load("lwr", 0x26, at, 2, 0x2200_0000 | word >> 8),
+            load("ldl", 0x1a, at, 3, both << 24 | 0x22_2222),
+            load("ldr", 0x1b, at, 4, 0x22_2222 << 40 | both >> 24),
+        ]);
+    }
+    cases.push(store("sw", 0x2b, PIF_ROM, &[(PIF_ROM, 0x89ab_cdef)]));
+    cases.push(store("sw", 0x2b, PI_END, &[(PI_END, 0x89ab_cdef)]));
+    for (name, op) in [("lw", 0x23), ("ll", 0x30)] {
+        // The harness answers with the low half of the address.
+        cases.push(load(name, op, PI_END, 0, 0x7fff_fff8));
+        cases.push(load(name, op, PI_END_MAPPED, 0, 0x7fff_fff8));
+    }
+    cases
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -717,6 +779,7 @@ fn cases() -> Vec<Case> {
     cases.extend(odd_double_cases());
     cases.extend(fcr_cases());
     cases.extend(cop2_cases());
+    cases.extend(device_cases());
     cases
 }
 

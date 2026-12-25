@@ -70,11 +70,19 @@ fn is_unpopulated_rdram_window(vaddr: u64) -> bool {
         .is_some_and(|physical| (0x0080_0000..0x03F0_0000).contains(&physical))
 }
 
-/// Absent PI Domain 1 Address 3 window (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
+/// A physical address that KSEG1 does not reach, from uncached XKPHYS. That is how
+/// `fn64_cpu_runtime` names one, a TLB mapping included.
+fn above_kseg1_physical(vaddr: u64) -> Option<u32> {
+    (vaddr >> 32 == 0x9000_0000 && (0x2000_0000..0x8000_0000).contains(&(vaddr as u32)))
+        .then_some(vaddr as u32)
+}
+
+/// Absent PI Domain 1 Address 3 window (`0x1FD0_0000..=0x7FFF_FFFF`, e.g.
 /// IS-Viewer / devkit debug buffer at `0x1FF0_0000`). Retail cartridges have
 /// no device mapped here; reads return PI open-bus and writes are discarded.
 fn pi_dom1_addr3_physical(vaddr: u64) -> Option<u32> {
-    canonical_direct_physical(vaddr).filter(|physical| (0x1FD0_0000..=0x1FFF_FFFF).contains(physical))
+    above_kseg1_physical(vaddr)
+        .or_else(|| canonical_direct_physical(vaddr).filter(|physical| *physical >= 0x1FD0_0000))
 }
 
 /// Direct cached/uncached CPU views of PI Domain 2 Address 2
@@ -263,7 +271,7 @@ pub(crate) fn mmio_access_cycles(
     vaddr: u64,
     access: fn64_runtime::device::access_cost::MmioAccess,
 ) -> u32 {
-    let physical = (vaddr as u32) & 0x1FFF_FFFF;
+    let physical = above_kseg1_physical(vaddr).unwrap_or(vaddr as u32 & 0x1FFF_FFFF);
     fn64_runtime::device::access_cost::mmio_access_cycles(physical, access, |domain| {
         with_host(|host| host.device_fabric.pi_domain_timing(domain))
     })
@@ -415,6 +423,10 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
 }
 
 pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) -> bool {
+    if above_kseg1_physical(vaddr).is_some() {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom1_discard");
+        return true;
+    }
     let offset = RdramAddr::from_gpr(vaddr).offset();
     if offset < fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32 {
         return false;
@@ -451,6 +463,11 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
                     )
                 })
         });
+        return true;
+    }
+    if canonical_direct_physical(vaddr).is_some_and(|at| (0x1FC0_0000..0x1FC0_07C0).contains(&at)) {
+        // The PIF has locked its boot ROM before a game runs, and nothing takes
+        // the write (docs/HARDWARE-AMBIGUITY.md, 39).
         return true;
     }
     if let Some(offset) = cartridge_rom_window_offset(vaddr) {

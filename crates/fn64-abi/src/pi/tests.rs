@@ -1028,6 +1028,35 @@ fn cartridge_write_latch_returns_the_first_word_once_across_addresses() {
     assert_eq!(read_raw_mmio_word(status), Some(0));
 }
 
+/// nemu64-test's "cart-writing: Write32 (outside of ROM), Read32".
+#[test]
+fn a_write_to_the_locked_pif_rom_leaves_the_cartridge_latch_alone() {
+    load_rom(vec![0x11; 64]);
+    let cart = 0xffff_ffff_b000_0000;
+    for pif_rom in [0xffff_ffff_bfc0_0000, 0xffff_ffff_bfc0_07bc] {
+        assert!(write_raw_mmio_word(pif_rom, 0xbadc_0ffe));
+        assert!(write_raw_mmio_word(cart, 0xdecaf));
+        assert_eq!(read_raw_mmio_word(cart), Some(0xdecaf));
+        assert_eq!(read_raw_mmio_word(cart), Some(0x1111_1111));
+    }
+}
+
+#[test]
+fn the_pi_answers_up_to_the_end_of_its_domain() {
+    load_rom(vec![0x11; 64]);
+    for physical in [0x2000_0000u32, 0x3000_0000, 0x7fff_fff8] {
+        let at = 0x9000_0000_0000_0000 | u64::from(physical);
+        assert!(write_raw_mmio_word(at, 1));
+        assert_eq!(
+            read_raw_mmio_word(at),
+            Some((physical & 0xffff) * 0x1_0001),
+            "{at:#x}"
+        );
+    }
+    let cart = 0xffff_ffff_b000_0000;
+    assert_eq!(read_raw_mmio_word(cart), Some(0x1111_1111));
+}
+
 #[test]
 fn cartridge_write_latch_expires_with_the_bus_and_clears_on_pi_reset() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());

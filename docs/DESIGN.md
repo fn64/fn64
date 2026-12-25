@@ -5638,9 +5638,10 @@ the renderer side only: only the documented 16-bit visible-LSB replication is
 modeled here; byte and word stores remain range notifications without inferred
 hidden-bit effects. A backend must explicitly return whether it applied a
 Rust-owned sidecar, so native RT64's separate ownership cannot become a silent
-parity claim. Raw RCP and PIF registers remain word-only in both lanes:
-subword, doubleword, and partial unaligned stores trap before any device side
-effect.
+parity claim. Raw RCP and PIF registers take words, bytes, halfwords and, in
+an uncached SD, the upper word of a doubleword. Doubleword loads and partial
+unaligned stores trap before any device side effect
+(`docs/HARDWARE-AMBIGUITY.md`, 39).
 
 ## 4. A/B migration: link-time swap over identical `RecompiledFuncs`
 

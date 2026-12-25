@@ -4,6 +4,21 @@
 const VRAM: u32 = 0x8000_1000;
 /// A page of KUSEG that entry 0 maps to physical 0x2000.
 const MAPPED: u64 = 0x0040_0000;
+/// A KUSEG address that entry 1 maps to physical 0x7fff_fff8.
+const PI_END_MAPPED: u64 = 0x0060_0ff8;
+
+thread_local! {
+    static SENT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn device_read(vaddr: u64) -> Option<u32> {
+    Some(vaddr as u32)
+}
+
+fn device_write(vaddr: u64, value: u32) -> bool {
+    SENT.with_borrow_mut(|sent| *sent += &format!(", {value:#x} sent to {vaddr:#x}"));
+    true
+}
 
 /// A context whose read-only and hardware-owned bits are not zero.
 fn context(status: u32, args: [u64; 4]) -> RecompContext {
@@ -29,6 +44,15 @@ fn context(status: u32, args: [u64; 4]) -> RecompContext {
             entry_lo1: 0x3 << 6 | 0b111,
         },
     );
+    ctx.tlb_entries.write(
+        1,
+        TlbEntryRaw {
+            page_mask: 0,
+            entry_hi: PI_END_MAPPED & !0x1fff,
+            entry_lo0: 0x7_ffff << 6 | 0b111,
+            entry_lo1: 0x7_ffff << 6 | 0b111,
+        },
+    );
     ctx
 }
 
@@ -45,6 +69,8 @@ fn report<E: std::fmt::Debug>(
 ) -> (String, String) {
     let mut ctx = context(status, args);
     let mut storage = vec![0u8; 0x4000];
+    fn64_cpu_runtime::set_mmio_hooks(Some(device_read), Some(device_write));
+    SENT.take();
     // A read of Count sees the stalls that earlier runs in this thread booked.
     fn64_cpu_runtime::runtime::take_mmio_stall_cycles();
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -65,6 +91,7 @@ fn report<E: std::fmt::Debug>(
         }
         _ => String::new(),
     };
+    let written = written + &SENT.take();
     let end = match ended {
         Ok(Ok(run)) => match run.exit {
             BlockExit::ResolveTransfer { target_pc, .. } => {

@@ -945,7 +945,12 @@
         let mut storage = vec![0x5a_u8; 64];
         let mut ctx = RecompContext::new();
         // $2000 is readable, $3000 invalid, $4000 writable, $5000 past the bus.
-        for (index, hi, lo0, lo1) in [(0, 0x2000, 0x3, 0x1), (1, 0x4000, 0x7, 0x80_0007)] {
+        // The PI's open bus is at $6000.
+        for (index, hi, lo0, lo1) in [
+            (0, 0x2000, 0x3, 0x1),
+            (1, 0x4000, 0x7, 0x200_0007),
+            (2, 0x6000, 0x80_0007, 0x1),
+        ] {
             ctx.cop0_index = index;
             ctx.cop0_entry_hi = hi;
             ctx.cop0_entry_lo0 = lo0;
@@ -997,12 +1002,15 @@
                 address_error(0x2011)
             };
             let direct_unbacked = 0xffff_ffff_8000_0041;
+            let mi_intr_mask = 0xffff_ffff_a430_000d;
             let cases = [
                 (0x0040_0001, Some((code, 0x8000_0000, 0x0040_0000))),
                 (0x3011, Some((code, GENERAL, 0x2000))),
                 (0x2011, read_only),
                 (0x4011, address_error(0x4011)),
                 (0x5011, None),
+                (0x6011, address_error(0x6011)),
+                (mi_intr_mask, address_error(mi_intr_mask)),
                 (direct_unbacked, address_error(direct_unbacked).filter(|_| !double)),
             ];
             for (addr, on_block) in cases {

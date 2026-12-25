@@ -13,6 +13,13 @@ pub const RDRAM_LEN: usize = 8 * 1024 * 1024;
 /// to 64 bits, this is the `0xFFFF_FFFF_8000_0000` the C macros subtract.
 pub const RDRAM_VBASE: u64 = 0xFFFF_FFFF_8000_0000;
 
+/// XKPHYS, uncached. The MMIO hooks get physical addresses above KSEG1's reach
+/// by this name.
+const XKPHYS_UNCACHED: u64 = 0x9000_0000_0000_0000;
+/// The part of the PI's Domain 1 Address 3 that only XKPHYS and the TLB reach.
+/// Nothing answers above it: the console hangs.
+const ABOVE_KSEG1: std::ops::Range<u32> = 0x2000_0000..0x8000_0000;
+
 /// A checked view over rdram. All emitted memory accesses go through these
 /// typed methods; the address translation and the big-endian sub-word swizzle
 /// live here and nowhere else.
@@ -134,7 +141,7 @@ pub(super) fn write_watch_armed() -> bool {
 
 /// The bytes of its aligned word or doubleword that a store writes. SWL, SWR,
 /// SDL and SDR write part of it; the runtime stores the merged whole.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct WrittenBytes {
     skip: u32,
     len: u32,
@@ -1635,6 +1642,9 @@ impl<'a> Rdram<'a> {
     #[inline(always)]
     fn may_be_mmio(vaddr: u64) -> bool {
         let low = vaddr as u32;
+        if vaddr & !0xffff_ffff == XKPHYS_UNCACHED {
+            return ABOVE_KSEG1.contains(&low);
+        }
         (0x8000_0000..0xC000_0000).contains(&low) && (low & 0x1FFF_FFFF) >= RDRAM_LEN as u32
     }
 
@@ -1725,6 +1735,38 @@ impl<'a> Rdram<'a> {
         canonical_32
             && (0x8000_0000..0xc000_0000).contains(&low)
             && (0x1fc0_07c0..0x1fc0_0800).contains(&physical)
+    }
+
+    /// RDRAM and its registers. The rest of the RCP's bus moves one word at a
+    /// time (`docs/HARDWARE-AMBIGUITY.md`, entry 39).
+    fn is_rdram_bus(vaddr: u64) -> bool {
+        let low = vaddr as u32;
+        matches!(vaddr >> 32, 0 | 0xffff_ffff)
+            && (0x8000_0000..0xc000_0000).contains(&low)
+            && low & 0x1fff_ffff < 0x0400_0000
+    }
+
+    fn read_rdram_bus_word(vaddr: u64) -> Option<u32> {
+        Self::is_rdram_bus(vaddr)
+            .then(|| Self::read_mmio_word(vaddr))
+            .flatten()
+    }
+
+    fn read_rdram_bus_dword(vaddr: u64) -> Option<u64> {
+        let high = Self::read_rdram_bus_word(vaddr)?;
+        let low = Self::read_rdram_bus_word(vaddr + 4)?;
+        Some(u64::from(high) << 32 | u64::from(low))
+    }
+
+    /// Store a doubleword to a device, which takes the first word on the bus: the
+    /// upper one. RDRAM registers take both. No device is behind the data cache.
+    fn write_mmio_dword(vaddr: u64, value: u64) -> bool {
+        let both = Self::is_rdram_bus(vaddr);
+        let uncached = (0xa000_0000..0xc000_0000).contains(&(vaddr as u32))
+            || vaddr & !0xffff_ffff == XKPHYS_UNCACHED;
+        (both || uncached)
+            && Self::write_mmio_word(vaddr, (value >> 32) as u32)
+            && (!both || Self::write_mmio_word(vaddr + 4, value as u32))
     }
 
     #[inline]
@@ -2051,8 +2093,11 @@ impl<'a> Rdram<'a> {
     /// high end of `initial` (the current register value).
     #[inline]
     pub fn load_wl(&self, initial: u64, vaddr: u64) -> i32 {
-        let word_addr = vaddr & !0x3;
-        let loaded = self.load_w(word_addr) as u32;
+        Self::merge_wl(initial, vaddr, self.load_w(vaddr & !0x3) as u32)
+    }
+
+    #[inline]
+    fn merge_wl(initial: u64, vaddr: u64, loaded: u32) -> i32 {
         let misalign = (vaddr & 0x3) as u32;
         let mask = !(0xFFFF_FFFFu32 << (misalign * 8));
         let masked = (initial as u32) & mask;
@@ -2062,8 +2107,11 @@ impl<'a> Rdram<'a> {
     /// Load-word-right: merge the low bytes into the low end of `initial`.
     #[inline]
     pub fn load_wr(&self, initial: u64, vaddr: u64) -> i32 {
-        let word_addr = vaddr & !0x3;
-        let loaded = self.load_w(word_addr) as u32;
+        Self::merge_wr(initial, vaddr, self.load_w(vaddr & !0x3) as u32)
+    }
+
+    #[inline]
+    fn merge_wr(initial: u64, vaddr: u64, loaded: u32) -> i32 {
         let misalign = (vaddr & 0x3) as u32;
         let mask = !(0xFFFF_FFFFu32 >> (24 - misalign * 8));
         let masked = (initial as u32) & mask;
@@ -2144,8 +2192,11 @@ impl<'a> Rdram<'a> {
     #[cold]
     #[inline(never)]
     fn store_d_slow(&mut self, vaddr: u64, val: u64, written: WrittenBytes) {
-        Self::reject_unsupported_mmio_width(vaddr, 8, true);
         assert_eq!(vaddr & 7, 0, "unaligned SD at {vaddr:#018x}");
+        if written == WrittenBytes::DOUBLEWORD && Self::write_mmio_dword(vaddr, val) {
+            return;
+        }
+        Self::reject_unsupported_mmio_width(vaddr, 8, true);
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
             let high = Self::backing_offset(vaddr);
             let low = Self::backing_offset(vaddr.wrapping_add(4));
@@ -2202,8 +2253,11 @@ impl<'a> Rdram<'a> {
     /// into the high end of `initial` (the current register value).
     #[inline]
     pub fn load_dl(&self, initial: u64, vaddr: u64) -> u64 {
-        let dword_addr = vaddr & !0x7;
-        let loaded = self.load_d(dword_addr);
+        Self::merge_dl(initial, vaddr, self.load_d(vaddr & !0x7))
+    }
+
+    #[inline]
+    fn merge_dl(initial: u64, vaddr: u64, loaded: u64) -> u64 {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 << (misalign * 8));
         masked | (loaded << (misalign * 8))
@@ -2212,8 +2266,11 @@ impl<'a> Rdram<'a> {
     /// Load-doubleword-right: merge the low bytes into the low end of `initial`.
     #[inline]
     pub fn load_dr(&self, initial: u64, vaddr: u64) -> u64 {
-        let dword_addr = vaddr & !0x7;
-        let loaded = self.load_d(dword_addr);
+        Self::merge_dr(initial, vaddr, self.load_d(vaddr & !0x7))
+    }
+
+    #[inline]
+    fn merge_dr(initial: u64, vaddr: u64, loaded: u64) -> u64 {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 >> (56 - misalign * 8));
         masked | (loaded >> (56 - misalign * 8))
@@ -2276,9 +2333,10 @@ impl<'a> Rdram<'a> {
     }
 
     /// Resolve the typed MMU result into the direct alias understood by
-    /// the shared RDRAM/device backing layout. Physical addresses beyond the
-    /// N64's 29-bit direct window remain a loud unbacked boundary after a
-    /// successful TLB lookup; they are never truncated into a different page.
+    /// the shared RDRAM/device backing layout. Physical addresses that KSEG1
+    /// does not reach keep their XKPHYS name. Those outside [`ABOVE_KSEG1`]
+    /// remain a loud unbacked boundary; they are never truncated into a
+    /// different page.
     #[inline]
     fn translated_backing_address(
         ctx: &RecompContext,
@@ -2293,6 +2351,12 @@ impl<'a> Rdram<'a> {
             {
                 Ok(0xffff_ffff_a000_0000 | u64::from(physical))
             }
+            TranslatedDataAddress::DirectPhysical(physical)
+            | TranslatedDataAddress::Mapped(physical)
+                if ABOVE_KSEG1.contains(&physical) =>
+            {
+                Ok(XKPHYS_UNCACHED | u64::from(physical))
+            }
             TranslatedDataAddress::DirectPhysical(_) | TranslatedDataAddress::Mapped(_) => {
                 Err(DataAccessError::Unbacked { vaddr })
             }
@@ -2300,7 +2364,8 @@ impl<'a> Rdram<'a> {
     }
 
     /// Whether a misaligned COP1 transfer of `width` bytes gets past its
-    /// translation and backing checks, to an accessor that asserts alignment.
+    /// translation and backing checks, to a device or to an accessor that
+    /// asserts alignment.
     pub(crate) fn reaches_storage(
         &self,
         ctx: &RecompContext,
@@ -2309,7 +2374,9 @@ impl<'a> Rdram<'a> {
         width: u64,
     ) -> bool {
         Self::translated_backing_address(ctx, vaddr, access)
-            .is_ok_and(|address| width == 4 || self.dword_backed(address))
+            .is_ok_and(|address| {
+                width == 4 || self.dword_backed(address) || Self::may_be_mmio(address)
+            })
     }
 
     /// Where a span may make a data access of `width` bytes: it succeeds, and
@@ -2517,7 +2584,9 @@ impl<'a> Rdram<'a> {
         if self.word_backed(vaddr & !0x3) {
             Ok(self.load_wl(initial, vaddr))
         } else {
-            Err(vaddr)
+            Self::read_rdram_bus_word(vaddr & !0x3)
+                .map(|word| Self::merge_wl(initial, vaddr, word))
+                .ok_or(vaddr)
         }
     }
 
@@ -2541,7 +2610,9 @@ impl<'a> Rdram<'a> {
         if self.word_backed(vaddr & !0x3) {
             Ok(self.load_wr(initial, vaddr))
         } else {
-            Err(vaddr)
+            Self::read_rdram_bus_word(vaddr & !0x3)
+                .map(|word| Self::merge_wr(initial, vaddr, word))
+                .ok_or(vaddr)
         }
     }
 
@@ -2565,7 +2636,7 @@ impl<'a> Rdram<'a> {
         if self.dword_backed(vaddr) {
             Ok(self.load_d(vaddr))
         } else {
-            Err(vaddr)
+            Self::read_rdram_bus_dword(vaddr).ok_or(vaddr)
         }
     }
 
@@ -2588,7 +2659,9 @@ impl<'a> Rdram<'a> {
         if self.dword_backed(vaddr & !0x7) {
             Ok(self.load_dl(initial, vaddr))
         } else {
-            Err(vaddr)
+            Self::read_rdram_bus_dword(vaddr & !0x7)
+                .map(|dword| Self::merge_dl(initial, vaddr, dword))
+                .ok_or(vaddr)
         }
     }
 
@@ -2612,7 +2685,9 @@ impl<'a> Rdram<'a> {
         if self.dword_backed(vaddr & !0x7) {
             Ok(self.load_dr(initial, vaddr))
         } else {
-            Err(vaddr)
+            Self::read_rdram_bus_dword(vaddr & !0x7)
+                .map(|dword| Self::merge_dr(initial, vaddr, dword))
+                .ok_or(vaddr)
         }
     }
 
@@ -2756,6 +2831,8 @@ impl<'a> Rdram<'a> {
     pub fn try_store_d(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
         if self.dword_backed(vaddr) {
             self.store_d(vaddr, val);
+            Ok(())
+        } else if Self::write_mmio_dword(vaddr, val) {
             Ok(())
         } else {
             Err(vaddr)

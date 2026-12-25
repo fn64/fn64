@@ -1474,3 +1474,29 @@ that path.
   Reserved Instruction for them. The suite has a test in which they move data,
   but calls it poorly understood and does not run it by default.
 - **Capture.** Run the suite's COP2 tests on a console.
+
+## 39. Doublewords, the PIF ROM and the end of the PI on the CPU's bus
+
+- **Decision** (`Rdram::write_mmio_dword` and `translated_backing_address` in
+  `crates/fn64-cpu-runtime/src/runtime/host.rs`, `write_raw_mmio_word_at` in
+  `crates/fn64-abi/src/pi/timing.rs`).
+  1. An uncached SD to a device writes its upper word and drops the lower one.
+     The RDRAM registers take both words, and answer LD, LWL, LWR, LDL and LDR.
+  2. A write to the PIF boot ROM does nothing. It does not reach the cartridge's
+     write latch either.
+  3. PI Domain 1 Address 3 goes on above KSEG1, to physical 0x7FFF_FFFF. With no
+     device there, reads give the PI's open bus and writes are dropped.
+- **Sources.** MIT nemu64-test 3.0.0 expects 1 of SP memory and the cartridge
+  (`spmem: SD`, `cart-writing: Write64, Read32`) and of an RDRAM register's LD
+  and LWL (`rdram-regs: Read 0x00`), and 2 (`cart-writing: Write32 (outside of
+  ROM), Read32`), all at
+  [`747bf57c`](https://github.com/thelemmy/nemu64-test/tree/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests).
+  For 3 it has only LL and LW at 0x9000_0000_7FFF_FFF8, which must end; it does
+  not look at the value. ISC `ares` (`n64/memory/bus.hpp`, `n64/pi/bus.hpp`,
+  `n64/pif/io.cpp`, read 2026-12-24) does all three.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Not modelled.** These still stop fn64: an LD from a device, which hangs the
+  console in ares; a cached SD to one; LWL, LWR, LDL and LDR of a device; and SWL,
+  SWR, SDL and SDR of part of a word. So does an access above 0x7FFF_FFFF.
+- **Capture.** SD to SP memory and to an RDRAM register, then LW of both words.
