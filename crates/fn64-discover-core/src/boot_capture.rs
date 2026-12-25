@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod generations;
 mod rsp_task_model;
 
-use generations::{captured_bank_name, check_generation_caps, GenerationLedger, ObservedRoots};
+use generations::{
+    captured_bank_name, check_generation_caps, Boundary, GenerationLedger, ObservedRoots,
+};
 pub use generations::{GenerationCap, MAX_GENERATIONS_PER_PAGE, MAX_TOTAL_GENERATIONS};
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
@@ -1233,18 +1235,36 @@ enum PiBusTarget {
     Dom2Save(Dom2Offset),
 }
 
+const PI_SAVE_WINDOW: std::ops::Range<u32> = 0x0800_0000..0x1000_0000;
+const PI_ROM_WINDOW: std::ops::Range<u32> = 0x1000_0000..0x1fc0_0000;
+
 impl PiBusTarget {
-    /// Decode `PI_CART_ADDR` or a direct CPU access. `None` is a window this
-    /// capture models neither ROM nor save storage behind.
+    /// Decode a PI bus address: the raw `PI_CART_ADDR` latch, or the physical
+    /// address a CPU access translated to. The bus has no 29-bit mirrors, so a
+    /// latch holding a KSEG address selects nothing, as on the live path.
+    /// `None` is a window this capture models neither ROM nor save behind.
     fn decode(address: u32) -> Option<Self> {
-        let physical = address & 0x1fff_ffff;
-        match physical {
-            0x0800_0000..=0x0fff_ffff => {
-                Some(Self::Dom2Save(Dom2Offset(physical - 0x0800_0000)))
-            }
-            0x1000_0000..=0x1fbf_ffff => Some(Self::CartRom(RomOffset(physical - 0x1000_0000))),
-            _ => None,
+        if PI_SAVE_WINDOW.contains(&address) {
+            Some(Self::Dom2Save(Dom2Offset(address - PI_SAVE_WINDOW.start)))
+        } else if PI_ROM_WINDOW.contains(&address) {
+            Some(Self::CartRom(RomOffset(address - PI_ROM_WINDOW.start)))
+        } else {
+            None
         }
+    }
+
+    /// The target of a `len`-byte DMA from `address`, if the whole range stays
+    /// inside that one device window.
+    fn decode_transfer(address: u32, len: u32) -> Option<Self> {
+        let target = Self::decode(address)?;
+        let window = match target {
+            Self::CartRom(_) => PI_ROM_WINDOW,
+            Self::Dom2Save(_) => PI_SAVE_WINDOW,
+        };
+        address
+            .checked_add(len)
+            .filter(|&end| end <= window.end)
+            .map(|_| target)
     }
 }
 
@@ -1872,6 +1892,8 @@ impl TranslationSnapshot {
 struct ExecutedObservation {
     virtual_pc: u32,
     translation: TranslationSnapshot,
+    /// The last instruction boundary at which the word ran.
+    last_run: u32,
 }
 
 /// Execute one fresh, isolated deterministic boot-capture run under
@@ -2141,7 +2163,11 @@ fn execute_boot_capture_run_isolated(
             });
         };
 
+    let mut boundary = 0u32;
     while retired_instructions < instruction_budget {
+        boundary = boundary
+            .checked_add(1)
+            .expect("boot capture instruction boundaries fit u32");
         // Reflect active masked RCP interrupts onto COP0 Cause.IP2; deliver a
         // VR4300 Interrupt exception to 0x8000_0180 when enabled and installed.
         let rcp_irq_pending = ACTIVE_BOOT_CAPTURE.with(|slot| {
@@ -2243,6 +2269,7 @@ fn execute_boot_capture_run_isolated(
         // 1. Writes committed during this very unit (catches first-entry self-overwrites).
         // 2. Materialized backing: guest-written RDRAM or IPL3 boot physical RDRAM
         //    accessed via a non-boot VA (e.g. a runtime-installed KUSEG/KSEG2 TLB alias).
+        let mut captured_words = Vec::with_capacity(2);
         for (slot_idx, fetched_word) in fetched.iter().enumerate() {
             let word_pc = pc.wrapping_add((slot_idx as u32) * 4);
             let Some(word_pa) = RdramPhysAddr::from_word_aligned(fetched_word.physical_address)
@@ -2283,8 +2310,10 @@ fn execute_boot_capture_run_isolated(
                         word_pc,
                         word_pa.get(),
                         &pre_exec_translation,
+                        boundary,
                         &mut executed_by_pa,
                     )?;
+                    captured_words.push(word_pa.get());
                 }
             }
         }
@@ -2398,9 +2427,23 @@ fn execute_boot_capture_run_isolated(
         ACTIVE_BOOT_CAPTURE.with(|slot| {
             let borrow = slot.borrow();
             let state = borrow.as_ref().expect("active boot-capture state");
+            // A unit whose DMA landed on its own words is as self-overwriting
+            // as one that stored to them.
+            if let Some(&physical_address) = captured_words
+                .iter()
+                .find(|&pa| state.unit_written_words.contains(pa))
+            {
+                return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                    physical_address,
+                });
+            }
             ledger.settle(
-                &state.unit_written_words,
-                mem.as_mut_slice(),
+                Boundary {
+                    number: boundary,
+                    ran_captured_code: !captured_words.is_empty(),
+                    written: &state.unit_written_words,
+                    rdram: mem.as_mut_slice(),
+                },
                 (boot_va_span, boot_phys_span),
                 &mut executed_by_pa,
                 &mut observed_roots,
@@ -2583,9 +2626,10 @@ fn record_executed_word(
     virtual_pc: u32,
     physical_address: u32,
     translation: &TranslationSnapshot,
+    boundary: u32,
     executed_by_pa: &mut BTreeMap<u32, ExecutedObservation>,
 ) -> Result<(), BootCaptureError> {
-    if let Some(existing) = executed_by_pa.get(&physical_address) {
+    if let Some(existing) = executed_by_pa.get_mut(&physical_address) {
         if existing.virtual_pc != virtual_pc {
             return Err(BootCaptureError::AliasedVirtualExecution {
                 physical_address,
@@ -2593,6 +2637,7 @@ fn record_executed_word(
                 second_va: virtual_pc,
             });
         }
+        existing.last_run = boundary;
         return Ok(());
     }
     executed_by_pa.insert(
@@ -2600,6 +2645,7 @@ fn record_executed_word(
         ExecutedObservation {
             virtual_pc,
             translation: translation.clone(),
+            last_run: boundary,
         },
     );
     Ok(())
@@ -2617,7 +2663,8 @@ fn apply_synchronous_pi_dma(
         dram_phys: dma.dram_phys,
         len: dma.len,
     };
-    let target = PiBusTarget::decode(dma.cart_addr).ok_or_else(out_of_bounds)?;
+    let target =
+        PiBusTarget::decode_transfer(dma.cart_addr, dma.len).ok_or_else(out_of_bounds)?;
     let save_access = |access: &mut dyn FnMut(
         &mut BootCaptureDom2,
         Cycles,
@@ -4592,15 +4639,31 @@ mod tests {
         use PiBusTarget::{CartRom, Dom2Save};
         for (address, target) in [
             (0x0800_0000, Some(Dom2Save(Dom2Offset(0)))),
-            (0xa801_0000, Some(Dom2Save(Dom2Offset(0x1_0000)))),
+            (0x0801_0000, Some(Dom2Save(Dom2Offset(0x1_0000)))),
             (0x0fff_fffe, Some(Dom2Save(Dom2Offset(0x07ff_fffe)))),
             (0x1000_0000, Some(CartRom(RomOffset(0)))),
-            (0xb000_2000, Some(CartRom(RomOffset(0x2000)))),
+            (0x1000_2000, Some(CartRom(RomOffset(0x2000)))),
+            (0xa801_0000, None),
+            (0xb000_2000, None),
             (0x1fc0_0000, None),
             (0x0500_0000, None),
             (0, None),
         ] {
             assert_eq!(PiBusTarget::decode(address), target, "{address:#x}");
+        }
+        for (address, len, fits) in [
+            (0x0fff_fff8, 8, true),
+            (0x0fff_fffe, 2, true),
+            (0x0fff_fffe, 4, false),
+            (0x1fbf_fff8, 8, true),
+            (0x1fbf_fffe, 4, false),
+            (0x0800_0000, u32::MAX, false),
+        ] {
+            assert_eq!(
+                PiBusTarget::decode_transfer(address, len).is_some(),
+                fits,
+                "{address:#x}+{len:#x}"
+            );
         }
     }
 
@@ -4971,6 +5034,243 @@ mod tests {
                 superseded_banks: 1
             })
         );
+    }
+
+    /// Point the PI at `cart` and `dram`, then write `len - 1` to the length
+    /// register at `register`.
+    fn pi_transfer(dram: u32, cart: u32, len: u32, register: u32) -> Vec<u32> {
+        let load = |value: u32| [0x3c09_0000 | (value >> 16), 0x3529_0000 | (value & 0xffff)];
+        let mut words = vec![0x3c08_a460]; // lui $t0, 0xa460
+        words.extend(load(dram));
+        words.push(0xad09_0000); // sw $t1, 0($t0)
+        words.extend(load(cart));
+        words.push(0xad09_0004); // sw $t1, 4($t0)
+        words.extend(load(len - 1));
+        words.push(0xad09_0000 | register); // sw $t1, register($t0)
+        words
+    }
+
+    const PI_RD_LEN: u32 = 0x08;
+    const PI_WR_LEN: u32 = 0x0c;
+
+    #[test]
+    fn a_pi_dma_needs_its_whole_range_behind_one_device() {
+        let config = BootCaptureConfigV1::stop_at_first_launch(256);
+        // Open bus above the 29-bit mask of a save address, and transfers
+        // that run past the end of the save window or of the ROM window.
+        for (cart, len) in [
+            (0xa801_0000u32, 8),
+            (0xb000_2000, 8),
+            (0x0fff_fffe, 8),
+            (0x1fbf_fffe, 8),
+        ] {
+            let mut boot = pi_transfer(0x0020_0000, cart, len, PI_WR_LEN);
+            boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+            let result =
+                run_deterministic_boot_capture(&rom_with_boot_and_payload(&boot, &[]), config);
+            assert!(
+                matches!(result, Err(BootCaptureError::InvalidPiDma { cart_addr, .. }) if cart_addr == cart),
+                "{cart:#x}+{len}: got {result:?}"
+            );
+        }
+        for cart in [0xa801_0000u32, 0x0fff_fffe] {
+            let mut boot = pi_transfer(0x0020_0000, cart, 8, PI_RD_LEN);
+            boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+            let result =
+                run_deterministic_boot_capture(&rom_with_boot_and_payload(&boot, &[]), config);
+            assert!(
+                matches!(
+                    result,
+                    Err(BootCaptureError::InvalidPiDma { .. }
+                        | BootCaptureError::ExecutionFault { .. })
+                ),
+                "{cart:#x}: got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_instruction_that_dmas_onto_itself_is_refused() {
+        // The payload runs at 0x8020_0000 and starts a 4-byte PI DMA over the
+        // store that starts it, from other bytes or from its own. The store is
+        // 8-aligned: a PI DMA writes nothing 4 bytes into a block.
+        let payload = |source: u32| {
+            let mut words = vec![0x0000_0000];
+            words.extend(pi_transfer(0x0020_0028, source, 4, PI_WR_LEN));
+            words.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+            words
+        };
+        let kicked = payload(0x1000_2000);
+        assert_eq!(kicked[10], 0xad09_000c);
+        let same_bytes = payload(0x1000_2028);
+        // The store sits in the delay slot of the jump it overwrites.
+        let mut delay_slot = payload(0x1000_2000);
+        delay_slot.swap(10, 11);
+        for payload in [kicked, same_bytes, delay_slot] {
+            let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 56, PI_WR_LEN));
+            boot.extend_from_slice(&[0x0c08_0000, 0x0000_0000]); // jal 0x8020_0000
+            boot.extend_from_slice(&[0x0200_f825, 0x03e0_0008, 0x0000_0000]);
+            let result = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&boot, &payload),
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            );
+            assert_eq!(
+                result,
+                Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                    physical_address: 0x0020_0028
+                })
+            );
+        }
+    }
+
+    /// `lui $t0, 0x8020`, then a `sw` of `value` at `offset` from it.
+    fn store_word(offset: u32, value: u32) -> Vec<u32> {
+        vec![
+            0x3c08_8020,
+            0x3c09_0000 | (value >> 16),
+            0x3529_0000 | (value & 0xffff),
+            0xad09_0000 | offset,
+        ]
+    }
+
+    /// `jal` to `0x8020_0000 + offset`.
+    fn call(offset: u32) -> Vec<u32> {
+        vec![0x0c08_0000 | (offset >> 2), 0x0000_0000]
+    }
+
+    /// Load `[1, 1, jr $ra, nop]` to `0x8020_0000` and call its second word.
+    fn load_and_enter_second_word() -> Vec<u32> {
+        let mut steps = pi_transfer(0x0020_0000, 0x1000_2000, 16, PI_WR_LEN);
+        steps.extend(call(4));
+        steps
+    }
+
+    fn capture_second_word_slot(steps: &[Vec<u32>]) -> BootCaptureReceiptV1 {
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(load_and_enter_second_word());
+        boot.extend(steps.concat());
+        boot.extend_from_slice(&[0x0200_f825, 0x03e0_0008, 0x0000_0000]);
+        let payload = [returns(1), returns(1), 0x03e0_0008, 0x0000_0000];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        validate_boot_capture_receipt(&receipt, &rom).unwrap();
+        receipt
+    }
+
+    fn words(bank: &BootCaptureBankV1) -> Vec<u32> {
+        bank.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_be_bytes(*word))
+            .collect()
+    }
+
+    #[test]
+    fn a_superseded_image_holds_no_word_stored_after_its_code_last_ran() {
+        // The word nothing entered is replaced first, once or twice, so the
+        // overwrite of executed code comes a store later.
+        let once = vec![store_word(0, returns(2))];
+        let twice = vec![store_word(0, returns(3)), store_word(0, returns(2))];
+        for first_word in [once, twice] {
+            let mut steps = first_word;
+            steps.push(store_word(4, returns(2)));
+            steps.push(call(4));
+            let receipt = capture_second_word_slot(&steps);
+            let images: Vec<_> = receipt
+                .banks
+                .iter()
+                .map(|bank| (bank.generation, words(bank)))
+                .collect();
+            assert_eq!(
+                images,
+                [
+                    (0, vec![returns(1), returns(1), 0x03e0_0008, 0]),
+                    (1, vec![returns(2), returns(2), 0x03e0_0008, 0]),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn code_loaded_beside_a_slot_after_it_ran_is_not_part_of_the_old_image() {
+        // `jr $ra; nop` lands after the slot and runs, then the slot is replaced.
+        let steps = [
+            store_word(0x10, 0x03e0_0008),
+            store_word(0x14, 0),
+            call(0x10),
+            store_word(0, returns(2)),
+            store_word(4, returns(2)),
+            call(4),
+        ];
+        let receipt = capture_second_word_slot(&steps);
+        assert_eq!(receipt.banks.len(), 2);
+        let old = &receipt.banks[0];
+        assert_eq!(words(old), [returns(1), returns(1), 0x03e0_0008, 0]);
+        assert_eq!(old.seed_roots, [SLOT + 4]);
+        let last = &receipt.banks[1];
+        assert_eq!(
+            words(last),
+            [returns(2), returns(2), 0x03e0_0008, 0, 0x03e0_0008, 0]
+        );
+        assert_eq!(last.seed_roots, [SLOT + 4, SLOT + 0x10]);
+    }
+
+    #[test]
+    fn a_boot_copy_word_rewritten_in_place_is_still_superseded_with_its_span() {
+        // A KUSEG alias runs a boot-copy routine nothing has written, then boot
+        // stores its first word back unchanged and clears all three words.
+        let boot = [
+            0x4080_2800, // mtc0  $zero, PageMask
+            0x3c08_0020, // lui   $t0, 0x0020
+            0x4088_5000, // mtc0  $t0, EntryHi
+            0x2408_001b, // addiu $t0, $zero, 0x1b
+            0x4088_1000, // mtc0  $t0, EntryLo0
+            0x2408_0001, // addiu $t0, $zero, 1
+            0x4088_1800, // mtc0  $t0, EntryLo1
+            0x4080_0000, // mtc0  $zero, Index
+            0x4200_0002, // tlbwi
+            0x03e0_8025, // or    $s0, $ra, $zero
+            0x3c08_0020, // lui   $t0, 0x0020
+            0x3508_0800, // ori   $t0, $t0, 0x0800
+            0x0100_f809, // jalr  $t0
+            0x0000_0000, // nop
+            0x3c09_8000, // lui   $t1, 0x8000
+            0x8d2a_0800, // lw    $t2, 0x0800($t1)
+            0xad2a_0800, // sw    $t2, 0x0800($t1) (same value)
+            0xad20_0800, // sw    $zero, 0x0800($t1)
+            0xad20_0804, // sw    $zero, 0x0804($t1)
+            0x0200_f825, // or    $ra, $s0, $zero
+            0x03e0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        for (i, &word) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, word);
+        }
+        // PA 0x800 is ROM 0x1400 of the boot copy.
+        for (i, word) in [returns(0x77), 0x03e0_0008, 0].into_iter().enumerate() {
+            put_u32(&mut raw, 0x1400 + i * 4, word);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        // Nothing runs the cleared words, so the old image is the only bank.
+        assert_eq!(receipt.banks.len(), 1, "{:?}", receipt.banks);
+        let old = &receipt.banks[0];
+        assert_eq!(old.generation, 0);
+        let at = usize::try_from(0x800 - old.physical_start).unwrap();
+        assert_eq!(words(old)[at / 4], returns(0x77));
     }
 
     #[test]
