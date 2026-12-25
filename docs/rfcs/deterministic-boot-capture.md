@@ -136,6 +136,11 @@ the previous boundary. When a write changes an executed word:
 - Capture forgets that the old code ran, so the rest of the same load does not
   make another generation, and drops the entry roots of the changed words.
 - Rewriting a word with the value it holds changes nothing.
+- Neighbors mapped at different virtual-to-physical offsets keep their
+  boundary. The old bank stays within the bounds its span has when it is
+  replaced. While RDRAM holds the words that ran in a superseded bank, a span
+  at another offset does not grow into that bank, unless it starts inside it,
+  even if capture has since forgotten that those words ran.
 
 An instruction unit that changes its own words, by a store or by a DMA it
 starts, has no earlier image and is refused.

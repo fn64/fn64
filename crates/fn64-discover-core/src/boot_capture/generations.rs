@@ -3,8 +3,8 @@
 
 use super::{
     executed_span_drafts, BootBackingView, BootCaptureBankV1, BootCaptureError,
-    DraftCapturedBank, ExecutedObservation, PhysicalSpan, VirtualSpan, WordBitmap,
-    LOW_MEM_EXCEPTION_PAGE_END, RDRAM_WORDS,
+    DraftCapturedBank, ExecutedObservation, PhysicalSpan, RdramPhysAddr, VirtualSpan, WordBitmap,
+    LOW_MEM_EXCEPTION_PAGE_END, MAX_BOOT_CAPTURE_RDRAM_BYTES, RDRAM_WORDS,
 };
 use fn64_cpu_runtime::Rdram;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,9 @@ pub(super) fn captured_bank_name(va_start: u32, generation: u32) -> String {
     }
 }
 
-pub(super) fn check_generation_caps(banks: &[BootCaptureBankV1]) -> Result<(), BootCaptureError> {
+pub(super) fn check_generation_caps<'a>(
+    banks: impl IntoIterator<Item = &'a BootCaptureBankV1>,
+) -> Result<(), BootCaptureError> {
     let exceeded = |cap, physical_address| BootCaptureError::GenerationCapExceeded {
         cap,
         physical_address,
@@ -212,6 +214,62 @@ impl WordHistory {
     }
 }
 
+/// Physical words a span growing at another address delta may not enter.
+#[derive(Clone, Copy)]
+pub(super) struct Fence {
+    physical: PhysicalSpan,
+    /// The delta that may pass. `None` bars every span.
+    delta: Option<i64>,
+}
+
+impl Fence {
+    /// Whether growth from `anchor` at `delta` must stop before `next`. A span
+    /// anchored inside the fence runs there now, so the fence is not its bound.
+    pub(super) fn bars(self, next: RdramPhysAddr, anchor: RdramPhysAddr, delta: i64) -> bool {
+        self.physical.contains(next)
+            && !self.physical.contains(anchor)
+            && self.delta != Some(delta)
+    }
+
+    /// Bars for everything but `span`.
+    fn outside(span: PhysicalSpan) -> [Self; 2] {
+        [(0, span.start), (span.end, MAX_BOOT_CAPTURE_RDRAM_BYTES)].map(|(start, end)| Self {
+            physical: PhysicalSpan::try_new(start, end).expect("a span lies within RDRAM"),
+            delta: None,
+        })
+    }
+}
+
+/// A bank executed code was in before a write replaced it.
+struct Superseded {
+    bank: BootCaptureBankV1,
+    /// The physical words that ran in it.
+    ran: BTreeSet<u32>,
+}
+
+/// Each superseded bank bounds a neighbor mapped elsewhere while `image` still
+/// holds the code that ran in the bank, however the neighbor's own record of
+/// having run has since been dropped.
+fn fences_in(superseded: &[Superseded], image: &Rdram<'_>) -> Vec<Fence> {
+    superseded
+        .iter()
+        .filter(|Superseded { bank, ran }| {
+            ran.iter().all(|&pa| {
+                let at = (pa - bank.physical_start) as usize;
+                image.copy_physical_bytes(pa, 4) == bank.bytes[at..at + 4]
+            })
+        })
+        .map(|Superseded { bank, .. }| {
+            let end = bank.physical_start + (bank.va_end - bank.va_start);
+            Fence {
+                physical: PhysicalSpan::try_new(bank.physical_start, end)
+                    .expect("a bank lies within RDRAM"),
+                delta: Some(i64::from(bank.va_start) - i64::from(bank.physical_start)),
+            }
+        })
+        .collect()
+}
+
 /// The banks executed code was in before a write replaced it.
 pub(super) struct GenerationLedger {
     /// RDRAM as of the last instruction boundary, in storage layout.
@@ -219,7 +277,7 @@ pub(super) struct GenerationLedger {
     history: WordHistory,
     /// The last boundary at which captured code ran.
     latest_run: u32,
-    superseded: Vec<BootCaptureBankV1>,
+    superseded: Vec<Superseded>,
 }
 
 /// What one instruction boundary did.
@@ -245,6 +303,10 @@ impl GenerationLedger {
 
     pub(super) fn has_superseded(&self) -> bool {
         !self.superseded.is_empty()
+    }
+
+    pub(super) fn fences(&self, image: &Rdram<'_>) -> Vec<Fence> {
+        fences_in(&self.superseded, image)
     }
 
     /// Fold in one boundary's writes. If they change executed code, first keep
@@ -285,7 +347,8 @@ impl GenerationLedger {
                     guest_written: &written,
                 };
                 let image = Rdram::new(&mut self.settled);
-                executed_span_drafts(&image, &backing, executed_by_pa, roots.addresses())?
+                let fences = fences_in(&self.superseded, &image);
+                executed_span_drafts(&image, &backing, executed_by_pa, roots.addresses(), &fences)?
                     .into_iter()
                     .map(|draft| draft.geometry.physical)
                     .filter(|span| replaced.range(span.start..span.end).next().is_some())
@@ -320,10 +383,17 @@ impl GenerationLedger {
                 };
                 let roots =
                     roots.on_words(|pa| self.history.unchanged_since(pa, ran_at, boot_phys));
-                let drafts =
-                    executed_span_drafts(&Rdram::new(&mut then), &backing, &ran, &roots)?;
+                let image = Rdram::new(&mut then);
+                // `ran` alone does not say where the neighbors begin, so the
+                // rebuilt bank is also held to the span's present bounds.
+                let mut fences = fences_in(&self.superseded, &image);
+                fences.extend(Fence::outside(span));
+                let drafts = executed_span_drafts(&image, &backing, &ran, &roots, &fences)?;
                 for draft in drafts {
-                    self.supersede(DraftCapturedBank::into_bank(draft))?;
+                    let physical = draft.geometry.physical;
+                    let words = ran.range(physical.start..physical.end);
+                    let words = words.map(|(&pa, _)| pa).collect();
+                    self.supersede(DraftCapturedBank::into_bank(draft), words)?;
                 }
             }
         }
@@ -343,16 +413,26 @@ impl GenerationLedger {
     fn generation_of(&self, bank: &BootCaptureBankV1) -> u32 {
         self.superseded
             .iter()
+            .map(|earlier| &earlier.bank)
             .filter(|earlier| overlaps(earlier, bank))
             .map(|earlier| earlier.generation + 1)
             .max()
             .unwrap_or(0)
     }
 
-    fn supersede(&mut self, mut bank: BootCaptureBankV1) -> Result<(), BootCaptureError> {
+    fn supersede(
+        &mut self,
+        mut bank: BootCaptureBankV1,
+        ran: BTreeSet<u32>,
+    ) -> Result<(), BootCaptureError> {
         // A slot that alternates between two loads is two banks, not one per load.
-        if let Some(kept) = self.superseded.iter_mut().find(|kept| same_image(kept, &bank)) {
-            merge_roots(&mut kept.seed_roots, &bank.seed_roots);
+        if let Some(kept) = self
+            .superseded
+            .iter_mut()
+            .find(|kept| same_image(&kept.bank, &bank))
+        {
+            merge_roots(&mut kept.bank.seed_roots, &bank.seed_roots);
+            kept.ran.extend(ran);
             return Ok(());
         }
         bank.generation = self.generation_of(&bank);
@@ -363,8 +443,8 @@ impl GenerationLedger {
                 physical_address: bank.physical_start,
             });
         }
-        self.superseded.push(bank);
-        check_generation_caps(&self.superseded)
+        self.superseded.push(Superseded { bank, ran });
+        check_generation_caps(self.superseded.iter().map(|kept| &kept.bank))
     }
 
     /// Join the banks live at the end of the run to the superseded ones. Also
@@ -373,7 +453,11 @@ impl GenerationLedger {
         self,
         live: Vec<BootCaptureBankV1>,
     ) -> Result<(Vec<BootCaptureBankV1>, usize), BootCaptureError> {
-        let mut banks = self.superseded.clone();
+        let mut banks: Vec<BootCaptureBankV1> = self
+            .superseded
+            .iter()
+            .map(|kept| kept.bank.clone())
+            .collect();
         let mut gone = banks.len();
         for mut bank in live {
             if let Some(kept) = banks[..self.superseded.len()]
@@ -417,12 +501,16 @@ mod tests {
     fn superseded_banks_stop_at_the_total_cap() {
         let mut ledger = GenerationLedger::new(&[]);
         for slot in 0..MAX_TOTAL_GENERATIONS as u32 {
-            ledger.supersede(bank(0x0010_0000 + slot * 0x1000, 1)).unwrap();
+            ledger
+                .supersede(bank(0x0010_0000 + slot * 0x1000, 1), BTreeSet::new())
+                .unwrap();
         }
         // A repeat of a kept image takes no room.
-        ledger.supersede(bank(0x0010_0000, 1)).unwrap();
+        ledger
+            .supersede(bank(0x0010_0000, 1), BTreeSet::new())
+            .unwrap();
         assert_eq!(
-            ledger.supersede(bank(0x0020_0000, 1)),
+            ledger.supersede(bank(0x0020_0000, 1), BTreeSet::new()),
             Err(BootCaptureError::GenerationCapExceeded {
                 cap: GenerationCap::Total,
                 physical_address: 0x0020_0000,

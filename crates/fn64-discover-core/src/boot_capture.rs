@@ -42,7 +42,7 @@ mod generations;
 mod rsp_task_model;
 
 use generations::{
-    captured_bank_name, check_generation_caps, Boundary, GenerationLedger, ObservedRoots,
+    captured_bank_name, check_generation_caps, Boundary, Fence, GenerationLedger, ObservedRoots,
 };
 pub use generations::{GenerationCap, MAX_GENERATIONS_PER_PAGE, MAX_TOTAL_GENERATIONS};
 
@@ -2572,6 +2572,7 @@ fn execute_boot_capture_run_isolated(
     } else {
         boot_va_start
     };
+    let fences = ledger.fences(&mem);
     let live_banks = extract_captured_banks(&CapturedBankExtractionInput {
         mem: &mem,
         boot_rom_bytes: boot_rom_slice,
@@ -2581,6 +2582,7 @@ fn execute_boot_capture_run_isolated(
         observed_roots: observed_roots.addresses(),
         observed_boot_roots: &observed_boot_roots,
         final_translation: &final_translation,
+        fences: &fences,
     })?;
     let (banks, superseded_banks) = ledger.finish(live_banks)?;
 
@@ -2994,6 +2996,7 @@ fn grow_backed_mapped_span(
     backing_view: &BootBackingView<'_>,
     claimed: ClaimedSpans<'_>,
     executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    fences: &[Fence],
 ) -> Option<CapturedSpanGeometry> {
     if claimed.contains_phys(anchor_pa) || claimed.contains_va(anchor_va) {
         return None;
@@ -3005,9 +3008,15 @@ fn grow_backed_mapped_span(
         return None;
     }
 
+    let barred = |next| {
+        fences
+            .iter()
+            .any(|fence| fence.bars(next, anchor_pa, delta))
+    };
+
     let mut span_phys_start = anchor_pa;
     while let Some(prev_pa) = span_phys_start.prev_word() {
-        if claimed.contains_phys(prev_pa) {
+        if claimed.contains_phys(prev_pa) || barred(prev_pa) {
             break;
         }
         let Some(prev_va) =
@@ -3031,7 +3040,7 @@ fn grow_backed_mapped_span(
 
     let mut span_phys_end = anchor_pa.get().checked_add(4)?;
     while let Some(next_pa) = RdramPhysAddr::from_word_aligned(span_phys_end) {
-        if claimed.contains_phys(next_pa) {
+        if claimed.contains_phys(next_pa) || barred(next_pa) {
             break;
         }
         let Some(next_va) =
@@ -3083,6 +3092,7 @@ struct CapturedBankExtractionInput<'a> {
     observed_roots: &'a BTreeSet<u32>,
     observed_boot_roots: &'a BTreeSet<u32>,
     final_translation: &'a TranslationSnapshot,
+    fences: &'a [Fence],
 }
 
 /// Step 1: Partition executed non-boot physical words (both guest-written RDRAM
@@ -3094,6 +3104,7 @@ fn executed_span_drafts(
     backing_view: &BootBackingView<'_>,
     executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
     observed_roots: &BTreeSet<u32>,
+    fences: &[Fence],
 ) -> Result<Vec<DraftCapturedBank>, BootCaptureError> {
     let mut drafts: Vec<DraftCapturedBank> = Vec::new();
     let mut claimed_phys: Vec<PhysicalSpan> = Vec::new();
@@ -3124,6 +3135,7 @@ fn executed_span_drafts(
             backing_view,
             claimed,
             executed_by_pa,
+            fences,
         ) else {
             return Err(BootCaptureError::OverlappingPhysicalSpans {
                 first: format!("physical@0x{anchor_pa_raw:08x}"),
@@ -3182,7 +3194,9 @@ fn extract_captured_banks(
     let observed_boot_roots = input.observed_boot_roots;
     let final_translation = input.final_translation;
 
-    let mut drafts = executed_span_drafts(mem, backing_view, executed_by_pa, observed_roots)?;
+    let fences = input.fences;
+    let mut drafts =
+        executed_span_drafts(mem, backing_view, executed_by_pa, observed_roots, fences)?;
     let mut claimed_phys: Vec<PhysicalSpan> =
         drafts.iter().map(|draft| draft.geometry.physical).collect();
     let mut claimed_va: Vec<VirtualSpan> = std::iter::once(backing_view.boot_va)
@@ -3290,6 +3304,7 @@ fn extract_captured_banks(
                 backing_view,
                 claimed,
                 executed_by_pa,
+                fences,
             ) else {
                 continue;
             };
@@ -5271,6 +5286,123 @@ mod tests {
         assert_eq!(old.generation, 0);
         let at = usize::try_from(0x800 - old.physical_start).unwrap();
         assert_eq!(words(old)[at / 4], returns(0x77));
+    }
+
+    /// `jalr` to `0x8020_0000` through KSEG0.
+    const CALL_LOW: [u32; 3] = [0x3c08_8020, 0x0100_f809, 0x0000_0000];
+    /// `jalr` to `0x8020_0008` through KSEG1.
+    const CALL_HIGH_UNCACHED: [u32; 4] = [0x3c08_a020, 0x3508_0008, 0x0100_f809, 0x0000_0000];
+
+    /// Two adjacent 8-byte routines, `jr $ra` with a value in the delay slot.
+    const NEIGHBORS: [u32; 4] = [0x03e0_0008, returns(1), 0x03e0_0008, returns(2)];
+
+    /// Load [`NEIGHBORS`] at `0x8020_0000`, run one through each segment, then
+    /// `steps`.
+    fn neighbor_rom(steps: &[Vec<u32>], other_payload: &[u32]) -> NormalizedRom {
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 16, PI_WR_LEN));
+        boot.extend_from_slice(&CALL_LOW);
+        boot.extend_from_slice(&CALL_HIGH_UNCACHED);
+        boot.extend(steps.concat());
+        boot.extend_from_slice(&[0x0200_f825, 0x03e0_0008, 0x0000_0000]);
+        // ROM 0x2000: the routines. 0x2040: `other_payload`. 0x2800: zeros.
+        let mut payload = vec![0; 0x20];
+        payload[..4].copy_from_slice(&NEIGHBORS);
+        payload[0x10..0x10 + other_payload.len()].copy_from_slice(other_payload);
+        rom_with_boot_and_payload(&boot, &payload)
+    }
+
+    /// The ways boot clears both routines: one DMA, or a store per word in
+    /// either order.
+    fn neighbor_clears() -> [Vec<u32>; 3] {
+        let stores = |offsets: [u32; 4]| {
+            let mut words = vec![0x3c09_8020]; // lui $t1, 0x8020
+            words.extend(offsets.map(|offset| 0xad20_0000 | offset)); // sw $zero
+            words
+        };
+        [
+            pi_transfer(0x0020_0000, 0x1000_2800, 16, PI_WR_LEN),
+            stores([0, 4, 8, 12]),
+            stores([8, 12, 0, 4]),
+        ]
+    }
+
+    fn neighbor_banks(receipt: &BootCaptureReceiptV1) -> Vec<(&str, u32, Vec<u32>)> {
+        receipt
+            .banks
+            .iter()
+            .map(|bank| (bank.bank.as_str(), bank.generation, words(bank)))
+            .collect()
+    }
+
+    fn the_two_neighbors() -> [(&'static str, u32, Vec<u32>); 2] {
+        [
+            ("boot_capture_80200000", 0, NEIGHBORS[..2].to_vec()),
+            ("boot_capture_a0200008", 0, NEIGHBORS[2..].to_vec()),
+        ]
+    }
+
+    #[test]
+    fn differently_mapped_neighbors_keep_their_boundary_across_a_reload() {
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        for clear in neighbor_clears() {
+            let rom = neighbor_rom(
+                &[
+                    clear,
+                    pi_transfer(0x0020_0000, 0x1000_2000, 16, PI_WR_LEN),
+                    CALL_LOW.to_vec(),
+                    CALL_HIGH_UNCACHED.to_vec(),
+                ],
+                &[],
+            );
+            let receipt = run_deterministic_boot_capture(&rom, config).unwrap();
+            assert_eq!(neighbor_banks(&receipt), the_two_neighbors());
+            assert_eq!(admit(&rom, &receipt), Ok(2));
+        }
+    }
+
+    #[test]
+    fn a_reloaded_neighbor_that_does_not_run_again_still_bounds_the_one_that_does() {
+        for clear in neighbor_clears() {
+            let rom = neighbor_rom(
+                &[
+                    clear,
+                    pi_transfer(0x0020_0000, 0x1000_2000, 16, PI_WR_LEN),
+                    CALL_LOW.to_vec(),
+                ],
+                &[],
+            );
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .unwrap();
+            assert_eq!(neighbor_banks(&receipt), the_two_neighbors());
+        }
+    }
+
+    #[test]
+    fn different_code_over_old_neighbors_is_not_split_at_their_boundary() {
+        // One routine of four words, run from its start, crosses the old edge.
+        let longer = [returns(3), returns(4), 0x03e0_0008, returns(5)];
+        for clear in neighbor_clears() {
+            let rom = neighbor_rom(
+                &[
+                    clear,
+                    pi_transfer(0x0020_0000, 0x1000_2040, 16, PI_WR_LEN),
+                    CALL_LOW.to_vec(),
+                ],
+                &longer,
+            );
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .unwrap();
+            let mut expected = the_two_neighbors().to_vec();
+            expected.insert(1, ("boot_capture_80200000_g1", 1, longer.to_vec()));
+            assert_eq!(neighbor_banks(&receipt), expected);
+        }
     }
 
     #[test]
