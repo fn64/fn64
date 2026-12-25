@@ -408,6 +408,78 @@ mod tests {
     }
 
     #[test]
+    fn malformed_alias_table_with_conflicting_bss_is_refused_from_rom_words() {
+        const LOADS: [(u32, u32); 2] = [(0x2000, 0x8004_0000), (0x2040, 0x8005_0000)];
+        let build = |alias_bss: u32, alias_text_start: u32| {
+            let mut rom = vec![0u8; 0x3000];
+            let mut admissions = Vec::new();
+            for (offset, bss_end, second_text_start) in [
+                (0x100u32, 0x8004_0100, 0x8005_0000),
+                (0x200, alias_bss, alias_text_start),
+            ] {
+                for (index, (source, load)) in LOADS.into_iter().enumerate() {
+                    let (text_start, bss_end) = match index {
+                        0 => (load, bss_end),
+                        _ => (second_text_start, load + 0x100),
+                    };
+                    let words = [
+                        source,
+                        source + 0x40,
+                        load,
+                        text_start,
+                        load + 0x20,
+                        load + 0x20,
+                        load + 0x40,
+                        load + 0x40,
+                        bss_end,
+                    ];
+                    for (field, value) in words.into_iter().enumerate() {
+                        put(&mut rom, offset as usize + index * 0x24 + field * 4, value);
+                    }
+                }
+                admissions.push(TableAdmission {
+                    table: CandidateTable {
+                        table_rom_offset: offset,
+                        record_stride: 0x24,
+                        field_rom_start: 0,
+                        field_rom_end: 4,
+                        field_vram_dest: 8,
+                        source_end_field: SourceEndSemantics::ExclusiveEnd,
+                        destination_field: DestinationFieldSemantics::Start,
+                        records: LOADS
+                            .map(|(source, load)| CandidateRecord {
+                                rom_start: source,
+                                rom_end: source + 0x40,
+                                vram_dest: load,
+                            })
+                            .to_vec(),
+                    },
+                    mapped_regions: 0,
+                    region_deltas: vec![None; 2],
+                    admitted: true,
+                });
+            }
+            let recovery = OverlayRecovery {
+                config: SearchConfig::aki_family(),
+                delta_config: Default::default(),
+                min_mapped_regions: 1,
+                candidate_tables: vec![],
+                admissions,
+            };
+            admitted_overlay_load_recipes_v1(&rom, &recovery)
+        };
+        const MALFORMED: u32 = 0x8005_0004;
+        assert_eq!(build(0x8004_0100, MALFORMED).unwrap().len(), 2);
+        assert_eq!(
+            build(0x8004_0180, MALFORMED),
+            Err(OverlayRecipeError::NoUniqueAdmittedTable {
+                admitted: 2,
+                refusal: AdmittedLayoutRefusal::ConflictingSectionBounds,
+            })
+        );
+    }
+
+    #[test]
     fn admitted_layout_reconciles_complete_slots_and_rejects_conflicts() {
         let mut rom = vec![0u8; 0x3000];
         let mut table = |offset: u32, entries: &[(u32, u32, u32)]| {

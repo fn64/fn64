@@ -24,6 +24,24 @@ pub(crate) struct OverlayLayout {
     pub extent: OverlayExtent,
 }
 
+impl OverlayLayout {
+    /// Exclusive end of every write the descriptor accounts for. A load-only
+    /// descriptor proves this much and no upper bound.
+    fn known_write_end(&self) -> Option<u32> {
+        let loaded_end = self.load_start.checked_add(self.rom.end - self.rom.start)?;
+        Some(match self.extent {
+            OverlayExtent::LoadOnly { allocation_end } => {
+                loaded_end.max(allocation_end.unwrap_or(loaded_end))
+            }
+            OverlayExtent::Sections { bss_end, .. } => bss_end,
+        })
+    }
+
+    fn has_sections(&self) -> bool {
+        matches!(self.extent, OverlayExtent::Sections { .. })
+    }
+}
+
 /// Why the admitted tables do not prove one combined overlay layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmittedLayoutRefusal {
@@ -101,10 +119,11 @@ pub(crate) fn reconcile_admitted_layouts<T, E>(
         return Err(error);
     }
 
-    collect_layouts(recovery, parsed, layout_of)
+    collect_layouts(recovery, parsed, &layout_of)
         .and_then(|layouts| {
             for admission in unparsed {
                 check_subsumed_alias(admission, &layouts.recipe_claims)?;
+                check_alias_bounds(rom, &admission.table, &layouts, &parse, &layout_of)?;
             }
             check_combined_writes(&layouts)?;
             Ok(layouts)
@@ -167,16 +186,10 @@ fn collect_layouts<T>(
             {
                 return Err(Refusal::InconsistentAdmission);
             }
-            let loaded_end = layout
-                .load_start
-                .checked_add(layout.rom.end - layout.rom.start)
+            let extent_end = layout
+                .known_write_end()
                 .ok_or(Refusal::OutsideAddressWindow)?;
-            let (extent_end, has_sections) = match layout.extent {
-                OverlayExtent::LoadOnly { allocation_end } => {
-                    (loaded_end.max(allocation_end.unwrap_or(loaded_end)), false)
-                }
-                OverlayExtent::Sections { bss_end, .. } => (bss_end, true),
-            };
+            let has_sections = layout.has_sections();
             all_sections &= has_sections;
             // An open vote is absence of evidence. Only the nine-word range
             // equations corroborate the destination without it.
@@ -244,6 +257,46 @@ fn check_subsumed_alias(
         .ok_or(AdmittedLayoutRefusal::MixedNonRecipeTable)
 }
 
+/// One malformed record fails its whole table, which must not hide a sibling
+/// that parses and disagrees with the recipe about where its sections end.
+fn check_alias_bounds<T, E>(
+    rom: &[u8],
+    table: &CandidateTable,
+    layouts: &AdmittedLayouts<T>,
+    parse: impl Fn(&[u8], &CandidateTable) -> Result<Vec<T>, E>,
+    layout_of: impl Fn(&T) -> Option<(u32, OverlayLayout)>,
+) -> Result<(), AdmittedLayoutRefusal> {
+    for (index, record) in table.records.iter().enumerate() {
+        let Some(table_rom_offset) = u32::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_mul(table.record_stride))
+            .and_then(|offset| offset.checked_add(table.table_rom_offset))
+        else {
+            continue;
+        };
+        let single = CandidateTable {
+            table_rom_offset,
+            records: vec![*record],
+            ..table.clone()
+        };
+        let Ok(parsed) = parse(rom, &single) else {
+            continue;
+        };
+        let agrees = parsed.iter().all(|parsed| {
+            layout_of(parsed).is_some_and(|(_, layout)| {
+                layouts
+                    .by_source
+                    .get(&(layout.rom.start, layout.rom.end))
+                    .is_some_and(|(_, admitted, _)| *admitted == layout)
+            })
+        });
+        if !agrees {
+            return Err(AdmittedLayoutRefusal::ConflictingSectionBounds);
+        }
+    }
+    Ok(())
+}
+
 fn check_combined_writes<T>(layouts: &AdmittedLayouts<T>) -> Result<(), AdmittedLayoutRefusal> {
     use AdmittedLayoutRefusal as Refusal;
 
@@ -254,16 +307,11 @@ fn check_combined_writes<T>(layouts: &AdmittedLayouts<T>) -> Result<(), Admitted
         }
         previous_end = end;
     }
-    // One table containing the entire layout already proves how it shares memory.
-    if layouts.by_source.len() == layouts.largest_table {
-        return Ok(());
-    }
     let mut arenas = BTreeSet::new();
     for (_, layout, _) in layouts.by_source.values() {
-        let OverlayExtent::Sections { bss_end, .. } = layout.extent else {
-            return Err(Refusal::UnboundedLoadOnlyFragments);
-        };
-        let physical = direct_mapped_physical_span(layout.load_start, bss_end)
+        let physical = layout
+            .known_write_end()
+            .and_then(|end| direct_mapped_physical_span(layout.load_start, end))
             .ok_or(Refusal::OutsideAddressWindow)?;
         arenas.insert((
             physical.start,
@@ -284,6 +332,12 @@ fn check_combined_writes<T>(layouts: &AdmittedLayouts<T>) -> Result<(), Admitted
         }
         let furthest = furthest_end.entry(segment).or_insert(end);
         *furthest = (*furthest).max(end);
+    }
+    // One table containing the entire layout needs no combining, so the missing
+    // upper bound on load-only writes matters only across fragments.
+    let fragments = layouts.by_source.len() != layouts.largest_table;
+    if fragments && !layouts.by_source.values().all(|(_, l, _)| l.has_sections()) {
+        return Err(Refusal::UnboundedLoadOnlyFragments);
     }
     Ok(())
 }
@@ -498,6 +552,63 @@ mod tests {
             ),
             refused(3, AdmittedLayoutRefusal::MixedNonRecipeTable)
         );
+    }
+
+    #[test]
+    fn malformed_sibling_cannot_hide_a_record_with_conflicting_bss() {
+        // Table 0x2000 repeats X and Y. Y never parses, so neither does the table.
+        let reconcile_alias = |x_bss_delta: u32| {
+            reconcile_admitted_layouts(
+                &[],
+                &make_recovery(vec![
+                    make_admission(0x1000, &[X, Y]),
+                    make_admission(0x2000, &[X, Y]),
+                ]),
+                |rom, table| {
+                    let mut records = parse_default(rom, table)?;
+                    if table.table_rom_offset >= 0x2000 {
+                        if records.iter().any(|record| record.rom_start == Y.0) {
+                            return Err(DummyError::ParseFailed("malformed record"));
+                        }
+                        records[0].bss_end += x_bss_delta;
+                    }
+                    Ok(records)
+                },
+                sections_layout,
+                DummyError::NoUnique,
+            )
+        };
+        assert_eq!(sources(&reconcile_alias(0).unwrap()), [X.0, Y.0]);
+        assert_eq!(
+            reconcile_alias(4),
+            refused(2, AdmittedLayoutRefusal::ConflictingSectionBounds)
+        );
+    }
+
+    #[test]
+    fn a_superset_table_cannot_carry_a_cross_kseg_alias() {
+        let alias = (Z.0, Z.1, X.2 + 0x2000_0000);
+        for layout in [sections_layout, load_only_layout] {
+            let reconcile_superset = |superset: &[(u32, u32, u32)]| {
+                let mut recovery = make_recovery(vec![
+                    make_admission(0x1000, superset),
+                    make_admission(0x2000, &[X]),
+                ]);
+                recovery.config.vram_hi = 0xa080_0000;
+                reconcile_admitted_layouts(
+                    &[],
+                    &recovery,
+                    parse_default,
+                    layout,
+                    DummyError::NoUnique,
+                )
+            };
+            assert_eq!(
+                reconcile_superset(&[X, alias]),
+                refused(2, AdmittedLayoutRefusal::CrossKsegAliasConflict)
+            );
+            assert_eq!(sources(&reconcile_superset(&[X, Z]).unwrap()), [X.0, Z.0]);
+        }
     }
 
     #[test]

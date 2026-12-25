@@ -1453,7 +1453,8 @@ destination, as the single-table path already does. Exact duplicates and
 strict subsets can describe one layout. The lowest descriptor offset is retained
 for equivalent records. A table that is not a section recipe is set aside only
 when one admitted recipe table already states every one of its
-`(rom_start, rom_end, load_start)` claims.
+`(rom_start, rom_end, load_start)` claims, and no record of it that parses alone
+disagrees with that recipe's section bounds.
 
 Combining separate fragments requires disjoint ROM source intervals and complete
 section recipes. Write extents through BSS may overlap within one KSEG, at equal
@@ -1461,7 +1462,8 @@ or distinct load starts. Each image retains its own recipe, generation and
 `[load_start, bss_end)` invalidation range. The runtime activates a generation
 only after its text digest matches live memory, and that activation retires
 every overlapping range. It compares virtual ranges, so extents that alias the
-same physical memory through different KSEGs are still refused. Overlap gives no
+same physical memory through different KSEGs are still refused, including when one
+of the tables already contains the whole layout. Overlap gives no
 authority to select an active image. Load-only records cannot establish those
 bounds.
 
