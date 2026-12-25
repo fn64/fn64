@@ -2756,6 +2756,153 @@ mod clock_tests {
         );
         assert!(src.contains("== turn_end"), "interior turn_end exit must be preserved");
     }
+
+    #[test]
+    fn flattened_cache_emits_fault_epilogue_on_block_and_refuses_on_issue() {
+        // Pure-ALU + CACHE (straight and in delay slot) with zero loads/stores
+        // so the `'fault` epilogue presence depends solely on `emit_cache`.
+        const ADDIU: u32 = 0x2408_0001;
+        const CACHE_INV: u32 = 0xBD40_0002;
+        const BEQ_NEXT: u32 = 0x1000_0001;
+        const JR_RA: u32 = 0x03E0_0008;
+        let straight = [ADDIU, CACHE_INV, ADDIU, JR_RA, 0];
+        let delay_slot = [ADDIU, BEQ_NEXT, CACHE_INV, JR_RA, 0];
+        let bank = BankId::new(11);
+        let vram = 0x8010_0000;
+        let calls = LinkCallLowering::RuntimeResolved;
+
+        for (label, words) in [("straight", &straight[..]), ("delay_slot", &delay_slot[..])] {
+            let end = vram + words.len() as u32 * 4;
+            let dense = TurnClock(None)
+                .dense(
+                    &DenseBankShardInput {
+                        name: "cache_dense",
+                        bank,
+                        image_vram_start: vram,
+                        image_vram_end: end,
+                        artifact_vram_start: vram,
+                        artifact_vram_end: end,
+                        shard_vram_start: vram,
+                        words,
+                        delay_lookahead: None,
+                        verify_live_words: true,
+                    },
+                    calls,
+                )
+                .unwrap();
+            let sparse = TurnClock(None).sparse(
+                &SparseBankInput {
+                    name: "cache_sparse",
+                    bank,
+                    blocks: &[BankBlockInput { vram, words }],
+                    verify_live_words: true,
+                },
+                calls,
+            );
+            let fixed = crate::TurnBlock {
+                start_va: vram,
+                words,
+                next_word: None,
+                code_follows: false,
+            }
+            .emit_for_clock(
+                TurnClock(None),
+                &crate::TurnBank {
+                    bank,
+                    extent: vram..end,
+                    calls,
+                },
+                128,
+                |_| "cache_fixed".into(),
+            )
+            .unwrap()
+            .remove(0)
+            .source;
+
+            for (kind, src) in [("dense", &dense), ("sparse", &sparse), ("fixed", &fixed)] {
+                assert!(!src.contains("'run: loop"), "{label} {kind}");
+                assert!(!src.contains("macro_rules!"), "{label} {kind}");
+                if kind == "fixed" && label == "delay_slot" {
+                    // Fixed-turn shards refuse entries whose branch has CACHE
+                    // in its delay slot (`TURN_WORDS[0..2] == [0, 0]`), while
+                    // direct entry at word 2 still runs CACHE natively.
+                    assert!(src.contains("const TURN_WORDS: &[u8] = &[0, 0, 1, 2, 0];"), "{src}");
+                }
+                assert!(src.contains("cpi::cache_instruction("), "{label} {kind}:\n{src}");
+                assert!(
+                    src.contains("break 'fault finish_data_access_error("),
+                    "{label} {kind}:\n{src}"
+                );
+                assert!(src.contains("let run = 'fault: {"), "{label} {kind}:\n{src}");
+                assert_eq!(src.matches("cpi::charge_turn(").count(), 2, "{label} {kind}");
+            }
+
+            #[cfg(feature = "clock-fixtures")]
+            {
+                let issue = TurnClock::fixture(Some(fn64_cpu_runtime::cpi::TransferPolicy::Carry));
+                let dense_i = issue
+                    .dense(
+                        &DenseBankShardInput {
+                            name: "cache_dense_i",
+                            bank,
+                            image_vram_start: vram,
+                            image_vram_end: end,
+                            artifact_vram_start: vram,
+                            artifact_vram_end: end,
+                            shard_vram_start: vram,
+                            words,
+                            delay_lookahead: None,
+                            verify_live_words: true,
+                        },
+                        calls,
+                    )
+                    .unwrap();
+                let sparse_i = issue.sparse(
+                    &SparseBankInput {
+                        name: "cache_sparse_i",
+                        bank,
+                        blocks: &[BankBlockInput { vram, words }],
+                        verify_live_words: true,
+                    },
+                    calls,
+                );
+                let fixed_i = crate::TurnBlock {
+                    start_va: vram,
+                    words,
+                    next_word: None,
+                    code_follows: false,
+                }
+                .emit_for_clock(
+                    issue,
+                    &crate::TurnBank {
+                        bank,
+                        extent: vram..end,
+                        calls,
+                    },
+                    128,
+                    |_| "cache_fixed_i".into(),
+                )
+                .unwrap()
+                .remove(0)
+                .source;
+                for (kind, src) in [
+                    ("dense_issue", &dense_i),
+                    ("sparse_issue", &sparse_i),
+                    ("fixed_issue", &fixed_i),
+                ] {
+                    assert!(!src.contains("'run: loop"), "{label} {kind}");
+                    assert!(!src.contains("cpi::cache_instruction("), "{label} {kind}:\n{src}");
+                    assert!(!src.contains("break 'fault "), "{label} {kind}:\n{src}");
+                    if !(kind == "fixed_issue" && label == "delay_slot") {
+                        assert!(
+                            src.contains("break 'turn BlockExit::Checkpoint("),
+                            "{label} {kind}:\n{src}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

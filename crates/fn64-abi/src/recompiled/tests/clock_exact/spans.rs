@@ -884,3 +884,108 @@ fn control_a_store_into_a_native_bank_retires_it_on_the_block_clock() {
         &[Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed],
     );
 }
+
+/// Faulting `CACHE` instructions (both straight-line and in a branch delay
+/// slot) inside flattened dense, sparse and fixed-turn shards must match the
+/// reference stepper on both `Block` and `Issue` clocks.
+#[test]
+fn flattened_cache_faults_match_stepper_on_block_and_issue_clocks() {
+    let programs = [
+        (
+            "straight",
+            program!(
+                XCACHE_FAULT,
+                xcache_fault,
+                xcache_fault_sparse,
+                xcache_fault_fixed
+            ),
+            11u32,
+            false,
+        ),
+        (
+            "delay_slot",
+            program!(
+                XCACHE_SLOT_FAULT,
+                xcache_slot_fault,
+                xcache_slot_fault_sparse,
+                xcache_slot_fault_fixed
+            ),
+            17u32,
+            true,
+        ),
+    ];
+
+    let capture = |lane: Lane, program: &Program, clock: TimingRevision, entry: u32, budget: u32| {
+        let setup = Setup {
+            entry,
+            budget,
+            clock,
+            status: 0, // disable external interrupts so only the CACHE fault fires
+            ..Setup::default()
+        };
+        let guest = Guest::boot(lane, program, &setup).unwrap();
+        let taken = guest.taken().expect("CACHE fault must enter handler");
+        let count = guest.get(RECORD);
+        let bad_vaddr = crate::save_state::parked_cpu()
+            .expect("handler spins at checkpoint")
+            .0
+            .cop0_badvaddr;
+        let tags = cpi::icache_tags().to_vec();
+        (taken, count, bad_vaddr, tags)
+    };
+
+    let mut report = Report::default();
+    for (name, program, expected_t0, expected_slot) in programs {
+        for clock in [TimingRevision::Block, TimingRevision::Issue] {
+            for entry in [0u32, 2u32] {
+                let want_t0 = if entry == 0 { expected_t0 } else { 0 };
+                let want_bad = if entry == 0 {
+                    0xffff_ffff_8000_0002
+                } else {
+                    2
+                };
+                // On Issue clock, compare every lane directly against the
+                // reference stepper (including exact Count and cache tags).
+                // On Block clock, compare dense/sparse/fixed directly against
+                // dynamic (same Block clock) AND verify exception/registers/tags
+                // match the reference stepper.
+                let (step_taken, step_count, step_bad, step_tags) =
+                    capture(Lane::Stepped, &program, TimingRevision::Issue, entry, 1);
+                assert_eq!(step_taken.epc, PC + 8, "{name} entry {entry}");
+                assert_eq!(step_taken.slot, expected_slot, "{name} entry {entry}");
+                assert_eq!(step_taken.code, 4, "{name} entry {entry}: AddressErrorLoad");
+                assert_eq!(step_taken.t0, want_t0, "{name} entry {entry}");
+                assert_eq!(step_taken.t1, 0, "{name} entry {entry}: post-fault word ran");
+                assert_eq!(step_bad, want_bad, "{name} entry {entry}");
+
+                let reference = if clock == TimingRevision::Issue {
+                    (step_taken, step_count, step_bad, step_tags.clone())
+                } else {
+                    capture(Lane::Dynamic, &program, TimingRevision::Block, entry, 128)
+                };
+                if clock == TimingRevision::Block {
+                    assert_eq!(reference.0, step_taken, "{name} block dynamic vs stepper");
+                    assert_eq!(reference.2, step_bad, "{name} block dynamic badvaddr");
+                    assert_eq!(reference.3, step_tags, "{name} block dynamic tags");
+                }
+
+                let budgets: &[u32] = if clock == TimingRevision::Block && expected_slot {
+                    &[2, 3, 4, 128]
+                } else {
+                    &[1, 2, 3, 4, 128]
+                };
+                for lane in [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed] {
+                    for &budget in budgets {
+                        let got = capture(lane, &program, clock, entry, budget);
+                        report.check(
+                            format_args!("{name} {clock:?} {lane:?} entry={entry} budget={budget}"),
+                            got,
+                            reference.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    report.finish();
+}

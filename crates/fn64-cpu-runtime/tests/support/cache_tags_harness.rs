@@ -16,6 +16,7 @@ const BANK: BankId = BankId::new(1);
 enum Lane {
     Dynamic,
     Generated(AotRunner),
+    Fixed(AotRunner, bool),
     Stepper,
 }
 
@@ -85,6 +86,7 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
     cpi::reset_icache();
     fn64_cpu_runtime::take_mmio_stall_cycles();
     let (mut pc, mut instructions, mut stall, mut fault) = (entry, 0, 0, None);
+    let mut fixed_native_turns = 0u32;
     let mut slot = None;
     while pc != RETURN {
         let entry = ExecutionKey::new(BANK, GuestPc::new(pc));
@@ -99,6 +101,26 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
                     .run
             }
             Lane::Generated(runner) => runner(entry, budget, &mut ctx, &mut mem),
+            Lane::Fixed(runner, _) => {
+                let run = runner(entry, budget, &mut ctx, &mut mem);
+                if matches!(
+                    run.exit,
+                    BlockExit::Fault(CpuFault {
+                        kind: CpuFaultKind::MissingAotEntry,
+                        ..
+                    })
+                ) {
+                    catalog
+                        .activate_and_run_basic_block_view(
+                            entry, budget, &mut ctx, &mut mem, |_| false, |_| false,
+                        )
+                        .unwrap()
+                        .run
+                } else {
+                    fixed_native_turns += 1;
+                    run
+                }
+            }
             Lane::Stepper => {
                 let fetched = match slot.take() {
                     Some(slot) => SteppedWord::fetch_slot(&ctx, &mem, slot),
@@ -139,6 +161,11 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
         }
         pc = next_pc(&run.exit);
     }
+    if let Lane::Fixed(_, expect_native) = lane {
+        if expect_native {
+            assert!(fixed_native_turns > 0, "fixed-turn shard did not execute natively");
+        }
+    }
     stall += fn64_cpu_runtime::take_mmio_stall_cycles();
     Outcome {
         result: [ctx.r_u32(8), ctx.r_u32(9), ctx.cop0_tag_lo],
@@ -159,13 +186,20 @@ fn check(
     misses: u32,
     dense: AotRunner,
     sparse: AotRunner,
+    fixed: AotRunner,
+    fixed_starts_natively: bool,
 ) {
     let stepper = run(Lane::Stepper, words, operands);
     println!("{name}");
     assert_eq!(stepper.result, result, "{name}: {:x?}", stepper.result);
     assert_eq!(stepper.fault, fault, "{name}");
     assert_eq!(stepper.cycles / MISS, misses, "{name}: {} cycles", stepper.cycles);
-    for lane in [Lane::Dynamic, Lane::Generated(dense), Lane::Generated(sparse)] {
+    for lane in [
+        Lane::Dynamic,
+        Lane::Generated(dense),
+        Lane::Generated(sparse),
+        Lane::Fixed(fixed, fixed_starts_natively),
+    ] {
         assert_eq!(run(lane, words, operands), stepper, "{name}: {lane:?}");
     }
 }

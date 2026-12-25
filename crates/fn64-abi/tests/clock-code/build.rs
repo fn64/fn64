@@ -353,6 +353,31 @@ fn main() {
         emit(&mut out, name, &words);
         sparse(&mut out, &format!("{name}_sparse"), &words);
     }
+    // Faulting CACHE (misaligned +2 KSEG0 operand) straight in a flattened
+    // segment and inside a branch delay slot, for dense, sparse and fixed-turn
+    // shards across both Block and Issue clocks.
+    let cache_fault = [
+        0x2408_000b, // addiu t0, zero, 11
+        0x3c0a_8000, // lui t2, 0x8000
+        0xbd40_0002, // cache 0x00, 2(t2) -> AddressErrorLoad (EPC = PC + 8, BD = false)
+        0x2409_0063, // addiu t1, zero, 99 (must not execute)
+        0x1000_ffff, // b .
+        0,
+    ];
+    emit(&mut out, "xcache_fault", &cache_fault);
+    sparse(&mut out, "xcache_fault_sparse", &cache_fault);
+    let cache_slot_fault = [
+        0x2408_0011, // addiu t0, zero, 17
+        0x3c0a_8000, // lui t2, 0x8000
+        0x1000_0002, // beq zero, zero, +2 -> AddressErrorLoad in slot (EPC = PC + 8, BD = true)
+        0xbd40_0002, // cache 0x00, 2(t2)
+        0x2409_0063, // addiu t1, zero, 99 (must not execute)
+        0x2409_0058, // addiu t1, zero, 88 (must not execute)
+        0x1000_ffff, // b .
+        0,
+    ];
+    emit(&mut out, "xcache_slot_fault", &cache_slot_fault);
+    sparse(&mut out, "xcache_slot_fault_sparse", &cache_slot_fault);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runners.rs"),
         out,

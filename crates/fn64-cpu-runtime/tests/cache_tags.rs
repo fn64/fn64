@@ -13,7 +13,7 @@ use support::current_dev_interpreter_link_spec;
 use fn64_cpu_runtime::BankId;
 use fn64_cpu_runtime_codegen::{
     emit_bank_runner, emit_sparse_bank_runner, BankBlockInput, BankInput, LinkCallLowering,
-    SparseBankInput,
+    SparseBankInput, TurnBank, TurnBlock,
 };
 
 const PC: u32 = 0x8000_1000;
@@ -305,12 +305,40 @@ fn every_lane_agrees_on_the_instruction_cache_tags() {
             },
             LinkCallLowering::RuntimeResolved,
         ));
+        let end = PC + case.words.len() as u32 * 4;
+        let fixed_shards = TurnBlock {
+            start_va: PC,
+            words: &case.words,
+            next_word: None,
+            code_follows: false,
+        }
+        .emit(
+            &TurnBank {
+                bank: BankId::new(1),
+                extent: PC..end,
+                calls: LinkCallLowering::RuntimeResolved,
+            },
+            128,
+            |_| format!("fixed_{index}"),
+        )
+        .unwrap();
+        assert_eq!(fixed_shards.len(), 1);
+        emitted.push_str(&fixed_shards[0].source);
+        let fixed_starts_natively = TurnBlock {
+            start_va: PC,
+            words: &case.words,
+            next_word: None,
+            code_follows: false,
+        }
+        .layout()
+        .turns()[0]
+            != 0;
         let Case { name, words, operands, result, fault, misses } = case;
         let fault = fault.map(|(exception, address, epc, delay)| {
             (exception, address, epc, delay)
         });
         checks.push_str(&format!(
-            "    check({name:?}, &{words:?}, {operands:?}, {result:?}, {}, {misses}, dense_{index}, sparse_{index});\n",
+            "    check({name:?}, &{words:?}, {operands:?}, {result:?}, {}, {misses}, dense_{index}, sparse_{index}, fixed_{index}, {fixed_starts_natively});\n",
             match fault {
                 Some((exception, address, epc, delay)) =>
                     format!("Some((CpuException::{exception}, {address}u64, {epc}u32, {delay}))"),
