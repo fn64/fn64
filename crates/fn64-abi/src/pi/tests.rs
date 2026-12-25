@@ -2665,6 +2665,41 @@ fn flashram_hardware_mmio_epi_and_dma_round_trip_silicon_id_status_program_erase
     );
 }
 
+/// A programmed status read answers the status byte in both halfwords at any
+/// device offset, unlike a status DMA, which follows the byte address.
+#[test]
+fn flashram_programmed_status_read_ignores_the_offset() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::FlashRam,
+    )));
+    let mut rdram = vec![0u8; 0x2000];
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+    let handle = RdramAddr::from_gpr(0x8000_0100);
+    unsafe {
+        storage.write_u32(handle, 0);
+        storage.write_u8(handle.checked_add(4).unwrap(), crate::pi::DEVICE_TYPE_FLASH);
+        storage.write_u8(handle.checked_add(9).unwrap(), 1);
+        storage.write_u32(handle.checked_add(12).unwrap(), 0xa800_0000);
+    }
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xd200_0000));
+    for offset in 0..4 {
+        let mut read = ctx_zeroed();
+        read.r4 = 0x8000_0100;
+        read.r5 = offset;
+        read.r6 = 0x8000_0300;
+        unsafe { osEPiReadIo_recomp(rdram.as_mut_ptr(), &mut read) };
+        assert_eq!(read.r2, 0);
+        assert_eq!(
+            u32::from_ne_bytes(rdram[0x300..0x304].try_into().unwrap()),
+            0x008c_008c,
+            "offset {offset}"
+        );
+    }
+}
+
 #[test]
 #[should_panic(expected = "unsupported command 0x99000000")]
 fn flashram_cir_unknown_command_traps_loudly() {

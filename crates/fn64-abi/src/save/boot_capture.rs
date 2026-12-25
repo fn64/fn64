@@ -52,9 +52,20 @@ impl BootCaptureDom2 {
     }
 
     pub fn read_word(&mut self, now: Cycles, offset: u32) -> u32 {
-        let mut bytes = [0; 4];
-        self.fill(now, offset, &mut bytes);
-        u32::from_be_bytes(bytes)
+        self.settle(now);
+        match &self.flash {
+            Some(flash) => {
+                let (word, array_offset) = flash.bus_read_word(&mut self.pi, offset);
+                self.contents_read |= array_offset.is_some();
+                word
+            }
+            None => {
+                let mut bytes = [0; 4];
+                self.pi.sram_read_into(offset, &mut bytes);
+                self.contents_read = true;
+                u32::from_be_bytes(bytes)
+            }
+        }
     }
 
     pub fn write_word(&mut self, now: Cycles, offset: u32, value: u32) -> Result<(), BootDom2Error> {
@@ -87,7 +98,16 @@ impl BootCaptureDom2 {
         buf: &mut [u8],
     ) -> Result<(), BootDom2Error> {
         self.check_len(buf.len())?;
-        self.fill(now, offset, buf);
+        self.settle(now);
+        match &self.flash {
+            Some(flash) => {
+                self.contents_read |= flash.bus_fill(&mut self.pi, offset, buf).is_some();
+            }
+            None => {
+                self.pi.sram_read_into(offset, buf);
+                self.contents_read = true;
+            }
+        }
         Ok(())
     }
 
@@ -115,19 +135,6 @@ impl BootCaptureDom2 {
             });
         }
         Ok(())
-    }
-
-    fn fill(&mut self, now: Cycles, offset: u32, buf: &mut [u8]) {
-        self.settle(now);
-        match &self.flash {
-            Some(flash) => {
-                self.contents_read |= flash.bus_fill(&mut self.pi, offset, buf).is_some();
-            }
-            None => {
-                self.pi.sram_read_into(offset, buf);
-                self.contents_read = true;
-            }
-        }
     }
 
     fn settle(&mut self, now: Cycles) {
@@ -183,6 +190,7 @@ mod tests {
         assert_eq!(flash.read_word(now, 4), FLASH_MAKER_MACRONIX_C);
         flash.write_word(now, CIR, 0xd200_0000).unwrap();
         assert_ne!(flash.read_word(now, 0), 0);
+        assert_eq!(flash.read_word(now, 1), flash.read_word(now, 0));
         assert!(!flash.contents_read());
         flash.write_word(now, CIR, 0xf000_0000).unwrap();
         assert_eq!(flash.read_word(now, 0), 0xffff_ffff);

@@ -592,6 +592,23 @@ impl FlashState {
         }
     }
 
+    /// The word a programmed read at `offset` returns, and the array offset when
+    /// that is save contents.
+    fn bus_read_word<R: fn64_runtime::RomStorage>(
+        &self,
+        pi_dma: &mut fn64_runtime::PiDma<R>,
+        offset: u32,
+    ) -> (u32, Option<u32>) {
+        // Unlike a status DMA, a programmed status read ignores the offset.
+        if self.mode == FlashMode::Status {
+            let status = u32::from(self.status);
+            return ((status << 16) | status, None);
+        }
+        let mut bytes = [0; 4];
+        let array_offset = self.bus_fill(pi_dma, offset, &mut bytes);
+        (u32::from_be_bytes(bytes), array_offset)
+    }
+
     /// A programmed 32-bit store at `offset`, the command register included.
     fn bus_store_word(
         &mut self,
@@ -618,13 +635,8 @@ impl FlashState {
 pub(crate) fn flash_mmio_read_word(offset: u32) -> u32 {
     settle_flash_at_current_time();
     let (word, read_array_offset) = with_host(|host| {
-        let mut bytes = [0u8; 4];
-        let array_offset = host.flash.bus_fill(
-            host.device_fabric.pi_dma_mut(),
-            offset,
-            &mut bytes,
-        );
-        (u32::from_be_bytes(bytes), array_offset)
+        host.flash
+            .bus_read_word(host.device_fabric.pi_dma_mut(), offset)
     });
     if let Some(array_offset) = read_array_offset {
         crate::record_save_operation(
