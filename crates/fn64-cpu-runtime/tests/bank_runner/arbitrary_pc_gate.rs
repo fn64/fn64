@@ -228,14 +228,14 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
 
     for pc in (BASE..BASE + WORDS.len() as u32 * 4).step_by(4) {
         assert!(
-            emitted.contains(&format!("{pc:#010X} => {{")),
-            "missing arbitrary-PC arm at {pc:#010X}\n{emitted}"
+            emitted.contains(&format!("// {pc:#010X}:")),
+            "missing arbitrary-PC entry at {pc:#010X}\n{emitted}"
         );
     }
     assert!(emitted_sparse_bank.contains("0x80005000 => {"));
     assert!(emitted_sparse_bank.contains("0x80005020 => {"));
     assert!(
-        !emitted_sparse_bank.contains("0x80005010 => {"),
+        !emitted_sparse_bank.contains("0x80005010"),
         "a data hole must never receive an instruction arm:\n{emitted_sparse_bank}"
     );
 

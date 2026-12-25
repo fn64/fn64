@@ -61,10 +61,11 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x80009000 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x80009000..=0x8000900C => {
+            if pc <= 0x80009004 {
+                if pc <= 0x80009000 {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -79,29 +80,24 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !code.rest_unchanged(GuestPc::new(0x80009004), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80009004) });
             }
-            pc = 0x80009004; continue 'run;
-        }
-        0x80009004 => {
+                }
             // 0x80009004: Addu { rd: 9, rs: 8, rt: 8 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009008), executed, budget, true) { finish!(exit); }
-            pc = 0x80009008; continue 'run;
-        }
-        0x80009008 => {
+            }
+            if pc <= 0x80009008 {
             // 0x80009008: Addiu { rt: 2, rs: 0, imm: 7 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(7));
             clock!(straight 0x24020007);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000900C), executed, budget, true) { finish!(exit); }
-            pc = 0x8000900C; continue 'run;
-        }
-        0x8000900C => {
+            }
             // 0x8000900C: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000900C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -113,26 +109,24 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80007000) });
         }
-        0x80009010 => {
+        0x80009010..=0x80009018 => {
+            if pc <= 0x80009014 {
+                if pc <= 0x80009010 {
             // 0x80009010: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009014), executed, budget, true) { finish!(exit); }
-            pc = 0x80009014; continue 'run;
-        }
-        0x80009014 => {
+                }
             // 0x80009014: Addiu { rt: 2, rs: 0, imm: 8 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(8));
             clock!(straight 0x24020008);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009018), executed, budget, true) { finish!(exit); }
-            pc = 0x80009018; continue 'run;
-        }
-        0x80009018 => {
+            }
             // 0x80009018: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009018))));
             }
             clock!(fetch);
             clock!(slot);
@@ -144,18 +138,17 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80007000) });
         }
-        0x8000901C => {
+        0x8000901C..=0x80009020 => {
+            if pc <= 0x8000901C {
             // 0x8000901C: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009020), executed, budget, true) { finish!(exit); }
-            pc = 0x80009020; continue 'run;
-        }
-        0x80009020 => {
+            }
             // 0x80009020: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009020))));
             }
             clock!(fetch);
             clock!(slot);
@@ -172,7 +165,9 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
-        0x80009024 => {
+        0x80009024..=0x8000902C => {
+            if pc <= 0x80009028 {
+                if pc <= 0x80009024 {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
             clock!(fetch);
             clock!(issue executed);
@@ -187,9 +182,7 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !code.rest_unchanged(GuestPc::new(0x80009028), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80009028) });
             }
-            pc = 0x80009028; continue 'run;
-        }
-        0x80009028 => {
+                }
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
@@ -205,12 +198,10 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !code.rest_unchanged(GuestPc::new(0x8000902C), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x8000902C) });
             }
-            pc = 0x8000902C; continue 'run;
-        }
-        0x8000902C => {
+            }
             // 0x8000902C: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000902C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -222,15 +213,15 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
-        0x80009030 => {
+        0x80009030..=0x80009038 => {
+            if pc <= 0x80009034 {
+                if pc <= 0x80009030 {
             // 0x80009030: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009034), executed, budget, true) { finish!(exit); }
-            pc = 0x80009034; continue 'run;
-        }
-        0x80009034 => {
+                }
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
             clock!(fetch);
             clock!(issue executed);
@@ -245,12 +236,10 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !code.rest_unchanged(GuestPc::new(0x80009038), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80009038) });
             }
-            pc = 0x80009038; continue 'run;
-        }
-        0x80009038 => {
+            }
             // 0x80009038: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009038))));
             }
             clock!(fetch);
             clock!(slot);
@@ -267,7 +256,8 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E2), GuestPc::new(0x80009014))));
         }
-        0x8000903C => {
+        0x8000903C..=0x80009040 => {
+            if pc <= 0x8000903C {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -282,12 +272,10 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             if !code.rest_unchanged(GuestPc::new(0x80009040), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E2), target_pc: GuestPc::new(0x80009040) });
             }
-            pc = 0x80009040; continue 'run;
-        }
-        0x80009040 => {
+            }
             // 0x80009040: J { target: 9340 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009040))));
             }
             clock!(fetch);
             clock!(slot);
@@ -303,7 +291,6 @@ pub fn run_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Recom
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x80009000, bank_end: 0x8000904C },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_other_image`: bank:00000000000000E4 @ 0x80009000 (19 instructions).
@@ -360,10 +347,11 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x80009000 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x80009000..=0x8000900C => {
+            if pc <= 0x80009004 {
+                if pc <= 0x80009000 {
             // 0x80009000: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -378,29 +366,24 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !code.rest_unchanged(GuestPc::new(0x80009004), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80009004) });
             }
-            pc = 0x80009004; continue 'run;
-        }
-        0x80009004 => {
+                }
             // 0x80009004: Addu { rd: 9, rs: 8, rt: 8 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009008), executed, budget, true) { finish!(exit); }
-            pc = 0x80009008; continue 'run;
-        }
-        0x80009008 => {
+            }
+            if pc <= 0x80009008 {
             // 0x80009008: Addiu { rt: 2, rs: 0, imm: 7 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(7));
             clock!(straight 0x24020007);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000900C), executed, budget, true) { finish!(exit); }
-            pc = 0x8000900C; continue 'run;
-        }
-        0x8000900C => {
+            }
             // 0x8000900C: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000900C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -412,26 +395,24 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80007000) });
         }
-        0x80009010 => {
+        0x80009010..=0x80009018 => {
+            if pc <= 0x80009014 {
+                if pc <= 0x80009010 {
             // 0x80009010: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009014), executed, budget, true) { finish!(exit); }
-            pc = 0x80009014; continue 'run;
-        }
-        0x80009014 => {
+                }
             // 0x80009014: Addiu { rt: 2, rs: 0, imm: 8 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(8));
             clock!(straight 0x24020008);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009018), executed, budget, true) { finish!(exit); }
-            pc = 0x80009018; continue 'run;
-        }
-        0x80009018 => {
+            }
             // 0x80009018: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009018))));
             }
             clock!(fetch);
             clock!(slot);
@@ -443,18 +424,17 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             ctx.advance_cop0_random(1);
             finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80007000) });
         }
-        0x8000901C => {
+        0x8000901C..=0x80009020 => {
+            if pc <= 0x8000901C {
             // 0x8000901C: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009020), executed, budget, true) { finish!(exit); }
-            pc = 0x80009020; continue 'run;
-        }
-        0x80009020 => {
+            }
             // 0x80009020: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009020))));
             }
             clock!(fetch);
             clock!(slot);
@@ -471,7 +451,9 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
-        0x80009024 => {
+        0x80009024..=0x8000902C => {
+            if pc <= 0x80009028 {
+                if pc <= 0x80009024 {
             // 0x80009024: Sw { rt: 0, base: 29, off: -4096 }
             clock!(fetch);
             clock!(issue executed);
@@ -486,9 +468,7 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !code.rest_unchanged(GuestPc::new(0x80009028), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80009028) });
             }
-            pc = 0x80009028; continue 'run;
-        }
-        0x80009028 => {
+                }
             // 0x80009028: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
@@ -504,12 +484,10 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !code.rest_unchanged(GuestPc::new(0x8000902C), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x8000902C) });
             }
-            pc = 0x8000902C; continue 'run;
-        }
-        0x8000902C => {
+            }
             // 0x8000902C: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000902C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -521,15 +499,15 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
-        0x80009030 => {
+        0x80009030..=0x80009038 => {
+            if pc <= 0x80009034 {
+                if pc <= 0x80009030 {
             // 0x80009030: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009034), executed, budget, true) { finish!(exit); }
-            pc = 0x80009034; continue 'run;
-        }
-        0x80009034 => {
+                }
             // 0x80009034: Sw { rt: 0, base: 29, off: -4096 }
             clock!(fetch);
             clock!(issue executed);
@@ -544,12 +522,10 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !code.rest_unchanged(GuestPc::new(0x80009038), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80009038) });
             }
-            pc = 0x80009038; continue 'run;
-        }
-        0x80009038 => {
+            }
             // 0x80009038: J { target: 9221 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009038))));
             }
             clock!(fetch);
             clock!(slot);
@@ -566,7 +542,8 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             ctx.advance_cop0_random(1);
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x00000000000000E4), GuestPc::new(0x80009014))));
         }
-        0x8000903C => {
+        0x8000903C..=0x80009040 => {
+            if pc <= 0x8000903C {
             // 0x8000903C: Sw { rt: 0, base: 4, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -581,12 +558,10 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             if !code.rest_unchanged(GuestPc::new(0x80009040), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x00000000000000E4), target_pc: GuestPc::new(0x80009040) });
             }
-            pc = 0x80009040; continue 'run;
-        }
-        0x80009040 => {
+            }
             // 0x80009040: J { target: 9340 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x80009040))));
             }
             clock!(fetch);
             clock!(slot);
@@ -602,7 +577,6 @@ pub fn run_other_image(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x80009000, bank_end: 0x8000904C },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_gap`: bank:000000000000B007 @ 0x800091F0 (4 instructions).
@@ -659,10 +633,11 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x800091F0 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x800091F0..=0x800091FC => {
+            if pc <= 0x800091F4 {
+                if pc <= 0x800091F0 {
             // 0x800091F0: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -677,17 +652,14 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
             if !code.rest_unchanged(GuestPc::new(0x800091F4), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x800091F4) });
             }
-            pc = 0x800091F4; continue 'run;
-        }
-        0x800091F4 => {
+                }
             // 0x800091F4: Addiu { rt: 9, rs: 9, imm: 1 }
             clock!(fetch);
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
             clock!(straight 0x25290001);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x800091F8), executed, budget, true) { finish!(exit); }
-            pc = 0x800091F8; continue 'run;
-        }
-        0x800091F8 => {
+            }
+            if pc <= 0x800091F8 {
             // 0x800091F8: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -702,9 +674,7 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
             if !code.rest_unchanged(GuestPc::new(0x800091FC), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x800091FC) });
             }
-            pc = 0x800091FC; continue 'run;
-        }
-        0x800091FC => {
+            }
             // 0x800091FC: Nop
             clock!(fetch);
             // nop
@@ -716,7 +686,6 @@ pub fn run_gap(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompC
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x800091F0, bank_end: 0x80009200 },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_called`: bank:000000000000B007 @ 0x8000AFF0 (9 instructions).
@@ -773,10 +742,11 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x8000AFF0 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x8000AFF0..=0x8000AFFC => {
+            if pc <= 0x8000AFF4 {
+                if pc <= 0x8000AFF0 {
             // 0x8000AFF0: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -791,29 +761,24 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             if !code.rest_unchanged(GuestPc::new(0x8000AFF4), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x8000AFF4) });
             }
-            pc = 0x8000AFF4; continue 'run;
-        }
-        0x8000AFF4 => {
+                }
             // 0x8000AFF4: Addu { rd: 9, rs: 8, rt: 8 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000AFF8), executed, budget, true) { finish!(exit); }
-            pc = 0x8000AFF8; continue 'run;
-        }
-        0x8000AFF8 => {
+            }
+            if pc <= 0x8000AFF8 {
             // 0x8000AFF8: Addiu { rt: 2, rs: 0, imm: 5 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(5));
             clock!(straight 0x24020005);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000AFFC), executed, budget, true) { finish!(exit); }
-            pc = 0x8000AFFC; continue 'run;
-        }
-        0x8000AFFC => {
+            }
             // 0x8000AFFC: Beq { rs: 0, rt: 0, off: 2 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000AFFC))));
             }
             clock!(fetch);
             clock!(slot);
@@ -831,7 +796,9 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             ctx.advance_cop0_random(1);
             finish!(if take { BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x8000B008))) } else { BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x8000B004))) });
         }
-        0x8000B000 => {
+        0x8000B000..=0x8000B00C => {
+            if pc <= 0x8000B004 {
+                if pc <= 0x8000B000 {
             // 0x8000B000: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -846,28 +813,23 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             if !code.rest_unchanged(GuestPc::new(0x8000B004), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x8000B004) });
             }
-            pc = 0x8000B004; continue 'run;
-        }
-        0x8000B004 => {
+                }
             // 0x8000B004: Addiu { rt: 2, rs: 0, imm: 6 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(6));
             clock!(straight 0x24020006);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B008), executed, budget, true) { finish!(exit); }
-            pc = 0x8000B008; continue 'run;
-        }
-        0x8000B008 => {
+            }
+            if pc <= 0x8000B008 {
             // 0x8000B008: Addu { rd: 9, rs: 8, rt: 8 }
             clock!(fetch);
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B00C), executed, budget, true) { finish!(exit); }
-            pc = 0x8000B00C; continue 'run;
-        }
-        0x8000B00C => {
+            }
             // 0x8000B00C: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000B00C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -883,7 +845,6 @@ pub fn run_called(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x8000AFF0, bank_end: 0x8000B014 },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_called_that_stores`: bank:000000000000B007 @ 0x8000B100 (6 instructions).
@@ -940,10 +901,12 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x8000B100 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x8000B100..=0x8000B110 => {
+            if pc <= 0x8000B108 {
+                if pc <= 0x8000B104 {
+                    if pc <= 0x8000B100 {
             // 0x8000B100: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -958,9 +921,7 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
             if !code.rest_unchanged(GuestPc::new(0x8000B104), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x8000B104) });
             }
-            pc = 0x8000B104; continue 'run;
-        }
-        0x8000B104 => {
+                    }
             // 0x8000B104: Sw { rt: 8, base: 4, off: 0 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
@@ -976,28 +937,23 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
             if !code.rest_unchanged(GuestPc::new(0x8000B108), turn, executed, mem) {
                 finish!(BlockExit::ResolveTransfer { source_bank: BankId::new(0x000000000000B007), target_pc: GuestPc::new(0x8000B108) });
             }
-            pc = 0x8000B108; continue 'run;
-        }
-        0x8000B108 => {
+                }
             // 0x8000B108: Nop
             clock!(fetch);
             // nop
             clock!(straight 0x00000000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B10C), executed, budget, true) { finish!(exit); }
-            pc = 0x8000B10C; continue 'run;
-        }
-        0x8000B10C => {
+            }
+            if pc <= 0x8000B10C {
             // 0x8000B10C: Addiu { rt: 2, rs: 0, imm: 11 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(11));
             clock!(straight 0x2402000B);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000B110), executed, budget, true) { finish!(exit); }
-            pc = 0x8000B110; continue 'run;
-        }
-        0x8000B110 => {
+            }
             // 0x8000B110: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000B110))));
             }
             clock!(fetch);
             clock!(slot);
@@ -1013,7 +969,6 @@ pub fn run_called_that_stores(entry: ExecutionKey, budget: InstructionBudget, ct
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x8000B100, bank_end: 0x8000B118 },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_called_at_page_end`: bank:000000000000B007 @ 0x8000BFF8 (5 instructions).
@@ -1070,18 +1025,16 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
         Ok(code) => code,
         Err(refusal) => finish!(refusal),
     };
-    let mut pc = entry.pc.get();
-    'run: loop {
-        match pc {
-        0x8000BFF8 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x8000BFF8..=0x8000BFFC => {
+            if pc <= 0x8000BFF8 {
             // 0x8000BFF8: Addiu { rt: 2, rs: 0, imm: 9 }
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(9));
             clock!(straight 0x24020009);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000BFFC), executed, budget, true) { finish!(exit); }
-            pc = 0x8000BFFC; continue 'run;
-        }
-        0x8000BFFC => {
+            }
             // 0x8000BFFC: Lw { rt: 8, base: 29, off: 0 }
             clock!(fetch);
             clock!(issue executed);
@@ -1095,19 +1048,18 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000C000), executed, budget, false) { finish!(exit); }
             finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new(0x000000000000B007), GuestPc::new(0x8000C000))));
         }
-        0x8000C000 => {
+        0x8000C000..=0x8000C004 => {
+            if pc <= 0x8000C000 {
             // 0x8000C000: Addu { rd: 9, rs: 8, rt: 8 }
             clock!(fetch);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000C004), executed, budget, true) { finish!(exit); }
-            pc = 0x8000C004; continue 'run;
-        }
-        0x8000C004 => {
+            }
             // 0x8000C004: J { target: 7168 }
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000C004))));
             }
             clock!(fetch);
             clock!(slot);
@@ -1123,7 +1075,6 @@ pub fn run_called_at_page_end(entry: ExecutionKey, budget: InstructionBudget, ct
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x8000BFF8, bank_end: 0x8000C00C },
         })),
-        }
     }
 }
 // Bank-qualified MIPS runner `run_proven`: bank:000000000000B007 @ 0x80009200 (5 instructions).
@@ -1169,16 +1120,13 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         unfetched = 1;
         finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));
     }
-    const EXPECTED_WORDS: &[u32] = &[0x8FA80000,0x01084821,0x24020003,0x08001C00,0x25290001,];
-    let mut pc = entry.pc.get();
-    'run: loop {
-        if pc >= 0x80009200 && pc < 0x80009214 {
-            let expected_word = EXPECTED_WORDS[((pc - 0x80009200) / 4) as usize];
-            verify_live_word!(expected_bank, mem, pc, expected_word, pc);
-        }
-        match pc {
-        0x80009200 => {
+    let pc = entry.pc.get();
+    match pc {
+        0x80009200..=0x8000920C => {
+            if pc <= 0x80009204 {
+                if pc <= 0x80009200 {
             // 0x80009200: Lw { rt: 8, base: 29, off: 0 }
+            verify_live_word!(expected_bank, mem, 0x80009200, 0x8FA80000, 0x80009200);
             clock!(fetch);
             clock!(issue executed);
             let effective_address = Rdram::eff_addr(ctx.r(29), 0);
@@ -1189,30 +1137,28 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             let __mv = match mem.try_load_w_translated(ctx, Rdram::eff_addr(ctx.r(29), 0)) { Ok(value) => value, Err(__fa) => { clock!(fault executed, finish_data_access_error(__fa, FaultSite::straight(expected_bank, 0x80009200), executed, executed)) } }; ctx.set_r32(8, __mv);
             clock!(straight 0x8FA80000);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009204), executed, budget, true) { finish!(exit); }
-            pc = 0x80009204; continue 'run;
-        }
-        0x80009204 => {
+                }
             // 0x80009204: Addu { rd: 9, rs: 8, rt: 8 }
+            verify_live_word!(expected_bank, mem, 0x80009204, 0x01084821, 0x80009204);
             clock!(fetch);
             if executed != 0 { stall += 1; }
             ctx.set_r32(9, (ctx.r_s32(8)).wrapping_add(ctx.r_s32(8)));
             clock!(straight 0x01084821);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x80009208), executed, budget, true) { finish!(exit); }
-            pc = 0x80009208; continue 'run;
-        }
-        0x80009208 => {
+            }
+            if pc <= 0x80009208 {
             // 0x80009208: Addiu { rt: 2, rs: 0, imm: 3 }
+            verify_live_word!(expected_bank, mem, 0x80009208, 0x24020003, 0x80009208);
             clock!(fetch);
             ctx.set_r32(2, (0i32).wrapping_add(3));
             clock!(straight 0x24020003);
             if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new(0x8000920C), executed, budget, true) { finish!(exit); }
-            pc = 0x8000920C; continue 'run;
-        }
-        0x8000920C => {
+            }
             // 0x8000920C: J { target: 7168 }
+            verify_live_word!(expected_bank, mem, 0x8000920C, 0x08001C00, 0x8000920C);
             verify_live_word!(expected_bank, mem, 0x80009210, 0x25290001, 0x8000920C);
             if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
-                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));
+                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(0x8000920C))));
             }
             clock!(fetch);
             clock!(slot);
@@ -1226,6 +1172,7 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
         }
         0x80009210 => {
             // 0x80009210: Addiu { rt: 9, rs: 9, imm: 1 }
+            verify_live_word!(expected_bank, mem, 0x80009210, 0x25290001, 0x80009210);
             clock!(fetch);
             ctx.set_r32(9, (ctx.r_s32(9)).wrapping_add(1));
             clock!(straight 0x25290001);
@@ -1236,6 +1183,5 @@ pub fn run_proven(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Reco
             at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),
             kind: CpuFaultKind::UnmappedPc { bank_start: 0x80009200, bank_end: 0x80009214 },
         })),
-        }
     }
 }

@@ -269,7 +269,10 @@ pub(super) fn emit_bank_optional_coprocessor_guard(
     if instr.has_delay_slot() && !already_counted {
         // The block clock historically probes CU1 before pair admission.
         out.push_str("                clock!(only_issue {\n");
-        out.push_str("                    if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) { finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc)))); }\n");
+        let _ = writeln!(
+            out,
+            "                    if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{ finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({fault_vram:#010X})))); }}"
+        );
         out.push_str("                    clock!(fetch);\n                });\n");
     }
     if !already_counted {

@@ -695,6 +695,44 @@ fn turn_arms(instrs: &[Instruction], turns: &[FixedTurn]) -> Vec<TurnArm> {
     arms
 }
 
+/// Straight-line instructions whose bank-runner emission unconditionally exits
+/// via `finish!` (no fallthrough to `vram + 4` is reachable).
+fn is_unconditional_straight_exit(instr: Instruction) -> bool {
+    matches!(
+        instr,
+        Instruction::Eret
+            | Instruction::Syscall { .. }
+            | Instruction::Break { .. }
+            | Instruction::Unknown { .. }
+            | Instruction::Cop2Op { .. }
+    )
+}
+
+/// Emit a contiguous fallthrough segment of aligned instruction addresses as an
+/// acyclic binary-split tree (`if pc <= mid { left } right`).
+///
+/// Precondition: `pc` is 4-byte aligned and `pc <= *vrams.last().unwrap()`.
+/// Every word in `vrams` is emitted exactly once with zero loop back-edges,
+/// isolated lexical scope per word, and `O(log len)` entry skip depth.
+fn emit_segment_tree(
+    out: &mut String,
+    vrams: &[u32],
+    indent: usize,
+    emit_word: &mut impl FnMut(&mut String, u32, usize) -> Result<(), DenseEmitError>,
+) -> Result<(), DenseEmitError> {
+    debug_assert!(!vrams.is_empty());
+    if vrams.len() == 1 {
+        return emit_word(out, vrams[0], indent);
+    }
+    let mid = (vrams.len() - 1) / 2;
+    let mid_vram = vrams[mid];
+    let pad = " ".repeat(indent);
+    let _ = writeln!(out, "{pad}if pc <= {mid_vram:#010X} {{");
+    emit_segment_tree(out, &vrams[..=mid], indent + 4, emit_word)?;
+    let _ = writeln!(out, "{pad}}}");
+    emit_segment_tree(out, &vrams[mid + 1..], indent, emit_word)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_dense_bank_runner_inner(
     name: &str,
@@ -787,7 +825,7 @@ fn emit_dense_bank_runner_inner(
     let _ = writeln!(out, "    if !entry.pc.is_instruction_aligned() {{");
     clock.emit_misaligned_entry(&mut out);
     let _ = writeln!(out, "    }}");
-    if verify_live_words || clock.0.is_some() {
+    if turns.is_some() || clock.0.is_some() {
         let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
         let with_slot = turns.is_some() || clock.0.is_some();
         for word in words
@@ -889,65 +927,136 @@ fn emit_dense_bank_runner_inner(
             out.push_str(VERIFY_LIVE_WORD);
         }
     } else {
-        let _ = writeln!(out, "    let mut pc = entry.pc.get();");
+        let _ = writeln!(out, "    let pc = entry.pc.get();");
     }
-    let _ = writeln!(out, "    'run: loop {{");
-    if verify_each_word {
-        let _ = writeln!(
-            out,
-            "        if pc >= {base:#010X} && pc < {bank_end:#010X} {{"
-        );
-        let _ = writeln!(
-            out,
-            "            let expected_word = EXPECTED_WORDS[((pc - {base:#010X}) / 4) as usize];"
-        );
-        let _ = writeln!(
-            out,
-            "            verify_live_word!(expected_bank, mem, pc, expected_word, pc);"
-        );
-        let _ = writeln!(out, "        }}");
-    }
-    let _ = writeln!(out, "        match pc {{");
+    let _ = writeln!(out, "    match pc {{");
 
     let arms = turns.map(|turns| turn_arms(&instrs, turns));
+    let mut segments: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+    let mut seg_start: Option<usize> = None;
     for (index, instr) in instrs.iter().copied().enumerate() {
-        let vram = base + index as u32 * 4;
-        let instr_word = words[index];
-        let dense_prev = index.checked_sub(1).map(|previous| words[previous]);
         let arm = arms.as_ref().map(|arms| arms[index]);
         if arm.is_some_and(|arm| !arm.reached) {
+            debug_assert!(seg_start.is_none());
             continue;
         }
-        let _ = writeln!(out, "        {vram:#010X} => {{");
-        let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
-        let slot = words.get(index + 1).copied().or(delay_lookahead);
-        if domain.issue_clock && emit_span_checks(&mut out, instr_word, slot) == SpanWord::Refused {
-            let known = !instr.has_delay_slot() || slot.is_some();
-            if known {
-                let _ = writeln!(out, "        }}");
-                continue;
+        let start = seg_start.get_or_insert(index);
+        let span_refused = domain.issue_clock
+            && !instr.has_delay_slot()
+            && fn64_cpu_runtime::span::never_runs(instr);
+        let continues = !instr.has_delay_slot()
+            && !span_refused
+            && !is_unconditional_straight_exit(instr)
+            && arm.map_or(index + 1 < instrs.len(), |arm| arm.continues);
+        if !continues {
+            segments.push(*start..=index);
+            seg_start = None;
+        }
+    }
+    debug_assert!(seg_start.is_none());
+
+    for segment in segments {
+        let seg_first = *segment.start();
+        let seg_last = *segment.end();
+        let first_vram = base + seg_first as u32 * 4;
+        let last_vram = base + seg_last as u32 * 4;
+        if seg_first == seg_last {
+            let _ = writeln!(out, "        {first_vram:#010X} => {{");
+        } else {
+            let _ = writeln!(out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
+        }
+        let seg_vrams: Vec<u32> = segment.map(|i| base + i as u32 * 4).collect();
+        emit_segment_tree(&mut out, &seg_vrams, 12, &mut |out, vram, _indent| {
+            let index = ((vram - base) / 4) as usize;
+            let instr = instrs[index];
+            let instr_word = words[index];
+            let dense_prev = index.checked_sub(1).map(|previous| words[previous]);
+            let arm = arms.as_ref().map(|arms| arms[index]);
+            let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+            if verify_each_word {
+                let _ = writeln!(
+                    out,
+                    "            verify_live_word!(expected_bank, mem, {vram:#010X}, {instr_word:#010X}, {vram:#010X});"
+                );
             }
-        }
-        if !instr.has_delay_slot() {
-            emit_straight_start(&mut out, &domain, dense_prev, instr_word);
-        }
-        emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank, false);
-        if instr.has_delay_slot() {
-            let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
-                // When the preceding word (either inside this shard or at the
-                // tail of the immediately preceding shard of the same block)
-                // is itself a control transfer, this final word is its
-                // architectural delay slot rather than a severed transfer
-                // missing its own delay slot. Entered directly, it traps as in
-                // `emit_sparse_bank_runner`.
-                let in_predecessor_delay_slot = if index > 0 {
-                    instrs[index - 1].has_delay_slot()
-                } else {
-                    preceding_word_has_delay_slot
+            let slot = words.get(index + 1).copied().or(delay_lookahead);
+            if domain.issue_clock
+                && emit_span_checks(out, vram, instr_word, slot) == SpanWord::Refused
+            {
+                let known = !instr.has_delay_slot() || slot.is_some();
+                if known {
+                    return Ok(());
+                }
+            }
+            if !instr.has_delay_slot() {
+                emit_straight_start(out, &domain, dense_prev, instr_word);
+            }
+            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, bank, false);
+            if instr.has_delay_slot() {
+                let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
+                    // When the preceding word (either inside this shard or at the
+                    // tail of the immediately preceding shard of the same block)
+                    // is itself a control transfer, this final word is its
+                    // architectural delay slot rather than a severed transfer
+                    // missing its own delay slot. Entered directly, it traps as in
+                    // `emit_sparse_bank_runner`.
+                    let in_predecessor_delay_slot = if index > 0 {
+                        instrs[index - 1].has_delay_slot()
+                    } else {
+                        preceding_word_has_delay_slot
+                    };
+                    if in_predecessor_delay_slot {
+                        emit_bank_privilege_guard(
+                            out,
+                            instr,
+                            vram,
+                            vram,
+                            false,
+                            bank,
+                            false,
+                            domain.dynamic_turns,
+                        );
+                        emit_data_control_word(out, vram);
+                        return Ok(());
+                    }
+                    return Err(DenseEmitError::MissingArchitecturalDelayWord { pc: vram });
                 };
-                if in_predecessor_delay_slot {
+                let delay = decode(delay_word);
+                if verify_each_word {
+                    emit_slot_word_check(out, instr, vram, delay_word);
+                }
+                let _ = writeln!(
+                    out,
+                    "            if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+                );
+                let _ = writeln!(out, "            }}");
+                emit_pair_start(
+                    out,
+                    &domain,
+                    instr,
+                    vram,
+                    bank,
+                    dense_prev,
+                    [instr_word, delay_word],
+                );
+                let _ = writeln!(out, "            executed += 2;");
+                emit_bank_control_transfer(
+                    out,
+                    instr,
+                    vram,
+                    Some(delay),
+                    [instr_word, delay_word],
+                    bank,
+                    &domain,
+                );
+            } else {
+                if !domain.issue_clock {
                     emit_bank_privilege_guard(
-                        &mut out,
+                        out,
                         instr,
                         vram,
                         vram,
@@ -956,97 +1065,67 @@ fn emit_dense_bank_runner_inner(
                         false,
                         domain.dynamic_turns,
                     );
-                    emit_data_control_word(&mut out, vram);
-                    let _ = writeln!(out, "        }}");
-                    continue;
                 }
-                return Err(DenseEmitError::MissingArchitecturalDelayWord { pc: vram });
-            };
-            let delay = decode(delay_word);
-            if verify_each_word {
-                emit_slot_word_check(&mut out, instr, vram, delay_word);
-            }
-            let _ = writeln!(
-                out,
-                "            if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{"
-            );
-            let _ = writeln!(
-                out,
-                "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));"
-            );
-            let _ = writeln!(out, "            }}");
-            emit_pair_start(
-                &mut out,
-                &domain,
-                instr,
-                vram,
-                bank,
-                dense_prev,
-                [instr_word, delay_word],
-            );
-            let _ = writeln!(out, "            executed += 2;");
-            emit_bank_control_transfer(&mut out, instr, vram, Some(delay), [instr_word, delay_word], bank, &domain);
-        } else {
-            if !domain.issue_clock {
-                emit_bank_privilege_guard(
-                    &mut out,
-                    instr,
-                    vram,
-                    vram,
-                    false,
-                    bank,
-                    false,
-                    domain.dynamic_turns,
-                );
-            }
-            let fault = MemFault::Fault {
-                pc: vram,
-                epc: vram,
-                branch_delay: false,
-                retired: "executed",
-                in_span: domain.issue_clock,
-            };
-            if !emit_cache(&mut out, instr, "executed + 1", fault)
-                && !emit_bank_eret(&mut out, instr, bank)
-                && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank, false)
-                && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank, false)
-                && !emit_bank_exception(&mut out, instr, vram, vram, false, bank, false)
-                && (domain.issue_clock
-                    || !emit_bank_address_exception(
-                        &mut out, instr, vram, vram, false, bank, false,
-                    ))
-            {
-                emit_straight(&mut out, instr, vram, &fault);
-            }
-            let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
-            let next = vram + 4;
-            let may_continue_locally = match arm {
-                None => (next < bank_end).to_string(),
-                Some(TurnArm { ends: true, continues: true, .. }) => format!("{next:#010X} != turn_end"),
-                Some(TurnArm { continues, .. }) => continues.to_string(),
-            };
-            emit_straight_end(&mut out, &domain, instr, next, &may_continue_locally);
-            if let Some(TurnArm { ends, continues: true, .. }) = arm {
-                if ends {
-                    let _ = writeln!(out, "            if {next:#010X} == turn_end {{");
-                    emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 16);
-                    let _ = writeln!(out, "            }}");
+                let fault = MemFault::Fault {
+                    pc: vram,
+                    epc: vram,
+                    branch_delay: false,
+                    retired: "executed",
+                    in_span: domain.issue_clock,
+                };
+                if !emit_cache(out, instr, "executed + 1", fault)
+                    && !emit_bank_eret(out, instr, bank)
+                    && !emit_bank_overflow(out, instr, vram, vram, false, bank, false)
+                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, bank, false)
+                    && !emit_bank_exception(out, instr, vram, vram, false, bank, false)
+                    && (domain.issue_clock
+                        || !emit_bank_address_exception(
+                            out, instr, vram, vram, false, bank, false,
+                        ))
+                {
+                    emit_straight(out, instr, vram, &fault);
                 }
-                if domain.may_change_code(instr_word) {
-                    let _ = writeln!(
-                        out,
-                        "            if !code.rest_unchanged(GuestPc::new({next:#010X}), turn, executed, mem) {{"
-                    );
-                    emit_resolve_transfer(&mut out, bank, next, 16);
-                    let _ = writeln!(out, "            }}");
+                if is_unconditional_straight_exit(instr) {
+                    return Ok(());
+                }
+                let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
+                let next = vram + 4;
+                let may_continue_locally = match arm {
+                    None => (next < bank_end).to_string(),
+                    Some(TurnArm {
+                        ends: true,
+                        continues: true,
+                        ..
+                    }) => format!("{next:#010X} != turn_end"),
+                    Some(TurnArm { continues, .. }) => continues.to_string(),
+                };
+                emit_straight_end(out, &domain, instr, next, &may_continue_locally);
+                if let Some(TurnArm {
+                    ends,
+                    continues: true,
+                    ..
+                }) = arm
+                {
+                    if ends {
+                        let _ = writeln!(out, "            if {next:#010X} == turn_end {{");
+                        emit_proven_or_resolved_transfer(out, bank, next, &domain, 16);
+                        let _ = writeln!(out, "            }}");
+                    }
+                    if domain.may_change_code(instr_word) {
+                        let _ = writeln!(
+                            out,
+                            "            if !code.rest_unchanged(GuestPc::new({next:#010X}), turn, executed, mem) {{"
+                        );
+                        emit_resolve_transfer(out, bank, next, 16);
+                        let _ = writeln!(out, "            }}");
+                    }
+                }
+                if !arm.map_or(next < bank_end, |arm| arm.continues) {
+                    emit_proven_or_resolved_transfer(out, bank, next, &domain, 12);
                 }
             }
-            if arm.map_or(next < bank_end, |arm| arm.continues) {
-                let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
-            } else {
-                emit_proven_or_resolved_transfer(&mut out, bank, next, &domain, 12);
-            }
-        }
+            Ok(())
+        })?;
         let _ = writeln!(out, "        }}");
     }
 
@@ -1060,7 +1139,6 @@ fn emit_dense_bank_runner_inner(
         "            kind: CpuFaultKind::UnmappedPc {{ bank_start: {base:#010X}, bank_end: {bank_end:#010X} }},"
     );
     let _ = writeln!(out, "        }})),");
-    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     clock.emit_turn_end(&mut out);
     let _ = writeln!(out, "}}");
@@ -1221,7 +1299,7 @@ fn emit_sparse_bank_runner_inner(
     clock.emit_misaligned_entry(&mut out);
     let _ = writeln!(out, "    }}");
     if clock.0.is_none() {
-        let _ = writeln!(out, "    let mut pc = entry.pc.get();");
+        let _ = writeln!(out, "    let pc = entry.pc.get();");
     }
     let admitted_patterns = ranges
         .iter()
@@ -1258,73 +1336,67 @@ fn emit_sparse_bank_runner_inner(
             out.push_str(VERIFY_LIVE_WORD);
         }
     }
-    let _ = writeln!(out, "    'run: loop {{ match pc {{");
+    let _ = writeln!(out, "    match pc {{");
 
+    let mut sparse_segments: Vec<Vec<u32>> = Vec::new();
+    let mut cur_seg: Vec<u32> = Vec::new();
     for (&vram, &instr) in &instrs {
-        let sparse_prev = vram.checked_sub(4).and_then(|previous| raw.get(&previous).copied());
-        let _ = writeln!(out, "        {vram:#010X} => {{");
-        let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
-        if bank.verify_live_words {
-            let _ = writeln!(
-                out,
-                "            verify_live_word!(expected_bank, mem, {vram:#010X}, {:#010X}, {vram:#010X});",
-                raw[&vram]
-            );
+        if cur_seg.last().is_some_and(|&prev| prev.checked_add(4) != Some(vram)) {
+            sparse_segments.push(std::mem::take(&mut cur_seg));
         }
-        let slot = vram.checked_add(4).and_then(|slot| raw.get(&slot).copied());
-        if domain.issue_clock && emit_span_checks(&mut out, raw[&vram], slot) == SpanWord::Refused {
-            let _ = writeln!(out, "        }}");
-            continue;
+        cur_seg.push(vram);
+        let span_refused = domain.issue_clock
+            && !instr.has_delay_slot()
+            && fn64_cpu_runtime::span::never_runs(instr);
+        let next = vram
+            .checked_add(4)
+            .expect("sparse bank fallthrough address exceeds u32");
+        let continues = !instr.has_delay_slot()
+            && !span_refused
+            && !is_unconditional_straight_exit(instr)
+            && domain.contains(next);
+        if !continues {
+            sparse_segments.push(std::mem::take(&mut cur_seg));
         }
-        if !instr.has_delay_slot() {
-            emit_straight_start(&mut out, &domain, sparse_prev, raw[&vram]);
-        }
-        emit_bank_optional_coprocessor_guard(&mut out, instr, vram, vram, false, bank.bank, false);
-        let delay_vram = vram.checked_add(4);
-        let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
-        if instr.has_delay_slot() && delay.is_none() {
-            emit_bank_privilege_guard(
-                &mut out,
-                instr,
-                vram,
-                vram,
-                false,
-                bank.bank,
-                false,
-                domain.dynamic_turns,
-            );
-            emit_data_control_word(&mut out, vram);
-        } else if instr.has_delay_slot() {
-            let delay_vram = delay_vram.expect("sparse bank delay-slot address exceeds u32");
-            if bank.verify_live_words {
-                emit_slot_word_check(&mut out, instr, vram, raw[&delay_vram]);
-            }
-            let _ = writeln!(
-                out,
-                "            if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{"
-            );
-            let _ = writeln!(
-                out,
-                "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));"
-            );
-            let _ = writeln!(out, "            }}");
-            emit_pair_start(
-                &mut out,
-                &domain,
-                instr,
-                vram,
-                bank.bank,
-                sparse_prev,
-                [raw[&vram], raw[&delay_vram]],
-            );
-            let _ = writeln!(out, "            executed += 2;");
-            emit_bank_control_transfer(
-                &mut out, instr, vram, delay, [raw[&vram], raw[&delay_vram]], bank.bank, &domain,
-            );
+    }
+    if !cur_seg.is_empty() {
+        sparse_segments.push(cur_seg);
+    }
+
+    for seg_vrams in sparse_segments {
+        let first_vram = *seg_vrams.first().unwrap();
+        let last_vram = *seg_vrams.last().unwrap();
+        if first_vram == last_vram {
+            let _ = writeln!(out, "        {first_vram:#010X} => {{");
         } else {
-            if !domain.issue_clock {
+            let _ = writeln!(out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
+        }
+        emit_segment_tree(&mut out, &seg_vrams, 12, &mut |out, vram, _indent| {
+            let instr = instrs[&vram];
+            let sparse_prev = vram.checked_sub(4).and_then(|previous| raw.get(&previous).copied());
+            let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+            if bank.verify_live_words {
+                let _ = writeln!(
+                    out,
+                    "            verify_live_word!(expected_bank, mem, {vram:#010X}, {:#010X}, {vram:#010X});",
+                    raw[&vram]
+                );
+            }
+            let slot = vram.checked_add(4).and_then(|slot| raw.get(&slot).copied());
+            if domain.issue_clock
+                && emit_span_checks(out, vram, raw[&vram], slot) == SpanWord::Refused
+            {
+                return Ok(());
+            }
+            if !instr.has_delay_slot() {
+                emit_straight_start(out, &domain, sparse_prev, raw[&vram]);
+            }
+            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, bank.bank, false);
+            let delay_vram = vram.checked_add(4);
+            let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
+            if instr.has_delay_slot() && delay.is_none() {
                 emit_bank_privilege_guard(
-                    &mut out,
+                    out,
                     instr,
                     vram,
                     vram,
@@ -1333,44 +1405,94 @@ fn emit_sparse_bank_runner_inner(
                     false,
                     domain.dynamic_turns,
                 );
-            }
-            let fault = MemFault::Fault {
-                pc: vram,
-                epc: vram,
-                branch_delay: false,
-                retired: "executed",
-                in_span: domain.issue_clock,
-            };
-            if !emit_cache(&mut out, instr, "executed + 1", fault)
-                && !emit_bank_eret(&mut out, instr, bank.bank)
-                && !emit_bank_overflow(&mut out, instr, vram, vram, false, bank.bank, false)
-                && !emit_bank_fpu_trap(&mut out, instr, vram, vram, false, bank.bank, false)
-                && !emit_bank_exception(&mut out, instr, vram, vram, false, bank.bank, false)
-                && (domain.issue_clock
-                    || !emit_bank_address_exception(
-                        &mut out, instr, vram, vram, false, bank.bank, false,
-                    ))
-            {
-                emit_straight(&mut out, instr, vram, &fault);
-            }
-            let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
-            let next = vram
-                .checked_add(4)
-                .expect("sparse bank fallthrough address exceeds u32");
-            let may_continue_locally = domain.contains(next);
-            emit_straight_end(
-                &mut out,
-                &domain,
-                instr,
-                next,
-                &may_continue_locally.to_string(),
-            );
-            if may_continue_locally {
-                let _ = writeln!(out, "            pc = {next:#010X}; continue 'run;");
+                emit_data_control_word(out, vram);
+            } else if instr.has_delay_slot() {
+                let delay_vram = delay_vram.expect("sparse bank delay-slot address exceeds u32");
+                if bank.verify_live_words {
+                    emit_slot_word_check(out, instr, vram, raw[&delay_vram]);
+                }
+                let _ = writeln!(
+                    out,
+                    "            if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+                );
+                let _ = writeln!(out, "            }}");
+                emit_pair_start(
+                    out,
+                    &domain,
+                    instr,
+                    vram,
+                    bank.bank,
+                    sparse_prev,
+                    [raw[&vram], raw[&delay_vram]],
+                );
+                let _ = writeln!(out, "            executed += 2;");
+                emit_bank_control_transfer(
+                    out,
+                    instr,
+                    vram,
+                    delay,
+                    [raw[&vram], raw[&delay_vram]],
+                    bank.bank,
+                    &domain,
+                );
             } else {
-                emit_resolve_transfer(&mut out, bank.bank, next, 12);
+                if !domain.issue_clock {
+                    emit_bank_privilege_guard(
+                        out,
+                        instr,
+                        vram,
+                        vram,
+                        false,
+                        bank.bank,
+                        false,
+                        domain.dynamic_turns,
+                    );
+                }
+                let fault = MemFault::Fault {
+                    pc: vram,
+                    epc: vram,
+                    branch_delay: false,
+                    retired: "executed",
+                    in_span: domain.issue_clock,
+                };
+                if !emit_cache(out, instr, "executed + 1", fault)
+                    && !emit_bank_eret(out, instr, bank.bank)
+                    && !emit_bank_overflow(out, instr, vram, vram, false, bank.bank, false)
+                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, bank.bank, false)
+                    && !emit_bank_exception(out, instr, vram, vram, false, bank.bank, false)
+                    && (domain.issue_clock
+                        || !emit_bank_address_exception(
+                            out, instr, vram, vram, false, bank.bank, false,
+                        ))
+                {
+                    emit_straight(out, instr, vram, &fault);
+                }
+                if is_unconditional_straight_exit(instr) {
+                    return Ok(());
+                }
+                let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
+                let next = vram
+                    .checked_add(4)
+                    .expect("sparse bank fallthrough address exceeds u32");
+                let may_continue_locally = domain.contains(next);
+                emit_straight_end(
+                    out,
+                    &domain,
+                    instr,
+                    next,
+                    &may_continue_locally.to_string(),
+                );
+                if !may_continue_locally {
+                    emit_resolve_transfer(out, bank.bank, next, 12);
+                }
             }
-        }
+            Ok(())
+        })
+        .expect("sparse bank segment emission cannot fail");
         let _ = writeln!(out, "        }}");
     }
 
@@ -1384,7 +1506,7 @@ fn emit_sparse_bank_runner_inner(
         "            kind: CpuFaultKind::UnmappedPc {{ bank_start: {bank_start:#010X}, bank_end: {bank_end:#010X} }},"
     );
     let _ = writeln!(out, "        }})),");
-    let _ = writeln!(out, "    }} }}");
+    let _ = writeln!(out, "    }}");
     clock.emit_turn_end(&mut out);
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1490,10 +1612,10 @@ fn emit_turn_start(out: &mut String, policy: fn64_cpu_runtime::cpi::TransferPoli
     let (mut fcsr, mut link, mut annulled) = (0u32, 0u64, 0u32);
     let exit = 'turn: {{
     macro_rules! raise {{
-        () => {{ return account.abandon_word(pc, fcsr, link, fn64_cpu_runtime::cpi::TransferPolicy::{policy:?}, ctx) }};
+        ($epc:expr) => {{ return account.abandon_word($epc, fcsr, link, fn64_cpu_runtime::cpi::TransferPolicy::{policy:?}, ctx) }};
     }}
     macro_rules! finish {{
-        (BlockExit::Fault(CpuFault {{ at: $at:expr, kind: CpuFaultKind::Exception {{ $($how:tt)* }} $(,)? }})) => {{ raise!() }};
+        (BlockExit::Fault(CpuFault {{ at: $at:expr, kind: CpuFaultKind::Exception {{ exception: $exc:expr, epc: GuestPc::new($epc:expr), $($how:tt)* }} $(,)? }})) => {{ raise!($epc) }};
         ($exit:expr) => {{ break 'turn $exit }};
     }}"#
     );
@@ -1510,7 +1632,7 @@ enum SpanWord {
 /// Before anything of the word at `pc` happens: leave a span that may not run
 /// it, and note what the word changes before it can raise. `slot` is the word
 /// behind it, which a branch takes along.
-fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord {
+fn emit_span_checks(out: &mut String, vram: u32, word: u32, slot: Option<u32>) -> SpanWord {
     use fn64_cpu_runtime::span::{
         encoded_base, link_register, never_runs, never_runs_in_slot, written_to_status, Traces,
     };
@@ -1539,8 +1661,9 @@ fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord 
             .map(|rt| format!("!fn64_cpu_runtime::span::may_write_status(ctx, ctx.r_u32({rt}))"));
         access = span_address(word);
     }
-    let stop =
-        "finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new(pc))));";
+    let stop = format!(
+        "finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+    );
     if refused {
         let _ = writeln!(out, "            {stop}");
         return SpanWord::Refused;
@@ -1603,7 +1726,7 @@ const BLOCK_CLOCK: &str = r#"    let mut stall = 0u32;
 
 /// A span lets nothing see the clock within a turn, so a word only counts itself.
 /// What the other arms do for the block clock is part of closing the account.
-const ISSUE_CLOCK: &str = r#"    let mut pc = entry.pc.get();
+const ISSUE_CLOCK: &str = r#"    let pc = entry.pc.get();
     macro_rules! clock {
         (straight $word:expr) => { executed += 1; };
         (fault $($run:tt)*) => { compile_error!("a data access of a span cannot fail") };
@@ -2597,7 +2720,57 @@ mod clock_tests {
             for dormant in ["TurnAccount", "WORD_COSTS", "span::"] {
                 assert!(!src.contains(dormant), "dormant block work: {dormant}");
             }
+            assert!(!src.contains("'run: loop"), "bank runner must be acyclic");
+            assert!(!src.contains("continue 'run"), "bank runner must not loop back");
         }
+    }
+
+    #[test]
+    fn flattened_fixed_turn_preserves_holes_and_overlapping_segments() {
+        // Two valid turns separated by an unreached hole (SYNC = 0x0000_000F),
+        // followed by a 65-word straight run ending in a return so word 63 has
+        // overlapping `ends = true, continues = true`.
+        const ADDIU: u32 = 0x2402_0001;
+        const JR_RA: u32 = 0x03E0_0008;
+        const SYNC: u32 = 0x0000_000F;
+        let mut words = vec![ADDIU, JR_RA, 0, SYNC];
+        let run_start = words.len();
+        words.extend(std::iter::repeat_n(ADDIU, 65));
+        words.extend([JR_RA, 0]);
+        let start_va = 0x8010_0000;
+        let end_va = start_va + words.len() as u32 * 4;
+        let shards = crate::TurnBlock {
+            start_va,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        }
+        .emit(
+            &crate::TurnBank {
+                bank: BankId::new(9),
+                extent: start_va..end_va,
+                calls: LinkCallLowering::RuntimeResolved,
+            },
+            256,
+            |i| format!("flat_{i}"),
+        )
+        .unwrap();
+        assert_eq!(shards.len(), 1);
+        let src = &shards[0].source;
+        assert!(!src.contains("'run: loop"));
+        assert!(!src.contains("continue 'run"));
+        // Hole at word 3 (0x8010_000C) must not be inside any range or arm.
+        assert!(!src.contains("0x8010000C"), "unreached hole leaked into arms:\n{src}");
+        // Overlapping segment starts at word 4 (0x8010_0010) and runs continuously
+        // past word 67 (0x8010_010C, where turn from word 4 ends while turn from
+        // word 5 continues) all the way through the trailing JR_RA at word 69.
+        let seg_first = start_va + run_start as u32 * 4;
+        let seg_last = start_va + (run_start + 65) as u32 * 4;
+        assert!(
+            src.contains(&format!("{seg_first:#010X}..={seg_last:#010X} => {{")),
+            "overlapping fixed-turn run must stay one contiguous segment:\n{src}"
+        );
+        assert!(src.contains("== turn_end"), "interior turn_end exit must be preserved");
     }
 }
 

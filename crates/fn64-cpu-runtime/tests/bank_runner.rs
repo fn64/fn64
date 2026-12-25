@@ -1231,15 +1231,9 @@ fn dense_live_word_verification_is_table_backed_per_subrunner() {
         1,
         "one shared verifier must replace per-arm verification calls"
     );
-    assert!(emitted.contains("const EXPECTED_WORDS: &[u32]"));
     assert!(
-        emitted.contains("let expected_word = EXPECTED_WORDS[((pc - 0x80001000) / 4) as usize];")
-    );
-    assert_eq!(
-        emitted
-            .matches("verify_live_word!(expected_bank, mem, pc, expected_word, pc);")
-            .count(),
-        1
+        emitted.contains("verify_live_word!(expected_bank, mem, 0x80001000, 0x00000000, 0x80001000);"),
+        "dense live-word verification must check each straight word before execution"
     );
     assert!(
         emitted.len() < 300_000,
@@ -1565,7 +1559,10 @@ fn branch_into_delay_slot_keeps_control_and_delay_as_one_unit() {
         },
         LinkCallLowering::Pinned(&[]),
     );
-    assert!(emitted.contains("0x80002004 => {"), "{emitted}");
+    assert!(
+        emitted.contains("0x80002004..=0x80002008 => {") && emitted.contains("// 0x80002004:"),
+        "{emitted}"
+    );
 
     let stdout = compile_and_run(
         &emitted,
