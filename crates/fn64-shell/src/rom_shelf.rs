@@ -175,10 +175,7 @@ fn with_subfolders(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn entry(path: PathBuf, source: Source) -> ShelfRom {
-    let title = path.file_stem().map_or_else(
-        || path.display().to_string(),
-        |stem| stem.to_string_lossy().into_owned(),
-    );
+    let title = crate::display_title::title_from_path(&path);
     ShelfRom {
         path,
         title,
@@ -256,6 +253,22 @@ mod tests {
         let titles: Vec<_> = shelf.iter().map(|rom| rom.title.as_str()).collect();
         assert_eq!(titles, ["beta", "alpha"]);
         assert_eq!(shelf[0].detail(), "Recently played");
+    }
+
+    #[test]
+    fn a_shelf_title_is_clean_and_its_path_is_the_file() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+        let rom = paths.roms_dir().join("Captain_s Racin_ Quest (U) [!].z64");
+        std::fs::write(&rom, b"rom").unwrap();
+        remember(&paths, &rom).unwrap();
+
+        let shelf = discover(&paths);
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0].title, "Captain's Racin' Quest");
+        assert_eq!(shelf[0].path, rom);
+        assert_eq!(build_candidates(&paths)[0].path, rom);
     }
 
     #[test]

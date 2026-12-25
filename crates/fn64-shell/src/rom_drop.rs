@@ -38,6 +38,7 @@ use crate::cli::Knobs;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::cli::ConfigLocation;
+use crate::display_title::title_from_path;
 use crate::profile_paths::ProfilePaths;
 use crate::rom_shelf::ShelfRom;
 use crate::room_games::{KnownGames, ShellGames};
@@ -186,7 +187,7 @@ impl RomDropApp {
         }
         self.error = None;
         self.status = None;
-        self.vetting = Some(format!("Checking {}…", path.display()));
+        self.vetting = Some(format!("Checking {}…", title_from_path(&path)));
         let (proxy, saves) = (self.proxy.clone(), self.paths.saves_dir().to_owned());
         let spawned = std::thread::Builder::new()
             .name("fn64-rom-vet".into())
@@ -356,11 +357,8 @@ impl RomDropApp {
         }
         self.error = None;
         self.status = None;
-        self.vetting = Some(format!("Checking {}…", rom.display()));
-        let title = rom
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let title = title_from_path(&rom);
+        self.vetting = Some(format!("Checking {title}…"));
         let known = self.known.clone();
         self.spawn("fn64-rom-identify", move || {
             let game = std::panic::catch_unwind(|| vet_rom(&rom))

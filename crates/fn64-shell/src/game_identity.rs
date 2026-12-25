@@ -32,7 +32,7 @@ impl GameIdentity {
         let title_source = configured
             .map(clean_title)
             .filter(|s| !s.is_empty())
-            .unwrap_or(header);
+            .unwrap_or_else(|| crate::display_title::clean_display_title(&header));
         Ok(Self::from_parts(&title_source, hash, id))
     }
 
@@ -327,6 +327,18 @@ mod tests {
         let mut modified = rom;
         modified[99] ^= 1;
         assert_ne!(header.id(), GameIdentity::from_rom(&modified).unwrap().id());
+    }
+
+    #[test]
+    fn a_header_title_is_cleaned_and_a_chosen_one_is_not() {
+        let rom = synthetic_rom(b"CAPTAIN_S_FOG (U)");
+        let header = GameIdentity::from_rom(&rom).unwrap();
+        assert_eq!(header.display_title(), "CAPTAIN'S FOG");
+        let chosen = "Captain_s Fog (U) [!]";
+        let custom = GameIdentity::from_rom_with_title(&rom, Some(chosen)).unwrap();
+        assert_eq!(custom.display_title(), chosen);
+        let baked = GameIdentity::from_manifest_title_and_sha(chosen, custom.id()).unwrap();
+        assert_eq!(baked.display_title(), chosen);
     }
 
     #[test]

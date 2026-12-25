@@ -1020,7 +1020,11 @@ its idle thread keeps the CPU (`field_ends_at_vi_edge`). With
 no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
 view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
 `roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
-Windows x64), and drag and drop. The Windows picker runs GetOpenFileNameW
+Windows x64), and drag and drop. A game's title there, in an online room and
+in the window of a game started from its file is the file or header name without
+its extension and release tags, and with the punctuation that `_` stood for
+(`crates/fn64-shell/src/display_title.rs`); a title set with `FN64_APP_TITLE`
+is shown as given. The Windows picker runs GetOpenFileNameW
 on the picker thread and passes a native path to the same vetting step.
 Windows release builds use the GUI subsystem. Debug builds retain a console.
 The picker saves and restores the process working directory, since Microsoft

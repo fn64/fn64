@@ -134,6 +134,7 @@ mod couch_dock;
 mod demo;
 #[allow(dead_code)]
 mod device_timing_trace;
+mod display_title;
 /// The dedicated `fn64-emu` thread: boot, pacing and ABI teardown off the
 /// AppKit main thread, behind an explicit session value.
 #[allow(dead_code)]
