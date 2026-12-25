@@ -522,7 +522,7 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub physical_fgrs: [u64; 32],
     pub fpu_cond: bool,
     pub fcsr: u32,
-    pub ll_reservation: Option<(u64, u8)>,
+    pub ll_bit: bool,
     pub cop0_count: u32,
     pub cop0_compare: u32,
     pub cop0_count_write: Option<u32>,
@@ -603,9 +603,8 @@ pub struct RecompContext {
     rn_finite_fast_seen: u8,
     #[cfg(feature = "cop1-fast-receipt")]
     rn_finite_fallback_seen: u8,
-    /// Address/width of the most recent LL/LLD reservation. There is only one
-    /// architectural LLbit. A mismatched SC/SCD must fail and clear it.
-    ll_reservation: Option<(u64, u8)>,
+    /// LLbit: LL and LLD set it, ERET clears it, SC and SCD test it.
+    ll_bit: bool,
     /// COP0 register 9, `Count`: the free-running cycle counter that backs
     /// `osGetCount`. It is the one COP0 read a recompiled body legitimately
     /// performs (`MFC0 rt, $9`); the host advances it. Modeled as real state
@@ -781,7 +780,7 @@ impl RecompContext {
             physical_fgrs: self.fpr.physical_state().into_words(),
             fpu_cond: self.fpu_cond,
             fcsr: self.fcsr,
-            ll_reservation: self.ll_reservation,
+            ll_bit: self.ll_bit,
             cop0_count: self.cop0_count,
             cop0_compare: self.cop0_compare,
             cop0_count_write: self.cop0_count_write,
@@ -837,7 +836,7 @@ impl RecompContext {
             physical_fgrs,
             fpu_cond,
             fcsr,
-            ll_reservation,
+            ll_bit,
             cop0_count,
             cop0_compare,
             cop0_count_write,
@@ -877,7 +876,7 @@ impl RecompContext {
         self.fpu_cond = fpu_cond;
         self.fcsr = fcsr;
         self.rn_finite_fast_active = self.rn_finite_fast_selected && fcsr & 3 == 0;
-        self.ll_reservation = ll_reservation;
+        self.ll_bit = ll_bit;
         self.cop0_count = cop0_count;
         self.cop0_compare = cop0_compare;
         self.cop0_count_write = cop0_count_write;
@@ -918,7 +917,7 @@ impl RecompContext {
     /// IPL3-to-header-entry handoff.
     ///
     /// This intentionally does not touch host-only OSThread state, the return
-    /// sentinel, or an LL reservation. IPL3 precedes libultra thread
+    /// sentinel, or a set LLbit. IPL3 precedes libultra thread
     /// ownership, and the debugger wire has no authority to manufacture those
     /// runtime concepts.
     pub fn restore_boot_context(
@@ -966,7 +965,7 @@ impl RecompContext {
         self.cop0_error_epc = sign_extended(cp0[30]);
         self.cop0_count_write = None;
         self.cop0_compare_write = None;
-        self.ll_reservation = None;
+        self.ll_bit = false;
         Ok(())
     }
 
@@ -1226,18 +1225,12 @@ impl RecompContext {
         self.fcsr & CAUSE_E != 0 || ieee_causes & enables != 0
     }
 
-    /// Establish the single architectural LLbit reservation and record the
-    /// address in LLAddr, after a load from `vaddr` that succeeded.
-    ///
-    /// VR4300 User's Manual "Load Linked Address (LLAddr) Register" identifies
-    /// LLAddr as diagnostic-only. Chapter 16's SC (pp. 486-488) and SCD
-    /// (pp. 488-490) definitions consult only LLbit and declare a different
-    /// address from the preceding LL/LLD undefined. fn64 therefore retains a
-    /// bounded same-guest-address/same-width choice for that undefined domain;
-    /// it is not a physical-alias or silicon-granule parity claim.
+    /// Set LLbit and record the address in LLAddr, after an LL or LLD from
+    /// `vaddr` that succeeded. LLAddr is for diagnostics only (VR4300 User's
+    /// Manual, "Load Linked Address (LLAddr) Register").
     #[inline]
-    pub fn set_ll_reservation(&mut self, vaddr: u64, width: u8) {
-        self.ll_reservation = Some((vaddr, width));
+    pub fn load_linked(&mut self, vaddr: u64) {
+        self.ll_bit = true;
         let Some(physical) = self.translate_load_address_diagnostic_v1(vaddr) else {
             trap_unsupported(format!(
                 "LL read {vaddr:#018x}, which has no physical address for LLAddr"
@@ -1246,10 +1239,11 @@ impl RecompContext {
         self.cop0_ll_addr = physical >> 4;
     }
 
-    /// Test and clear the LLbit for SC/SCD under fn64's bounded policy above.
+    /// Whether an SC or SCD stores. Neither changes LLbit, and the address does
+    /// not matter (`docs/HARDWARE-AMBIGUITY.md`, entry 44).
     #[inline]
-    pub fn take_ll_reservation(&mut self, vaddr: u64, width: u8) -> bool {
-        self.ll_reservation.take() == Some((vaddr, width))
+    pub fn ll_bit(&self) -> bool {
+        self.ll_bit
     }
 
     /// Apply the VR4300 ERET state transition and return its virtual target.
@@ -1264,7 +1258,7 @@ impl RecompContext {
         const STATUS_EXL: u32 = 1 << 1;
         const STATUS_ERL: u32 = 1 << 2;
 
-        self.ll_reservation = None;
+        self.ll_bit = false;
         let target = if self.cop0_status & STATUS_ERL != 0 {
             self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;

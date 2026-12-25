@@ -1628,3 +1628,29 @@ that path.
 - **Alternatives.** 0xB00, as fn64 had.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** Run that test on a console.
+
+## 44. What SC and SCD look at
+
+- **Decision** (`RecompContext::ll_bit` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). SC and SCD store if LLbit is
+  set, whatever the address and the width of the LL or LLD. They leave LLbit as
+  it is, so a second SC stores too. ERET clears it.
+- **Sources.** The *VR4300 User's Manual* has LL and LLD set LLbit, ERET clear it
+  and SC and SCD test it (3.2.1 and chapter 16; "if LLbit then" is the whole
+  condition). It calls the result undefined if the address is not that of the
+  LL (p. 487). MIT nemu64-test 3.0.0
+  ([ll_sc.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/arithmetic/ll_sc.rs),
+  `SCIgnoresLLAddr`) expects an SC to another line to store. ISC `ares`
+  (`n64/cpu/interpreter-ipu.cpp`, read 2026-12-24) tests LLbit alone and keeps it.
+- **Not sourced.** That a mix of widths stores as well follows from the same rule.
+  Neither the manual nor the suite has two SCs behind one LL.
+- **Alternatives.** Compare the address and the width, and let the SC clear the
+  bit, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. An LL and SC pair
+  that matches behaves as before.
+- **Not modelled.** The manual lets a cache invalidation clear LLbit (3.2.1), and
+  says that an SC fails after a device changed the word (p. 487). fn64 does
+  neither. Where the host switches threads itself, no ERET runs, so the LLbit of
+  a thread outlives the switch, as before.
+- **Capture.** On a console, run LL, two SCs and a read of the flags, then an LL
+  with an SCD.

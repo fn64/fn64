@@ -697,13 +697,13 @@ pub(super) fn emit_ll(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg,
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
     match mem_fault {
         MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(at); ctx.set_r32({rt}, value); ctx.set_ll_reservation(addr, 4); }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(at); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
         }
         MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(addr); ctx.set_r32({rt}, value); ctx.set_ll_reservation(addr, 4); }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(addr); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
         }
         MemFault::Fault { .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_w_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r32({rt}, value); ctx.set_ll_reservation(addr, 4); }}", mem_fault.finish());
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_w_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r32({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
         }
     }
 }
@@ -712,13 +712,13 @@ pub(super) fn emit_lld(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
     match mem_fault {
         MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(at); ctx.set_r({rt}, value); ctx.set_ll_reservation(addr, 8); }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(at); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
         }
         MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(addr); ctx.set_r({rt}, value); ctx.set_ll_reservation(addr, 8); }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(addr); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
         }
         MemFault::Fault { .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_d_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r({rt}, value); ctx.set_ll_reservation(addr, 8); }}", mem_fault.finish());
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_d_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
         }
     }
 }
@@ -732,21 +732,21 @@ pub(super) fn emit_sc(
     double: bool,
 ) {
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
-    let (value, width, store, checked_store) = if double {
-        (ru64(rt), 8, "store_d", "try_store_d_translated")
+    let (value, store, checked_store) = if double {
+        (ru64(rt), "store_d", "try_store_d_translated")
     } else {
-        (ru32(rt), 4, "store_w", "try_store_w_translated")
+        (ru32(rt), "store_w", "try_store_w_translated")
     };
     match mem_fault {
         MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.take_ll_reservation(addr, {width}) {{ mem.{store}(at, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(at, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
         }
         MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.take_ll_reservation(addr, {width}) {{ mem.{store}(addr, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(addr, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
         }
         MemFault::Fault { .. } => {
             let finish = mem_fault.finish();
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if let Err(__fa) = Rdram::check_store_translation(ctx, addr) {{ {finish} }} if ctx.take_ll_reservation(addr, {width}) {{ if let Err(__fa) = mem.{checked_store}(ctx, addr, value) {{ {finish} }} ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if let Err(__fa) = Rdram::check_store_translation(ctx, addr) {{ {finish} }} if ctx.ll_bit() {{ if let Err(__fa) = mem.{checked_store}(ctx, addr, value) {{ {finish} }} ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
         }
     }
 }

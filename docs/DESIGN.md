@@ -3470,7 +3470,7 @@ ROM identity, and configured TV standard before resolving
 `BootContext.entry_pc`, restoring executor Count/Compare/IP7, or creating
 thread 0. The coroutine restores GPR/HI/LO and the modeled CP0 image and
 compares every retained field before the first generated body executes. This
-does not restore FPR/FCSR, TLB, LL reservation, or device state: version 1 of
+does not restore FPR/FCSR, TLB, LLbit, or device state: version 1 of
 the black-box observation owns none of those fields, and the older synthetic
 function-lane constructor remains only as an explicit compatibility/test API.
 

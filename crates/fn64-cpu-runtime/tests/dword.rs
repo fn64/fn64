@@ -248,7 +248,7 @@ pub fn dword_mem(ctx: &mut RecompContext, mem: &mut Rdram) {
                     let addr = Rdram::eff_addr(ctx.r(4), 40);
                     let value = mem.load_d(addr);
                     ctx.set_r(12, value);
-                    ctx.set_ll_reservation(addr, 8);
+                    ctx.load_linked(addr);
                 }
                 // 0x80200028: Daddiu { rt: 12, rs: 12, imm: 1 }
                 ctx.set_r(12, (ctx.r_u64(12)).wrapping_add(1i64 as u64));
@@ -256,7 +256,7 @@ pub fn dword_mem(ctx: &mut RecompContext, mem: &mut Rdram) {
                 {
                     let addr = Rdram::eff_addr(ctx.r(4), 40);
                     let value = ctx.r_u64(12);
-                    if ctx.take_ll_reservation(addr, 8) {
+                    if ctx.ll_bit() {
                         mem.store_d(addr, value);
                         ctx.set_r(12, 1);
                     } else {

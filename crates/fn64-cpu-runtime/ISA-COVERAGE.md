@@ -66,13 +66,9 @@ The P ratings have specific meanings. In the arbitrary-PC lane, ADDI/DADDI and
 trapping SPECIAL adds construct precise Cause/EPC/BD state and vector through
 the installed guest handler; the historical whole-function callable lane still
 panics because its ABI cannot return a control transfer. CACHE preserves host
-coherence but does not model cache tags or Status.CH. LL/LLD and SC/SCD
-implement one address-and-width reservation and one-shot clear. The manual's
-SC/SCD pseudocode consults only LLbit and declares a different address from the
-linked instruction undefined; mismatched failure is fn64's bounded
-deterministic choice, not a physical-alias or silicon-granule parity claim.
-DMA/external writes and the architecture's permitted implementation-dependent
-invalidations are outside this single-context model.
+coherence but does not model cache tags or Status.CH. LL and LLD
+set LLbit, ERET clears it, and SC and SCD store if it is set, at any address
+(`docs/HARDWARE-AMBIGUITY.md`, entry 44).
 
 Executable-write invalidation is a separate project-owned runner contract, not
 a broader hardware-cache claim. The notification-only `WriteObserver` remains
@@ -223,7 +219,7 @@ nested misses still use the common vector. Multiple matches and unsupported
 PageMask encodings trap loudly. Full 64-bit instruction-PC admission remains
 open because GuestPc, ExecutionKey, and code-catalog identity are still u32;
 generated-lane translated physical device routing is also open. In the arbitrary-PC
-bank lane, ERET selects the low word of ErrorEPC/ERL or EPC/EXL, clears the LL reservation, and
+bank lane, ERET selects the low word of ErrorEPC/ERL or EPC/EXL, clears LLbit, and
 returns a typed resolved transfer; the historical whole-function lane still
 traps because its callable ABI cannot return a transfer. BC0 uses a typed
 condition input, but CACHE does not synthesize Status.CH. Privileged-

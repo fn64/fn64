@@ -2547,7 +2547,7 @@ fn exec_straight(
             let a = eff(ctx, base, off);
             let v = mem.try_load_w_translated(ctx, a).map_err(mem_fault)?;
             ctx.set_r32(rt, v);
-            ctx.set_ll_reservation(a, 4);
+            ctx.load_linked(a);
         }
         Lh { rt, base, off } => {
             let v = mem
@@ -2611,7 +2611,7 @@ fn exec_straight(
             let a = eff(ctx, base, off);
             let v = ctx.r_u32(rt);
             Rdram::check_store_translation(ctx, a).map_err(mem_fault)?;
-            if ctx.take_ll_reservation(a, 4) {
+            if ctx.ll_bit() {
                 mem.try_store_w_translated(ctx, a, v).map_err(mem_fault)?;
                 ctx.set_r(rt, 1);
             } else {
@@ -2682,7 +2682,7 @@ fn exec_straight(
             let a = eff(ctx, base, off);
             let v = mem.try_load_d_translated(ctx, a).map_err(mem_fault)?;
             ctx.set_r(rt, v);
-            ctx.set_ll_reservation(a, 8);
+            ctx.load_linked(a);
         }
         Ldl { rt, base, off } => {
             let v = mem
@@ -2714,7 +2714,7 @@ fn exec_straight(
             let a = eff(ctx, base, off);
             let v = ctx.r_u64(rt);
             Rdram::check_store_translation(ctx, a).map_err(mem_fault)?;
-            if ctx.take_ll_reservation(a, 8) {
+            if ctx.ll_bit() {
                 mem.try_store_d_translated(ctx, a, v).map_err(mem_fault)?;
                 ctx.set_r(rt, 1);
             } else {

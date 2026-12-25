@@ -25,11 +25,11 @@ pub fn dword_mem(ctx: &mut RecompContext, mem: &mut Rdram) {
             // 0x80200020: Sdr { rt: 8, base: 4, off: 39 }
             mem.store_dr(Rdram::eff_addr(ctx.r(4), 39), ctx.r_u64(8));
             // 0x80200024: Lld { rt: 12, base: 4, off: 40 }
-            { let addr = Rdram::eff_addr(ctx.r(4), 40); let value = mem.load_d(addr); ctx.set_r(12, value); ctx.set_ll_reservation(addr, 8); }
+            { let addr = Rdram::eff_addr(ctx.r(4), 40); let value = mem.load_d(addr); ctx.set_r(12, value); ctx.load_linked(addr); }
             // 0x80200028: Daddiu { rt: 12, rs: 12, imm: 1 }
             ctx.set_r(12, (ctx.r_u64(12)).wrapping_add(1i64 as u64));
             // 0x8020002C: Scd { rt: 12, base: 4, off: 40 }
-            { let addr = Rdram::eff_addr(ctx.r(4), 40); let value = ctx.r_u64(12); if ctx.take_ll_reservation(addr, 8) { mem.store_d(addr, value); ctx.set_r(12, 1); } else { ctx.set_r(12, 0); } }
+            { let addr = Rdram::eff_addr(ctx.r(4), 40); let value = ctx.r_u64(12); if ctx.ll_bit() { mem.store_d(addr, value); ctx.set_r(12, 1); } else { ctx.set_r(12, 0); } }
             // 0x80200030: Jr { rs: 31 }
             // delay: 0x80200034: Nop
             // nop

@@ -785,7 +785,7 @@ fn hash_state_snapshot(
     }
     digest.update([u8::from(snapshot.fpu_cond)]);
     digest.update(snapshot.fcsr.to_be_bytes());
-    update_option_reservation(&mut digest, snapshot.ll_reservation);
+    digest.update([u8::from(snapshot.ll_bit)]);
     digest.update(snapshot.cop0_count.to_be_bytes());
     digest.update(snapshot.cop0_compare.to_be_bytes());
     update_option_u32(&mut digest, snapshot.cop0_count_write);
@@ -831,17 +831,6 @@ fn update_option_u32(digest: &mut Sha256, value: Option<u32>) {
         Some(value) => {
             digest.update([1]);
             digest.update(value.to_be_bytes());
-        }
-        None => digest.update([0]),
-    }
-}
-
-fn update_option_reservation(digest: &mut Sha256, value: Option<(u64, u8)>) {
-    match value {
-        Some((address, width)) => {
-            digest.update([1]);
-            digest.update(address.to_be_bytes());
-            digest.update([width]);
         }
         None => digest.update([0]),
     }

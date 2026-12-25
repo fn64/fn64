@@ -462,7 +462,7 @@ fn configure_case(name: &str, ctx: &mut RecompContext) {{
     if name == "eret_step_exit" {{
         ctx.cop0_status = 1 << 1;
         ctx.cop0_epc = 0xffff_ffff_8000_9000;
-        ctx.set_ll_reservation(0x8000_0040, 4);
+        ctx.load_linked(0x8000_0040);
     }}
 }}
 
@@ -515,7 +515,7 @@ fn assert_case_outcome(name: &str, bank: BankId, run: BlockRun, state: &State) {
                 }}
             );
             assert_eq!(state.cpu.cop0_status & (1 << 1), 0);
-            assert_eq!(state.cpu.ll_reservation, None);
+            assert!(!state.cpu.ll_bit);
         }}
         "straight_fault_after_prior_retirement" => {{
             assert_eq!(run.instructions, 2);

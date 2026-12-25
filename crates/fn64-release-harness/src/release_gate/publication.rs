@@ -18,14 +18,7 @@ pub(super) fn encode_publication_cpu_snapshot(
     }
     out.push(u8::from(snapshot.fpu_cond));
     push_u32(out, snapshot.fcsr);
-    match snapshot.ll_reservation {
-        Some((address, width)) => {
-            out.push(1);
-            push_u64(out, address);
-            out.push(width);
-        }
-        None => out.push(0),
-    }
+    out.push(u8::from(snapshot.ll_bit));
     if include_executor_mirrors {
         push_u32(out, snapshot.cop0_count);
         push_u32(out, snapshot.cop0_compare);

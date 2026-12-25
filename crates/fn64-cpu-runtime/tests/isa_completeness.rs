@@ -335,17 +335,6 @@ fn unaligned_instruction_shapes_used_by_oot_oracle_decode() {
 }
 
 #[test]
-fn ll_sc_reservation_succeeds_once_and_mismatch_fails() {
-    let mut ctx = RecompContext::new();
-    let a = RDRAM_VBASE.wrapping_add(0x100);
-    ctx.set_ll_reservation(a, 4);
-    assert!(ctx.take_ll_reservation(a, 4));
-    assert!(!ctx.take_ll_reservation(a, 4), "SC must clear LLbit");
-    ctx.set_ll_reservation(a, 8);
-    assert!(!ctx.take_ll_reservation(a.wrapping_add(8), 8));
-}
-
-#[test]
 fn vr4300_division_boundaries_and_zero_results() {
     let mut ctx = RecompContext::new();
     ctx.div_s32(7, 0);

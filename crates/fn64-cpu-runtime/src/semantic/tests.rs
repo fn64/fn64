@@ -400,7 +400,7 @@
         ctx.cop0_status = STATUS_EXL | STATUS_ERL;
         ctx.cop0_epc = 0xffff_ffff_8000_1000;
         ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-        ctx.set_ll_reservation(0x8000_0040, 4);
+        ctx.load_linked(0x8000_0040);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
 
@@ -420,7 +420,7 @@
             "EXL is untouched under ERL precedence"
         );
         assert!(
-            !ctx.take_ll_reservation(0x8000_0040, 4),
+            !ctx.ll_bit(),
             "eret must clear LLbit"
         );
     }
@@ -435,7 +435,7 @@
         ctx.cop0_status = STATUS_EXL;
         ctx.cop0_epc = 0xffff_ffff_8000_2004;
         ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-        ctx.set_ll_reservation(0x8000_0040, 4);
+        ctx.load_linked(0x8000_0040);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
 
@@ -451,7 +451,7 @@
         assert_eq!(ctx.cop0_status & STATUS_EXL, 0, "EXL must clear");
         assert_eq!(ctx.cop0_status & STATUS_ERL, 0, "ERL was already clear");
         assert!(
-            !ctx.take_ll_reservation(0x8000_0040, 4),
+            !ctx.ll_bit(),
             "eret must clear LLbit"
         );
     }
@@ -1879,7 +1879,7 @@
         let addr = 0xffff_ffff_8000_0020;
         ctx.set_r(4, addr);
         ctx.set_r(8, 0x99aa_bbcc);
-        ctx.set_ll_reservation(addr, 4);
+        ctx.load_linked(addr);
         crate::runtime::set_guest_write_boundary_observer(Some(executable_boundary));
         let run = run_bank(
             &catalog,
@@ -2112,7 +2112,7 @@
             };
             let catalog = catalog_of(&words);
             let mut ctx = RecompContext::new();
-            ctx.set_ll_reservation(0x8000_0040, 4);
+            ctx.load_linked(0x8000_0040);
             ctx.cop0_status = 2 << 3;
             ctx.set_r(2, 0x1122_3344_5566_7788);
             ctx.cop0_epc = 0x8000_2000;
@@ -2147,7 +2147,7 @@
             assert_eq!(ctx.cop0_page_mask, 0x6000);
             assert_eq!(ctx.cop0_entry_hi, 0x1234_500A);
             assert_eq!(ctx.read_cop0(1), random);
-            assert!(ctx.take_ll_reservation(0x8000_0040, 4));
+            assert!(ctx.ll_bit());
         }
     }
 

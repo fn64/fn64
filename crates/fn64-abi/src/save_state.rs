@@ -41,7 +41,8 @@ use std::collections::HashMap;
 /// Version 8 adds the CPU clock and the last executed word.
 /// Version 9 adds the COP2 latch.
 /// Version 10 adds the CPU's wide PC, and 64-bit addresses in an open step.
-pub const FORMAT_VERSION: u32 = 10;
+/// Version 11 stores LLbit instead of an address and a width.
+pub const FORMAT_VERSION: u32 = 11;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -193,7 +194,7 @@ macro_rules! cpu_codec {
     };
 }
 cpu_codec!(
-    gprs, hi, lo, physical_fgrs, fpu_cond, fcsr, ll_reservation, cop0_count, cop0_compare,
+    gprs, hi, lo, physical_fgrs, fpu_cond, fcsr, ll_bit, cop0_count, cop0_compare,
     cop0_count_write, cop0_compare_write, cop0_cond, cop0_status, cop0_cause, cop0_epc,
     cop0_error_epc, cop0_badvaddr, cop0_context, cop0_xcontext, cop0_index, cop0_entry_lo0,
     cop0_entry_lo1, cop0_page_mask, cop0_wired, cop0_entry_hi, cop0_random_phase, cop0_watch_lo,

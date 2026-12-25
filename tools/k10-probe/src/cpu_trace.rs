@@ -92,7 +92,7 @@ struct Columns {
     /// Thread, publication kind, how and where it goes on, and instructions run
     /// so far.
     flow: Vec<u8>,
-    /// GPRs, HI, LO and the LL reservation.
+    /// GPRs, HI, LO and LLbit.
     gpr: Vec<u8>,
     /// Physical FPRs, FCSR and the FPU condition.
     fpu: Vec<u8>,
@@ -203,7 +203,7 @@ impl Columns {
             physical_fgrs,
             fpu_cond,
             fcsr,
-            ll_reservation,
+            ll_bit,
             // Copies from the last interrupt sample. `Pending` has the live ones.
             cop0_count: _,
             cop0_compare: _,
@@ -238,7 +238,7 @@ impl Columns {
             thread_return_pc,
         } = *cpu;
         (gprs, hi, lo).encode(&mut self.gpr);
-        ll_reservation.encode(&mut self.gpr);
+        ll_bit.encode(&mut self.gpr);
 
         (physical_fgrs, fcsr, fpu_cond).encode(&mut self.fpu);
 
@@ -487,9 +487,8 @@ mod tests {
             }
         }
         // Flags, and options whose zero is not their absence.
-        let flags: [(&str, fn(&mut Cpu)); 7] = [
-            ("cpu_gpr", |cpu| cpu.ll_reservation = Some((0, 0))),
-            ("cpu_gpr", |cpu| cpu.ll_reservation = Some((1 << 63, 8))),
+        let flags: [(&str, fn(&mut Cpu)); 6] = [
+            ("cpu_gpr", |cpu| cpu.ll_bit = true),
             ("cpu_fpu", |cpu| cpu.fpu_cond ^= true),
             ("cpu_sys", |cpu| cpu.cop0_cond ^= true),
             ("cpu_sys", |cpu| cpu.cop0_count_write = Some(0)),

@@ -69,7 +69,7 @@ fn publication_cpu_snapshot(seed: u64) -> fn64_cpu_runtime::RecompContextEvidenc
         physical_fgrs,
         fpu_cond: seed & 1 != 0,
         fcsr: seed as u32 ^ 0x0102_0304,
-        ll_reservation: Some((seed ^ 0x8000_0000, 8)),
+        ll_bit: true,
         cop0_count: seed as u32 + 1,
         cop0_compare: seed as u32 + 2,
         cop0_count_write: Some(seed as u32 + 3),

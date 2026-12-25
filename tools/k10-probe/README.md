@@ -149,7 +149,7 @@ or `declined`, if the reason holds and nothing changed.
   | Column | Holds |
   |---|---|
   | `cpu_flow` | thread, how and where it goes on, instructions run so far |
-  | `cpu_gpr` | GPRs, HI, LO, LL reservation |
+  | `cpu_gpr` | GPRs, HI, LO, LLbit |
   | `cpu_fpu` | physical FPRs, FCSR, FPU condition |
   | `cpu_exc` | Status, Cause, EPC, ErrorEPC, BadVAddr, Context, XContext, and an exception or a host stop that is still to come |
   | `cpu_sys` | the other COP0 registers, the TLB, the OS interrupt mask |

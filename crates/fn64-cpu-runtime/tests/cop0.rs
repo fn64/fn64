@@ -882,7 +882,7 @@ fn interpreted_eret_prefers_error_epc_over_epc_under_erl_and_clears_llbit() {
     ctx.cop0_status = STATUS_EXL | STATUS_ERL;
     ctx.cop0_epc = 0xffff_ffff_8000_9000;
     ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-    ctx.set_ll_reservation(0x8000_0040, 4);
+    ctx.load_linked(0x8000_0040);
 
     let mut storage = vec![0u8; 16];
     let mut mem = Rdram::new(&mut storage);
@@ -912,7 +912,7 @@ fn interpreted_eret_prefers_error_epc_over_epc_under_erl_and_clears_llbit() {
         "EXL is untouched when ERL took precedence"
     );
     assert!(
-        !ctx.take_ll_reservation(0x8000_0040, 4),
+        !ctx.ll_bit(),
         "eret must clear the architectural LLbit"
     );
 }
@@ -927,7 +927,7 @@ fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
     ctx.cop0_status = STATUS_EXL;
     ctx.cop0_epc = 0xffff_ffff_8000_9000;
     ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-    ctx.set_ll_reservation(0x8000_0040, 4);
+    ctx.load_linked(0x8000_0040);
 
     let mut storage = vec![0u8; 16];
     let mut mem = Rdram::new(&mut storage);
@@ -953,7 +953,7 @@ fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
     assert_eq!(ctx.cop0_status & STATUS_EXL, 0, "EXL clears on return");
     assert_eq!(ctx.cop0_status & STATUS_ERL, 0, "ERL was already clear");
     assert!(
-        !ctx.take_ll_reservation(0x8000_0040, 4),
+        !ctx.ll_bit(),
         "eret must clear the architectural LLbit"
     );
 }

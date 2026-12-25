@@ -255,6 +255,83 @@ fn ll_addr_cases() -> Vec<Case> {
     .into()
 }
 
+/// SC and SCD test LLbit and nothing else: not the address or the width of the
+/// LL, nor whether another SC came before.
+fn ll_bit_cases() -> Vec<Case> {
+    const V: u64 = 0x3333_3333_3333_3333;
+    let access = |op: u32, rt: u32, offset: u32| op << 26 | A0 << 21 | rt << 16 | offset;
+    let (ll, lld) = (access(0x30, A2, 0), access(0x34, A2, 0));
+    let sc = |rt, offset| access(0x38, rt, offset);
+    let scd = |rt, offset| access(0x3c, rt, offset);
+    let sw = access(0x2b, A1, 0);
+    // The flags in v0 and v1, then a word of memory and its offset.
+    let rows: [(&str, Vec<u32>, [u64; 2], u64, u32); 10] = [
+        ("sc alone", vec![sc(V0, 0)], [0, V], 0, 0),
+        ("scd alone", vec![scd(V0, 0)], [0, V], 0, 0),
+        (
+            "ll, sc to the next line",
+            vec![ll, sc(V0, 0x10)],
+            [1, V],
+            0x2222_2222,
+            0x10,
+        ),
+        (
+            "ll, sc far away",
+            vec![ll, sc(V0, 0x800)],
+            [1, V],
+            0x2222_2222,
+            0x800,
+        ),
+        (
+            "ll, sc, sc",
+            vec![ll, sc(V0, 0), sc(V1, 0)],
+            [1, 1],
+            0x3333_3333,
+            0,
+        ),
+        (
+            "ll, sc elsewhere, sc",
+            vec![ll, sc(V0, 0x40), sc(V1, 0)],
+            [1, 1],
+            0x3333_3333,
+            0,
+        ),
+        ("ll, scd", vec![ll, scd(V0, 0)], [1, V], 0x2222_2222, 4),
+        ("lld, sc", vec![lld, sc(V0, 0)], [1, V], 0x2222_2222, 0),
+        (
+            "lld, scd to the next line",
+            vec![lld, scd(V0, 0x10)],
+            [1, V],
+            0x2222_2222,
+            0x14,
+        ),
+        ("ll, sw, sc", vec![ll, sw, sc(V0, 0)], [1, V], 0x2222_2222, 0),
+    ];
+    let mut cases = Vec::new();
+    for (name, accesses, [first, second], stored, offset) in rows {
+        let mut behind = accesses.clone();
+        behind.extend([JR_RA, NOP]);
+        let mut in_slot = accesses.clone();
+        in_slot.insert(accesses.len() - 1, JR_RA);
+        let mut then_word = accesses;
+        then_word.extend([access(0x23, V0, offset), JR_RA, NOP]);
+        for (how, words, v0) in [
+            ("", behind, first),
+            (" in a delay slot", in_slot, first),
+            (" and the word", then_word, stored),
+        ] {
+            cases.push(Case {
+                name: format!("{name}{how}"),
+                words,
+                status: 0,
+                args: [0xffff_ffff_8000_2000, 0x5a5a_5a5a, 0, 0],
+                want: returns(v0, second),
+            });
+        }
+    }
+    cases
+}
+
 /// `(PageMask, EntryLo0, EntryLo1, EntryHi)`, written and read back.
 type TlbRow = ([u64; 4], [u64; 4]);
 
@@ -1151,6 +1228,7 @@ fn cases_for_every_lane() -> Vec<Case> {
 /// counts it word by word.
 fn cases_for_the_stepper() -> Vec<Case> {
     let mut cases = ll_addr_cases();
+    cases.extend(ll_bit_cases());
     cases.extend(fcr_cases());
     cases.extend(cop0_control_move_cases());
     cases

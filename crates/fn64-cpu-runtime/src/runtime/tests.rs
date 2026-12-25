@@ -92,7 +92,7 @@ fn context_from_evidence_for_test(
         rn_finite_fast_seen: 0,
         #[cfg(feature = "cop1-fast-receipt")]
         rn_finite_fallback_seen: 0,
-        ll_reservation: snapshot.ll_reservation,
+        ll_bit: snapshot.ll_bit,
         cop0_count: snapshot.cop0_count,
         // Boundary-owned clock phase is synchronized by the executor and
         // deliberately absent from RecompContext-owned evidence.
@@ -145,7 +145,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
         std::array::from_fn(|index| 0x8000_0000_0000_0000u64 | (index as u64 * 0x0101_0101));
     context.fpu_cond = true;
     context.fcsr = 0x0102_0304;
-    context.ll_reservation = Some((0xffff_ffff_8123_4560, 8));
+    context.ll_bit = true;
     context.cop0_count = 0x1111_1111;
     context.cop0_compare = 0x2222_2222;
     context.cop0_count_write = Some(0x3333_3333);
@@ -206,7 +206,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.physical_fgrs[31] ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.fpu_cond = !s.fpu_cond);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.fcsr ^= 1);
-    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.ll_reservation = None);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.ll_bit = false);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_count ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_compare ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_count_write = None);
@@ -399,12 +399,12 @@ fn exception_return_prefers_error_epc_and_preserves_exl_under_erl() {
     ctx.cop0_status = (1 << 1) | (1 << 2);
     ctx.cop0_epc = 0xffff_ffff_8000_1000;
     ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-    ctx.set_ll_reservation(0x8000_0040, 4);
+    ctx.load_linked(0x8000_0040);
 
     assert_eq!(ctx.exception_return_pc(), 0xBFC0_0200);
     assert_eq!(ctx.cop0_status & (1 << 2), 0);
     assert_ne!(ctx.cop0_status & (1 << 1), 0);
-    assert!(!ctx.take_ll_reservation(0x8000_0040, 4));
+    assert!(!ctx.ll_bit());
 }
 
 #[test]
