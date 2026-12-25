@@ -47,7 +47,7 @@ use crate::owner_proof::{
     OwnerAssessment, OwnerBlocker, OwnerProofAuthority, OwnerProofReport,
 };
 use crate::partition::{partition, partition_with_authorized_splits, Partition};
-use crate::pi_dma::{slice_pointer_arg_call_contracts, PiDmaSliceError};
+use crate::pi_dma::{slice_pointer_arg_call_contracts, PiDmaSliceError, PointerArgCallSlice};
 use crate::resolve::{
     build_cfg_value_set_closed, ClosureResult, IndirectProofState, IndirectResolutionKind,
 };
@@ -806,8 +806,9 @@ fn semantic_callable_root_set(entries: &BTreeSet<SemanticCallableEntry>) -> BTre
 /// closure proves reachable; unreachable copies add no authority and do not
 /// block a reachable one. For other functions an
 /// o32 argument must reach a reachable `jalr` target through exact register or
-/// stack flow. Pointer slices are cached per `(callee, argument)`; only call
-/// and delay words proven by the current authority closure are admitted.
+/// stack flow. Pointer slices are cached per `(callee, argument)`; a call is
+/// admitted only when the current authority closure proves its call and delay
+/// words and a reachable run of blocks computes the pointer.
 /// Derive the complete authoritative code roots for the proven `boot` bank:
 /// `entry_point` plus every in-bank `osCreateThread` and semantic callback
 /// entry reachable from it. Returns `None` on analysis error so callers fail
@@ -847,6 +848,96 @@ fn create_thread_semantic_matches(
             candidates,
         }) => Ok(candidates),
         Err(error) => Err(SnapshotError::HostBindingDiscovery(error)),
+    }
+}
+
+/// Proves that a sliced call argument is computed on a path that executes.
+///
+/// Operand slicing scans raw words backward, so by itself it can credit a
+/// definition no path runs: a jump may enter at the `jal`. This walks the CFG
+/// blocks that hand control to each other in address order up to the call, so a
+/// value they compute does reach it.
+struct ReachableCallRuns<'a> {
+    blocks_by_end: BTreeMap<u32, Vec<&'a crate::cfg::BasicBlock>>,
+    words: &'a [u32],
+    va_start: u32,
+}
+
+impl<'a> ReachableCallRuns<'a> {
+    /// The slicer never looks further back than this.
+    const MAX_RUN_BYTES: u32 = 64 * 4;
+
+    fn new(cfg: &'a crate::cfg::Cfg, words: &'a [u32], va_start: u32) -> Self {
+        let mut blocks_by_end = BTreeMap::<_, Vec<_>>::new();
+        for block in &cfg.blocks {
+            blocks_by_end.entry(block.end_va).or_default().push(block);
+        }
+        Self {
+            blocks_by_end,
+            words,
+            va_start,
+        }
+    }
+
+    fn earliest_block_ending_at(
+        &self,
+        end: u32,
+        accepts: impl Fn(&crate::cfg::BlockTerminator) -> bool,
+    ) -> Option<u32> {
+        self.blocks_by_end
+            .get(&end)?
+            .iter()
+            .filter(|block| block.start_va < end && accepts(&block.terminator))
+            .map(|block| block.start_va)
+            .min()
+    }
+
+    /// The run's first address and its words through the call's delay slot.
+    fn words_into_call(&self, call_pc: u32) -> Option<(u32, &'a [u32])> {
+        use crate::cfg::BlockTerminator;
+
+        let call_end = call_pc.checked_add(8)?;
+        let mut start = self.earliest_block_ending_at(call_end, |terminator| {
+            matches!(terminator, BlockTerminator::Call { .. })
+        })?;
+        while call_pc.saturating_sub(start) < Self::MAX_RUN_BYTES {
+            let predecessor = self.earliest_block_ending_at(start, |terminator| match terminator {
+                BlockTerminator::Fallthrough { next } | BlockTerminator::Call { next, .. } => {
+                    *next == start
+                }
+                // Branch-likely annuls its delay word on this edge, which the
+                // straight-line slicer does not model.
+                BlockTerminator::Branch { fallthrough, .. } => *fallthrough == start,
+                _ => false,
+            });
+            let Some(predecessor) = predecessor else {
+                break;
+            };
+            start = predecessor;
+        }
+        let index = |pc: u32| usize::try_from(pc.checked_sub(self.va_start)? / 4).ok();
+        Some((start, self.words.get(index(start)?..index(call_end)?)?))
+    }
+
+    /// Whether the run computes the pointer the whole-image slice recovered.
+    /// Both must agree: the run cannot see a frame address that escaped before
+    /// it began.
+    fn compute_pointer(&self, slice: &PointerArgCallSlice) -> Result<bool, SnapshotError> {
+        let Some((run_start, run)) = self.words_into_call(slice.call_pc.get()) else {
+            return Ok(false);
+        };
+        let reached = slice_pointer_arg_call_contracts(
+            run,
+            VirtualAddress::new(run_start),
+            0x0080_0000,
+            &[(slice.callee, slice.pointer_register)],
+        )
+        .map_err(SnapshotError::CallableArgumentSlice)?;
+        Ok(reached.iter().any(|reached| {
+            reached.call_pc == slice.call_pc
+                && reached.pointer.proven().is_some()
+                && reached.pointer.proven() == slice.pointer.proven()
+        }))
     }
 }
 
@@ -930,6 +1021,7 @@ fn derive_semantic_callable_argument_roots(
         for &(callee, register) in &pending {
             slice_cache.entry((callee.get(), register)).or_default();
         }
+        let reachable_runs = ReachableCallRuns::new(&closure.cfg, &words, va_start);
         let mut added = false;
         for slice in slice_cache.values().flatten() {
             let call_pc = slice.call_pc.get();
@@ -951,6 +1043,9 @@ fn derive_semantic_callable_argument_roots(
             let Some(contracts) = requested_contracts.get(&contract_key) else {
                 continue;
             };
+            if !reachable_runs.compute_pointer(slice)? {
+                continue;
+            }
             for contract in contracts {
                 entries.insert(SemanticCallableEntry {
                     target: BankAddr::new(bank, target),

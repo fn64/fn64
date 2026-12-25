@@ -357,6 +357,94 @@
         );
     }
 
+    fn thread_roots(words: &[u32]) -> BTreeSet<u32> {
+        let bytes = asm(words);
+        let entries = derive_semantic_callable_argument_roots(
+            "bank",
+            &bytes,
+            BASE,
+            BASE + bytes.len() as u32,
+            &[BASE],
+        )
+        .unwrap();
+        semantic_callable_root_set(&entries)
+    }
+
+    fn jump(target: u32) -> u32 {
+        0x0800_0000 | (target >> 2 & 0x03ff_ffff)
+    }
+
+    /// Two linked `osCreateThread` bodies and one caller at word 8 whose `$a2`
+    /// is built by the two words before its `jal`.
+    fn duplicate_bodies_with_caller() -> (Vec<u32>, u32) {
+        const LIVE_INDEX: usize = 32;
+        const THREAD_INDEX: usize = 80;
+        const DUPLICATE_INDEX: usize = 96;
+        let live = BASE + LIVE_INDEX as u32 * 4;
+        let duplicate = BASE + DUPLICATE_INDEX as u32 * 4;
+        let thread = BASE + THREAD_INDEX as u32 * 4;
+        let mut words = vec![NOP; 144];
+        write_create_thread_call(&mut words, 8, live, thread);
+        words[LIVE_INDEX..LIVE_INDEX + 42].copy_from_slice(&create_thread_fixture(live));
+        words[THREAD_INDEX] = JR_RA;
+        words[DUPLICATE_INDEX..DUPLICATE_INDEX + 42]
+            .copy_from_slice(&create_thread_fixture(duplicate));
+        (words, thread)
+    }
+
+    const CLEAR_A2: u32 = 0x0000_3025; // or a2, zero, zero
+
+    #[test]
+    fn jump_to_jal_past_unreachable_pointer_construction_authorizes_nothing() {
+        // Entering at the `jal`, or between `lui` and `addiu`, skips a word the
+        // pointer needs. `$a2` is zero, not the address those words spell.
+        for entry_index in [10, 9] {
+            let (mut words, _) = duplicate_bodies_with_caller();
+            words[0] = jump(BASE + entry_index * 4);
+            words[1] = CLEAR_A2;
+            assert_eq!(thread_roots(&words), BTreeSet::new(), "entry {entry_index}");
+        }
+    }
+
+    #[test]
+    fn jump_to_reachable_pointer_construction_still_authorizes_the_thread() {
+        let (mut words, thread) = duplicate_bodies_with_caller();
+        words[0] = jump(BASE + 8 * 4);
+        words[1] = CLEAR_A2;
+        assert_eq!(thread_roots(&words), BTreeSet::from([thread]));
+
+        // One path skips the construction; the other really passes the pointer.
+        let (mut words, thread) = duplicate_bodies_with_caller();
+        words[0] = 0x1080_0009; // beq a0, zero, +9: the jal at word 10
+        words[1] = CLEAR_A2;
+        assert_eq!(thread_roots(&words), BTreeSet::from([thread]));
+    }
+
+    #[test]
+    fn preserved_register_pointer_needs_its_reachable_definition() {
+        const HELPER_INDEX: usize = 28;
+        let (template, thread) = duplicate_bodies_with_caller();
+        let build = |entry: u32| {
+            let mut words = template.clone();
+            words[0] = entry;
+            words[1] = NOP;
+            words[4] = 0x3c10_0000 | thread >> 16; // lui s0
+            words[5] = 0x2610_0000 | thread as u16 as u32; // addiu s0, s0
+            words[6] = jal(BASE + HELPER_INDEX as u32 * 4);
+            words[7] = NOP;
+            words[8] = NOP;
+            words[9] = 0x0200_3025; // or a2, s0, zero
+            words[HELPER_INDEX] = JR_RA;
+            words
+        };
+        assert_eq!(thread_roots(&build(NOP)), BTreeSet::from([thread]));
+        assert_eq!(
+            thread_roots(&build(jump(BASE + 6 * 4))),
+            BTreeSet::new(),
+            "s0 is never defined on the only path"
+        );
+    }
+
     #[test]
     fn invalid_create_thread_entry_operands_remain_non_authoritative() {
         const CREATE_INDEX: usize = 32;

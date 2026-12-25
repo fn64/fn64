@@ -797,7 +797,9 @@ Initial roots include:
 > Starting only from the typed proven ROM-header entry (never traversal hints
 > or tool candidates), an authority-only CFG admits a constant aligned
 > same-bank `$a2` target only when both the direct call and its delay slot are
-> proven code. Each admitted thread entry is fed back into that closure until
+> proven code and a run of reachable blocks flowing into that call computes the
+> same value. Pointer construction that a jump to the `jal` skips adds no
+> authority. Each admitted thread entry is fed back into that closure until
 > no new entry appears. Operand slicing is performed once per bank and reused
 > across rounds. Cross-bank targets remain open until bank-generation identity
 > can select exactly one loaded image; overlapping overlay ranges are never
