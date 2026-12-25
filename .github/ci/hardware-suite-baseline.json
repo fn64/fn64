@@ -64,9 +64,6 @@
   "MULT (randomized)": [
    ""
   ],
-  "LL/SC: LLAddr is observational; SC gates on LLBit only": [
-   ""
-  ],
   "cache: Read cached vs uncached": [
    ""
   ],
@@ -304,9 +301,6 @@
    ""
   ],
   "CACHE dcache hit writeback invalidate (0x15)": [
-   ""
-  ],
-  "CFC1 / CTC1 (index 0)": [
    ""
   ],
   "Upper bits of 32 bit operation (full mode)": [
@@ -711,10 +705,6 @@
   ],
   "RE user mode partial stores matrix (all offsets)": [
    ""
-  ],
-  "COP0 CFC0/CTC0/BC0 are recognised (no RI)": [
-   "40400000",
-   "40c00000"
   ],
   "Reserved COP1 encodings raise FPE (unimplemented)": [
    "44600000",
@@ -1187,10 +1177,6 @@
   "RDP STATUS: Run from DMEM (xbus) (overflowing dmem)": [
    ""
   ],
-  "rdram: LWR": [
-   "true",
-   "false"
-  ],
   "rdram-regs: Read more": [
    ""
   ],
@@ -1372,54 +1358,6 @@
    ""
   ],
   "spmem: SB": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (all aligned)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (SP offset unaligned)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> IMEM (SP offset unaligned)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (RAM offset unaligned)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (length = 11)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> IMEM (length = 11)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (until the end)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> DMEM (overflow)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> IMEM (until the end)": [
-   ""
-  ],
-  "spmem: DMA RDRAM -> IMEM (overflow)": [
-   ""
-  ],
-  "spmem: DMA (nowhere) -> IMEM (overflow stays in IMEM)": [
-   ""
-  ],
-  "TLB: Execute mapped branch with has a non-mapped delay slot": [
-   ""
-  ],
-  "Loads from 32 bit address (0x80xxxxxxxx) while using 64 bit addressing mode": [
-   ""
-  ],
-  "Loads from 32 bit address uncached (0xA0xxxxxxxx) while using 64 bit addressing mode": [
-   ""
-  ],
-  "Loads from 64 bit address (0x90xxxxxx_xxxxxxxx) while using 64 bit addressing mode": [
-   ""
-  ],
-  "Loads from 64 bit address (0x98xxxxxx_xxxxxxxx) while using 64 bit addressing mode": [
    ""
   ]
  },
@@ -1823,6 +1761,7 @@
   "SC (successful store conditional)",
   "LLD (load linked doubleword)",
   "SCD (successful store conditional doubleword)",
+  "LL/SC: LLAddr is observational; SC gates on LLBit only",
   "SC after ERET fails and keeps LLAddr",
   "SCD after ERET fails and keeps LLAddr",
   "cache: Write cache line manually (invalid)",
@@ -1876,6 +1815,7 @@
   "CACHE icache fill (0x14) loads line from memory",
   "DCACHE: cached LW observes word written uncached",
   "CACHE dcache store tag then load tag (TagLo)",
+  "CFC1 / CTC1 (index 0)",
   "CFC1 / CTC1 FCSR",
   "Move To/From in Full Mode",
   "Move To/From in Half Mode",
@@ -1958,6 +1898,7 @@
   "ERET: Within delay slot of taken jump",
   "Reserved COP0 (CO=1) function codes are no-ops",
   "Reserved integer/COP0 encodings raise RI",
+  "COP0 CFC0/CTC0/BC0 are recognised (no RI)",
   "CO operand bits: TLBR executes regardless",
   "CO operand bits: TLBP executes regardless",
   "CO operand bits: ERET executes regardless",
@@ -2059,6 +2000,7 @@
   "RDP START & END REG (masking)",
   "RSP STATUS: start-valid",
   "rdram: LWL",
+  "rdram: LWR",
   "rdram: LDL",
   "rdram: LDR",
   "rdram: SWL",
@@ -2259,7 +2201,18 @@
   "spmem: SD",
   "spmem: LB",
   "spmem: LH",
+  "spmem: DMA RDRAM -> DMEM (all aligned)",
+  "spmem: DMA RDRAM -> DMEM (SP offset unaligned)",
+  "spmem: DMA RDRAM -> IMEM (SP offset unaligned)",
+  "spmem: DMA RDRAM -> DMEM (RAM offset unaligned)",
+  "spmem: DMA RDRAM -> DMEM (length = 11)",
+  "spmem: DMA RDRAM -> IMEM (length = 11)",
+  "spmem: DMA RDRAM -> DMEM (until the end)",
+  "spmem: DMA RDRAM -> DMEM (overflow)",
+  "spmem: DMA RDRAM -> IMEM (until the end)",
+  "spmem: DMA RDRAM -> IMEM (overflow)",
   "spmem: DMA RDRAM <- DMEM (overflow)",
+  "spmem: DMA (nowhere) -> IMEM (overflow stays in IMEM)",
   "spmem: DMA RDRAM <- DMEM (overflow with count != 1)",
   "spmem: DMA RDRAM <- IMEM (overflow with count != 1)",
   "spmem: DMA RDRAM <-> DMEM (multi-row overflow roundtrip)",
@@ -2303,6 +2256,7 @@
   "TLB: branch in branch, inner BEQ on next PFN (32-bit VA)",
   "TLB: branch in branch, inner BEQ on next PFN (64-bit VA)",
   "TLB: Execute code that is not currently tlb mapped",
+  "TLB: Execute mapped branch with has a non-mapped delay slot",
   "TLB: TLBL on first fetch after ERET (ExceptPC is EPC)",
   "TLB: Read inside 4k page which isn't valid, expect TLBL",
   "TLB: Read inside 4k page which isn't valid from a delay slot, expect TLBL",
@@ -2310,6 +2264,10 @@
   "TLB: Store inside 4k page which isn't dirty, expect Mod",
   "TLB: Store inside 4k page which isn't dirty and not valid. TLBS wins over Mod",
   "LW tlb miss test (32 bit)",
+  "Loads from 32 bit address (0x80xxxxxxxx) while using 64 bit addressing mode",
+  "Loads from 32 bit address uncached (0xA0xxxxxxxx) while using 64 bit addressing mode",
+  "Loads from 64 bit address (0x90xxxxxx_xxxxxxxx) while using 64 bit addressing mode",
+  "Loads from 64 bit address (0x98xxxxxx_xxxxxxxx) while using 64 bit addressing mode",
   "Loads from 64 bit address (0x90xxxxxx_xxxxxxxx) (limits)",
   "TLB: Use TLB for reading (64 bit addressing mode)",
   "TLB: Execute code from a tlb mapped 64 bit location",
