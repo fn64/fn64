@@ -13,8 +13,9 @@ pub(in crate::commands) enum BuildProfile {
     PlayO3Thin,
     PlayO2Cgu4Thin,
     PlayO3Cgu4Thin,
-    /// The local desktop build: tuned for this machine's CPU, so its output is
-    /// not portable. The runtime must be built with the same target CPU.
+    /// The local desktop build: O2, single CGU, no LTO, tuned for this
+    /// machine's CPU, so its output is not portable. The runtime must be built
+    /// with the same target CPU.
     PlayNative,
 }
 
@@ -44,7 +45,7 @@ impl BuildProfile {
             PlayO3Thin => ("opt-level=3", 1, true),
             PlayO2Cgu4Thin => ("opt-level=2", 4, true),
             PlayO3Cgu4Thin => ("opt-level=3", 4, true),
-            PlayNative => ("opt-level=3", 1, true),
+            PlayNative => ("opt-level=2", 1, false),
         };
         // Preserve the original gate's argument order and its v1 cache keys.
         let mut driver = vec![
@@ -68,8 +69,9 @@ impl BuildProfile {
         });
         shard.push("--crate-type=rlib");
         if self != Gate {
-            // The final driver link performs cross-crate ThinLTO. Disable implicit
-            // local ThinLTO so changing shard CGUs alone doesn't enable it.
+            // ThinLTO presets perform cross-crate ThinLTO at the final driver
+            // link. Disable implicit local ThinLTO on shards so changing shard
+            // CGUs alone doesn't enable it.
             shard.extend([
                 "-C",
                 "lto=off",
@@ -159,12 +161,41 @@ mod tests {
         }
         assert_eq!(combinations.len(), 8);
         let native = BuildProfile::PlayNative.flags();
-        for flags in [&native.shard, &native.driver] {
-            for flag in ["opt-level=3", "codegen-units=1", "target-cpu=native"] {
-                assert!(flags.contains(&flag), "{flag}");
-            }
-        }
-        assert!(native.driver.contains(&"lto=thin"));
+        assert_eq!(
+            native.shard,
+            [
+                "--edition=2021",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "codegen-units=1",
+                "--crate-type=rlib",
+                "-C",
+                "lto=off",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "target-cpu=native",
+            ]
+        );
+        assert_eq!(
+            native.driver,
+            [
+                "--edition=2021",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "lto=off",
+                "-C",
+                "target-cpu=native",
+            ]
+        );
         assert!(BuildProfile::from_str("play-o0", false).is_err());
     }
 }

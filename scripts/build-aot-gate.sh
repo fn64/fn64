@@ -70,9 +70,12 @@ if [[ $build != "$target" ]]; then
   # OUT_DIR moves to the intermediate tree in a split Cargo layout.
   flags="$flags"$'\x1f'"--remap-path-prefix=$build=/fn64/target"
 fi
-if [[ $manifest != Cargo.toml ]]; then
-  # Use one runtime for every field preset, including final cross-crate ThinLTO.
+if [[ $manifest == tools/k10-probe/Cargo.toml ]]; then
+  # Use one K10 runtime for every field preset, including final cross-crate ThinLTO.
   flags="$flags"$'\x1f''-Cembed-bitcode=yes'
+elif [[ $manifest == crates/fn64-shell/play/Cargo.toml ]]; then
+  # The desktop shell links play-native with lto=off; skip bitcode bloat.
+  flags="$flags"$'\x1f''-Cembed-bitcode=no'
 else
   # Stage A links these rlibs with a separate non-LTO rustc driver. Cargo's
   # release ThinLTO otherwise leaves only LLVM bitcode for the system linker.

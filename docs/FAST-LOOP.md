@@ -370,14 +370,16 @@ always uses four codegen units, except for `play-native`, which uses one and add
 | `play-o2-cgu4`, `play-o3-cgu4` | O2, O3 | 4 | off |
 | `play-o2-thin`, `play-o3-thin` | O2, O3 | 1 | ThinLTO |
 | `play-o2-cgu4-thin`, `play-o3-cgu4-thin` | O2, O3 | 4 | ThinLTO |
-| `play-native` | O3 | 1 | ThinLTO |
+| `play-native` | O2 | 1 | off |
 
 Build the K10 runtime once with `scripts/build-aot-gate.sh --k10` and
 reuse its Cargo messages for every candidate. That build embeds LLVM
 bitcode throughout the runtime dependency graph. The ThinLTO presets
 also retain bitcode in the shard archives and request ThinLTO at the
-driver link. The other play presets disable local and cross-crate LTO.
-The gate preserves its existing rustc arguments and cache keys.
+driver link. The other play presets (including `play-native` and the
+`--shell` desktop runtime) disable local and cross-crate LTO and omit
+embedded bitcode. The gate preserves its existing rustc arguments and
+cache keys.
 
 The field builder prints a JSON receipt with the source revision, preset,
 actual compiler arguments, cache hits, shard compilation and driver times,
