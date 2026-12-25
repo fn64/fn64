@@ -934,11 +934,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.write_sp_status(value);
                 Ok(())
             }
-            SP_SEMAPHORE_REG if value == 0 => {
+            SP_SEMAPHORE_REG => {
                 self.sp_semaphore = false;
                 Ok(())
             }
-            SP_SEMAPHORE_REG => Err(DeviceFault::InvalidSpSemaphoreWrite { value }),
             SP_PC_REG => {
                 self.set_sp_pc(value);
                 self.observe_sp(crate::rcp_trace::SpEdge::PcWrite, None);
@@ -1550,15 +1549,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                                 let offset = request.dram_addr.offset() as usize + row * row_stride;
                                 bytes.extend(rdram.dma_read_bytes_flat(offset, line_len));
                             }
-                            self.rsp_memory
-                                .write_bytes(request.mem_addr, &bytes)
-                                .map_err(DeviceFault::SpDmaMemory)?;
+                            self.rsp_memory.write_wrapped(request.mem_addr, &bytes);
                         }
                         SpDmaDirection::RspToRdram => {
                             let bytes = self
                                 .rsp_memory
-                                .read_bytes(request.mem_addr, request.total_bytes())
-                                .map_err(DeviceFault::SpDmaMemory)?;
+                                .read_wrapped(request.mem_addr, request.total_bytes());
                             for (row, line) in bytes.chunks_exact(line_len).enumerate() {
                                 let offset = request.dram_addr.offset() as usize + row * row_stride;
                                 rdram.dma_write_bytes(

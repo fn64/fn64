@@ -1022,10 +1022,6 @@ pub enum DeviceFault {
     SpDmaDramRangeOverflow {
         request: SpDmaRequest,
     },
-    #[error("SP semaphore release requires a zero write, got {value:#010X}")]
-    InvalidSpSemaphoreWrite {
-        value: u32,
-    },
     #[error(
         "synchronous RSP execution PC must be an aligned canonical low-12 address, got {pc:#010X}"
     )]

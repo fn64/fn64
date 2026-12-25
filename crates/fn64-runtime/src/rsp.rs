@@ -244,6 +244,31 @@ impl RspMemory {
         Ok(())
     }
 
+    /// Read as SP DMA and the XBUS do. After the last byte of a bank comes its
+    /// first.
+    pub fn read_wrapped(&self, addr: RspMemAddr, len: usize) -> Vec<u8> {
+        self.bank(addr.bank())
+            .iter()
+            .copied()
+            .cycle()
+            .skip(addr.offset())
+            .take(len)
+            .collect()
+    }
+
+    /// Write as SP DMA does. After the last byte of a bank comes its first.
+    pub fn write_wrapped(&mut self, addr: RspMemAddr, bytes: &[u8]) {
+        let mut addr = addr;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.len().min(RSP_MEMORY_BANK_SIZE - addr.offset()));
+            self.write_bytes(addr, now)
+                .expect("the write stops at the end of its bank");
+            addr = RspMemAddr::from_parts(addr.bank(), 0);
+            rest = later;
+        }
+    }
+
     pub fn read_word(&self, addr: RspMemAddr) -> Result<u32, RspMemoryError> {
         if addr.offset() & 3 != 0 {
             return Err(RspMemoryError::UnalignedWord { addr });

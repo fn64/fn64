@@ -4358,7 +4358,7 @@ batch counting loops.
   [`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md) #18. The fabric also
   owns the RSP's persistent 4 KiB DMEM/IMEM, PC, status, atomic semaphore, and
   double-buffered SP DMA. DMA forces public 64-bit alignment, decodes
-  length/count/skip rows, commits at an eight-setup-cycle plus one-cycle-per-
+  length/count/skip rows, wraps inside its 4 KiB bank, commits at an eight-setup-cycle plus one-cycle-per-
   64-bit-beat deterministic deadline, and increments an IMEM generation only
   after commit. In the RSP interpreter, `MTC0` to `SP_MEM_ADDR` or
   `SP_DRAM_ADDR` changes only a pending latch. Every length write starts from

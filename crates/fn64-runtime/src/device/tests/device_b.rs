@@ -888,8 +888,10 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         assert_eq!(fabric.read_mmio(SP_PC_REG).unwrap(), 0x0ABC);
         assert_eq!(fabric.read_mmio(SP_SEMAPHORE_REG).unwrap(), 0);
         assert_eq!(fabric.read_mmio(SP_SEMAPHORE_REG).unwrap(), 1);
-        fabric.write_mmio(SP_SEMAPHORE_REG, 0).unwrap();
-        assert_eq!(fabric.read_mmio(SP_SEMAPHORE_REG).unwrap(), 0);
+        for value in [0, 1, u32::MAX] {
+            fabric.write_mmio(SP_SEMAPHORE_REG, value).unwrap();
+            assert_eq!(fabric.read_mmio(SP_SEMAPHORE_REG).unwrap(), 0, "{value:#x}");
+        }
 
         fabric
             .write_mmio(SP_STATUS_REG, (1 << 0) | SP_SET_YIELD)
@@ -906,24 +908,37 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
 
+    /// nemu64-test's "spmem: DMA RDRAM -> IMEM (overflow)" and its siblings.
     #[test]
-    fn sp_dma_crossing_a_memory_bank_is_a_named_fault() {
-        let mut fabric = fabric();
-        fabric.write_mmio(SP_MEM_ADDR_REG, 0x0ff8).unwrap();
-        fabric.write_mmio(SP_DRAM_ADDR_REG, 0).unwrap();
-        let request = SpDmaRequest {
-            direction: SpDmaDirection::RdramToRsp,
-            mem_addr: RspMemAddr::from_register(0x0ff8),
-            dram_addr: RdramAddr::from_offset(0),
-            encoded_len: 15,
-        };
-        assert_eq!(
-            fabric.write_mmio(SP_RD_LEN_REG, 15),
-            Err(DeviceFault::SpDmaMemory(RspMemoryError::CrossesBank {
-                addr: request.mem_addr,
-                len: request.total_bytes(),
-            }))
-        );
+    fn sp_dma_wraps_inside_its_memory_bank() {
+        for (bank, other) in [
+            (RspMemoryBank::Dmem, RspMemoryBank::Imem),
+            (RspMemoryBank::Imem, RspMemoryBank::Dmem),
+        ] {
+            let mut fabric = fabric();
+            let mut rdram = Rdram::new(0x4000);
+            let sent: Vec<u8> = (1..=32).collect();
+            rdram.dma_write_bytes(0x40, &sent);
+            let start = RspMemAddr::from_parts(bank, 0xff0);
+            fabric.write_mmio(SP_MEM_ADDR_REG, start.get().into()).unwrap();
+            fabric.write_mmio(SP_DRAM_ADDR_REG, 0x40).unwrap();
+            fabric.write_mmio(SP_RD_LEN_REG, 31).unwrap();
+            fabric.advance_to(at(12), &mut rdram).unwrap();
+            let memory = fabric.rsp_memory();
+            assert_eq!(memory.bank(bank)[0xff0..], sent[..16]);
+            assert_eq!(memory.bank(bank)[..0x12], [&sent[16..], &[0, 0]].concat());
+            assert_eq!(memory.bank(other), &[0; RSP_MEMORY_BANK_SIZE]);
+
+            // Two rows of all of the bank, from its middle.
+            let start = RspMemAddr::from_parts(bank, 0xff8);
+            fabric.write_mmio(SP_MEM_ADDR_REG, start.get().into()).unwrap();
+            fabric.write_mmio(SP_DRAM_ADDR_REG, 0x1000).unwrap();
+            fabric.write_mmio(SP_WR_LEN_REG, 0x1fff).unwrap();
+            fabric.advance_to(at(2000), &mut rdram).unwrap();
+            for row in [0x1000, 0x2000] {
+                assert_eq!(rdram.dma_read_bytes_flat(row, 24), sent[8..]);
+            }
+        }
     }
 
 

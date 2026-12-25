@@ -2202,14 +2202,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub(crate) fn validate_sp_dma(request: SpDmaRequest) -> Result<(), DeviceFault> {
-        let total = request.total_bytes();
-        let remaining = RSP_MEMORY_BANK_SIZE - request.mem_addr.offset();
-        if total > remaining {
-            return Err(DeviceFault::SpDmaMemory(RspMemoryError::CrossesBank {
-                addr: request.mem_addr,
-                len: total,
-            }));
-        }
         let row_stride = request
             .line_len()
             .checked_add(request.skip())
