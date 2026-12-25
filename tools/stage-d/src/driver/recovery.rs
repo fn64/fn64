@@ -41,6 +41,7 @@ pub(super) struct Rules {
     skip_tap: Button,
     early_start_from: u64,
     early_start_until: u64,
+    early_start_cutoff: u64,
     early_start_motion: usize,
     early_start_static: usize,
     early_start_cooldown: u64,
@@ -86,6 +87,7 @@ impl Rules {
             || self.shoulder_loop_min_frames > self.shoulder_loop_window
             || self.early_start_from == 0
             || self.early_start_from > self.early_start_until
+            || self.early_start_until.saturating_add(tap) >= self.early_start_cutoff
             || self.early_start_motion == 0
             || self.early_start_static == 0
             || self.early_start_steady_si == 0
@@ -208,6 +210,20 @@ impl Recovery {
                 return;
             }
             Phase::Taps { reason, next, index } => {
+                if reason == Reason::EarlyStart && now >= r.early_start_cutoff {
+                    self.phase = Phase::Done;
+                    return;
+                }
+                if reason == Reason::AudioResume && index == 0 {
+                    if let (Some(aud), Some(ai)) = (obs.audio_nonzero_total, obs.ai_buffers_total) {
+                        if let Some((_, prev_aud, prev_ai)) = h.last_audio_sample.replace((now, aud, ai)) {
+                            if aud.saturating_sub(prev_aud) > 0 || ai.saturating_sub(prev_ai) == 0 {
+                                self.phase = Phase::Done;
+                                return;
+                            }
+                        }
+                    }
+                }
                 if index > 0 {
                     if let Some(hash) = obs.lit_hash {
                         if reason != Reason::Shoulder || !h.pre_tap.contains(&hash) {
@@ -311,15 +327,18 @@ impl Recovery {
                 } else if ai_delta > 0 {
                     h.audio_active_fields = 0;
                     if let Some(watch) = &mut h.audio_drop_watch {
+                        let post_start = now.saturating_sub(prev_now.max(watch.start_field));
                         if !watch.silence_started {
                             if prev_now <= watch.start_field.saturating_add(r.audio_drop_grace) {
-                                watch.silence_started = true;
-                                watch.silent_fields = dt;
+                                if post_start > 0 {
+                                    watch.silence_started = true;
+                                    watch.silent_fields = post_start;
+                                }
                             } else {
                                 h.audio_drop_watch = None;
                             }
                         } else {
-                            watch.silent_fields = watch.silent_fields.saturating_add(dt);
+                            watch.silent_fields = watch.silent_fields.saturating_add(post_start);
                         }
                     }
                 } else {
@@ -389,7 +408,8 @@ impl Recovery {
             return;
         };
         if reason == Reason::Shoulder {
-            h.pre_tap = h.samples.iter().filter_map(|s| s.lit).collect();
+            let start = h.samples.len().saturating_sub(r.shoulder_loop_window);
+            h.pre_tap = h.samples.range(start..).filter_map(|s| s.lit).collect();
         } else {
             h.pre_tap.clear();
         }
@@ -400,13 +420,17 @@ impl Recovery {
         };
     }
 
-    pub(super) fn action(&mut self, field: u64) -> Action {
+    pub(super) fn action(&mut self, field: u64, tap_fields: u64) -> Action {
         let (reason, next, index) = match &mut self.phase {
             Phase::Watching | Phase::Done => return Action::Explore,
             Phase::Fading { .. } | Phase::Rest { .. } => return Action::Wait,
             Phase::Taps { reason, next, index } => (reason, next, index),
         };
         let r = &self.rules;
+        if *reason == Reason::EarlyStart && field.saturating_add(tap_fields) >= r.early_start_cutoff {
+            self.phase = Phase::Done;
+            return Action::Explore;
+        }
         if field < *next {
             return Action::Wait;
         }

@@ -196,6 +196,7 @@ fn reject_unbounded_or_empty_recovery_configuration() {
         NEW.replace("shoulder_loop_window = 1200", "shoulder_loop_window = 0"),
         NEW.replace("shoulder_loop_min_period = 120", "shoulder_loop_min_period = 901"),
         NEW.replace("early_start_from = 5100", "early_start_from = 5400"),
+        NEW.replace("early_start_cutoff = 5400", "early_start_cutoff = 5340"),
         NEW.replace("audio_drop_silence = 90", "audio_drop_silence = 0"),
         NEW.replace("tap_spacing = 45", "tap_spacing = 1"),
     ] {
@@ -438,4 +439,166 @@ fn unpolled_guest_never_triggers_recovery() {
         ai_buffers_total: Some(f + 1),
     };
     assert!(holds(NEW, unpolled_static).is_empty());
+}
+
+#[test]
+fn audio_drop_excludes_pre_start_silence_and_cancels_when_pcm_returns() {
+    let start_btn = button_mask("START").unwrap();
+
+    // Production 60-field cadence: silence begins at 4680, START arrives at 4726,
+    // and PCM returns at 4800 (only 73 post-START fields elapsed < 90).
+    let pre_start_silence = |f: u64| {
+        let n = f + 1;
+        let sample = n.is_multiple_of(60);
+        let aud = 100 * (n.min(4680) + n.saturating_sub(4800));
+        FieldObservation {
+            audible: sample && aud > 0,
+            audio_nonzero_total: sample.then_some(aud),
+            ai_buffers_total: sample.then_some(n),
+            ..live(f)
+        }
+    };
+    assert_eq!(holds(OLD, pre_start_silence), holds(NEW, pre_start_silence));
+
+    // Production 60-field cadence: genuine post-START silence (>= 90 fields after 4726)
+    // still triggers a single AudioResume once silence persists through 4860.
+    let genuine_bucketed_drop = |f: u64| {
+        let n = f + 1;
+        let sample = n.is_multiple_of(60);
+        let aud = 100 * n.min(4740);
+        FieldObservation {
+            audible: sample && aud > 0,
+            audio_nonzero_total: sample.then_some(aud),
+            ai_buffers_total: sample.then_some(n),
+            ..live(f)
+        }
+    };
+    assert_eq!(
+        interventions(&holds(NEW, genuine_bucketed_drop)),
+        [(Reason::AudioResume, start_btn)]
+    );
+
+    // If AudioResume queues while a wander hold is in flight, returning PCM before
+    // dispatch must cancel the pending unpause START.
+    let wander_start = holds(OLD, live)
+        .into_iter()
+        .find(|h| h.from_field >= 4500 && h.pad.buttons == start_btn)
+        .unwrap();
+    let long_hold = holds(OLD, live)
+        .into_iter()
+        .find(|h| h.from_field >= wander_start.from_field + 90 && h.to_field - h.from_field >= 30)
+        .unwrap();
+    let silence_from = long_hold.from_field - 80;
+    let resume_at = long_hold.from_field + 20;
+    assert!(silence_from > wander_start.from_field);
+    assert!(resume_at < long_hold.to_field);
+    let recovered_before_dispatch = |f: u64| {
+        let aud = if f < silence_from {
+            (f + 1) * 100
+        } else if f < resume_at {
+            silence_from * 100
+        } else {
+            silence_from * 100 + (f - resume_at + 1) * 100
+        };
+        FieldObservation {
+            audio_nonzero_total: Some(aud),
+            ai_buffers_total: Some(f + 1),
+            ..live(f)
+        }
+    };
+    assert_eq!(
+        holds(OLD, recovered_before_dispatch),
+        holds(NEW, recovered_before_dispatch)
+    );
+}
+
+#[test]
+fn early_start_expires_instead_of_firing_past_d1_cutoff() {
+    // Suppress polling on [4420, 4599), then freeze at hash 5294 from field 5295.
+    // EarlyStart qualifies at 5340, but an in-flight wander hold + release gap
+    // defers dispatch past 5400, so it must be discarded without breaking release spacing.
+    let late_settle = |f: u64| {
+        if (4420..4599).contains(&f) {
+            FieldObservation {
+                polled: false,
+                ..live(f)
+            }
+        } else if f >= 5295 {
+            FieldObservation {
+                frame_changed: false,
+                lit_hash: Some(5294),
+                ..live(f)
+            }
+        } else {
+            live(f)
+        }
+    };
+    let new = holds(NEW, late_settle);
+    assert!(
+        new.iter().all(|h| h.reason != Reason::EarlyStart),
+        "EarlyStart must not fire past the 5400 cutoff: {:?}",
+        interventions(&new)
+    );
+    assert_eq!(holds(OLD, late_settle), new);
+}
+
+#[test]
+fn shoulder_cancels_l_on_returning_frames_outside_detection_window() {
+    let r_btn = button_mask("R").unwrap();
+    // Freeze hash 4499 from 4500 until R fires at 6064, then return to hashes
+    // 4400..4444 that appeared before the 1200-field detection window.
+    let frozen = |f: u64| {
+        if f < 4500 {
+            live(f)
+        } else {
+            FieldObservation {
+                frame_changed: false,
+                lit_hash: Some(4499),
+                ..live(f)
+            }
+        }
+    };
+    let r_at = holds(NEW, frozen)
+        .into_iter()
+        .find(|h| h.reason == Reason::Shoulder)
+        .unwrap()
+        .from_field;
+    assert_eq!(r_at, 6064);
+
+    // 12 distinct returning frames (4400..4411) after R must cancel L.
+    let returns_motion = |f: u64| {
+        if f < r_at {
+            frozen(f)
+        } else {
+            live(4400 + (f - r_at))
+        }
+    };
+    assert_eq!(
+        interventions(&holds(NEW, returns_motion)),
+        [(Reason::Shoulder, r_btn)]
+    );
+
+    // Exactly 12 distinct returning frames cancels L; 11 distinct returning frames does not.
+    let eleven_frames = |f: u64| {
+        if f < r_at || f >= r_at + 11 {
+            frozen(f)
+        } else {
+            live(4400 + (f - r_at))
+        }
+    };
+    let twelve_frames = |f: u64| {
+        if f < r_at || f >= r_at + 12 {
+            frozen(f)
+        } else {
+            live(4400 + (f - r_at))
+        }
+    };
+    assert_eq!(
+        interventions(&holds(NEW, eleven_frames)),
+        [(Reason::Shoulder, r_btn), (Reason::Shoulder, button_mask("L").unwrap())]
+    );
+    assert_eq!(
+        interventions(&holds(NEW, twelve_frames)),
+        [(Reason::Shoulder, r_btn)]
+    );
 }

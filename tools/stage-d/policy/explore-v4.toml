@@ -78,6 +78,7 @@ skip_tap = "START"
 # before field 5,400 when no START was delivered recently.
 early_start_from = 5100
 early_start_until = 5340
+early_start_cutoff = 5400
 early_start_motion = 600
 early_start_static = 45
 early_start_cooldown = 300

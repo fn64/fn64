@@ -383,7 +383,7 @@ impl Driver {
             return (PadState::NEUTRAL, None);
         }
         if let Some(recovery) = &mut self.recovery {
-            match recovery.action(field) {
+            match recovery.action(field, self.policy.tap_fields) {
                 recovery::Action::Tap(buttons, reason) => {
                     let hold = self.tap(field, buttons, reason);
                     return (hold.pad, Some(hold));
