@@ -1050,28 +1050,18 @@ fn float_to_fixed_signed_boundaries_and_half_units_cover_every_rounding_mode() {
         }
     }
 
-    let below_positive_l_limit = f64::from_bits((2f64.powi(63)).to_bits() - 1);
-    let above_negative_l_limit = f64::from_bits((-2f64.powi(63)).to_bits() - 1);
-    let below_negative_l_limit = f64::from_bits((-2f64.powi(63)).to_bits() + 1);
-    assert_eq!(below_positive_l_limit, 2f64.powi(63) - 1024.0);
-    assert_eq!(above_negative_l_limit, -2f64.powi(63) + 1024.0);
-    assert_eq!(below_negative_l_limit, -2f64.powi(63) - 2048.0);
-
+    let l_limit = 2f64.powi(53);
     for mode in 0..4 {
-        for (value, expected) in [
-            (-2f64.powi(63), i64::MIN),
-            (above_negative_l_limit, i64::MIN + 1024),
-            (below_positive_l_limit, i64::MAX - 1023),
-        ] {
+        for value in [l_limit - 1.0, 1.0 - l_limit] {
             ctx.set_f_d(0, value);
             ctx.write_fcr(31, 0);
             assert_eq!(
                 ctx.try_fpu_to_i64_d(0, Some(mode)).unwrap(),
-                expected,
+                value as i64,
                 "D/L value={value} mode={mode}"
             );
         }
-        for value in [below_negative_l_limit, 2f64.powi(63)] {
+        for value in [l_limit, -l_limit, l_limit + 2.0, 2f64.powi(63)] {
             ctx.set_f_d(0, value);
             ctx.write_fcr(31, 0);
             assert!(

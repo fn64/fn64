@@ -809,6 +809,41 @@ fn cop1_nan_to_fixed_cases() -> Vec<Case> {
     cases
 }
 
+/// An L result ends below 2^53 (nemu64-test `cop1`).
+fn cop1_long_range_cases() -> Vec<Case> {
+    const LIMIT: u64 = 1 << 53;
+    let mut cases = Vec::new();
+    for double in [false, true] {
+        let (limit, sign, below) = if double {
+            ((LIMIT as f64).to_bits(), 1 << 63, LIMIT - 1)
+        } else {
+            ((LIMIT as f32).to_bits().into(), 1 << 31, LIMIT - (1 << 29))
+        };
+        for function in [8, 9, 10, 11, 37] {
+            let op = cop1_op(double, function) & !(0x1f << 16);
+            let named = |operand| format!("to long {function} double {double} of {operand:#x}");
+            for operand in [limit, limit | sign, limit + 1, limit + 1 | sign] {
+                cases.push(cop1_raises(
+                    named(operand),
+                    op,
+                    [operand, 0, COP1_FCSR],
+                    COP1_FCSR | CAUSE_E,
+                ));
+            }
+            for (operand, result) in [(limit - 1, below), (limit - 1 | sign, below.wrapping_neg())]
+            {
+                cases.push(cop1_result(
+                    named(operand),
+                    op,
+                    [operand, 0, COP1_FCSR],
+                    returns(result, COP1_FCSR),
+                ));
+            }
+        }
+    }
+    cases
+}
+
 /// COP1 loads and stores check their alignment, once COP1 is usable.
 fn cop1_alignment_cases() -> Vec<Case> {
     const LOAD: Raised = ("AddressErrorLoad None", 4, 0);
@@ -1493,6 +1528,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(reserved_cop1_cases());
     cases.extend(cop1_operand_cases());
     cases.extend(cop1_nan_to_fixed_cases());
+    cases.extend(cop1_long_range_cases());
     cases
 }
 

@@ -280,7 +280,8 @@ entry 43); FCR31 preserves FS, condition, Cause, Enable, Flag, and RM fields. CV
 obey RM/fixed direction, set Inexact's Cause and sticky Flag bits, and trap
 loudly when it is enabled. A NaN of either kind, an infinity, a denormal or a
 result out of range raises Unimplemented Operation, never Invalid (VR4300 User's
-Manual 8.2.7, nemu64-test `cop1`).
+Manual 8.2.7, nemu64-test `cop1`). The range of an L result ends below a magnitude
+of 2^53.
 
 The FGR file is 32 physical 64-bit registers. FR=1 exposes all of them as
 independent FPRs, including odd doubleword operands. FR=0 moves, loads and

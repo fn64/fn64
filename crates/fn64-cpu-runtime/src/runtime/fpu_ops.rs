@@ -330,7 +330,10 @@ impl RecompContext {
         Ok(rounded as i32)
     }
 
-    /// Conversion to L; see [`Self::try_fpu_to_i32_raw`].
+    /// Conversion to L; see [`Self::try_fpu_to_i32_raw`]. A magnitude of 2^53 or
+    /// more is out of range: hardware raises Unimplemented Operation when any of
+    /// bits 53 to 62 of the result is set (VR4300 User's Manual, CVT.L.fmt;
+    /// nemu64-test has both signs).
     fn try_fpu_to_i64_raw(
         &mut self,
         value: f64,
@@ -343,7 +346,7 @@ impl RecompContext {
             return Err(FpuException);
         }
         let rounded = self.rounded_for_mode(value, fixed_mode);
-        if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+        if rounded.abs() >= (1u64 << 53) as f64 {
             self.fcsr |= 1 << 17;
             return Err(FpuException);
         }
