@@ -107,9 +107,10 @@ link and a later boot observation can count toward boot passes, but never
 toward `passed_through` at boot. Only publish `counts.json` after a successful
 command. The private result includes source hashes for replay.
 
-## Experimental fixed turns
+## Experimental C turns
 
-The opt-in C shard check compares generated fixed turns with dynamic blocks
-on synthetic inputs, including faulting slots and live code changes. See
+The opt-in C shard check compares resident and fixed turns with the Rust
+emitters and checks synthetic programs against dynamic blocks. It includes
+local jump loops, faulting slots, live code changes and budget limits. See
 [the fast loop](../../docs/FAST-LOOP.md#experimental-c-fixed-turns).
 This is a compiler experiment and grants no compatibility stage.

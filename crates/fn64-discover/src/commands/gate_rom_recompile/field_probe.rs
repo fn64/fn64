@@ -435,7 +435,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             rlibs,
         }
     } else {
-        compile_shards(&units, &shards, &flags, &link.runtime, &temp)?
+        compile_shards(&units, &shards, &flags, &link.runtime)?
     };
     let shard_secs = compile_start.elapsed().as_secs_f64();
     let mut archive_bytes = 0;
@@ -580,7 +580,8 @@ impl Built<'_> {
         });
         if args.shard_backend == ShardBackend::C {
             record["shard_backend"] = json!("c");
-            record["fixed_turn_flags"] = json!(fn64_cpu_runtime_codegen::turns::c::C_FLAGS);
+            record["shard_flags"] = json!(fn64_cpu_runtime_codegen::turns::c::C_FLAGS);
+            record["fixed_turn_flags"] = record["shard_flags"].clone();
         }
         if let Some(receipt) = self.capture_receipt {
             let cap_words = self

@@ -36,6 +36,7 @@ enum Form {
     FixedC,
     /// Proven resident code: a turn runs on to the next transfer.
     Resident,
+    ResidentC,
 }
 
 const LW_T0: u32 = 0x8FA8_0000; // lw t0, 0(sp)
@@ -132,7 +133,11 @@ impl Program {
     }
 
     /// Cut as `gate_rom_recompile` cuts a proven block.
-    fn resident_shards(&self, target_words: usize) -> Vec<(std::ops::Range<usize>, String)> {
+    fn resident_shards(
+        &self,
+        target_words: usize,
+        mut c: Option<&mut String>,
+    ) -> Vec<(std::ops::Range<usize>, String)> {
         let words = &self.code[self.compiled.clone()];
         let start = self.va(self.compiled.start);
         let end = self.va(self.compiled.end);
@@ -155,6 +160,16 @@ impl Program {
                 };
                 let after_transfer =
                     first > 0 && fn64_cpu_runtime::decode(words[first - 1]).has_delay_slot();
+                if let Some(c) = c.as_mut() {
+                    let generated = fn64_cpu_runtime_codegen::turns::c::resident(
+                        &shard,
+                        after_transfer,
+                        LinkCallLowering::RuntimeResolved,
+                    )
+                    .unwrap();
+                    c.push_str(&generated.source);
+                    return (first..last, generated.wrapper);
+                }
                 let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
                     &shard,
                     after_transfer,
@@ -177,7 +192,8 @@ impl Program {
         let shards = match form {
             Form::Fixed => self.fixed_shards(target_words, None),
             Form::FixedC => self.fixed_shards(target_words, Some(c)),
-            Form::Resident => self.resident_shards(target_words),
+            Form::Resident => self.resident_shards(target_words, None),
+            Form::ResidentC => self.resident_shards(target_words, Some(c)),
         };
         let proven = self.code_follows.then(|| self.va(self.compiled.end));
         write!(
@@ -260,6 +276,16 @@ fn harness(
         "native turns differ from dynamic blocks:\n{stdout}\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    if form == Form::Resident {
+        let c = harness(
+            &format!("{name}_c"),
+            Form::ResidentC,
+            programs,
+            target_words,
+            main,
+        );
+        assert_eq!(stdout, c, "C and Rust classified different resident turns");
+    }
     stdout
 }
 
@@ -1978,6 +2004,11 @@ fn c_turn_benchmark() {
 
 #[test]
 fn c_turn_raw_exits_match_rust_shards() {
+    raw_exits(false);
+    raw_exits(true);
+}
+
+fn raw_exits(resident: bool) {
     let words = [
         0x4008_0800, // mfc0 t0, Random
         ADDIU_T1,
@@ -1999,14 +2030,22 @@ fn c_turn_raw_exits_match_rust_shards() {
         NOP,
     ];
     let mut program = Program::new("raw_rust", 0x8000_1000, &words, 0..words.len());
-    let mut main = program.fixed_shards(128, None).pop().unwrap().1;
+    let mut main = if resident {
+        program.resident_shards(128, None)
+    } else {
+        program.fixed_shards(128, None)
+    }
+    .pop()
+    .unwrap()
+    .1;
     program.name = "raw_c".to_owned();
     main.push_str(r#"
     let p = &PROGRAMS[0];
-    for index in [5, 7, 13] {
+    if !RESIDENT { for index in [5, 7, 13] {
         let script = form_script(p, 0, index, 0);
         let (outcome, native) = compare(p, &mut Lanes::cold(), &script, "fault", None).unwrap();
         assert!(native > 0 && outcome.turns[0].exit.starts_with("fault "), "index {index}");
+    }
     }
     for offset in (0..p.code.len() as u32 * 4).step_by(4).chain([1, 128]) {
         for budget in [1, 2, 3, 64] {
@@ -2043,5 +2082,65 @@ fn c_turn_raw_exits_match_rust_shards() {
         }
     }
     "#);
-    harness("fn64_c_raw", Form::FixedC, &[program], 128, &main);
+    writeln!(main, "const RESIDENT: bool = {resident};").unwrap();
+    harness(
+        "fn64_c_raw",
+        if resident {
+            Form::ResidentC
+        } else {
+            Form::FixedC
+        },
+        &[program],
+        128,
+        &main,
+    );
+}
+
+#[test]
+fn c_turn_local_jumps_match_rust_dispatch() {
+    let mut programs: Vec<_> = [
+        vec![ADDIU_T1, ADDIU_T1, 0x1000_fffd, 0x4008_0800],
+        vec![ADDIU_T1, 0x1000_0002, NOP, NOP, 0x8fa8_0001, JR_RA, NOP],
+        vec![ADDIU_T1, 0x1000_fffe, 0xae12_0000],
+        vec![0x1000_0002, NOP, NOP, ADDIU_T1, 0x1000_fffb, NOP],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, words)| {
+        Program::new(
+            &format!("reference_{i}"),
+            0x8000_1000,
+            &words,
+            0..words.len(),
+        )
+    })
+    .collect();
+    for (name, rust, c) in [
+        ("fixed", Form::Fixed, Form::FixedC),
+        ("resident", Form::Resident, Form::ResidentC),
+    ] {
+        let (mut main, mut table) = (String::new(), String::new());
+        for (i, p) in programs.iter_mut().enumerate() {
+            p.name = format!("reference_{i}");
+            p.emit(rust, 128, &mut main, &mut table, &mut String::new());
+            p.name = format!("candidate_{i}");
+        }
+        writeln!(main, "static REFERENCE:&[Program]=&[{table}];").unwrap();
+        main.push_str(r#"
+        for (index,(reference,candidate)) in REFERENCE.iter().zip(PROGRAMS).enumerate(){
+            for budget in [1,2,3,4,5,7,8,15,16,31,64,257] {
+                let mut script=form_script(candidate,index,0,0);
+                script.instructions=budget;
+                for dispatcher in [Dispatcher::Plain,Dispatcher::NativeImages,Dispatcher::NativeImagesAfterRequest] {
+                    let run=|p:&'static Program|Chained::new(p).run(p,&script,dispatcher);
+                    let a=run(reference);
+                    let b=run(candidate);
+                    assert!(a==b,"case {index}, budget {budget}, {dispatcher:?}");
+                    if index==3 && budget==257 {assert!(b.1>50);}
+                }
+            }
+        }
+        "#);
+        harness(&format!("fn64_c_local_{name}"), c, &programs, 128, &main);
+    }
 }

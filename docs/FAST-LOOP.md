@@ -315,41 +315,51 @@ program replaces the one `--sample-wait-pc` configured.
 
 ### Experimental C fixed turns
 
-Pass `--overlays native --shard-backend c` to `build-aot-probe` to try this
-on a Block-clock host. Omitting the flag selects `rust`. The option changes
-fixed turns in gaps, overlay images and boot captures. Proven resident code
-has different turn boundaries and keeps its Rust emitter. Use the existing
-K10 build instructions above and a fresh private output path for each build.
-The C pilot requires Clang on PATH and rejects `--driver-cache`.
+Pass `--overlays native --shard-backend c` to `build-aot-probe` on a Block-clock
+host to compile both proven resident shards and fixed turns in gaps, overlay
+images and boot captures. Rust remains the default. Use the K10 instructions
+above and a fresh private output path for each build. This experiment requires
+Clang on PATH and rejects `--driver-cache`.
 
-The implementation follows this repository's `TurnBlock`, `emit/mod.rs`
-and `semantic/mod.rs`. Both emitters use the same admission, shard cuts,
-lookahead and COP1 rules. Each C99 unit owns its immutable word and turn
-tables. Clang compiles a switch on the word index to compute integer results,
-branch decisions, link destinations and indirect targets from scalar operands.
-The driver links the resulting objects directly and exports the usual Rust
-runner signature. Only integer inputs and a `repr(C)` result cross the call.
-The driver borrows the two immutable C arrays at their generated lengths.
-It never passes a Rust context, memory view or exit enum to C.
+The C99 emitter follows this repository's `TurnBlock`, dense `emit/mod.rs`,
+`ops.rs` and `semantic/mod.rs`. It uses the same shard cuts, architectural
+lookahead and live image rules. Each unit owns immutable words, cumulative
+stall costs and, for fixed turns, entry flags. C computes integer results,
+branch decisions, links and indirect targets. It borrows GPRs 1 through 31
+and returns a `repr(C)` effect. A pure integer sequence can run together
+within the verified prefix and remaining budget when no per-instruction
+boundary is pending. A stale resident prefix falls back to checking each
+word so the first changed PC and preceding effects stay precise.
 
-`fn64_cpu_runtime::c_turn` owns the Block clock, preflight verification,
-post-access checks, budget, delay slot, Random advances and typed exits.
-Checked operations (including memory, CACHE, COP0, COP1 and trapping math)
-share the runtime's single-word semantic kernel. CACHE receives the generated
-fetch prefix. No dynamic block is invoked by the C adapter. This design still
-pays for one indirect operation call per word and runtime decoding on checked
-arms. C objects live only in the private build directory. The normal Rust
-rlib cache remains in use for proven resident units.
+`fn64_cpu_runtime::c_turn` owns preflight, post-access checks, delay slots,
+Random advances, clock accounting and typed exits. It uses the same translated
+memory accessors and single-word semantic kernel as the Rust runtime, including
+the generated fetch prefix for CACHE. A local direct branch or fallthrough can
+enter a generated C loop. Its synchronous callback runs one iteration of
+`execution/program.rs` with the usual admission, interrupt, budget, fault and
+executable-write checks. The C bank runner remembers the last immutable shard
+range per thread to avoid searching it again. Calls, indirect jumps and exits
+leave the loop. The callback state is opaque to C. No dynamic block runs in
+this adapter.
+
+The private shard cache holds C objects beside the Rust archives. The key
+covers the generated source, exact C flags, compiler path and binary digest,
+host architecture, OS and selected toolchain environment variables. A key
+and object digest sidecar must validate before reuse. A hit skips Clang,
+while discovery, source generation and driver linking still run. A miss
+compiles in a private staging directory on the cache filesystem.
 
 Run the synthetic differential and the separate benchmark with a linkable
 release runtime. The harness locates the dev-interpreter rlib by its symbols.
 
 ```sh
 CARGO_PROFILE_RELEASE_LTO=off scripts/cargo-slot.sh test --locked --release \
-  -p fn64-cpu-runtime --test native_turns c_turn -- --nocapture
+  -p fn64-cpu-runtime --test native_turns -- --nocapture
 CARGO_PROFILE_RELEASE_LTO=off scripts/cargo-slot.sh test --locked --release \
   -p fn64-cpu-runtime --test native_turns c_turn_benchmark -- --ignored --nocapture
 ```
+
+#### Original fixed-turn pilot
 
 On an Apple M5 Pro with Apple Clang 21 and rustc 1.100.0, one cold 4,096-word
 unit (32 shards, 256 sixteen-word turns with integer dependencies, loads,
@@ -378,6 +388,51 @@ dynamic-block comparison normalizes equivalent transfer exits, so a separate
 test compares raw Rust and C `BlockRun` results, including faults and refusals.
 These samples do not establish a corpus-wide time bound, complete game
 parity or a runtime-speed improvement.
+
+#### Resident and fixed C pilot
+
+On the same machine and compiler versions, the 4,096-word benchmark above
+took 0.382 s to compile with C v2 and 9.034 s with Rust O2. Execution medians
+were 6.488 and 6.331 ns per guest instruction over seven alternating samples.
+The larger C unit now includes cost metadata, integer runs and local loops.
+
+For the two probes, Rust O2 and C v1 used the original pilot tools. C v1
+still compiled proven residents with Rust. C v2 used rebuilt gate and K10
+libraries. Each lane used `play-o2`, native overlays and 12 jobs. Times cover
+one build from an empty private shard cache and one with that same cache
+and a new output path, including discovery and linking. All cold builds
+reported zero hits. Throughput is the median of six untraced, unpaced
+120-field runs per lane in rotating order with audio output disabled.
+
+| Key | Lane | Cold (s) | Warm (s) | Warm hits / units | Fields/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `c2e8d6f62dc7` | Rust O2 | 34.20 | 2.91 | 17 / 17 | 84.94 |
+| `c2e8d6f62dc7` | C v1 | 14.26 | 3.29 | 2 / 18 | 67.99 |
+| `c2e8d6f62dc7` | C v2 | 4.59 | 3.84 | 17 / 17 | 47.56 |
+| `49acd3885f13` | Rust O2 | 16.11 | 4.56 | 2 / 2 | 170.02 |
+| `49acd3885f13` | C v1 | 16.05 | 4.66 | 2 / 3 | 168.70 |
+| `49acd3885f13` | C v2 | 5.86 | 5.43 | 2 / 2 | 149.39 |
+
+The C v2 shard phase fell from 0.685 to 0.055 s and 0.482 to 0.054 s
+respectively. Warm builds still paid for driver compilation and linking.
+Separate `--field-trace` runs with `--cpu-trace` matched all 120 data rows
+byte for byte between each C lane and Rust on each key. Headers agreed
+after removing only the artifact policy digest. The origin counts matched,
+including 108,319,283 and 15,998,075 proven resident instructions plus
+39,740,851 and 421,760 gap instructions respectively. Neither probe ran
+a proven overlay image.
+
+The synthetic tests compare 960 raw Rust/C exits and 288 local dispatch
+cases across fixed and resident code. Separate instrumentation of the
+synthetic loop observed up to 83 callbacks in a single C invocation for
+each form. The resident comparisons against dynamic blocks retain the
+known Count-in-delay-slot difference tracked in #1122.
+
+C v2 improved cold builds and missed the Rust throughput target on both
+keys. Sampling `c2e8d6f62dc7` showed active C chain frames, with the largest
+non-wait leaf count in `c_turn::Shard::run`. The loop still crosses into
+the Rust dispatcher on every linked turn. Moving more work into generated
+code while preserving those boundaries remains open.
 
 ### Reuse an exact field link
 

@@ -126,6 +126,7 @@ pub(crate) fn rejected(ctx: &mut RecompContext, run: BlockRun) -> BlockRun {
 
 #[derive(Default, Debug)]
 pub(crate) struct Provenance {
+    pub local_chain: Option<crate::c_turn::Chain>,
     pub indirect: Option<PendingTransfer>,
     interrupted: Option<PendingTransfer>,
     failed_fetch: Option<FailedFetch>,

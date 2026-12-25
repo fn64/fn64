@@ -1599,7 +1599,9 @@ impl BlockProgram {
         let mut blocks = 0u32;
         let stall_at_entry = crate::mmio_stall_cycles();
 
-        loop {
+        use std::ops::ControlFlow;
+        let done = |run| Ok(ControlFlow::Break(run));
+        crate::c_turn::dispatch(|chained| loop {
             // Device-access stalls this dispatch incurs spend its budget like
             // retired instructions; a caller has already counted earlier ones.
             let stalled = crate::mmio_stall_cycles().saturating_sub(stall_at_entry);
@@ -1612,7 +1614,7 @@ impl BlockProgram {
                 || (instructions > 0 && crate::runtime::take_interrupt_window_boundary())
             {
                 ctx.provenance.resolved(entry);
-                return Ok(DispatchRun {
+                return done(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
                     instructions,
                     blocks,
@@ -1620,6 +1622,7 @@ impl BlockProgram {
             }
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
+            ctx.provenance.local_chain = None;
             let mut run = crate::with_mmio_turn(instructions, || {
                 if let Some(binding) = self.links.lookup(entry) {
                     return self.run_generated(entry, turn_budget, ctx, mem, binding);
@@ -1630,6 +1633,7 @@ impl BlockProgram {
                 }
                 self.run(entry, turn_budget, ctx, mem)
             });
+            let local_chain = ctx.provenance.local_chain.take();
             finalize_executable_write_run(entry.bank, &mut run);
             match run.exit {
                 BlockExit::ExecutableWrite { .. }
@@ -1664,7 +1668,7 @@ impl BlockProgram {
                 //
                 // Only safe because `instructions == 0` -- the unit has not
                 // partially executed, so nothing is torn.
-                return Ok(DispatchRun {
+                return done(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
                     instructions,
                     blocks,
@@ -1711,7 +1715,7 @@ impl BlockProgram {
                     _ => false,
                 };
                 if to_caller {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: run.exit,
                         instructions,
                         blocks,
@@ -1724,7 +1728,7 @@ impl BlockProgram {
                     source_bank,
                     resume,
                 } => {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: BlockExit::ExecutableWrite {
                             source_bank,
                             resume,
@@ -1738,7 +1742,7 @@ impl BlockProgram {
                     target_pc,
                     resume,
                 } => {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: BlockExit::ExecutableWriteResolveCall {
                             source_bank,
                             target_pc,
@@ -1749,14 +1753,14 @@ impl BlockProgram {
                     });
                 }
                 BlockExit::ExecutableWriteFault(fault) => {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: BlockExit::ExecutableWriteFault(fault),
                         instructions,
                         blocks,
                     });
                 }
                 BlockExit::ImageChanged { at, miss } => {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: BlockExit::ImageChanged { at, miss },
                         instructions,
                         blocks,
@@ -1764,6 +1768,11 @@ impl BlockProgram {
                 }
                 BlockExit::Transfer(next) => {
                     entry = next;
+                    if chained || local_chain.is_some() {
+                        return Ok(ControlFlow::Continue(
+                            local_chain.map(|drive| (drive, next.pc.get())),
+                        ));
+                    }
                     continue;
                 }
                 BlockExit::ResolveTransfer {
@@ -1777,11 +1786,14 @@ impl BlockProgram {
                 } => match resolver.resolve_call_in(source_bank, target_pc, resume, ctx, mem) {
                     Ok(CallResolution::Guest(next)) => {
                         entry = next;
+                        if chained {
+                            return Ok(ControlFlow::Continue(None));
+                        }
                         continue;
                     }
                     Ok(CallResolution::Host) => {
                         ctx.provenance = Default::default();
-                        return Ok(DispatchRun {
+                        return done(DispatchRun {
                             exit: BlockExit::HostCall {
                                 vram: target_pc,
                                 resume,
@@ -1791,7 +1803,7 @@ impl BlockProgram {
                         });
                     }
                     Ok(CallResolution::Revalidate) => {
-                        return Ok(DispatchRun {
+                        return done(DispatchRun {
                             exit: BlockExit::ResolveCall {
                                 source_bank,
                                 target_pc,
@@ -1805,14 +1817,14 @@ impl BlockProgram {
                 },
                 BlockExit::Fault(fault) => {
                     if !vector_exceptions && matches!(fault.kind, CpuFaultKind::Exception { .. }) {
-                        return Ok(DispatchRun {
+                        return done(DispatchRun {
                             exit: BlockExit::Fault(fault),
                             instructions,
                             blocks,
                         });
                     }
                     let Some(vector) = fault.enter_exception(ctx) else {
-                        return Ok(DispatchRun {
+                        return done(DispatchRun {
                             exit: run.exit,
                             instructions,
                             blocks,
@@ -1821,7 +1833,7 @@ impl BlockProgram {
                     resolver.resolve(fault.at.bank, vector)
                 }
                 exit => {
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit,
                         instructions,
                         blocks,
@@ -1830,19 +1842,24 @@ impl BlockProgram {
             };
 
             match resolution {
-                Ok(next) => entry = next,
+                Ok(next) => {
+                    entry = next;
+                    if chained {
+                        return Ok(ControlFlow::Continue(None));
+                    }
+                }
                 Err(fault) => {
                     if fault.kind != CpuFaultKind::NoActiveGeneration {
                         crate::run_evidence::unsupported(ctx, fault);
                     }
-                    return Ok(DispatchRun {
+                    return done(DispatchRun {
                         exit: BlockExit::Fault(fault),
                         instructions,
                         blocks,
                     });
                 }
             }
-        }
+        })
     }
 }
 

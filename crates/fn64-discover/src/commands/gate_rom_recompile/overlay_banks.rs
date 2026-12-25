@@ -144,8 +144,13 @@ impl OverlayPlan {
         &self,
         backend: ShardBackend,
     ) -> Result<Vec<BankShard>, String> {
-        let mut shards =
-            super::emit_bank_shards(&self.resident, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
+        let mut shards = super::emit_bank_shards_with_backend(
+            &self.resident,
+            0,
+            MAX_SHARD_WORDS,
+            ExecutionImage::Live,
+            backend,
+        )?;
         let proven = extent(&self.resident);
         for gap in &self.gaps {
             let own = block_extent(&gap.block);
@@ -931,15 +936,10 @@ pub(super) mod tests {
         for (a, b) in rust.iter().zip(&mixed) {
             assert_eq!(range(a), range(b));
             assert!(a.c_wrapper.is_none());
-            if b.bank_index == 0 {
-                assert_eq!(a.source, b.source);
-                assert!(b.c_wrapper.is_none());
-            } else {
-                assert!(b.c_wrapper.as_ref().unwrap().contains(&b.fn_name()));
-            }
+            assert!(b.c_wrapper.as_ref().unwrap().contains(&b.fn_name()));
         }
         let units = super::super::plan_compile_units(&mixed);
-        assert_eq!(units.len(), 2);
+        assert_eq!(units.len(), 1);
         for unit in units {
             let is_c = mixed[unit.shard_indices[0]].c_wrapper.is_some();
             assert!(unit

@@ -1,9 +1,9 @@
-//! Opt-in C99 operations for live fixed turns on the Block clock.
+//! Opt-in C99 operations for live resident and fixed turns on the Block clock.
 use super::{TurnBank, TurnBlock};
-use crate::{branch_target, LinkCallLowering};
+use crate::{branch_target, DenseBankShardInput, LinkCallLowering};
 use fn64_cpu_runtime::{
     c_turn::{Kind, CHECK_NEXT, NEEDS_COP1},
-    decode, Instruction,
+    cpi, decode, Instruction,
 };
 use std::{fmt::Write, ops::Range};
 
@@ -13,13 +13,19 @@ pub struct CShard {
     pub wrapper: String,
 }
 
-pub const C_FLAGS: &[&str] = &["-std=c99", "-O2", "-c"];
+pub const C_FLAGS: &[&str] = &[
+    "-std=c99",
+    "-O2",
+    "-ffreestanding",
+    "--no-default-config",
+    "-c",
+];
 
 const HEADER: &str = r#"
 #ifndef C_FIXED_TURN_INCLUDED
 #define C_FIXED_TURN_INCLUDED
 #include <stdint.h>
-#include <stdlib.h>
+typedef struct { uint32_t through; uint8_t own, writes, prohibited, checked; } fn64_cost;
 typedef struct { uint64_t value; uint32_t dest, kind; } fn64_effect;
 static inline uint64_t sx(uint32_t x) {
     return (uint64_t)(x ^ 0x80000000u) - UINT64_C(0x80000000);
@@ -70,56 +76,232 @@ impl TurnBlock<'_> {
             if words.end == self.words.len() {
                 code.extend(self.next_word);
             }
-            let mut source = HEADER.to_owned();
-            writeln!(
-                source,
-                "const uint16_t c_{name}_turns[] = {{ {} }};",
-                numbers(&table)
-            )
-            .unwrap();
-            writeln!(
-                source,
-                "const uint32_t c_{name}_words[] = {{ {} }};",
-                numbers(&code)
-            )
-            .unwrap();
-            writeln!(source, "fn64_effect c_{name}(uint32_t i, uint64_t s, uint64_t t, uint32_t fp) {{ switch(i) {{").unwrap();
-            for (index, &word) in code.iter().enumerate() {
-                let op = operation(decode(word), base + 4 * index as u32);
-                writeln!(source, "case {index}: return {op};").unwrap();
+            output.push(emit(&name, bank, base, words, &code, Some(&table)));
+        }
+        Ok(output)
+    }
+}
+
+/// Live dense code reaches every word and checks it at execution time.
+pub fn resident(
+    input: &DenseBankShardInput<'_>,
+    after_transfer: bool,
+    calls: LinkCallLowering<'_>,
+) -> Result<CShard, String> {
+    if !input.verify_live_words
+        || calls != LinkCallLowering::RuntimeResolved
+        || fn64_runtime::TimingRevision::PLAY != fn64_runtime::TimingRevision::Block
+    {
+        return Err("C residents require live Block-clock code and runtime-resolved calls".into());
+    }
+    let base = input.shard_vram_start;
+    let words = input.words;
+    let extent = input.artifact_vram_start..input.artifact_vram_end;
+    if words.is_empty()
+        || [
+            input.image_vram_start,
+            input.image_vram_end,
+            extent.start,
+            extent.end,
+            base,
+        ]
+        .iter()
+        .any(|x| x % 4 != 0)
+        || extent.start < input.image_vram_start
+        || extent.end > input.image_vram_end
+        || base < extent.start
+        || words.len() > extent.end.saturating_sub(base) as usize / 4
+    {
+        return Err("invalid resident C shard geometry".into());
+    }
+    let last = words.len() - 1;
+    if decode(words[last]).has_delay_slot()
+        && input.delay_lookahead.is_none()
+        && !(if last == 0 {
+            after_transfer
+        } else {
+            decode(words[last - 1]).has_delay_slot()
+        })
+    {
+        return Err(format!(
+            "missing architectural delay word at {:#010X}",
+            base + last as u32 * 4
+        ));
+    }
+    let bank = TurnBank {
+        bank: input.bank,
+        extent,
+        calls,
+    };
+    let mut code = words.to_vec();
+    code.extend(input.delay_lookahead);
+    Ok(emit(input.name, &bank, base, 0..words.len(), &code, None))
+}
+
+fn emit(
+    name: &str,
+    bank: &TurnBank<'_>,
+    base: u32,
+    words: Range<usize>,
+    code: &[u32],
+    table: Option<&[u16]>,
+) -> CShard {
+    let mut source = HEADER.to_owned();
+    let (decl, entries) = if let Some(table) = table {
+        writeln!(
+            source,
+            "const uint16_t c_{name}_turns[] = {{ {} }};",
+            numbers(table)
+        )
+        .unwrap();
+        (
+            format!("static c_{name}_turns: [u16; {}];", table.len()),
+            format!("Entries::Fixed(&c_{name}_turns)"),
+        )
+    } else {
+        (String::new(), format!("Entries::Resident({})", words.len()))
+    };
+    let stalls = cpi::cumulative_static_stalls(code.iter().copied());
+
+    writeln!(
+        source,
+        "const uint32_t c_{name}_words[] = {{ {} }};",
+        numbers(code)
+    )
+    .unwrap();
+
+    let ops: Vec<_> = code
+        .iter()
+        .enumerate()
+        .map(|(i, &word)| operation(decode(word), base + 4 * i as u32))
+        .collect();
+    writeln!(source, "const fn64_cost c_{name}_costs[] = {{").unwrap();
+    let mut runs = vec![0u8; ops.len()];
+    for i in (0..words.len()).rev() {
+        if matches!(ops[i], Operation::Write(..)) {
+            runs[i] = runs.get(i + 1).copied().unwrap_or(0).saturating_add(1);
+        }
+    }
+    for (i, &word) in code.iter().enumerate() {
+        let own = u8::try_from(cpi::own_stall(word)).unwrap();
+        let prohibited = u8::from(decode(word).is_prohibited_in_delay_slot());
+        let checked = u8::from(matches!(ops[i], Operation::Checked));
+        writeln!(
+            source,
+            "{{{},{own},{},{prohibited},{checked}}},",
+            stalls[i], runs[i]
+        )
+        .unwrap();
+    }
+    source.push_str("};\n");
+    writeln!(source, "fn64_effect c_{name}(uint32_t i, uint64_t *regs, uint32_t cond, uint32_t limit) {{ switch(i) {{").unwrap();
+    let reg = |r: u32| {
+        if r == 0 {
+            "UINT64_C(0)".to_owned()
+        } else {
+            format!("regs[{}]", r - 1)
+        }
+    };
+    for (index, op) in ops.iter().enumerate() {
+        let word = code[index];
+        let s = reg(word >> 21 & 31);
+        let t = reg(word >> 16 & 31);
+        writeln!(source, "case {index}: {{ uint64_t s={s}, t={t};").unwrap();
+        match op {
+            Operation::Checked => source.push_str("__builtin_trap();\n"),
+            Operation::Stop(effect) => writeln!(source, "return {effect};").unwrap(),
+            Operation::Write(rd, value) => {
+                if table.is_none() && decode(word).is_64_bit_operation() {
+                    writeln!(
+                        source,
+                        "if (!limit) return {};",
+                        effect("0", 0, Kind::Checked)
+                    )
+                    .unwrap();
+                }
+                if *rd != 0 {
+                    writeln!(source, "regs[{}]={value};", rd - 1).unwrap();
+                }
+                let count = format!("{}u-i", index + 1);
+                let result = effect(&count, 0, Kind::Write);
+                if matches!(ops.get(index + 1), Some(Operation::Write(..))) {
+                    writeln!(source, "if ({count} >= limit) return {result};").unwrap();
+                } else {
+                    writeln!(source, "return {result};").unwrap();
+                }
             }
-            source.push_str("default: abort(); } }\n");
-            let wrapper = format!(
+        }
+        source.push_str("}\n");
+    }
+    source.push_str("default: __builtin_trap(); } }\n");
+    let end = base + words.len() as u32 * 4;
+    let local = code[..words.len()].iter().enumerate().any(|(i, &word)| {
+        let pc = base + i as u32 * 4;
+        branch_target(&decode(word), pc)
+            .is_some_and(|target| (base..end).contains(&target) || pc.wrapping_add(8) < end)
+    });
+    let (bridge, chain) = if local {
+        writeln!(
+            source,
+            r#"void c_{name}_chain(void *state, uint32_t (*step)(void *)) {{
+    uint32_t next;
+    do {{ next = step(state); }} while (next - {base}u < {bytes}u);
+}}"#,
+            bytes = end - base
+        )
+        .unwrap();
+        (
+            format!(
                 r#"
+    fn drive(mut step: &mut dyn FnMut() -> u32) {{
+        use std::ffi::c_void;
+        unsafe extern "C-unwind" {{
+            fn c_{name}_chain(state: *mut c_void, step: unsafe extern "C-unwind" fn(*mut c_void) -> u32);
+        }}
+        unsafe extern "C-unwind" fn call(state: *mut c_void) -> u32 {{
+            // SAFETY: the paired loop passes this stack slot back synchronously
+            // and never accesses or retains the pointer itself.
+            unsafe {{ (*state.cast::<&mut dyn FnMut() -> u32>())() }}
+        }}
+        unsafe {{ c_{name}_chain(std::ptr::from_mut(&mut step).cast(), call) }}
+    }}
+"#
+            ),
+            "Some(drive)",
+        )
+    } else {
+        (String::new(), "None")
+    };
+    let wrapper = format!(
+        r#"
 pub fn {name}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
-    use fn64_cpu_runtime::c_turn::{{Effect, Shard}};
+    use fn64_cpu_runtime::c_turn::{{Cost, Effect, Entries, Shard}};
+    {bridge}
     unsafe extern "C" {{
         static c_{name}_words: [u32; {n}];
-        static c_{name}_turns: [u16; {m}];
-        fn c_{name}(i: u32, s: u64, t: u64, fp: u32) -> Effect;
+        static c_{name}_costs: [Cost; {n}];
+        {decl}
+        fn c_{name}(i: u32, regs: *mut u64, cond: u32, limit:u32) -> Effect;
     }}
     // SAFETY: the paired C unit defines these immutable arrays at the exact
-    // lengths above and returns a repr(C) effect by value without pointers.
+    // lengths above. GPR indices 1..=31 map to 0..31. C only borrows
+    // those 31 words for this call and returns the repr(C) effect by value.
     unsafe {{ Shard {{
         bank: BankId::new({id}), extent: {lo}..{hi}, base: {base},
-        words: &c_{name}_words, turns: &c_{name}_turns,
-        operation: |i,s,t,fp| c_{name}(i,s,t,fp),
+        chain: {chain}, words: &c_{name}_words, costs: &c_{name}_costs, entries: {entries},
+        operation: |i,regs,cond,limit| c_{name}(i,regs.as_mut_ptr(),cond,limit),
     }} }}.run(entry, budget, ctx, mem)
 }}
 "#,
-                n = code.len(),
-                m = table.len(),
-                id = bank.bank.get(),
-                lo = bank.extent.start,
-                hi = bank.extent.end
-            );
-            output.push(CShard {
-                words,
-                source,
-                wrapper,
-            });
-        }
-        Ok(output)
+        n = code.len(),
+        id = bank.bank.get(),
+        lo = bank.extent.start,
+        hi = bank.extent.end
+    );
+    CShard {
+        words,
+        source,
+        wrapper,
     }
 }
 
@@ -135,7 +317,13 @@ fn effect(value: &str, dest: u8, kind: Kind) -> String {
     format!("(fn64_effect){{{value},{dest},{}}}", kind as u32)
 }
 
-fn operation(instr: Instruction, pc: u32) -> String {
+enum Operation {
+    Checked,
+    Write(u8, String),
+    Stop(String),
+}
+
+fn operation(instr: Instruction, pc: u32) -> Operation {
     use Instruction::*;
     let (dest, value) = match instr {
         Nop => (0, "0".into()),
@@ -170,12 +358,12 @@ fn operation(instr: Instruction, pc: u32) -> String {
         Dsrl32 { rd, sa, .. } => (rd, format!("t >> {}", sa + 32)),
         Dsllv { rd, .. } => (rd, "t << (s & 63)".into()),
         Dsrlv { rd, .. } => (rd, "t >> (s & 63)".into()),
-        Jr { .. } => return effect("s", 0, Kind::Jump),
-        Jalr { rd, .. } => return effect("s", rd, Kind::JumpLink),
-        _ if branch_target(&instr, pc).is_some() => return branch(instr, pc),
-        _ => return effect("0", 0, Kind::Checked),
+        Jr { .. } => return Operation::Stop(effect("s", 0, Kind::Jump)),
+        Jalr { rd, .. } => return Operation::Stop(effect("s", rd, Kind::JumpLink)),
+        _ if branch_target(&instr, pc).is_some() => return Operation::Stop(branch(instr, pc)),
+        _ => return Operation::Checked,
     };
-    effect(&value, dest, Kind::Write)
+    Operation::Write(dest, value)
 }
 
 fn branch(instr: Instruction, pc: u32) -> String {
@@ -189,8 +377,10 @@ fn branch(instr: Instruction, pc: u32) -> String {
         Bgtz { .. } | Bgtzl { .. } => "s && !(s >> 63)",
         Bltz { .. } | Bltzl { .. } | Bltzal { .. } | Bltzall { .. } => "s >> 63",
         Bgez { .. } | Bgezl { .. } | Bgezal { .. } | Bgezall { .. } => "!(s >> 63)",
-        Bc1t { .. } | Bc1tl { .. } => "fp",
-        Bc1f { .. } | Bc1fl { .. } => "!fp",
+        Bc1t { .. } | Bc1tl { .. } => "cond & 1",
+        Bc1f { .. } | Bc1fl { .. } => "!(cond & 1)",
+        Bc0t { .. } | Bc0tl { .. } => "cond & 2",
+        Bc0f { .. } | Bc0fl { .. } => "!(cond & 2)",
         // Unadmitted words can occur in a shard's table.
         _ => return effect("0", 0, Kind::Checked),
     };
@@ -209,7 +399,7 @@ fn branch(instr: Instruction, pc: u32) -> String {
     let missed = if instr.is_branch_likely() {
         Kind::Annul
     } else {
-        Kind::Transfer
+        Kind::Fallthrough
     };
     format!(
         "({condition}) ? {} : {}",

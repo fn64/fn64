@@ -2430,7 +2430,10 @@ pub(crate) fn branch_condition(instr: &Instruction, ctx: &RecompContext) -> Opti
 /// comparison widths are the architectural ones: signed 64-bit for `TGE`/`TLT`
 /// and their immediate forms, unsigned 64-bit for `TGEU`/`TLTU`, and a raw
 /// 64-bit equality for `TEQ`/`TNE`; immediates are sign-extended first.
-fn classify_trap(instr: Instruction, ctx: &RecompContext) -> Option<(bool, CpuException, u32)> {
+pub(crate) fn classify_trap(
+    instr: Instruction,
+    ctx: &RecompContext,
+) -> Option<(bool, CpuException, u32)> {
     use Instruction::*;
     let s = |reg| ctx.r(reg) as i64;
     let u = |reg| ctx.r(reg);

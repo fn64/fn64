@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// The compiler for fixed turns in resident gaps and overlay images.
+/// The compiler for resident shards, gaps and overlay images.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(super) enum ShardBackend {
     #[default]
@@ -61,7 +61,7 @@ pub(super) struct Args {
     /// Cargo JSON from the release build of the host library.
     #[arg(long)]
     pub(super) probe_artifacts: PathBuf,
-    /// Fixed-turn compiler. Proven resident shards always use Rust.
+    /// Compiler for all generated CPU shards.
     #[arg(long, value_enum, default_value = "rust")]
     pub(super) shard_backend: ShardBackend,
     /// Direct rustc preset for the generated shards and driver.

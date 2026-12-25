@@ -1160,6 +1160,11 @@ impl RecompContext {
         }
     }
 
+    /// The C operation borrows only writable GPRs. Register zero is never exposed.
+    pub(crate) fn writable_gprs(&mut self) -> &mut [u64; 31] {
+        (&mut self.r[1..]).try_into().unwrap()
+    }
+
     /// Snapshot all architectural GPRs for the audited rs/C ABI adapter.
     /// The returned copy preserves `$zero == 0` without exposing the backing
     /// array for unchecked mutation.

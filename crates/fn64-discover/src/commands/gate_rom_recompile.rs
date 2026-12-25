@@ -33,6 +33,7 @@
 //!   Direct `rustc` spawns do not share Cargo's job limit, so corpus sweeps set this.
 
 pub(super) mod build_profile;
+mod c_object;
 mod called_functions;
 mod cargo_artifacts;
 pub(crate) mod diagnose_boot_pi_dma;
@@ -41,6 +42,7 @@ mod overlay_banks;
 pub(super) mod field_probe;
 mod unsupported_summary;
 
+use super::build_aot_probe::ShardBackend;
 use build_profile::{BuildProfile, CompilerFlags};
 use unsupported_summary::{
     summarize_blocking_unsupported, UnsupportedDestinationReasonsSummaryV1,
@@ -1423,6 +1425,16 @@ fn emit_bank_shards(
     max_shard_words: usize,
     image: ExecutionImage,
 ) -> Result<Vec<BankShard>, String> {
+    emit_bank_shards_with_backend(bank, bank_index, max_shard_words, image, ShardBackend::Rust)
+}
+
+fn emit_bank_shards_with_backend(
+    bank: &MaterializedPackedBank,
+    bank_index: usize,
+    max_shard_words: usize,
+    image: ExecutionImage,
+    backend: ShardBackend,
+) -> Result<Vec<BankShard>, String> {
     assert!(
         max_shard_words > 0,
         "shard bound must admit at least one word"
@@ -1488,34 +1500,48 @@ fn emit_bank_shards(
                 .is_some_and(|word| fn64_cpu_runtime::decode(word).has_delay_slot());
             let shard_index = shards.len();
             let name = format!("run_rom_bank_{bank_index}_shard_{shard_index}");
-            let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
-                &DenseBankShardInput {
-                    name: &name,
-                    bank: bank_id,
-                    image_vram_start: artifact_start,
-                    image_vram_end: artifact_end,
-                    artifact_vram_start: artifact_start,
-                    artifact_vram_end: artifact_end,
-                    shard_vram_start: shard_start,
-                    words: shard_words,
-                    delay_lookahead,
-                    verify_live_words: image == ExecutionImage::Live,
-                },
-                preceding_word_has_delay_slot,
-                image.link_calls(),
-            )
-            .map_err(|error| {
-                format!(
-                    "bank {} shard {shard_index} at {shard_start:#010X}: {error:?}",
-                    bank.bank
-                )
-            })?;
+            let input = &DenseBankShardInput {
+                name: &name,
+                bank: bank_id,
+                image_vram_start: artifact_start,
+                image_vram_end: artifact_end,
+                artifact_vram_start: artifact_start,
+                artifact_vram_end: artifact_end,
+                shard_vram_start: shard_start,
+                words: shard_words,
+                delay_lookahead,
+                verify_live_words: image == ExecutionImage::Live,
+            };
+            let (source, c_wrapper) = match backend {
+                ShardBackend::C => {
+                    let c = fn64_cpu_runtime_codegen::turns::c::resident(
+                        input,
+                        preceding_word_has_delay_slot,
+                        image.link_calls(),
+                    )?;
+                    (c.source, Some(c.wrapper))
+                }
+                ShardBackend::Rust => {
+                    let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
+                        input,
+                        preceding_word_has_delay_slot,
+                        image.link_calls(),
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "bank {} shard {shard_index} at {shard_start:#010X}: {error:?}",
+                            bank.bank
+                        )
+                    })?;
+                    (source, None)
+                }
+            };
             shards.push(BankShard {
                 bank_index,
                 shard_index,
                 start_va: shard_start,
                 end_va: shard_start + shard_len as u32 * 4,
-                c_wrapper: None,
+                c_wrapper,
                 source,
             });
             offset += shard_len;
@@ -1726,9 +1752,25 @@ fn render_bank_dispatchers(
         .expect("writing generated dispatcher wrapper header");
         writeln!(source, "    let pc = entry.pc.get();")
             .expect("writing generated dispatcher wrapper body");
+        let remember = if bank_shards
+            .iter()
+            .any(|(_, shard)| shard.c_wrapper.is_some())
+        {
+            source.push_str(r#"
+    thread_local! {
+        static LOCAL: std::cell::Cell<Option<(u32,u32,ShardRunner)>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some((lo,hi,run))=LOCAL.get() {
+        if (lo..hi).contains(&pc) { return run(entry,budget,ctx,mem); }
+    }
+"#);
+            format!("LOCAL.set(Some(SHARDS_{bank_index}[index]));\n        ")
+        } else {
+            String::new()
+        };
         writeln!(
             source,
-            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        return (SHARDS_{bank_index}[index].2)(entry, budget, ctx, mem);\n    }}"
+            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        {remember}return (SHARDS_{bank_index}[index].2)(entry, budget, ctx, mem);\n    }}"
         )
         .expect("writing generated dispatcher wrapper binary search");
         writeln!(
@@ -1968,7 +2010,7 @@ impl ShardCacheContext {
 
     fn cached_shard(&self, key: &str) -> Option<PathBuf> {
         let path = self.cache_dir.join(format!("libfn64_shard_{key}.rlib"));
-        validate_cached_rlib(&path, &path.with_extension("rlib.sha256"), key).then_some(path)
+        validate_cached_artifact(&path, &path.with_extension("rlib.sha256"), key).then_some(path)
     }
 
     fn compile_or_get_shard(
@@ -2041,7 +2083,7 @@ impl ShardCacheContext {
             Ok(())
         };
         publish(&staging_rlib_path, &staging_digest_path)?;
-        if !validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
+        if !validate_cached_artifact(&cached_rlib_path, &cached_digest_path, &key) {
             // Either a corrupt/empty pre-existing file blocked `rename` (e.g.
             // on Windows) or a racing writer left a mismatched sidecar. Clear
             // the stale cache entry, rewrite staged artifacts if moved, and
@@ -2076,7 +2118,7 @@ impl ShardCacheContext {
                     cached_digest_path.display()
                 )
             })?;
-            if !validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
+            if !validate_cached_artifact(&cached_rlib_path, &cached_digest_path, &key) {
                 return Err(format!(
                     "cached shard {unit_index} rlib failed post-publish digest validation at {}",
                     cached_rlib_path.display()
@@ -2087,7 +2129,7 @@ impl ShardCacheContext {
     }
 }
 
-fn validate_cached_rlib(rlib_path: &Path, digest_path: &Path, expected_key: &str) -> bool {
+fn validate_cached_artifact(rlib_path: &Path, digest_path: &Path, expected_key: &str) -> bool {
     let Ok(sidecar) = std::fs::read_to_string(digest_path) else {
         return false;
     };
@@ -2208,7 +2250,7 @@ fn compile_and_run_harness(
     let units = plan_compile_units(&shards);
 
     let flags = BuildProfile::Gate.flags();
-    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args, &temp)?;
+    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args)?;
     let driver_source = render_driver_source(&units, &shards, banks);
     let binary = link_driver(
         &temp,
@@ -2254,34 +2296,28 @@ fn compile_shards(
     shards: &[BankShard],
     flags: &CompilerFlags,
     runtime_link_args: &[std::ffi::OsString],
-    temp: &TempDirGuard,
 ) -> Result<CompiledShards, String> {
-    let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
+    let objects = shards
+        .iter()
+        .any(|s| s.c_wrapper.is_some())
+        .then(|| c_object::Cache::new(default_rlib_cache_dir()))
+        .transpose()?;
+    let cache = shards
+        .iter()
+        .any(|s| s.c_wrapper.is_none())
+        .then(|| ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args))
+        .transpose()?;
     let worker_count = shard_worker_count(shard_compile_jobs()?, units.len());
     run_scheduled_shards(units, shards, worker_count, |unit_index, unit| {
         // Shards never call into one another. Only the driver links them all.
         let shard_source = render_shard_source(unit, shards);
         if shards[unit.shard_indices[0]].c_wrapper.is_some() {
-            let input = temp.path().join(format!("shard_{unit_index}.c"));
-            let object = input.with_extension("o");
-            std::fs::write(&input, shard_source).map_err(|e| format!("writing C shard: {e}"))?;
-            let output = std::process::Command::new("clang")
-                .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
-                .arg(input)
-                .arg("-o")
-                .arg(&object)
-                .output()
-                .map_err(|e| format!("invoking clang for shard {unit_index}: {e}"))?;
-            refuse_killed_compiler(output.status)?;
-            if !output.status.success() {
-                return Err(format!(
-                    "clang failed on shard {unit_index}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
-            return Ok((object, CacheDisposition::Miss));
+            return objects
+                .as_ref()
+                .expect("C cache")
+                .compile(unit_index, &shard_source);
         }
-        cache.compile_or_get_shard(
+        cache.as_ref().expect("Rust cache").compile_or_get_shard(
             unit_index,
             &shard_source,
             &flags.shard,
