@@ -1154,6 +1154,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | cfe660447 | An XBUS command range of at most 4 KiB that the CPU submits may cross the end of DMEM; it goes on at DMEM's start. It used to stop fn64 (#1149, HARDWARE-AMBIGUITY 8). | None known; the corpus was not run |
 | 8ffe2ecac | 24 kinds of RSP word that the Programmer's Guide leaves out run instead of stopping fn64: reserved vector functions, `VNULL`, `LWU`, `LWV`, and `CFC2` and `CTC2` with high register numbers (#1149, HARDWARE-AMBIGUITY 40). | Rows whose microcode traps on such a word. None known |
 | e85b45d61 | An SP DMA that the CPU starts past installed RDRAM reads zero and drops writes, as the RSP's own does. It used to stop fn64. The unmodeled census counts each row (#1149). | None known; the corpus was not run |
+| b7bd3a672 | BC1F, BC1T, BC1FL and BC1TL raise Coprocessor Unusable in the interpreter while COP1 is off, as they do in native code (#1149). Simulation protocol 12. | None known; the corpus was not run. Every script stamped with protocol 11 |
+| ac1ba63c1 | A jump, branch or ERET in the delay slot of a jump runs. It used to stop fn64 (#1149, HARDWARE-AMBIGUITY 41). | Rows that stop at such a pair (`control transfer ... in a delay slot`). None known; the corpus was not run |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs

@@ -477,7 +477,9 @@ of the number of triangles (#1142). Protocol 10 clears the coprocessor number in
 Cause on every exception that has none, and lets Compare match only behind the
 write (#1146). Protocol 11 gives a result to CPU, bus, SP DMA, XBUS and RSP
 cases that used to stop fn64, and writes Context, XContext and EntryHi on an
-address error (#1149).
+address error (#1149). Protocol 12 runs a jump in the delay slot of a jump
+instead of stopping, and raises Coprocessor Unusable for a COP1 branch in the
+interpreter (#1149).
 
 ### Bridge
 
