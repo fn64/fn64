@@ -604,10 +604,9 @@ pub(crate) fn flash_mmio_read_word(offset: u32) -> u32 {
             }
             FlashMode::LoadBytePage => {
                 let page = flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
-                let base = (offset as usize) & (FLASH_PAGE_SIZE - 4);
-                let bytes: [u8; 4] = page[base..base + 4]
-                    .try_into()
-                    .expect("aligned 4-byte page buffer slice");
+                let bytes = std::array::from_fn(|i| {
+                    page[(offset as usize).wrapping_add(i) & (FLASH_PAGE_SIZE - 1)]
+                });
                 (u32::from_be_bytes(bytes), None)
             }
             FlashMode::ReadArray => {

@@ -1138,6 +1138,13 @@ fn is_boot_capture_mmio_addr(vaddr: u64) -> bool {
         || (0x1fd0_0000..=0x1fff_ffff).contains(&phys)
 }
 
+/// The PI bus answers a word from any halfword; see `lane_word_address` in
+/// fn64-cpu-runtime. Everything else takes the aligned word.
+fn is_boot_capture_word_start(phys: u32) -> bool {
+    let on_pi_bus = phys >= 0x0500_0000 && !(0x1fc0_0000..0x1fd0_0000).contains(&phys);
+    phys.is_multiple_of(if on_pi_bus { 2 } else { 4 })
+}
+
 impl CaptureThreadState {
     fn read_cartridge_word(&self, rom_offset: u32, low: u32) -> Option<u32> {
         let start = usize::try_from(rom_offset).ok()?;
@@ -1177,10 +1184,10 @@ impl CaptureThreadState {
 
     fn mmio_read_word(&self, vaddr: u64) -> Option<u32> {
         let low = canonical_direct_kseg_low(vaddr)?;
-        if !low.is_multiple_of(4) {
+        let phys = low & 0x1fff_ffff;
+        if !is_boot_capture_word_start(phys) {
             return None;
         }
-        let phys = low & 0x1fff_ffff;
         if (0x0080_0000..0x03f0_0000).contains(&phys) {
             return Some(0);
         }
@@ -1259,10 +1266,10 @@ impl CaptureThreadState {
         let Some(low) = canonical_direct_kseg_low(vaddr) else {
             return false;
         };
-        if !low.is_multiple_of(4) {
+        let phys = low & 0x1fff_ffff;
+        if !is_boot_capture_word_start(phys) {
             return false;
         }
-        let phys = low & 0x1fff_ffff;
         if (0x0080_0000..0x03f0_0000).contains(&phys)
             || (0x0500_0000..0x0800_0000).contains(&phys)
             || (0x1000_0000..0x1fc0_0000).contains(&phys)
@@ -2964,7 +2971,8 @@ mod tests {
     }
 
     /// Encode an RLE + XOR byte stream: repeated pairs `(count, byte ^ XOR_KEY)`,
-    /// terminated by `count = 0`.
+    /// terminated by `count = 0`. Each pair has a word of its own, because LBU
+    /// reaches only the first halfword of a cartridge word.
     fn encode_xor_rle(raw: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut idx = 0usize;
@@ -2976,6 +2984,7 @@ mod tests {
             }
             out.push(run as u8);
             out.push(value ^ XOR_KEY);
+            out.extend([0xee; 2]);
             idx += run;
         }
         out.push(0);
@@ -3025,7 +3034,7 @@ mod tests {
         //   0x8000_041c: nop                       (0x0000_0000)
         //   0x8000_0420: lbu   $t1, 1($a0)         (0x9089_0001)  [encoded byte]
         //   0x8000_0424: xori  $t1, $t1, 0x005a    (0x3929_005a)  [byte ^ XOR_KEY]
-        //   0x8000_0428: addiu $a0, $a0, 2         (0x2484_0002)
+        //   0x8000_0428: addiu $a0, $a0, 4         (0x2484_0004)
         //   inner (0x8000_042c):
         //   0x8000_042c: sb    $t1, 0($a1)         (0xa0a9_0000)
         //   0x8000_0430: addiu $t0, $t0, -1        (0x2508_ffff)
@@ -3052,7 +3061,7 @@ mod tests {
             0x0000_0000,
             0x9089_0001,
             0x3929_005a,
-            0x2484_0002,
+            0x2484_0004,
             0xa0a9_0000,
             0x2508_ffff,
             0x1500_fffd,
@@ -3127,6 +3136,21 @@ mod tests {
         assert_eq!((blocks.fetched(), blocks.dram_end()), (6, 0x18));
         let written: Vec<u8> = (0x10..0x18).map(|at| mem.as_mut_slice()[at ^ 3]).collect();
         assert_eq!(written, [0, 0, 3, 4, 5, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_capture_answers_the_pi_bus_from_any_halfword() {
+        for (phys, starts) in [
+            (0x0400_0002, false),
+            (0x0500_0002, true),
+            (0x1000_0002, true),
+            (0x1000_0001, false),
+            (0x1fc0_07c2, false),
+            (0x1fd0_0002, true),
+        ] {
+            assert_eq!(is_boot_capture_word_start(phys), starts, "{phys:#x}");
+            assert!(is_boot_capture_word_start(phys & !3));
+        }
     }
 
     #[test]

@@ -270,9 +270,11 @@ mod tests {
         ];
         let payload_bytes: Vec<u8> = payload_words.iter().flat_map(|w| w.to_be_bytes()).collect();
         let mut compressed = Vec::new();
+        // LBU reaches only the first halfword of a cartridge word.
         for &byte in &payload_bytes {
             compressed.push(1u8);
             compressed.push(byte ^ XOR_KEY);
+            compressed.extend([0xee; 2]);
         }
         compressed.push(0u8);
         while !compressed.len().is_multiple_of(4) {
@@ -288,7 +290,7 @@ mod tests {
             0x0000_0000, // nop
             0x9089_0001, // lbu   $t1, 1($a0)
             0x3929_005a, // xori  $t1, $t1, 0x005a
-            0x2484_0002, // addiu $a0, $a0, 2
+            0x2484_0004, // addiu $a0, $a0, 4
             0xa0a9_0000, // inner: sb $t1, 0($a1)
             0x2508_ffff, // addiu $t0, $t0, -1
             0x1500_fffd, // bne   $t0, $zero, inner

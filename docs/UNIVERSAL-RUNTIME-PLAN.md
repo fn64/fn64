@@ -1048,7 +1048,9 @@ big-endian lane from one aligned 32-bit SysAD transaction, and writes place
 their value in that lane with zero on the other lanes; typed Rust and
 generated-C proxy paths share those rules. Partial `SWL`/`SWR` and 64-bit
 device transactions remain loud because their device-bus behavior is not
-established here. The register/command definitions come from the public SGI
+established here. On the PI bus the word starts at the CPU's own halfword, not
+at the aligned word: an `LH` at cartridge offset 2 returns the halfword at 4
+(n64brew "Memory map"; n64-systemtest `cart: Read16`). The register/command definitions come from the public SGI
 *Nintendo 64 RSP Programmer's Guide* Chapter 4 and `rcp.h`; the transaction
 behavior was checked on 2026-08-03 against the permitted ISC ares sources
 `ares/n64/memory/io.hpp` and `ares/n64/rdp/io.cpp`. The

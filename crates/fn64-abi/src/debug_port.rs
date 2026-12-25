@@ -10,14 +10,15 @@
 use std::cell::RefCell;
 
 const BASE: u32 = 0x13ff_0000;
-const WORDS: usize = 0x4000;
-const LENGTH: usize = 0x14 / 4;
-const TEXT: usize = 0x20 / 4;
+const HALFWORDS: usize = 0x8000;
+const LENGTH: usize = 0x14 / 2;
+const TEXT: usize = 0x20 / 2;
 
 type TextSink = Box<dyn FnMut(&[u8])>;
 
 struct DebugPort {
-    memory: Box<[u32; WORDS]>,
+    /// As the 16-bit cartridge bus sees it.
+    memory: Box<[u16; HALFWORDS]>,
     sink: TextSink,
 }
 
@@ -29,7 +30,7 @@ thread_local! {
 /// text the guest flushes and must not call back into this crate.
 pub fn attach_debug_port(sink: impl FnMut(&[u8]) + 'static) {
     PORT.set(Some(DebugPort {
-        memory: Box::new([0; WORDS]),
+        memory: Box::new([0; HALFWORDS]),
         sink: Box::new(sink),
     }));
 }
@@ -40,13 +41,19 @@ pub(crate) fn detach_for_session() {
 
 fn index(physical: u32) -> Option<usize> {
     let offset = physical.checked_sub(BASE)? as usize;
-    (offset < WORDS * 4).then_some(offset / 4)
+    (offset < HALFWORDS * 2).then_some(offset / 2)
 }
 
-/// The word at a cartridge-bus address, if a port is attached there.
+/// The two halfwords from a cartridge-bus address on, if a port is attached
+/// there.
 pub(crate) fn read(physical: u32) -> Option<u32> {
     let at = index(physical)?;
-    PORT.with_borrow(|port| port.as_ref().map(|port| port.memory[at]))
+    PORT.with_borrow(|port| {
+        let memory = &port.as_ref()?.memory;
+        // The halfword after the window, 0x1400_0000, is open bus: its address.
+        let next = memory.get(at + 1).copied().unwrap_or(0);
+        Some((u32::from(memory[at]) << 16) | u32::from(next))
+    })
 }
 
 pub(crate) fn write(physical: u32, word: u32) {
@@ -57,11 +64,13 @@ pub(crate) fn write(physical: u32, word: u32) {
         let Some(DebugPort { memory, sink }) = port else {
             return;
         };
-        memory[at] = word;
+        for (slot, half) in memory[at..].iter_mut().zip([word >> 16, word]) {
+            *slot = half as u16;
+        }
         if at == LENGTH {
             let text: Vec<u8> = memory[TEXT..]
                 .iter()
-                .flat_map(|word| word.to_be_bytes())
+                .flat_map(|half| half.to_be_bytes())
                 .take(word as usize)
                 .collect();
             sink(&text);

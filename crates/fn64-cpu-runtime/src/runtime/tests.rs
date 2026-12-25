@@ -1365,6 +1365,48 @@ fn subword_rcp_and_pif_accesses_use_big_endian_sysad_lanes() {
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }
 
+/// The PI bus takes a subword access at its own halfword, the PIF and the RCP
+/// registers at the aligned word (n64brew "Memory map").
+#[test]
+fn subword_accesses_reach_the_pi_bus_at_their_own_halfword() {
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    MMIO_READ_ADDRESSES.with(|reads| reads.borrow_mut().clear());
+    let previous_mmio = super::set_mmio_hooks(Some(read_recorded_pattern_mmio), Some(consume_mmio));
+    let mut bytes = [0u8; 4];
+    let mut mem = Rdram::new(&mut bytes);
+    let halfword = |base: u64| (base, base + 2);
+    let word = |base: u64| (base, base);
+    for (low, high) in [
+        word(0xffff_ffff_a480_0000),
+        halfword(0xffff_ffff_a500_0000),
+        halfword(0xffff_ffff_a800_0000),
+        halfword(0xffff_ffff_b000_0000),
+        halfword(0x0000_0000_9000_0000),
+        halfword(0xffff_ffff_bfbf_fffc),
+        word(0xffff_ffff_bfc0_07c0),
+        halfword(0xffff_ffff_bfd0_0000),
+        halfword(0x9000_0000_2000_0000),
+    ] {
+        assert_eq!(mem.load_hu(low), 0x81a2);
+        assert_eq!(mem.load_hu(low + 2), 0xc3e4);
+        assert_eq!(mem.load_bu(low + 1), 0xa2);
+        assert_eq!(mem.load_bu(low + 3), 0xe4);
+        assert_eq!(
+            MMIO_READ_ADDRESSES.with(|reads| reads.take()),
+            [low, high, low, high],
+            "{low:#x}"
+        );
+        mem.store_h(low + 2, 0x5678);
+        mem.store_b(low + 1, 0x12);
+        assert_eq!(
+            MMIO_WRITES.with(|writes| writes.take()),
+            [(high, 0x5678), (low, 0x0012_0000)],
+            "{low:#x}"
+        );
+    }
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+}
+
 /// A cached (KSEG0) SP DMEM/IMEM access reaches the device through its KSEG1
 /// alias; subword stores merge into the current word instead of zeroing the
 /// other lanes, and cached RCP registers are passed through un-aliased.

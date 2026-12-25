@@ -851,8 +851,14 @@ that path.
   million discarded stores while traversing cartridge space.
 - **Limits.** Immediate discard loses the first read. Holding the value
   indefinitely fails the long-delay case. The model covers the word
-  presented by the CPU MMIO hook. It does not settle subword lane driving,
-  the absent devkit window, accesses racing DMA or the latency of individual
+  presented by the CPU MMIO hook. Where a byte or halfword access lands is
+  settled (n64brew [Memory map](https://n64brew.dev/wiki/Memory_map), "Physical
+  Memory Map accesses"; n64-systemtest `cart: Read16`): the PI starts at the
+  CPU's halfword, and the CPU picks its lane as if the word were aligned. An
+  `LH` from the last halfword of the ROM therefore gets the halfword after the
+  ROM. fn64 returns the open-bus value of the address the access started at
+  (`read_raw_mmio_word_inner` in `crates/fn64-abi/src/pi/timing.rs`); no source
+  covers that halfword. This entry does not settle the absent devkit window, accesses racing DMA or the latency of individual
   stores. Branch and delay slot share a retirement instant. Pipeline and
   fetch stalls charged only at turn exit are visible on subsequent turns.
   Neither function lane counts instructions between charged accesses.

@@ -77,6 +77,17 @@ fn above_kseg1_physical(vaddr: u64) -> Option<u32> {
         .then_some(vaddr as u32)
 }
 
+/// The address the RCP takes for a byte or halfword access: the aligned word,
+/// or on the PI bus the CPU's own halfword. The Rust lanes' copy of this rule,
+/// with its sources, is `lane_word_address` in fn64-cpu-runtime.
+pub(crate) fn subword_bus_address(vaddr: u64) -> u64 {
+    let on_pi_bus = above_kseg1_physical(vaddr).is_some()
+        || canonical_direct_physical(vaddr).is_some_and(|physical| {
+            physical >= 0x0500_0000 && !(0x1FC0_0000..0x1FD0_0000).contains(&physical)
+        });
+    vaddr & if on_pi_bus { !1 } else { !3 }
+}
+
 /// Absent PI Domain 1 Address 3 window (`0x1FD0_0000..=0x7FFF_FFFF`, e.g.
 /// IS-Viewer / devkit debug buffer at `0x1FF0_0000`). Retail cartridges have
 /// no device mapped here; reads return PI open-bus and writes are discarded.
@@ -349,18 +360,25 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
                 return word;
             }
             let pi_dma = host.device_fabric.pi_dma();
-            if (offset as usize) >= pi_dma.rom_len() {
-                // Completely beyond populated mask ROM in PI_DOM1_ADDR2 (e.g.
-                // retail SN64 probe at 0x10FF_B000 on 4/8/12 MiB carts): PI
-                // returns AD16 open-bus without faulting. Partial EOF straddles
-                // still route to `read_rom_bytes` and trap loudly.
-                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.rom_tail");
-                pi_open_bus_word(0x1000_0000u32.wrapping_add(offset))
+            // Past the mask ROM in PI_DOM1_ADDR2 (e.g. retail SN64 probe at
+            // 0x10FF_B000 on 4/8/12 MiB carts) the PI returns AD16 open bus
+            // without faulting. So does the second halfword of a subword access
+            // to the last one of the ROM. An aligned word that straddles the
+            // end still traps in `read_rom_bytes`.
+            let left = pi_dma.rom_len().saturating_sub(offset as usize);
+            let in_rom = if offset & 2 == 0 && left > 0 {
+                4
             } else {
-                let mut bytes = [0u8; 4];
-                pi_dma.read_rom_bytes(offset, &mut bytes);
-                u32::from_be_bytes(bytes)
+                left.min(4)
+            };
+            let mut bytes = pi_open_bus_word(0x1000_0000u32.wrapping_add(offset)).to_be_bytes();
+            if in_rom < 4 {
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.rom_tail");
             }
+            if in_rom > 0 {
+                pi_dma.read_rom_bytes(offset, &mut bytes[..in_rom]);
+            }
+            u32::from_be_bytes(bytes)
         }));
     }
     if let Some(physical) = pi_dom1_addr3_physical(vaddr) {

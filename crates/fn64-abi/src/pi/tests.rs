@@ -1137,6 +1137,67 @@ fn raw_cartridge_window_reads_installed_rom_through_both_direct_segments() {
     assert_eq!(cartridge_rom_window_offset(0x0000_0001_B000_0000), None);
 }
 
+/// nemu64-test's "cart: Read16" and "cart: Read8", then the end of the ROM, in
+/// the generated-C and the Rust lane.
+#[test]
+fn subword_cartridge_reads_skip_every_other_halfword() {
+    let rom = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x21, 0x43, 0x65, 0x87,
+    ];
+    load_rom(rom.to_vec());
+    let hooks = fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio_word), None);
+    let mut none = [];
+    let rust = fn64_cpu_runtime::Rdram::new(&mut none);
+    let cart = 0xffff_ffff_b000_0000;
+    let half = |at: u64| {
+        let value = crate::fn64_c_mmio_read_subword(cart + at, 2);
+        assert_eq!(u32::from(rust.load_hu(cart + at)), value, "{at}");
+        value
+    };
+    let byte = |at: u64| {
+        let value = crate::fn64_c_mmio_read_subword(cart + at, 1);
+        assert_eq!(u32::from(rust.load_bu(cart + at)), value, "{at}");
+        value
+    };
+    assert_eq!(
+        [0, 2, 4, 6, 8].map(half),
+        [0x0123, 0x89ab, 0x89ab, 0x2143, 0x2143]
+    );
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5, 6, 7].map(byte),
+        [0x01, 0x23, 0x89, 0xab, 0x89, 0xab, 0x21, 0x43]
+    );
+    assert_eq!([half(10), half(12), half(14)], [0x000a, 0x000c, 0x000e]);
+    fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
+}
+
+/// Every device on the PI bus answers from the halfword it is asked for.
+#[test]
+fn pi_bus_words_start_at_any_halfword() {
+    load_rom(vec![0u8; 0x1000]);
+    crate::attach_debug_port(|_| {});
+    let port = 0xffff_ffff_b3ff_0000u64;
+    let settle = || with_host(|host| host.device_fabric.take_cart_write());
+    for (at, word) in [
+        (0x20, 0x0123_4567),
+        (0x24, 0x89ab_cdef),
+        (0x2a, 0x1122_3344),
+    ] {
+        assert!(write_raw_mmio_word(port + at, word));
+        settle();
+    }
+    assert_eq!(read_raw_mmio_word(port + 0x22), Some(0x4567_89ab));
+    assert_eq!(read_raw_mmio_word(port + 0x28), Some(0x0000_1122));
+    assert_eq!(read_raw_mmio_word(port + 0x2c), Some(0x3344_0000));
+    assert!(write_raw_mmio_word(port + 0xfffe, 0x5566_7788));
+    settle();
+    assert_eq!(read_raw_mmio_word(port + 0xfffe), Some(0x5566_0000));
+    crate::fn64_c_mmio_write_subword(port + 0x32, 2, 0x99aa);
+    settle();
+    assert_eq!(read_raw_mmio_word(port + 0x32), Some(0x0000_99aa));
+    let _ = crate::teardown_and_reset_session();
+}
+
 fn complete_pi_dma() {
     let deadline = with_host(|host| {
         host.device_fabric
@@ -2673,6 +2734,8 @@ fn flashram_matsushita_silicon_id_byte_indexed_read_busy_ignore_and_sector_chip_
     assert!(write_raw_mmio_word(0xffff_ffff_a800_0000, 0xff00_0f0f));
     // Matsushita ANDs page-buffer writes: (0xAA55_F00F & 0xFF00_0F0F) == 0xAA00_000F.
     assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0xaa00_000f));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0002), Some(0x000f_ffff));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_007e), Some(0xffff_aa00));
     assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xa500_0003));
     // Busy-ignore: issuing SiliconId while programming must be ignored (mode stays Status).
     assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));

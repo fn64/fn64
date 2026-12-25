@@ -555,7 +555,7 @@ pub extern "C" fn fn64_c_mmio_read_subword(vaddr: u64, width: u32) -> u32 {
             width == 1 || vaddr & 1 == 0,
             "generated-C unaligned MMIO halfword read at {vaddr:#018X}"
         );
-        let word = c_lane_read_word(vaddr & !3);
+        let word = c_lane_read_word(pi::subword_bus_address(vaddr));
         let shift = if width == 1 {
             24 - ((vaddr as u32 & 3) * 8)
         } else {
@@ -587,7 +587,7 @@ pub extern "C" fn fn64_c_mmio_write_subword(vaddr: u64, width: u32, value: u32) 
             16 - ((vaddr as u32 & 2) * 8)
         };
         assert!(
-            pi::write_raw_mmio_word(vaddr & !3, value << shift),
+            pi::write_raw_mmio_word(pi::subword_bus_address(vaddr), value << shift),
             "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
         );
     })

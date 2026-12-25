@@ -19,6 +19,9 @@ const XKPHYS_UNCACHED: u64 = 0x9000_0000_0000_0000;
 /// The part of the PI's Domain 1 Address 3 that only XKPHYS and the TLB reach.
 /// Nothing answers above it: the console hangs.
 const ABOVE_KSEG1: std::ops::Range<u32> = 0x2000_0000..0x8000_0000;
+/// Physical addresses the RCP sends to the PI bus, and the PIF's gap in them.
+const PI_BUS: std::ops::Range<u32> = 0x0500_0000..0x2000_0000;
+const PIF_BUS: std::ops::Range<u32> = 0x1fc0_0000..0x1fd0_0000;
 
 /// A checked view over rdram. All emitted memory accesses go through these
 /// typed methods; the address translation and the big-endian sub-word swizzle
@@ -1779,9 +1782,30 @@ impl<'a> Rdram<'a> {
         }
     }
 
+    /// The address the RCP takes for a byte or halfword access. It ignores the
+    /// size and answers with a word: the aligned one everywhere but on the PI
+    /// bus, whose two halfword cycles start at the CPU's own address. The CPU
+    /// still picks its lane as if the word were aligned, so a cartridge LH at
+    /// offset 2 gets the halfword at 4 (n64brew "Memory map", "Physical Memory
+    /// Map accesses"; n64-systemtest `cart: Read16` and `cart: Read8`).
+    #[inline]
+    fn lane_word_address(vaddr: u64) -> u64 {
+        let low = vaddr as u32;
+        let direct = matches!(vaddr >> 32, 0 | 0xffff_ffff)
+            && (0x8000_0000..0xc000_0000).contains(&low)
+            && PI_BUS.contains(&(low & 0x1fff_ffff))
+            && !PIF_BUS.contains(&(low & 0x1fff_ffff));
+        let above_kseg1 = vaddr & !0xffff_ffff == XKPHYS_UNCACHED && ABOVE_KSEG1.contains(&low);
+        if direct || above_kseg1 {
+            vaddr & !1
+        } else {
+            vaddr & !3
+        }
+    }
+
     #[inline]
     fn read_mmio_lane(vaddr: u64, width: u32) -> Option<u32> {
-        let word = Self::read_mmio_word(vaddr & !3)?;
+        let word = Self::read_mmio_word(Self::lane_word_address(vaddr))?;
         let shift = match width {
             1 => 24 - ((vaddr as u32 & 3) * 8),
             2 => 16 - ((vaddr as u32 & 2) * 8),
@@ -1802,7 +1826,7 @@ impl<'a> Rdram<'a> {
             2 => 16 - ((vaddr as u32 & 2) * 8),
             _ => return false,
         };
-        let word_address = vaddr & !3;
+        let word_address = Self::lane_word_address(vaddr);
         if Self::sp_memory_alias(vaddr)
             .is_some_and(|alias| alias.caching == SpMemoryCaching::Cached)
         {
