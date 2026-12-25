@@ -2109,16 +2109,20 @@ impl<'a> Rdram<'a> {
 
     /// Load-word-right: merge the low bytes into the low end of `initial`.
     #[inline]
-    pub fn load_wr(&self, initial: u64, vaddr: u64) -> i32 {
+    pub fn load_wr(&self, initial: u64, vaddr: u64) -> u64 {
         Self::merge_wr(initial, vaddr, self.load_w(vaddr & !0x3) as u32)
     }
 
+    /// Only a load of all four bytes sign-extends. A shorter one leaves the
+    /// bytes above it alone, all the way up (docs/HARDWARE-AMBIGUITY.md,
+    /// entry 45).
     #[inline]
-    fn merge_wr(initial: u64, vaddr: u64, loaded: u32) -> i32 {
-        let misalign = (vaddr & 0x3) as u32;
-        let mask = !(0xFFFF_FFFFu32 >> (24 - misalign * 8));
-        let masked = (initial as u32) & mask;
-        (masked | (loaded >> (24 - misalign * 8))) as i32
+    fn merge_wr(initial: u64, vaddr: u64, loaded: u32) -> u64 {
+        let unused = 24 - (vaddr & 0x3) as u32 * 8;
+        if unused == 0 {
+            return loaded as i32 as i64 as u64;
+        }
+        initial & !u64::from(u32::MAX >> unused) | u64::from(loaded >> unused)
     }
 
     /// Store-word-left.
@@ -2609,7 +2613,7 @@ impl<'a> Rdram<'a> {
 
     /// Checked LWR.
     #[inline]
-    pub fn try_load_wr(&self, initial: u64, vaddr: u64) -> Result<i32, u64> {
+    pub fn try_load_wr(&self, initial: u64, vaddr: u64) -> Result<u64, u64> {
         if self.word_backed(vaddr & !0x3) {
             Ok(self.load_wr(initial, vaddr))
         } else {
@@ -2624,7 +2628,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         initial: u64,
         vaddr: u64,
-    ) -> Result<i32, DataAccessError> {
+    ) -> Result<u64, DataAccessError> {
         let translated = Self::translated_load_address(ctx, vaddr)?;
         let value = self
             .try_load_wr(initial, translated)

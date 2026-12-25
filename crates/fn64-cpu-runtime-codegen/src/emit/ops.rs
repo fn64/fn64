@@ -1039,7 +1039,7 @@ pub(super) fn emit_straight(
             out,
             &format!("mem.load_wr(ctx.r({rt}), {})", mem_fault.address(base, off)),
             &format!("mem.try_load_wr_translated(ctx, ctx.r({rt}), {})", mem_fault.address(base, off)),
-            |value| format!("ctx.set_r32({rt}, {value});"),
+            |value| format!("ctx.set_r({rt}, {value});"),
         ),
 
         // --- Stores ---

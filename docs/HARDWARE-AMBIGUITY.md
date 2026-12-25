@@ -1654,3 +1654,22 @@ that path.
   a thread outlives the switch, as before.
 - **Capture.** On a console, run LL, two SCs and a read of the flags, then an LL
   with an SCD.
+
+## 45. The upper half of a register after LWR
+
+- **Decision** (`Rdram::merge_wr` in `crates/fn64-cpu-runtime/src/runtime/host.rs`).
+  LWR of one, two or three bytes leaves the other bytes of the 64-bit register
+  alone, bits 63 to 32 included. LWR of all four bytes sign-extends the word. LWL
+  always sign-extends.
+- **Sources.** They disagree. The *VR4300 User's Manual* (pp. 464 to 466) says in
+  words that the rest of the register is not affected. Its 64-bit pseudocode
+  sign-extends every result, and so does its table for 64-bit mode, which gives
+  "not affected" for 32-bit mode. MIT nemu64-test 3.0.0
+  ([rdram/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rdram/mod.rs)
+  and `src/tests/tlb64/mod.rs`) expects the upper half unchanged, with 64-bit
+  addresses on. ISC `ares` (`n64/cpu/interpreter-ipu.cpp`, `LWR`, read
+  2026-12-24) does that in every mode.
+- **Alternatives.** Sign-extend every result, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. An LWL and LWR pair
+  gives the same register as before, because the LWL has already sign-extended it.
+- **Capture.** Run those tests on a console, also with Status.KX clear.

@@ -845,7 +845,7 @@ fn device_cases() -> Vec<Case> {
         cases.extend([
             load("ld", 0x37, at, 0, both),
             load("lwl", 0x22, at, 1, sign_extended(word << 8 | 0x22)),
-            load("lwr", 0x26, at, 2, 0x2200_0000 | word >> 8),
+            load("lwr", 0x26, at, 2, 0x2222_2222_2200_0000 | word >> 8),
             load("ldl", 0x1a, at, 3, both << 24 | 0x22_2222),
             load("ldr", 0x1b, at, 4, 0x22_2222 << 40 | both >> 24),
         ]);
@@ -858,6 +858,41 @@ fn device_cases() -> Vec<Case> {
         cases.push(load(name, op, PI_END_MAPPED, 0, 0x7fff_fff8));
     }
     cases
+}
+
+/// LWL sign-extends its word. LWR does so only if it loads all four bytes, and
+/// else leaves the upper half of the register alone.
+fn unaligned_word_cases() -> Vec<Case> {
+    let word = 0x8899_aabb;
+    let register = 0x0123_4567_89ab_cdef;
+    let access = |op: u32, rt: u32, offset: u32| op << 26 | A0 << 21 | rt << 16 | offset;
+    [
+        ("lwl", 0x22, 0, 0xffff_ffff_8899_aabb),
+        ("lwl", 0x22, 1, 0xffff_ffff_99aa_bbef),
+        ("lwl", 0x22, 2, 0xffff_ffff_aabb_cdef),
+        ("lwl", 0x22, 3, 0xffff_ffff_bbab_cdef),
+        ("lwr", 0x26, 0, 0x0123_4567_89ab_cd88),
+        ("lwr", 0x26, 1, 0x0123_4567_89ab_8899),
+        ("lwr", 0x26, 2, 0x0123_4567_8988_99aa),
+        ("lwr", 0x26, 3, 0xffff_ffff_8899_aabb),
+    ]
+    .into_iter()
+    .flat_map(|(name, op, offset, want)| {
+        let (store, load) = (access(0x2b, A1, 0), access(op, V0, offset));
+        let start = 0x00c0_1025; // or v0, a2, zero
+        [
+            ("", vec![store, start, load, JR_RA, NOP]),
+            (" in a delay slot", vec![store, start, JR_RA, load]),
+        ]
+        .map(|(how, words)| Case {
+            name: format!("{name} at {offset}{how}"),
+            words,
+            status: 0,
+            args: [0xffff_ffff_8000_2000, word, register, 0],
+            want: returns(want, 0x3333_3333_3333_3333),
+        })
+    })
+    .collect()
 }
 
 /// Jumps in the delay slots of jumps: nemu64-test's `jumps/*.rs` and the ERET
@@ -1229,6 +1264,7 @@ fn cases_for_every_lane() -> Vec<Case> {
 fn cases_for_the_stepper() -> Vec<Case> {
     let mut cases = ll_addr_cases();
     cases.extend(ll_bit_cases());
+    cases.extend(unaligned_word_cases());
     cases.extend(fcr_cases());
     cases.extend(cop0_control_move_cases());
     cases

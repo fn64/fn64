@@ -2583,7 +2583,7 @@ fn exec_straight(
             let v = mem
                 .try_load_wr_translated(ctx, ctx.r(rt), eff(ctx, base, off))
                 .map_err(mem_fault)?;
-            ctx.set_r32(rt, v);
+            ctx.set_r(rt, v);
         }
 
         // --- Stores ---
