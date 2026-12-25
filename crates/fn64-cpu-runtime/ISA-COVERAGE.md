@@ -314,7 +314,10 @@ conditions. ABS and NEG only change the sign bit. All seven refuse the same
 operands: a signaling NaN (mantissa MSB set, the legacy encoding) is Invalid and
 gives the canonical quiet NaN, and a quiet NaN or a denormal raises the
 unmaskable Unimplemented Operation cause (nemu64-test `cop1`). A denormal result
-does so too, unless FS flushes it.
+does so too, unless FS flushes it. An overflow raises Overflow and Inexact in every
+rounding mode, also where the result is the largest finite number.
+`tests/cop1_hardware_hashes.rs` has the results of a VR4300 for 28 million random
+operands of these operations, CVT.S.W and CVT.W.S.
 Enabled IEEE conditions and Unimplemented Operation return typed
 FloatingPoint/ExcCode 15 before destination commit in both arbitrary-PC lanes.
 

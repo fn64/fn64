@@ -784,6 +784,66 @@ fn cop1_operand_cases() -> Vec<Case> {
 /// ROUND, TRUNC, CEIL and FLOOR to L and to W, then CVT.W and CVT.L.
 const TO_FIXED: [u32; 10] = [8, 9, 10, 11, 12, 13, 14, 15, 36, 37];
 
+/// An overflow raises Overflow and Inexact, whichever of infinity and the
+/// largest finite number the rounding mode makes of it (nemu64-test
+/// `cop1/randomized.rs`). A sum that only rounds to that number is Inexact.
+fn cop1_overflow_cases() -> Vec<Case> {
+    const FS: u64 = 1 << 24;
+    const INEXACT: u64 = 1 << 12 | 1 << 2;
+    const OVERFLOW: u64 = 1 << 14 | 1 << 4;
+    const ENABLE_O: u64 = 1 << 9;
+    let mut cases = Vec::new();
+    for double in [false, true] {
+        let (one, max, infinity, smallest, sign) = if double {
+            let bits = [1.0, f64::MAX, f64::INFINITY, f64::MIN_POSITIVE].map(f64::to_bits);
+            (bits[0], bits[1], bits[2], bits[3], 1 << 63)
+        } else {
+            let bits =
+                [1.0, f32::MAX, f32::INFINITY, f32::MIN_POSITIVE].map(|x| u64::from(x.to_bits()));
+            (bits[0], bits[1], bits[2], bits[3], 1 << 31)
+        };
+        for negative in [0, sign] {
+            for (name, function, f2, f4) in [
+                ("add", 0, max | negative, max | negative),
+                ("sub", 1, max | negative, max | (sign ^ negative)),
+                ("mul", 2, max | negative, max),
+                ("div", 3, max | negative, smallest),
+            ] {
+                let op = cop1_op(double, function);
+                let named = |what| format!("{name} double {double} of {f2:#x} and {f4:#x}, {what}");
+                for mode in 0..4 {
+                    let to_infinity = [true, false, negative == 0, negative != 0][mode as usize];
+                    let magnitude = if to_infinity { infinity } else { max };
+                    cases.push(cop1_result(
+                        named(format!("mode {mode}")),
+                        op,
+                        [f2, f4, FS | mode],
+                        returns(magnitude | negative, FS | mode | OVERFLOW | INEXACT),
+                    ));
+                    cases.push(cop1_raises(
+                        named(format!("mode {mode}, enabled")),
+                        op,
+                        [f2, f4, FS | ENABLE_O | mode],
+                        FS | ENABLE_O | mode | 1 << 14 | 1 << 12,
+                    ));
+                }
+            }
+            for (name, function, f4) in [
+                ("add", 0, one | negative),
+                ("sub", 1, one | (sign ^ negative)),
+            ] {
+                cases.push(cop1_result(
+                    format!("{name} double {double} of {negative:#x} and the largest"),
+                    cop1_op(double, function),
+                    [max | negative, f4, FS | 1],
+                    returns(max | negative, FS | 1 | INEXACT),
+                ));
+            }
+        }
+    }
+    cases
+}
+
 /// A NaN has no integer. Whichever kind it is, the conversion raises
 /// Unimplemented Operation (nemu64-test `cop1`).
 fn cop1_nan_to_fixed_cases() -> Vec<Case> {
@@ -1601,6 +1661,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(cop0_control_move_cases());
     cases.extend(reserved_cop1_cases());
     cases.extend(cop1_operand_cases());
+    cases.extend(cop1_overflow_cases());
     cases.extend(cop1_nan_to_fixed_cases());
     cases.extend(cop1_long_range_cases());
     cases.extend(cop1_high_word_cases());

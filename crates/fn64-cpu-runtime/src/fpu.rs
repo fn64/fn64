@@ -79,16 +79,45 @@ pub fn is_denormal_d(bits: u64) -> bool {
 /// An exact subnormal has no IEEE rounding flags. The VR4300 still
 /// reports U+I on flushing it. Conversely, a tiny nonzero result rounded
 /// all the way to zero is identifiable only by apfloat's underflow status.
-fn flags_from_status(status: Status, tiny: bool) -> Flags {
+fn flags_from_status(status: Status, tiny: bool, overflow: bool) -> Flags {
     let underflow = tiny || status.contains(Status::UNDERFLOW);
     Flags {
         inexact: underflow || status.contains(Status::INEXACT),
         underflow,
-        overflow: status.contains(Status::OVERFLOW),
+        overflow: overflow || status.contains(Status::OVERFLOW),
         divbyzero: status.contains(Status::DIV_BY_ZERO),
         invalid: status.contains(Status::INVALID_OP),
         unimplemented: false,
     }
+}
+
+/// Whether `value`, rounded in a directed mode, overflowed to the largest finite
+/// number. apfloat calls that Inexact alone, and the VR4300 also raises Overflow
+/// (VR4300 User's Manual 8.2.5; the hashes of nemu64-test `cop1/randomized.rs`).
+/// A value that rounds to that number with an unbounded exponent did not
+/// overflow. `halved` is half the result, so its exponent still fits.
+fn overflowed_to_largest<F: Float>(
+    status: Status,
+    value: F,
+    halved: impl FnOnce() -> StatusAnd<F>,
+) -> bool {
+    status.contains(Status::INEXACT)
+        && value.is_largest()
+        && halved().value.abs() > F::largest().scalbn(-1)
+}
+
+fn sum_or_difference<F: Float>(
+    a: F,
+    b: F,
+    mode: Round,
+    op: impl Fn(F, F, Round) -> StatusAnd<F>,
+) -> (F, Flags) {
+    let StatusAnd { status, value } = op(a, b, mode);
+    // Next to an operand this large, a halved one that loses its last bit
+    // rounds the same way.
+    let overflow = overflowed_to_largest(status, value, || op(a.scalbn(-1), b.scalbn(-1), mode));
+    let flags = flags_from_status(status, value.is_denormal(), overflow);
+    (value, flags)
 }
 
 /// At the normal boundary, gradual underflow can round a tiny value up
@@ -106,7 +135,8 @@ fn product_or_quotient<F: Float>(
         || (status.contains(Status::INEXACT)
             && value.is_smallest_normalized()
             && op(a.scalbn(1), b, mode).value.abs() < F::smallest_normalized().scalbn(1));
-    (value, flags_from_status(status, tiny))
+    let overflow = overflowed_to_largest(status, value, || op(a.scalbn(-1), b, mode));
+    (value, flags_from_status(status, tiny, overflow))
 }
 
 /// Translate the 2-bit FCSR.RM field to apfloat's rounding attribute.
@@ -479,10 +509,13 @@ pub fn add_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     if let Some(unusable) = unusable_operand_s(a, b) {
         return unusable;
     }
-    let StatusAnd { status, value } =
-        Single::from_bits(a as u128).add_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    let bits = canon_s(value);
-    (bits, flags_from_status(status, is_denormal_s(bits)))
+    let (value, flags) = sum_or_difference(
+        Single::from_bits(a as u128),
+        Single::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Single::add_r,
+    );
+    (canon_s(value), flags)
 }
 
 /// `fd = fs - ft` (single).
@@ -490,10 +523,13 @@ pub fn sub_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
     if let Some(unusable) = unusable_operand_s(a, b) {
         return unusable;
     }
-    let StatusAnd { status, value } =
-        Single::from_bits(a as u128).sub_r(Single::from_bits(b as u128), round_of(fcsr_rm));
-    let bits = canon_s(value);
-    (bits, flags_from_status(status, is_denormal_s(bits)))
+    let (value, flags) = sum_or_difference(
+        Single::from_bits(a as u128),
+        Single::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Single::sub_r,
+    );
+    (canon_s(value), flags)
 }
 
 /// `fd = fs * ft` (single).
@@ -533,10 +569,13 @@ pub fn add_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     if let Some(unusable) = unusable_operand_d(a, b) {
         return unusable;
     }
-    let StatusAnd { status, value } =
-        Double::from_bits(a as u128).add_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    let bits = canon_d(value);
-    (bits, flags_from_status(status, is_denormal_d(bits)))
+    let (value, flags) = sum_or_difference(
+        Double::from_bits(a as u128),
+        Double::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Double::add_r,
+    );
+    (canon_d(value), flags)
 }
 
 /// `fd = fs - ft` (double).
@@ -544,10 +583,13 @@ pub fn sub_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
     if let Some(unusable) = unusable_operand_d(a, b) {
         return unusable;
     }
-    let StatusAnd { status, value } =
-        Double::from_bits(a as u128).sub_r(Double::from_bits(b as u128), round_of(fcsr_rm));
-    let bits = canon_d(value);
-    (bits, flags_from_status(status, is_denormal_d(bits)))
+    let (value, flags) = sum_or_difference(
+        Double::from_bits(a as u128),
+        Double::from_bits(b as u128),
+        round_of(fcsr_rm),
+        Double::sub_r,
+    );
+    (canon_d(value), flags)
 }
 
 /// `fd = fs * ft` (double).
