@@ -2468,6 +2468,15 @@ mod tests {
         }
     }
 
+    /// The issue clock is part of the recompiled CPU, which only `runtime-rom`
+    /// builds in.
+    fn select_issue_clock() {
+        #[cfg(feature = "runtime-rom")]
+        fn64_abi::select_issue_clock_for_tests();
+        #[cfg(not(feature = "runtime-rom"))]
+        panic!("the issue clock needs the `runtime-rom` feature");
+    }
+
     /// One field of the live pump on the issue clock.
     fn run_to_vi_edge() {
         let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
@@ -2578,7 +2587,7 @@ mod tests {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), av_synth_guest, 1, 10);
             }
             if opts.issue_clock {
-                fn64_abi::select_issue_clock_for_tests();
+                select_issue_clock();
             }
 
             let mut checkpoints = Vec::new();
@@ -2746,7 +2755,7 @@ mod tests {
                 boot_thread0(rdram.as_mut_ptr(), rdram.len(), av_synth_guest, 1, 10);
             }
             if opts.issue_clock {
-                fn64_abi::select_issue_clock_for_tests();
+                select_issue_clock();
             }
 
             let mut run_cfg = config;
