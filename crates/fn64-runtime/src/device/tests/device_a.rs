@@ -1162,7 +1162,7 @@ use super::*;
         fabric.prepare_dpc_commit(latched.token).unwrap().commit();
         assert_eq!(
             fabric.read_mmio(DPC_STATUS_REG).unwrap(),
-            DPC_STATUS_START_VALID
+            DPC_STATUS_START_VALID | DPC_STATUS_CBUF_READY | DPC_STATUS_RUNNING
         );
         let (next, _) = requested(fabric.write_mmio(DPC_END_REG, 0x410).unwrap());
         assert_eq!((next.start, next.end), (0x400, 0x410));
@@ -1223,7 +1223,7 @@ use super::*;
             };
             assert_eq!(
                 fabric.read_mmio(DPC_STATUS_REG).unwrap(),
-                new_mode | DPC_STATUS_START_VALID
+                new_mode | DPC_STATUS_START_VALID | DPC_STATUS_CBUF_READY | DPC_STATUS_RUNNING
             );
             let (next, tail) = requested(fabric.write_mmio(DPC_END_REG, 0x410).unwrap());
             assert_eq!((next.source, next.start, next.end), (new, 0x400, 0x410));
@@ -1290,7 +1290,7 @@ use super::*;
         parked.abandon_stalled_dpc();
         assert_eq!(
             parked.read_mmio(DPC_STATUS_REG).unwrap(),
-            DPC_STATUS_FREEZE
+            DPC_STATUS_FREEZE | DPC_STATUS_CBUF_READY
         );
 
         let mut live = fabric();
@@ -1300,7 +1300,10 @@ use super::*;
         live.abandon_stalled_dpc();
         assert_eq!(live.read_mmio(DPC_STATUS_REG).unwrap(), status);
         live.commit_dpc_submission(rest.token).unwrap();
-        assert_eq!(live.read_mmio(DPC_STATUS_REG).unwrap(), 0);
+        assert_eq!(
+            live.read_mmio(DPC_STATUS_REG).unwrap(),
+            DPC_STATUS_CBUF_READY | DPC_STATUS_RUNNING
+        );
     }
 
     /// START opens a new stream, so a parked tail from the old one is dropped.
@@ -1508,7 +1511,7 @@ use super::*;
             .unwrap();
         assert_eq!(
             fabric.read_mmio(DPC_STATUS_REG).unwrap(),
-            DPC_STATUS_XBUS_DMEM_DMA | DPC_STATUS_FREEZE | DPC_STATUS_FLUSH
+            DPC_STATUS_XBUS_DMEM_DMA | DPC_STATUS_FREEZE | DPC_STATUS_FLUSH | DPC_STATUS_CBUF_READY
         );
         fabric.write_mmio(DPC_START_REG, 0x20).unwrap();
         assert_eq!(

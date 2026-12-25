@@ -560,15 +560,9 @@ impl RspArchitecturalState {
         &self.dp_submissions
     }
 
-    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
-    /// `DMA_BUSY`, `CMD_BUSY`) against the live fabric `DPC_STATUS` value so a
-    /// retained snapshot cannot resurrect retired busy bits on resume or halt.
+    /// Refresh fabric-owned transaction and pipeline flags in the RSP snapshot.
     pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
-        const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
-            | fn64_runtime::DPC_STATUS_DMA_BUSY
-            | fn64_runtime::DPC_STATUS_CMD_BUSY;
-        self.dp_status =
-            (self.dp_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
+        fn64_runtime::device::sync_dpc_transaction_status(&mut self.dp_status, live_dpc_status);
     }
 }
 
@@ -835,8 +829,7 @@ impl RspMachineState {
         self.diagnostic_steps
     }
 
-    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
-    /// `DMA_BUSY`, `CMD_BUSY`) in this retained machine snapshot.
+    /// Refresh fabric-owned transaction and pipeline flags in the RSP snapshot.
     pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
         self.architectural
             .sync_dpc_transaction_status(live_dpc_status);
@@ -1168,14 +1161,9 @@ impl<'a> RspMachine<'a> {
         self.sp_status = status;
     }
 
-    /// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
-    /// `DMA_BUSY`, `CMD_BUSY`) against the live fabric `DPC_STATUS` value.
+    /// Refresh fabric-owned transaction and pipeline flags in the RSP snapshot.
     pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
-        const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
-            | fn64_runtime::DPC_STATUS_DMA_BUSY
-            | fn64_runtime::DPC_STATUS_CMD_BUSY;
-        self.dp_status =
-            (self.dp_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
+        fn64_runtime::device::sync_dpc_transaction_status(&mut self.dp_status, live_dpc_status);
     }
 
     /// Overlay the registers owned authoritatively by the outer device

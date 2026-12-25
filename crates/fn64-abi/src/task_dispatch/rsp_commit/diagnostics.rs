@@ -287,19 +287,12 @@ pub(super) fn rsp_dpc_registers_differ(
     )
 }
 
-/// Synchronize fabric-owned live DPC transaction status bits (`END_VALID`,
-/// `DMA_BUSY`, `CMD_BUSY`) after joining an async render batch so a subsequent
-/// RSP register commit with zero new submissions does not resurrect retired
-/// busy bits inherited from the pre-join fabric snapshot.
+/// Refresh the RSP snapshot after a render join even with no new submissions.
 pub(super) fn sync_post_join_dpc_transaction_status(
     registers: &mut fn64_runtime::RspExecutionState,
     live_dpc_status: u32,
 ) {
-    const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
-        | fn64_runtime::DPC_STATUS_DMA_BUSY
-        | fn64_runtime::DPC_STATUS_CMD_BUSY;
-    registers.dpc_status =
-        (registers.dpc_status & !DPC_LIVE_TX_BITS) | (live_dpc_status & DPC_LIVE_TX_BITS);
+    fn64_runtime::device::sync_dpc_transaction_status(&mut registers.dpc_status, live_dpc_status);
 }
 
 /// One hardware command stream assembled from consecutive DPC submissions.

@@ -1132,8 +1132,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 received_token: token,
             });
         }
-        self.dpc.current = pending.submission.end;
-        self.dpc.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
+        self.dpc.commit_range(pending.submission.end);
         // A completed dispatch consumed any tail it was resuming.
         self.stalled_dpc = None;
         self.pending_dpc = None;

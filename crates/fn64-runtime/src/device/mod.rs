@@ -39,6 +39,10 @@ pub const PI_STATUS_INTERRUPT: u32 = 1 << 3;
 pub const DPC_STATUS_XBUS_DMEM_DMA: u32 = 1;
 pub const DPC_STATUS_FREEZE: u32 = 1 << 1;
 pub const DPC_STATUS_FLUSH: u32 = 1 << 2;
+const DPC_STATUS_START_GCLK: u32 = 1 << 3;
+const DPC_STATUS_PIPE_BUSY: u32 = 1 << 5;
+const DPC_STATUS_RUNNING: u32 = DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY;
+const DPC_STATUS_CBUF_READY: u32 = 1 << 7;
 pub const DPC_STATUS_CMD_BUSY: u32 = 1 << 6;
 pub const DPC_STATUS_DMA_BUSY: u32 = 1 << 8;
 pub const DPC_STATUS_END_VALID: u32 = 1 << 9;
@@ -221,6 +225,15 @@ fn apply_device_clear_set_pair(
     if command & (1 << set_command_bit) != 0 {
         *state |= state_mask;
     }
+}
+
+/// A renderer join can start the pipeline after the RSP took its snapshot.
+/// FullSync can clear it while an RSP poll sleeps. Refresh both transitions
+/// from the fabric without overwriting the RSP's modes or START latch.
+pub fn sync_dpc_transaction_status(status: &mut u32, live: u32) {
+    const FABRIC_BITS: u32 =
+        DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY | DPC_STATUS_RUNNING;
+    *status = (*status & !FABRIC_BITS) | (live & FABRIC_BITS);
 }
 
 /// Apply the three DPC STATUS mode clear/set command pairs (xbus, freeze,
@@ -1264,6 +1277,14 @@ pub(crate) struct DpcRegisters {
 }
 
 impl DpcRegisters {
+    // Completing a fetch frees the command buffer. The pipeline and its
+    // clock stay live until FullSync (HARDWARE-AMBIGUITY.md, 55).
+    fn commit_range(&mut self, end: u32) {
+        self.current = end;
+        self.status |= DPC_STATUS_RUNNING;
+        self.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
+    }
+
     /// Advance the performance counters across `[from, to)`, during which the
     /// DP busy state was constant.
     ///

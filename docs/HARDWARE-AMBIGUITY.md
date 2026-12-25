@@ -1876,3 +1876,23 @@ that path.
 - **Affected ROMs.** None known. The corpus was not searched.
 - **Capture.** Read each chip at handoff on several boards, with register
   select both clear and set, through both CPU aliases.
+
+## 55. DPC status between END and FullSync
+
+- **Decision.** `DeviceFabric` reports command buffer ready on reads. It
+  models no capacity stall. An unfrozen END equal to CURRENT starts the
+  graphics clock and pipeline even with no commands. Committed batches leave
+  both flags set until FullSync completes with no later retirement queued.
+  The RSP refreshes these flags from the fabric after a renderer join and
+  when a suspended poll resumes. DMA and command busy keep their existing lifetimes.
+- **Sources.** MIT nemu64-test 3.0.0
+  [RDP STATUS](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rdp/mod.rs)
+  observes 0xa8 after an empty END and after PipeSync, 0x80 after FullSync
+  and 0x81 after FullSync on XBUS. ISC ares
+  [RDP I/O](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/rdp/io.cpp)
+  gives the bit layout but skips an empty range.
+- **Alternatives.** Track command buffer capacity and the individual clock
+  edges for fetch, pipeline drain and a subsequent submission.
+- **Affected ROMs.** None known. The corpus was not searched.
+- **Capture.** Poll STATUS and CURRENT across two queued lists, varying
+  FullSync placement, FREEZE and END timing. Record the DP interrupt edge.

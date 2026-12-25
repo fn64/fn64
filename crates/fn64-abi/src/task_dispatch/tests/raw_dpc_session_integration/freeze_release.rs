@@ -666,9 +666,11 @@ fn a_bus_change_at_the_release_leaves_the_parked_command_on_its_own_bus() {
             dpc_write(DPC_END, NEW_LIST + 8);
             settle();
             let done = dpc();
+            // The second list has only LoadSync. PIPE_BUSY and START_GCLK
+            // stay set until a FullSync on the new bus.
             assert_eq!(
                 (done.current, done.end, done.status),
-                (NEW_LIST + 8, NEW_LIST + 8, new_mode),
+                (NEW_LIST + 8, NEW_LIST + 8, new_mode | 0x28),
                 "{case}"
             );
             assert_eq!(*lists.borrow(), [old_list, load_sync().to_vec()], "{case}");

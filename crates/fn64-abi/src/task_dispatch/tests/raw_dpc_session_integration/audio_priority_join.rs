@@ -1515,6 +1515,8 @@ fn field_costs_charge_the_real_drawing_join_inside_sound() {
     );
 }
 
+const PIPE_AND_CLOCK: u32 = (1 << 5) | (1 << 3);
+
 #[test]
 fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     crate::load_rom(Vec::new());
@@ -1548,11 +1550,12 @@ fn raw_kick_mutating_dp_end_with_zero_submissions_joins_async_render_cleanly() {
     crate::pi::set_live_sp_pc(0);
     unsafe { dispatch_raw_rsp_start(rdram.as_mut_ptr(), 0) };
 
-    // Joining retired the prior async batch, committed the new DP_END, and did
-    // NOT resurrect retired transaction busy/valid status bits.
+    // Join commits the range, but the pipeline stays live until FullSync.
     assert!(!async_lle_render_pending());
+    assert!(device_now() < first.deadline);
     with_host(|host| {
         let snap = host.device_fabric.snapshot();
+        assert_eq!(snap.dpc_status & PIPE_AND_CLOCK, PIPE_AND_CLOCK);
         assert_eq!(snap.dpc_end, lower_end);
         assert_eq!(
             snap.dpc_status
@@ -1735,6 +1738,15 @@ fn join_then_suspend(measure: bool) {
 
 #[test]
 fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits() {
+    retire_while_polling(false);
+}
+
+#[test]
+fn resumed_poll_keeps_pipeline_idle_after_full_sync() {
+    retire_while_polling(true);
+}
+
+fn retire_while_polling(running: bool) {
     const DPC_LIVE_TX_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
         | fn64_runtime::DPC_STATUS_DMA_BUSY
         | fn64_runtime::DPC_STATUS_CMD_BUSY;
@@ -1746,6 +1758,15 @@ fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
+    if running {
+        // An empty END starts the pipeline before the signal poll suspends.
+        assert!(crate::pi::write_live_device_mmio(0xa410_0000, 0x100));
+        assert!(crate::pi::write_live_device_mmio(0xa410_0004, 0x100));
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().dpc_status) & PIPE_AND_CLOCK,
+            PIPE_AND_CLOCK
+        );
+    }
     let first = start_gated_batch(&mut rdram, &gate, 1);
     crate::advance_virtual_time(first.sp_done_at);
     assert!(async_lle_render_pending());
@@ -1779,7 +1800,8 @@ fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits
     assert!(!async_lle_render_pending());
     assert!(lle_poll_pending());
     assert_eq!(
-        with_host(|host| host.device_fabric.snapshot().dpc_status) & DPC_LIVE_TX_BITS,
+        with_host(|host| host.device_fabric.snapshot().dpc_status)
+            & (DPC_LIVE_TX_BITS | PIPE_AND_CLOCK),
         0
     );
 
@@ -1792,7 +1814,8 @@ fn poll_resume_after_retirement_during_suspension_does_not_resurrect_dpc_tx_bits
     crate::advance_virtual_time(device_now().max(crate::sim_time()) + 1);
     assert!(!lle_poll_pending());
     assert_eq!(
-        with_host(|host| host.device_fabric.snapshot().dpc_status) & DPC_LIVE_TX_BITS,
+        with_host(|host| host.device_fabric.snapshot().dpc_status)
+            & (DPC_LIVE_TX_BITS | PIPE_AND_CLOCK),
         0,
         "resumed poll after retirement during suspension must not resurrect DPC tx bits"
     );

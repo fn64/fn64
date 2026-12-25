@@ -412,3 +412,51 @@ fn a_ticket_names_exactly_its_own_retirement() {
         DeviceFault::UnknownDpcRetirement { token }
     );
 }
+
+#[test]
+fn dpc_run_flags_hold_until_full_sync_including_empty_end() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(64);
+    assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), 0x80);
+    fabric.write_mmio(DPC_STATUS_REG, 2).unwrap();
+    fabric.write_mmio(DPC_START_REG, START).unwrap();
+    fabric.write_mmio(DPC_END_REG, START).unwrap();
+    assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), 0xa9);
+    for (deadline, completion, expected) in [
+        (10, DpcRetirementCompletion::NoInterrupt, 0xa9),
+        (20, DpcRetirementCompletion::FullSync, 0x81),
+    ] {
+        let submission = admitted(&mut fabric);
+        let ticket = fabric
+            .hand_off_dpc_batch(submission.token, Cycles::new(10), completion)
+            .unwrap();
+        fabric.commit_dpc_submission(submission.token).unwrap();
+        fabric.redeem_dpc_retirement(ticket).unwrap();
+        fabric.advance_to(at(deadline), &mut rdram).unwrap();
+        assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), expected);
+    }
+}
+
+#[test]
+fn dpc_run_flags_survive_an_earlier_sync_and_clear_on_plain_dp_completion() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(64);
+    for (latency, completion) in [
+        (10, DpcRetirementCompletion::FullSync),
+        (20, DpcRetirementCompletion::NoInterrupt),
+    ] {
+        let submission = admitted(&mut fabric);
+        let ticket = fabric
+            .hand_off_dpc_batch(submission.token, Cycles::new(latency), completion)
+            .unwrap();
+        fabric.commit_dpc_submission(submission.token).unwrap();
+        fabric.redeem_dpc_retirement(ticket).unwrap();
+    }
+    for deadline in [10, 20] {
+        fabric.advance_to(at(deadline), &mut rdram).unwrap();
+        assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), 0xa9);
+    }
+    fabric.start_dp_full_sync(Cycles::new(10)).unwrap();
+    fabric.advance_to(at(30), &mut rdram).unwrap();
+    assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), 0x81);
+}

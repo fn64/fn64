@@ -532,7 +532,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             DPC_END_REG => Ok(self.dpc.end),
             DPC_CURRENT_REG => Ok(self.dpc.current),
             DPC_STATUS_REG => {
-                let value = self.dpc.status;
+                // The command buffer has no modelled capacity stall.
+                let value = self.dpc.status | DPC_STATUS_CBUF_READY;
                 crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
                 Ok(value)
             },
@@ -817,6 +818,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 // The RDP fetches while CURRENT < END, so an END at or below
                 // the effective start accepts the write and runs no commands.
                 if end <= start {
+                    if end == start && self.dpc.status & DPC_STATUS_FREEZE == 0 {
+                        self.dpc.status |= DPC_STATUS_RUNNING;
+                    }
                     self.dpc.end = end;
                     self.dpc.current = start;
                     self.dpc.status &= !DPC_STATUS_START_VALID;
@@ -1679,6 +1683,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         "the pre-advance trap admits only redeemed retirements"
                     );
                     if retirement.completion == DpcRetirementCompletion::FullSync {
+                        if self.pending_dpc_retirements.is_empty() {
+                            self.dpc.status &= !DPC_STATUS_RUNNING;
+                        }
                         if self.pending_dp == Some(token) {
                             // Hand the DP slot to a FullSync retirement queued
                             // behind this one; it reserved nothing itself.
@@ -1703,6 +1710,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         continue;
                     }
                     self.pending_dp = None;
+                    if self.pending_dpc_retirements.is_empty() {
+                        self.dpc.status &= !DPC_STATUS_RUNNING;
+                    }
                     let completion = RcpTaskCompletion::Dp;
                     self.record(DeviceTraceKind::RcpTaskComplete(completion));
                     self.raise_interrupt(InterruptSource::Dp);
@@ -2096,8 +2106,7 @@ impl ReadyDpcFabricCommit<'_> {
     /// already guarantees), and `Drop` checks `armed` exactly once to decide
     /// whether it, not `commit`, is the one performing a write.
     pub fn commit(mut self) {
-        self.dpc.current = self.end;
-        self.dpc.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
+        self.dpc.commit_range(self.end);
         *self.pending_dpc = None;
         // A completed dispatch consumed any tail it was resuming. `Drop`
         // keeps the tail: a rolled-back continuation must still resume it.
