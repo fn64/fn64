@@ -2191,4 +2191,361 @@ mod tests {
             |fact| matches!(fact, Fact::RomMapping { bank, .. } if bank.starts_with("request_dma_"))
         ));
     }
+
+    fn encode_v64(z64: &[u8]) -> Vec<u8> {
+        let mut out = z64.to_vec();
+        for pair in out.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        out
+    }
+
+    fn encode_n64(z64: &[u8]) -> Vec<u8> {
+        let mut out = z64.to_vec();
+        for word in out.chunks_exact_mut(4) {
+            word.reverse();
+        }
+        out
+    }
+
+    fn assert_seq_and_par_identical(
+        bytes: &[u8],
+        limits: AutoDiscoveryLimits,
+    ) -> AutoDiscoveryDetailed {
+        AUTO_DISCOVERY_WORK.with(|work| work.set(AutoDiscoveryWork::default()));
+        let seq = run_discovery_auto_with_options_detailed(
+            bytes,
+            AutoDiscoveryOptions {
+                limits,
+                candidate_concurrency: 1,
+            },
+        )
+        .expect("sequential auto discovery succeeds");
+        assert_eq!(
+            AUTO_DISCOVERY_WORK.with(std::cell::Cell::get),
+            AutoDiscoveryWork {
+                normalizations: 1,
+                harvests: 1,
+            },
+            "sequential auto discovery must normalize and harvest exactly once"
+        );
+
+        for concurrency in [0, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, 64] {
+            AUTO_DISCOVERY_WORK.with(|work| work.set(AutoDiscoveryWork::default()));
+            let run = run_discovery_auto_with_options_detailed(
+                bytes,
+                AutoDiscoveryOptions {
+                    limits,
+                    candidate_concurrency: concurrency,
+                },
+            )
+            .expect("auto discovery succeeds");
+            assert_eq!(
+                AUTO_DISCOVERY_WORK.with(std::cell::Cell::get),
+                AutoDiscoveryWork {
+                    normalizations: 1,
+                    harvests: 1,
+                },
+                "concurrency={concurrency} must normalize and harvest exactly once on calling thread"
+            );
+            assert_eq!(seq.discovery.rom.sha256, run.discovery.rom.sha256);
+            assert_eq!(seq.discovery.rom.bytes, run.discovery.rom.bytes);
+            assert_eq!(seq.discovery.rom.source_byte_order, run.discovery.rom.source_byte_order);
+            assert_eq!(seq.discovery.selected, run.discovery.selected);
+            assert_eq!(seq.discovery.outcomes, run.discovery.outcomes);
+            assert_eq!(
+                serde_json::to_vec(&seq.discovery.facts).unwrap(),
+                serde_json::to_vec(&run.discovery.facts).unwrap(),
+                "facts must be bit-for-bit identical for concurrency={concurrency}"
+            );
+            assert_eq!(seq.overlay_recovery, run.overlay_recovery);
+            assert_eq!(
+                run.overlay_recovery.is_some(),
+                run.discovery.selected == DiscoveryStrategy::RecoveredOverlays
+            );
+        }
+        seq
+    }
+
+    fn make_synthetic_recovered_overlays_rom() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x8000];
+        put_u32(&mut bytes, 0, 0x8037_1240);
+        put_u32(&mut bytes, 8, 0x8000_0400);
+        let descriptors = [
+            (0x4000u32, 0x5000u32, 0x8010_0000u32),
+            (0x5000u32, 0x6000u32, 0x8011_0000u32),
+        ];
+        for (index, (rom_start, rom_end, vram)) in descriptors.into_iter().enumerate() {
+            let base = 0x2000 + index * 0x24;
+            put_u32(&mut bytes, base, rom_start);
+            put_u32(&mut bytes, base + 4, rom_end);
+            put_u32(&mut bytes, base + 8, vram);
+            plant_delta_admissible_region(&mut bytes, rom_start as usize, vram);
+        }
+        bytes
+    }
+
+    fn make_synthetic_vrom_rom(extra_file_table_record: Option<[u32; 4]>) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0xf000];
+        put_u32(&mut bytes, 0, 0x8037_1240);
+        put_u32(&mut bytes, 8, 0x8000_0400);
+        let mut records = vec![
+            [0x0000u32, 0x3000, 0x0000, 0x0000],
+            [0x3000, 0x6000, 0x8000, 0x0000],
+            [0x6000, 0x9000, 0xb000, 0x0000],
+        ];
+        if let Some(extra) = extra_file_table_record {
+            records.push(extra);
+        }
+        for (index, fields) in records.into_iter().enumerate() {
+            for (field, value) in fields.into_iter().enumerate() {
+                put_u32(&mut bytes, 0x2000 + index * 0x10 + field * 4, value);
+            }
+        }
+        for (index, (vrom_start, vrom_end, vram)) in
+            [(0x6000u32, 0x6800u32, 0x8002_0000u32), (0x7000, 0x7800, 0x8003_0000)]
+                .into_iter()
+                .enumerate()
+        {
+            let base = 0x8000 + index * 0x1c;
+            put_u32(&mut bytes, base, vrom_start);
+            put_u32(&mut bytes, base + 4, vrom_end);
+            put_u32(&mut bytes, base + 8, vram);
+            let physical = 0xb000 + (vrom_start - 0x6000) as usize;
+            plant_delta_admissible_region(&mut bytes, physical, vram);
+        }
+        bytes
+    }
+
+    fn make_synthetic_untabled_rom() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x30000];
+        put_u32(&mut bytes, 0, 0x8037_1240);
+        put_u32(&mut bytes, 8, 0x8000_0400);
+        // Populate two adjacent 0x10000 windows with consistent jal-to-prologue
+        // delta votes so UntabledDeltaVote admits a supported region.
+        let base_rom = 0x10000usize;
+        let base_va = 0x8010_0000u32;
+        for window in 0..2 {
+            let off = base_rom + window * 0x10000;
+            let va = base_va + (window as u32) * 0x10000;
+            plant_delta_admissible_region(&mut bytes, off, va);
+            plant_delta_admissible_region(&mut bytes, off + 0x400, va + 0x400);
+        }
+        bytes
+    }
+
+    #[test]
+    fn auto_discovery_parallel_matches_sequential_across_strategies_and_byte_orders() {
+        let cases = [
+            (
+                "boot_bank_open",
+                make_test_rom(),
+                DiscoveryStrategy::BootBankOpen,
+            ),
+            (
+                "recovered_overlays",
+                make_synthetic_recovered_overlays_rom(),
+                DiscoveryStrategy::RecoveredOverlays,
+            ),
+            (
+                "recovered_vrom",
+                make_synthetic_vrom_rom(None),
+                DiscoveryStrategy::RecoveredVrom,
+            ),
+            (
+                "untabled_delta_vote",
+                make_synthetic_untabled_rom(),
+                DiscoveryStrategy::UntabledDeltaVote,
+            ),
+        ];
+
+        for (label, z64, expected_strategy) in cases {
+            let base = assert_seq_and_par_identical(&z64, AutoDiscoveryLimits::default());
+            assert_eq!(
+                base.discovery.selected, expected_strategy,
+                "{label}: unexpected selected strategy"
+            );
+            let outcome_strategies: Vec<DiscoveryStrategy> =
+                base.discovery.outcomes.iter().map(|o| o.strategy).collect();
+            match expected_strategy {
+                DiscoveryStrategy::RecoveredVrom | DiscoveryStrategy::RecoveredOverlays => {
+                    assert_eq!(
+                        outcome_strategies,
+                        vec![
+                            DiscoveryStrategy::BootBankOpen,
+                            DiscoveryStrategy::RecoveredVrom,
+                            DiscoveryStrategy::RecoveredOverlays,
+                        ],
+                        "{label}: winning table strategy must not run fallback chain"
+                    );
+                }
+                DiscoveryStrategy::BootBankOpen | DiscoveryStrategy::UntabledDeltaVote => {
+                    assert_eq!(
+                        outcome_strategies,
+                        vec![
+                            DiscoveryStrategy::BootBankOpen,
+                            DiscoveryStrategy::RecoveredVrom,
+                            DiscoveryStrategy::RecoveredOverlays,
+                            DiscoveryStrategy::BootPiDma,
+                            DiscoveryStrategy::BootTlbAlias,
+                            DiscoveryStrategy::UntabledDeltaVote,
+                        ],
+                        "{label}: no-winner path must evaluate full fallback chain in order"
+                    );
+                }
+                _ => {}
+            }
+            let base_facts = serde_json::to_vec(&base.discovery.facts).unwrap();
+
+            for (order_label, encoded) in [("v64", encode_v64(&z64)), ("n64", encode_n64(&z64))] {
+                let other = assert_seq_and_par_identical(&encoded, AutoDiscoveryLimits::default());
+                assert_eq!(
+                    base.discovery.rom.sha256, other.discovery.rom.sha256,
+                    "{label}/{order_label}: normalized ROM sha256 mismatch"
+                );
+                assert_eq!(
+                    base.discovery.selected, other.discovery.selected,
+                    "{label}/{order_label}: selected strategy mismatch"
+                );
+                assert_eq!(
+                    base.discovery.outcomes, other.discovery.outcomes,
+                    "{label}/{order_label}: ordered outcomes mismatch"
+                );
+                assert_eq!(
+                    base_facts,
+                    serde_json::to_vec(&other.discovery.facts).unwrap(),
+                    "{label}/{order_label}: facts mismatch"
+                );
+                assert_eq!(
+                    base.overlay_recovery, other.overlay_recovery,
+                    "{label}/{order_label}: overlay recovery mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_discovery_exact_vrom_vs_overlay_tie_stays_vrom() {
+        // Construct a single ROM where RecoveredVrom admits 1 table with 2
+        // proven mappings AND RecoveredOverlays admits 1 table with 2 proven
+        // mappings. On an exact (proven_mappings, admitted_tables) tie, VROM
+        // must remain the winner (strict improvement required for Overlays).
+        let mut tie_rom = make_synthetic_vrom_rom(None);
+        tie_rom.resize(0x18000, 0);
+        let overlay_descriptors = [
+            (0x12000u32, 0x13000u32, 0x8020_0000u32),
+            (0x13000u32, 0x14000u32, 0x8021_0000u32),
+        ];
+        for (index, (rom_start, rom_end, vram)) in overlay_descriptors.into_iter().enumerate() {
+            let base = 0x10000 + index * 0x24;
+            put_u32(&mut tie_rom, base, rom_start);
+            put_u32(&mut tie_rom, base + 4, rom_end);
+            put_u32(&mut tie_rom, base + 8, vram);
+            plant_delta_admissible_region(&mut tie_rom, rom_start as usize, vram);
+        }
+
+        let tie_result = assert_seq_and_par_identical(&tie_rom, AutoDiscoveryLimits::default());
+        let vrom_outcome = tie_result
+            .discovery
+            .outcomes
+            .iter()
+            .find(|o| o.strategy == DiscoveryStrategy::RecoveredVrom)
+            .expect("VROM outcome recorded");
+        let overlay_outcome = tie_result
+            .discovery
+            .outcomes
+            .iter()
+            .find(|o| o.strategy == DiscoveryStrategy::RecoveredOverlays)
+            .expect("Overlay outcome recorded");
+        assert_eq!(vrom_outcome.proven_mappings, 2);
+        assert_eq!(vrom_outcome.admitted_tables, 1);
+        assert_eq!(overlay_outcome.proven_mappings, 2);
+        assert_eq!(overlay_outcome.admitted_tables, 1);
+        assert_eq!(
+            tie_result.discovery.selected,
+            DiscoveryStrategy::RecoveredVrom,
+            "exact VROM vs Overlay tie on (proven_mappings, admitted_tables) must stay VROM"
+        );
+        assert!(
+            tie_result.overlay_recovery.is_none(),
+            "non-winning overlay recovery must not be retained when VROM wins"
+        );
+
+        // Adding a 3rd proven overlay record gives Overlays (3, 1) > (2, 1):
+        // Overlays must now win strictly and retain its OverlayRecovery.
+        let mut overlay_wins_rom = tie_rom;
+        let base = 0x10000 + 2 * 0x24;
+        put_u32(&mut overlay_wins_rom, base, 0x14000);
+        put_u32(&mut overlay_wins_rom, base + 4, 0x15000);
+        put_u32(&mut overlay_wins_rom, base + 8, 0x8022_0000);
+        plant_delta_admissible_region(&mut overlay_wins_rom, 0x14000, 0x8022_0000);
+
+        let overlay_result =
+            assert_seq_and_par_identical(&overlay_wins_rom, AutoDiscoveryLimits::default());
+        assert_eq!(
+            overlay_result.discovery.selected,
+            DiscoveryStrategy::RecoveredOverlays
+        );
+        assert!(overlay_result.overlay_recovery.is_some());
+    }
+
+    #[test]
+    fn auto_discovery_rejected_inputs_and_limit_hits_match_sequential_and_parallel() {
+        for bad in [vec![0u8; 4], vec![0x11u8; 0x2000], {
+            let mut odd = vec![0u8; 0x2001];
+            put_u32(&mut odd, 0, 0x8037_1240);
+            odd
+        }] {
+            for concurrency in [1, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY] {
+                AUTO_DISCOVERY_WORK.with(|work| work.set(AutoDiscoveryWork::default()));
+                let err = run_discovery_auto_with_options_detailed(
+                    &bad,
+                    AutoDiscoveryOptions {
+                        limits: AutoDiscoveryLimits::default(),
+                        candidate_concurrency: concurrency,
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(
+                    AUTO_DISCOVERY_WORK.with(std::cell::Cell::get),
+                    AutoDiscoveryWork {
+                        normalizations: 1,
+                        harvests: 0,
+                    },
+                    "rejected input must fail at normalization before harvesting"
+                );
+                assert!(matches!(
+                    err,
+                    RomRejectReason::TooSmall { .. }
+                        | RomRejectReason::UnknownMagic { .. }
+                        | RomRejectReason::NotWordAligned { .. }
+                ));
+            }
+        }
+
+        const HUGE_FILE_BYTES: u32 = 0x0800_0000;
+        let mut bounded = make_synthetic_vrom_rom(Some([
+            0x9000,
+            0x9000 + HUGE_FILE_BYTES,
+            0xe000,
+            0xe010,
+        ]));
+        bounded[0xe000..0xe004].copy_from_slice(b"Yaz0");
+        put_u32(&mut bounded, 0xe004, HUGE_FILE_BYTES);
+
+        let limits = AutoDiscoveryLimits {
+            vrom_materialization: file_table::VromMaterializationLimits {
+                max_decoded_file_bytes: 0x4000,
+            },
+        };
+        let detailed = assert_seq_and_par_identical(&bounded, limits);
+        let vrom = detailed
+            .discovery
+            .outcomes
+            .iter()
+            .find(|o| o.strategy == DiscoveryStrategy::RecoveredVrom)
+            .expect("VROM outcome recorded");
+        assert_eq!(vrom.decoded_file_limit_hits, 1);
+        assert_eq!(detailed.discovery.selected, DiscoveryStrategy::RecoveredVrom);
+    }
 }

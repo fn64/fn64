@@ -3915,4 +3915,208 @@ mod tests {
             "unexpected error for RecoveredOverlays with proven overlay banks: {err}"
         );
     }
+
+    #[test]
+    fn prepare_rom_recompile_reuses_overlay_recovery_without_duplicate_scan_and_preserves_shards() {
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FunctionEntryEvidence,
+            ProofState, RomAddressSpace,
+        };
+        use fn64_discover::{
+            run_discovery_auto_with_options_detailed, AutoDiscoveryLimits, AutoDiscoveryOptions,
+            MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY,
+        };
+
+        let put = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let jal = |target: u32| 0x0c00_0000 | ((target >> 2) & 0x03ff_ffff);
+
+        // Synthetic AKI-family 9-word overlay ROM:
+        // - boot bank at ROM 0x1000..0x2000 -> VA 0x8000_0400 calling overlay_0 (0x8010_0000)
+        // - 9-word descriptor table at ROM 0x2000 (stride 0x24, 2 overlays)
+        // - overlay_0 at ROM 0x4000..0x5000 -> VA 0x8010_0000 (text 0x8010_0000..0x8010_0800, data 0x8010_0800..0x8010_1000, bss ..0x8010_1400)
+        // - overlay_1 at ROM 0x5000..0x6000 -> VA 0x8010_0000 (same slot, mutually exclusive)
+        let mut z64 = vec![0u8; 0x8000];
+        put(&mut z64, 0x00, 0x8037_1240);
+        put(&mut z64, 0x08, 0x8000_0400);
+
+        // Boot function at 0x8000_0400: jal 0x8010_0000; nop; jr $ra; nop
+        put(&mut z64, 0x1000, 0x27bd_ffe8); // addiu $sp, $sp, -24
+        put(&mut z64, 0x1004, 0xafbf_0014); // sw $ra, 20($sp)
+        put(&mut z64, 0x1008, jal(0x8010_0000));
+        put(&mut z64, 0x100c, 0x0000_0000); // nop
+        put(&mut z64, 0x1010, 0x8fbf_0014); // lw $ra, 20($sp)
+        put(&mut z64, 0x1014, 0x03e0_0008); // jr $ra
+        put(&mut z64, 0x1018, 0x27bd_0018); // addiu $sp, $sp, 24
+
+        let write_overlay =
+            |buf: &mut [u8], table_off: usize, rom_start: u32, vram: u32, tag: u16| {
+                let rom_end = rom_start + 0x1000;
+                let text_start = vram;
+                let text_end = vram + 0x800;
+                let data_start = text_end;
+                let data_end = vram + 0x1000;
+                let bss_start = data_end;
+                let bss_end = data_end + 0x400;
+                let words = [
+                    rom_start, rom_end, vram, text_start, text_end, data_start, data_end,
+                    bss_start, bss_end,
+                ];
+                for (i, w) in words.iter().enumerate() {
+                    put(buf, table_off + i * 4, *w);
+                }
+                // Delta-admissible overlay code with real prologues and returns.
+                let base = rom_start as usize;
+                put(buf, base, jal(vram + 0x40));
+                put(buf, base + 4, 0x0000_0000);
+                put(buf, base + 8, jal(vram + 0x90));
+                put(buf, base + 12, 0x0000_0000);
+                put(buf, base + 16, jal(vram + 0x100));
+                put(buf, base + 20, 0x0000_0000);
+                put(buf, base + 24, 0x03e0_0008);
+                put(buf, base + 28, 0x2402_0000 | u32::from(tag)); // addiu $v0, $zero, tag
+                for off in [0x20usize, 0x24, 0x28, 0x2c] {
+                    put(buf, base + off, 0x3c04_0000 | (vram >> 16));
+                }
+                for fn_off in [0x40usize, 0x90, 0x100] {
+                    put(buf, base + fn_off, 0x27bd_ffe0);
+                    put(buf, base + fn_off + 4, 0x03e0_0008);
+                    put(buf, base + fn_off + 8, 0x27bd_0020);
+                }
+            };
+        write_overlay(&mut z64, 0x2000, 0x4000, 0x8010_0000, 1);
+        write_overlay(&mut z64, 0x2024, 0x5000, 0x8010_0000, 2);
+
+        let seed_boot_bank = |facts: &mut FactDb| {
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x2000,
+                va_start: 0x8000_0400,
+                va_end: 0x8000_1400,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "synthetic_boot_mapping",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, 0x8000_0400);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, claim],
+                    "synthetic_boot_entry",
+                )
+                .unwrap();
+        };
+
+        let snapshot_pipeline = |bytes: &[u8], concurrency: usize, reuse_recovery: bool| {
+            let detailed = run_discovery_auto_with_options_detailed(
+                bytes,
+                AutoDiscoveryOptions {
+                    limits: AutoDiscoveryLimits::default(),
+                    candidate_concurrency: concurrency,
+                },
+            )
+            .expect("synthetic overlay ROM discovers");
+            assert_eq!(
+                detailed.discovery.selected,
+                DiscoveryStrategy::RecoveredOverlays
+            );
+            assert!(detailed.overlay_recovery.is_some());
+
+            let mut facts = detailed.discovery.facts.clone();
+            seed_boot_bank(&mut facts);
+
+            OVERLAY_RECOVERY_REDERIVE_CALLS.with(|c| c.set(0));
+            let recovery_arg = reuse_recovery
+                .then_some(detailed.overlay_recovery.as_ref())
+                .flatten();
+            let prepared = prepare_rom_recompile(
+                &detailed.discovery.rom,
+                facts,
+                detailed.discovery.selected,
+                recovery_arg,
+                None,
+            )
+            .expect("synthetic overlay ROM prepares");
+            let rederive_calls = OVERLAY_RECOVERY_REDERIVE_CALLS.with(std::cell::Cell::get);
+            assert_eq!(rederive_calls, usize::from(!reuse_recovery));
+            assert_eq!(prepared.timings.overlay_recovery_reused, reuse_recovery);
+            if reuse_recovery {
+                assert_eq!(prepared.timings.overlay_recovery_secs, 0.0);
+            }
+            assert!(!prepared.overlay_text.is_empty());
+
+            let resident = prepared
+                .materialized
+                .iter()
+                .find(|bank| bank.bank == prepared.resident)
+                .expect("resident bank materialized");
+            let plan = overlay_banks::plan(&overlay_banks::OverlayPlanInput {
+                rom: &detailed.discovery.rom,
+                physical: &prepared.physical,
+                resident,
+                materialized: &prepared.materialized,
+                text: &prepared.overlay_text,
+            })
+            .expect("overlay plan succeeds");
+            let shards = plan.emit().expect("overlay plan emits shards");
+            let units = plan_compile_units(&shards);
+            let mut hasher = Sha256::new();
+            for unit in &units {
+                let source = render_shard_source(unit, &shards);
+                update_len_prefixed(&mut hasher, source.as_bytes());
+            }
+            let shard_digest = format!("{:x}", hasher.finalize());
+            let unit_boundaries: Vec<Vec<usize>> =
+                units.iter().map(|u| u.shard_indices.clone()).collect();
+            let pack_json = prepared.pack_json_bytes().unwrap();
+            (
+                detailed.discovery.selected,
+                detailed.discovery.outcomes,
+                serde_json::to_vec(&detailed.discovery.facts).unwrap(),
+                prepared.overlay_text,
+                prepared.board,
+                pack_json,
+                plan.excluded.clone(),
+                plan.image_words(),
+                plan.gap_words(),
+                unit_boundaries,
+                shard_digest,
+            )
+        };
+
+        let mut v64 = z64.clone();
+        for pair in v64.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        let mut n64 = z64.clone();
+        for word in n64.chunks_exact_mut(4) {
+            word.reverse();
+        }
+
+        let seq_rederived = snapshot_pipeline(&z64, 1, false);
+        let seq_reused = snapshot_pipeline(&z64, 1, true);
+        let par_reused_z64 = snapshot_pipeline(&z64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
+        let par_reused_v64 = snapshot_pipeline(&v64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
+        let par_reused_n64 = snapshot_pipeline(&n64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
+
+        assert_eq!(seq_rederived, seq_reused);
+        assert_eq!(seq_rederived, par_reused_z64);
+        assert_eq!(seq_rederived, par_reused_v64);
+        assert_eq!(seq_rederived, par_reused_n64);
+    }
 }

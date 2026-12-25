@@ -1050,6 +1050,12 @@ mod tests {
             Args::try_parse_from(args).unwrap().profile,
             BuildProfile::Gate
         );
+        assert!(!Args::try_parse_from(args).unwrap().prep_timings);
+        assert!(
+            Args::try_parse_from(args.into_iter().chain(["--prep-timings"]))
+                .unwrap()
+                .prep_timings
+        );
         for &profile in BuildProfile::value_variants() {
             let name = profile.name();
             let parsed =
