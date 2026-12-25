@@ -10,6 +10,7 @@ mod panic_counters;
 #[cfg(feature = "turn-check")]
 pub mod turn_check;
 pub use boot::GeneratedProgram;
+use fn64_runtime::CacheModel;
 pub use fn64_runtime::TimingRevision;
 
 use fn64_boot_harness::field_replay::{
@@ -426,6 +427,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let mut host_kernel = false;
     let mut diag_entry_count: Option<u32> = None;
     let mut diag_ipl3_stage2 = false;
+    let mut caches = CacheModel::Coherent;
     let mut device_trace = false;
     let mut field_trace_path: Option<PathBuf> = None;
     let mut cpu_trace = false;
@@ -447,6 +449,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             "--only-guest-kernel" => only_guest_kernel = true,
             "--host-kernel" => host_kernel = true,
             "--diag-ipl3-stage2" => diag_ipl3_stage2 = true,
+            "--exact-cache" => caches = CacheModel::Exact,
             "--diag-entry-count" => {
                 diag_entry_count = Some(args.next().expect("--diag-entry-count").parse().unwrap())
             }
@@ -495,7 +498,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             other => panic!("unknown arg {other}"),
         }
     }
-    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH] [--debug-text PATH [--stop-after-text STRING]]");
+    let rom_path = rom_path.expect("usage: fn64-k10-probe --rom <path> [--fields N] [--timeout-secs S] [--pace-60hz] [--press-a-at FIELD] [--save-type sram|eeprom4k|eeprom16k|flash] [--sample-wait-pc] [--only-guest-kernel] [--host-kernel] [--diag-entry-count TICKS] [--diag-ipl3-stage2] [--exact-cache] [--device-trace] [--thread-pcs] [--diag-census PATH] [--field-trace PATH [--cpu-trace]] [--field-replay PATH] [--record PATH] [--debug-text PATH [--stop-after-text STRING]]");
 
     #[cfg(feature = "turn-check")]
     turn_check::start_comparing();
@@ -591,6 +594,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             save_storage: None,
             diag_entry_count,
             diag_ipl3_stage2,
+            caches,
         },
         generated.map(|probe| probe.program),
     );
@@ -611,6 +615,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     policy.host_kernel = booted.host_kernel;
     policy.diag_entry_count = diag_entry_count;
     policy.diag_ipl3_stage2 = diag_ipl3_stage2;
+    policy.caches = caches.stamp();
     // A paired experiment intentionally varies the runner. Only the input
     // comparison uses this digest. Stored scripts bind the actual artifact.
     let paired_policy = format!(
@@ -621,7 +626,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let timing_stamp = TimingStamp::current(
         &file_sha256_hex,
         policy.digest(),
-        ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY),
+        ReplayClock::Rust(caches.timing_revision()),
     )
     .expect("computed file digest");
     let script = field_replay_path.as_deref().map(|path| {
@@ -661,6 +666,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
         "host_kernel": host_kernel,
         "diag_entry_count": diag_entry_count,
         "diag_ipl3_stage2": diag_ipl3_stage2,
+        "exact_cache": caches == CacheModel::Exact,
     });
     println!(
         "[fn64-k10-probe] fn64_sha={FN64_SHA} dirty={FN64_DIRTY} cart={cart_id} fields={target_fields} pace_60hz={pace_60hz} save={save_type}"

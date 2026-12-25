@@ -15,6 +15,7 @@ use crate::task_dispatch::{
     load_lle_poll, save_lle_poll, LoadedRspTask, RspTaskAdmissionGeneration, RspTaskLineage,
     SavedPollingTask, SavedRspInterpreter,
 };
+use fn64_cpu_runtime::primary_cache::{self, PrimaryCacheSnapshot};
 use fn64_cpu_runtime::{
     BlockExit, ExecutionKey, GuestPc, RecompContext, RecompContextEvidenceSnapshotV1,
     TlbEntryRaw,
@@ -46,7 +47,8 @@ use std::collections::HashMap;
 /// Version 12 stores what the SP DMA registers read as, instead of the last
 /// lengths written.
 /// Version 13 adds the counted wait of an RSP phase.
-pub const FORMAT_VERSION: u32 = 13;
+/// Version 14 adds the contents of exact caches, which play does not have.
+pub const FORMAT_VERSION: u32 = 14;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -235,8 +237,39 @@ struct SavedRunner {
     icache_tags: Vec<u32>,
     /// The next word can stall on it.
     predecessor: Option<u32>,
+    /// Only a session with exact caches has them.
+    exact_caches: Option<SavedPrimaryCaches>,
 }
-state_struct!(SavedRunner { cpu, pc, shared_tlb, clock, icache_tags, predecessor });
+state_struct!(SavedRunner {
+    cpu,
+    pc,
+    shared_tlb,
+    clock,
+    icache_tags,
+    predecessor,
+    exact_caches,
+});
+
+/// [`PrimaryCacheSnapshot`], field by field.
+struct SavedPrimaryCaches {
+    data_tags: Vec<u32>,
+    data_words: Vec<u32>,
+}
+state_struct!(SavedPrimaryCaches { data_tags, data_words });
+
+impl From<PrimaryCacheSnapshot> for SavedPrimaryCaches {
+    fn from(live: PrimaryCacheSnapshot) -> Self {
+        let PrimaryCacheSnapshot { data_tags, data_words } = live;
+        Self { data_tags, data_words }
+    }
+}
+
+impl From<&SavedPrimaryCaches> for PrimaryCacheSnapshot {
+    fn from(saved: &SavedPrimaryCaches) -> Self {
+        let SavedPrimaryCaches { data_tags, data_words } = saved;
+        Self { data_tags: data_tags.clone(), data_words: data_words.clone() }
+    }
+}
 
 struct SavedPiCompletion {
     request: PiDmaRequest,
@@ -670,6 +703,7 @@ fn read_session() -> Result<SessionState, SaveStateError> {
             clock: live_clock(),
             icache_tags: fn64_cpu_runtime::cpi::icache_tags().to_vec(),
             predecessor: fn64_cpu_runtime::cpi::predecessor(),
+            exact_caches: primary_cache::snapshot().map(Into::into),
         }
     })
     .expect("checked by blocker");
@@ -697,6 +731,15 @@ fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
     let refuse = |reason| Err(SaveStateError::Incompatible(reason));
     if runner.clock != live_clock() {
         return refuse("another CPU clock made it");
+    }
+    match &runner.exact_caches {
+        saved if saved.is_some() != primary_cache::exact() => {
+            return refuse("another model of the CPU caches made it");
+        }
+        Some(saved) if !PrimaryCacheSnapshot::from(saved).is_possible() => {
+            return refuse("the CPU caches have another size");
+        }
+        _ => (),
     }
     if runner.icache_tags.len() != fn64_cpu_runtime::cpi::icache_tags().len() {
         return refuse("the instruction cache has another size");
@@ -762,6 +805,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     set_shared_tlb(runner.shared_tlb.map(|tlb| tlb.0));
     fn64_cpu_runtime::cpi::restore_icache_tags(&icache_tags);
     fn64_cpu_runtime::cpi::restore_predecessor(runner.predecessor);
+    primary_cache::restore(runner.exact_caches.as_ref().map(Into::into).as_ref());
     fn64_cpu_runtime::discard_executable_write_boundary();
     fn64_cpu_runtime::discard_interrupt_window_boundary();
     with_parked(|ctx, exit| {
@@ -797,7 +841,10 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 1] = [(13, "04eefa8e3c4d748e80fd36ef2a25b448")];
+    const SHAPES: [(u32, &str); 2] = [
+        (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
+        (14, "9b472917790bd23bafceb9e2a2d97237"),
+    ];
 
     #[test]
     fn the_format_version_names_one_encoding() {

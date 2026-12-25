@@ -8,6 +8,13 @@ pub(super) fn select_clock(revision: fn64_runtime::TimingRevision) {
     });
 }
 
+/// Start a new run of the CPU with the caches of `model`, cold, and the clock
+/// it needs.
+fn select_caches(model: fn64_runtime::CacheModel) {
+    select_clock(model.timing_revision());
+    fn64_cpu_runtime::primary_cache::select_exact(model == fn64_runtime::CacheModel::Exact);
+}
+
 pub(crate) fn selected_clock() -> fn64_runtime::TimingRevision {
     if fn64_cpu_runtime::cpi::issue_timing() {
         fn64_runtime::TimingRevision::Issue
@@ -66,7 +73,7 @@ fn set_entry_lookup_config(
     rdram_len: usize,
     identity: Option<ProgramArtifactIdentity>,
 ) {
-    select_clock(fn64_runtime::TimingRevision::PLAY);
+    select_caches(fn64_runtime::CacheModel::Coherent);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -92,7 +99,7 @@ fn set_entry_lookup_config(
 }
 
 pub(super) fn set_block_program(program: LiveBlockProgram, rdram_len: usize) {
-    select_clock(fn64_runtime::TimingRevision::PLAY);
+    select_caches(fn64_runtime::CacheModel::Coherent);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -123,23 +130,47 @@ pub(super) fn set_catalog_block_program(
     install: CatalogResolverInstallV1,
     rdram_len: usize,
 ) -> CanonicalLiveBlockProgramV1 {
-    set_catalog_program_parts(install, None, rdram_len, None)
+    set_catalog_program_parts(
+        install,
+        None,
+        fn64_runtime::CacheModel::Coherent,
+        rdram_len,
+        None,
+    )
 }
 
 pub(super) fn set_catalog_generation_program(
     install: CatalogGenerationInstallV1,
     rdram_len: usize,
 ) -> CanonicalLiveBlockProgramV1 {
-    set_catalog_program_parts(install.resolver, Some(install.generations), rdram_len, None)
+    set_catalog_program_parts(
+        install.resolver,
+        Some(install.generations),
+        install.caches,
+        rdram_len,
+        None,
+    )
 }
 
 fn set_catalog_program_parts(
     install: CatalogResolverInstallV1,
     generations: Option<BackedPrecompiledGenerationCatalogV1>,
+    caches: fn64_runtime::CacheModel,
     rdram_len: usize,
     bootstrap: Option<&ValidatedBootstrapRdramV1>,
 ) -> CanonicalLiveBlockProgramV1 {
-    select_clock(fn64_runtime::TimingRevision::PLAY);
+    if caches == fn64_runtime::CacheModel::Exact {
+        assert!(
+            cfg!(feature = "dynamic-mapped-runtime"),
+            "exact caches need the stepper of the dynamic runtime"
+        );
+        // Neither one goes through the caches.
+        assert!(
+            install.overlays.is_none() && install.host_functions.is_empty(),
+            "exact caches run no compiled overlay and no host function"
+        );
+    }
+    select_caches(caches);
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     let ranges = executable_physical_ranges_for_parts(&install, generations.as_ref());
     let watched_ranges = ranges
@@ -1736,6 +1767,7 @@ pub fn boot_thread0_validated_catalog_generation_program_v1(
     let live = set_catalog_program_parts(
         install.resolver,
         Some(install.generations),
+        install.caches,
         rdram_len,
         Some(&validated),
     );
@@ -1797,6 +1829,7 @@ pub fn boot_thread0_validated_catalog_generation_program_with_dynamic_mapped_v1(
     let live = set_catalog_program_parts(
         install.resolver,
         Some(install.generations),
+        install.caches,
         rdram_len,
         Some(&validated),
     );
@@ -1853,6 +1886,7 @@ pub fn boot_thread0_validated_catalog_generation_program_with_exact_static_key_w
     let live = set_catalog_program_parts(
         install.resolver,
         Some(install.generations),
+        install.caches,
         rdram_len,
         Some(&validated),
     );

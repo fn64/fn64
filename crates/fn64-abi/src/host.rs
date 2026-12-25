@@ -2420,6 +2420,15 @@ mod simulation_digest {
                 state.field(&slot.map(|slot| slot.annulled));
             }
         }
+        // A dirty line has what RDRAM does not. The fields exist only for a
+        // session with exact caches.
+        #[cfg(feature = "recomp-rs")]
+        if let Some(caches) = fn64_cpu_runtime::primary_cache::snapshot() {
+            let fn64_cpu_runtime::primary_cache::PrimaryCacheSnapshot { data_tags, data_words } =
+                caches;
+            state.field(&data_tags);
+            state.field(&data_words);
+        }
 
         let mut sha = Sha256::new();
         hash_field(&mut sha, b"fn64-sim-state-digest-v3");

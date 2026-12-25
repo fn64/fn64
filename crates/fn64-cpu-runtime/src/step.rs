@@ -306,7 +306,7 @@ impl SteppedWord {
             };
         }
         let site = slot.map_or(FaultSite::straight(at.pc.get()), |slot| slot.fault_site());
-        let (exit, attempted) = match semantic::execute_word_at(bank, site, word, 0, ctx, mem) {
+        let (exit, attempted) = match execute_ordinary(bank, site, word, ctx, mem) {
             Ok(Step::Fallthrough { retired, .. }) => {
                 let exit = match slot {
                     Some(slot) => {
@@ -333,6 +333,23 @@ impl SteppedWord {
         let exit = crate::execution::finish_stepped_word(at, exit);
         Stepped::Done(BlockRun::new(exit, attempted))
     }
+}
+
+/// Run a word that is no branch, through the exact caches if this run has them.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+fn execute_ordinary(
+    bank: BankId,
+    site: FaultSite,
+    word: u32,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+) -> Result<Step, StepFault> {
+    crate::primary_cache::with_exact(|caches| match caches {
+        Some(caches) => {
+            semantic::execute_cached_word_at(bank, site, word, ctx, &mut caches.before(mem))
+        }
+        None => semantic::execute_word_at(bank, site, word, 0, ctx, mem),
+    })
 }
 
 /// Run the branch at `pc` whose slot raises `missing` as it is fetched. The

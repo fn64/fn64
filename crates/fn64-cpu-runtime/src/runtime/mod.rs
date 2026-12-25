@@ -140,6 +140,12 @@ pub enum InstructionTranslationDiagnosticErrorV1 {
     },
 }
 
+/// Where a TLB entry puts an address, and its EntryLo.C.
+struct MappedAddress {
+    physical: u32,
+    coherency: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AddressRoute {
     DirectVirtual(u64),
@@ -735,9 +741,9 @@ const fn random_span(wired: u32) -> u32 {
 }
 
 /// Stop at a TLB state for which the VR4300 has no defined translation.
-fn trap_undefined_translation(
-    translated: Result<TranslatedDataAddress, InstructionTranslationDiagnosticErrorV1>,
-) -> Result<TranslatedDataAddress, DataAccessError> {
+fn trap_undefined_translation<T>(
+    translated: Result<T, InstructionTranslationDiagnosticErrorV1>,
+) -> Result<T, DataAccessError> {
     match translated {
         Ok(translated) => Ok(translated),
         Err(InstructionTranslationDiagnosticErrorV1::Access(error)) => Err(error),
@@ -1802,6 +1808,18 @@ impl RecompContext {
         access: DataAccessKind,
         extended: bool,
     ) -> Result<TranslatedDataAddress, InstructionTranslationDiagnosticErrorV1> {
+        self.scan_tlb(vaddr, address, access, extended)
+            .map(|page| TranslatedDataAddress::Mapped(page.physical))
+    }
+
+    #[inline(always)]
+    fn scan_tlb(
+        &self,
+        vaddr: u64,
+        address: u64,
+        access: DataAccessKind,
+        extended: bool,
+    ) -> Result<MappedAddress, InstructionTranslationDiagnosticErrorV1> {
         const PAGE_MASK_BITS: u32 = 0x01ff_e000;
         const VPN2_BITS: u64 = 0x0000_00ff_ffff_e000;
         const REGION_BITS: u64 = 0xc000_0000_0000_0000;
@@ -1894,9 +1912,41 @@ impl RecompContext {
         // result here; the backing boundary below rejects rather than aliases
         // physical addresses outside the N64's 29-bit direct window.
         let physical_page = ((entry_lo & 0x03ff_ffc0) << 6) & !(page_size - 1);
-        Ok(TranslatedDataAddress::Mapped(
-            physical_page | (low & (page_size - 1)),
-        ))
+        Ok(MappedAddress {
+            physical: physical_page | (low & (page_size - 1)),
+            coherency: entry_lo >> 3 & 0b111,
+        })
+    }
+
+    /// The physical address of a load or store that goes through the data
+    /// cache, or `None` for one that does not.
+    ///
+    /// UM 5.2.4 and Table 5-3: KSEG1 never does, XKPHYS says so in VA[61:59],
+    /// KSEG0 in Config.K0 and a mapped page in EntryLo.C. Of the eight values
+    /// only 2 means uncached on this processor. With Status.ERL the low 2 GiB
+    /// are uncached.
+    pub(crate) fn cached_data_address(
+        &self,
+        vaddr: u64,
+        access: DataAccessKind,
+    ) -> Result<Option<u32>, DataAccessError> {
+        const UNCACHED: u32 = 2;
+        let route = self
+            .classify_data_address(vaddr)
+            .map_err(|()| DataAccessError::AddressError { vaddr, access })?;
+        let (physical, coherency) = match route {
+            AddressRoute::DirectVirtual(address) if address & (1 << 29) != 0 => return Ok(None),
+            AddressRoute::DirectVirtual(address) => {
+                (address as u32 & 0x1fff_ffff, self.cop0_config.raw() & 0b111)
+            }
+            AddressRoute::DirectPhysical(_) if vaddr >> 62 != 0b10 => return Ok(None),
+            AddressRoute::DirectPhysical(physical) => (physical, (vaddr >> 59) as u32 & 0b111),
+            AddressRoute::Mapped { address, extended } => {
+                let page = trap_undefined_translation(self.scan_tlb(vaddr, address, access, extended))?;
+                (page.physical, page.coherency)
+            }
+        };
+        Ok((coherency != UNCACHED).then_some(physical))
     }
 
     /// Translate one architectural instruction address to physical

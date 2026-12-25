@@ -65,6 +65,9 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --diag-ipl3-stage2    diagnostic: report the installed IPL3 build's stage 2 in low RDRAM, the osCicId
                           it stores and its SP DMEM/IMEM exit state
                           (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3)
+    --exact-cache         the CPU caches hold their own bytes, as on hardware, and every word is stepped
+                          on the issue clock (docs/HARDWARE-AMBIGUITY.md, entry 58). Slow, and for
+                          checks only: play has no such mode. Refuses --host-kernel and compiled code
     --host-kernel         diagnostic: HostKernel when discovery binds a whole kernel core. The
                           default is GuestKernel, which drops every boot binding and the
                           dynamic recognizer

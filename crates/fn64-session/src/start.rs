@@ -11,6 +11,7 @@ use fn64_cpu_runtime::{
     CatalogBlockProgramV1, CodeBank, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget,
     PrecompiledGenerationCatalog, ProgramArtifactIdentity, Rdram, RecompContext,
 };
+use fn64_runtime::CacheModel;
 use std::marker::PhantomData;
 
 const IPL3_COPY_ROM_START: u32 = 0x1000;
@@ -41,6 +42,9 @@ pub struct StartOptions {
     /// `osCicId` it stores and its SP DMEM/IMEM exit state
     /// (docs/HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3).
     pub diag_ipl3_stage2: bool,
+    /// Exact caches step every word, so they refuse compiled code and a
+    /// HostKernel, which go past them.
+    pub caches: CacheModel,
 }
 
 /// A cartridge installed in this thread's ABI owners, awaiting its host
@@ -116,6 +120,7 @@ impl InstalledRom {
             wait_pc_telemetry,
             diag_entry_count,
             diag_ipl3_stage2,
+            caches,
         } = options;
         let entry_pc = self.rom.entry_pc();
         let entry_word = self.rom.entry_word();
@@ -144,6 +149,14 @@ impl InstalledRom {
                     artifact: image.timing_revision,
                     engine,
                 });
+            }
+        }
+        if caches == CacheModel::Exact {
+            if generated.is_some() {
+                return Err(SessionError::ExactCachesNeedSteps("compiled code"));
+            }
+            if matches!(kernel, KernelPlan::Host { .. }) {
+                return Err(SessionError::ExactCachesNeedSteps("a host kernel"));
             }
         }
         let sp = fn64_abi::install_ipl3_sp_exit(&rom);
@@ -205,6 +218,7 @@ impl InstalledRom {
         .expect("empty precompiled generation catalog");
         let install =
             CatalogGenerationInstallV1::new(resolver, generations).expect("catalog install");
+        let install = install.with_caches(caches);
 
         let at = |stage| move |source| SessionError::Bootstrap { stage, source };
         let mut bootstrap = install
@@ -410,6 +424,30 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(matches!(error, SessionError::GeneratedProgramMismatch));
+        });
+    }
+
+    #[test]
+    fn exact_caches_refuse_compiled_code() {
+        crate::on_session_thread(|| {
+            let prepared = synthetic_kernel();
+            let entry = GuestPc::new(IPL3_COPY_VA_START);
+            let generated = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(BankId::new(1), entry, vec![prepared.entry_word()]).unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let error = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(generated),
+                    caches: CacheModel::Exact,
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(error, SessionError::ExactCachesNeedSteps(_)), "{error}");
         });
     }
 

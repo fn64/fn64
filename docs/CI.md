@@ -71,6 +71,12 @@ Exit 3 means the host time limit cut the run short: run it again, it is not a te
 By hand: `scripts/pipeline-slot.sh -- python3 scripts/hardware-suite.py`. The suite's text goes to
 `<target>/hardware-suite/text.log` and the probe's log, with any panic, to `probe.log` beside it.
 
+`--exact-cache` runs the same ROM with the bytes of the CPU caches
+([HARDWARE-AMBIGUITY](HARDWARE-AMBIGUITY.md#58-contents-of-the-caches)), which play does not have, and
+compares with `.github/ci/hardware-suite-exact-baseline.json`. It steps every word and took 3 to 4 minutes on
+the Studio, so the gate leaves it out. Run it by hand after a change to `primary_cache.rs`, `cpi.rs` or
+`step.rs` in `fn64-cpu-runtime`. Its output goes to `<target>/hardware-suite-exact/`.
+
 ## Worktrees: keep one per lane, switch branches inside it
 
 A new worktree starts with an empty `target/`, so its first gate is a cold build of the whole workspace (6 to 13 GB

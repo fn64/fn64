@@ -1441,6 +1441,7 @@ fn si_writer_runtime_state_receipt_has_one_successful_take() {
     let CatalogGenerationInstallV1 {
         mut resolver,
         generations,
+        caches: _,
     } = install;
     let AbiHostFunctionCatalogV1 { catalog, evidence } =
         issue_abi_host_function_catalog_v1(Vec::new()).unwrap();

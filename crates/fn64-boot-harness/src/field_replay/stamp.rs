@@ -86,6 +86,9 @@ pub struct HeadlessPolicy<'a> {
     /// `None` for the policy that stamps from before this field meant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rdp_retirement: Option<&'static str>,
+    /// See [`fn64_runtime::CacheModel::stamp`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caches: Option<&'static str>,
 }
 
 impl<'a> HeadlessPolicy<'a> {
@@ -101,6 +104,7 @@ impl<'a> HeadlessPolicy<'a> {
             initial_pak_digest: None,
             native_artifact: None,
             rdp_retirement: fn64_abi::rdp_retirement_policy().stamp(),
+            caches: None,
         }
     }
 
@@ -122,7 +126,7 @@ mod tests {
     fn each_simulation_choice_binds_the_stamp() {
         let mut policy = HeadlessPolicy::dynamic("None");
         let base = policy.digest();
-        let changes: [fn(&mut HeadlessPolicy<'_>); 9] = [
+        let changes: [fn(&mut HeadlessPolicy<'_>); 10] = [
             |p: &mut HeadlessPolicy<'_>| p.host_kernel = true,
             |p| p.controller_pak = true,
             |p| p.rumble_pak = true,
@@ -132,6 +136,7 @@ mod tests {
             |p| p.initial_pak_digest = Some([0; 32]),
             |p| p.native_artifact = Some([0; 32]),
             |p| p.rdp_retirement = Some("another policy"),
+            |p| p.caches = fn64_runtime::CacheModel::Exact.stamp(),
         ];
         for change in changes {
             change(&mut policy);

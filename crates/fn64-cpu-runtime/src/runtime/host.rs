@@ -2084,6 +2084,36 @@ impl<'a> Rdram<'a> {
         Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    /// The aligned words around `physical` that a cache line of `WORDS` holds.
+    /// `None` outside RDRAM.
+    pub(crate) fn read_line<const WORDS: usize>(&self, physical: u32) -> Option<[u32; WORDS]> {
+        let bytes = self.mem.get(Self::line_range::<WORDS>(physical)?)?;
+        let mut words = bytes.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+        Some(std::array::from_fn(|_| words.next().expect("a line of words")))
+    }
+
+    /// Write a cache line back. One store on the bus, whatever instruction
+    /// pushed the line out.
+    pub(crate) fn write_line<const WORDS: usize>(&mut self, physical: u32, words: &[u32; WORDS]) {
+        let range = Self::line_range::<WORDS>(physical);
+        let Some(bytes) = range.clone().and_then(|range| self.mem.get_mut(range)) else {
+            trap_unsupported(format!(
+                "a dirty cache line would be written back to {physical:#010x}, outside RDRAM"
+            ))
+        };
+        for (stored, word) in bytes.chunks_exact_mut(4).zip(words) {
+            stored.copy_from_slice(&word.to_ne_bytes());
+        }
+        let (offset, len) = (range.expect("checked above").start as u32, 4 * WORDS as u32);
+        watch_guest_store(self.mem, offset, len, u64::from(words[0]), "cache line write-back");
+        notify_cpu_instruction_store(offset, len);
+    }
+
+    fn line_range<const WORDS: usize>(physical: u32) -> Option<std::ops::Range<usize>> {
+        let start = physical as usize & !(4 * WORDS - 1);
+        (start < RDRAM_LEN).then_some(start..start + 4 * WORDS)
+    }
+
     // --- Aligned stores ---
 
     #[cold]
@@ -2209,7 +2239,7 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
-    fn merge_wl(initial: u64, vaddr: u64, loaded: u32) -> i32 {
+    pub(crate) fn merge_wl(initial: u64, vaddr: u64, loaded: u32) -> i32 {
         let misalign = (vaddr & 0x3) as u32;
         let mask = !(0xFFFF_FFFFu32 << (misalign * 8));
         let masked = (initial as u32) & mask;
@@ -2226,7 +2256,7 @@ impl<'a> Rdram<'a> {
     /// bytes above it alone, all the way up (docs/HARDWARE-AMBIGUITY.md,
     /// entry 45).
     #[inline]
-    fn merge_wr(initial: u64, vaddr: u64, loaded: u32) -> u64 {
+    pub(crate) fn merge_wr(initial: u64, vaddr: u64, loaded: u32) -> u64 {
         let unused = 24 - (vaddr & 0x3) as u32 * 8;
         if unused == 0 {
             return loaded as i32 as i64 as u64;
@@ -2376,7 +2406,7 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
-    fn merge_dl(initial: u64, vaddr: u64, loaded: u64) -> u64 {
+    pub(crate) fn merge_dl(initial: u64, vaddr: u64, loaded: u64) -> u64 {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 << (misalign * 8));
         masked | (loaded << (misalign * 8))
@@ -2389,7 +2419,7 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
-    fn merge_dr(initial: u64, vaddr: u64, loaded: u64) -> u64 {
+    pub(crate) fn merge_dr(initial: u64, vaddr: u64, loaded: u64) -> u64 {
         let misalign = (vaddr & 0x7) as u32;
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 >> (56 - misalign * 8));
         masked | (loaded >> (56 - misalign * 8))

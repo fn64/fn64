@@ -31,6 +31,8 @@ pub enum SessionError {
         artifact: fn64_runtime::TimingRevision,
         engine: fn64_runtime::TimingRevision,
     },
+    #[error("exact caches cannot run {0}, which goes past them")]
+    ExactCachesNeedSteps(&'static str),
     #[error("{stage}: {source}")]
     Bootstrap {
         stage: &'static str,

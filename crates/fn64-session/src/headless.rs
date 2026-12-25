@@ -47,6 +47,8 @@ pub struct BootOptions {
     pub diag_entry_count: Option<u32>,
     /// See [`StartOptions::diag_ipl3_stage2`].
     pub diag_ipl3_stage2: bool,
+    /// See [`StartOptions::caches`].
+    pub caches: fn64_runtime::CacheModel,
 }
 
 pub fn boot(
@@ -65,6 +67,7 @@ pub fn boot(
             save_storage: None,
             diag_entry_count: None,
             diag_ipl3_stage2: false,
+            caches: fn64_runtime::CacheModel::Coherent,
         },
     )
 }
@@ -162,6 +165,7 @@ pub fn boot_prepared(
             wait_pc_telemetry: options.wait_pc_telemetry,
             diag_entry_count: options.diag_entry_count,
             diag_ipl3_stage2: options.diag_ipl3_stage2,
+            caches: options.caches,
         })
         .unwrap_or_else(|error| panic!("{error}"));
     info

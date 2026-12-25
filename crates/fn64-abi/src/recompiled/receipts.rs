@@ -16,6 +16,7 @@ pub struct CatalogGenerationInstallEvidenceV1 {
 pub struct CatalogGenerationInstallV1 {
     pub(super) resolver: CatalogResolverInstallV1,
     pub(super) generations: BackedPrecompiledGenerationCatalogV1,
+    pub(super) caches: fn64_runtime::CacheModel,
 }
 
 impl CatalogGenerationInstallV1 {
@@ -30,7 +31,13 @@ impl CatalogGenerationInstallV1 {
         Ok(Self {
             resolver,
             generations,
+            caches: fn64_runtime::CacheModel::Coherent,
         })
+    }
+
+    /// Run with these caches instead of the ones play has.
+    pub fn with_caches(self, caches: fn64_runtime::CacheModel) -> Self {
+        Self { caches, ..self }
     }
 
     pub fn evidence_snapshot(&self) -> CatalogGenerationInstallEvidenceV1 {

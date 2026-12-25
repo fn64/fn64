@@ -93,9 +93,10 @@ fn rsp_program() -> Vec<u32> {
 fn boot_code() -> Vec<u32> {
     let mut code = Vec::new();
     store(&mut code, FIRST_STORE.0, FIRST_STORE.1);
-    // The general exception vector jumps to the handler.
-    store(&mut code, 0x8000_0180, j(HANDLER));
-    store(&mut code, 0x8000_0184, NOP);
+    // The general exception vector jumps to the handler. Stored uncached, where
+    // the instruction cache finds it.
+    store(&mut code, 0xa000_0180, j(HANDLER));
+    store(&mut code, 0xa000_0184, NOP);
     for (index, word) in rsp_program().into_iter().enumerate() {
         store(&mut code, 0xa400_1000 + 4 * index as u32, word);
     }

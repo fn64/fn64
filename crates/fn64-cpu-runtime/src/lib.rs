@@ -93,6 +93,7 @@ pub const DYNAMIC_MAPPED_EXECUTION_SOURCE_SCHEMA_V1: &str =
 const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/boot.rs", include_bytes!("boot.rs")),
     ("src/cpi.rs", include_bytes!("cpi.rs")),
+    ("src/data_bus.rs", include_bytes!("data_bus.rs")),
     (
         "src/decoder/dispatch.rs",
         include_bytes!("decoder/dispatch.rs"),
@@ -137,6 +138,11 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/interp.rs", include_bytes!("interp.rs")),
     ("src/lib.rs", include_bytes!("lib.rs")),
     ("src/origin.rs", include_bytes!("origin.rs")),
+    ("src/primary_cache.rs", include_bytes!("primary_cache.rs")),
+    (
+        "src/primary_cache/tests.rs",
+        include_bytes!("primary_cache/tests.rs"),
+    ),
     ("src/rom_image.rs", include_bytes!("rom_image.rs")),
     ("src/run_evidence.rs", include_bytes!("run_evidence.rs")),
     ("src/runtime/cop0.rs", include_bytes!("runtime/cop0.rs")),
@@ -339,6 +345,7 @@ mod static_execution_build_receipt_tests {
 
 pub mod boot;
 pub mod cpi;
+mod data_bus;
 pub mod decoder;
 pub mod drive;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
@@ -360,6 +367,7 @@ pub use origin::{
     AddressSpan, CodeOrigin, DirectMappedSpan, DirectMappedSpanError, NativeCounts,
     NativeOriginCounts, OriginCounts, TlbMappedSpan, TlbMappedSpanError,
 };
+pub mod primary_cache;
 pub mod rom_image;
 mod run_evidence;
 pub use run_evidence::{

@@ -550,8 +550,8 @@ pub(crate) fn cache_operand(ctx: &RecompContext, vaddr: u64) -> Result<u32, Data
 
 /// TagLo for the instruction cache (UM 5.3.15): the page frame number above
 /// PState, whose upper bit means valid.
-const TAG_LO_VALID: u32 = 1 << 7;
-const TAG_LO_PFN_SHIFT: u32 = 8;
+pub(crate) const TAG_LO_VALID: u32 = 1 << 7;
+pub(crate) const TAG_LO_PFN_SHIFT: u32 = 8;
 
 /// Run `CACHE op, vaddr`. A fault changes nothing. RDRAM holds what every cache
 /// line would, so only the tags of the instruction cache change; the data cache

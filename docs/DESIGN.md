@@ -1737,6 +1737,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
   COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
   that is no sign-extended 32-bit one.
+- **A state belongs to one cache model.** Format 14 has the lines of exact caches,
+  and play saves without them. Each kind of session refuses the other's states.
 - **A state records an accessory swap at any point.** Format 5 adds, per port,
   whether the slot is empty for a swap (since when, and what goes in next),
   whether the game has yet to see the new accessory, and whether its motor is
@@ -3649,7 +3651,15 @@ one for the data cache included, is translated like that of a load word. It can
 raise Address Error or a TLB exception, and then nothing has changed
 ([entry 57](HARDWARE-AMBIGUITY.md#57-tags-and-operands-of-cache)). The bytes of
 the lines, the data cache, uncached data accesses and FPU early-out are not
-modeled.
+modeled in play.
+
+**Exact caches are for checks only.** A session started with `CacheModel::Exact`
+keeps the bytes of the data cache (`fn64_cpu_runtime::primary_cache`,
+[entry 58](HARDWARE-AMBIGUITY.md#58-contents-of-the-caches)). It runs on the issue
+clock and steps every word, because spans, compiled code and host functions read
+and write RDRAM directly; a session with any of the last two is refused. The
+semantic kernel is generic over what a load or store reaches (`DataBus`). Play
+instantiates it with `Rdram`, so it has no test for the mode on an access.
 
 The dynamic lane and the AOT bank runners (dense and sparse) charge the model
 identically, when a block exits, for what it retired; `tests/cpi_parity.rs`

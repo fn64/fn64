@@ -78,6 +78,8 @@
 )]
 
 use crate::cpi::TurnStart;
+use crate::data_bus::DataBus;
+use crate::primary_cache::CachedBus;
 use crate::decoder::{decode, Instruction};
 use crate::execution::{
     BankId, BlockExit, BlockRun, CodeCatalog, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
@@ -364,6 +366,35 @@ pub(crate) fn execute_word_at(
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
 ) -> Result<Step, StepFault> {
+    with_one_word(bank, site, word, |interp, instr| {
+        let mut mmio = NoMmio;
+        let port = &mut MemoryPort::mmio_only(&mut mmio);
+        interp.straight(site, word, instr, ctx, mem, port, retired_before)
+    })
+}
+
+/// [`execute_word_at`] through the exact caches.
+pub(crate) fn execute_cached_word_at(
+    bank: BankId,
+    site: FaultSite,
+    word: u32,
+    ctx: &mut RecompContext,
+    mem: &mut CachedBus<'_, '_, '_>,
+) -> Result<Step, StepFault> {
+    with_one_word(bank, site, word, |interp, instr| {
+        let mut mmio = NoMmio;
+        let port = &mut MemoryPort::mmio_only(&mut mmio);
+        interp.straight_on(site, word, instr, ctx, mem, port, 0, exec_cached_straight)
+    })
+}
+
+#[inline(always)]
+fn with_one_word(
+    bank: BankId,
+    site: FaultSite,
+    word: u32,
+    run: impl FnOnce(&Interp<'_>, Instruction) -> Result<Step, StepFault>,
+) -> Result<Step, StepFault> {
     let pc = site.pc;
     let instruction = decode(word);
     assert!(
@@ -376,20 +407,12 @@ pub(crate) fn execute_word_at(
         entry: GuestPc::new(pc),
         words: &words,
     };
-    Interp {
+    let interp = Interp {
         instructions: &source,
         bank,
         turn: None,
-    }
-    .straight(
-        site,
-        word,
-        instruction,
-        ctx,
-        mem,
-        &mut MemoryPort::mmio_only(&mut NoMmio),
-        retired_before,
-    )
+    };
+    run(&interp, instruction)
 }
 
 /// Run one admitted immutable bank (identified by `bank` within `catalog`) as
@@ -1593,7 +1616,7 @@ impl Interp<'_> {
     /// Otherwise `retired_before` is this turn’s retired-instruction count immediately
     /// before `instr` (the caller's `executed`) — forwarded to the delay
     /// slot's `straight` call for `MFC0 $9` interior Count visibility (see
-    /// `exec_straight`'s doc comment). The branch/delay pair's own charge is
+    /// `exec_straight_on`'s doc comment). The branch/delay pair's own charge is
     /// still applied only as the lump `retired: 2` this function returns —
     /// exactly the AOT lane's `executed += 2` timing — so a delay-slot MFC0
     /// never sees itself or its owning branch as already retired.
@@ -1930,13 +1953,12 @@ impl Interp<'_> {
             })
     }
 
-    /// Execute one ordinary (non-control-transfer) instruction against `ctx` and
-    /// `mem`. Returns [`Step::Fallthrough`] with `retired == 1` on success.
-    /// Semantics mirror `emit_straight` exactly (the AOT lane is the oracle).
+    /// [`Self::straight_on`] RDRAM, which is what play runs.
     ///
-    /// `retired_before` is the bank-runner turn's retired-instruction count
-    /// immediately before `instr` — see `exec_straight`'s doc comment; it
-    /// exists only to give an in-block `MFC0 $9` interior Count visibility.
+    /// This and [`exec_straight`] are neither generic nor in a trait, and the code
+    /// they share with the exact caches is always inlined. So the compiler finds
+    /// them as private, and with as few callers, as without that second copy.
+    /// Otherwise it inlines less, which cost play 2% more instructions.
     #[allow(clippy::too_many_arguments)]
     fn straight(
         &self,
@@ -1947,6 +1969,40 @@ impl Interp<'_> {
         mem: &mut Rdram<'_>,
         port: &mut MemoryPort<'_>,
         retired_before: u32,
+    ) -> Result<Step, StepFault> {
+        self.straight_on(site, word, instr, ctx, mem, port, retired_before, exec_straight)
+    }
+
+    /// Execute one ordinary (non-control-transfer) instruction against `ctx` and
+    /// `mem`. Returns [`Step::Fallthrough`] with `retired == 1` on success.
+    /// Semantics mirror `emit_straight` exactly (the AOT lane is the oracle).
+    ///
+    /// `retired_before` is the bank-runner turn's retired-instruction count
+    /// immediately before `instr` — see `exec_straight_on`'s doc comment; it
+    /// exists only to give an in-block `MFC0 $9` interior Count visibility.
+    ///
+    /// `exec` is [`exec_straight_on`] the same `mem`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn straight_on<M: DataBus>(
+        &self,
+        site: FaultSite,
+        word: u32,
+        instr: Instruction,
+        ctx: &mut RecompContext,
+        mem: &mut M,
+        port: &mut MemoryPort<'_>,
+        retired_before: u32,
+        exec: impl FnOnce(
+            Instruction,
+            &mut RecompContext,
+            &mut M,
+            &dyn Fn(DataAccessError) -> StepFault,
+            &dyn Fn() -> StepFault,
+            &dyn Fn() -> StepFault,
+            &dyn Fn() -> StepFault,
+            u32,
+        ) -> Result<(), StepFault>,
     ) -> Result<Step, StepFault> {
         let next = site.pc.wrapping_add(4);
         let ok = Ok(Step::Fallthrough { next, retired: 1 });
@@ -2228,7 +2284,7 @@ impl Interp<'_> {
                     site.pc
                 };
                 let turn = self.turn.map(|turn| turn.up_to(last));
-                crate::cpi::cache_instruction(ctx, op, Rdram::eff_addr(ctx.r(base), off), turn)
+                mem.cache_instruction(ctx, op, Rdram::eff_addr(ctx.r(base), off), turn)
                     .map_err(mem_fault)?;
                 ctx.advance_cop0_random(1);
                 return ok;
@@ -2236,7 +2292,7 @@ impl Interp<'_> {
             _ => {}
         }
 
-        exec_straight(
+        exec(
             instr,
             ctx,
             mem,
@@ -2356,6 +2412,7 @@ fn classify_trap(instr: Instruction, ctx: &RecompContext) -> Option<(bool, CpuEx
     Some((taken, exception, code))
 }
 
+#[inline(always)]
 fn aligned_memory_access(instr: Instruction) -> Option<(u8, i16, u64, CpuException)> {
     use Instruction::*;
     Some(match instr {
@@ -2415,6 +2472,7 @@ fn convert_fpu_i64(
 /// Whether `instr` only moves values between GPRs, HI and LO: no trap, memory,
 /// coprocessor or control effect, so it can neither fault nor raise a boundary
 /// request. [`exec_register_only`] executes exactly these.
+#[inline(always)]
 pub(crate) const fn is_register_only(instr: Instruction) -> bool {
     use Instruction::*;
     matches!(
@@ -2515,6 +2573,54 @@ fn read_cop0(ctx: &RecompContext, reg: u8, retired_before: u32) -> u64 {
     }
 }
 
+/// [`exec_straight_on`] RDRAM. See [`Interp::straight`].
+#[allow(clippy::too_many_arguments)]
+fn exec_straight(
+    instr: Instruction,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    mem_fault: &dyn Fn(DataAccessError) -> StepFault,
+    unsupported: &dyn Fn() -> StepFault,
+    fpu_trap: &dyn Fn() -> StepFault,
+    overflow_trap: &dyn Fn() -> StepFault,
+    retired_before: u32,
+) -> Result<(), StepFault> {
+    exec_straight_on(
+        instr,
+        ctx,
+        mem,
+        mem_fault,
+        unsupported,
+        fpu_trap,
+        overflow_trap,
+        retired_before,
+    )
+}
+
+/// [`exec_straight_on`] the exact caches.
+#[allow(clippy::too_many_arguments)]
+fn exec_cached_straight(
+    instr: Instruction,
+    ctx: &mut RecompContext,
+    mem: &mut CachedBus<'_, '_, '_>,
+    mem_fault: &dyn Fn(DataAccessError) -> StepFault,
+    unsupported: &dyn Fn() -> StepFault,
+    fpu_trap: &dyn Fn() -> StepFault,
+    overflow_trap: &dyn Fn() -> StepFault,
+    retired_before: u32,
+) -> Result<(), StepFault> {
+    exec_straight_on(
+        instr,
+        ctx,
+        mem,
+        mem_fault,
+        unsupported,
+        fpu_trap,
+        overflow_trap,
+        retired_before,
+    )
+}
+
 /// Execute one straight-line instruction, driving `ctx`/`mem` through the SAME
 /// typed accessors the AOT emitter open-codes. `mem_fault(addr)` builds the
 /// typed fault for an out-of-bounds effective address; `unsupported()` builds
@@ -2533,10 +2639,11 @@ fn read_cop0(ctx: &RecompContext, reg: u8, retired_before: u32) -> u64 {
 /// `RecompContext::read_cop0_count_interior` documents; every other arm
 /// ignores it, matching the AOT lane exactly (see that method's doc comment
 /// for why this cannot double-count against the block-boundary sync).
-fn exec_straight(
+#[inline(always)]
+fn exec_straight_on<M: DataBus>(
     instr: Instruction,
     ctx: &mut RecompContext,
-    mem: &mut Rdram<'_>,
+    mem: &mut M,
     mem_fault: &dyn Fn(DataAccessError) -> StepFault,
     unsupported: &dyn Fn() -> StepFault,
     fpu_trap: &dyn Fn() -> StepFault,

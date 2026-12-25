@@ -5,7 +5,12 @@ The ROM is n64-systemtest (nemu64-test 3.0.0, MIT). tools/ares/fetch-systemtest.
 and holds its hash; it stays in a private directory and never enters git. The suite prints
 each test to a cartridge debug port, which k10-probe writes to a file (--debug-text).
 
-Fails (exit 1) when, against .github/ci/hardware-suite-baseline.json:
+With --exact-cache the CPU's caches hold their own bytes, as on hardware, and every word is
+stepped. It takes three to four minutes, has a baseline of its own and is run by hand. Without it
+the suite runs what play runs.
+
+Fails (exit 1) when, against .github/ci/hardware-suite-baseline.json (or
+hardware-suite-exact-baseline.json):
   * a test that passed now fails, or a failing test fails for a value it used to pass
   * a test no longer runs, or fn64 stops earlier than it did
 Progress (a test newly passing, or the suite getting further) is printed and does not fail.
@@ -15,12 +20,13 @@ Exit 2 is a setup problem and exit 3 a run cut short by the host time limit; nei
 test result. A missing ROM is exit 2, except on GitHub-hosted CI (GITHUB_ACTIONS=true) and
 with FN64_HARDWARE_SUITE=skip (a host without the ROM), where it prints a notice and skips.
 
-    hardware-suite.py [--package CRATE]... [--rom PATH] [--probe PATH] [--out DIR]
-                      [--write-baseline [--allow-regression]] [--self-test]
+    hardware-suite.py [--exact-cache] [--package CRATE]... [--rom PATH] [--probe PATH]
+                      [--out DIR] [--write-baseline [--allow-regression]] [--self-test]
     --package read by the gate only: scripts/pipeline-affected.py runs this step when CRATE
               is affected
     --probe   use this k10-probe instead of building tools/k10-probe
-    --out     where the text log and run record go (default <target>/hardware-suite)
+    --out     where the text log and run record go (default <target>/hardware-suite,
+              or <target>/hardware-suite-exact)
 """
 from __future__ import annotations
 
@@ -32,11 +38,11 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = ROOT / ".github" / "ci" / "hardware-suite-baseline.json"
 FETCH = ROOT / "tools" / "ares" / "fetch-systemtest.sh"
 PROBE_MANIFEST = ROOT / "tools" / "k10-probe" / "Cargo.toml"
 DEFAULT_ROM = Path.home() / ".local/state/pm/fn64-corpus-audit/systemtest/n64-systemtest.z64"
@@ -52,6 +58,26 @@ ENTRY = re.compile(r"(?m)^(?=Running .*\.\.\.$|Test ')")
 STARTED = re.compile(r"Running (.*)\.\.\.$", re.M)
 TOTALS = re.compile(r"(?m)^Finished in .*Base: Failed (\d+) of (\d+) tests")
 ENDED = re.compile(r"(?m)^(Finished in |Done, but no tests)")
+
+
+@dataclass(frozen=True)
+class Mode:
+    """What the CPU caches hold, and the results that belong to it."""
+
+    name: str
+    probe_args: Sequence[str]
+
+    @property
+    def baseline(self) -> Path:
+        return ROOT / ".github" / "ci" / f"{self.name}-baseline.json"
+
+    @property
+    def flags(self) -> str:
+        return "".join(f" {arg}" for arg in self.probe_args)
+
+
+PLAY = Mode("hardware-suite", ())
+EXACT = Mode("hardware-suite-exact", ("--exact-cache",))
 
 
 class SuiteError(Exception):
@@ -157,10 +183,10 @@ def load_baseline(path: Path, rom_sha: str) -> Result:
     return Result(doc["passed"], doc["failed"], doc["stopped_in"], doc["checks"])
 
 
-def save_baseline(path: Path, rom_sha: str, result: Result) -> None:
+def save_baseline(mode: Mode, rom_sha: str, result: Result) -> None:
     doc = {
         "_doc": "Hardware test suite results on fn64, by test name. Written by "
-                "scripts/hardware-suite.py --write-baseline; do not edit by hand. "
+                f"scripts/hardware-suite.py{mode.flags} --write-baseline; do not edit by hand. "
                 "`stopped_in` is the test during which fn64 stopped, null once the suite finishes.",
         "rom_sha256": rom_sha,
         "stopped_in": result.stopped_in,
@@ -168,7 +194,7 @@ def save_baseline(path: Path, rom_sha: str, result: Result) -> None:
         "failed": result.failed,
         "passed": result.passed,
     }
-    path.write_text(json.dumps(doc, indent=1, ensure_ascii=True) + "\n")
+    mode.baseline.write_text(json.dumps(doc, indent=1, ensure_ascii=True) + "\n")
 
 
 def pinned_sha() -> str:
@@ -193,7 +219,7 @@ def build_probe() -> tuple[Path, Path]:
     raise SuiteError("cargo reported no k10-probe executable")
 
 
-def run_suite(probe: Path, rom: Path, out: Path) -> tuple[str, str]:
+def run_suite(probe: Path, rom: Path, out: Path, mode: Mode) -> tuple[str, str]:
     """Run the ROM; return the text it printed and the probe's outcome ("crashed" on a host stop)."""
     out.mkdir(parents=True, exist_ok=True)
     text, record, log = out / "text.log", out / "record.json", out / "probe.log"
@@ -202,7 +228,8 @@ def run_suite(probe: Path, rom: Path, out: Path) -> tuple[str, str]:
     with log.open("wb") as sink:
         done = subprocess.run(
             [str(probe), "--rom", str(rom), "--fields", str(FIELD_CAP), "--timeout-secs", str(HOST_LIMIT_SECS),
-             "--record", str(record), "--debug-text", str(text), "--stop-after-text", END_TEXT],
+             "--record", str(record), "--debug-text", str(text), "--stop-after-text", END_TEXT,
+             *mode.probe_args],
             stdout=sink, stderr=subprocess.STDOUT, env={**os.environ, "FN64_NO_AUDIO": "1"})
     if not text.is_file():
         raise SuiteError(f"the probe wrote no text; see {log}")
@@ -220,28 +247,29 @@ def stop_reason(log: Path) -> str:
     return "no panic in the probe log"
 
 
-def check(result: Result, rom_sha: str, write: bool, allow_regression: bool) -> int:
-    print(f"hardware suite: {summary(result)}")
-    if not BASELINE.is_file():
+def check(result: Result, mode: Mode, rom_sha: str, write: bool, allow_regression: bool) -> int:
+    baseline = mode.baseline
+    print(f"{mode.name}: {summary(result)}")
+    if not baseline.is_file():
         if not write:
-            raise SuiteError(f"no baseline at {BASELINE.relative_to(ROOT)}; create it with --write-baseline")
-        save_baseline(BASELINE, rom_sha, result)
+            raise SuiteError(f"no baseline at {baseline.relative_to(ROOT)}; create it with --write-baseline")
+        save_baseline(mode, rom_sha, result)
         print("baseline created")
         return 0
-    old = load_baseline(BASELINE, rom_sha)
+    old = load_baseline(baseline, rom_sha)
     worse, better = regressions(old, result), progress(old, result)
     for line in better:
         print(f"  progress: {line}")
     for line in worse:
         print(f"  REGRESSION: {line}", file=sys.stderr)
     if worse and not (write and allow_regression):
-        print(f"hardware suite: {len(worse)} regressions against {BASELINE.relative_to(ROOT)}", file=sys.stderr)
+        print(f"hardware suite: {len(worse)} regressions against {baseline.relative_to(ROOT)}", file=sys.stderr)
         return 1
     if write:
-        save_baseline(BASELINE, rom_sha, result)
+        save_baseline(mode, rom_sha, result)
         print("baseline written")
     elif better:
-        print("record the progress with scripts/hardware-suite.py --write-baseline")
+        print(f"record the progress with scripts/hardware-suite.py{mode.flags} --write-baseline")
     return 0
 
 
@@ -263,8 +291,9 @@ def main(args: argparse.Namespace) -> int:
         probe, target = args.probe, ROOT / "target"
     else:
         probe, target = build_probe()
-    out = args.out or target / "hardware-suite"
-    text, outcome = run_suite(probe, rom, out)
+    mode = EXACT if args.exact_cache else PLAY
+    out = args.out or target / mode.name
+    text, outcome = run_suite(probe, rom, out, mode)
     if outcome == "timed_out" and not TOTALS.search(text):
         print(f"hardware suite: cut short after {HOST_LIMIT_SECS} s of host time; not a test result. "
               f"Run it again on a quieter machine. Logs: {out}", file=sys.stderr)
@@ -276,7 +305,7 @@ def main(args: argparse.Namespace) -> int:
     if result.stopped_in is not None:
         reason = stop_reason(out / "probe.log") if outcome == "crashed" else f"probe outcome {outcome}"
         print(f"stopped in {result.stopped_in!r}: {reason}")
-    return check(result, rom_sha, args.write_baseline, args.allow_regression)
+    return check(result, mode, rom_sha, args.write_baseline, args.allow_regression)
 
 
 def self_test() -> None:
@@ -319,14 +348,16 @@ def self_test() -> None:
     earlier = parse("Running Startup...\n")
     assert regressions(cut, earlier) == ["no longer runs: Startup", "no longer runs: Slt", "no longer runs: Add"]
     assert re.fullmatch(r"[0-9a-f]{64}", pinned_sha())
-    if BASELINE.is_file():
-        load_baseline(BASELINE, pinned_sha())
+    for mode in (PLAY, EXACT):
+        if mode.baseline.is_file():
+            load_baseline(mode.baseline, pinned_sha())
     print("hardware-suite self-test ok")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the hardware test ROM and compare it with the baseline.")
     parser.add_argument("--package", action="append", default=[], metavar="CRATE")
+    parser.add_argument("--exact-cache", action="store_true")
     parser.add_argument("--rom", type=Path, default=Path(os.environ.get("FN64_SYSTEMTEST_ROM", DEFAULT_ROM)))
     parser.add_argument("--probe", type=Path)
     parser.add_argument("--out", type=Path)

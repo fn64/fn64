@@ -1059,6 +1059,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             save_storage,
             diag_entry_count: entry_count,
             diag_ipl3_stage2: false,
+            caches: fn64_runtime::CacheModel::Coherent,
         },
     );
     if let Some(binding) = &save_binding {

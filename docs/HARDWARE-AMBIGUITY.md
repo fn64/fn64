@@ -1981,11 +1981,58 @@ that path.
   does the same with the tags and translates every operand as a word read.
 - **Not settled.** Operations 3 and 7 on the instruction cache have no name in the
   manual; here they check the operand and do nothing else.
-- **Not modelled.** The bytes of a line, so stale instructions never run. The
-  data cache: its operations check the operand and leave TagLo alone. The time a
-  Fill or a write back takes on the bus. The whole-function lanes, where `CACHE`
-  does nothing.
+- **Not modelled in play.** The bytes of a line, so stale instructions never run.
+  The data cache: its operations check the operand and leave TagLo alone. The next
+  entry has a mode for checks that does both. No mode has the time a Fill or a
+  write back takes on the bus. In the whole-function lanes `CACHE` does nothing.
 - **Affected ROMs.** None known. The corpus was not searched for operands that
   are misaligned or unmapped.
 - **Capture.** Run operations 3 and 7 on a line with a known tag and load the tag
   afterwards. Time a Fill with Count.
+
+## 58. Contents of the caches
+
+- **Decision** (`crates/fn64-cpu-runtime/src/primary_cache.rs`). In play RDRAM
+  holds what every line would. A session with `CacheModel::Exact`
+  (`fn64-k10-probe --exact-cache`) keeps the bytes of the data cache: 512 lines of
+  16 bytes, found by VA[12:4] and tagged with PA[31:12]. A miss first writes the
+  old line back if it is valid and dirty, to the page in its tag, then reads the
+  new one from RDRAM. A store makes the line dirty. DMA, the RSP, the RDP and
+  uncached accesses see RDRAM only.
+- **What the operations leave.** Whether a line is dirty is separate from its tag
+  and does not show in TagLo.
+
+  | Operation | Writes back | Valid | Dirty | Page |
+  |---|---|---|---|---|
+  | Index Write Back Invalidate | valid and dirty | cleared | kept | the operand's, if the line was valid |
+  | Index Load Tag | no | kept, reads as PState 3 | kept | kept |
+  | Index Store Tag | no | upper bit of PState | kept | from TagLo |
+  | Create Dirty Exclusive, hit | no | kept | kept | kept |
+  | Create Dirty Exclusive, miss | valid and dirty | set | cleared | the operand's |
+  | Hit Invalidate | no | cleared | kept | kept |
+  | Hit Write Back Invalidate | dirty | cleared | kept | kept |
+  | Hit Write Back | dirty | kept | cleared | kept |
+
+  A hit operation does nothing on a miss. Create Dirty Exclusive does not read
+  RDRAM, so the bytes of the old line stay.
+- **Sources.** The *VR4300 User's Manual* gives the organisation (p.274), the
+  operations (CACHE, p.405) and what is cached (5.2.4 and Table 5-3: KSEG0 by
+  Config.K0, a mapped page by EntryLo.C, XKPHYS by VA[61:59]; only 2 means
+  uncached). MIT nemu64-test 3.0.0
+  ([dcache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cache/dcache.rs),
+  [dcache_cache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/dcache_cache.rs))
+  checks every row of the table.
+- **Alternatives.** ISC ares
+  ([dcache.cpp](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/cpu/dcache.cpp),
+  [interpreter-ipu.cpp](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/cpu/interpreter-ipu.cpp))
+  makes the line of a Create Dirty Exclusive dirty, as its name says, shows a
+  dirty line in TagLo and clears dirty as it invalidates. The table follows the
+  tests.
+- **Not settled.** Cached accesses outside RDRAM go to the device, as in play; on
+  hardware they would transfer a line. A write back to a page outside RDRAM, which
+  needs Index Store Tag, stops the run.
+- **Not modelled.** The time of a miss or a write back in the data cache.
+- **Affected ROMs.** None in play, which has none of this. The corpus was not run
+  with exact caches.
+- **Capture.** Time a data miss with and without a dirty victim. Read a device
+  register through KSEG0. Write a line back to a device page.

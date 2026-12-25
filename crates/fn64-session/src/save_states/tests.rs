@@ -2,6 +2,7 @@ use super::*;
 use crate::synthetic_kernel::{synthetic_kernel, COUNTERS};
 use crate::{on_session_thread, StartOptions, GUEST_RDRAM_LEN};
 use fn64_render::RenderBackend as _;
+use fn64_runtime::CacheModel;
 
 const FIELDS_BEFORE_SAVE: usize = 7;
 const FIELDS_COMPARED: usize = 120;
@@ -52,11 +53,11 @@ impl fn64_audio::AudioBackend for OrderedAudio {
 
 /// Boot the synthetic kernel with the production renderer on this thread.
 fn boot() {
-    boot_cartridge(synthetic_kernel());
+    boot_cartridge(synthetic_kernel(), CacheModel::Coherent);
 }
 
-fn boot_cartridge(prepared: crate::PreparedRom) {
-    boot_cartridge_with(prepared, |config| {
+fn boot_cartridge(prepared: crate::PreparedRom, caches: CacheModel) {
+    boot_cartridge_with(prepared, caches, |config| {
         let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new().expect("GPU adapter");
         backend.enable_presented_post_vi_field_delivery().expect("post-VI delivery");
         backend.create(config).expect("create renderer");
@@ -67,6 +68,7 @@ fn boot_cartridge(prepared: crate::PreparedRom) {
 
 fn boot_cartridge_with(
     prepared: crate::PreparedRom,
+    caches: CacheModel,
     set_renderer: impl FnOnce(&fn64_render::RenderConfig),
 ) {
     let tv_type = prepared.tv_type();
@@ -78,7 +80,7 @@ fn boot_cartridge_with(
     fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)));
     installed.bind_flash_handle();
     set_renderer(&fn64_render::RenderConfig::for_tv(320, 240, tv_type));
-    installed.start(StartOptions::default()).expect("start");
+    installed.start(StartOptions { caches, ..StartOptions::default() }).expect("start");
 }
 
 fn restore(state: LoadableState) -> Result<(), SaveStateError> {
@@ -198,6 +200,56 @@ fn a_loaded_session_replays_120_fields_bit_for_bit() {
         run_and_digest(FIELDS_COMPARED)
     });
     assert_same_timeline("a session that never saved", &saved, &unsaved);
+}
+
+/// Stepping every word takes longer, so there are fewer fields.
+const EXACT_FIELDS_COMPARED: usize = 5;
+
+fn boot_exact() {
+    boot_cartridge(synthetic_kernel(), CacheModel::Exact);
+}
+
+/// The counters live in dirty lines that RDRAM lacks, so a state without the
+/// caches would lose them.
+#[test]
+fn a_loaded_session_with_exact_caches_replays_bit_for_bit() {
+    let replay = || run_and_digest(EXACT_FIELDS_COMPARED);
+    let (state, saved, loaded) = on_session_thread(move || {
+        boot_exact();
+        (0..3).for_each(|_| run_field());
+        assert_eq!(read_u32((COUNTERS & 0xff_ffff) + 4 * 3), 0, "the VI count is in its line");
+        let state = capture_session().expect("capture");
+        let saved = replay();
+        LoadableState::decode(&state).and_then(restore).expect("restore");
+        (state, saved, replay())
+    });
+    assert_eq!(saved, loaded, "the loaded session");
+    let fresh = on_session_thread(move || {
+        boot_exact();
+        LoadableState::decode(&state).and_then(restore).expect("restore");
+        replay()
+    });
+    assert_eq!(saved, fresh, "a fresh session");
+}
+
+#[test]
+fn a_state_without_the_caches_of_this_session_is_refused() {
+    use fn64_cpu_runtime::primary_cache;
+    on_session_thread(|| {
+        boot_exact();
+        run_field();
+        let refused = |state: &[u8]| {
+            LoadableState::decode(state).and_then(restore).unwrap_err().to_string()
+        };
+        let exact = capture_session().expect("capture");
+        primary_cache::select_exact(false);
+        let coherent = capture_session().expect("capture");
+        let error = refused(&exact);
+        assert!(error.contains("another model of the CPU caches"), "{error}");
+        primary_cache::select_exact(true);
+        let error = refused(&coherent);
+        assert!(error.contains("another model of the CPU caches"), "{error}");
+    });
 }
 
 /// Runs [`diagnostics_child`] in its own process, because the switches are
@@ -338,7 +390,8 @@ fn a_supplied_rom_replays_120_fields_bit_for_bit() {
         .map_or(600, |fields| fields.parse().expect("a field count"));
     let boot = move || {
         let rom = std::fs::read(&path).expect("read ROM");
-        boot_cartridge(crate::PreparedRom::discover(&rom, Default::default()).expect("discover"));
+        let prepared = crate::PreparedRom::discover(&rom, Default::default()).expect("discover");
+        boot_cartridge(prepared, CacheModel::Coherent);
     };
     let boot_again = boot.clone();
     let (state, saved, loaded) = on_session_thread(move || {
@@ -576,7 +629,7 @@ fn a_gpu_renderers_state_is_refused_on_the_reference_renderer() {
         let state = state.clone();
         on_session_thread(move || {
             let root = tempfile::tempdir().expect("temp dir");
-            boot_cartridge_with(synthetic_kernel(), |config| {
+            boot_cartridge_with(synthetic_kernel(), CacheModel::Coherent, |config| {
                 let mut backend = fn64_render_reference::ReferenceBackend::new()
                     .with_f3dex2()
                     .with_clear_color([0, 0, 0, 255]);

@@ -193,9 +193,12 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     let last_word = tags + 8 + 4 * 512;
     assert_eq!(state[last_word], 1);
 
+    let caches = last_word + 5;
+    assert_eq!(state[caches], 0, "this session has no exact caches");
+
     // The executor's clocks follow: the running thread, the flag, the last
     // thread, the time, its bias, Count and then the phase.
-    let mut time = last_word + 5;
+    let mut time = caches + 1;
     time += 1 + 4 * usize::from(state[time]) + 1;
     time += 1 + 4 * usize::from(state[time]);
     assert_eq!(state[time..time + 8], crate::sim_time().to_le_bytes());
@@ -209,16 +212,24 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     short_cache.drain(last_word - 4..last_word);
     let mut late_phase = state.clone();
     late_phase[phase] = 2;
+    // Exact caches with no lines.
+    let mut empty_caches = state.clone();
+    empty_caches.splice(caches..=caches, [[1].as_slice(), &[0; 16]].concat());
     for (altered, reason) in [
         (older_revision, "another CPU clock"),
         (short_cache, "instruction cache"),
         (late_phase, "CPU clock is impossible"),
+        (empty_caches.clone(), "another model of the CPU caches"),
     ] {
         let refused = LoadableState::decode(&altered).unwrap().restore();
         let refused = refused.expect_err(reason).to_string();
         assert!(refused.contains(reason), "{refused}");
         assert!(capture().unwrap() == state, "{reason}: the session changed");
     }
+    fn64_cpu_runtime::primary_cache::select_exact(true);
+    let refused = LoadableState::decode(&empty_caches).unwrap().restore().unwrap_err();
+    assert!(refused.to_string().contains("the CPU caches have another size"), "{refused}");
+    fn64_cpu_runtime::primary_cache::select_exact(false);
     // The last word's presence byte is checked while decoding.
     let mut damaged = state;
     damaged[last_word] = 2;

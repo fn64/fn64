@@ -3,7 +3,7 @@
 //! A turn is one span or one step. A span runs plain words from native code and
 //! dynamic blocks, whichever holds them. Nothing outside the CPU can happen or
 //! be seen while it lasts, so it may end after any word and nothing changes.
-//! Every other word is the stepper's.
+//! Every other word is the stepper's, and with exact caches every word is.
 use super::*;
 use fn64_cpu_runtime::DispatchRun;
 use fn64_runtime::{CheckpointPreemption, Yield};
@@ -33,7 +33,9 @@ pub(super) fn run(
     }
     super::super::machine_snapshot::checkpoint(ctx, target.key().pc);
     fn64_runtime::rcp_trace::dispatch(target.key().pc.get());
-    let steps_only = matches!(target, UnifiedCatalogTargetV1::Wide(_));
+    // A span's code reads and writes RDRAM past the exact caches.
+    let steps_only = matches!(target, UnifiedCatalogTargetV1::Wide(_))
+        || fn64_cpu_runtime::primary_cache::exact();
     if let Some(room) = (!steps_only).then(|| span_room(ctx)).flatten() {
         if let Some(run) = span(live, target, room, ctx, mem) {
             return run;
