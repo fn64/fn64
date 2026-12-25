@@ -116,7 +116,7 @@ fn turn(wrong: Wrong, entry: ExecutionKey, ctx: &mut RecompContext, mem: &mut Rd
         let stay = BlockExit::Checkpoint(ExecutionKey::new(entry.bank, next));
         return BlockRun::new(stay, BEHIND);
     }
-    mem.store_b(ctx.r(6), sum as u8);
+    mem.store_b(ctx.r(6), sum as u32);
     match wrong {
         Wrong::Undeclared => mem.as_mut_slice()[0x7000] ^= 1,
         Wrong::ByDevice => {

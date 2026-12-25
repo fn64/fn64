@@ -1052,13 +1052,13 @@ pub(super) fn emit_straight(
         ),
         Sh { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_h({}, {} as u16);", mem_fault.address(base, off), ru32(rt)),
-            &format!("mem.try_store_h_translated(ctx, {}, {} as u16)", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.store_h({}, {});", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_h_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
         ),
         Sb { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_b({}, {} as u8);", mem_fault.address(base, off), ru32(rt)),
-            &format!("mem.try_store_b_translated(ctx, {}, {} as u8)", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.store_b({}, {});", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.try_store_b_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
         ),
         Swl { rt, base, off } => mem_fault.store(
             out,

@@ -185,17 +185,19 @@ public:
 
     template <typename U>
     fn64_mem_ref& operator=(U value) {
-        store(static_cast<T>(value));
+        store(static_cast<T>(value), static_cast<uint32_t>(value));
         return *this;
     }
 
     fn64_mem_ref& operator=(const fn64_mem_ref& other) {
-        store(static_cast<T>(other));
+        const T value = other;
+        store(value, static_cast<uint32_t>(value));
         return *this;
     }
 
 private:
-    void store(T value) {
+    // `bus` is the register an SB or SH drives onto the RCP's word bus.
+    void store(T value, uint32_t bus) {
         if constexpr (sizeof(T) > 1) {
             if ((address & (sizeof(T) - 1)) != 0) {
                 fn64_c_mem_unaligned(address, sizeof(T), 1);
@@ -205,7 +207,7 @@ private:
             if constexpr (sizeof(T) == sizeof(uint8_t) ||
                           sizeof(T) == sizeof(uint16_t)) {
                 fn64_c_mmio_write_subword(
-                    address, sizeof(T), static_cast<uint32_t>(value));
+                    address, sizeof(T), bus);
                 return;
             } else if constexpr (sizeof(T) != sizeof(uint32_t)) {
                 fn64_c_mmio_bad_width(address, sizeof(T), 1);

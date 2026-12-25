@@ -1307,7 +1307,7 @@ fn install_bytes(mem: &mut Rdram<'_>, start: u32, bytes: &[u8]) {
     for (offset, byte) in bytes.iter().copied().enumerate() {
         mem.store_b(
             0xffff_ffff_8000_0000 | u64::from(start + offset as u32),
-            byte,
+            byte.into(),
         );
     }
 }

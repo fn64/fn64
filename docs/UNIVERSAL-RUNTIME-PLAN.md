@@ -1044,9 +1044,10 @@ with multiple runs already captured before a freeze still traps.
 FLUSH remains an independently commanded/readable mode latch across pending
 transaction commit or cancellation. This synchronous boundary has no partially executing renderer
 pipeline to discard. Raw byte and halfword RCP/PIF reads select the addressed
-big-endian lane from one aligned 32-bit SysAD transaction, and writes place
-their value in that lane with zero on the other lanes; typed Rust and
-generated-C proxy paths share those rules. Partial `SWL`/`SWR` and 64-bit
+big-endian lane from one aligned 32-bit SysAD transaction, and writes shift the
+whole source register into that lane, so its upper bits land in the lanes above
+and zeros in the lanes below; typed Rust and generated-C proxy paths share those
+rules. Partial `SWL`/`SWR` and 64-bit
 device transactions remain loud because their device-bus behavior is not
 established here. On the PI bus the word starts at the CPU's own halfword, not
 at the aligned word: an `LH` at cartridge offset 2 returns the halfword at 4

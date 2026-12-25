@@ -2601,11 +2601,11 @@ fn exec_straight(
                 .map_err(mem_fault)?;
         }
         Sh { rt, base, off } => {
-            mem.try_store_h_translated(ctx, eff(ctx, base, off), ctx.r_u32(rt) as u16)
+            mem.try_store_h_translated(ctx, eff(ctx, base, off), ctx.r_u32(rt))
                 .map_err(mem_fault)?;
         }
         Sb { rt, base, off } => {
-            mem.try_store_b_translated(ctx, eff(ctx, base, off), ctx.r_u32(rt) as u8)
+            mem.try_store_b_translated(ctx, eff(ctx, base, off), ctx.r_u32(rt))
                 .map_err(mem_fault)?;
         }
         Swl { rt, base, off } => {

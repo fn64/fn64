@@ -1346,19 +1346,20 @@ fn subword_rcp_and_pif_accesses_use_big_endian_sysad_lanes() {
     assert_eq!(mem.try_load_bu(PIF + 3), Ok(0xe4));
     assert_eq!(mem.try_load_hu(PIF + 2), Ok(0xc3e4));
 
-    mem.store_b(RCP, 0x12);
-    mem.store_b(RCP + 3, 0x34);
-    mem.store_h(RCP, 0x5678);
-    assert_eq!(mem.try_store_h(RCP + 2, 0x9abc), Ok(()));
-    assert_eq!(mem.try_store_b(PIF + 1, 0xde), Ok(()));
+    // n64-systemtest `spmem: SB`, `spmem: SH` and `pifram: SB`.
+    mem.store_b(RCP, 0x1234_5678);
+    mem.store_b(RCP + 3, 0x1234_5678);
+    mem.store_h(RCP, 0x1234_5678);
+    assert_eq!(mem.try_store_h(RCP + 2, 0x1234_5678), Ok(()));
+    assert_eq!(mem.try_store_b(PIF + 1, 0x1234_5678), Ok(()));
     assert_eq!(
         MMIO_WRITES.with(|writes| writes.borrow().clone()),
         vec![
-            (RCP, 0x1200_0000),
-            (RCP, 0x0000_0034),
+            (RCP, 0x7800_0000),
+            (RCP, 0x1234_5678),
             (RCP, 0x5678_0000),
-            (RCP, 0x0000_9abc),
-            (PIF, 0x00de_0000),
+            (RCP, 0x1234_5678),
+            (PIF, 0x5678_0000),
         ]
     );
     assert_eq!(mem.as_mut_slice(), [0; 4]);
@@ -1426,8 +1427,8 @@ fn cached_sp_memory_aliases_reach_the_device_and_merge_subword_stores() {
     assert_eq!(mem.try_store_w(DMEM_CACHED, 0x1122_3344), Ok(()));
     assert_eq!(mem.try_load_w(IMEM_LAST_CACHED), Ok(0x81a2_c3e4_u32 as i32));
     assert_eq!(mem.try_load_bu(DMEM_CACHED + 1), Ok(0xa2));
-    assert_eq!(mem.try_store_b(DMEM_CACHED + 1, 0x12), Ok(()));
-    assert_eq!(mem.try_store_h(DMEM_CACHED + 2, 0x5678), Ok(()));
+    assert_eq!(mem.try_store_b(DMEM_CACHED + 1, 0xabcd_ef12), Ok(()));
+    assert_eq!(mem.try_store_h(DMEM_CACHED + 2, 0xabcd_5678), Ok(()));
     mem.store_w(0x0000_0000_8400_0004, 7);
 
     assert_eq!(
@@ -1464,7 +1465,8 @@ fn cached_sp_memory_aliases_reach_the_device_and_merge_subword_stores() {
 
 /// SP DMEM/IMEM repeat every 8 KiB through physical `0x0404_0000` (ares
 /// `RSP::readWord`/`writeWord`); a memset that runs past `SP_IMEM_END`
-/// lands on the mirror. Uncached mirror stores keep SysAD lane zeroing.
+/// lands on the mirror. Uncached mirror stores put the shifted
+/// register on the bus.
 #[test]
 fn sp_memory_mirrors_reach_the_canonical_device_word_in_both_segments() {
     MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
@@ -1483,7 +1485,7 @@ fn sp_memory_mirrors_reach_the_canonical_device_word_in_both_segments() {
     assert_eq!(mem.try_store_b(0xffff_ffff_8400_0010, 0x11), Ok(()));
     assert_eq!(mem.try_store_b(0xffff_ffff_8400_0012, 0x22), Ok(()));
     assert_eq!(mem.try_store_b(0xffff_ffff_8400_0013, 0x33), Ok(()));
-    assert_eq!(mem.try_store_h(0xffff_ffff_8400_0010, 0x4455), Ok(()));
+    assert_eq!(mem.try_store_h(0xffff_ffff_8400_0010, 0xabcd_4455), Ok(()));
 
     assert_eq!(
         MMIO_WRITES.with(|writes| writes.borrow().clone()),
@@ -1969,7 +1971,7 @@ fn kseg0_fast_path_rdram_accessors_match_independent_big_endian_oracle() {
             let off = base + sub;
             let val = next_u64() as u8;
             let addr = aliases(off)[(sub as usize) % 4];
-            mem.store_b(addr, val);
+            mem.store_b(addr, 0xabcd_ef00 | u32::from(val));
             oracle_be[off as usize] = val;
             expected_events.push(GuestWriteEvent::Range {
                 channel: WriterChannel::CpuInstructionStore,
@@ -1984,7 +1986,7 @@ fn kseg0_fast_path_rdram_accessors_match_independent_big_endian_oracle() {
             let off = base + half;
             let val = next_u64() as u16;
             let addr = aliases(off)[((half / 2) as usize) % 4];
-            mem.store_h(addr, val);
+            mem.store_h(addr, 0xabcd_0000 | u32::from(val));
             oracle_be[off as usize..off as usize + 2].copy_from_slice(&val.to_be_bytes());
             expected_events.push(GuestWriteEvent::NonRdpWrite16 {
                 channel: WriterChannel::CpuInstructionStore,

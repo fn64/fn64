@@ -248,7 +248,7 @@ fn unaligned_word_pairs_cover_every_byte_offset() {
     let base = RDRAM_VBASE.wrapping_add(16);
     let mut mem = Rdram::new(&mut raw);
     for i in 0..32u64 {
-        mem.store_b(base.wrapping_add(i), (0x40 + i) as u8);
+        mem.store_b(base.wrapping_add(i), (0x40 + i) as u32);
     }
 
     for start in 0..=12u64 {
@@ -286,7 +286,7 @@ fn unaligned_doubleword_pairs_cover_every_byte_offset() {
     let base = RDRAM_VBASE.wrapping_add(32);
     let mut mem = Rdram::new(&mut raw);
     for i in 0..48u64 {
-        mem.store_b(base.wrapping_add(i), (0x80 + i) as u8);
+        mem.store_b(base.wrapping_add(i), (0x80 + i) as u32);
     }
 
     for start in 0..=16u64 {

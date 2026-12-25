@@ -566,9 +566,10 @@ pub extern "C" fn fn64_c_mmio_read_subword(vaddr: u64, width: u32) -> u32 {
     })
 }
 
-/// Generated-C byte/halfword MMIO writes place the value in its addressed
-/// big-endian SysAD lane and drive zero on every other lane. RCP registers do
-/// not receive an RDRAM-style read/modify/write.
+/// Generated-C byte/halfword MMIO writes. `value` is the whole source register:
+/// the CPU shifts it into the addressed big-endian lane and the RCP takes the
+/// whole word, so the register's upper bits reach the lanes above and zeros the
+/// lanes below (n64brew "Memory map"). There is no read/modify/write.
 #[no_mangle]
 pub extern "C" fn fn64_c_mmio_write_subword(vaddr: u64, width: u32, value: u32) {
     crate::guest_crash::guest_boundary("fn64_c_mmio_write_subword", || {

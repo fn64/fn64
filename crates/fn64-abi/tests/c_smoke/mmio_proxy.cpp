@@ -185,8 +185,8 @@ int main(int argc, char** argv) {
     }
 
     // RCP subword accesses are one aligned SysAD word transaction. Reads
-    // select a big-endian lane; writes place the value in that lane and drive
-    // zero elsewhere rather than read/modify/writing a side-effect register.
+    // select a big-endian lane; writes shift the whole register into that lane
+    // rather than read/modify/writing a side-effect register.
     if (static_cast<uint8_t>(MEM_BU(1, UINT64_C(0xFFFFFFFFA4400000))) !=
             UINT8_C(1) ||
         static_cast<uint16_t>(MEM_HU(2, UINT64_C(0xFFFFFFFFA4400000))) !=
@@ -197,6 +197,15 @@ int main(int argc, char** argv) {
     if (static_cast<uint32_t>(MEM_W(0, UINT64_C(0xFFFFFFFFA4400000))) !=
             UINT32_C(0x00010000)) {
         return 35;
+    }
+    const gpr whole_register = UINT64_C(0xFFFFFFFF80012345);
+    MEM_B(2, UINT64_C(0xFFFFFFFFA4000000)) = whole_register;
+    MEM_H(6, UINT64_C(0xFFFFFFFFA4000000)) = whole_register;
+    if (static_cast<uint32_t>(MEM_W(0, UINT64_C(0xFFFFFFFFA4000000))) !=
+            UINT32_C(0x01234500) ||
+        static_cast<uint32_t>(MEM_W(4, UINT64_C(0xFFFFFFFFA4000000))) !=
+            UINT32_C(0x80012345)) {
+        return 39;
     }
     MEM_H(2, UINT64_C(0xFFFFFFFFA4400000)) = UINT16_C(0x2345);
     if (static_cast<uint32_t>(MEM_W(0, UINT64_C(0xFFFFFFFFA4400000))) !=

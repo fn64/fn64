@@ -1719,8 +1719,8 @@ impl<'a> Rdram<'a> {
 
     /// Generated-C's proxy exposes RCP registers and PIF RAM through the
     /// RCP's 32-bit SysAD word transaction. Subword CPU reads select the
-    /// addressed big-endian lane from that word; subword writes place their
-    /// value in that lane and drive zero on the other lanes. Keep the typed
+    /// addressed big-endian lane from that word; subword writes shift the
+    /// register into that lane and send the whole word. Keep the typed
     /// lane on that identical boundary instead of falling through to sparse
     /// host storage.
     #[inline]
@@ -1815,12 +1815,15 @@ impl<'a> Rdram<'a> {
         Some((word >> shift) & mask)
     }
 
-    /// Uncached subword writes drive zero on the unselected SysAD lanes. A
+    /// An uncached SB or SH puts the register on the bus, shifted so that its
+    /// low byte or halfword is in the addressed lane. The RCP ignores the size
+    /// and takes the whole word: register bits above the lane, zeros below it
+    /// (n64brew "Memory map"; n64-systemtest `spmem: SB`, `pifram: SB`). A
     /// cached SP-memory store instead merges into its data-cache line, whose
     /// writeback carries the untouched bytes, so that alias merges into the
     /// current word.
     #[inline]
-    fn write_mmio_lane(vaddr: u64, width: u32, value: u32) -> bool {
+    fn write_mmio_lane(vaddr: u64, width: u32, rt: u32) -> bool {
         let shift = match width {
             1 => 24 - ((vaddr as u32 & 3) * 8),
             2 => 16 - ((vaddr as u32 & 2) * 8),
@@ -1834,9 +1837,9 @@ impl<'a> Rdram<'a> {
             let Some(current) = Self::read_mmio_word(word_address) else {
                 return false;
             };
-            return Self::write_mmio_word(word_address, (current & !mask) | (value << shift));
+            return Self::write_mmio_word(word_address, (current & !mask) | ((rt << shift) & mask));
         }
-        Self::write_mmio_word(word_address, value << shift)
+        Self::write_mmio_word(word_address, rt << shift)
     }
 
     /// Effective virtual address of a `off(base)` operand: full-width MIPS III
@@ -2050,11 +2053,12 @@ impl<'a> Rdram<'a> {
 
     #[cold]
     #[inline(never)]
-    fn store_h_slow(&mut self, vaddr: u64, val: u16) {
+    fn store_h_slow(&mut self, vaddr: u64, rt: u32) {
         assert_eq!(vaddr & 1, 0, "unaligned SH at {vaddr:#018x}");
-        if Self::write_mmio_lane(vaddr, 2, u32::from(val)) {
+        if Self::write_mmio_lane(vaddr, 2, rt) {
             return;
         }
+        let val = rt as u16;
         let p = Self::backing_offset(vaddr) ^ 2;
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -2063,9 +2067,11 @@ impl<'a> Rdram<'a> {
         }
     }
 
-    /// Store the low halfword of `val` (byte offset XOR 2).
+    /// Store the low halfword of `rt` (byte offset XOR 2). A device gets the
+    /// whole register; see `write_mmio_lane`.
     #[inline]
-    pub fn store_h(&mut self, vaddr: u64, val: u16) {
+    pub fn store_h(&mut self, vaddr: u64, rt: u32) {
+        let val = rt as u16;
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 1) == 0 && off < RDRAM_LEN as u64 {
             let p = (off as usize) ^ 2;
@@ -2076,15 +2082,16 @@ impl<'a> Rdram<'a> {
                 return;
             }
         }
-        self.store_h_slow(vaddr, val);
+        self.store_h_slow(vaddr, rt);
     }
 
     #[cold]
     #[inline(never)]
-    fn store_b_slow(&mut self, vaddr: u64, val: u8) {
-        if Self::write_mmio_lane(vaddr, 1, u32::from(val)) {
+    fn store_b_slow(&mut self, vaddr: u64, rt: u32) {
+        if Self::write_mmio_lane(vaddr, 1, rt) {
             return;
         }
+        let val = rt as u8;
         let p = Self::backing_offset(vaddr) ^ 3;
         self.mem[p] = val;
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -2093,9 +2100,11 @@ impl<'a> Rdram<'a> {
         }
     }
 
-    /// Store the low byte of `val` (byte offset XOR 3).
+    /// Store the low byte of `rt` (byte offset XOR 3). A device gets the whole
+    /// register; see `write_mmio_lane`.
     #[inline]
-    pub fn store_b(&mut self, vaddr: u64, val: u8) {
+    pub fn store_b(&mut self, vaddr: u64, rt: u32) {
+        let val = rt as u8;
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if off < RDRAM_LEN as u64 {
             let p = (off as usize) ^ 3;
@@ -2106,7 +2115,7 @@ impl<'a> Rdram<'a> {
                 return;
             }
         }
-        self.store_b_slow(vaddr, val);
+        self.store_b_slow(vaddr, rt);
     }
 
     // --- Unaligned word loads/stores (LWL/LWR/SWL/SWR) ---
@@ -2764,13 +2773,13 @@ impl<'a> Rdram<'a> {
 
     /// Checked SH.
     #[inline]
-    pub fn try_store_h(&mut self, vaddr: u64, val: u16) -> Result<(), u64> {
+    pub fn try_store_h(&mut self, vaddr: u64, rt: u32) -> Result<(), u64> {
         assert_eq!(vaddr & 1, 0, "unaligned SH at {vaddr:#018x}");
-        if Self::write_mmio_lane(vaddr, 2, u32::from(val)) {
+        if Self::write_mmio_lane(vaddr, 2, rt) {
             return Ok(());
         }
         if self.virtual_range_backed(vaddr, 2, 2) {
-            self.store_h(vaddr, val);
+            self.store_h(vaddr, rt);
             Ok(())
         } else {
             Err(vaddr)
@@ -2781,21 +2790,21 @@ impl<'a> Rdram<'a> {
         &mut self,
         ctx: &RecompContext,
         vaddr: u64,
-        val: u16,
+        rt: u32,
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)?;
-        self.try_store_h(translated, val)
+        self.try_store_h(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
 
     /// Checked SB.
     #[inline]
-    pub fn try_store_b(&mut self, vaddr: u64, val: u8) -> Result<(), u64> {
-        if Self::write_mmio_lane(vaddr, 1, u32::from(val)) {
+    pub fn try_store_b(&mut self, vaddr: u64, rt: u32) -> Result<(), u64> {
+        if Self::write_mmio_lane(vaddr, 1, rt) {
             return Ok(());
         }
         if self.virtual_range_backed(vaddr, 3, 1) {
-            self.store_b(vaddr, val);
+            self.store_b(vaddr, rt);
             Ok(())
         } else {
             Err(vaddr)
@@ -2806,10 +2815,10 @@ impl<'a> Rdram<'a> {
         &mut self,
         ctx: &RecompContext,
         vaddr: u64,
-        val: u8,
+        rt: u32,
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)?;
-        self.try_store_b(translated, val)
+        self.try_store_b(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
 
