@@ -267,88 +267,6 @@
   ],
   "RSP running in parallel to the CPU": [
    ""
-  ],
-  "RSP SHV": [
-   ""
-  ],
-  "RSP SFV": [
-   ""
-  ],
-  "RSP SWV": [
-   ""
-  ],
-  "RSP STV": [
-   ""
-  ],
-  "RSP MTC2": [
-   ""
-  ],
-  "RSP LSV": [
-   ""
-  ],
-  "RSP LSV (overflow)": [
-   ""
-  ],
-  "RSP LLV": [
-   ""
-  ],
-  "RSP LLV (overflow)": [
-   ""
-  ],
-  "RSP LDV": [
-   ""
-  ],
-  "RSP LDV (overflow)": [
-   ""
-  ],
-  "RSP LPV": [
-   ""
-  ],
-  "RSP LPV (end of DMEM)": [
-   ""
-  ],
-  "RSP LUV": [
-   ""
-  ],
-  "RSP LUV (end of DMEM)": [
-   ""
-  ],
-  "RSP LHV": [
-   ""
-  ],
-  "RSP LHV (end of DMEM)": [
-   ""
-  ],
-  "RSP LFV": [
-   ""
-  ],
-  "RSP LFV Zero Extended": [
-   ""
-  ],
-  "RSP LTV": [
-   ""
-  ],
-  "RSP VMOV": [
-   ""
-  ],
-  "SP Set/Clear Signal": [
-   "0",
-   "1",
-   "2",
-   "3",
-   "4",
-   "5",
-   "6",
-   "7"
-  ],
-  "SP Set/Clear Interrupt on Break": [
-   ""
-  ],
-  "SP Register Read Access From RSP": [
-   ""
-  ],
-  "SP halt itself through Status.halt": [
-   ""
   ]
  },
  "passed": [
@@ -1116,16 +1034,36 @@
   "RSP SRV",
   "RSP SPV",
   "RSP SUV",
+  "RSP SHV",
+  "RSP SFV",
+  "RSP SWV",
+  "RSP STV",
   "RSP CTC2/CFC2",
   "RSP CFC2 (index higher than three)",
   "RSP CTC2 (index higher than three)",
+  "RSP MTC2",
   "RSP MFC2",
   "RSP LBV",
+  "RSP LSV",
+  "RSP LSV (overflow)",
+  "RSP LLV",
+  "RSP LLV (overflow)",
+  "RSP LDV",
+  "RSP LDV (overflow)",
   "RSP LQV",
   "RSP LQV (end of DMEM)",
   "RSP LRV",
   "RSP LRV (start of DMEM)",
+  "RSP LPV",
+  "RSP LPV (end of DMEM)",
+  "RSP LUV",
+  "RSP LUV (end of DMEM)",
+  "RSP LHV",
+  "RSP LHV (end of DMEM)",
+  "RSP LFV",
+  "RSP LFV Zero Extended",
   "RSP LWV",
+  "RSP LTV",
   "RSP VADD",
   "RSP VSUB",
   "RSP VSUT",
@@ -1213,6 +1151,7 @@
   "RSP VMULU (e=H1)",
   "RSP VMULQ",
   "RSP VMULQ (e=H1)",
+  "RSP VMOV",
   "RSP RCP (verify table)",
   "RSP RSQ (verify table)",
   "RSP VRCP (register and element combinations)",
@@ -1245,10 +1184,14 @@
   "RSP VRNDN (Negative accumulator is clamped before writing the result)",
   "SP Set/Clear Interrupt",
   "SP Set/Clear Halt",
+  "SP Set/Clear Signal",
+  "SP Set/Clear Interrupt on Break",
+  "SP Register Read Access From RSP",
   "SP Semaphore Register (CPU only)",
   "SP Semaphore Register (RSP only)",
   "SP Semaphore Register (CPU and RSP)",
   "SP Semaphore Register (CPU and RSP) #2",
+  "SP halt itself through Status.halt",
   "spmem: SW",
   "spmem: SW (out of bounds)",
   "spmem: SH",
