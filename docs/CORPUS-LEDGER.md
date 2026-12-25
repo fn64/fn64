@@ -1163,6 +1163,7 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 0e26875e0 | LWR of one to three bytes keeps bits 63 to 32 of the register. It used to sign-extend (#1150, HARDWARE-AMBIGUITY 45). | None known; the corpus was not run |
 | faf5a2d81 | A branch links before the fetch of its slot raises a TLB exception, and a likely branch that is not taken raises none. The block clock used to raise it without running the branch (#1150). | Rows that map code through the TLB. None known; the corpus was not run |
 | eac100559 | The CPU and the RSP read the four SP DMA registers as the running or last transfer left them. The CPU used to read its last write, and the RSP its last lengths. The low three bits of an SP DMA skip from the CPU no longer count (#1150). Simulation protocol 14. Save states are format 12. | Rows that read these registers. None known; the corpus was not run. Every script stamped with protocol 13, and every older save state |
+| 223a01333 | A COP1 encoding that has no operation raises Unimplemented Operation, or Coprocessor Unusable without COP1. It used to raise Reserved Instruction, or to run as a branch (BC1 with `ft` above 3) or a move (MOVF, MOVT, MOVZ and MOVN) (#1150). Simulation protocol 15. | None known; the corpus was not run. Every script stamped with protocol 14 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
