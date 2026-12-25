@@ -1236,10 +1236,9 @@ pub(super) fn set_thread_pri_global(words: &[u32]) -> Option<u32> {
     None
 }
 
-pub(super) fn unique_create_thread_match(
-    words: &[u32],
-    va_start: u32,
-) -> Result<u32, HostBindingDiscoveryError> {
+/// Every address in `words` whose body satisfies the public `osCreateThread`
+/// contract, ascending. Linked duplicates and dead copies are all reported.
+fn all_create_thread_matches(words: &[u32], va_start: u32) -> Vec<u32> {
     const MIN_WORDS: usize = 42;
     let mut candidates = (0..=words.len().saturating_sub(MIN_WORDS))
         .filter_map(|index| {
@@ -1250,6 +1249,16 @@ pub(super) fn unique_create_thread_match(
         .collect::<Vec<_>>();
     candidates.sort_unstable();
     candidates.dedup();
+    candidates
+}
+
+/// Host shimming replaces one guest body, so it refuses anything but a single
+/// match across the whole image.
+pub(super) fn unique_create_thread_match(
+    words: &[u32],
+    va_start: u32,
+) -> Result<u32, HostBindingDiscoveryError> {
+    let candidates = all_create_thread_matches(words, va_start);
     match candidates.as_slice() {
         [address] => Ok(*address),
         _ => Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {

@@ -410,14 +410,6 @@ pub enum SnapshotError {
     CatalogCapabilityIdentityMismatch {
         index: usize,
     },
-    #[error(
-        "bank {bank} has {} semantic osCreateThread matches; callable-entry authority is ambiguous",
-        candidates.len()
-    )]
-    AmbiguousOsCreateThreadBinding {
-        bank: String,
-        candidates: Vec<u32>,
-    },
     #[error("discovering osCreateThread binding: {0:?}")]
     HostBindingDiscovery(HostBindingDiscoveryError),
     #[error("deriving callback-argument contracts: {0:?}")]
@@ -810,14 +802,16 @@ fn semantic_callable_root_set(entries: &BTreeSet<SemanticCallableEntry>) -> BTre
 /// The proof chain starts only at typed, proven hardware entries. Ordinary
 /// traversal seeds deliberately do not enter this function: otherwise a
 /// caller-supplied analysis hint could bootstrap callable authority. The
-/// public `osCreateThread` contract supplies `$a2`; for other functions an
+/// public `osCreateThread` contract supplies `$a2` for every body the current
+/// closure proves reachable; unreachable copies add no authority and do not
+/// block a reachable one. For other functions an
 /// o32 argument must reach a reachable `jalr` target through exact register or
 /// stack flow. Pointer slices are cached per `(callee, argument)`; only call
 /// and delay words proven by the current authority closure are admitted.
 /// Derive the complete authoritative code roots for the proven `boot` bank:
 /// `entry_point` plus every in-bank `osCreateThread` and semantic callback
-/// entry reachable from it. Returns `None` on ambiguous `osCreateThread` or
-/// analysis error so callers fail closed.
+/// entry reachable from it. Returns `None` on analysis error so callers fail
+/// closed.
 pub(crate) fn derive_boot_authority_roots(
     bytes: &[u8],
     va_start: u32,
@@ -839,6 +833,23 @@ pub(crate) fn derive_boot_authority_roots(
     Some(roots.into_iter().collect())
 }
 
+/// Every `osCreateThread` body in the bank. Unlike a host shim, which replaces
+/// one guest body, argument authority may come from each linked copy, so the
+/// caller filters these by reachability instead of requiring uniqueness.
+fn create_thread_semantic_matches(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Vec<u32>, SnapshotError> {
+    match discover_os_create_thread_host_binding(words, va_start) {
+        Ok(binding) => Ok(vec![binding.vram]),
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+            symbol: HostBindingSymbol::OsCreateThread,
+            candidates,
+        }) => Ok(candidates),
+        Err(error) => Err(SnapshotError::HostBindingDiscovery(error)),
+    }
+}
+
 fn derive_semantic_callable_argument_roots(
     bank: &str,
     bytes: &[u8],
@@ -853,30 +864,8 @@ fn derive_semantic_callable_argument_roots(
         .chunks_exact(4)
         .map(|word| u32::from_be_bytes(word.try_into().expect("four-byte bank word")))
         .collect();
-    let binding = match discover_os_create_thread_host_binding(&words, va_start) {
-        Ok(binding) => Some(binding),
-        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
-            symbol: HostBindingSymbol::OsCreateThread,
-            candidates,
-        }) if candidates.is_empty() => None,
-        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
-            symbol: HostBindingSymbol::OsCreateThread,
-            candidates,
-        }) => {
-            return Err(SnapshotError::AmbiguousOsCreateThreadBinding {
-                bank: bank.to_owned(),
-                candidates,
-            });
-        }
-        Err(error) => return Err(SnapshotError::HostBindingDiscovery(error)),
-    };
+    let create_thread_matches = create_thread_semantic_matches(&words, va_start)?;
     let mut requested_contracts = BTreeMap::<(u32, u8), BTreeSet<SemanticCallableContract>>::new();
-    if let Some(binding) = binding {
-        requested_contracts
-            .entry((binding.vram, 6u8))
-            .or_default()
-            .insert(SemanticCallableContract::OsCreateThread);
-    }
 
     let mut slice_cache = BTreeMap::new();
     let mut roots: BTreeSet<u32> = hardware_roots.iter().copied().collect();
@@ -885,6 +874,14 @@ fn derive_semantic_callable_argument_roots(
     loop {
         let root_vec: Vec<u32> = roots.iter().copied().collect();
         let closure = build_cfg_value_set_closed(bank, bytes, va_start, &root_vec);
+        for &callee in &create_thread_matches {
+            if closure.cfg.word_class.get(&callee) == Some(&crate::cfg::WordClass::ProvenCode) {
+                requested_contracts
+                    .entry((callee, 6u8))
+                    .or_default()
+                    .insert(SemanticCallableContract::OsCreateThread);
+            }
+        }
         for contract in discover_callback_argument_contracts(&closure.cfg, bytes, va_start)
             .map_err(SnapshotError::CallbackFlow)?
         {

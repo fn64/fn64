@@ -928,42 +928,28 @@ fn refuses_out_of_range_or_unknown_wired_write_and_admits_valid_wired() {
 }
 
 #[test]
-fn refuses_when_alias_semantic_root_discovery_fails_closed() {
-    let alias_va_start = 0x0020_0400u32;
-    let mut words = vec![NOP; 256];
-    let target_idx = 0usize;
-    let target_va = alias_va_start + (target_idx as u32) * 4;
-    words[target_idx] = jr(RA);
-    words[target_idx + 1] = NOP;
-    // Two identical `osCreateThread` bodies inside `alias_bytes` force
-    // `derive_boot_authority_roots` to fail with `AmbiguousOsCreateThreadBinding`.
-    let first_idx = 16usize;
-    let second_idx = 128usize;
-    words[first_idx..first_idx + 42]
-        .copy_from_slice(&create_thread_fixture(alias_va_start + (first_idx as u32) * 4));
-    words[second_idx..second_idx + 42]
-        .copy_from_slice(&create_thread_fixture(alias_va_start + (second_idx as u32) * 4));
+fn gate7_refuses_when_alias_semantic_root_discovery_fails() {
+    // An unaligned view start is an analysis error, not an absence of roots.
+    let alias_va_start = 0x0020_0402u32;
+    let words = [jr(RA), NOP, NOP, NOP];
     let alias_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
     let alias_va_end = alias_va_start + alias_bytes.len() as u32;
 
     assert!(
-        derive_boot_authority_roots(&alias_bytes, alias_va_start, alias_va_end, target_va)
-            .is_none(),
-        "fixture must trigger failed semantic-root discovery on alias_bytes"
+        derive_boot_authority_roots(&alias_bytes, alias_va_start, alias_va_end, alias_va_start)
+            .is_none()
     );
-    assert!(
-        !verify_alias_view_gate7(
-            "boot_tlb_alias_0",
-            &alias_bytes,
-            alias_va_start,
-            alias_va_end,
-            target_va,
-        ),
-        "Gate 7 must fail closed when derive_boot_authority_roots returns None"
-    );
+    assert!(!verify_alias_view_gate7(
+        "boot_tlb_alias_0",
+        &alias_bytes,
+        alias_va_start,
+        alias_va_end,
+        alias_va_start,
+    ));
+}
 
-    // End-to-end check: placing the same ambiguous `osCreateThread` pair into
-    // a complete-32-slot boot ROM admits 0 banks.
+#[test]
+fn unreachable_create_thread_duplicates_do_not_block_alias_admission() {
     let entry = 0x8000_0400;
     let helper_va = 0x8000_0500;
     let target_phys_va = 0x8000_2000;
@@ -1000,7 +986,7 @@ fn refuses_when_alias_semantic_root_discovery_fails_closed() {
             (0x8000_3400, &ct2),
         ],
     );
-    assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 0);
+    assert_eq!(scan_boot_tlb_alias_banks(&rom, &mut db).admitted_banks, 1);
 }
 
 #[test]

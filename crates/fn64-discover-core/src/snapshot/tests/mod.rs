@@ -241,27 +241,120 @@
     }
 
     #[test]
-    fn ambiguous_create_thread_identity_fails_composition_closed() {
+    fn unreachable_create_thread_duplicates_add_no_authority() {
         const FIRST_INDEX: usize = 16;
         const SECOND_INDEX: usize = 80;
-        let mut words = vec![NOP; 128];
-        words[FIRST_INDEX..FIRST_INDEX + 42]
-            .copy_from_slice(&create_thread_fixture(BASE + FIRST_INDEX as u32 * 4));
-        words[SECOND_INDEX..SECOND_INDEX + 42]
-            .copy_from_slice(&create_thread_fixture(BASE + SECOND_INDEX as u32 * 4));
+        const DECOY_INDEX: usize = 128;
+        const DECOY_TARGET_INDEX: usize = 140;
+        let first = BASE + FIRST_INDEX as u32 * 4;
+        let second = BASE + SECOND_INDEX as u32 * 4;
+        let mut words = vec![NOP; 144];
+        words[0] = JR_RA;
+        words[FIRST_INDEX..FIRST_INDEX + 42].copy_from_slice(&create_thread_fixture(first));
+        words[SECOND_INDEX..SECOND_INDEX + 42].copy_from_slice(&create_thread_fixture(second));
+        let decoy_target = BASE + DECOY_TARGET_INDEX as u32 * 4;
+        write_create_thread_call(&mut words, DECOY_INDEX, second, decoy_target);
+        words[DECOY_TARGET_INDEX] = JR_RA;
+
+        assert_eq!(
+            create_thread_semantic_matches(&words, BASE).unwrap(),
+            vec![first, second]
+        );
+        let bytes = asm(&words);
+        assert!(derive_semantic_callable_argument_roots(
+            "bank",
+            &bytes,
+            BASE,
+            BASE + bytes.len() as u32,
+            &[BASE],
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn dead_tail_create_thread_copy_does_not_block_the_reachable_one() {
+        const LIVE_INDEX: usize = 32;
+        const THREAD_INDEX: usize = 80;
+        const DEAD_COPY_INDEX: usize = 96;
+        const DEAD_CALLER_INDEX: usize = 144;
+        const DEAD_THREAD_INDEX: usize = 156;
+        let live = BASE + LIVE_INDEX as u32 * 4;
+        let thread = BASE + THREAD_INDEX as u32 * 4;
+        let dead_copy = BASE + DEAD_COPY_INDEX as u32 * 4;
+        let dead_thread = BASE + DEAD_THREAD_INDEX as u32 * 4;
+        let mut words = vec![NOP; 160];
+        write_create_thread_call(&mut words, 0, live, thread);
+        words[LIVE_INDEX..LIVE_INDEX + 42].copy_from_slice(&create_thread_fixture(live));
+        words[THREAD_INDEX] = JR_RA;
+        words[DEAD_COPY_INDEX..DEAD_COPY_INDEX + 42]
+            .copy_from_slice(&create_thread_fixture(dead_copy));
+        write_create_thread_call(&mut words, DEAD_CALLER_INDEX, dead_copy, dead_thread);
+        words[DEAD_THREAD_INDEX] = JR_RA;
+
+        // Host shimming sees the whole image and must keep refusing it.
+        assert!(matches!(
+            discover_os_create_thread_host_binding(&words, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates,
+            }) if candidates == [live, dead_copy]
+        ));
+
+        let bytes = asm(&words);
+        let entries = derive_semantic_callable_argument_roots(
+            "bank",
+            &bytes,
+            BASE,
+            BASE + bytes.len() as u32,
+            &[BASE],
+        )
+        .unwrap();
+        assert_eq!(
+            entries.into_iter().collect::<Vec<_>>(),
+            vec![SemanticCallableEntry {
+                target: BankAddr::new("bank", thread),
+                evidence: FunctionEntryEvidence::SemanticCallableArgument {
+                    call_site: BankAddr::new("bank", BASE + 8),
+                    callee: BankAddr::new("bank", live),
+                    pointer_register: 6,
+                    contract: SemanticCallableContract::OsCreateThread,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn second_linked_create_thread_copy_reached_from_a_thread_is_admitted() {
+        const FIRST_INDEX: usize = 32;
+        const THREAD_A_INDEX: usize = 80;
+        const SECOND_INDEX: usize = 96;
+        const THREAD_B_INDEX: usize = 144;
+        let first = BASE + FIRST_INDEX as u32 * 4;
+        let second = BASE + SECOND_INDEX as u32 * 4;
+        let thread_a = BASE + THREAD_A_INDEX as u32 * 4;
+        let thread_b = BASE + THREAD_B_INDEX as u32 * 4;
+        let mut words = vec![NOP; 148];
+        write_create_thread_call(&mut words, 0, first, thread_a);
+        words[FIRST_INDEX..FIRST_INDEX + 42].copy_from_slice(&create_thread_fixture(first));
+        // The second copy only becomes reachable once thread A is a root.
+        write_create_thread_call(&mut words, THREAD_A_INDEX, second, thread_b);
+        words[SECOND_INDEX..SECOND_INDEX + 42].copy_from_slice(&create_thread_fixture(second));
+        words[THREAD_B_INDEX] = JR_RA;
         let bytes = asm(&words);
 
-        assert!(matches!(
-            derive_semantic_callable_argument_roots(
-                "bank",
-                &bytes,
-                BASE,
-                BASE + bytes.len() as u32,
-                &[BASE],
-            ),
-            Err(SnapshotError::AmbiguousOsCreateThreadBinding { candidates, .. })
-                if candidates.len() == 2
-        ));
+        let entries = derive_semantic_callable_argument_roots(
+            "bank",
+            &bytes,
+            BASE,
+            BASE + bytes.len() as u32,
+            &[BASE],
+        )
+        .unwrap();
+        assert_eq!(
+            semantic_callable_root_set(&entries),
+            BTreeSet::from([thread_a, thread_b])
+        );
     }
 
     #[test]

@@ -780,17 +780,20 @@ Initial roots include:
 - Proven function-pointer targets.
 - Dynamically observed external entries.
 
-> Implementation status (2026-07-29; updated 2026-12-13): byte-verified
+> Implementation status (2026-07-29; updated 2026-12-25): byte-verified
 > snapshot composition derives resident `osCreateThread` entry arguments
 > without a caller-supplied callee address. A bounded 128-word semantic
-> recognizer identifies exactly one implementation from the public libultra
+> recognizer identifies implementations from the public libultra
 > `osCreateThread` contract: linkage, identity, saved context, state, and
 > priority fields written into `OSThread`, walking forward-only integer
 > conditional branches (bounded to depth 5 / 31 splits) with constant-operand
 > branch feasibility pruning, overlapping-store field invalidation, and a
 > mandatory plain `jr $ra` delay slot (dynamic recognition derives its backing
 > span from the matched CFG path through that delay slot). Zero matches adds
-> no authority; multiple matches fail composition closed.
+> no authority. Every match whose entry the authority-only CFG proves as code
+> supplies the contract, so a second linked copy is admitted once reached, and a
+> dead copy neither adds authority nor blocks the live one. Host shimming still
+> requires exactly one match in the whole image.
 > Starting only from the typed proven ROM-header entry (never traversal hints
 > or tool candidates), an authority-only CFG admits a constant aligned
 > same-bank `$a2` target only when both the direct call and its delay slot are
