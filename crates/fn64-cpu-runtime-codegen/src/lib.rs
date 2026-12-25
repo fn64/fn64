@@ -82,6 +82,7 @@ pub fn generated_runner_emitter_source_receipt_v2() -> GeneratedRunnerEmitterSou
         // change generated runner bytes and therefore is not emitter source.
         (b"src/emit/mod.rs", include_bytes!("emit/mod.rs")),
         (b"src/emit/ops.rs", include_bytes!("emit/ops.rs")),
+        (b"src/turns/c.rs", include_bytes!("turns/c.rs")),
         (b"src/turns.rs", include_bytes!("turns.rs")),
     ];
     let mut hasher = Sha256::new();

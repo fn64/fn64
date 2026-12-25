@@ -7,6 +7,8 @@
 //! on words that are not compiled, or where the block holds an instruction
 //! that is not on the list in [`native_form`].
 
+pub mod c;
+
 use crate::emit::{
     DenseBankShardInput, DenseEmitError, FixedTurn, LinkCallLowering, TurnClock, branch_target,
     emit_dense_bank_shard_runner_function_with_turns,

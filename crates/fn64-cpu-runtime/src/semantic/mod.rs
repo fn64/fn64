@@ -366,7 +366,19 @@ pub(crate) fn execute_word_at(
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
 ) -> Result<Step, StepFault> {
-    with_one_word(bank, site, word, |interp, instr| {
+    execute_word_with_fetch(bank, site, word, retired_before, ctx, mem, None)
+}
+
+pub(crate) fn execute_word_with_fetch(
+    bank: BankId,
+    site: FaultSite,
+    word: u32,
+    retired_before: u32,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    turn: Option<TurnStart<'_>>,
+) -> Result<Step, StepFault> {
+    with_one_word(bank, site, word, turn, |interp, instr| {
         let mut mmio = NoMmio;
         let port = &mut MemoryPort::mmio_only(&mut mmio);
         interp.straight(site, word, instr, ctx, mem, port, retired_before)
@@ -381,7 +393,7 @@ pub(crate) fn execute_cached_word_at(
     ctx: &mut RecompContext,
     mem: &mut CachedBus<'_, '_, '_>,
 ) -> Result<Step, StepFault> {
-    with_one_word(bank, site, word, |interp, instr| {
+    with_one_word(bank, site, word, None, |interp, instr| {
         let mut mmio = NoMmio;
         let port = &mut MemoryPort::mmio_only(&mut mmio);
         interp.straight_on(site, word, instr, ctx, mem, port, 0, exec_cached_straight)
@@ -393,6 +405,7 @@ fn with_one_word(
     bank: BankId,
     site: FaultSite,
     word: u32,
+    turn: Option<TurnStart<'_>>,
     run: impl FnOnce(&Interp<'_>, Instruction) -> Result<Step, StepFault>,
 ) -> Result<Step, StepFault> {
     let pc = site.pc;
@@ -410,7 +423,7 @@ fn with_one_word(
     let interp = Interp {
         instructions: &source,
         bank,
-        turn: None,
+        turn,
     };
     run(&interp, instruction)
 }

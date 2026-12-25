@@ -92,6 +92,7 @@ pub const DYNAMIC_MAPPED_EXECUTION_SOURCE_SCHEMA_V1: &str =
 
 const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/boot.rs", include_bytes!("boot.rs")),
+    ("src/c_turn.rs", include_bytes!("c_turn.rs")),
     ("src/cpi.rs", include_bytes!("cpi.rs")),
     ("src/data_bus.rs", include_bytes!("data_bus.rs")),
     (
@@ -349,6 +350,7 @@ mod static_execution_build_receipt_tests {
 }
 
 pub mod boot;
+pub mod c_turn;
 pub mod cpi;
 mod data_bus;
 pub mod decoder;

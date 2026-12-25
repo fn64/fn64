@@ -1331,7 +1331,8 @@ struct BankShard {
     /// route a PC to the shard that owns it.
     start_va: u32,
     end_va: u32,
-    /// The rendered `fn run_rom_bank_{bank_index}_shard_{shard_index}(...)`.
+    /// Rust adapter in the driver when the unit is a C object.
+    c_wrapper: Option<String>,
     source: String,
 }
 
@@ -1514,6 +1515,7 @@ fn emit_bank_shards(
                 shard_index,
                 start_va: shard_start,
                 end_va: shard_start + shard_len as u32 * 4,
+                c_wrapper: None,
                 source,
             });
             offset += shard_len;
@@ -1556,7 +1558,13 @@ fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Ve
         if crosses_split {
             in_unproven = true;
         }
-        if !current.is_empty() && (crosses_split || current_words + shard_words > MAX_COMPILE_UNIT_WORDS) {
+        let changes_language =
+            index > 0 && shards[index - 1].c_wrapper.is_some() != shard.c_wrapper.is_some();
+        if !current.is_empty()
+            && (crosses_split
+                || changes_language
+                || current_words + shard_words > MAX_COMPILE_UNIT_WORDS)
+        {
             units.push(CompileUnit {
                 shard_indices: std::mem::take(&mut current),
             });
@@ -1582,13 +1590,14 @@ fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Ve
 // import.
 const GENERATED_PRELUDE: &str = "#![allow(clippy::all, unused)]\nuse fn64_cpu_runtime::{BankId, BlockExit, BlockProgram, BlockRun, CodeBank, CodeSpan, CpuException, CpuFault, CpuFaultKind, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget, ProgramError, Rdram, RecompContext};\n\n";
 
-/// Render one compile unit's source: this unit's shard runner functions,
-/// `pub` so the driver crate (compiled and linked separately) can call them
-/// directly by their `--extern` path.
+/// Rust units share the driver prelude. C units define their own scalar ABI.
 fn render_shard_source(unit: &CompileUnit, shards: &[BankShard]) -> String {
-    let mut source = String::from(GENERATED_PRELUDE);
+    let mut source = if shards[unit.shard_indices[0]].c_wrapper.is_some() {
+        String::new()
+    } else {
+        String::from(GENERATED_PRELUDE)
+    };
     for &index in &unit.shard_indices {
-        // The emitter's own output is `pub fn <name>(...)`; nothing to add.
         source.push_str(&shards[index].source);
         source.push('\n');
     }
@@ -1622,6 +1631,13 @@ fn render_bank_dispatchers(
     for (unit_index, unit) in units.iter().enumerate() {
         for &index in &unit.shard_indices {
             unit_of_shard[index] = unit_index;
+        }
+        if shards[unit.shard_indices[0]].c_wrapper.is_some() {
+            writeln!(source, "mod shard_{unit_index} {{ use super::*;").unwrap();
+            for &index in &unit.shard_indices {
+                source.push_str(shards[index].c_wrapper.as_deref().expect("C unit"));
+            }
+            source.push_str("}\n");
         }
     }
 
@@ -2192,7 +2208,7 @@ fn compile_and_run_harness(
     let units = plan_compile_units(&shards);
 
     let flags = BuildProfile::Gate.flags();
-    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args)?;
+    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args, &temp)?;
     let driver_source = render_driver_source(&units, &shards, banks);
     let binary = link_driver(
         &temp,
@@ -2238,14 +2254,33 @@ fn compile_shards(
     shards: &[BankShard],
     flags: &CompilerFlags,
     runtime_link_args: &[std::ffi::OsString],
+    temp: &TempDirGuard,
 ) -> Result<CompiledShards, String> {
     let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
     let worker_count = shard_worker_count(shard_compile_jobs()?, units.len());
     run_scheduled_shards(units, shards, worker_count, |unit_index, unit| {
-        // Each shard only references `fn64_cpu_runtime` (the emitted bank
-        // runners are self-contained); shards never call into one another,
-        // so only the driver links them all.
+        // Shards never call into one another. Only the driver links them all.
         let shard_source = render_shard_source(unit, shards);
+        if shards[unit.shard_indices[0]].c_wrapper.is_some() {
+            let input = temp.path().join(format!("shard_{unit_index}.c"));
+            let object = input.with_extension("o");
+            std::fs::write(&input, shard_source).map_err(|e| format!("writing C shard: {e}"))?;
+            let output = std::process::Command::new("clang")
+                .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
+                .arg(input)
+                .arg("-o")
+                .arg(&object)
+                .output()
+                .map_err(|e| format!("invoking clang for shard {unit_index}: {e}"))?;
+            refuse_killed_compiler(output.status)?;
+            if !output.status.success() {
+                return Err(format!(
+                    "clang failed on shard {unit_index}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            return Ok((object, CacheDisposition::Miss));
+        }
         cache.compile_or_get_shard(
             unit_index,
             &shard_source,
@@ -2342,6 +2377,12 @@ fn link_driver(
     let mut command = generated_rustc(temp.path());
     command.args(driver_flags).args(runtime_link_args);
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
+        if shard_rlib_path.extension().is_some_and(|ext| ext == "o") {
+            let mut arg = std::ffi::OsString::from("link-arg=");
+            arg.push(shard_rlib_path);
+            command.arg("-C").arg(arg);
+            continue;
+        }
         let mut spec = std::ffi::OsString::from(format!("shard_{unit_index}="));
         spec.push(shard_rlib_path);
         command.arg("--extern").arg(spec);
@@ -2535,6 +2576,7 @@ mod tests {
             shard_index: idx,
             start_va: 0x8000_0000 + (idx as u32) * 0x100,
             end_va: 0x8000_0000 + (idx as u32) * 0x100 + 4,
+            c_wrapper: None,
             source: "x".repeat(len),
         };
         let shards = vec![
@@ -2580,6 +2622,7 @@ mod tests {
                 shard_index: i,
                 start_va: 0x8000_0000 + (i as u32) * 0x100,
                 end_va: 0x8000_0000 + (i as u32) * 0x100 + 4,
+                c_wrapper: None,
                 source: "x".repeat(100 * (i + 1)),
             })
             .collect();

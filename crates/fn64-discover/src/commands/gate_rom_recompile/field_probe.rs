@@ -20,7 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::commands::build_aot_probe::{Args, Host, OverlayPolicy};
+use crate::commands::build_aot_probe::{Args, Host, OverlayPolicy, ShardBackend};
 
 const BUILD_SCHEMA: &str = "fn64.aot-probe.build.v1";
 const STAGE_SCHEMA: &str = "fn64.aot-probe.stage.v1";
@@ -384,7 +384,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let banks = plan.banks();
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
-    let shards = plan.emit()?;
+    let shards = plan.emit_with_backend(args.shard_backend)?;
     let units = plan_compile_units_split(&shards, plan.first_unproven_bank_index());
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
@@ -419,6 +419,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             "fn64_sha": revision, "dirty": dirty, "profile": args.profile.name(),
         })
     };
+    let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
     let compiled = if args.cache_only {
         let cache = super::ShardCacheContext::new(super::default_rlib_cache_dir(), &link.runtime)?;
         let mut rlibs = Vec::with_capacity(units.len());
@@ -434,7 +435,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             rlibs,
         }
     } else {
-        compile_shards(&units, &shards, &flags, &link.runtime)?
+        compile_shards(&units, &shards, &flags, &link.runtime, &temp)?
     };
     let shard_secs = compile_start.elapsed().as_secs_f64();
     let mut archive_bytes = 0;
@@ -447,7 +448,6 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let mut source = render_field_driver(
         &units, &shards, &banks, &plan, rom_digest, args, revision, dirty,
     );
-    let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
     let build =
         |source: &str| link_driver(&temp, source, &compiled.rlibs, &flags.driver, &link.driver);
     let (binary, driver_secs, cache) = if args.driver_cache {
@@ -578,6 +578,10 @@ impl Built<'_> {
             "driver_secs": self.driver_secs,
             "build_secs": self.build_secs,
         });
+        if args.shard_backend == ShardBackend::C {
+            record["shard_backend"] = json!("c");
+            record["fixed_turn_flags"] = json!(fn64_cpu_runtime_codegen::turns::c::C_FLAGS);
+        }
         if let Some(receipt) = self.capture_receipt {
             let cap_words = self
                 .plan
@@ -823,6 +827,9 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     update_len_prefixed(&mut identity, source.as_bytes());
     for shard in shards {
         update_len_prefixed(&mut identity, shard.source.as_bytes());
+        if let Some(wrapper) = &shard.c_wrapper {
+            update_len_prefixed(&mut identity, wrapper.as_bytes());
+        }
     }
     identity.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
     let artifact: [u8; 32] = identity.finalize().into();
@@ -1358,6 +1365,16 @@ mod tests {
         assert_eq!(
             Args::try_parse_from(args).unwrap().profile,
             BuildProfile::Gate
+        );
+        assert_eq!(
+            Args::try_parse_from(args).unwrap().shard_backend,
+            ShardBackend::Rust
+        );
+        assert_eq!(
+            Args::try_parse_from(args.into_iter().chain(["--shard-backend", "c"]))
+                .unwrap()
+                .shard_backend,
+            ShardBackend::C,
         );
         assert!(!Args::try_parse_from(args).unwrap().prep_timings);
         assert!(

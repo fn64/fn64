@@ -5,6 +5,15 @@ use clap::{Parser, ValueEnum};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+/// The compiler for fixed turns in resident gaps and overlay images.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(super) enum ShardBackend {
+    #[default]
+    Rust,
+    /// Experimental C99 operations with a Rust Block-clock host.
+    C,
+}
+
 /// The library the generated program links and runs in.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(super) enum Host {
@@ -52,6 +61,9 @@ pub(super) struct Args {
     /// Cargo JSON from the release build of the host library.
     #[arg(long)]
     pub(super) probe_artifacts: PathBuf,
+    /// Fixed-turn compiler. Proven resident shards always use Rust.
+    #[arg(long, value_enum, default_value = "rust")]
+    pub(super) shard_backend: ShardBackend,
     /// Direct rustc preset for the generated shards and driver.
     #[arg(long, value_enum, default_value = "gate")]
     pub(super) profile: BuildProfile,
@@ -101,6 +113,14 @@ pub(super) struct Args {
 
 pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     let args = Args::parse_from(std::iter::once(OsString::from("build-aot-probe")).chain(args));
+    if args.shard_backend == ShardBackend::C
+        && (args.overlays != OverlayPolicy::Native || args.driver_cache)
+    {
+        return Err(crate::CommandError::Message(
+            "--shard-backend c needs --overlays native and does not support --driver-cache"
+                .to_owned(),
+        ));
+    }
     if args.driver_cache && args.host == Host::Shell {
         return Err(crate::CommandError::Message(
             "--driver-cache stamps K10 builds only".to_owned(),

@@ -11,6 +11,7 @@
 
 pub(super) mod candidates;
 
+use crate::commands::build_aot_probe::ShardBackend;
 use super::called_functions::{CallTally, CalledFunctions, follow_calls};
 use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
 use fn64_cpu_runtime::{
@@ -134,7 +135,15 @@ impl OverlayPlan {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn emit(&self) -> Result<Vec<BankShard>, String> {
+        self.emit_with_backend(ShardBackend::Rust)
+    }
+
+    pub(super) fn emit_with_backend(
+        &self,
+        backend: ShardBackend,
+    ) -> Result<Vec<BankShard>, String> {
         let mut shards =
             super::emit_bank_shards(&self.resident, 0, MAX_SHARD_WORDS, ExecutionImage::Live)?;
         let proven = extent(&self.resident);
@@ -149,7 +158,14 @@ impl OverlayPlan {
             };
             let first_shard = shards.len();
             let turns = gap.turns();
-            shards.extend(emit_turns(&self.resident, within, 0, first_shard, &turns)?);
+            shards.extend(emit_turns(
+                &self.resident,
+                within,
+                0,
+                first_shard,
+                &turns,
+                backend,
+            )?);
         }
         for (index, image) in self.all_images().enumerate() {
             let within = extent(&image.bank);
@@ -159,6 +175,7 @@ impl OverlayPlan {
                 1 + index,
                 0,
                 &image.block(),
+                backend,
             )?);
         }
         Ok(shards)
@@ -272,28 +289,37 @@ fn emit_turns(
     bank_index: usize,
     first_shard: usize,
     block: &TurnBlock<'_>,
+    backend: ShardBackend,
 ) -> Result<Vec<BankShard>, String> {
     let turn_bank = TurnBank {
         bank: BankId::new(bank.bank_id),
         extent: within,
         calls: ExecutionImage::Live.link_calls(),
     };
-    let shards = block
-        .emit(&turn_bank, SHARD_TARGET_WORDS, |shard| {
-            format!("run_rom_bank_{bank_index}_shard_{}", first_shard + shard)
-        })
-        .map_err(|error| format!("bank {} at {:#010X}: {error:?}", bank.bank, block.start_va))?;
-    Ok(shards
-        .into_iter()
-        .enumerate()
-        .map(|(index, shard)| BankShard {
-            bank_index,
-            shard_index: first_shard + index,
-            start_va: block.start_va + shard.words.start as u32 * 4,
-            end_va: block.start_va + shard.words.end as u32 * 4,
-            source: shard.source,
-        })
-        .collect())
+    let name = |shard: usize| format!("run_rom_bank_{bank_index}_shard_{}", first_shard + shard);
+    let make = |index, words: Range<usize>, source, c_wrapper| BankShard {
+        bank_index,
+        shard_index: first_shard + index,
+        start_va: block.start_va + words.start as u32 * 4,
+        end_va: block.start_va + words.end as u32 * 4,
+        source,
+        c_wrapper,
+    };
+    match backend {
+        ShardBackend::Rust => Ok(block
+            .emit(&turn_bank, SHARD_TARGET_WORDS, name)
+            .map_err(|error| format!("bank {} at {:#010X}: {error:?}", bank.bank, block.start_va))?
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| make(i, s.words, s.source, None))
+            .collect()),
+        ShardBackend::C => Ok(block
+            .emit_c(&turn_bank, SHARD_TARGET_WORDS, name)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| make(i, s.words, s.source, Some(s.wrapper)))
+            .collect()),
+    }
 }
 
 pub(super) struct OverlayPlanInput<'a> {
@@ -896,6 +922,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn c_units_preserve_the_rust_resident_and_fixed_turn_ranges() {
+        let plan = plan_with_two_images();
+        let rust = plan.emit().unwrap();
+        let mixed = plan.emit_with_backend(ShardBackend::C).unwrap();
+        assert_eq!(rust.len(), mixed.len());
+        let range = |s: &BankShard| (s.bank_index, s.shard_index, s.start_va, s.end_va);
+        for (a, b) in rust.iter().zip(&mixed) {
+            assert_eq!(range(a), range(b));
+            assert!(a.c_wrapper.is_none());
+            if b.bank_index == 0 {
+                assert_eq!(a.source, b.source);
+                assert!(b.c_wrapper.is_none());
+            } else {
+                assert!(b.c_wrapper.as_ref().unwrap().contains(&b.fn_name()));
+            }
+        }
+        let units = super::super::plan_compile_units(&mixed);
+        assert_eq!(units.len(), 2);
+        for unit in units {
+            let is_c = mixed[unit.shard_indices[0]].c_wrapper.is_some();
+            assert!(unit
+                .shard_indices
+                .iter()
+                .all(|&i| mixed[i].c_wrapper.is_some() == is_c));
+            let source = super::super::render_shard_source(&unit, &mixed);
+            assert_eq!(source.contains("#include <stdint.h>"), is_c);
+            assert_eq!(source.contains("use fn64_cpu_runtime"), !is_c);
+        }
+    }
+
+    #[test]
     fn overlays_sharing_a_slot_are_both_native() {
         let plan = plan_with_two_images();
         assert!(plan.excluded.is_empty());
@@ -1192,7 +1249,15 @@ pub(super) mod tests {
         assert_eq!(images.len(), 2);
         assert!(extent(&images[0].bank).end < extent(&images[1].bank).start);
         for image in &images {
-            emit_turns(&image.bank, extent(&image.bank), 1, 0, &image.block()).unwrap();
+            emit_turns(
+                &image.bank,
+                extent(&image.bank),
+                1,
+                0,
+                &image.block(),
+                ShardBackend::Rust,
+            )
+            .unwrap();
             let last = *image.bank.blocks[0].words.last().unwrap();
             assert!(!fn64_cpu_runtime::decode(last).has_delay_slot());
         }

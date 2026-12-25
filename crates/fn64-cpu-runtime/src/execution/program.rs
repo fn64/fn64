@@ -361,6 +361,9 @@ pub fn generated_runner_runtime_source_receipt_v2() -> GeneratedRunnerRuntimeSou
         ),
         (b"src/turn.rs", include_bytes!("../turn.rs")),
         (b"src/fpu.rs", include_bytes!("../fpu.rs")),
+        (b"src/c_turn.rs", include_bytes!("../c_turn.rs")),
+        (b"src/semantic/mod.rs", include_bytes!("../semantic/mod.rs")),
+        (b"src/cpi.rs", include_bytes!("../cpi.rs")),
     ];
     let mut hasher = Sha256::new();
     hasher.update(b"fn64:generated-runner-runtime-source:v2:");

@@ -33,6 +33,7 @@ const HARNESS: &str = concat!(
 enum Form {
     /// Overlay images and gaps: every turn is one dynamic block, or is refused.
     Fixed,
+    FixedC,
     /// Proven resident code: a turn runs on to the next transfer.
     Resident,
 }
@@ -87,7 +88,11 @@ impl Program {
     }
 
     /// The compiled words of each shard and its source.
-    fn fixed_shards(&self, target_words: usize) -> Vec<(std::ops::Range<usize>, String)> {
+    fn fixed_shards(
+        &self,
+        target_words: usize,
+        c: Option<&mut String>,
+    ) -> Vec<(std::ops::Range<usize>, String)> {
         let block = TurnBlock {
             start_va: self.va(self.compiled.start),
             words: &self.code[self.compiled.clone()],
@@ -103,6 +108,19 @@ impl Program {
             extent: self.va(self.compiled.start)..self.va(self.compiled.end),
             calls: LinkCallLowering::RuntimeResolved,
         };
+        if let Some(c) = c {
+            return block
+                .emit_c(&bank, target_words, |shard| {
+                    format!("{}_{shard}", self.name)
+                })
+                .unwrap()
+                .into_iter()
+                .map(|shard| {
+                    c.push_str(&shard.source);
+                    (shard.words, shard.wrapper)
+                })
+                .collect();
+        }
         block
             .emit(&bank, target_words, |shard| {
                 format!("{}_{shard}", self.name)
@@ -148,9 +166,17 @@ impl Program {
     }
 
     /// Append the runners to `out` and the table entry to `table`.
-    fn emit(&self, form: Form, target_words: usize, out: &mut String, table: &mut String) {
+    fn emit(
+        &self,
+        form: Form,
+        target_words: usize,
+        out: &mut String,
+        table: &mut String,
+        c: &mut String,
+    ) {
         let shards = match form {
-            Form::Fixed => self.fixed_shards(target_words),
+            Form::Fixed => self.fixed_shards(target_words, None),
+            Form::FixedC => self.fixed_shards(target_words, Some(c)),
             Form::Resident => self.resident_shards(target_words),
         };
         let proven = self.code_follows.then(|| self.va(self.compiled.end));
@@ -183,8 +209,9 @@ fn harness(
     main: &str,
 ) -> String {
     let (mut runners, mut table) = (String::new(), String::new());
+    let mut c = String::new();
     for program in programs {
-        program.emit(form, target_words, &mut runners, &mut table);
+        program.emit(form, target_words, &mut runners, &mut table, &mut c);
     }
     let source = format!(
         "{HARNESS}\n{runners}\nstatic PROGRAMS: &[Program] = &[\n{table}];\n\nfn main() {{\n{main}\n}}\n"
@@ -197,6 +224,22 @@ fn harness(
     compile
         .args(["--edition=2021", "-Cdebuginfo=0", "-Awarnings"])
         .arg(&source_path);
+    if !c.is_empty() {
+        let path = source_path.with_extension("c");
+        let object = path.with_extension("o");
+        std::fs::write(&path, c).unwrap();
+        assert!(Command::new("clang")
+            .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
+            .arg(path)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success());
+        compile
+            .arg("-C")
+            .arg(format!("link-arg={}", object.display()));
+    }
     current_dev_interpreter_link_spec().apply_to_rustc(&mut compile);
     let compiled = compile
         .arg("-o")
@@ -1782,4 +1825,223 @@ fn every_native_form_runs_natively_and_matches() {
     );
     println!("straight: {straight:?}\ndelayed: {delayed:?}");
     assert!(missing.is_empty(), "allowed, but never ran: {missing:?}");
+}
+
+#[test]
+fn c_turn_scenarios() {
+    let (programs, cases) = scenarios();
+    harness(
+        "fn64_c_turns",
+        Form::FixedC,
+        &programs,
+        128,
+        &format!("run_cases({cases});"),
+    );
+}
+
+#[test]
+fn c_turn_generated() {
+    let programs: Vec<_> = (0..24).map(generated).collect();
+    let output = harness(
+        "fn64_c_generated",
+        Form::FixedC,
+        &programs,
+        32,
+        "run_generated(200);",
+    );
+    println!("{output}");
+    let counts: Vec<u32> = output
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let [total, native, chained] = counts[..] else {
+        panic!("{output}")
+    };
+    assert!(native > total / 3 && native < total && chained > 5000);
+}
+
+#[test]
+fn c_turn_every_native_form() {
+    let (snippets, programs) = form_snippets();
+    let stdout = harness(
+        "fn64_c_forms",
+        Form::FixedC,
+        &programs,
+        128,
+        "run_forms(16);",
+    );
+    let seen = words_seen(&stdout);
+    assert_eq!(seen.len(), programs.len());
+    let ([straight, delayed], missing) = native_forms(&snippets, &programs, &seen);
+    println!(
+        "C forms: {} straight, {} in a delay slot",
+        straight.len(),
+        delayed.len()
+    );
+    assert!(missing.is_empty(), "allowed, but never ran: {missing:?}");
+}
+
+#[test]
+#[ignore = "cold compiler and execution benchmark, run alone in release with CARGO_PROFILE_RELEASE_LTO=off"]
+fn c_turn_benchmark() {
+    use std::time::Instant;
+    let mut words = Vec::new();
+    for n in 0..256 {
+        words.extend([
+            LW_T0,
+            ADDU_T1,
+            0x2529_0000 | n,
+            0xafa9_0004,
+            LW_T0_AGAIN,
+            0x0109_0018,
+            0x0000_5012,
+            0x314b_00ff,
+            0x0168_6025,
+            0x000c_6840,
+            0x01ab_7026,
+            0x01cc_782b,
+            0x25ef_0001,
+            0x35e8_0000 | n,
+            0x1500_0001,
+            ADDIU_T1,
+        ]);
+    }
+    let p = Program::new("bench", 0x8000_1000, &words, 0..words.len());
+    let mut c_source = String::new();
+    let c = p.fixed_shards(128, Some(&mut c_source));
+    let rust = p.fixed_shards(128, None);
+    assert_eq!(c.len(), rust.len());
+    let mut rs_source = String::from("#![allow(unused)]\nuse fn64_cpu_runtime::*;\n");
+    let mut driver = String::from("use fn64_cpu_runtime::*;\n");
+    let mut pairs = String::new();
+    for (index, ((range, rs), (c_range, wrapper))) in rust.iter().zip(&c).enumerate() {
+        assert_eq!(range, c_range);
+        rs_source.push_str(rs);
+        driver.push_str(wrapper);
+        write!(pairs, "(rust_shards::bench_{index}, bench_{index}),").unwrap();
+    }
+    writeln!(
+        driver,
+        "const PAIRS: &[(Runner, Runner)] = &[{pairs}];\nconst WORDS: &[u32] = &{words:?};"
+    )
+    .unwrap();
+    driver.push_str(include_str!("support/c_turn_bench.rs"));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let rustc = || {
+        let mut cmd = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        current_dev_interpreter_link_spec().apply_to_rustc(&mut cmd);
+        cmd.current_dir(&dir).args([
+            "--edition=2021",
+            "-Copt-level=2",
+            "-Ccodegen-units=1",
+            "-Clto=off",
+            "-Cembed-bitcode=no",
+            "-Awarnings",
+        ]);
+        cmd
+    };
+    std::fs::write(dir.join("rust_shards.rs"), rs_source).unwrap();
+    std::fs::write(dir.join("c_shards.c"), c_source).unwrap();
+    std::fs::write(dir.join("c_bench.rs"), driver).unwrap();
+    let mut clang = Command::new("clang");
+    clang
+        .current_dir(&dir)
+        .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
+        .args(["c_shards.c", "-o", "c_shards.o"]);
+    let mut rs = rustc();
+    rs.args(["--crate-type=rlib", "rust_shards.rs"]);
+    for (compiler, cmd) in [("clang", &mut clang), ("rustc", &mut rs)] {
+        let started = Instant::now();
+        assert!(cmd.status().unwrap().success());
+        println!(
+            "{compiler} {} words {} shards {:?}",
+            words.len(),
+            c.len(),
+            started.elapsed()
+        );
+    }
+    assert!(rustc()
+        .args([
+            "--extern",
+            "rust_shards=librust_shards.rlib",
+            "-Clink-arg=c_shards.o",
+            "c_bench.rs"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(dir.join("c_bench"))
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn c_turn_raw_exits_match_rust_shards() {
+    let words = [
+        0x4008_0800, // mfc0 t0, Random
+        ADDIU_T1,
+        0x400a_4800, // mfc0 t2, Count
+        0xafa9_0004,
+        LW_T0_AGAIN,
+        0x1109_0002,
+        0x8fa8_0001, // delay-slot address error
+        0xbc00_4000, // CACHE at an unmapped address
+        0xbe00_0000, // CACHE at the entry
+        0x5100_0001,
+        ADDIU_T1, // likely
+        0x03e0_f809,
+        ADDIU_T1, // jalr ra, ra
+        0x8fa9_0001,
+        JR_RA,
+        NOP,
+        B_SELF,
+        NOP,
+    ];
+    let mut program = Program::new("raw_rust", 0x8000_1000, &words, 0..words.len());
+    let mut main = program.fixed_shards(128, None).pop().unwrap().1;
+    program.name = "raw_c".to_owned();
+    main.push_str(r#"
+    let p = &PROGRAMS[0];
+    for index in [5, 7, 13] {
+        let script = form_script(p, 0, index, 0);
+        let (outcome, native) = compare(p, &mut Lanes::cold(), &script, "fault", None).unwrap();
+        assert!(native > 0 && outcome.turns[0].exit.starts_with("fault "), "index {index}");
+    }
+    for offset in (0..p.code.len() as u32 * 4).step_by(4).chain([1, 128]) {
+        for budget in [1, 2, 3, 64] {
+            for mode in 0..6 {
+                let pc = p.code_va + offset;
+                let bank = if mode == 1 { BankId::new(2) } else { BANK };
+                let mut script = form_script(p, 0, 0, 0);
+                if mode == 2 { script.patches.push((pc & !3, 0xdeadbeef)); }
+                let run = |runner: Runner| {
+                    let mut ctx = context(p, &script);
+                    ctx.cop0_count = u32::MAX - 1;
+                    match mode {
+                        3 => ctx.set_r(31, direct(p.code_va + 1)),
+                        4 => ctx.set_r(31, 0x1_8765_4321),
+                        5 => ctx.cop0_status = 0x10,
+                        _ => {}
+                    }
+                    let mut bytes = memory(p, &script);
+                    cpi::reset_icache();
+                    take_mmio_stall_cycles();
+                    fn64_cpu_runtime::discard_executable_write_boundary();
+                    let result = runner(ExecutionKey::new(bank, GuestPc::new(pc)),
+                        InstructionBudget::new(budget).unwrap(), &mut ctx, &mut Rdram::new(&mut bytes));
+                    (result, ctx.evidence_snapshot_v1(), take_mmio_stall_cycles(), cpi::icache_tags().to_vec(), bytes)
+                };
+                let rust = run(raw_rust_0);
+                let c = run(raw_c_0);
+                assert_eq!(rust.0, c.0, "pc={pc:#x} budget={budget} mode={mode}");
+                assert_eq!(rust.1, c.1);
+                assert_eq!(rust.2, c.2);
+                assert_eq!(rust.3, c.3);
+                assert!(rust.4 == c.4);
+            }
+        }
+    }
+    "#);
+    harness("fn64_c_raw", Form::FixedC, &[program], 128, &main);
 }

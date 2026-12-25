@@ -313,6 +313,72 @@ so a capture receipt can never leak into cold discovery.
 A native build turns off execution-destination history, because the adopted
 program replaces the one `--sample-wait-pc` configured.
 
+### Experimental C fixed turns
+
+Pass `--overlays native --shard-backend c` to `build-aot-probe` to try this
+on a Block-clock host. Omitting the flag selects `rust`. The option changes
+fixed turns in gaps, overlay images and boot captures. Proven resident code
+has different turn boundaries and keeps its Rust emitter. Use the existing
+K10 build instructions above and a fresh private output path for each build.
+The C pilot requires Clang on PATH and rejects `--driver-cache`.
+
+The implementation follows this repository's `TurnBlock`, `emit/mod.rs`
+and `semantic/mod.rs`. Both emitters use the same admission, shard cuts,
+lookahead and COP1 rules. Each C99 unit owns its immutable word and turn
+tables. Clang compiles a switch on the word index to compute integer results,
+branch decisions, link destinations and indirect targets from scalar operands.
+The driver links the resulting objects directly and exports the usual Rust
+runner signature. Only integer inputs and a `repr(C)` result cross the call.
+The driver borrows the two immutable C arrays at their generated lengths.
+It never passes a Rust context, memory view or exit enum to C.
+
+`fn64_cpu_runtime::c_turn` owns the Block clock, preflight verification,
+post-access checks, budget, delay slot, Random advances and typed exits.
+Checked operations (including memory, CACHE, COP0, COP1 and trapping math)
+share the runtime's single-word semantic kernel. CACHE receives the generated
+fetch prefix. No dynamic block is invoked by the C adapter. This design still
+pays for one indirect operation call per word and runtime decoding on checked
+arms. C objects live only in the private build directory. The normal Rust
+rlib cache remains in use for proven resident units.
+
+Run the synthetic differential and the separate benchmark with a linkable
+release runtime. The harness locates the dev-interpreter rlib by its symbols.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=off scripts/cargo-slot.sh test --locked --release \
+  -p fn64-cpu-runtime --test native_turns c_turn -- --nocapture
+CARGO_PROFILE_RELEASE_LTO=off scripts/cargo-slot.sh test --locked --release \
+  -p fn64-cpu-runtime --test native_turns c_turn_benchmark -- --ignored --nocapture
+```
+
+On an Apple M5 Pro with Apple Clang 21 and rustc 1.100.0, one cold 4,096-word
+unit (32 shards, 256 sixteen-word turns with integer dependencies, loads,
+stores, multiply, branch and slot) took 0.145 s for `clang -std=c99 -O2 -c`
+and 9.089 s for a single-CGU rustc O2 rlib. This excludes emission and the
+common driver link. Median execution took 11.91 and 6.27 ns per guest
+instruction respectively over seven alternating samples of 4,194,304
+instructions per lane after warmup.
+
+Two local K10 probes used `--profile play-o2`, 12 jobs and fresh temporary
+directories (zero shard hits). Build time includes discovery through link
+with the gate and K10 libraries already built. Runtime is the median of
+three untraced, unpaced 120-field runs with audio output disabled.
+
+| Key | Fixed words staged | Rust shards / build (s) | C mixed shards / build (s) | Rust fields/s | C fields/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `c2e8d6f62dc7` | 61,658 | 32.64 / 35.54 | 11.39 / 14.38 | 84.43 | 66.44 |
+| `49acd3885f13` | 1,722 | 12.09 / 16.87 | 11.83 / 16.51 | 162.72 | 162.17 |
+
+Separate `--field-trace` runs with `--cpu-trace` matched all 120 pump rows
+byte for byte on each key. Only the header's artifact-dependent policy digest
+differed (`tools/k10-probe/src/lib.rs` adds the native artifact after computing
+the paired policy). The runs charged 39,740,851 and 421,760 gap instructions
+respectively. Neither exercised a proven overlay image. The synthetic
+dynamic-block comparison normalizes equivalent transfer exits, so a separate
+test compares raw Rust and C `BlockRun` results, including faults and refusals.
+These samples do not establish a corpus-wide time bound, complete game
+parity or a runtime-speed improvement.
+
 ### Reuse an exact field link
 
 For an inter-worktree baseline use [probe-at-main](PIPELINE.md#aot-field-baseline).
