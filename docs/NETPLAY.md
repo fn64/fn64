@@ -479,7 +479,8 @@ write (#1146). Protocol 11 gives a result to CPU, bus, SP DMA, XBUS and RSP
 cases that used to stop fn64, and writes Context, XContext and EntryHi on an
 address error (#1149). Protocol 12 runs a jump in the delay slot of a jump
 instead of stopping, and raises Coprocessor Unusable for a COP1 branch in the
-interpreter (#1149).
+interpreter (#1149). Protocol 13 takes JR, JALR and ERET to all 64 bits of an
+address and runs code there (#1149).
 
 ### Bridge
 

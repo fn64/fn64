@@ -1156,6 +1156,7 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | e85b45d61 | An SP DMA that the CPU starts past installed RDRAM reads zero and drops writes, as the RSP's own does. It used to stop fn64. The unmodeled census counts each row (#1149). | None known; the corpus was not run |
 | b7bd3a672 | BC1F, BC1T, BC1FL and BC1TL raise Coprocessor Unusable in the interpreter while COP1 is off, as they do in native code (#1149). Simulation protocol 12. | None known; the corpus was not run. Every script stamped with protocol 11 |
 | ac1ba63c1 | A jump, branch or ERET in the delay slot of a jump runs. It used to stop fn64 (#1149, HARDWARE-AMBIGUITY 41). | Rows that stop at such a pair (`control transfer ... in a delay slot`). None known; the corpus was not run |
+| 55b9e312a | JR, JALR and ERET go to all 64 bits of an address, and code there runs. At such a fetch fn64 used to stop; JR, JALR and ERET used to go to the low word (#1149, HARDWARE-AMBIGUITY 42). Simulation protocol 13. Save states are format 10. | Rows that jump through a register whose upper half is not the sign of the lower one. None known; the corpus was not run. Every script stamped with protocol 12, and every older save state |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
