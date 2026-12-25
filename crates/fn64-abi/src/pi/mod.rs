@@ -6,7 +6,7 @@ mod mmio;
 mod rdram_regs;
 mod timing;
 
-pub use ipl3_rsp::Ipl3RspWriteback;
+pub use ipl3_rsp::{post_ipl3_sp_banks, Ipl3RspWriteback};
 pub use mmio::*;
 pub(crate) use rdram_regs::{RdramChipAddress, RdramChipRegisterFile};
 pub use rdram_regs::{RdramChipEvidenceSnapshot, RdramChipRegisterFileEvidenceSnapshot};

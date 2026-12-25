@@ -16,6 +16,8 @@
 //! - SP DMEM/IMEM contents become unknown after every modeled task, so CPU
 //!   reads or SP->RDRAM DMA of RSP-produced scratchpad data fault loudly.
 
+use std::cell::Cell;
+
 /// `OSTask` header offset in SP DMEM loaded by `osSpTaskLoad` (libultra
 /// manual, "osSpTaskLoad"): the task structure occupies the last 64 bytes.
 const OS_TASK_DMEM_OFFSET: usize = 0x0fc0;
@@ -76,29 +78,74 @@ impl std::fmt::Display for RspModelFault {
     }
 }
 
-/// SP DMEM/IMEM as observed by the CPU: a word is `Some` only while the CPU
-/// (directly or by RDRAM->SP DMA) is the last known writer.
+/// What the model knows about one SP DMEM/IMEM word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpWordState {
+    /// Established by a measured IPL3 exit, a CPU store or RDRAM->SP DMA.
+    Known(u32),
+    /// Cold memory whose value no measured IPL3 exit establishes. A read is
+    /// answered with the run's fill and recorded.
+    UnmeasuredCold,
+    /// A modeled task ran and its microcode's writes are unmodeled.
+    UnknownPostTask,
+}
+
+/// SP DMEM/IMEM as observed by the CPU.
 pub(super) struct SpScratchpad {
-    words: Vec<Option<u32>>,
+    words: Vec<SpWordState>,
+    cold_fill: u32,
+    cold_read: Cell<bool>,
 }
 
 impl SpScratchpad {
-    pub(super) fn new() -> Self {
+    /// The memory the entry point finds: `banks` is DMEM then IMEM as a
+    /// measured IPL3 leaves them, and `cold_fill` answers for the rest.
+    pub(super) fn for_boot(banks: Option<[[u8; 0x1000]; 2]>, cold_fill: u32) -> Self {
+        let words = match banks {
+            Some(banks) => banks
+                .as_flattened()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| SpWordState::Known(u32::from_be_bytes(*word)))
+                .collect(),
+            None => vec![SpWordState::UnmeasuredCold; SP_MEM_WORDS],
+        };
         Self {
-            words: vec![None; SP_MEM_WORDS],
+            words,
+            cold_fill,
+            cold_read: Cell::new(false),
         }
     }
 
-    pub(super) fn read(&self, word_index: usize) -> Option<u32> {
+    pub(super) fn state(&self, word_index: usize) -> SpWordState {
         self.words[word_index]
     }
 
+    /// The value a CPU load or SP->RDRAM DMA moves, or `None` if an unmodeled
+    /// task may have written the word.
+    pub(super) fn read(&self, word_index: usize) -> Option<u32> {
+        match self.words[word_index] {
+            SpWordState::Known(value) => Some(value),
+            SpWordState::UnmeasuredCold => {
+                self.cold_read.set(true);
+                Some(self.cold_fill)
+            }
+            SpWordState::UnknownPostTask => None,
+        }
+    }
+
+    /// Whether any [`Self::read`] was answered from the cold fill.
+    pub(super) fn cold_read(&self) -> bool {
+        self.cold_read.get()
+    }
+
     pub(super) fn write(&mut self, word_index: usize, value: u32) {
-        self.words[word_index] = Some(value);
+        self.words[word_index] = SpWordState::Known(value);
     }
 
     fn forget_all(&mut self) {
-        self.words.fill(None);
+        self.words.fill(SpWordState::UnknownPostTask);
     }
 }
 
@@ -306,11 +353,13 @@ fn apply_pair(status: &mut u32, value: u32, clear_bit: u32, set_bit: u32, status
 }
 
 fn classify_loaded_task(scratchpad: &SpScratchpad) -> Result<ModeledRspTaskKind, RspModelFault> {
-    match scratchpad.read(OS_TASK_DMEM_OFFSET >> 2) {
-        None => Err(RspModelFault::TaskHeaderUnloaded),
-        Some(M_GFXTASK) => Ok(ModeledRspTaskKind::Graphics),
-        Some(M_AUDTASK) => Ok(ModeledRspTaskKind::Audio),
-        Some(raw_type) => Err(RspModelFault::UnsupportedTaskType { raw_type }),
+    match scratchpad.state(OS_TASK_DMEM_OFFSET >> 2) {
+        SpWordState::UnmeasuredCold | SpWordState::UnknownPostTask => {
+            Err(RspModelFault::TaskHeaderUnloaded)
+        }
+        SpWordState::Known(M_GFXTASK) => Ok(ModeledRspTaskKind::Graphics),
+        SpWordState::Known(M_AUDTASK) => Ok(ModeledRspTaskKind::Audio),
+        SpWordState::Known(raw_type) => Err(RspModelFault::UnsupportedTaskType { raw_type }),
     }
 }
 
@@ -318,8 +367,12 @@ fn classify_loaded_task(scratchpad: &SpScratchpad) -> Result<ModeledRspTaskKind,
 mod tests {
     use super::*;
 
+    fn cold() -> SpScratchpad {
+        SpScratchpad::for_boot(None, 0)
+    }
+
     fn loaded(task_type: u32) -> SpScratchpad {
-        let mut sp = SpScratchpad::new();
+        let mut sp = cold();
         sp.write(OS_TASK_DMEM_OFFSET >> 2, task_type);
         sp
     }
@@ -336,6 +389,7 @@ mod tests {
             regs.status() & (SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE),
             SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE
         );
+        assert_eq!(sp.state(0), SpWordState::UnknownPostTask);
         assert_eq!(sp.read(0), None);
         assert_eq!(regs.modeled_tasks(), 1);
     }
@@ -359,16 +413,33 @@ mod tests {
             );
         }
         assert_eq!(
-            regs.write_status(0x0001, &mut SpScratchpad::new()),
+            regs.write_status(0x0001, &mut cold()),
             Err(RspModelFault::TaskHeaderUnloaded)
         );
         assert_eq!(regs.modeled_tasks(), 0);
     }
 
     #[test]
+    fn measured_words_are_known_and_only_cold_reads_are_recorded() {
+        let mut banks = [[0u8; 0x1000]; 2];
+        banks[1][..4].copy_from_slice(&6103u32.to_be_bytes());
+        let measured = SpScratchpad::for_boot(Some(banks), 0xa5a5_5a5a);
+        assert_eq!(measured.read(0x1000 >> 2), Some(6103));
+        assert_eq!(measured.state(0), SpWordState::Known(0));
+        assert!(!measured.cold_read());
+
+        let mut unmeasured = SpScratchpad::for_boot(None, 0xa5a5_5a5a);
+        unmeasured.write(1, 7);
+        assert_eq!(unmeasured.read(1), Some(7));
+        assert!(!unmeasured.cold_read());
+        assert_eq!(unmeasured.read(2), Some(0xa5a5_5a5a));
+        assert!(unmeasured.cold_read());
+    }
+
+    #[test]
     fn clearing_and_setting_halt_together_is_not_a_launch() {
         let mut regs = SpRegisterFile::new();
-        let mut sp = SpScratchpad::new();
+        let mut sp = cold();
         assert!(regs.write_status(0x0003, &mut sp).is_ok());
         assert_eq!(regs.modeled_tasks(), 0);
     }
@@ -417,7 +488,7 @@ mod tests {
     #[test]
     fn status_clear_and_set_together_change_nothing() {
         let mut regs = SpRegisterFile::new();
-        let mut sp = SpScratchpad::new();
+        let mut sp = cold();
         regs.write_status(0x0100 | (1 << 10), &mut sp).unwrap();
         let before = regs.status();
         let effect = regs

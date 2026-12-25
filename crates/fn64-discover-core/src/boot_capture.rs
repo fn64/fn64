@@ -183,6 +183,8 @@ pub enum BootCaptureError {
     },
     #[error("boot capture materialized zero executable banks outside {BOOT_BANK:?}")]
     NoCapturedBanks,
+    #[error("boot capture depends on cold SP memory no measured IPL3 establishes: {detail}")]
+    ColdSpDependentCapture { detail: String },
     #[error("boot capture RSP task model refused at guest PC 0x{pc:08x}: {detail}")]
     RspTaskModelRefused { pc: u32, detail: String },
     #[error("boot-capture receipt claims {rsp_modeled_tasks} modeled RSP task(s) under {policy:?}")]
@@ -489,6 +491,51 @@ pub fn verify_live_rdram_against_boot_capture_bank(
     Ok(())
 }
 
+/// Cold SP word of the canonical run, and the one a contrast run substitutes.
+/// Neither is a hardware claim: a capture whose banks differ between them is
+/// refused (docs/HARDWARE-AMBIGUITY.md, 59).
+const COLD_SP_FILL: u32 = 0;
+const COLD_SP_CONTRAST_FILL: u32 = 0xa5a5_5a5a;
+
+/// Which fill each unestablished input takes in one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunFills {
+    cold_sp: u32,
+}
+
+impl RunFills {
+    const CANONICAL: Self = Self {
+        cold_sp: COLD_SP_FILL,
+    };
+}
+
+struct IsolatedRun {
+    snapshot: BootCaptureRunSnapshotV1,
+    cold_sp_read: bool,
+}
+
+/// Rerun a capture that read cold SP memory with the contrast fill, and refuse
+/// it unless the banks are byte-identical. Retirement counts may differ.
+fn require_fill_independence(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+    canonical: &IsolatedRun,
+) -> Result<(), BootCaptureError> {
+    if !canonical.cold_sp_read {
+        return Ok(());
+    }
+    let fills = RunFills {
+        cold_sp: COLD_SP_CONTRAST_FILL,
+    };
+    let refuse = |detail| BootCaptureError::ColdSpDependentCapture { detail };
+    let contrast = execute_on_fresh_thread(rom, config, fills)
+        .map_err(|error| refuse(format!("the contrast run failed: {error}")))?;
+    if contrast.snapshot.banks != canonical.snapshot.banks {
+        return Err(refuse("the contrast run captured different banks".to_owned()));
+    }
+    Ok(())
+}
+
 /// Execute the deterministic early-boot capture pass TWICE from fresh `Rdram`
 /// and `RecompContext` instances and verify bit-exact SHA-256 agreement.
 pub fn run_deterministic_boot_capture(
@@ -503,9 +550,11 @@ fn two_run_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
-    let run1 = execute_boot_capture_run(rom, config)?;
-    let run2 = execute_boot_capture_run(rom, config)?;
-    verify_two_run_boot_capture(&run1, &run2)
+    let run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
+    require_fill_independence(rom, config, &run1)?;
+    Ok(receipt)
 }
 
 /// Once per capture entry point, not per run: the seeded words are a property
@@ -1128,7 +1177,7 @@ fn is_boot_capture_mmio_addr(vaddr: u64) -> bool {
     let phys = low & 0x1fff_ffff;
     // Unpopulated RDRAM above 8 MiB (Expansion Pak probe window)
     (0x0080_0000..0x03f0_0000).contains(&phys)
-        // RDRAM config, SP DMEM/IMEM (0x0400_0000..0x0400_2000), and RCP MMIO
+        // RDRAM config, SP DMEM/IMEM and its mirrors, and RCP MMIO
         || (0x03f0_0000..0x0490_0000).contains(&phys)
         // Absent N64DD ASIC (PI_DOM2_ADDR1) and IPL ROM (PI_DOM1_ADDR1)
         || (0x0500_0000..0x0800_0000).contains(&phys)
@@ -1136,6 +1185,15 @@ fn is_boot_capture_mmio_addr(vaddr: u64) -> bool {
         || (0x1fc0_07c0..0x1fc0_0800).contains(&phys)
         // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit)
         || (0x1fd0_0000..=0x1fff_ffff).contains(&phys)
+}
+
+/// SP DMEM then IMEM, 8 KiB that repeats up to `0x0404_0000`
+/// (docs/HARDWARE-AMBIGUITY.md, "Instruction fetch from unbacked physical
+/// ranges").
+fn sp_memory_word_index(phys: u32) -> Option<usize> {
+    (0x0400_0000..0x0404_0000)
+        .contains(&phys)
+        .then(|| ((phys & 0x1fff) >> 2) as usize)
 }
 
 /// The PI bus answers a word from any halfword; see `lane_word_address` in
@@ -1191,10 +1249,9 @@ impl CaptureThreadState {
         if (0x0080_0000..0x03f0_0000).contains(&phys) {
             return Some(0);
         }
-        if (0x0400_0000..0x0400_2000).contains(&phys) {
-            let idx = ((phys - 0x0400_0000) >> 2) as usize;
-            // Only CPU-written (or RDRAM->SP DMA) scratchpad words may be read;
-            // IPL2/IPL3 leftovers and RSP-produced words fault loudly.
+        if let Some(idx) = sp_memory_word_index(phys) {
+            // RSP-produced words fault loudly; unmeasured cold words are
+            // answered and checked against a contrast run.
             return self.sp_scratchpad.read(idx);
         }
         if (0x1000_0000..0x1fc0_0000).contains(&phys) {
@@ -1279,8 +1336,7 @@ impl CaptureThreadState {
             // absent N64DD windows, read-only cartridge ROM, and absent IS-Viewer.
             return true;
         }
-        if (0x0400_0000..0x0400_2000).contains(&phys) {
-            let idx = ((phys - 0x0400_0000) >> 2) as usize;
+        if let Some(idx) = sp_memory_word_index(phys) {
             self.sp_scratchpad.write(idx, value);
             return true;
         }
@@ -1608,12 +1664,23 @@ struct ExecutedObservation {
     translation: TranslationSnapshot,
 }
 
-/// Execute ONE fresh, isolated deterministic boot-capture run under
-/// `instruction_budget`.
+/// Execute one fresh, isolated deterministic boot-capture run under
+/// `instruction_budget`, plus the contrast run it needs if it read state no
+/// allowed source establishes.
 pub fn execute_boot_capture_run(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    require_fill_independence(rom, config, &run)?;
+    Ok(run.snapshot)
+}
+
+fn execute_on_fresh_thread(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+    fills: RunFills,
+) -> Result<IsolatedRun, BootCaptureError> {
     let instruction_budget = config.instruction_budget;
     if instruction_budget == 0 {
         return Err(BootCaptureError::InvalidInstructionBudget {
@@ -1623,7 +1690,10 @@ pub fn execute_boot_capture_run(
     }
     std::thread::scope(|scope| {
         match scope
-            .spawn(|| execute_boot_capture_run_isolated(rom, config))
+            .spawn(|| {
+                let ipl3 = Ipl3Build::identify(&rom.bytes);
+                execute_boot_capture_run_isolated(rom, config, ipl3, fills)
+            })
             .join()
         {
             Ok(result) => result,
@@ -1706,7 +1776,9 @@ fn seed_ipl_boot_globals(mem: &mut Rdram<'_>, ipl3: Ipl3Build) {
 fn execute_boot_capture_run_isolated(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
-) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    ipl3: Ipl3Build,
+    fills: RunFills,
+) -> Result<IsolatedRun, BootCaptureError> {
     let instruction_budget = config.instruction_budget;
     let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
     let boot_va_end = boot_va_start + boot_copy_len;
@@ -1718,7 +1790,7 @@ fn execute_boot_capture_run_isolated(
     // Seed the IPL-owned low-memory globals and the initial IPL3 boot copy
     // BEFORE installing write observers so only guest-produced mutations are
     // tracked.
-    seed_ipl_boot_globals(&mut mem, Ipl3Build::identify(&rom.bytes));
+    seed_ipl_boot_globals(&mut mem, ipl3);
 
     let rom_boot_start = BOOT_COPY_ROM_START as usize;
     let rom_boot_end = rom_boot_start + boot_copy_len as usize;
@@ -1763,7 +1835,7 @@ fn execute_boot_capture_run_isolated(
         sp_pc: 0,
         rsp_launch_policy: config.rsp_launch_policy,
         sp_regs: SpRegisterFile::new(),
-        sp_scratchpad: SpScratchpad::new(),
+        sp_scratchpad: SpScratchpad::for_boot(fn64_abi::post_ipl3_sp_banks(ipl3), fills.cold_sp),
         rsp_model_fault: None,
         pif_ram: [0; 64],
         hit_rsp_or_rdp_launch: false,
@@ -2239,18 +2311,24 @@ fn execute_boot_capture_run_isolated(
     }
 
     let rsp_launch_policy = config.rsp_launch_policy;
-    let rsp_modeled_tasks = ACTIVE_BOOT_CAPTURE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map_or(0, |state| state.sp_regs.modeled_tasks())
+    let (rsp_modeled_tasks, cold_sp_read) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+        slot.borrow().as_ref().map_or((0, false), |state| {
+            (
+                state.sp_regs.modeled_tasks(),
+                state.sp_scratchpad.cold_read(),
+            )
+        })
     });
-    Ok(BootCaptureRunSnapshotV1 {
-        normalized_rom_sha256: rom.sha256.clone(),
-        instruction_budget,
-        retired_instructions,
-        rsp_launch_policy,
-        rsp_modeled_tasks,
-        banks,
+    Ok(IsolatedRun {
+        snapshot: BootCaptureRunSnapshotV1 {
+            normalized_rom_sha256: rom.sha256.clone(),
+            instruction_budget,
+            retired_instructions,
+            rsp_launch_policy,
+            rsp_modeled_tasks,
+            banks,
+        },
+        cold_sp_read,
     })
 }
 
@@ -4087,26 +4165,127 @@ mod tests {
         assert_eq!(admitted.len(), 1);
     }
 
-    #[test]
-    fn unwritten_sp_dmem_read_faults_loudly() {
-        let mut raw = vec![0u8; 0x2000];
-        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
-        put_u32(&mut raw, 0x1000, 0x3c08_a400); // lui $t0, 0xa400
-        put_u32(&mut raw, 0x1004, 0x8d09_0004); // lw  $t1, 4($t0) (never written)
-        put_u32(&mut raw, 0x1008, 0x03e0_0008); // jr  $ra
-        put_u32(&mut raw, 0x100c, 0x0000_0000); // nop
+    /// PI DMA of the 12-byte payload at ROM `0x2000` to `0x8020_0000`.
+    const PAYLOAD_DMA: [u32; 8] = [
+        0x3c08_a460, // lui   $t0, 0xa460
+        0x3c09_0020, // lui   $t1, 0x0020
+        0xad09_0000, // sw    $t1, 0x00($t0)
+        0x3c09_1000, // lui   $t1, 0x1000
+        0x3529_2000, // ori   $t1, $t1, 0x2000
+        0xad09_0004, // sw    $t1, 0x04($t0)
+        0x2409_000b, // addiu $t1, $zero, 11
+        0xad09_000c, // sw    $t1, 0x0c($t0)
+    ];
+    const ENTER_PAYLOAD: [u32; 3] = [
+        0x3c08_8020, // lui $t0, 0x8020
+        0x0100_0008, // jr  $t0
+        0x0000_0000, // nop
+    ];
+    /// `addiu $v0, $zero, 1; jr $ra; nop`
+    const RETURNING_PAYLOAD: [u32; 3] = [0x2402_0001, 0x03e0_0008, 0x0000_0000];
 
-        let rom = normalize(&raw).unwrap();
-        let err = run_deterministic_boot_capture(
+    /// `lui $t0, ...; lw $t<rt>, ...($t0)` of `address`.
+    fn load_word_into(rt: u32, address: u32) -> [u32; 2] {
+        let high = address.wrapping_add(0x8000) >> 16;
+        [0x3c08_0000 | high, 0x8d00_0000 | (rt << 16) | (address & 0xffff)]
+    }
+
+    #[test]
+    fn measured_post_ipl3_sp_words_read_through_every_8_kib_mirror() {
+        // 6103/7103 leaves both banks all ones, then 6103 in IMEM word 0.
+        let checks = [
+            (0xa400_0000u32, 0xffff_ffffu32),
+            (0xa400_1000, 6103),
+            (0xa400_2000, 0xffff_ffff),
+            (0xa403_f000, 6103),
+        ];
+        let mut boot = Vec::new();
+        let mut branches = Vec::new();
+        for (address, expected) in checks {
+            boot.extend_from_slice(&load_word_into(9, address));
+            boot.push(0x3c0a_0000 | (expected >> 16)); // lui $t2, hi
+            boot.push(0x354a_0000 | (expected & 0xffff)); // ori $t2, $t2, lo
+            branches.push(boot.len());
+            boot.push(0x152a_0000); // bne $t1, $t2, fail
+            boot.push(0x0000_0000);
+        }
+        // A store through a mirror reads back through the base window.
+        boot.extend_from_slice(&[
+            0x3c08_a402, // lui $t0, 0xa402
+            0x240a_002a, // addiu $t2, $zero, 42
+            0xad0a_0040, // sw  $t2, 0x40($t0)
+        ]);
+        boot.extend_from_slice(&load_word_into(9, 0xa400_0040));
+        branches.push(boot.len());
+        boot.push(0x152a_0000);
+        boot.push(0x0000_0000);
+        boot.extend_from_slice(&PAYLOAD_DMA);
+        boot.extend_from_slice(&ENTER_PAYLOAD);
+        let fail = boot.len();
+        boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+        for at in branches {
+            boot[at] |= u32::try_from(fail - at - 1).unwrap();
+        }
+
+        let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+        let run = execute_boot_capture_run_isolated(
             &rom,
-            BootCaptureConfigV1::stop_at_first_launch(128),
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+            Ipl3Build::Cic6103Or7103,
+            RunFills::CANONICAL,
         )
-        .unwrap_err();
-        assert!(
-            matches!(err, BootCaptureError::ExecutionFault { .. }),
-            "reading unwritten SP DMEM must fault loudly, got {err:?}"
-        );
+        .unwrap();
+        assert!(!run.cold_sp_read);
+        assert_eq!(run.snapshot.banks.len(), 1, "every SP read must match");
+    }
+
+    #[test]
+    fn sp_reads_after_a_modeled_task_still_fail_closed() {
+        for address in [0xa400_0000u32, 0xa400_2004] {
+            let mut boot = rsp_task_launch_prefix(1);
+            boot.extend_from_slice(&load_word_into(9, address));
+            boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+            let err = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&boot, &[]),
+                BootCaptureConfigV1::complete_modeled_tasks(1_024),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ExecutionFault { .. }),
+                "{address:#x}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmeasured_cold_sp_read_is_admitted_only_when_banks_ignore_it() {
+        // The synthetic IPL3 is unrecognized, so SP memory is unmeasured.
+        let mut ignored = load_word_into(11, 0xa400_0000).to_vec();
+        ignored.extend_from_slice(&PAYLOAD_DMA);
+        ignored.extend_from_slice(&ENTER_PAYLOAD);
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        let rom = rom_with_boot_and_payload(&ignored, &RETURNING_PAYLOAD);
+        let receipt = run_deterministic_boot_capture(&rom, config).unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+
+        // The same load patched into the payload's immediate.
+        let mut dependent = load_word_into(11, 0xa400_0000).to_vec();
+        dependent.extend_from_slice(&PAYLOAD_DMA);
+        dependent.extend_from_slice(&[
+            0x3c0c_8020, // lui $t4, 0x8020
+            0xa18b_0003, // sb  $t3, 3($t4)
+        ]);
+        dependent.extend_from_slice(&ENTER_PAYLOAD);
+        let rom = rom_with_boot_and_payload(&dependent, &RETURNING_PAYLOAD);
+        for result in [
+            run_deterministic_boot_capture(&rom, config).map(|_| ()),
+            execute_boot_capture_run(&rom, config).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(BootCaptureError::ColdSpDependentCapture { .. })),
+                "got {result:?}"
+            );
+        }
     }
 
     #[test]

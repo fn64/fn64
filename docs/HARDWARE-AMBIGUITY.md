@@ -2047,3 +2047,23 @@ that path.
   with exact caches.
 - **Capture.** Time a data miss with and without a dirty victim. Read a device
   register through KSEG0. Write a line back to a device page.
+
+## 59. State the deterministic boot capture cannot establish
+
+- **Decision** (`require_fill_independence` and `RunFills` in
+  `crates/fn64-discover-core/src/boot_capture.rs`). Boot capture seeds SP
+  memory with the measured IPL3 exit banks of entries 10 and 14. A build with
+  no measured exit leaves every word unmeasured. A read of such a word is
+  answered with `0x00000000`, and the capture is then rerun with
+  `0xa5a55a5a`. The capture is refused unless both runs capture byte-identical
+  banks. Neither value is a claim about hardware.
+- **Sources.** No allowed source settles SP memory after an unmeasured IPL3.
+- **Alternatives.** Fault on the first read, as capture did before. Assume
+  zero fill.
+- **Limit.** Two values cannot prove independence. A branch on any third value
+  takes the same arm in both runs.
+- **Affected ROMs.** 59875835b9a5 and f9ad43f64c3a faulted on an SP read
+  before the measured banks were seeded (reported in FactoryOS 1023; not
+  rerun here).
+- **Capture.** Dump both SP banks at the entry point for each unmeasured IPL3
+  build.

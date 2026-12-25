@@ -149,27 +149,37 @@ fn release_after_dma(machine: &mut RspMachine<'_>, words: &[u32], pc: u32, cycle
     assert_eq!(machine.write_cp0(7, 0), None);
 }
 
+/// The 6105/7105 RSP program stores its end pointer through both SP banks.
+const IPL3_6105_SP_FILL: u32 = 0xa400_2000;
+
+/// SP DMEM then IMEM, big-endian, as a measured IPL3 leaves them when the
+/// entry point runs. `None` for a build whose exit is unmeasured.
+pub fn post_ipl3_sp_banks(ipl3: Ipl3Build) -> Option<[[u8; BANK_SIZE]; 2]> {
+    if ipl3 == Ipl3Build::Cic6105Or7105 {
+        let mut bank = [0; BANK_SIZE];
+        for word in bank.chunks_exact_mut(4) {
+            word.copy_from_slice(&IPL3_6105_SP_FILL.to_be_bytes());
+        }
+        return Some([bank, bank]);
+    }
+    ipl3.sp_exit().map(|exit| exit.banks())
+}
+
 pub(super) fn finish(ipl3: Ipl3Build, memory: &mut RspMemory) {
-    // Measured IPL3 exit loops. The 6105 stores its end pointer, while
-    // the 6103 fills with ones before replacing the first IMEM word.
-    let fill = match ipl3 {
-        Ipl3Build::Cic6103Or7103 => u32::MAX,
-        Ipl3Build::Cic6105Or7105 => 0xa400_2000,
-        _ => return,
-    };
-    let mut bank = [0; BANK_SIZE];
-    for word in bank.chunks_exact_mut(4) {
-        word.copy_from_slice(&fill.to_be_bytes());
+    // `load_rom` installs these two exits only; the corpus session adds the
+    // rest through `install_ipl3_sp_exit`.
+    if !matches!(
+        ipl3,
+        Ipl3Build::Cic6103Or7103 | Ipl3Build::Cic6105Or7105
+    ) {
+        return;
     }
-    memory
-        .write_bytes(RspMemAddr::from_register(0), &bank)
-        .unwrap();
-    if ipl3 == Ipl3Build::Cic6103Or7103 {
-        bank[..4].copy_from_slice(&0x17d7u32.to_be_bytes());
+    let [dmem, imem] = post_ipl3_sp_banks(ipl3).expect("6103 and 6105 exits are measured");
+    for (base, bank) in [(0, dmem), (0x1000, imem)] {
+        memory
+            .write_bytes(RspMemAddr::from_register(base), &bank)
+            .unwrap();
     }
-    memory
-        .write_bytes(RspMemAddr::from_register(0x1000), &bank)
-        .unwrap();
 }
 
 #[cfg(test)]
