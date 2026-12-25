@@ -17,7 +17,7 @@ const RDRAM_DEVICE_TYPE_18MBIT: u32 = 0xB419_0010;
 const RDRAM_MANUFACTURER_NEC: u32 = 0x0000_0500;
 /// Post-IPL3 Delay value (`WriteDelay = 1` within `RDRAM_DELAY_WRITE_MASK` so
 /// direct CPU register writes land and survive round-trips).
-const RDRAM_DELAY_POST_IPL3: u32 = 0x1808_1808;
+const RDRAM_DELAY_POST_IPL3: u32 = 0x2838_1808;
 const RDRAM_DELAY_READ_FIXED_BITS: u32 = (3 << 24) | (3 << 16) | (2 << 8) | 3;
 const RDRAM_DELAY_WRITE_MASK: u32 = 0x3838_1838;
 /// Post-IPL3 Mode value with `Enable` (bit 25) active.
@@ -125,7 +125,7 @@ impl RdramChip {
             mode: RDRAM_MODE_POST_IPL3,
             refresh_interval: 0,
             refresh_row: 0,
-            ras_interval: 0,
+            ras_interval: 0x101c_0a04,
             min_interval: 0,
             address_select: 0,
             device_manufacturer: RDRAM_MANUFACTURER_NEC,

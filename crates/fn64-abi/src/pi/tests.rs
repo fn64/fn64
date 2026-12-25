@@ -2459,6 +2459,7 @@ fn hardware_probe_windows_return_expected_values_and_unmapped_regions_still_reje
 fn rdram_chip_registers_decode_selected_and_broadcast_windows_and_keep_readonly_fields() {
     load_rom(vec![0u8; 0x1000]);
 
+    assert!(write_raw_mmio_word(0xffff_ffff_a430_0000, 0x2000));
     // Chip 0 (KSEG0 & KSEG1): DeviceType and DeviceManufacturer are read-only.
     assert_eq!(read_raw_mmio_word(0xffff_ffff_83f0_0000), Some(0xb419_0010));
     assert_eq!(read_raw_mmio_word(0xffff_ffff_a3f0_0000), Some(0xb419_0010));
@@ -3651,4 +3652,69 @@ fn counter_read_census_sees_dpc_clock_advance_and_unconfigured_vi_current_hold()
             "counter.read:04400010 stale 1",
         ]
     );
+}
+
+#[test]
+fn mi_repeat_uses_bus_lanes_once_and_wraps_in_the_same_page() {
+    load_rom(vec![0; 0x1000]);
+    let hooks =
+        fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio_word), Some(write_raw_mmio_word));
+    let mut buf = vec![0xff; 4096];
+    let mut ram = fn64_cpu_runtime::Rdram::new(&mut buf);
+    let base = 0xffff_ffff_a000_0000;
+    let mode = 0xffff_ffff_a430_0000;
+    ram.store_w(mode, 0x109);
+    ram.store_w(0xffff_ffff_8000_0040, 0);
+    ram.try_store_b(base + 1, 0x1234_5678).unwrap();
+    assert_eq!(ram.load_d(base), 0xff78_0000_5678_0000);
+    assert_eq!(ram.load_w(base + 8) as u32, 0x5678_ffff);
+    assert_eq!(read_raw_mmio_word(mode), Some(9));
+    ram.store_w(mode, 0x107);
+    ram.try_store_h(base + 18, 0x1234_5678).unwrap();
+    assert_eq!(ram.load_d(base + 16), 0xffff_5678_1234_5678);
+    ram.store_w(mode, 0x102);
+    ram.try_store_w(base + 28, 0).unwrap();
+    ram.store_w(base + 24, 0x1234_5678);
+    assert_eq!(ram.load_d(base + 24), 0x1234_5678_ffff_ffff);
+    ram.store_w(mode, 0x10b);
+    ram.try_store_w(base + 36, 0xdead_beef).unwrap();
+    assert_eq!(ram.load_d(base + 32), 0xffff_ffff_dead_beef);
+    assert_eq!(ram.load_d(base + 40), 0xdead_beef_ffff_ffff);
+    ram.store_w(mode, 0x10f);
+    let value = 0x0102_0304_0506_0708;
+    ram.try_store_d(base + 2040, value).unwrap();
+    assert_eq!(ram.load_d(base + 2040), value);
+    assert_eq!(ram.load_d(base), value);
+    assert_eq!(ram.load_d(base + 2048), u64::MAX);
+    for address in [0xffff_ffff_a080_0000, 0xffff_ffff_a3f0_0000] {
+        ram.store_w(mode, 0x17f);
+        assert_eq!(read_raw_mmio_word(mode), Some(0xff));
+        ram.store_w(address, 0);
+        assert_eq!(read_raw_mmio_word(mode), Some(0x7f));
+    }
+    fn64_cpu_runtime::set_mmio_hooks(hooks.0, hooks.1);
+}
+
+#[test]
+fn rdram_boot_registers_mirror_and_gate_odd_uncached_words() {
+    load_rom(vec![0; 0x1000]);
+    let base = 0xffff_ffff_a3f0_0000;
+    let mode = 0xffff_ffff_a430_0000;
+    assert!(write_raw_mmio_word(mode, 0x1000));
+    let mut expected = [0; 16];
+    expected[0] = 0xb419_0010;
+    expected[2] = 0x2b3b_1a0b;
+    expected[6] = 0x101c_0a04;
+    for i in 0..128 {
+        assert_eq!(
+            read_raw_mmio_word(base + 4 * i),
+            Some(expected[i as usize % 16]),
+            "{i}"
+        );
+    }
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_83f0_0024), Some(0x500));
+    assert!(write_raw_mmio_word(mode, 0x2000));
+    assert_eq!(read_raw_mmio_word(base + 0x24), Some(0x500));
+    assert!(write_raw_mmio_word(mode, 0x1000));
+    assert_eq!(read_raw_mmio_word(base + 0x24), Some(0));
 }

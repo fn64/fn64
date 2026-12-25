@@ -213,6 +213,11 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         host.rsp_task_lineages.clear();
         host.native_execution_destinations.clear();
     });
+    crate::ai::MMIO.with_borrow_mut(|mmio| mmio.mi.mode = 0);
+    #[cfg(any(feature = "recomp-rs", test))]
+    fn64_cpu_runtime::runtime::set_mi_repeat_hook(|| {
+        crate::ai::MMIO.with_borrow_mut(|mmio| mmio.mi.take_repeat_length())
+    });
     crate::task_dispatch::reset_audio_task_execution_for_rom(rsp);
 }
 

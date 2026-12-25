@@ -454,6 +454,36 @@ fn s7b_a_read_in_a_slot_equals_the_stepper() {
     report.finish();
 }
 
+#[test]
+fn mi_repeat_in_a_generated_span_matches_the_stepper() {
+    let program = program!(XREPEAT, xrepeat, xrepeat_sparse, xrepeat_fixed);
+    let value = 0x1234_5678;
+    let setup = Setup {
+        stored: u64::from(value),
+        ..Setup::default()
+    };
+    let run = |lane| {
+        let guest = Guest::boot(lane, &program, &setup).unwrap();
+        assert!(crate::pi::write_raw_mmio_word(MI, 0x10f));
+        guest.run_to(8);
+        let words = [0, 4, 8, 12, 16].map(|offset| guest.get(DATA + 0x100 + offset));
+        (
+            guest.get(DATA),
+            guest.get(DATA + 4),
+            words,
+            crate::pi::read_raw_mmio_word(MI),
+        )
+    };
+    let stepped = run(Lane::Stepped);
+    assert_eq!(
+        stepped,
+        (value, 0, [value, value, value, value, 0], Some(15))
+    );
+    for &lane in DYNAMIC.iter().chain(NATIVE) {
+        assert_eq!(run(lane), stepped, "{lane:?}");
+    }
+}
+
 /// SC compares the address that LL was given, not the KSEG0 one of its span.
 #[test]
 fn s7b_a_link_in_kseg1_equals_the_stepper() {

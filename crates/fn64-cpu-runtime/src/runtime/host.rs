@@ -353,6 +353,13 @@ pub type HostSectionResident = fn(usize) -> bool;
 pub type MmioRead = fn(u64) -> Option<u32>;
 /// Optional raw word-MMIO write. `true` means the device consumed the write.
 pub type MmioWrite = fn(u64, u32) -> bool;
+
+/// Read and consume the live MI repeat latch, including after a state restore.
+pub type MiRepeat = fn() -> Option<u8>;
+
+pub fn set_mi_repeat_hook(hook: MiRepeat) {
+    MI_REPEAT.set(Some(hook));
+}
 /// The exact byte-producing mechanism responsible for one committed guest
 /// RDRAM mutation.
 ///
@@ -608,6 +615,7 @@ thread_local! {
     static MMIO_READ: std::cell::Cell<Option<MmioRead>> = const {
         std::cell::Cell::new(None)
     };
+    static MI_REPEAT: std::cell::Cell<Option<MiRepeat>> = const { std::cell::Cell::new(None) };
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
@@ -1676,7 +1684,41 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
+    fn repeat_store(&mut self, vaddr: u64, pattern: u64) -> bool {
+        if vaddr & (1 << 29) == 0 || MMIO_WRITE.get().is_none() {
+            return false;
+        }
+        let Some(start) = Self::physical_rdram_offset(vaddr) else {
+            return false;
+        };
+        let Some(length) = MI_REPEAT.get().and_then(|take| take()) else {
+            return false;
+        };
+        // The byte limit counts from the aligned doubleword. The MI burst
+        // wraps within a 2 KiB row. Use the cached alias to avoid reentry
+        // while preserving the ordinary store observers (ambiguity 53).
+        let bytes = pattern.to_be_bytes();
+        let end = (start & !7) + u32::from(length);
+        for i in start..end {
+            let offset = (start & !0x7ff) | (i & 0x7ff);
+            self.store_b(
+                RDRAM_VBASE + u64::from(offset),
+                u32::from(bytes[(i & 7) as usize]),
+            );
+        }
+        true
+    }
+
+    #[inline]
+    fn repeat_word(&mut self, vaddr: u64, word: u32) -> bool {
+        self.repeat_store(vaddr, (u64::from(word) << 32) | u64::from(word))
+    }
+
+    #[inline]
     fn store_backed_word(&mut self, vaddr: u64, value: u32, written: WrittenBytes) {
+        if written == WrittenBytes::WORD && self.repeat_word(vaddr, value) {
+            return;
+        }
         let p = Self::backing_offset(vaddr);
         self.mem[p..p + 4].copy_from_slice(&value.to_ne_bytes());
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -1815,6 +1857,15 @@ impl<'a> Rdram<'a> {
         Some((word >> shift) & mask)
     }
 
+    #[inline]
+    fn lane_shift(vaddr: u64, width: u32) -> u32 {
+        match width {
+            1 => 24 - ((vaddr as u32 & 3) * 8),
+            2 => 16 - ((vaddr as u32 & 2) * 8),
+            _ => unreachable!("expected SB or SH"),
+        }
+    }
+
     /// An uncached SB or SH puts the register on the bus, shifted so that its
     /// low byte or halfword is in the addressed lane. The RCP ignores the size
     /// and takes the whole word: register bits above the lane, zeros below it
@@ -1824,11 +1875,7 @@ impl<'a> Rdram<'a> {
     /// current word.
     #[inline]
     fn write_mmio_lane(vaddr: u64, width: u32, rt: u32) -> bool {
-        let shift = match width {
-            1 => 24 - ((vaddr as u32 & 3) * 8),
-            2 => 16 - ((vaddr as u32 & 2) * 8),
-            _ => return false,
-        };
+        let shift = Self::lane_shift(vaddr, width);
         let word_address = Self::lane_word_address(vaddr);
         if Self::sp_memory_alias(vaddr)
             .is_some_and(|alias| alias.caching == SpMemoryCaching::Cached)
@@ -2055,7 +2102,9 @@ impl<'a> Rdram<'a> {
     #[inline(never)]
     fn store_h_slow(&mut self, vaddr: u64, rt: u32) {
         assert_eq!(vaddr & 1, 0, "unaligned SH at {vaddr:#018x}");
-        if Self::write_mmio_lane(vaddr, 2, rt) {
+        if Self::write_mmio_lane(vaddr, 2, rt)
+            || self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 2))
+        {
             return;
         }
         let val = rt as u16;
@@ -2088,7 +2137,9 @@ impl<'a> Rdram<'a> {
     #[cold]
     #[inline(never)]
     fn store_b_slow(&mut self, vaddr: u64, rt: u32) {
-        if Self::write_mmio_lane(vaddr, 1, rt) {
+        if Self::write_mmio_lane(vaddr, 1, rt)
+            || self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 1))
+        {
             return;
         }
         let val = rt as u8;
@@ -2237,6 +2288,9 @@ impl<'a> Rdram<'a> {
             return;
         }
         Self::reject_unsupported_mmio_width(vaddr, 8, true);
+        if written == WrittenBytes::DOUBLEWORD && self.repeat_store(vaddr, val) {
+            return;
+        }
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
             let high = Self::backing_offset(vaddr);
             let low = Self::backing_offset(vaddr.wrapping_add(4));
@@ -2433,10 +2487,9 @@ impl<'a> Rdram<'a> {
         crate::cpi::issue_timing() || self.reaches_storage(ctx, vaddr, access, width)
     }
 
-    /// Where a span may make a data access of `width` bytes: it succeeds, and
-    /// only RDRAM sees it. The answer is the same place in KSEG0, for which the
-    /// accessors without a translation of their own cannot fail. `None` ends the
-    /// span.
+    /// A span can access backed RDRAM without further translation. Loads use
+    /// KSEG0. Stores must keep the translated alias because an uncached store
+    /// can consume MI repeat. `None` ends the span.
     #[inline(always)]
     pub fn span_address(
         &self,
@@ -2454,7 +2507,10 @@ impl<'a> Rdram<'a> {
             let offset = vaddr & 0x1fff_ffff;
             let start = (offset - below) as usize;
             if offset < RDRAM_LEN as u64 && self.mem.get(start..start + width as usize).is_some() {
-                return Some(RDRAM_VBASE | offset);
+                return Some(match access {
+                    DataAccessKind::Load => RDRAM_VBASE | offset,
+                    DataAccessKind::Store => vaddr,
+                });
             }
         }
         self.span_address_slow(ctx, vaddr, access, width)
@@ -2473,7 +2529,10 @@ impl<'a> Rdram<'a> {
         let address = Self::translated_backing_address(ctx, vaddr - below, access).ok()?;
         let offset = Self::physical_rdram_offset(address)?;
         self.storage_range_backed(offset as usize, width as usize)
-            .then_some(RDRAM_VBASE | u64::from(offset) | below)
+            .then_some(match access {
+                DataAccessKind::Load => RDRAM_VBASE | u64::from(offset) | below,
+                DataAccessKind::Store => address | below,
+            })
     }
 
     #[inline]

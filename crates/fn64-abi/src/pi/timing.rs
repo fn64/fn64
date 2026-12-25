@@ -339,6 +339,12 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
         return Some(0);
     }
     if let Some(addr) = RdramChipAddress::from_direct_kseg(vaddr) {
+        // MI gates the second word of an uncached register pair (ambiguity 54).
+        if vaddr & 0x2000_0004 == 0x2000_0004
+            && !crate::ai::MMIO.with_borrow(|mmio| mmio.mi.rdram_register_select())
+        {
+            return Some(0);
+        }
         return Some(with_host(|host| host.rdram_regs.read_word(addr)));
     }
     if let Some(offset) = pif_ram_window_offset(vaddr) {
@@ -448,6 +454,13 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
     let offset = RdramAddr::from_gpr(vaddr).offset();
     if offset < fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32 {
         return false;
+    }
+    // An uncached write also consumes INIT on an absent chip or a chip
+    // register. Populated memory consumes it in the CPU's store path.
+    if (0xa080_0000..0xa400_0000).contains(&(vaddr as u32))
+        && canonical_direct_physical(vaddr).is_some()
+    {
+        crate::ai::MMIO.with_borrow_mut(|mmio| mmio.mi.take_repeat_length());
     }
     if is_unpopulated_rdram_window(vaddr) {
         fn64_diag::hit_words(

@@ -819,14 +819,20 @@ mod tests {
                     ]
                 }) {
                     let below = addr & (width - 1);
-                    let physical = match ctx.translate_data_address(addr - below, kind) {
-                        Ok(Direct(address)) => Some(address & 0x1fff_ffff),
-                        Ok(DirectPhysical(physical) | Mapped(physical)) => Some(physical.into()),
+                    let translated = match ctx.translate_data_address(addr - below, kind) {
+                        Ok(Direct(address)) => Some((address & 0x1fff_ffff, address)),
+                        Ok(DirectPhysical(physical) | Mapped(physical)) => {
+                            let physical = u64::from(physical);
+                            Some((physical, 0xffff_ffff_a000_0000 | physical))
+                        }
                         Err(_) => None,
                     };
-                    let want = physical
-                        .filter(|physical| physical + width <= LEN as u64)
-                        .map(|physical| kseg0 | physical | below);
+                    let want = translated
+                        .filter(|(physical, _)| physical + width <= LEN as u64)
+                        .map(|(physical, address)| match kind {
+                            DataAccessKind::Load => kseg0 | physical | below,
+                            DataAccessKind::Store => address | below,
+                        });
                     let case = format!("{status:#x} {addr:#x} {kind:?} {width}");
                     assert_eq!(
                         mem.span_address(&ctx, addr, kind, width, true),

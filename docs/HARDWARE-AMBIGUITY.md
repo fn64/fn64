@@ -1839,3 +1839,40 @@ that path.
 - **Not modelled.** The whole-function lane runs them in every mode.
 - **Capture.** Run that test on a console, with LWU, DMFC1, DMTC1, DMFC2, DMTC2
   and CVT.L.S added.
+
+## 53. MI repeat stores
+
+- **Decision.** `MiRegs` stores the length minus one in MI_MODE bits 0–6.
+  Bit 7 arms one uncached RDRAM write. For SB, SH, SW and SD the byte limit
+  starts at the containing doubleword, while the first changed byte is the
+  addressed byte. Even an empty write consumes the latch. The CPU store path
+  repeats the shifted bus word (the full doubleword for SD) within one 2 KiB
+  row, including at the end of installed RAM.
+- **Sources.** MIT nemu64-test 3.0.0
+  [repeat.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/mi/repeat.rs)
+  checks lengths 1–128 and an interior row boundary. ISC ares
+  [MI bus](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/bus.hpp)
+  and [MI registers](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/io.cpp)
+  give the uncached restriction and latch readback.
+- **Alternatives.** Clip at the end of installed RAM as ares does. Merge stores
+  (SWL, SWR, SDL, SDR) remain outside the measured cases.
+- **Affected ROMs.** None known. The corpus was not searched.
+- **Capture.** Arm a 16-byte burst at the last doubleword of RAM. Dump the
+  first doubleword of that row and read MI_MODE after cached, uncached,
+  partial and empty writes.
+
+## 54. RDRAM configuration after boot
+
+- **Decision.** `RdramChipRegisterFile` starts each chip with DELAY readback
+  0x2b3b1a0b and RAS_INTERVAL 0x101c0a04. On an uncached read, MI returns zero
+  for the second word of each pair unless MI_MODE bit 9 is set. This leaves
+  the chip's MODE and manufacturer values available through register select.
+- **Sources.** MIT nemu64-test 3.0.0
+  [rdram_regs.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rdram/rdram_regs.rs)
+  reads eight mirrors on chip 0. ISC ares (MI bus in entry 47) gates the
+  second word on uncached reads.
+- **Alternatives.** Calibrate each chip separately during IPL3 or vary the
+  defaults by board revision.
+- **Affected ROMs.** None known. The corpus was not searched.
+- **Capture.** Read each chip at handoff on several boards, with register
+  select both clear and set, through both CPU aliases.

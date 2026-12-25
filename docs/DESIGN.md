@@ -3980,8 +3980,8 @@ A word that reads Count or Random first pays for the words up to it. Code of the
 issue clock that is entered outside a span traps.
 
 A native word translates its data address once, before it starts
-(`Rdram::span_address`). The answer is the KSEG0 address of the same RDRAM, or
-that the span ends here. The access itself then uses it and cannot fail.
+(`Rdram::span_address`). A failed check ends the span. Loads use KSEG0. Stores
+keep the translated alias so only uncached stores can consume MI repeat.
 No turn starts while a read observer is installed, because native code does not
 report its loads. The stepper does.
 

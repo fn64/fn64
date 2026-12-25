@@ -307,9 +307,23 @@ impl MiRegs {
     /// acknowledgement belongs to the integrated interrupt fabric, so bit 11
     /// is intentionally not represented in this register-only view.
     pub fn apply_mode_command(&mut self, command: u32) {
+        self.mode = (self.mode & !0x7f) | (command & 0x7f);
         apply_clear_set_pair(&mut self.mode, command, 7, 8, 7); // INIT
         apply_clear_set_pair(&mut self.mode, command, 9, 10, 8); // EBUS
         apply_clear_set_pair(&mut self.mode, command, 12, 13, 9); // RDRAM
+    }
+
+    /// INIT arms one uncached bus write. Even an empty byte range consumes it.
+    pub fn take_repeat_length(&mut self) -> Option<u8> {
+        if self.mode & (1 << 7) == 0 {
+            return None;
+        }
+        self.mode &= !(1 << 7);
+        Some((self.mode as u8 & 0x7f) + 1)
+    }
+
+    pub fn rdram_register_select(&self) -> bool {
+        self.mode & (1 << 9) != 0
     }
 
     /// Apply the six paired clear/set commands in `MI_INTR_MASK_REG`.
