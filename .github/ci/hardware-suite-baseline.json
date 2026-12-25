@@ -121,9 +121,6 @@
   "icache: Cache(HitWriteBack)": [
    ""
   ],
-  "Count": [
-   ""
-  ],
   "CACHE icache index invalidate clears valid (TagLo via load tag)": [
    ""
   ],
@@ -149,27 +146,6 @@
    ""
   ],
   "CACHE dcache hit writeback invalidate (0x15)": [
-   ""
-  ],
-  "RE user mode execute from uncached and cached code pages": [
-   ""
-  ],
-  "RE user mode loads: cached/uncached + COP1": [
-   ""
-  ],
-  "RE user mode stores: cached/uncached + COP1": [
-   ""
-  ],
-  "RE user mode LL/LLD/SC/SCD: swap + link (LLAddr ignored)": [
-   ""
-  ],
-  "RE unmapped access keeps raw BadVAddr (no xor tweak)": [
-   ""
-  ],
-  "RE user mode partial loads matrix (all offsets)": [
-   ""
-  ],
-  "RE user mode partial stores matrix (all offsets)": [
    ""
   ],
   "RSP running in parallel to the CPU": [
@@ -638,6 +614,7 @@
   "Unused COP0 Registers (with extra mtc0)",
   "Unused COP0 Registers (with extra unrelated instructions)",
   "Unused COP0 Registers (write/read)",
+  "Count",
   "Compare (signalling)",
   "Compare (past)",
   "CACHE icache store tag then load tag (TagLo)",
@@ -753,8 +730,15 @@
   "Privilege: 32-bit upper address bits and TLB matching",
   "Privilege: 32-bit user fault address fields",
   "Privilege: 64-bit instructions reserved in non-kernel mode",
+  "RE user mode execute from uncached and cached code pages",
+  "RE user mode loads: cached/uncached + COP1",
+  "RE user mode stores: cached/uncached + COP1",
+  "RE user mode LL/LLD/SC/SCD: swap + link (LLAddr ignored)",
   "RE dcache single-pass: fill(RE=1) then writeback(RE=0)",
   "RE icache single-pass: fill(RE=1) then writeback(RE=0)",
+  "RE unmapped access keeps raw BadVAddr (no xor tweak)",
+  "RE user mode partial loads matrix (all offsets)",
+  "RE user mode partial stores matrix (all offsets)",
   "Break",
   "Break (delay slot)",
   "Syscall",
