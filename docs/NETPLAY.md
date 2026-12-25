@@ -482,7 +482,9 @@ cases that used to stop fn64, and writes Context, XContext and EntryHi on an
 address error (#1149). Protocol 12 runs a jump in the delay slot of a jump
 instead of stopping, and raises Coprocessor Unusable for a COP1 branch in the
 interpreter (#1149). Protocol 13 takes JR, JALR and ERET to all 64 bits of an
-address and runs code there (#1149).
+address and runs code there (#1149). Protocol 14 changes what SC and SCD test,
+the FCR0 value, CFC0 and CTC0, the upper half after an LWR, a branch whose slot
+cannot be fetched, the SP DMA registers and the low bits of an SP DMA skip (#1150).
 
 ### Bridge
 
