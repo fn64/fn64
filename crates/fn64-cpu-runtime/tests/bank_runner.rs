@@ -9,8 +9,8 @@ use support::current_dev_interpreter_link_spec;
 use fn64_cpu_runtime::{BankId, BankWordKind};
 use fn64_cpu_runtime_codegen::{
     classify_bank_words, emit_bank_runner, emit_dense_bank_shard_runner_function,
-    emit_sparse_bank_runner, BankBlockInput, BankInput, BankWordCatalog, DenseBankShardInput,
-    DenseEmitError, LinkCallLowering, SparseBankInput,
+    emit_sparse_bank_runner, emit_sparse_bank_runner_function, BankBlockInput, BankInput,
+    BankWordCatalog, DenseBankShardInput, DenseEmitError, LinkCallLowering, SparseBankInput,
 };
 
 const BASE: u32 = 0x8000_1000;
@@ -193,6 +193,7 @@ fn contiguous_and_sparse_runners_stop_after_executable_store() {
                 vram: sparse_base,
                 words: &words,
             }],
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );
@@ -309,6 +310,7 @@ fn sparse_and_dense_runners_execute_a_directly_entered_control_word_in_a_delay_s
                 vram: BASE,
                 words: &words,
             }],
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );
@@ -1386,110 +1388,131 @@ assert_eq!(run.exit, BlockExit::ResolveTransfer {{
     );
 }
 
-#[test]
-fn dense_fetch_identity_ignores_neighbor_data_and_rejects_changed_instruction() {
-    let bank = BankId::new(0xD004);
-    let emitted = emit_dense_bank_shard_runner_function(
+/// `words` at [`BASE`] as `run_dense` and `run_sparse`, both verifying.
+fn emit_verifying_runners(bank: BankId, words: &[u32]) -> String {
+    let end = BASE + 4 * words.len() as u32;
+    let dense = emit_dense_bank_shard_runner_function(
         &DenseBankShardInput {
-            name: "run_dense_exact_fetch",
+            name: "run_dense",
             bank,
             image_vram_start: BASE,
-            image_vram_end: BASE + 4,
+            image_vram_end: end,
             artifact_vram_start: BASE,
-            artifact_vram_end: BASE + 4,
+            artifact_vram_end: end,
             shard_vram_start: BASE,
-            words: &[0x2402_0001],
+            words,
             delay_lookahead: None,
             verify_live_words: true,
         },
         LinkCallLowering::Pinned(&[]),
     )
     .unwrap();
+    let sparse = emit_sparse_bank_runner_function(
+        &SparseBankInput {
+            name: "run_sparse",
+            bank,
+            blocks: &[BankBlockInput { vram: BASE, words }],
+            verify_live_words: true,
+        },
+        LinkCallLowering::Pinned(&[]),
+    );
+    dense + &sparse
+}
+
+#[test]
+fn fetch_identity_ignores_neighbor_data_and_rejects_changed_instruction() {
+    let bank = BankId::new(0xD004);
     compile_and_run(
-        &emitted,
+        // addiu v0,zero,1; addiu v1,zero,1
+        &emit_verifying_runners(bank, &[0x2402_0001, 0x2403_0001]),
         &format!(
             r#"
-let mut storage = vec![0u8; 0x2000];
-let mut mem = Rdram::new(&mut storage);
-mem.store_w(0xffff_ffff_0000_0000 | {:#010x}, 0xdead_beef);
-mem.store_w(0xffff_ffff_0000_0000 | {BASE:#010x}, 0x2402_0001);
-mem.store_w(0xffff_ffff_0000_0000 | {:#010x}, 0xcafe_babe);
-let mut ctx = RecompContext::new();
-let entry = ExecutionKey::new(BankId::new({}), GuestPc::new({BASE:#010x}));
-let run = run_dense_exact_fetch(entry, InstructionBudget::new(2).unwrap(), &mut ctx, &mut mem);
-assert_eq!(run.instructions, 1);
-assert_eq!(ctx.r(2), 1);
+for run_bank in [run_dense, run_sparse] {{
+    let mut storage = vec![0u8; 0x2000];
+    let mut mem = Rdram::new(&mut storage);
+    mem.store_w(0xffff_ffff_0000_0000 | {before:#010x}, 0xdead_beef);
+    mem.store_w(0xffff_ffff_0000_0000 | {BASE:#010x}, 0x2402_0001);
+    mem.store_w(0xffff_ffff_0000_0000 | {second:#010x}, 0x2403_0001);
+    mem.store_w(0xffff_ffff_0000_0000 | {behind:#010x}, 0xcafe_babe);
+    let mut ctx = RecompContext::new();
+    let bank = BankId::new({bank});
+    let entry = ExecutionKey::new(bank, GuestPc::new({BASE:#010x}));
+    let budget = InstructionBudget::new(2).unwrap();
+    let run = run_bank(entry, budget, &mut ctx, &mut mem);
+    assert_eq!((run.instructions, ctx.r(2), ctx.r(3)), (2, 1, 1));
 
-mem.store_w(0xffff_ffff_0000_0000 | {BASE:#010x}, 0x2402_0002);
-let run = run_dense_exact_fetch(entry, InstructionBudget::new(2).unwrap(), &mut ctx, &mut mem);
-assert_eq!(run.instructions, 0);
-match run.exit {{
-    BlockExit::ImageChanged {{ at, miss }} => {{
-        assert_eq!(at, entry);
-        assert_eq!(miss.va_start, GuestPc::new({BASE:#010x}));
-        assert_eq!(miss.byte_len, 4);
+    // The entry word, then one that the turn reaches.
+    for (retired, changed) in [(0, {BASE:#010x}), (1, {second:#010x})] {{
+        let mut ctx = RecompContext::new();
+        let at = 0xffff_ffff_0000_0000 | changed;
+        let old = mem.load_w(at) as u32;
+        mem.store_w(at, old + 1);
+        let run = run_bank(entry, budget, &mut ctx, &mut mem);
+        mem.store_w(at, old);
+        assert_eq!((run.instructions, ctx.r(2), ctx.r(3)), (retired, u64::from(retired), 0));
+        match run.exit {{
+            BlockExit::ImageChanged {{ at, miss }} => {{
+                assert_eq!(at, ExecutionKey::new(bank, GuestPc::new(changed as u32)));
+                assert_eq!(miss.va_start, at.pc);
+                assert_eq!(miss.byte_len, 4);
+            }}
+            other => panic!("changed instruction did not fail closed: {{other:?}}"),
+        }}
     }}
-    other => panic!("changed instruction did not fail closed: {{other:?}}"),
 }}
 "#,
-            BASE - 4,
-            BASE + 4,
-            bank.get(),
+            before = BASE - 4,
+            second = BASE + 4,
+            behind = BASE + 8,
+            bank = bank.get(),
         ),
     );
 }
 
 #[test]
-fn dense_branch_likely_verifies_delay_only_when_taken() {
+fn a_changed_slot_is_refused_before_its_branch_unless_it_is_annulled() {
     let bank = BankId::new(0xD005);
-    let emitted = emit_dense_bank_shard_runner_function(
-        &DenseBankShardInput {
-            name: "run_dense_likely_fetch",
-            bank,
-            image_vram_start: BASE,
-            image_vram_end: BASE + 12,
-            artifact_vram_start: BASE,
-            artifact_vram_end: BASE + 12,
-            shard_vram_start: BASE,
-            // beql zero,v0,+1; addiu a0,zero,7; nop
-            words: &[0x5002_0001, 0x2404_0007, 0],
-            delay_lookahead: None,
-            verify_live_words: true,
-        },
-        LinkCallLowering::Pinned(&[]),
-    )
-    .unwrap();
     compile_and_run(
-        &emitted,
+        &emit_verifying_runners(
+            bank,
+            &[
+                0x5002_0001, // beql zero,v0,+1
+                0x2404_0007, // addiu a0,zero,7
+                0x0411_0001, // bal +1
+                0x2404_0007, // addiu a0,zero,7
+                0,
+            ],
+        ),
         &format!(
             r#"
-let mut storage = vec![0u8; 0x2000];
-let mut mem = Rdram::new(&mut storage);
-mem.store_w(0xffff_ffff_0000_0000 | {BASE:#010x}, 0x5002_0001);
-mem.store_w(0xffff_ffff_0000_0000 | {:#010x}, 0x2404_0008);
-mem.store_w(0xffff_ffff_0000_0000 | {:#010x}, 0);
-let entry = ExecutionKey::new(BankId::new({}), GuestPc::new({BASE:#010x}));
-let mut ctx = RecompContext::new();
-ctx.set_r32(2, 1);
-let run = run_dense_likely_fetch(entry, InstructionBudget::new(2).unwrap(), &mut ctx, &mut mem);
-assert_eq!(run.instructions, 2);
-assert_eq!(ctx.r(4), 0);
-assert_eq!(run.exit, BlockExit::Transfer(ExecutionKey::new(
-    BankId::new({}), GuestPc::new({:#010x}),
-)));
-
-ctx.set_r32(2, 0);
-let run = run_dense_likely_fetch(entry, InstructionBudget::new(2).unwrap(), &mut ctx, &mut mem);
-assert_eq!(run.instructions, 0);
-assert!(matches!(run.exit, BlockExit::ImageChanged {{ at, miss }}
-    if at == entry && miss.va_start == GuestPc::new({:#010x})));
+for run_bank in [run_dense, run_sparse] {{
+    let mut storage = vec![0u8; 0x2000];
+    let mut mem = Rdram::new(&mut storage);
+    let live = [0x5002_0001, 0x2404_0008, 0x0411_0001, 0x2404_0008, 0u32];
+    for (index, word) in live.into_iter().enumerate() {{
+        mem.store_w(0xffff_ffff_0000_0000 | {BASE:#010x} + 4 * index as u64, word);
+    }}
+    let bank = BankId::new({bank});
+    let budget = InstructionBudget::new(2).unwrap();
+    for (branch, v0, refused) in [({BASE:#010x}, 1, false), ({BASE:#010x}, 0, true), ({bal:#010x}, 1, true)] {{
+        let entry = ExecutionKey::new(bank, GuestPc::new(branch));
+        let mut ctx = RecompContext::new();
+        ctx.set_r32(2, v0);
+        let run = run_bank(entry, budget, &mut ctx, &mut mem);
+        assert_eq!((ctx.r(4), ctx.r(31)), (0, 0), "{{entry}}");
+        if refused {{
+            assert_eq!(run.instructions, 0, "{{entry}}");
+            assert!(matches!(run.exit, BlockExit::ImageChanged {{ at, miss }}
+                if at == entry && miss.va_start == GuestPc::new(branch + 4)), "{{run:?}}");
+        }} else {{
+            assert_eq!(run.instructions, 2);
+            assert_eq!(run.exit, BlockExit::Transfer(ExecutionKey::new(bank, GuestPc::new({bal:#010x}))));
+        }}
+    }}
+}}
 "#,
-            BASE + 4,
-            BASE + 8,
-            bank.get(),
-            bank.get(),
-            BASE + 8,
-            BASE + 4,
+            bank = bank.get(),
+            bal = BASE + 8,
         ),
     );
 }
@@ -1538,6 +1561,7 @@ fn branch_into_delay_slot_keeps_control_and_delay_as_one_unit() {
             name: "run_hazard_bank",
             bank: BankId::new(0xB1),
             blocks: &blocks,
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );
@@ -1580,6 +1604,7 @@ fn control_shaped_delay_slot_emits_a_trap_and_compiles() {
             name: "run_trap_bank",
             bank: BankId::new(0xB2),
             blocks: &blocks,
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );

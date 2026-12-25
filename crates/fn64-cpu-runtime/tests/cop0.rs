@@ -331,6 +331,7 @@ fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
                     vram: 0x8000_0000,
                     words: &words,
                 }],
+                verify_live_words: false,
             },
             LinkCallLowering::Pinned(&[]),
         );
@@ -392,6 +393,7 @@ fn cop0_branch_authority_follows_indivisible_pair_budget_admission() {
                 vram: 0x8000_1000,
                 words: &words,
             }],
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );

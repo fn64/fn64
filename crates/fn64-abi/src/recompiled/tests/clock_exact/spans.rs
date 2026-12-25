@@ -201,7 +201,7 @@ fn explain(stepped: &BTreeMap<u64, State>, from: (u64, Option<u32>), at: u64, st
 }
 
 fn random_run(seed: u64) -> Run {
-    let random = code::random::random(seed, true);
+    let random = code::random::random(seed);
     Run::of(
         random.at,
         stepped_words(&random.words),
@@ -243,7 +243,7 @@ fn s7_a_span_in_native_code_ends_anywhere_and_changes_nothing() {
             let mut native = [None; 3];
             native[shape] = Some(banks[shape]);
             for variant in 0..VARIANTS {
-                let random = code::random::random(seed, lane != Lane::Sparse);
+                let random = code::random::random(seed);
                 let program = Program {
                     native,
                     ..stepped_words(&random.words)
@@ -762,28 +762,45 @@ fn s6_a_withheld_entry_gets_one_dynamic_turn() {
 }
 
 /// Dynamic code stores into a native bank and then enters it. The bank must not
-/// run the word it was compiled from.
-/// A sparse bank checks only the word it is entered at, on either clock.
+/// run the word it was compiled from, straight or in a slot.
 fn a_store_into_a_native_bank(clock: TimingRevision, lanes: &[Lane]) {
     const AWAY: u32 = 0x400;
     const NEW: u32 = 0x2509_0040; // addiu t1,t0,0x40
     const SW: u32 = 0xad6c_0000; // sw t4,0(t3)
-    let program = program!(XLOAD, xload, xload_sparse, xload_fixed);
+
+    // The fifth word of each is `addu t1,t0,t0` or, in a slot, `addiu t1,t1,1`.
+    let programs = [
+        (
+            "xload",
+            program!(XLOAD, xload, xload_sparse, xload_fixed),
+            0x45,
+            10,
+        ),
+        (
+            "xbranch",
+            program!(XBRANCH, xbranch, xbranch_sparse, xbranch_fixed),
+            0x40,
+            1,
+        ),
+    ];
     let changed = PC + 4 * 4;
     let head = [load(11, changed), load(12, NEW), load(13, PC)].concat();
     let [j, jal] = [2, 3].map(|op| op << 26 | PC >> 2 & 0x03ff_ffff);
     let (jr, jalr) = (13 << 21 | 8, 13 << 21 | 31 << 11 | 9); // through t5
-    let cases: [(&str, &[u32], u64); 7] = [
-        ("straight", &[SW, j, 0], 0x45),
-        ("then plain words", &[SW, ADDIU_T1, ADDIU_T1, j, 0], 0x45),
-        ("in the slot of J", &[j, SW], 0x45),
-        ("in the slot of JAL", &[jal, SW], 0x45),
-        ("in the slot of JR", &[jr, SW], 0x45),
-        ("in the slot of JALR", &[jalr, SW], 0x45),
-        ("no store", &[0, j, 0], 10),
+    let cases: [(&str, &[u32]); 7] = [
+        ("straight", &[SW, j, 0]),
+        ("then plain words", &[SW, ADDIU_T1, ADDIU_T1, j, 0]),
+        ("in the slot of J", &[j, SW]),
+        ("in the slot of JAL", &[jal, SW]),
+        ("in the slot of JR", &[jr, SW]),
+        ("in the slot of JALR", &[jalr, SW]),
+        ("no store", &[0, j, 0]),
     ];
     let mut report = Report::default();
-    for (name, tail, want) in cases {
+    for ((name, tail), (into, program, new, old)) in
+        (cases.iter()).flat_map(|case| programs.iter().map(move |program| (case, program)))
+    {
+        let want = if *name == "no store" { *old } else { *new };
         for &lane in lanes {
             for budget in [2, 3, 5, 9, 4096] {
                 let setup = Setup {
@@ -792,8 +809,8 @@ fn a_store_into_a_native_bank(clock: TimingRevision, lanes: &[Lane]) {
                     clock,
                     ..Setup::default()
                 };
-                let guest = Guest::boot(lane, &program, &setup).unwrap();
-                for (i, &word) in head.iter().chain(tail).enumerate() {
+                let guest = Guest::boot(lane, program, &setup).unwrap();
+                for (i, &word) in head.iter().chain(*tail).enumerate() {
                     guest.put(PC + 4 * (AWAY + i as u32), word);
                 }
                 let t1 = loop {
@@ -805,7 +822,11 @@ fn a_store_into_a_native_bank(clock: TimingRevision, lanes: &[Lane]) {
                         break cpu.gprs[T1];
                     }
                 };
-                report.check(format_args!("{name}, {lane:?}, budget {budget}"), t1, want);
+                report.check(
+                    format_args!("{name}, {into}, {lane:?}, budget {budget}"),
+                    t1,
+                    want,
+                );
             }
         }
     }
@@ -816,11 +837,20 @@ fn a_store_into_a_native_bank(clock: TimingRevision, lanes: &[Lane]) {
 fn s7_a_store_into_a_native_bank_retires_it() {
     a_store_into_a_native_bank(
         TimingRevision::Issue,
-        &[Lane::SteppedDense, Lane::Dense, Lane::Fixed],
+        &[
+            Lane::Dynamic,
+            Lane::SteppedDense,
+            Lane::Dense,
+            Lane::Sparse,
+            Lane::Fixed,
+        ],
     );
 }
 
 #[test]
 fn control_a_store_into_a_native_bank_retires_it_on_the_block_clock() {
-    a_store_into_a_native_bank(TimingRevision::Block, &[Lane::Dense, Lane::Fixed]);
+    a_store_into_a_native_bank(
+        TimingRevision::Block,
+        &[Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed],
+    );
 }

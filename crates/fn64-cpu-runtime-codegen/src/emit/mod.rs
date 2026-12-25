@@ -243,6 +243,9 @@ pub struct SparseBankInput<'a> {
     pub name: &'a str,
     pub bank: BankId,
     pub blocks: &'a [BankBlockInput<'a>],
+    /// As [`DenseBankShardInput::verify_live_words`]. A bank that a host runs
+    /// sets it, a probe may leave its code out of guest memory.
+    pub verify_live_words: bool,
 }
 
 /// How an inter-function control transfer (a `JAL`/`J` whose target lands
@@ -648,6 +651,23 @@ const VERIFY_LIVE_WORD: &str = r#"    macro_rules! verify_live_word {
     }
 "#;
 
+/// Verify the slot of the branch at `vram` before the branch does anything. A
+/// likely branch that is not taken never runs it.
+fn emit_slot_word_check(out: &mut String, branch: Instruction, vram: u32, slot_word: u32) {
+    let check = format!(
+        "verify_live_word!(expected_bank, mem, {:#010X}, {slot_word:#010X}, {vram:#010X});",
+        vram + 4
+    );
+    if branch.is_branch_likely() {
+        let condition = branch_condition(&branch).expect("likely branch has condition");
+        let _ = writeln!(out, "            if {condition} {{");
+        let _ = writeln!(out, "                {check}");
+        let _ = writeln!(out, "            }}");
+    } else {
+        let _ = writeln!(out, "            {check}");
+    }
+}
+
 /// How the arm of one straight instruction can go on in a fixed-turn runner.
 #[derive(Clone, Copy, Default)]
 struct TurnArm {
@@ -934,21 +954,8 @@ fn emit_dense_bank_runner_inner(
                 return Err(DenseEmitError::MissingArchitecturalDelayWord { pc: vram });
             };
             let delay = decode(delay_word);
-            if verify_each_word && instr.is_branch_likely() {
-                let condition = branch_condition(&instr).expect("likely branch has condition");
-                let _ = writeln!(out, "            if {condition} {{");
-                let _ = writeln!(
-                    out,
-                    "                verify_live_word!(expected_bank, mem, {:#010X}, {delay_word:#010X}, {vram:#010X});",
-                    vram + 4,
-                );
-                let _ = writeln!(out, "            }}");
-            } else if verify_each_word {
-                let _ = writeln!(
-                    out,
-                    "            verify_live_word!(expected_bank, mem, {:#010X}, {delay_word:#010X}, {vram:#010X});",
-                    vram + 4,
-                );
+            if verify_each_word {
+                emit_slot_word_check(&mut out, instr, vram, delay_word);
             }
             let _ = writeln!(
                 out,
@@ -1182,6 +1189,9 @@ fn emit_sparse_bank_runner_inner(
     clock.emit(&mut out);
     clock.emit_imports(&mut out);
     clock.emit_first_finish(&mut out, bank.bank);
+    if bank.verify_live_words && !domain.issue_clock {
+        out.push_str(VERIFY_LIVE_WORD);
+    }
     let _ = writeln!(
         out,
         "    let expected_bank = BankId::new({:#018X});",
@@ -1229,6 +1239,10 @@ fn emit_sparse_bank_runner_inner(
         let _ = writeln!(out, "        _ => (&[], &[]),");
         let _ = writeln!(out, "    }};");
         emit_turn_start(&mut out, policy);
+        if bank.verify_live_words {
+            // As in a dense runner, its `finish!` has to be the turn's.
+            out.push_str(VERIFY_LIVE_WORD);
+        }
     }
     let _ = writeln!(out, "    'run: loop {{ match pc {{");
 
@@ -1236,6 +1250,13 @@ fn emit_sparse_bank_runner_inner(
         let sparse_prev = vram.checked_sub(4).and_then(|previous| raw.get(&previous).copied());
         let _ = writeln!(out, "        {vram:#010X} => {{");
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
+        if bank.verify_live_words {
+            let _ = writeln!(
+                out,
+                "            verify_live_word!(expected_bank, mem, {vram:#010X}, {:#010X}, {vram:#010X});",
+                raw[&vram]
+            );
+        }
         let slot = vram.checked_add(4).and_then(|slot| raw.get(&slot).copied());
         if domain.issue_clock && emit_span_checks(&mut out, raw[&vram], slot) == SpanWord::Refused {
             let _ = writeln!(out, "        }}");
@@ -1252,6 +1273,9 @@ fn emit_sparse_bank_runner_inner(
             emit_data_control_word(&mut out, vram);
         } else if instr.has_delay_slot() {
             let delay_vram = delay_vram.expect("sparse bank delay-slot address exceeds u32");
+            if bank.verify_live_words {
+                emit_slot_word_check(&mut out, instr, vram, raw[&delay_vram]);
+            }
             let _ = writeln!(
                 out,
                 "            if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{"
@@ -2484,6 +2508,7 @@ mod clock_tests {
                 vram,
                 words: &words,
             }],
+            verify_live_words: true,
         };
         let fixed = crate::TurnBlock {
             start_va: vram,
@@ -2926,6 +2951,7 @@ mod link_call_lowering_tests {
                     vram: BASE,
                     words: &WORDS,
                 }],
+                verify_live_words: false,
             },
             calls,
         );

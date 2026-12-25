@@ -874,6 +874,7 @@ pub fn emit_block_program_source_with_facts(
                 name: &name,
                 bank: fn64_cpu_runtime::BankId::new(bank.bank_id),
                 blocks: &blocks,
+                verify_live_words: true,
             },
             config.link_calls,
         ));
@@ -894,6 +895,10 @@ pub fn emit_block_program_source_with_facts(
 /// The caller owns semantic proof for every pinned host destination in
 /// `calls`; this adapter only preserves that typed boundary in generated
 /// control flow.
+///
+/// The runner is a compile-and-run probe, whose guest memory need not hold the
+/// code. A host that runs a pack against live memory takes
+/// [`emit_block_program_source`], whose runners verify each word they run.
 pub fn emit_materialized_bank_runner(
     bank: &MaterializedPackedBank,
     name: &str,
@@ -912,6 +917,7 @@ pub fn emit_materialized_bank_runner(
             name,
             bank: fn64_cpu_runtime::BankId::new(bank.bank_id),
             blocks: &blocks,
+            verify_live_words: false,
         },
         calls,
     )

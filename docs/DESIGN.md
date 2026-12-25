@@ -1989,8 +1989,9 @@ suffix beginning at `0x800e1b90` is byte-identical to resident ROM
 `0xe2790..0xe3000`. Its `first_executed_pc` was caller-supplied, not observed.
 The trace-derived page generation has been removed, and ordinary build
 coverage now comes only from the complete resident image plus four
-mechanically recovered overlay recipes. Dense generated runners verify the
-exact instruction word immediately before execution. A non-likely control
+mechanically recovered overlay recipes. Dense generated runners, and the sparse
+ones of a generated block program (#1148), verify the exact instruction word
+immediately before execution. A non-likely control
 transfer also verifies its delay word before any branch effect; a likely
 branch verifies that word only on the taken path. Thus a neighboring data
 write cannot retire valid code, while a changed fetched instruction returns

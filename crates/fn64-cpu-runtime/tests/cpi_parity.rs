@@ -59,6 +59,7 @@ fn one_block_books_the_same_guest_time_in_every_cpu_lane() {
                     vram: base | OFFSET,
                     words: &WORDS,
                 }],
+                verify_live_words: false,
             },
             LinkCallLowering::RuntimeResolved,
         ));
@@ -226,6 +227,7 @@ fn early_exits_book_the_same_guest_time_in_every_cpu_lane() {
                     vram: 0x8000_0000 | offset,
                     words,
                 }],
+                verify_live_words: false,
             },
             LinkCallLowering::RuntimeResolved,
         ));

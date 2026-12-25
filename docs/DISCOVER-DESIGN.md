@@ -595,6 +595,13 @@ artifact. `FN64_BLOCK_PROGRAM_CLOCK` names the guest clock the runners were
 emitted for, and a compile-time assertion refuses an engine whose play clock
 is another one. A file from before the stamp has no such check.
 
+Its runners verify each word against live RDRAM before running it, and a
+branch's slot before the branch, as the dense shards of an AOT build do. Code
+written over after the pack was made leaves with `ImageChanged` instead of
+running the old word, on either clock (#1148). `emit_materialized_bank_runner`
+does not verify: gate B2 and the snapshot tests probe its output, and B2 runs
+it in a guest memory without the code.
+
 Virtual addresses remain bank-qualified. `transfer_lookup` first keeps an
 admitted target in its source bank; otherwise it accepts exactly one admitted
 bank. `entry_lookup`, which has no source-bank context, also requires exactly

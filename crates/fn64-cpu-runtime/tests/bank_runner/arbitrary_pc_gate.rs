@@ -74,6 +74,7 @@ fn emitted_bank_runner_compiles_and_executes_from_arbitrary_pcs() {
             name: "run_sparse_bank",
             bank: BankId::new(0xC7),
             blocks: &sparse_blocks,
+            verify_live_words: false,
         },
         LinkCallLowering::Pinned(&[]),
     );

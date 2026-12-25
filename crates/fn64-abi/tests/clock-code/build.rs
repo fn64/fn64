@@ -160,13 +160,13 @@ fn sparse_source(clock: TurnClock, name: &str, blocks: &[BankBlockInput]) -> Str
         name,
         bank: BANK,
         blocks,
+        verify_live_words: true,
     };
     clock.sparse(&bank, LinkCallLowering::RuntimeResolved)
 }
 
 /// Random programs, in the three shapes of a native bank and only on the issue
-/// clock. The sparse one has a gap and no program that writes over itself, which
-/// it could not notice.
+/// clock. The sparse one has a gap.
 fn random_banks(out: &mut String) {
     let clock = TurnClock::fixture(Some(TransferPolicy::Carry));
     let mut table = String::new();
@@ -174,11 +174,10 @@ fn random_banks(out: &mut String) {
     out.push_str("#[allow(unreachable_code)]\nmod random_banks { use super::*;\n");
     for seed in 0..random::BANKS {
         let name = |shape: &str| format!("random_{seed}_{shape}");
-        let program = random::random(seed, true);
+        let program = random::random(seed);
         let words = &program.words[..random::NATIVE_WORDS];
         out.push_str(&dense_source(clock, &name("dense"), words, program.at));
         out.push_str(&fixed_source(clock, &name("fixed"), words, program.at));
-        let program = random::random(seed, false);
         let blocks = [0..30, 34..random::NATIVE_WORDS].map(|part| BankBlockInput {
             vram: program.at + 4 * part.start as u32,
             words: &program.words[part],

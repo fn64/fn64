@@ -58,7 +58,7 @@ const STATUS_PART: u32 = 24;
 const FCSR_TRAPS: u32 = 30;
 
 /// Any word but a control transfer.
-fn word(rng: &mut Rng, len: u32, rewrites: bool) -> u32 {
+fn word(rng: &mut Rng, len: u32) -> u32 {
     let (a, b, c) = (rng.t(), rng.t(), rng.t());
     let f = |rng: &mut Rng| 2 * rng.below(5);
     let (fa, fb, fc) = (f(rng), f(rng), f(rng));
@@ -125,7 +125,7 @@ fn word(rng: &mut Rng, len: u32, rewrites: bool) -> u32 {
             rng.pick(&[0x00, 0x10, 0x01, 0x15]),
             4 * rng.below(len),
         ),
-        77 if rewrites => i_type(0x2b, CODE, CODE_WORD, 4 * (18 + rng.below(len - 18))), // over itself
+        77 => i_type(0x2b, CODE, CODE_WORD, 4 * (18 + rng.below(len - 18))), // over itself
         78 => a << 21 | b << 16 | rng.pick(&[0x34, 0x36, 0x32]), // teq, tne, tlt
         79 => rng.pick(&[SYSCALL, 0x0000_000d, 0x0000_000f]),    // syscall, break, sync
         80..=83 => 0x4480_0000 | a << 16 | fa << 11,             // mtc1
@@ -188,8 +188,8 @@ pub const BANKS: u64 = 24;
 /// the jumps that close the program.
 pub const NATIVE_WORDS: usize = 96;
 
-/// `rewrites` allows stores over the program itself.
-pub fn random(seed: u64, rewrites: bool) -> Random {
+/// A program that also stores over itself.
+pub fn random(seed: u64) -> Random {
     const LEN: u32 = 80;
     let mut rng = Rng(seed);
     let at = if rng.below(4) == 0 { UNCACHED } else { PC };
@@ -228,7 +228,7 @@ pub fn random(seed: u64, rewrites: bool) -> Random {
                 continue;
             }
         }
-        words.push(word(&mut rng, LEN, rewrites));
+        words.push(word(&mut rng, LEN));
     }
     // An interrupt on one of these jumps returns behind it.
     let again = 0x0800_0000 | (PC >> 2 & 0x03ff_ffff) + 16;

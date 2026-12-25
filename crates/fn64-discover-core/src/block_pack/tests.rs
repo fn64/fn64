@@ -603,6 +603,13 @@ fn main() {{
     let mut backing = vec![0u8; fn64_cpu_runtime::RDRAM_LEN];
     let mut mem = Rdram::new(&mut backing);
     let mut ctx = RecompContext::default();
+
+    // Memory holds something else than the bank was generated from.
+    let run = program.run(entry(), instruction_budget(), &mut ctx, &mut mem);
+    assert_eq!((run.instructions, ctx.r_u32(2)), (0, 0));
+    assert!(matches!(run.exit, BlockExit::ImageChanged {{ at, .. }} if at == entry()));
+
+    mem.store_w(0xffff_ffff_0000_0000 | u64::from({ENTRY_PC}u32), 0x2402_0007);
     let run = program.run(entry(), instruction_budget(), &mut ctx, &mut mem);
     assert_eq!(ctx.r_u32(2), 7);
     assert_eq!(run.instructions, 1);
