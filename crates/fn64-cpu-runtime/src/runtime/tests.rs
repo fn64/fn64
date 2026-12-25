@@ -99,9 +99,10 @@ fn context_from_evidence_for_test(
         cop0_count_phase: 0,
         cop0_compare: snapshot.cop0_compare,
         cop0_count_write: snapshot.cop0_count_write,
+        cop0_count_write_anchor: None,
         cop0_compare_write: snapshot
             .cop0_compare_write
-            .map(|value| super::CompareWrite { value, cycles: 0 }),
+            .map(super::PendingCompareWrite::at_boundary),
         cop0_cond: snapshot.cop0_cond,
         cop0_status: snapshot.cop0_status,
         cop0_cause: snapshot.cop0_cause,
@@ -149,10 +150,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_count = 0x1111_1111;
     context.cop0_compare = 0x2222_2222;
     context.cop0_count_write = Some(0x3333_3333);
-    context.cop0_compare_write = Some(super::CompareWrite {
-        value: 0x4444_4444,
-        cycles: 0,
-    });
+    context.cop0_compare_write = Some(super::PendingCompareWrite::at_boundary(0x4444_4444));
     context.cop0_cond = true;
     context.cop0_status = 0x5555_5555;
     context.cop0_cause = 0x6666_6666;
@@ -443,6 +441,55 @@ fn cop0_timing_writes_retain_same_value_compare_acknowledgements() {
     assert_eq!(
         ctx.take_cop0_timing_writes(),
         (Some(7), compare(0x8000_0009, 26))
+    );
+    crate::take_mmio_stall_cycles();
+
+    // Behind earlier turns, Compare alone omits turn_base (matching interior
+    // Count reads without a Count write); when the same slice also writes Count
+    // (in either order), Compare adds turn_base so both share one timeline.
+    super::with_mmio_turn(40, || {
+        ctx.write_cop0_64_interior(11, 105, 20);
+    });
+    assert_eq!(
+        ctx.take_cop0_timing_writes_with_cycles(),
+        (None, compare(105, 20))
+    );
+
+    super::with_mmio_turn(40, || {
+        ctx.write_cop0_64_interior(9, 100, 1);
+    });
+    super::with_mmio_turn(42, || {
+        ctx.write_cop0_64_interior(11, 105, 20);
+    });
+    assert_eq!(
+        ctx.take_cop0_timing_writes_with_cycles(),
+        (compare(100, 42), compare(105, 62))
+    );
+
+    super::with_mmio_turn(1000, || {
+        ctx.write_cop0_64_interior(11, 300, 1);
+    });
+    super::with_mmio_turn(1002, || {
+        ctx.write_cop0_64_interior(9, 9000, 0);
+    });
+    assert_eq!(
+        ctx.take_cop0_timing_writes_with_cycles(),
+        (compare(9000, 1003), compare(300, 1001))
+    );
+
+    // Native block-clock Count write followed by a post-write interlock/cold
+    // line and a Compare write in the same turn: settle applies only pre-write
+    // CPU stalls to Count (and keeps same-turn post-Count Compare aligned).
+    crate::take_mmio_stall_cycles();
+    super::with_mmio_turn(200, || {
+        ctx.write_cop0_count_native(100, 1, 49);
+        ctx.write_cop0_64_interior(11, 105, 22);
+        crate::charge_cpu_stall_cycles(151);
+    });
+    ctx.settle_count_write_turn();
+    assert_eq!(
+        ctx.take_cop0_timing_writes_with_cycles(),
+        (compare(100, 251), compare(105, 271))
     );
     crate::take_mmio_stall_cycles();
 }

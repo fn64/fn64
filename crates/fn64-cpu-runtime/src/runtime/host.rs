@@ -491,6 +491,7 @@ pub(crate) struct ExecutionState {
     retired_before_turn: std::cell::Cell<u32>,
     retired_in_turn: std::cell::Cell<u32>,
     stall_cycles: std::cell::Cell<u32>,
+    cpu_stall_cycles: std::cell::Cell<u32>,
     /// Pending [`PostInstructionBoundaries`] bits.
     boundaries: std::cell::Cell<u8>,
     native_image_written: std::cell::Cell<bool>,
@@ -636,6 +637,7 @@ thread_local! {
             retired_before_turn: std::cell::Cell::new(0),
             retired_in_turn: std::cell::Cell::new(0),
             stall_cycles: std::cell::Cell::new(0),
+            cpu_stall_cycles: std::cell::Cell::new(0),
             boundaries: std::cell::Cell::new(0),
             native_image_written: std::cell::Cell::new(false),
             clock: crate::cpi::ClockState::new(),
@@ -754,6 +756,7 @@ pub fn set_mmio_hooks(
     EXECUTION.with(|execution| {
         execution.set_retired((0, 0));
         execution.stall_cycles.set(0);
+        execution.cpu_stall_cycles.set(0);
     });
     crate::cpi::reset_icache();
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
@@ -778,6 +781,12 @@ pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
         Restore(prior)
     });
     run()
+}
+
+/// Retired instructions accumulated by enclosing turns of the current slice.
+#[inline]
+pub(crate) fn mmio_turn_base() -> u32 {
+    EXECUTION.with(|execution| execution.retired().0)
 }
 
 /// Publish the turn-local offset before the next access. The block clock
@@ -829,7 +838,18 @@ pub fn charge_mmio_stall_cycles(cycles: u32) {
 /// Record CPU pipeline and instruction-fetch stalls ([`crate::cpi`]) in the
 /// same account as device-access stalls.
 pub fn charge_cpu_stall_cycles(cycles: u32) {
-    charge_mmio_stall_cycles(cycles);
+    EXECUTION.with(|execution| {
+        execution.charge_stall_cycles(cycles);
+        execution
+            .cpu_stall_cycles
+            .set(execution.cpu_stall_cycles.get().wrapping_add(cycles));
+    });
+}
+
+/// CPU pipeline and instruction-fetch stall cycles booked in the open slice.
+#[inline]
+pub(crate) fn cpu_stall_cycles() -> u32 {
+    EXECUTION.with(|execution| execution.cpu_stall_cycles.get())
 }
 
 /// Device-access stall cycles not yet charged to the executor.
@@ -841,6 +861,7 @@ pub fn mmio_stall_cycles() -> u32 {
 pub fn take_mmio_stall_cycles() -> u32 {
     EXECUTION.with(|execution| {
         execution.set_retired((0, 0));
+        execution.cpu_stall_cycles.set(0);
         execution.stall_cycles.replace(0)
     })
 }
@@ -849,8 +870,12 @@ pub fn take_mmio_stall_cycles() -> u32 {
 /// image hash, say) without charging its device accesses to the guest.
 pub fn without_mmio_stall_charges<R>(host_work: impl FnOnce() -> R) -> R {
     let owed = mmio_stall_cycles();
+    let cpu_owed = cpu_stall_cycles();
     let result = host_work();
-    EXECUTION.with(|execution| execution.stall_cycles.set(owed));
+    EXECUTION.with(|execution| {
+        execution.stall_cycles.set(owed);
+        execution.cpu_stall_cycles.set(cpu_owed);
+    });
     result
 }
 

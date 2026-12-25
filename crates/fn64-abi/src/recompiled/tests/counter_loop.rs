@@ -1006,7 +1006,7 @@ fn clock_oracle_count_write_resets_phase_only_at_completion() {
             let end = guest.step_to(3);
             let phase = with_executor(|e| e.cp0_count_phase());
             if revision == Block {
-                assert_eq!((end.at, end.count, phase), (3, 42, 1));
+                assert_eq!((end.at, end.count, phase), (3, 41, 0));
                 continue;
             }
             assert_eq!((end.at, end.count, phase), (3, 41, 0));
@@ -1094,7 +1094,7 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                 if revision == Block {
                     assert_eq!(end.at, 7);
                     let expected = match write {
-                        Count(_) => ((44, 1, 77, false), 41),
+                        Count(_) => ((43, 1, 77, false), 41),
                         Compare(_) => ((3, 1, 3, true), 0),
                     };
                     assert_eq!((clock, end.cpu.gprs[9]), expected);
@@ -1313,6 +1313,303 @@ fn compare_matches_only_behind_the_instruction_that_writes_it() {
             }
         }
         assert!((-2..=2).all(|ahead| near.contains(&ahead)), "{near:?}");
+    }
+}
+
+/// B1: an inert idle batch in the same slice as an MTC0 Count must stop at the
+/// Compare match implied by the newly written Count, not the stale old Count.
+#[test]
+fn an_inert_idle_batch_ends_at_the_compare_after_its_own_slice_writes_count() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    const PC: u32 = 0x8000_2000;
+    const MTC0_T0_COUNT: u32 = 0x4088_4800;
+    let mut words = vec![0u32; 40];
+    words.push(MTC0_T0_COUNT);
+    words.extend([0, B_SELF, 0]);
+    let code: Vec<_> = (PC..).step_by(4).zip(words.iter().copied()).collect();
+    for revision in [Block, Issue] {
+        let guest = Guest::boot(&code, PC, 10_000 - 100, 4096);
+        super::super::execution::select_clock(revision);
+        let lines: Vec<_> = (PC..PC + 4 * words.len() as u32)
+            .step_by(32)
+            .map(GuestPc::new)
+            .collect();
+        warm_icache(&lines);
+        with_executor(|e| e.restore_cp0_clock(0, 10_000, false));
+        let mut now = guest.step();
+        while !with_executor(|e| e.cp0_timer_pending()) {
+            now = guest.step();
+        }
+        assert_eq!(
+            now.count.wrapping_sub(10_000),
+            0,
+            "{revision:?}: IP7 fired late at={} count={}",
+            now.at,
+            now.count
+        );
+    }
+}
+
+/// B2: interior Count reads across later blocks of the slice that wrote Count
+/// must retain device stalls since the write and never run backwards.
+#[test]
+fn count_reads_stay_monotonic_after_stalls_across_blocks_of_the_writing_slice() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    const PC: u32 = 0x8000_2000;
+    const MTC0_T0_COUNT: u32 = 0x4088_4800;
+    const fn mfc0_count(rt: u32) -> u32 {
+        0x4000_4800 | rt << 16
+    }
+    let mut words = vec![0x3C0D_A404u32, MTC0_T0_COUNT]; // lui t5, 0xa404
+    words.extend([0x8DAE_0010; 20]); // 20 device loads
+    words.extend([mfc0_count(9), 0x1000_0001, 0]); // b next
+    words.extend([mfc0_count(10), 0x1000_0001, 0]);
+    words.extend([B_SELF, 0]);
+    let code: Vec<_> = (PC..).step_by(4).zip(words.iter().copied()).collect();
+    for revision in [Block, Issue] {
+        let guest = Guest::boot(&code, PC, 0x1000, 4096);
+        super::super::execution::select_clock(revision);
+        let lines: Vec<_> = (PC..PC + 4 * words.len() as u32)
+            .step_by(32)
+            .map(GuestPc::new)
+            .collect();
+        warm_icache(&lines);
+        let mut now = guest.step();
+        while now.cpu.gprs[10] == 0 {
+            now = guest.step();
+        }
+        let first = now.cpu.gprs[9] as i64 - 0x1000;
+        let second = now.cpu.gprs[10] as i64 - 0x1000;
+        assert!(
+            first >= 60 && second >= first,
+            "{revision:?}: Count regressed across blocks: first=+{first}, second=+{second}"
+        );
+    }
+}
+
+/// B3: native (dense, fixed-turn, sparse) and dynamic lanes must commit the
+/// exact same Count and interior samples behind dynamic turns, even when
+/// post-write interlocks and cold I-cache lines follow the MTC0 Count.
+#[test]
+fn native_and_dynamic_commit_the_same_count_behind_dynamic_turns() {
+    use fn64_clock_fixtures as code;
+    use fn64_cpu_runtime::GeneratedBankFn;
+    use fn64_runtime::TimingRevision::Block;
+    const BANK_PC: u32 = 0x8000_2000;
+    const ENTRY: u32 = 0x8000_3000;
+    let fixtures: [(&str, &[u32], [GeneratedBankFn; 3]); 2] = [
+        (
+            "set_count",
+            code::SET_COUNT,
+            [
+                code::set_count as GeneratedBankFn,
+                code::set_count_fixed,
+                code::set_count_sparse,
+            ],
+        ),
+        (
+            "set_count_post_stalls",
+            code::SET_COUNT_POST_STALLS,
+            [
+                code::set_count_post_stalls as GeneratedBankFn,
+                code::set_count_post_stalls_fixed,
+                code::set_count_post_stalls_sparse,
+            ],
+        ),
+    ];
+    for (name, words, banks) in fixtures {
+        for cold in [false, true] {
+            for prefix in [0usize, 200, 1000] {
+                let mut results = Vec::new();
+                for (lane, runner) in [
+                    ("dynamic", None),
+                    ("dense", Some(banks[0])),
+                    ("fixed", Some(banks[1])),
+                    ("sparse", Some(banks[2])),
+                ] {
+                    let mut all: Vec<(u32, u32)> =
+                        (BANK_PC..).step_by(4).zip(words.iter().copied()).collect();
+                    let mut dynamic = vec![0u32; prefix];
+                    dynamic.extend([0x0800_0000 | (BANK_PC & 0x0fff_ffff) >> 2, 0]);
+                    all.extend((ENTRY..).step_by(4).zip(dynamic.iter().copied()));
+                    let bank =
+                        runner.map(|run| (INSTALL_BANK, GuestPc::new(BANK_PC), words.to_vec(), run));
+                    let guest = Guest::boot_with_static(&all, ENTRY, 0x1000, 4096, bank);
+                    super::super::execution::select_clock(Block);
+                    if !cold {
+                        let mut pcs: Vec<_> = (ENTRY..ENTRY + 4 * dynamic.len() as u32)
+                            .step_by(32)
+                            .map(GuestPc::new)
+                            .collect();
+                        pcs.extend(
+                            (BANK_PC..BANK_PC + 4 * (words.len() as u32 + 8))
+                                .step_by(32)
+                                .map(GuestPc::new),
+                        );
+                        warm_icache(&pcs);
+                    }
+                    let end = guest.step();
+                    results.push((lane, end.at, end.count, end.cpu.gprs[9], end.cpu.gprs[10]));
+                }
+                let reference = results[0];
+                for &got in &results[1..] {
+                    assert_eq!(
+                        (got.1, got.2, got.3, got.4),
+                        (reference.1, reference.2, reference.3, reference.4),
+                        "{name} cold={cold} prefix={prefix}: {}={got:?} vs dynamic={reference:?}",
+                        got.0
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// B4: when one slice writes both Count and Compare behind a prefix of earlier
+/// turns, Compare must share Count's slice-relative timeline so IP7 stays clear
+/// whenever Count never reaches Compare after both writes (in either write
+/// order), while still latching when Count genuinely crosses Compare.
+#[test]
+fn count_and_compare_in_one_slice_behind_prefix_keep_ip7_clear() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    const PC: u32 = 0x8000_2000;
+    const MTC0_T0_COUNT: u32 = 0x4088_4800;
+    const MTC0_T1_COMPARE: u32 = 0x4089_5800;
+    const fn li_t1(value: u32) -> u32 {
+        0x2409_0000 | value
+    }
+
+    #[derive(Clone, Copy)]
+    enum Order {
+        CountNopsCompare,
+        CountThenCompare,
+        CompareThenCount,
+        CompareNopsCount,
+    }
+
+    let cases = [
+        ("count, 20 nops, compare already passed", 100u64, 105u32, Order::CountNopsCompare, false),
+        ("count then compare, old count crosses it", 9000, 300, Order::CountThenCompare, false),
+        ("compare then count, old count crosses it", 9000, 300, Order::CompareThenCount, false),
+        // Positive controls: genuine matches behind a prefix must still latch IP7.
+        ("count, 20 nops, compare ahead", 100, 140, Order::CountNopsCompare, true),
+        ("compare ahead, 40 nops crosses before count write", 9000, 10, Order::CompareNopsCount, true),
+    ];
+
+    for (name, count, compare, order, want_ip7) in cases {
+        let prefixes: &[usize] = match order {
+            // For CompareNopsCount with Compare=10, prefix=0 starts old Count at 0
+            // so the 40 NOPs cross 10 before Count=9000 overwrites it.
+            Order::CompareNopsCount => &[0],
+            _ => &[0, 40, 200, 1000],
+        };
+        for &prefix in prefixes {
+            for revision in [Block, Issue] {
+                let mut words = vec![0u32; prefix];
+                words.push(li_t1(compare));
+                match order {
+                    Order::CountNopsCompare => {
+                        words.push(MTC0_T0_COUNT);
+                        words.extend([0; 20]);
+                        words.push(MTC0_T1_COMPARE);
+                    }
+                    Order::CountThenCompare => {
+                        words.extend([MTC0_T0_COUNT, MTC0_T1_COMPARE]);
+                    }
+                    Order::CompareThenCount => {
+                        words.extend([MTC0_T1_COMPARE, MTC0_T0_COUNT]);
+                    }
+                    Order::CompareNopsCount => {
+                        words.push(MTC0_T1_COMPARE);
+                        words.extend([0; 40]);
+                        words.push(MTC0_T0_COUNT);
+                    }
+                }
+                words.extend([0, B_SELF, 0]);
+                let code: Vec<_> = (PC..).step_by(4).zip(words.iter().copied()).collect();
+                let guest = Guest::boot(&code, PC, count, 4096);
+                super::super::execution::select_clock(revision);
+                let lines: Vec<_> = (PC..PC + 4 * words.len() as u32)
+                    .step_by(32)
+                    .map(GuestPc::new)
+                    .collect();
+                warm_icache(&lines);
+                with_executor(|e| e.restore_cp0_clock(0, 0x7000_0000, false));
+                let mut now = guest.step();
+                let mut fired = with_executor(|e| e.cp0_timer_pending());
+                while now.at < 6000 && !fired {
+                    now = guest.step();
+                    fired = with_executor(|e| e.cp0_timer_pending());
+                }
+                assert_eq!(
+                    fired, want_ip7,
+                    "{name} | prefix {prefix} {revision:?}: ip7={fired} at={} count={}",
+                    now.at, now.count
+                );
+            }
+        }
+    }
+}
+
+/// A block-clock MTC0 Count after cold-fetch stalls in the same slice must
+/// install Count at the MTC0, not at the start of the slice, and a subsequent
+/// MTC0 Count + MFC0 Count in later blocks of the same slice must not underflow.
+#[test]
+fn count_write_does_not_inherit_prior_slice_stalls_or_underflow_across_blocks() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    const MTC0_T0_COUNT: u32 = 0x4088_4800;
+    const MFC0_T1_COUNT: u32 = 0x4009_4800;
+    const MFC0_T2_COUNT: u32 = 0x400A_4800;
+    // Cold uncached-style preamble (40 NOPs across 5 cold I-cache lines = ~245
+    // stall cycles), then MTC0 Count <- 0x100, MFC0 t1, Count, NOPs, second
+    // MTC0 Count <- 0x100, MFC0 t2, Count, then idle loop.
+    let mut words = Vec::new();
+    let mut pc = LOOP_PC;
+    for _ in 0..40 {
+        words.push((pc, 0));
+        pc += 4;
+    }
+    words.push((pc, MTC0_T0_COUNT));
+    pc += 4;
+    words.push((pc, 0));
+    pc += 4;
+    words.push((pc, MFC0_T1_COUNT));
+    pc += 4;
+    for _ in 0..8 {
+        words.push((pc, 0));
+        pc += 4;
+    }
+    words.push((pc, MTC0_T0_COUNT));
+    pc += 4;
+    words.push((pc, 0));
+    pc += 4;
+    words.push((pc, MFC0_T2_COUNT));
+    pc += 4;
+    words.push((pc, B_SELF));
+    pc += 4;
+    words.push((pc, 0));
+
+    for revision in [Block, Issue] {
+        let guest = Guest::boot(&words, LOOP_PC, 0x100, 128);
+        super::super::execution::select_clock(revision);
+        // Leave I-cache cold so the 40-NOP preamble incurs substantial stall cycles.
+        let mut snap = guest.step();
+        for _ in 0..16 {
+            if snap.cpu.gprs[10] != 0 {
+                break;
+            }
+            snap = guest.step();
+        }
+        assert!(
+            (0x100..=0x140).contains(&snap.cpu.gprs[9]),
+            "{revision:?}: first MFC0 Count inherited prior stalls: {:#x}",
+            snap.cpu.gprs[9]
+        );
+        assert!(
+            (0x100..=0x140).contains(&snap.cpu.gprs[10]),
+            "{revision:?}: second MFC0 Count underflowed or inherited stalls: {:#x}",
+            snap.cpu.gprs[10]
+        );
     }
 }
 

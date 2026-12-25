@@ -1406,9 +1406,28 @@ pub(super) fn emit_straight(
         Mtc0 { rt, cop0d } | Dmtc0 { rt, cop0d } => line(
             out,
             match mem_fault {
-                // Compare is the one register whose write the CPU clock times.
-                MemFault::Fault { retired, .. } if cop0d == 11 => {
-                    format!("ctx.write_cop0_64_interior(11, {}, {retired});", r(rt))
+                // Count and Compare writes are timed against the live CPU clock.
+                // Native block-clock turns can continue past a straight-line Count
+                // write, so capture the static + fetch stalls up to and including
+                // the MTC0 before later instructions run.
+                MemFault::Fault {
+                    retired,
+                    in_span: false,
+                    branch_delay,
+                    ..
+                } if cop0d == 9 => {
+                    let fetched = if *branch_delay {
+                        "executed"
+                    } else {
+                        "executed + 1"
+                    };
+                    format!(
+                        "ctx.write_cop0_count_native({}, {retired}, stall + fn64_cpu_runtime::cpi::peek_turn_fetch_cost(entry.pc.get(), {fetched}));",
+                        r(rt)
+                    )
+                }
+                MemFault::Fault { retired, .. } if cop0d == 9 || cop0d == 11 => {
+                    format!("ctx.write_cop0_64_interior({cop0d}, {}, {retired});", r(rt))
                 }
                 _ => format!("ctx.write_cop0_64({cop0d}, {});", r(rt)),
             },

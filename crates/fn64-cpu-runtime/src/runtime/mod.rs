@@ -622,7 +622,8 @@ pub struct RecompContext {
     /// boundary. Options retain same-value writes, which are observable for
     /// Compare because every write acknowledges IP7.
     cop0_count_write: Option<u32>,
-    cop0_compare_write: Option<CompareWrite>,
+    cop0_count_write_anchor: Option<CountWriteAnchor>,
+    cop0_compare_write: Option<PendingCompareWrite>,
     /// COP0 condition bit used by BC0*. On VR4300 this reflects Status.CH.
     /// CACHE tag operations are host-modeled, so callers that exercise BC0
     /// explicitly supply the observed condition through this field.
@@ -784,7 +785,7 @@ impl RecompContext {
             cop0_count: self.cop0_count,
             cop0_compare: self.cop0_compare,
             cop0_count_write: self.cop0_count_write,
-            cop0_compare_write: self.cop0_compare_write.map(|write| write.value),
+            cop0_compare_write: self.cop0_compare_write.map(|pending| pending.write.value),
             cop0_cond: self.cop0_cond,
             cop0_status: self.cop0_status,
             cop0_cause: self.cop0_cause,
@@ -880,8 +881,9 @@ impl RecompContext {
         self.cop0_count = cop0_count;
         self.cop0_compare = cop0_compare;
         self.cop0_count_write = cop0_count_write;
+        self.cop0_count_write_anchor = None;
         // A snapshot leaves out how far into its slice the write is.
-        self.cop0_compare_write = cop0_compare_write.map(|value| CompareWrite { value, cycles: 0 });
+        self.cop0_compare_write = cop0_compare_write.map(PendingCompareWrite::at_boundary);
         self.cop0_cond = cop0_cond;
         self.cop0_status = cop0_status;
         self.cop0_cause = cop0_cause;
@@ -964,6 +966,7 @@ impl RecompContext {
         self.wide_pc = None;
         self.cop0_error_epc = sign_extended(cp0[30]);
         self.cop0_count_write = None;
+        self.cop0_count_write_anchor = None;
         self.cop0_compare_write = None;
         self.ll_bit = false;
         Ok(())
@@ -1052,12 +1055,62 @@ impl RecompContext {
         );
         self.cop0_count = count;
         self.cop0_count_phase = count_phase;
+        self.cop0_count_write_anchor = None;
         self.cop0_compare = compare;
     }
 
     /// Drain MTC0 Count/Compare writes for the live CPU clock authority.
     pub fn take_cop0_timing_writes(&mut self) -> (Option<u32>, Option<CompareWrite>) {
-        (self.cop0_count_write.take(), self.cop0_compare_write.take())
+        self.cop0_count_write_anchor = None;
+        let count = self.cop0_count_write.take();
+        let compare = self
+            .cop0_compare_write
+            .take()
+            .map(|pending| pending.resolve(count.is_some()));
+        (count, compare)
+    }
+
+    /// Drain MTC0 Count/Compare writes together with the cycle offset inside
+    /// the open slice where Count was written.
+    pub fn take_cop0_timing_writes_with_cycles(
+        &mut self,
+    ) -> (Option<CompareWrite>, Option<CompareWrite>) {
+        let cycles = self
+            .cop0_count_write_anchor
+            .take()
+            .map_or(0, |anchor| anchor.slice_cycles);
+        let count = self
+            .cop0_count_write
+            .take()
+            .map(|value| CompareWrite { value, cycles });
+        let compare = self
+            .cop0_compare_write
+            .take()
+            .map(|pending| pending.resolve(count.is_some()));
+        (count, compare)
+    }
+
+    /// Account for the fetch and static CPU stalls up to and including the
+    /// MTC0 Count booked at the end of the turn that wrote Count, without
+    /// swallowing mid-turn device MMIO stalls, post-write native CPU stalls,
+    /// or stalls from later turns in the slice.
+    #[inline]
+    pub fn settle_count_write_turn(&mut self) {
+        if let Some(anchor) = &mut self.cop0_count_write_anchor {
+            if !anchor.settled {
+                let turn_cpu_stalls = anchor.pre_write_cpu_stalls.unwrap_or_else(|| {
+                    host::cpu_stall_cycles().saturating_sub(anchor.cpu_stalls_at_write)
+                });
+                anchor.slice_cycles = anchor.slice_cycles.wrapping_add(turn_cpu_stalls);
+                anchor.settled = true;
+                if let Some(pending) = &mut self.cop0_compare_write {
+                    if pending.after_unsettled_count {
+                        pending.write.cycles = pending.write.cycles.wrapping_add(turn_cpu_stalls);
+                        pending.after_unsettled_count = false;
+                    }
+                }
+            }
+        }
     }
 
     /// Read GPR `idx` as a full 64-bit value. `$zero` reads 0.
@@ -1991,9 +2044,17 @@ impl RecompContext {
             let elapsed = host::mmio_elapsed_cycles() + u64::from(self.cop0_count_phase);
             return self.cop0_count.wrapping_add((elapsed / 2) as u32);
         }
-        let cycles = u32::from(self.cop0_count_phase)
-            .wrapping_add(retired_since_entry)
-            .wrapping_add(host::mmio_stall_cycles());
+        let cycles = match self.cop0_count_write_anchor {
+            Some(anchor) => {
+                let slice_now = host::mmio_turn_base()
+                    .wrapping_add(retired_since_entry)
+                    .wrapping_add(host::mmio_stall_cycles());
+                slice_now.saturating_sub(anchor.slice_cycles)
+            }
+            None => u32::from(self.cop0_count_phase)
+                .wrapping_add(retired_since_entry)
+                .wrapping_add(host::mmio_stall_cycles()),
+        };
         self.cop0_count.wrapping_add(cycles / 2)
     }
 
@@ -2028,6 +2089,48 @@ impl RecompContext {
         } else {
             self.lo = u64::MAX;
             self.hi = (dividend as i32) as i64 as u64;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CountWriteAnchor {
+    slice_cycles: u32,
+    cpu_stalls_at_write: u32,
+    /// When set by a native block-clock turn, the exact static + fetch CPU
+    /// stalls up to and including the MTC0 Count so post-write stalls booked
+    /// at turn exit are excluded.
+    pre_write_cpu_stalls: Option<u32>,
+    settled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingCompareWrite {
+    write: CompareWrite,
+    turn_base: u32,
+    /// True if Compare was written after Count within the same unsettled turn
+    /// (possible in a resident native block-clock turn), so settling Count's
+    /// pre-write CPU stalls keeps Compare at the same post-Count delta.
+    after_unsettled_count: bool,
+}
+
+impl PendingCompareWrite {
+    const fn at_boundary(value: u32) -> Self {
+        Self {
+            write: CompareWrite { value, cycles: 0 },
+            turn_base: 0,
+            after_unsettled_count: false,
+        }
+    }
+
+    const fn resolve(self, with_count_write: bool) -> CompareWrite {
+        if with_count_write {
+            CompareWrite {
+                value: self.write.value,
+                cycles: self.write.cycles.wrapping_add(self.turn_base),
+            }
+        } else {
+            self.write
         }
     }
 }

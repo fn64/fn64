@@ -229,6 +229,18 @@ fn main() {
     let set_count = [0, 0x4088_4800, 0x4009_4800, 0, 0x400a_4800, 0x1000_0001, 0];
     emit(&mut out, "set_count", &set_count);
     sparse(&mut out, "set_count_sparse", &set_count);
+    // MTC0 Count followed by a multiply-read interlock and enough NOPs to span
+    // cold I-cache lines, testing that post-write stalls stay out of the write's
+    // offset across dense, fixed-turn, sparse, and dynamic lanes.
+    let mut set_count_post_stalls = vec![0, 0x4088_4800, 0x0000_0018, 0x0000_5812, 0x4009_4800];
+    set_count_post_stalls.extend([0; 14]);
+    set_count_post_stalls.extend([0x400a_4800, 0x1000_0001, 0]);
+    emit(&mut out, "set_count_post_stalls", &set_count_post_stalls);
+    sparse(
+        &mut out,
+        "set_count_post_stalls_sparse",
+        &set_count_post_stalls,
+    );
     let ack = [0, 0, 0x4088_5800, 0x4009_4800, 0, 0x1000_0001, 0];
     emit(&mut out, "ack", &ack);
     sparse(&mut out, "ack_sparse", &ack);

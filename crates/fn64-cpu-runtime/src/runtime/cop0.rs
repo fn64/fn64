@@ -29,10 +29,12 @@ const COMPARE: u8 = 11;
 pub struct CompareWrite {
     pub value: u32,
     /// CPU cycles of the open slice in front of the write, as an interior Count
-    /// read there has them: without those of the slice's earlier turns. Every
-    /// deadline ahead of the Count the guest sees so stays ahead of the write.
-    /// Zero from code that has no instruction clock. The issue clock ends the
-    /// slice at the write and does not need it.
+    /// read there has them: without the slice's earlier turns when no Count
+    /// write shares the slice, and with them when one does so Count and
+    /// Compare share one slice-relative timeline. Every deadline ahead of the
+    /// Count the guest sees so stays ahead of the write. Zero from code that
+    /// has no instruction clock. The issue clock ends the slice at the write
+    /// and does not need it.
     pub cycles: u32,
 }
 
@@ -108,17 +110,55 @@ impl RecompContext {
     }
 
     /// [`Self::write_cop0_64`] by the instruction behind `retired_since_entry`
-    /// others of its turn. Compare matches only from there on.
+    /// others of its turn. Count and Compare time from there on.
     #[inline]
     pub fn write_cop0_64_interior(&mut self, reg: u8, value: u64, retired_since_entry: u32) {
         self.write_cop0_64(reg, value);
-        if reg == COMPARE {
-            // The cycles that a Count read by this instruction would add.
-            let cycles = retired_since_entry.wrapping_add(super::host::mmio_stall_cycles());
-            self.cop0_compare_write = Some(CompareWrite {
-                value: value as u32,
-                cycles,
+        if reg == 9 {
+            let slice_cycles = super::host::mmio_turn_base()
+                .wrapping_add(retired_since_entry)
+                .wrapping_add(super::host::mmio_stall_cycles())
+                .wrapping_add(1);
+            self.cop0_count_write_anchor = Some(super::CountWriteAnchor {
+                slice_cycles,
+                cpu_stalls_at_write: super::host::cpu_stall_cycles(),
+                pre_write_cpu_stalls: None,
+                settled: false,
             });
+        } else if reg == COMPARE {
+            // The cycles that a Count read by this instruction would add when
+            // no Count write shares the slice; `turn_base` aligns Compare onto
+            // Count's slice-relative timeline if the slice also writes Count.
+            let cycles = retired_since_entry.wrapping_add(super::host::mmio_stall_cycles());
+            let after_unsettled_count = self
+                .cop0_count_write_anchor
+                .as_ref()
+                .is_some_and(|anchor| !anchor.settled);
+            self.cop0_compare_write = Some(super::PendingCompareWrite {
+                write: CompareWrite {
+                    value: value as u32,
+                    cycles,
+                },
+                turn_base: super::host::mmio_turn_base(),
+                after_unsettled_count,
+            });
+        }
+    }
+
+    /// Native block-clock counterpart to [`Self::write_cop0_64_interior`] for
+    /// COP0 Count (register 9): records the exact static + fetch CPU stalls up
+    /// to and including the MTC0 so stalls from later instructions in the same
+    /// native turn do not shift the Count write offset.
+    #[inline]
+    pub fn write_cop0_count_native(
+        &mut self,
+        value: u64,
+        retired_since_entry: u32,
+        pre_write_cpu_stalls: u32,
+    ) {
+        self.write_cop0_64_interior(9, value, retired_since_entry);
+        if let Some(anchor) = &mut self.cop0_count_write_anchor {
+            anchor.pre_write_cpu_stalls = Some(pre_write_cpu_stalls);
         }
     }
 
@@ -145,7 +185,9 @@ impl RecompContext {
             }
             9 => {
                 self.cop0_count = word;
+                self.cop0_count_phase = 0;
                 self.cop0_count_write = Some(word);
+                self.cop0_count_write_anchor = None;
                 if crate::cpi::issue_timing() {
                     super::request_interrupt_window_boundary();
                 }
@@ -153,10 +195,7 @@ impl RecompContext {
             10 => self.cop0_entry_hi = value & ENTRY_HI_WRITABLE,
             COMPARE => {
                 self.cop0_compare = word;
-                self.cop0_compare_write = Some(CompareWrite {
-                    value: word,
-                    cycles: 0,
-                });
+                self.cop0_compare_write = Some(super::PendingCompareWrite::at_boundary(word));
                 if crate::cpi::issue_timing() {
                     super::request_interrupt_window_boundary();
                 }

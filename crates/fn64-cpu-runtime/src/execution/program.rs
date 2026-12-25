@@ -1660,6 +1660,7 @@ impl BlockProgram {
                     exit: run.exit,
                 });
             }
+            ctx.settle_count_write_turn();
             instructions = instructions
                 .checked_add(run.instructions)
                 .ok_or(DispatchError::InstructionCountOverflow)?;

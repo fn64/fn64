@@ -4079,7 +4079,8 @@ Saves and state digests require the write to have completed. Quitting
 the session or process discards it without advancing guest time.
 A Count write resets the half-rate phase and preserves IP7. A Compare write clears
 IP7 even if the old Compare matched on the final cycle or the value is
-unchanged. The block clock still applies writes before charging the slice.
+unchanged. The block clock applies Count and Compare writes at their
+slice-relative cycle offsets when charging the slice.
 These are the experimental ordering rules for the executor clock described
 in “Clock and event authority” (#1096).
 

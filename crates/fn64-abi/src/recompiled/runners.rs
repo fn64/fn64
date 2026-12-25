@@ -144,28 +144,29 @@ fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
 }
 
 /// An issue-clock MTC0 ends the slice. No spin iterations may be appended
-/// after its completion. The block clock updates both registers before
-/// batching and charging the slice: Count as of the start of the slice, Compare
-/// as of the MTC0. IP7 must not stay set while the checkpoint suspends, or an
+/// after its completion. The block clock queues both writes before batching
+/// and charging the slice so each takes effect at its slice-relative cycle
+/// offset: Count after its MTC0 (resetting the half-rate phase), Compare as of
+/// its MTC0. IP7 must not stay set while the checkpoint suspends, or an
 /// interrupt that the handler acknowledged would enter again after ERET.
 fn defer_timing_write(ctx: &mut RsContext, instructions: u32) -> bool {
     use fn64_runtime::executor::Cp0TimingWrite;
-    let (count, compare) = ctx.take_cop0_timing_writes();
+    let (count, compare) = ctx.take_cop0_timing_writes_with_cycles();
     if count.is_none() && compare.is_none() {
         return false;
     }
     with_executor(|executor| {
         if fn64_cpu_runtime::cpi::issue_timing() {
             let write = match (count, compare) {
-                (Some(value), None) => Cp0TimingWrite::Count(value),
+                (Some(write), None) => Cp0TimingWrite::Count(write.value),
                 (None, Some(write)) => Cp0TimingWrite::Compare(write.value),
                 _ => unreachable!("each clock write ends its own slice"),
             };
             executor.defer_cp0_write(write, instructions, fn64_cpu_runtime::mmio_stall_cycles());
             true
         } else {
-            if let Some(count) = count {
-                executor.set_cp0_count(count);
+            if let Some(write) = count {
+                executor.set_cp0_count_within_checkpoint(write.value, write.cycles);
             }
             if let Some(write) = compare {
                 executor.write_cp0_compare_within_checkpoint(write.value, write.cycles);
@@ -1196,6 +1197,8 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                 }
             }
         };
+
+        ctx.settle_count_write_turn();
 
         // A device callback can copy into RDRAM without advancing the declared
         // write epoch or queuing a write. Such copies commit their own changes

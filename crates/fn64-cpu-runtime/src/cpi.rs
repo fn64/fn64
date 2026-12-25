@@ -137,6 +137,49 @@ impl ClockState {
             .map(|line| fetch_line(&self.icache, ICacheLine::new(line << ICACHE_LINE_SHIFT)))
             .sum()
     }
+
+    /// Fetch cost of `words` words in order from `va`/`pa` without mutating
+    /// I-cache tags (which [`charge_turn`] updates when the turn finishes).
+    #[inline]
+    pub(crate) fn peek_fetch(&self, va: u32, pa: u32, words: u32) -> u32 {
+        if words == 0 {
+            return 0;
+        }
+        if fetch_is_uncached(va) {
+            return words * UNCACHED_FETCH_EXTRA_CYCLES;
+        }
+        let first = pa >> ICACHE_LINE_SHIFT;
+        let last = pa.wrapping_add(4 * (words - 1)) >> ICACHE_LINE_SHIFT;
+        if last.wrapping_sub(first) < ICACHE_LINES as u32 {
+            (first..=last)
+                .map(|line| {
+                    let line = ICacheLine::new(line << ICACHE_LINE_SHIFT);
+                    if self.icache[usize::from(line.index)].get() == line.tag {
+                        0
+                    } else {
+                        ICACHE_MISS_CYCLES
+                    }
+                })
+                .sum()
+        } else {
+            let mut tags = [0u32; ICACHE_LINES];
+            for (dst, src) in tags.iter_mut().zip(self.icache.iter()) {
+                *dst = src.get();
+            }
+            (first..=last)
+                .map(|line| {
+                    let line = ICacheLine::new(line << ICACHE_LINE_SHIFT);
+                    let slot = &mut tags[usize::from(line.index)];
+                    if *slot == line.tag {
+                        0
+                    } else {
+                        *slot = line.tag;
+                        ICACHE_MISS_CYCLES
+                    }
+                })
+                .sum()
+        }
+    }
 }
 
 fn with_clock<R>(run: impl FnOnce(&ClockState) -> R) -> R {
@@ -285,6 +328,13 @@ pub fn charge_turn(entry_pc: u32, fetched: u32, stall: u32) {
     if owed != 0 {
         crate::charge_cpu_stall_cycles(owed);
     }
+}
+
+/// Read-only counterpart to [`charge_turn`]'s fetch cost for the first
+/// `fetched` instructions of a native turn starting at `entry_pc`.
+#[inline]
+pub fn peek_turn_fetch_cost(entry_pc: u32, fetched: u32) -> u32 {
+    with_clock(|clock| clock.peek_fetch(entry_pc, entry_pc & 0x1FFF_FFFF, fetched))
 }
 
 /// Fetch cost of `retired` instructions run in order from `va`, whose
