@@ -216,8 +216,13 @@ fn run_impl() -> Result<(), String> {
     }
     let runtime_link_args = cargo_artifacts::runtime_link_args()?;
     let rom_bytes = std::fs::read(&rom_path).map_err(|error| format!("reading ROM: {error}"))?;
-    let detailed = fn64_discover::run_discovery_auto_detailed(&rom_bytes)
-        .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
+    let discovery_options = fn64_discover::AutoDiscoveryOptions {
+        limits: fn64_discover::AutoDiscoveryLimits::default(),
+        candidate_concurrency: shard_compile_jobs()?,
+    };
+    let detailed =
+        fn64_discover::run_discovery_auto_with_options_detailed(&rom_bytes, discovery_options)
+            .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
     let rom = detailed.discovery.rom;
     let facts = detailed.discovery.facts;
     let boot_capture_receipt = match std::env::var("FN64_BOOT_CAPTURE_RECEIPT") {

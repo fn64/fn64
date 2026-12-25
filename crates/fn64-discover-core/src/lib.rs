@@ -1158,6 +1158,40 @@ impl Default for AutoDiscoveryLimits {
     }
 }
 
+/// Hard cap on concurrent independent candidate discovery passes.
+///
+/// Only the two potentially heavy table-search strategies (`RecoveredVrom` and
+/// `RecoveredOverlays`) run concurrently; `baseline` runs on the calling
+/// thread in sub-millisecond time. Capping at 2 keeps peak RSS bounded even
+/// when several game builds run in parallel.
+pub const MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY: usize = 2;
+
+/// Execution options for [`run_discovery_auto_with_options_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoDiscoveryOptions {
+    pub limits: AutoDiscoveryLimits,
+    /// Upper bound on concurrent independent candidate discovery passes.
+    /// Values are clamped to `1..=MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY`;
+    /// `1` forces strictly sequential execution.
+    pub candidate_concurrency: usize,
+}
+
+impl Default for AutoDiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            limits: AutoDiscoveryLimits::default(),
+            candidate_concurrency: default_auto_discovery_candidate_concurrency(),
+        }
+    }
+}
+
+fn default_auto_discovery_candidate_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AutoDiscoveryWork {
@@ -1237,12 +1271,31 @@ pub fn run_discovery_auto_with_limits(
     run_discovery_auto_with_limits_detailed(rom_bytes, limits).map(|detailed| detailed.discovery)
 }
 
-/// [`run_discovery_auto_with_limits`] returning phase timings alongside
-/// [`AutoDiscovery`].
+/// [`run_discovery_auto_with_limits`] returning phase timings and any winning
+/// overlay recovery alongside [`AutoDiscovery`].
 pub fn run_discovery_auto_with_limits_detailed(
     rom_bytes: &[u8],
     limits: AutoDiscoveryLimits,
 ) -> Result<AutoDiscoveryDetailed, RomRejectReason> {
+    run_discovery_auto_with_options_detailed(
+        rom_bytes,
+        AutoDiscoveryOptions {
+            limits,
+            ..AutoDiscoveryOptions::default()
+        },
+    )
+}
+
+/// [`run_discovery_auto_with_limits_detailed`] with explicit bounded
+/// concurrency for independent candidate production.
+pub fn run_discovery_auto_with_options_detailed(
+    rom_bytes: &[u8],
+    options: AutoDiscoveryOptions,
+) -> Result<AutoDiscoveryDetailed, RomRejectReason> {
+    let limits = options.limits;
+    let concurrency = options
+        .candidate_concurrency
+        .clamp(1, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY);
     let total_start = std::time::Instant::now();
     // The floor every strategy must beat. Each strategy below repeats the same
     // IPL3-bound boot attempt, so this is a like-for-like comparison whether
@@ -1266,15 +1319,6 @@ pub fn run_discovery_auto_with_limits_detailed(
         table_name: "recovered_vrom_overlay_descriptors".to_string(),
         bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
     };
-    let vrom_start = std::time::Instant::now();
-    let (vrom_db, vrom_recovery, request_dma_report) = discover_with_recovered_vrom_and_request_dma(
-        &rom,
-        &vrom_input,
-        &[],
-        limits.vrom_materialization,
-    );
-    let vrom_candidate_secs = vrom_start.elapsed().as_secs_f64();
-
     let overlay_search = overlay_regions::SearchConfig::aki_family();
     let overlay_input = RecoveredOverlayInput {
         min_mapped_regions: overlay_search.min_records,
@@ -1283,10 +1327,50 @@ pub fn run_discovery_auto_with_limits_detailed(
         table_name: "recovered_overlay_descriptors".to_string(),
         bank_name: banks::BankNamePattern::new("recovered_overlay_", 0, ""),
     };
-    let overlay_start = std::time::Instant::now();
-    let (overlay_db, overlay_recovery) =
-        discover_with_recovered_overlay_regions(&rom, &overlay_input);
-    let overlay_candidate_secs = overlay_start.elapsed().as_secs_f64();
+
+    // Only independent candidate production runs concurrently; normalization,
+    // limits, error precedence, outcome order, competition rules, fallback
+    // chain, and bounded harvest remain sequential on the calling thread.
+    let (
+        (vrom_db, vrom_recovery, request_dma_report),
+        vrom_candidate_secs,
+        (overlay_db, overlay_recovery),
+        overlay_candidate_secs,
+    ) = if concurrency <= 1 {
+        let vrom_start = std::time::Instant::now();
+        let vrom = discover_with_recovered_vrom_and_request_dma(
+            &rom,
+            &vrom_input,
+            &[],
+            limits.vrom_materialization,
+        );
+        let vrom_secs = vrom_start.elapsed().as_secs_f64();
+
+        let overlay_start = std::time::Instant::now();
+        let overlay = discover_with_recovered_overlay_regions(&rom, &overlay_input);
+        let overlay_secs = overlay_start.elapsed().as_secs_f64();
+        (vrom, vrom_secs, overlay, overlay_secs)
+    } else {
+        std::thread::scope(|scope| {
+            let overlay_handle = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                let overlay = discover_with_recovered_overlay_regions(&rom, &overlay_input);
+                (overlay, start.elapsed().as_secs_f64())
+            });
+            let vrom_start = std::time::Instant::now();
+            let vrom = discover_with_recovered_vrom_and_request_dma(
+                &rom,
+                &vrom_input,
+                &[],
+                limits.vrom_materialization,
+            );
+            let vrom_secs = vrom_start.elapsed().as_secs_f64();
+            let (overlay, overlay_secs) = overlay_handle
+                .join()
+                .expect("recovered-overlay candidate worker panicked");
+            (vrom, vrom_secs, overlay, overlay_secs)
+        })
+    };
     let candidates_wall_secs = candidates_start.elapsed().as_secs_f64();
 
     let selection_start = std::time::Instant::now();

@@ -172,12 +172,17 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let read_start = Instant::now();
     let bytes = fs::read(&args.rom).map_err(|e| format!("reading ROM: {e}"))?;
     let rom_read_secs = read_start.elapsed().as_secs_f64();
-    let detailed = fn64_discover::run_discovery_auto_detailed(&bytes).map_err(|e| {
-        BuildError::Refused(
-            Refusal::DiscoveryRejected,
-            format!("automatic discovery rejected the ROM: {e:?}"),
-        )
-    })?;
+    let discovery_options = fn64_discover::AutoDiscoveryOptions {
+        limits: fn64_discover::AutoDiscoveryLimits::default(),
+        candidate_concurrency: super::shard_compile_jobs()?,
+    };
+    let detailed = fn64_discover::run_discovery_auto_with_options_detailed(&bytes, discovery_options)
+        .map_err(|e| {
+            BuildError::Refused(
+                Refusal::DiscoveryRejected,
+                format!("automatic discovery rejected the ROM: {e:?}"),
+            )
+        })?;
     let discovery = detailed.discovery;
     let discovery_timings = detailed.timings;
     let prepared = prepare_rom_recompile(
