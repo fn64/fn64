@@ -426,6 +426,11 @@ const KX: u32 = 1 << 7;
 const CU0: u32 = 1 << 28;
 const CU1: u32 = 1 << 29;
 const CU2: u32 = 1 << 30;
+const FR: u32 = 1 << 26;
+
+const DMTC1: u32 = 0x44a0_0000;
+const DMFC1: u32 = 0x4420_0000;
+const CTC1_A2_FCSR: u32 = 0x44c6_f800;
 
 /// What a mode makes of a word move, and of a doubleword move.
 const MODES: [(&str, u32, [Option<Raised>; 2]); 15] = {
@@ -591,7 +596,6 @@ fn cause_cases() -> Vec<Case> {
 /// becomes the only cause in FCSR, and the flags, enables, condition, FS and RM
 /// stay. Coprocessor Unusable comes first.
 fn reserved_cop1_cases() -> Vec<Case> {
-    const CTC1_A2_FCSR: u32 = 0x44c6_f800;
     const FCSR: u32 = 0x0180_0fff;
     const UNUSABLE: Raised = ("CoprocessorUnusable Some(1)", 11, 1);
     // DCFC1 and DCTC1, then the other sub-opcodes.
@@ -643,6 +647,140 @@ fn reserved_cop1_cases() -> Vec<Case> {
     cases
 }
 
+/// f6 = `op` of f2 and f4, then f6 and FCSR. `args` are f2, f4 and the first FCSR.
+fn cop1_result(name: String, op: u32, args: [u64; 3], want: String) -> Case {
+    let [f2, f4, fcsr] = args;
+    Case {
+        name,
+        words: vec![
+            DMTC1 | A0 << 16 | 2 << 11,
+            DMTC1 | A1 << 16 | 4 << 11,
+            CTC1_A2_FCSR,
+            op,
+            DMFC1 | V0 << 16 | 6 << 11,
+            0x4440_f800 | V1 << 16,
+            JR_RA,
+            NOP,
+        ],
+        status: CU1 | FR,
+        args: [f2, f4, fcsr, 0],
+        want,
+    }
+}
+
+/// [`cop1_result`] of an operation that raises, with FCSR as it leaves it.
+fn cop1_raises(name: String, op: u32, args: [u64; 3], fcsr: u64) -> Case {
+    let want = format!(
+        "FloatingPoint None at {:#x} epc 0x8000100c cause {:#x} after 4 fcsr {fcsr:#x}",
+        VRAM + 12,
+        0xfc00 | 15 << 2,
+    );
+    cop1_result(name, op, args, want)
+}
+
+/// `function.fmt f6,f2,f4`, where `double` picks the format.
+fn cop1_op(double: bool, function: u32) -> u32 {
+    (0x4600_0000 | u32::from(double) << 21) | 4 << 16 | 2 << 11 | 6 << 6 | function
+}
+
+/// One, a denormal, and then the quiet and the signaling NaNs at the ends of
+/// their ranges, which the VR4300 tells apart the other way round than a host.
+fn operand_classes(double: bool) -> (u64, u64, [u64; 3], [u64; 3]) {
+    if double {
+        (
+            1f64.to_bits(),
+            0x800f_ffff_ffff_ffff,
+            [
+                0x7ff0_0000_0000_0001,
+                0xfff0_0000_0000_0001,
+                0x7ff7_ffff_ffff_ffff,
+            ],
+            [
+                0x7ff8_0000_0000_0000,
+                0xfff8_0000_0000_0000,
+                0x7fff_ffff_ffff_ffff,
+            ],
+        )
+    } else {
+        (
+            1f32.to_bits().into(),
+            0x807f_ffff,
+            [0x7f80_0001, 0xff80_0001, 0x7fbf_ffff],
+            [0x7fc0_0000, 0xffc0_0000, 0x7fff_ffff],
+        )
+    }
+}
+
+/// FCSR with FS, a sticky Overflow and rounding towards minus infinity, and
+/// what the operations below add to it.
+const COP1_FCSR: u64 = 0x0100_0013;
+const ENABLE_V: u64 = 1 << 11;
+const CAUSE_V: u64 = 1 << 16;
+const CAUSE_E: u64 = 1 << 17;
+const FLAG_V: u64 = 1 << 6;
+
+/// Arithmetic with a NaN or a denormal (nemu64-test `cop1`). A quiet NaN or a
+/// denormal in either place comes before a signaling NaN in the other.
+fn cop1_operand_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for double in [false, true] {
+        let (one, denormal, quiet, signaling) = operand_classes(double);
+        let canonical = if double {
+            0x7ff7_ffff_ffff_ffff
+        } else {
+            0x7fbf_ffff
+        };
+        for (name, function, binary) in [
+            ("add", 0, true),
+            ("sub", 1, true),
+            ("mul", 2, true),
+            ("div", 3, true),
+            ("sqrt", 4, false),
+            ("abs", 5, false),
+            ("neg", 7, false),
+        ] {
+            let op = cop1_op(double, function);
+            let named = |f2, f4| format!("{name} double {double} of {f2:#x} and {f4:#x}");
+            let mut invalid: Vec<_> = signaling.map(|nan| (nan, one)).into();
+            let mut unimplemented: Vec<_> = quiet.map(|nan| (nan, one)).into();
+            unimplemented.push((denormal, one));
+            if binary {
+                invalid.extend(signaling.map(|nan| (one, nan)));
+                invalid.push((signaling[0], signaling[1]));
+                unimplemented.extend(quiet.map(|nan| (one, nan)));
+                for refused in [quiet[0], denormal] {
+                    unimplemented.push((one, refused));
+                    unimplemented.push((refused, signaling[0]));
+                    unimplemented.push((signaling[0], refused));
+                }
+            }
+            for (f2, f4) in invalid {
+                cases.push(cop1_result(
+                    named(f2, f4),
+                    op,
+                    [f2, f4, COP1_FCSR],
+                    returns(canonical, COP1_FCSR | CAUSE_V | FLAG_V),
+                ));
+                cases.push(cop1_raises(
+                    named(f2, f4) + ", enabled",
+                    op,
+                    [f2, f4, COP1_FCSR | ENABLE_V],
+                    COP1_FCSR | ENABLE_V | CAUSE_V,
+                ));
+            }
+            for (f2, f4) in unimplemented {
+                cases.push(cop1_raises(
+                    named(f2, f4),
+                    op,
+                    [f2, f4, COP1_FCSR],
+                    COP1_FCSR | CAUSE_E,
+                ));
+            }
+        }
+    }
+    cases
+}
+
 /// COP1 loads and stores check their alignment, once COP1 is usable.
 fn cop1_alignment_cases() -> Vec<Case> {
     const LOAD: Raised = ("AddressErrorLoad None", 4, 0);
@@ -684,9 +822,6 @@ fn cop1_alignment_cases() -> Vec<Case> {
 /// FR=0 doubles in odd registers: `fs` means the even register below, `ft` and
 /// `fd` the odd one itself. FR=1 then reads f3 and f2 as they are.
 fn odd_double_cases() -> Vec<Case> {
-    const FR: u32 = 1 << 26;
-    const DMTC1: u32 = 0x44a0_0000;
-    const DMFC1: u32 = 0x4420_0000;
     let op = |fmt: u32, funct: u32, fd: u32, fs: u32, ft: u32| {
         0x4400_0000 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct
     };
@@ -1328,6 +1463,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(fcr_cases());
     cases.extend(cop0_control_move_cases());
     cases.extend(reserved_cop1_cases());
+    cases.extend(cop1_operand_cases());
     cases
 }
 

@@ -306,10 +306,12 @@ on single-precision arithmetic and copies it on MOV.S, while both preserve it
 here (`UpperBitsOf32BitOperationFull`/`Half`).
 
 S/D ADD, SUB, MUL, DIV, and SQRT use the host-independent soft-float shim,
-honor all four FCSR rounding modes, canonicalize legacy-encoded NaNs, and
-produce the modeled IEEE Cause/Flag conditions. ABS and NEG preserve raw
-non-NaN bits while applying their sign operation and canonicalize NaNs. A
-denormal operand or result raises the unmaskable Unimplemented Operation cause.
+honor all four FCSR rounding modes, and produce the modeled IEEE Cause/Flag
+conditions. ABS and NEG only change the sign bit. All seven refuse the same
+operands: a signaling NaN (mantissa MSB set, the legacy encoding) is Invalid and
+gives the canonical quiet NaN, and a quiet NaN or a denormal raises the
+unmaskable Unimplemented Operation cause (nemu64-test `cop1`). A denormal result
+does so too, unless FS flushes it.
 Enabled IEEE conditions and Unimplemented Operation return typed
 FloatingPoint/ExcCode 15 before destination commit in both arbitrary-PC lanes.
 

@@ -53,9 +53,14 @@ impl Flags {
         unimplemented: false,
     };
 
-    /// The Unimplemented-Operation-only flag set (a denormal operand).
+    /// Only Unimplemented Operation (a denormal or quiet NaN operand).
     const UNIMPL: Flags = Flags {
         unimplemented: true,
+        ..Flags::NONE
+    };
+
+    const INVALID: Flags = Flags {
+        invalid: true,
         ..Flags::NONE
     };
 }
@@ -132,17 +137,25 @@ const CANON_QNAN_S: u32 = 0x7FBF_FFFF;
 /// VR4300 canonical double-precision quiet NaN.
 const CANON_QNAN_D: u64 = 0x7FF7_FFFF_FFFF_FFFF;
 
-/// A single-precision NaN whose signaling bit (legacy MIPS: mantissa MSB set)
-/// marks it as an SNaN. Mirrors `runtime::is_snan32`.
-fn is_snan_s(bits: u32) -> bool {
-    bits & 0x7F80_0000 == 0x7F80_0000 && bits & 0x007F_FFFF != 0 && bits & 0x0040_0000 == 0
+/// Any single-precision NaN: exponent all ones, nonzero mantissa.
+pub(crate) const fn is_nan_s(bits: u32) -> bool {
+    bits & 0x7FFF_FFFF > 0x7F80_0000
 }
 
-/// Double-precision counterpart of [`is_snan_s`]. Mirrors `runtime::is_snan64`.
-fn is_snan_d(bits: u64) -> bool {
-    bits & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000
-        && bits & 0x000F_FFFF_FFFF_FFFF != 0
-        && bits & 0x0008_0000_0000_0000 == 0
+/// Double-precision counterpart of [`is_nan_s`].
+pub(crate) const fn is_nan_d(bits: u64) -> bool {
+    bits & 0x7FFF_FFFF_FFFF_FFFF > 0x7FF0_0000_0000_0000
+}
+
+/// A single-precision signaling NaN: the legacy MIPS encoding sets the mantissa
+/// MSB for it, where IEEE 754-2008 clears it (VR4300 User's Manual 7.3).
+pub(crate) const fn is_snan_s(bits: u32) -> bool {
+    is_nan_s(bits) && bits & 0x0040_0000 != 0
+}
+
+/// Double-precision counterpart of [`is_snan_s`].
+pub(crate) const fn is_snan_d(bits: u64) -> bool {
+    is_nan_d(bits) && bits & 0x0008_0000_0000_0000 != 0
 }
 
 /// Rewrite an apfloat result into MIPS register bits: if it is a NaN, replace it
@@ -166,57 +179,32 @@ fn canon_d(value: Double) -> u64 {
     }
 }
 
-/// If either operand is a signaling NaN, the op is Invalid and the result is the
-/// canonical quiet NaN — the shared front half of every binary arithmetic op.
-/// Returns `Some((canonical_nan_bits, flags))` when a short-circuit applies.
-fn snan_short_circuit_s(a: u32, b: u32) -> Option<(u32, Flags)> {
-    if is_snan_s(a) || is_snan_s(b) {
-        Some((
-            CANON_QNAN_S,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        ))
-    } else {
-        None
-    }
-}
-
-fn snan_short_circuit_d(a: u64, b: u64) -> Option<(u64, Flags)> {
-    if is_snan_d(a) || is_snan_d(b) {
-        Some((
-            CANON_QNAN_D,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        ))
-    } else {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Denormal operands always trap (VR4300 User's Manual §8.2.7).
-// ---------------------------------------------------------------------------
-
-/// Unimplemented-Operation short-circuit for a single-precision op whose
-/// operand bits are `a`/`b` (`b` may be `a` for a unary op): `Some` when either
-/// is a denormal, so the op traps as E before it is even performed.
-fn denorm_operand_s(a: u32, b: u32) -> Option<(u32, Flags)> {
-    if is_denormal_s(a) || is_denormal_s(b) {
-        // Result bits are irrelevant on a trap (not committed); return the
-        // input so callers that ignore the trap still see a defined value.
+/// What ADD, SUB, MUL, DIV, SQRT, ABS and NEG do instead of computing when an
+/// operand is a denormal or a NaN (`b` is `a` for the last three). A denormal
+/// or a quiet NaN raises Unimplemented Operation, a signaling NaN Invalid with
+/// the canonical quiet NaN (VR4300 User's Manual 8.2.3 and 8.2.7, nemu64-test
+/// `cop1`). With one of each, Unimplemented Operation wins (ISC ares
+/// `fpuCheckInputs`).
+fn unusable_operand_s(a: u32, b: u32) -> Option<(u32, Flags)> {
+    let unimplemented = |bits| is_denormal_s(bits) || is_nan_s(bits) && !is_snan_s(bits);
+    if unimplemented(a) || unimplemented(b) {
+        // The trap leaves the destination alone, so these bits go nowhere.
         Some((a, Flags::UNIMPL))
+    } else if is_snan_s(a) || is_snan_s(b) {
+        Some((CANON_QNAN_S, Flags::INVALID))
     } else {
         None
     }
 }
 
-fn denorm_operand_d(a: u64, b: u64) -> Option<(u64, Flags)> {
-    if is_denormal_d(a) || is_denormal_d(b) {
+/// Double-precision counterpart of [`unusable_operand_s`].
+fn unusable_operand_d(a: u64, b: u64) -> Option<(u64, Flags)> {
+    let unimplemented = |bits| is_denormal_d(bits) || is_nan_d(bits) && !is_snan_d(bits);
+    if unimplemented(a) || unimplemented(b) {
+        // The trap leaves the destination alone, so these bits go nowhere.
         Some((a, Flags::UNIMPL))
+    } else if is_snan_d(a) || is_snan_d(b) {
+        Some((CANON_QNAN_D, Flags::INVALID))
     } else {
         None
     }
@@ -229,8 +217,8 @@ fn denorm_operand_d(a: u64, b: u64) -> Option<(u64, Flags)> {
 // requested rounding mode, translates the status flags, and re-encodes the
 // result (canonicalizing a NaN). apfloat already raises INVALID_OP for the
 // arithmetic invalidities (inf-inf, 0*inf, x/0 where x is 0 or inf) and
-// DIV_BY_ZERO for finite/0, so we only special-case a signaling-NaN operand
-// (which apfloat quiets under its own encoding — we want the MIPS flag + bits).
+// DIV_BY_ZERO for finite/0, so we only special-case the operands that the VR4300
+// does not compute with.
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -488,11 +476,8 @@ pub fn report_experimental_rn_finite_now() {
 /// `fd = fs + ft` (single). Honors FCSR.RM; returns the MIPS result bits and
 /// IEEE flags.
 pub fn add_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
-    if let Some(e) = denorm_operand_s(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_s(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_s(a, b) {
+        return unusable;
     }
     let StatusAnd { status, value } =
         Single::from_bits(a as u128).add_r(Single::from_bits(b as u128), round_of(fcsr_rm));
@@ -502,11 +487,8 @@ pub fn add_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
 
 /// `fd = fs - ft` (single).
 pub fn sub_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
-    if let Some(e) = denorm_operand_s(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_s(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_s(a, b) {
+        return unusable;
     }
     let StatusAnd { status, value } =
         Single::from_bits(a as u128).sub_r(Single::from_bits(b as u128), round_of(fcsr_rm));
@@ -516,11 +498,8 @@ pub fn sub_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
 
 /// `fd = fs * ft` (single).
 pub fn mul_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
-    if let Some(e) = denorm_operand_s(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_s(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_s(a, b) {
+        return unusable;
     }
     let (value, flags) = product_or_quotient(
         Single::from_bits(a as u128),
@@ -533,11 +512,8 @@ pub fn mul_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
 
 /// `fd = fs / ft` (single).
 pub fn div_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
-    if let Some(e) = denorm_operand_s(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_s(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_s(a, b) {
+        return unusable;
     }
     let (value, flags) = product_or_quotient(
         Single::from_bits(a as u128),
@@ -554,11 +530,8 @@ pub fn div_s(a: u32, b: u32, fcsr_rm: u8) -> (u32, Flags) {
 
 /// `fd = fs + ft` (double).
 pub fn add_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
-    if let Some(e) = denorm_operand_d(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_d(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_d(a, b) {
+        return unusable;
     }
     let StatusAnd { status, value } =
         Double::from_bits(a as u128).add_r(Double::from_bits(b as u128), round_of(fcsr_rm));
@@ -568,11 +541,8 @@ pub fn add_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
 
 /// `fd = fs - ft` (double).
 pub fn sub_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
-    if let Some(e) = denorm_operand_d(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_d(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_d(a, b) {
+        return unusable;
     }
     let StatusAnd { status, value } =
         Double::from_bits(a as u128).sub_r(Double::from_bits(b as u128), round_of(fcsr_rm));
@@ -582,11 +552,8 @@ pub fn sub_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
 
 /// `fd = fs * ft` (double).
 pub fn mul_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
-    if let Some(e) = denorm_operand_d(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_d(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_d(a, b) {
+        return unusable;
     }
     let (value, flags) = product_or_quotient(
         Double::from_bits(a as u128),
@@ -599,11 +566,8 @@ pub fn mul_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
 
 /// `fd = fs / ft` (double).
 pub fn div_d(a: u64, b: u64, fcsr_rm: u8) -> (u64, Flags) {
-    if let Some(e) = denorm_operand_d(a, b) {
-        return e;
-    }
-    if let Some(sc) = snan_short_circuit_d(a, b) {
-        return sc;
+    if let Some(unusable) = unusable_operand_d(a, b) {
+        return unusable;
     }
     let (value, flags) = product_or_quotient(
         Double::from_bits(a as u128),
@@ -656,43 +620,20 @@ fn widen_s_to_d(v: Single) -> Double {
 /// `fd = sqrt(fs)` (single), correctly rounded under FCSR.RM.
 ///
 /// Special cases follow IEEE-754 / VR4300: `sqrt(+0)=+0`, `sqrt(-0)=-0`,
-/// `sqrt(+inf)=+inf`, a quiet-NaN input propagates the canonical NaN, and any
-/// negative finite/infinite input (or an SNaN input) is Invalid → canonical
+/// `sqrt(+inf)=+inf`, and any other negative input is Invalid → canonical
 /// quiet NaN.
 pub fn sqrt_s(a: u32, fcsr_rm: u8) -> (u32, Flags) {
+    if let Some(unusable) = unusable_operand_s(a, a) {
+        return unusable;
+    }
     let x = Single::from_bits(a as u128);
-    // SNaN input: Invalid, canonical quiet NaN.
-    if is_snan_s(a) {
-        return (
-            CANON_QNAN_S,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    // Denormal operand: Unimplemented Operation (the VR4300 never processes a
-    // subnormal input — it traps E instead of computing sqrt of it).
-    if is_denormal_s(a) {
-        return (a, Flags::UNIMPL);
-    }
-    // Quiet NaN input: propagate canonical NaN, no exception.
-    if x.is_nan() {
-        return (CANON_QNAN_S, Flags::NONE);
-    }
     // +/-0 -> +/-0 (sign preserved), exact.
     if x.is_zero() {
         return (a, Flags::NONE);
     }
     // Negative (finite or -inf): Invalid.
     if x.is_negative() {
-        return (
-            CANON_QNAN_S,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
+        return (CANON_QNAN_S, Flags::INVALID);
     }
     // +inf -> +inf, exact.
     if x.is_infinite() {
@@ -811,34 +752,15 @@ fn nearest_of_bracket_s(lo: Single, hi: Single, x: Single) -> core::cmp::Orderin
 /// Same structure as [`sqrt_s`]; the exact residual is evaluated in a wider
 /// significand space via [`SqrtWide`] because no native type is wide enough.
 pub fn sqrt_d(a: u64, fcsr_rm: u8) -> (u64, Flags) {
+    if let Some(unusable) = unusable_operand_d(a, a) {
+        return unusable;
+    }
     let x = Double::from_bits(a as u128);
-    if is_snan_d(a) {
-        return (
-            CANON_QNAN_D,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    // Denormal operand: Unimplemented Operation (see `sqrt_s`).
-    if is_denormal_d(a) {
-        return (a, Flags::UNIMPL);
-    }
-    if x.is_nan() {
-        return (CANON_QNAN_D, Flags::NONE);
-    }
     if x.is_zero() {
         return (a, Flags::NONE);
     }
     if x.is_negative() {
-        return (
-            CANON_QNAN_D,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
+        return (CANON_QNAN_D, Flags::INVALID);
     }
     if x.is_infinite() {
         return (a, Flags::NONE);
@@ -944,91 +866,29 @@ fn nearest_of_bracket_d(lo: Double, hi: Double, x: Double) -> core::cmp::Orderin
 // ---------------------------------------------------------------------------
 // abs / neg.
 //
-// ABS.fmt and NEG.fmt are NOT arithmetic on the VR4300: they are sign-bit
-// operations that never round and raise no IEEE exception — EXCEPT that, like
-// the quiet-compare path, an SNaN operand signals Invalid (and the result is the
-// canonical quiet NaN). A quiet-NaN operand passes through canonicalized with
-// the sign flipped/cleared as appropriate; no exception.
+// ABS.fmt and NEG.fmt are arithmetic on the VR4300 (User's Manual 8.2.3), so
+// they refuse the same operands as the rest. On all others they only touch the
+// sign bit, never round and raise nothing.
 // ---------------------------------------------------------------------------
 
-/// `fd = |fs|` (single): clear the sign bit. SNaN operand → Invalid + canonical
-/// NaN; other NaN → canonical NaN (sign clear), no exception.
+/// `fd = |fs|` (single).
 pub fn abs_s(a: u32) -> (u32, Flags) {
-    if is_snan_s(a) {
-        return (
-            CANON_QNAN_S,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    if is_nan_bits_s(a) {
-        return (CANON_QNAN_S, Flags::NONE);
-    }
-    (a & 0x7FFF_FFFF, Flags::NONE)
+    unusable_operand_s(a, a).unwrap_or((a & 0x7FFF_FFFF, Flags::NONE))
 }
 
-/// `fd = -fs` (single): flip the sign bit. SNaN handling as [`abs_s`].
+/// `fd = -fs` (single).
 pub fn neg_s(a: u32) -> (u32, Flags) {
-    if is_snan_s(a) {
-        return (
-            CANON_QNAN_S,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    if is_nan_bits_s(a) {
-        return (CANON_QNAN_S, Flags::NONE);
-    }
-    (a ^ 0x8000_0000, Flags::NONE)
+    unusable_operand_s(a, a).unwrap_or((a ^ 0x8000_0000, Flags::NONE))
 }
 
 /// `fd = |fs|` (double).
 pub fn abs_d(a: u64) -> (u64, Flags) {
-    if is_snan_d(a) {
-        return (
-            CANON_QNAN_D,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    if is_nan_bits_d(a) {
-        return (CANON_QNAN_D, Flags::NONE);
-    }
-    (a & 0x7FFF_FFFF_FFFF_FFFF, Flags::NONE)
+    unusable_operand_d(a, a).unwrap_or((a & 0x7FFF_FFFF_FFFF_FFFF, Flags::NONE))
 }
 
 /// `fd = -fs` (double).
 pub fn neg_d(a: u64) -> (u64, Flags) {
-    if is_snan_d(a) {
-        return (
-            CANON_QNAN_D,
-            Flags {
-                invalid: true,
-                ..Flags::NONE
-            },
-        );
-    }
-    if is_nan_bits_d(a) {
-        return (CANON_QNAN_D, Flags::NONE);
-    }
-    (a ^ 0x8000_0000_0000_0000, Flags::NONE)
-}
-
-/// Any single-precision NaN (quiet or signaling): exponent all ones, nonzero
-/// mantissa.
-fn is_nan_bits_s(a: u32) -> bool {
-    a & 0x7F80_0000 == 0x7F80_0000 && a & 0x007F_FFFF != 0
-}
-
-/// Any double-precision NaN.
-fn is_nan_bits_d(a: u64) -> bool {
-    a & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 && a & 0x000F_FFFF_FFFF_FFFF != 0
+    unusable_operand_d(a, a).unwrap_or((a ^ 0x8000_0000_0000_0000, Flags::NONE))
 }
 
 #[cfg(test)]
@@ -1562,9 +1422,7 @@ mod tests {
 
     #[test]
     fn snan_operand_sets_invalid_and_canonicalizes() {
-        // Single SNaN (legacy MIPS: exponent all 1s, mantissa MSB clear, nonzero).
-        let snan = 0x7FA0_0000u32;
-        assert!(is_snan_s(snan));
+        let snan = 0x7FC0_0000u32;
         let (r, f) = add_s(snan, 1.0f32.to_bits(), 0);
         assert!(f.invalid, "SNaN operand -> Invalid");
         assert_eq!(r, CANON_QNAN_S, "result is canonical quiet NaN");
@@ -1587,8 +1445,7 @@ mod tests {
         let (r, f) = neg_s(3.5f32.to_bits());
         assert_eq!(r, (-3.5f32).to_bits());
         assert_eq!(f, Flags::default());
-        // abs/neg of an SNaN signals Invalid.
-        let (r, f) = neg_s(0x7FA0_0000);
+        let (r, f) = neg_s(0x7FC0_0000);
         assert!(f.invalid);
         assert_eq!(r, CANON_QNAN_S);
     }

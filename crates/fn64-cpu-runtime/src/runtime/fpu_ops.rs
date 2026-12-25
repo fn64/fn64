@@ -5,13 +5,7 @@
 //! are unchanged.
 
 use super::*;
-
-#[inline]
-fn is_snan32(bits: u32) -> bool {
-    // VR4300 User's Manual p.151 uses the legacy convention: fraction MSB 1
-    // denotes signaling NaN, opposite the modern IEEE host convention.
-    bits & 0x7F80_0000 == 0x7F80_0000 && bits & 0x007F_FFFF != 0 && bits & 0x0040_0000 != 0
-}
+use crate::fpu::{is_denormal_d, is_denormal_s, is_snan_d, is_snan_s};
 
 #[inline]
 fn is_qnan32(bits: u32) -> bool {
@@ -19,25 +13,8 @@ fn is_qnan32(bits: u32) -> bool {
 }
 
 #[inline]
-fn is_subnormal32(bits: u32) -> bool {
-    bits & 0x7F80_0000 == 0 && bits & 0x007F_FFFF != 0
-}
-
-#[inline]
-fn is_snan64(bits: u64) -> bool {
-    bits & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000
-        && bits & 0x000F_FFFF_FFFF_FFFF != 0
-        && bits & 0x0008_0000_0000_0000 != 0
-}
-
-#[inline]
 fn is_qnan64(bits: u64) -> bool {
     bits & 0x7FF0_0000_0000_0000 == 0x7FF0_0000_0000_0000 && bits & 0x0007_FFFF_FFFF_FFFF != 0
-}
-
-#[inline]
-fn is_subnormal64(bits: u64) -> bool {
-    bits & 0x7FF0_0000_0000_0000 == 0 && bits & 0x000F_FFFF_FFFF_FFFF != 0
 }
 
 /// Round an `f32` to the nearest integer, ties to even — the FPU's default
@@ -218,7 +195,7 @@ impl RecompContext {
         if exponent == 0xFF {
             return if fraction == 0 {
                 Ok(sign | 0x7FF0_0000_0000_0000)
-            } else if is_snan32(bits) {
+            } else if is_snan_s(bits) {
                 self.record_fpu_exception(SingleFpuCause::Invalid)?;
                 Ok(D_QNAN)
             } else {
@@ -256,7 +233,7 @@ impl RecompContext {
         if exponent == 0x7FF {
             return if fraction == 0 {
                 Ok(sign | S_INFINITY)
-            } else if is_snan64(bits) {
+            } else if is_snan_d(bits) {
                 self.record_fpu_exception(SingleFpuCause::Invalid)?;
                 Ok(S_QNAN)
             } else {
@@ -402,8 +379,8 @@ impl RecompContext {
         let bits = self.fs_bits(fs);
         self.try_fpu_to_i32_raw(
             f32::from_bits(bits) as f64,
-            is_snan32(bits),
-            is_qnan32(bits) || is_subnormal32(bits) || f32::from_bits(bits).is_infinite(),
+            is_snan_s(bits),
+            is_qnan32(bits) || is_denormal_s(bits) || f32::from_bits(bits).is_infinite(),
             fixed_mode,
         )
     }
@@ -417,8 +394,8 @@ impl RecompContext {
         let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i32_raw(
             f64::from_bits(bits),
-            is_snan64(bits),
-            is_qnan64(bits) || is_subnormal64(bits) || f64::from_bits(bits).is_infinite(),
+            is_snan_d(bits),
+            is_qnan64(bits) || is_denormal_d(bits) || f64::from_bits(bits).is_infinite(),
             fixed_mode,
         )
     }
@@ -432,8 +409,8 @@ impl RecompContext {
         let bits = self.fs_bits(fs);
         self.try_fpu_to_i64_raw(
             f32::from_bits(bits) as f64,
-            is_snan32(bits),
-            is_qnan32(bits) || is_subnormal32(bits) || f32::from_bits(bits).is_infinite(),
+            is_snan_s(bits),
+            is_qnan32(bits) || is_denormal_s(bits) || f32::from_bits(bits).is_infinite(),
             fixed_mode,
         )
     }
@@ -447,8 +424,8 @@ impl RecompContext {
         let bits = self.fs_d_bits(fs);
         self.try_fpu_to_i64_raw(
             f64::from_bits(bits),
-            is_snan64(bits),
-            is_qnan64(bits) || is_subnormal64(bits) || f64::from_bits(bits).is_infinite(),
+            is_snan_d(bits),
+            is_qnan64(bits) || is_denormal_d(bits) || f64::from_bits(bits).is_infinite(),
             fixed_mode,
         )
     }
@@ -783,7 +760,7 @@ impl RecompContext {
         false
     }
 
-    /// ABS.S: `fd = |fs|` (sign-bit op; Invalid only on an SNaN operand).
+    /// ABS.S: `fd = |fs|`.
     #[inline]
     #[must_use]
     pub fn fpu_abs_s(&mut self, fd: u8, fs: u8) -> bool {
@@ -795,7 +772,7 @@ impl RecompContext {
         false
     }
 
-    /// NEG.S: `fd = -fs` (sign-bit op; Invalid only on an SNaN operand).
+    /// NEG.S: `fd = -fs`.
     #[inline]
     #[must_use]
     pub fn fpu_neg_s(&mut self, fd: u8, fs: u8) -> bool {
@@ -996,8 +973,8 @@ impl RecompContext {
         self.try_fpu_compare(
             f32::from_bits(a) as f64,
             f32::from_bits(b) as f64,
-            is_snan32(a),
-            is_snan32(b),
+            is_snan_s(a),
+            is_snan_s(b),
             cond,
         )
     }
@@ -1009,8 +986,8 @@ impl RecompContext {
         self.try_fpu_compare(
             f64::from_bits(a),
             f64::from_bits(b),
-            is_snan64(a),
-            is_snan64(b),
+            is_snan_d(a),
+            is_snan_d(b),
             cond,
         )
     }
