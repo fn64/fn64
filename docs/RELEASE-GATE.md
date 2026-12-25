@@ -881,6 +881,15 @@ native archives, `framebuffer`, `audio`, `memory`, `unsupported_instrumentation`
 all 13 `closure` counts, `execution_destinations`, and all RSP/RDP payload
 digests remained byte-for-byte identical.
 
+On 2026-12-25 (#1157), ten synthetic captures per build gave one changed
+byte in the 10,213-byte DeviceState image relative to `e0df34c78`. At
+zero-based offset 10,058 the RSP's saved `dp_status` changed from 0x01 to
+0x29 (XBUS with PIPE_BUSY and START_GCLK). The live DPC register at the
+boundary was 0x01 in both. Only the DeviceState digest, artifact root and
+report hash changed. On Studio the pinned archives use mode 0640 for their
+object members. Building with `umask 027` reproduced them. With `umask 022`
+each archive differed by one byte in its member mode (0644).
+
 On 2026-12-22 the Studio SDK 27.3 v37 comparison after the PIF rejection
 change differed only in `unsupported_instrumentation.sha256` and the derived
 `report_sha256`. The new registry digest matches the generated runtime table

@@ -198,19 +198,31 @@ fn with_peer<R>(
     check(&|| crate::simulation_state_digest().unwrap())
 }
 
-/// The value may change only with the digest's domain, because recordings hold
-/// such digests. This is the one of version 2 (#1150).
+/// Recordings pin the v2 digest for the same state. The post-IPL3 chip
+/// defaults changed in #1157, so also recreate the original #1150 state.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
         select_clock(TimingRevision::Block);
-        let hex: String = digest()
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hex = || {
+            digest()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
         assert_eq!(
-            hex,
+            hex(),
+            "139567c8a698c0dab05bb6adae73a40fe171d1d5be3442c015bd21d5a974d6b3"
+        );
+        // Broadcast the old DELAY and RAS_INTERVAL to all four chips.
+        assert!(crate::pi::write_raw_mmio_word(
+            0xffff_ffff_a3f8_0008,
+            0x1808_1808
+        ));
+        assert!(crate::pi::write_raw_mmio_word(0xffff_ffff_a3f8_0018, 0));
+        assert_eq!(
+            hex(),
             "c51b953a9f16bad5166c050dfcf7cab00f445fa8a13f75172fec1be332ba9d6a"
         );
     });

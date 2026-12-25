@@ -200,7 +200,7 @@ mod tests {
     impl SettingsSink for CountingRawBackend {}
 
     #[test]
-    fn dp_buffer_uses_o32_aligned_u64_and_reaches_idle_end_pointer() {
+    fn dp_buffer_uses_o32_aligned_u64_and_reaches_end_without_full_sync() {
         let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
         let calls = Rc::new(Cell::new(0));
         crate::set_render_backend(Box::new(CountingRawBackend(Rc::clone(&calls))), rdram.len());
@@ -217,7 +217,7 @@ mod tests {
             assert_eq!(snapshot.dpc_start, 0x1000);
             assert_eq!(snapshot.dpc_end, 0x1080);
             assert_eq!(snapshot.dpc_current, 0x1080);
-            assert_eq!(snapshot.dpc_status, 0);
+            assert_eq!(snapshot.dpc_status, 0x28);
             assert_eq!(snapshot.pending_dpc, None);
         });
     }
@@ -423,7 +423,7 @@ mod tests {
         unsafe { osDpSetStatus_recomp(std::ptr::null_mut(), &mut set) };
         let mut get = ctx_zeroed();
         unsafe { osDpGetStatus_recomp(std::ptr::null_mut(), &mut get) };
-        assert_eq!(get.r2, 0x07);
+        assert_eq!(get.r2, 0x87);
     }
 
     #[test]

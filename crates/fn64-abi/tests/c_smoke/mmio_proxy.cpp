@@ -215,14 +215,15 @@ int main(int argc, char** argv) {
 
     // A byte store to the low lane of DPC_STATUS must carry the public
     // command bit into the live fabric, proving subword writes do not mutate
-    // only the generated-C sparse mirror.
+    // only the generated-C sparse mirror. Buffer-ready stays high.
     MEM_B(3, UINT64_C(0xFFFFFFFFA410000C)) = UINT8_C(0x08);
     if (static_cast<uint8_t>(MEM_BU(3, UINT64_C(0xFFFFFFFFA410000C))) !=
-            UINT8_C(0x02)) {
+            UINT8_C(0x82)) {
         return 37;
     }
     MEM_B(3, UINT64_C(0xFFFFFFFFA410000C)) = UINT8_C(0x04);
-    if (static_cast<uint8_t>(MEM_BU(3, UINT64_C(0xFFFFFFFFA410000C))) != 0) {
+    if (static_cast<uint8_t>(MEM_BU(3, UINT64_C(0xFFFFFFFFA410000C))) !=
+            UINT8_C(0x80)) {
         return 38;
     }
 

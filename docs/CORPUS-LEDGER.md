@@ -1180,6 +1180,8 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 874357a98 | MULT multiplies 64 bits of `rs` by 35 bits of `rt`. It used to take the low word of each, which differs only for operands that are not sign-extended (#1154, HARDWARE-AMBIGUITY 50). | None known; the corpus was not run |
 | ceb6e9abc | With 32-bit addresses, a TLB entry has to match the region and bits 39 to 32 of an address below 0x8000_0000, User mode uses the low word, and a KSEG address that is not sign-extended raises an address error. fn64 used to take a zero-extended address for a sign-extended one and refuse the rest (#1154, HARDWARE-AMBIGUITY 51). | Rows that use zero-extended KSEG pointers. None known; the corpus was not run |
 | 4be436bf1 | A 64-bit operation raises Reserved Instruction in 32-bit User and Supervisor mode. Only DMFC0 and DMTC0 did (#1154, HARDWARE-AMBIGUITY 52). Simulation protocol 19. | Rows that run outside kernel mode. None known; the corpus was not run. Every script stamped with protocol 18 |
+| cff13df50 | MI repeat fills the selected bytes of an RDRAM row. Boot DELAY, RAS_INTERVAL and uncached RDRAM register selection change (#1157). | Rows that use MI repeat or probe RDRAM configuration. The corpus was not run |
+| cb25aaf29 | DPC_STATUS reports command buffer ready and keeps the clock and pipeline active until FullSync (#1157). Simulation protocol 20. | Rows that poll DPC_STATUS. The corpus was not run. Every script stamped with protocol 19 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
