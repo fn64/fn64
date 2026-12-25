@@ -148,7 +148,7 @@ fn run_word(
         None => SteppedWord::fetch(ctx, mem, bank, at),
     };
     if let Ok(word) = &word {
-        wait(live, open_step(at, false, slot), word.issue(ctx), ctx, mem);
+        wait(live, open_step(at, false, slot), word.issue(ctx, mem), ctx, mem);
     }
     // A word that does not run still pays its base cycle.
     let replaced = |next, entry, preemption| Ran {

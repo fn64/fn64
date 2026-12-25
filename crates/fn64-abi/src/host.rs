@@ -2424,10 +2424,14 @@ mod simulation_digest {
         // session with exact caches.
         #[cfg(feature = "recomp-rs")]
         if let Some(caches) = fn64_cpu_runtime::primary_cache::snapshot() {
-            let fn64_cpu_runtime::primary_cache::PrimaryCacheSnapshot { data_tags, data_words } =
-                caches;
+            let fn64_cpu_runtime::primary_cache::PrimaryCacheSnapshot {
+                data_tags,
+                data_words,
+                code_words,
+            } = caches;
             state.field(&data_tags);
             state.field(&data_words);
+            state.field(&code_words);
         }
 
         let mut sha = Sha256::new();

@@ -140,6 +140,10 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/origin.rs", include_bytes!("origin.rs")),
     ("src/primary_cache.rs", include_bytes!("primary_cache.rs")),
     (
+        "src/primary_cache/code_tests.rs",
+        include_bytes!("primary_cache/code_tests.rs"),
+    ),
+    (
         "src/primary_cache/tests.rs",
         include_bytes!("primary_cache/tests.rs"),
     ),

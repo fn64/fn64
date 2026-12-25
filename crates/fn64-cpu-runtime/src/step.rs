@@ -106,6 +106,8 @@ pub struct SteppedWord {
     slot: Option<PendingSlot>,
     pc: CodeAddress,
     physical: u32,
+    /// Whether the fetch goes through the instruction cache.
+    cached: bool,
     word: u32,
     instruction: Instruction,
 }
@@ -165,7 +167,7 @@ impl PendingSlot {
     /// slot that cannot be fetched costs nothing: the annul drops the fault.
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     pub fn annulled_refill(&self, ctx: &RecompContext, mem: &Rdram<'_>) -> u32 {
-        SteppedWord::fetch_slot(ctx, mem, *self).map_or(0, |word| word.refill())
+        SteppedWord::fetch_slot(ctx, mem, *self).map_or(0, |word| word.refill(mem))
     }
 
     /// Let the annulled slot pass and return what follows it.
@@ -249,13 +251,24 @@ impl SteppedWord {
             Err(DynamicMappedErrorV1::Fetch { fault, .. }) => return Err(fault),
             Err(error) => unreachable!("reading a live word admits nothing: {error}"),
         };
+        let physical = live.physical_address;
+        let (cached, word) = crate::primary_cache::with_exact(|caches| {
+            let Some(caches) = caches else {
+                return (!pc.uncached(), live.word);
+            };
+            let cached = ctx.cached_fetch_address(pc.get()).is_some();
+            let in_line = physical ^ ctx.re_xor(4) as u32;
+            let held = cached.then(|| caches.code_word(pc.low().get(), in_line)).flatten();
+            (cached, held.unwrap_or(live.word))
+        });
         Ok(Self {
             bank,
             slot,
             pc,
-            physical: live.physical_address,
-            word: live.word,
-            instruction: decode(live.word),
+            physical,
+            cached,
+            word,
+            instruction: decode(word),
         })
     }
 
@@ -263,8 +276,8 @@ impl SteppedWord {
     /// runs: refill, interlock with the last executed word, own latency.
     /// They are added up; UM 4.7.3 lets some of them overlap. An exception of
     /// the EX stage comes before the last two (UM 4.7.7).
-    pub fn issue(&self, ctx: &RecompContext) -> u32 {
-        let refill = self.refill();
+    pub fn issue(&self, ctx: &RecompContext, mem: &Rdram<'_>) -> u32 {
+        let refill = self.refill(mem);
         if semantic::raises_before_stalls(self.instruction, ctx) {
             return refill;
         }
@@ -276,8 +289,20 @@ impl SteppedWord {
         semantic::raises(self.word, ctx, mem)
     }
 
-    fn refill(&self) -> u32 {
-        self.pc.fetch_cost(self.physical)
+    fn refill(&self, mem: &Rdram<'_>) -> u32 {
+        if !self.cached {
+            return cpi::UNCACHED_FETCH_EXTRA_CYCLES;
+        }
+        let va = self.pc.low().get();
+        let cycles = cpi::cached_fetch_cost(va, self.physical);
+        if cycles != 0 {
+            crate::primary_cache::with_exact(|caches| {
+                if let Some(caches) = caches {
+                    caches.fill_code(va, self.physical, mem);
+                }
+            });
+        }
+        cycles
     }
 
     /// Run the word in the current cycle. A device access happens in that

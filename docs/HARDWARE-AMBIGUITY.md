@@ -1983,7 +1983,7 @@ that path.
   manual; here they check the operand and do nothing else.
 - **Not modelled in play.** The bytes of a line, so stale instructions never run.
   The data cache: its operations check the operand and leave TagLo alone. The next
-  entry has a mode for checks that does both. No mode has the time a Fill or a
+  entry has a mode for checks that keeps both. No mode has the time a Fill or a
   write back takes on the bus. In the whole-function lanes `CACHE` does nothing.
 - **Affected ROMs.** None known. The corpus was not searched for operands that
   are misaligned or unmapped.
@@ -1994,12 +1994,19 @@ that path.
 
 - **Decision** (`crates/fn64-cpu-runtime/src/primary_cache.rs`). In play RDRAM
   holds what every line would. A session with `CacheModel::Exact`
-  (`fn64-k10-probe --exact-cache`) keeps the bytes of the data cache: 512 lines of
-  16 bytes, found by VA[12:4] and tagged with PA[31:12]. A miss first writes the
-  old line back if it is valid and dirty, to the page in its tag, then reads the
-  new one from RDRAM. A store makes the line dirty. DMA, the RSP, the RDP and
-  uncached accesses see RDRAM only.
-- **What the operations leave.** Whether a line is dirty is separate from its tag
+  (`fn64-k10-probe --exact-cache`) keeps the bytes of both. The data cache has 512
+  lines of 16 bytes, found by VA[12:4] and tagged with PA[31:12]. A miss first
+  writes the old line back if it is valid and dirty, to the page in its tag, then
+  reads the new one from RDRAM. A store makes the line dirty. DMA, the RSP, the
+  RDP and uncached accesses see RDRAM only.
+- **Instructions.** The instruction cache has 512 lines of 32 bytes with the tags
+  of entry 57. A miss, also that of an annulled slot, reads the whole line from
+  RDRAM, whatever a dirty data line holds, in the cycle the fetch starts. Fill does
+  the same. A hit runs the word in the line, so code that was changed in RDRAM runs
+  as it was until the line is invalidated or replaced. Hit Write Back writes the 32
+  bytes to RDRAM if the line holds the operand, and the line stays valid. Index
+  Store Tag and the invalidates leave the bytes, so a tag can bring old ones back.
+- **What the operations leave in a data line.** Whether a line is dirty is separate from its tag
   and does not show in TagLo.
 
   | Operation | Writes back | Valid | Dirty | Page |
@@ -2021,7 +2028,11 @@ that path.
   uncached). MIT nemu64-test 3.0.0
   ([dcache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cache/dcache.rs),
   [dcache_cache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/dcache_cache.rs))
-  checks every row of the table.
+  checks every row of the table, and
+  [icache.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cache/icache.rs)
+  and
+  [icache_functional.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop0/icache_functional.rs)
+  the instructions.
 - **Alternatives.** ISC ares
   ([dcache.cpp](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/cpu/dcache.cpp),
   [interpreter-ipu.cpp](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/cpu/interpreter-ipu.cpp))
@@ -2030,7 +2041,7 @@ that path.
   tests.
 - **Not settled.** Cached accesses outside RDRAM go to the device, as in play; on
   hardware they would transfer a line. A write back to a page outside RDRAM, which
-  needs Index Store Tag, stops the run.
+  needs Index Store Tag, stops the run, and so does an instruction Fill from there.
 - **Not modelled.** The time of a miss or a write back in the data cache.
 - **Affected ROMs.** None in play, which has none of this. The corpus was not run
   with exact caches.

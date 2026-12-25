@@ -116,7 +116,7 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
                         break;
                     }
                 };
-                stall += word.issue(&ctx);
+                stall += word.issue(&ctx, &mem);
                 match word.execute(&mut ctx, &mut mem) {
                     Stepped::Done(run) => run,
                     Stepped::Branch(pending) if pending.annulled() => {

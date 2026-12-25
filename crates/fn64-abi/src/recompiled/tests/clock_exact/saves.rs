@@ -214,7 +214,7 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     late_phase[phase] = 2;
     // Exact caches with no lines.
     let mut empty_caches = state.clone();
-    empty_caches.splice(caches..=caches, [[1].as_slice(), &[0; 16]].concat());
+    empty_caches.splice(caches..=caches, [[1].as_slice(), &[0; 24]].concat());
     for (altered, reason) in [
         (older_revision, "another CPU clock"),
         (short_cache, "instruction cache"),

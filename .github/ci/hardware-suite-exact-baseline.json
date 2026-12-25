@@ -3,35 +3,7 @@
  "rom_sha256": "ede399c109041b1358fdeee4b5961e9132770eb344a09fb7ba4eaf3f19eaec07",
  "stopped_in": null,
  "checks": 4715,
- "failed": {
-  "icache: Modify cached": [
-   ""
-  ],
-  "icache: Modify cached (second instruction)": [
-   ""
-  ],
-  "icache: Self-modifying code within basic block (single write)": [
-   "(false, 3, 7)"
-  ],
-  "icache: Cache(IndexInvalidate)": [
-   ""
-  ],
-  "icache: Cache(HitInvalidate)": [
-   ""
-  ],
-  "icache: Cache(Fill)": [
-   ""
-  ],
-  "icache: Cache(HitWriteBack)": [
-   ""
-  ],
-  "ICACHE: uncached patch does not affect fetched line until invalidate": [
-   ""
-  ],
-  "CACHE icache hit writeback (0x18) pushes line to RAM": [
-   ""
-  ]
- },
+ "failed": {},
  "passed": [
   "StartupTest",
   "Unaligned LW exception",
@@ -475,6 +447,9 @@
   "cache: Hit Write Back Invalidate keeps dirty flag",
   "cache: Index Write Back Invalidate keeps dirty flag",
   "cache: Conflicting CacheLineIndex vs Ptag",
+  "icache: Modify cached",
+  "icache: Modify cached (second instruction)",
+  "icache: Self-modifying code within basic block (single write)",
   "icache: Modify target of branch",
   "icache: Modify target of branch (from within delay slot)",
   "icache: Self-modifying code within basic block (with explicit dcache HitWriteBack)",
@@ -482,7 +457,11 @@
   "icache: Self-modifying code within basic block (with implicit dcache write back (SW))",
   "icache: Self-modifying code within basic block (with implicit dcache write back (SWL))",
   "icache: Self-modifying code within basic block (with i-cache invalidation)",
+  "icache: Cache(IndexInvalidate)",
+  "icache: Cache(HitInvalidate)",
+  "icache: Cache(Fill)",
   "icache: Cache(IndexStoreTag)",
+  "icache: Cache(HitWriteBack)",
   "cart: Read32",
   "cart: Read16",
   "cart: Read8",
@@ -533,7 +512,9 @@
   "CACHE icache index invalidate clears valid (TagLo via load tag)",
   "CACHE icache hit invalidate clears valid when line hits",
   "ICACHE: fetch matches instruction words in RAM",
+  "ICACHE: uncached patch does not affect fetched line until invalidate",
   "CACHE icache fill (0x14) loads line from memory",
+  "CACHE icache hit writeback (0x18) pushes line to RAM",
   "DCACHE: cached LW observes word written uncached",
   "DCACHE: cached LW stale after uncached SW until invalidate",
   "DCACHE: hit writeback pushes dirty line to RAM",

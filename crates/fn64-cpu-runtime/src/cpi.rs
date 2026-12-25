@@ -18,7 +18,8 @@
 //!
 //! Sources: NEC VR4300 User's Manual U10504EJ7V0UM00 ("UM") and the n64brew
 //! VR4300 page. Data-cache misses, uncached data accesses and FPU early-out
-//! are data-dependent and not modeled here.
+//! are data-dependent and not modeled here. [`crate::primary_cache`] keeps the
+//! bytes of the lines for a run that asked for them.
 
 use std::cell::Cell;
 use std::num::NonZeroU32;
@@ -49,7 +50,7 @@ pub const UNCACHED_FETCH_EXTRA_CYCLES: u32 = 9 + RDRAM_ACCESS_CYCLES;
 
 const ICACHE_LINE_SHIFT: u32 = 5;
 pub(crate) const ICACHE_LINE_BYTES: u32 = 1 << ICACHE_LINE_SHIFT;
-const ICACHE_LINES: usize = 512;
+pub(crate) const ICACHE_LINES: usize = 512;
 /// Beside the page frame number in a tag. An invalid line keeps its number.
 const ICACHE_TAG_VALID: u32 = 1 << 31;
 const ICACHE_TAG_PFN: u32 = 0xF_FFFF;
@@ -74,7 +75,7 @@ impl ICacheLine {
 
 /// UM p.276: the I-cache is virtually indexed, by VA[13:5].
 #[inline]
-fn line_index(va: u32) -> usize {
+pub(crate) fn line_index(va: u32) -> usize {
     (va >> ICACHE_LINE_SHIFT) as usize % ICACHE_LINES
 }
 
@@ -555,7 +556,8 @@ pub(crate) const TAG_LO_PFN_SHIFT: u32 = 8;
 
 /// Run `CACHE op, vaddr`. A fault changes nothing. RDRAM holds what every cache
 /// line would, so only the tags of the instruction cache change; the data cache
-/// has none here. `turn` is the running turn of the block clock up to this
+/// has none here. [`crate::primary_cache`] has the bytes of both for a run that
+/// asked for them. `turn` is the running turn of the block clock up to this
 /// instruction; on the issue clock its line is in already.
 ///
 /// UM p.405: bits [1:0] select the cache (0 = primary instruction), bits [4:2]
@@ -574,6 +576,27 @@ pub fn cache_instruction(
     if let Some(turn) = turn {
         turn.fetch_ahead();
     }
+    instruction_line_operation(ctx, op, vaddr, pa);
+    Ok(())
+}
+
+/// What an operation does with the bytes of its instruction-cache line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineTransfer {
+    None,
+    /// The line gets those at the operand.
+    Fill,
+    /// They go to the operand, which the line holds.
+    WriteBack,
+}
+
+/// Do to the tag what the operation `op >> 2` does. Its operand is at `pa`.
+pub(crate) fn instruction_line_operation(
+    ctx: &mut RecompContext,
+    op: u8,
+    vaddr: u64,
+    pa: u32,
+) -> LineTransfer {
     let (pfn, valid) = (pa >> 12, (pa >> 12) | ICACHE_TAG_VALID);
     with_icache(|tags| {
         let slot = &tags[line_index(vaddr as u32)];
@@ -595,13 +618,17 @@ pub fn cache_instruction(
             // Hit Invalidate.
             4 if slot.get() == valid => slot.set(pfn),
             // Fill.
-            5 => slot.set(valid),
-            // Hit Write Back stores bytes that RDRAM already has. 3 and 7 name
-            // no operation.
+            5 => {
+                slot.set(valid);
+                return LineTransfer::Fill;
+            }
+            // Hit Write Back.
+            6 if slot.get() == valid => return LineTransfer::WriteBack,
+            // 3 and 7 name no operation.
             _ => {}
         }
-    });
-    Ok(())
+        LineTransfer::None
+    })
 }
 
 /// Start a new run with a cold instruction cache.

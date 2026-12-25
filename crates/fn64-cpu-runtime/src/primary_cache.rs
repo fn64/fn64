@@ -1,4 +1,4 @@
-//! The bytes in the VR4300's data cache, for a run that asked for them (#1160).
+//! The bytes in the VR4300's caches, for a run that asked for them (#1160).
 //!
 //! Play has none: RDRAM holds what every line would. A session with exact
 //! caches runs every word through [`crate::step`], which hands the semantic
@@ -6,9 +6,12 @@
 //! sees. DMA, the RSP and the RDP read and write it past the caches, as on
 //! hardware, and a dirty line reaches it only when it is written back.
 //!
-//! UM p.274: 8 KiB, direct-mapped, 16-byte lines, indexed by VA[12:4], tagged
-//! with PA[31:12]. `docs/HARDWARE-AMBIGUITY.md`, entry 58, has the source of
-//! what each operation leaves in a line.
+//! UM p.274: the data cache has 8 KiB, direct-mapped, in 16-byte lines indexed by
+//! VA[12:4] and tagged with PA[31:12]. The instruction cache has 16 KiB in
+//! 32-byte lines; [`crate::cpi`] keeps its tags for every run, and only its bytes
+//! are here. It is filled from RDRAM, whatever a dirty data line holds.
+//! `docs/HARDWARE-AMBIGUITY.md`, entry 58, has the source of what each operation
+//! leaves in a line.
 //!
 //! Cached accesses to anything but RDRAM go to the device, as in play. No miss
 //! costs time here; see [`crate::cpi`].
@@ -20,13 +23,16 @@
 
 use std::cell::RefCell;
 
-use crate::cpi::{self, TurnFetch, TAG_LO_PFN_SHIFT, TAG_LO_VALID};
+use crate::cpi::{
+    self, ICacheLine, LineTransfer, TurnFetch, ICACHE_LINES, TAG_LO_PFN_SHIFT, TAG_LO_VALID,
+};
 use crate::data_bus::DataBus;
-use crate::runtime::{DataAccessError, DataAccessKind, Rdram, RecompContext};
+use crate::runtime::{trap_unsupported, DataAccessError, DataAccessKind, Rdram, RecompContext};
 
 const DATA_LINES: usize = 512;
 const DATA_LINE_SHIFT: u32 = 4;
 const DATA_LINE_WORDS: usize = 4;
+const CODE_LINE_WORDS: usize = 8;
 const PAGE_BYTES: u32 = 1 << 12;
 const PFN_MASK: u32 = 0xF_FFFF;
 
@@ -67,15 +73,35 @@ fn data_index(vaddr: u64) -> usize {
     (vaddr >> DATA_LINE_SHIFT) as usize % DATA_LINES
 }
 
-/// The contents of the caches. [`crate::cpi`] keeps the instruction cache's
-/// tags, which every run has.
+/// The contents of the caches, but for the tags of the instruction cache.
 pub(crate) struct PrimaryCaches {
     data: [DataLine; DATA_LINES],
+    /// What each instruction line was last filled with, valid or not.
+    code: [[u32; CODE_LINE_WORDS]; ICACHE_LINES],
 }
 
 impl PrimaryCaches {
     fn cold() -> Box<Self> {
-        Box::new(Self { data: [DataLine::default(); DATA_LINES] })
+        Box::new(Self {
+            data: [DataLine::default(); DATA_LINES],
+            code: [[0; CODE_LINE_WORDS]; ICACHE_LINES],
+        })
+    }
+
+    /// The word a fetch from `va` finds in its line, if the line holds `pa`.
+    pub(crate) fn code_word(&self, va: u32, pa: u32) -> Option<u32> {
+        cpi::lines_resident(va, &[ICacheLine::new(pa)])
+            .then(|| self.code[cpi::line_index(va)][pa as usize / 4 % CODE_LINE_WORDS])
+    }
+
+    /// Read the line around `pa` into the one that `va` picks. The caller has
+    /// set its tag.
+    pub(crate) fn fill_code(&mut self, va: u32, pa: u32, rdram: &Rdram<'_>) {
+        self.code[cpi::line_index(va)] = rdram.read_line(pa).unwrap_or_else(|| {
+            trap_unsupported(format!(
+                "an instruction-cache line would be filled from {pa:#010x}, outside RDRAM"
+            ))
+        });
     }
 
     /// Guest memory behind these caches.
@@ -298,11 +324,21 @@ impl DataBus for CachedBus<'_, '_, '_> {
         vaddr: u64,
         turn: Option<TurnFetch<'_>>,
     ) -> Result<(), DataAccessError> {
-        if op & 3 != 1 {
-            return cpi::cache_instruction(ctx, op, vaddr, turn);
-        }
+        assert!(turn.is_none(), "exact caches are stepped and have no turns");
         let pa = cpi::cache_operand(ctx, vaddr)?;
-        self.caches.data_operation(ctx, op, vaddr, pa, self.rdram);
+        let va = vaddr as u32;
+        match op & 3 {
+            0 => match cpi::instruction_line_operation(ctx, op, vaddr, pa) {
+                LineTransfer::None => {}
+                LineTransfer::Fill => self.caches.fill_code(va, pa, self.rdram),
+                LineTransfer::WriteBack => {
+                    self.rdram.write_line(pa, &self.caches.code[cpi::line_index(va)]);
+                }
+            },
+            1 => self.caches.data_operation(ctx, op, vaddr, pa, self.rdram),
+            // The secondary caches, which the VR4300 lacks.
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -329,6 +365,8 @@ pub struct PrimaryCacheSnapshot {
     pub data_tags: Vec<u32>,
     /// The words of each data line in turn.
     pub data_words: Vec<u32>,
+    /// The words of each instruction line. [`cpi::icache_tags`] has the tags.
+    pub code_words: Vec<u32>,
 }
 
 const SAVED_VALID: u32 = 1 << 31;
@@ -337,9 +375,10 @@ const SAVED_DIRTY: u32 = 1 << 30;
 impl PrimaryCacheSnapshot {
     /// Whether the caches of this build could hold it.
     pub fn is_possible(&self) -> bool {
-        let Self { data_tags, data_words } = self;
+        let Self { data_tags, data_words, code_words } = self;
         data_tags.len() == DATA_LINES
             && data_words.len() == DATA_LINES * DATA_LINE_WORDS
+            && code_words.len() == ICACHE_LINES * CODE_LINE_WORDS
             && data_tags.iter().all(|tag| tag & !(SAVED_VALID | SAVED_DIRTY | PFN_MASK) == 0)
     }
 }
@@ -355,6 +394,7 @@ pub fn snapshot() -> Option<PrimaryCacheSnapshot> {
         Some(PrimaryCacheSnapshot {
             data_tags: caches.data.iter().map(tag).collect(),
             data_words: caches.data.iter().flat_map(|line| line.words).collect(),
+            code_words: caches.code.as_flattened().to_vec(),
         })
     })
 }
@@ -374,6 +414,7 @@ pub fn restore(saved: Option<&PrimaryCacheSnapshot>) {
                 words: words.try_into().expect("a line of words"),
             };
         }
+        caches.code.as_flattened_mut().copy_from_slice(&saved.code_words);
         caches
     }));
 }
@@ -383,5 +424,7 @@ pub(crate) fn with_exact<R>(run: impl FnOnce(Option<&mut PrimaryCaches>) -> R) -
     EXACT.with_borrow_mut(|caches| run(caches.as_deref_mut()))
 }
 
+#[cfg(test)]
+mod code_tests;
 #[cfg(test)]
 mod tests;

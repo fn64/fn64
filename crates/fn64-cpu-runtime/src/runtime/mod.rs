@@ -1930,10 +1930,33 @@ impl RecompContext {
         vaddr: u64,
         access: DataAccessKind,
     ) -> Result<Option<u32>, DataAccessError> {
-        const UNCACHED: u32 = 2;
         let route = self
             .classify_data_address(vaddr)
             .map_err(|()| DataAccessError::AddressError { vaddr, access })?;
+        self.cached_route(vaddr, route, access)
+    }
+
+    /// [`Self::cached_data_address`] for a fetch from `vaddr`, which must
+    /// translate.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    pub(crate) fn cached_fetch_address(&self, vaddr: u64) -> Option<u32> {
+        let access = DataAccessKind::Load;
+        let cached = if self.is_wide_fetch_in_32_bit_mode(vaddr) {
+            self.wide_fetch_route(vaddr)
+                .and_then(|route| self.cached_route(vaddr, route, access))
+        } else {
+            self.cached_data_address(vaddr, access)
+        };
+        cached.expect("the fetch has been translated")
+    }
+
+    fn cached_route(
+        &self,
+        vaddr: u64,
+        route: AddressRoute,
+        access: DataAccessKind,
+    ) -> Result<Option<u32>, DataAccessError> {
+        const UNCACHED: u32 = 2;
         let (physical, coherency) = match route {
             AddressRoute::DirectVirtual(address) if address & (1 << 29) != 0 => return Ok(None),
             AddressRoute::DirectVirtual(address) => {
@@ -1960,7 +1983,7 @@ impl RecompContext {
         &self,
         vaddr: u64,
     ) -> Result<TranslatedInstructionAddress, DataAccessError> {
-        if WidePc::new(vaddr).is_some() && !self.has_64_bit_addresses(self.cpu_mode()) {
+        if self.is_wide_fetch_in_32_bit_mode(vaddr) {
             return self.translate_wide_fetch_in_32_bit_mode(vaddr);
         }
         self.translate_fetch(vaddr, || {
@@ -1968,33 +1991,41 @@ impl RecompContext {
         })
     }
 
+    #[inline]
+    fn is_wide_fetch_in_32_bit_mode(&self, vaddr: u64) -> bool {
+        WidePc::new(vaddr).is_some() && !self.has_64_bit_addresses(self.cpu_mode())
+    }
+
     /// Unlike a load, a fetch from 0x8000_0000 up ignores that `vaddr` is not
     /// sign-extended: its low word picks the segment. In a mapped one a TLB
     /// entry has to match all of it (`docs/HARDWARE-AMBIGUITY.md`, entry 42).
-    #[cold]
-    fn translate_wide_fetch_in_32_bit_mode(
-        &self,
-        vaddr: u64,
-    ) -> Result<TranslatedInstructionAddress, DataAccessError> {
-        let access = DataAccessKind::Load;
+    fn wide_fetch_route(&self, vaddr: u64) -> Result<AddressRoute, DataAccessError> {
         let in_upper_half = vaddr & 0x8000_0000 != 0;
         let segment = if in_upper_half {
             crate::GuestPc::new(vaddr as u32).sign_extended()
         } else {
             vaddr
         };
-        let physical = match self.classify_data_address(segment) {
-            Err(()) => return Err(DataAccessError::AddressError { vaddr, access }),
-            Ok(AddressRoute::DirectVirtual(address)) => address as u32 & 0x1fff_ffff,
-            Ok(AddressRoute::DirectPhysical(physical)) => physical,
-            Ok(AddressRoute::Mapped { address, extended }) => {
-                let address = if in_upper_half { vaddr } else { address };
-                let scan =
-                    self.translate_mapped_data_address_diagnostic(vaddr, address, access, extended);
-                match trap_undefined_translation(scan)? {
-                    TranslatedDataAddress::Mapped(physical) => physical,
-                    direct => unreachable!("a TLB entry gave {direct:?}"),
-                }
+        match self.classify_data_address(segment) {
+            Err(()) => Err(DataAccessError::AddressError { vaddr, access: DataAccessKind::Load }),
+            Ok(AddressRoute::Mapped { extended, .. }) if in_upper_half => {
+                Ok(AddressRoute::Mapped { address: vaddr, extended })
+            }
+            Ok(route) => Ok(route),
+        }
+    }
+
+    #[cold]
+    fn translate_wide_fetch_in_32_bit_mode(
+        &self,
+        vaddr: u64,
+    ) -> Result<TranslatedInstructionAddress, DataAccessError> {
+        let physical = match self.wide_fetch_route(vaddr)? {
+            AddressRoute::DirectVirtual(address) => address as u32 & 0x1fff_ffff,
+            AddressRoute::DirectPhysical(physical) => physical,
+            AddressRoute::Mapped { address, extended } => {
+                let scan = self.scan_tlb(vaddr, address, DataAccessKind::Load, extended);
+                trap_undefined_translation(scan)?.physical
             }
         };
         Ok(TranslatedInstructionAddress::new(physical))
