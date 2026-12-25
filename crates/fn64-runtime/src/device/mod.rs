@@ -149,9 +149,9 @@ pub const SP_DEFERRED_STATUS_COMMANDS: u32 = SP_SIGNAL_COMMANDS | SP_INTR_COMMAN
 
 /// Decoded effect of a mutually-exclusive clear/set command bit pair.
 ///
-/// On N64 `SP_STATUS`, setting both the clear and set bits of the same pair
-/// (such as `SP_CLR_HALT | SP_SET_HALT` or `SP_CLR_INTR | SP_SET_INTR`) is a
-/// hardware no-op.
+/// On N64 `SP_STATUS`, setting both the clear and set bits of the same pair is
+/// a hardware no-op. That holds for HALT, INTR, SSTEP, INTBREAK and every
+/// signal (nemu64-test `registers.rs`; ares `n64/rsp/io.cpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExclusiveClearSetCommand {
     Clear,
@@ -179,6 +179,26 @@ pub const fn sp_status_command_sets_halt(command: u32) -> bool {
         decode_exclusive_clear_set(command, SP_CLR_HALT, SP_SET_HALT),
         Some(ExclusiveClearSetCommand::Set)
     )
+}
+
+/// Apply an `SP_STATUS` command to every status bit that a plain clear/set pair
+/// owns: SSTEP, INTBREAK and the eight signals. HALT, BROKE and MI's SP
+/// interrupt have effects beyond their bit and stay with the caller.
+pub fn apply_sp_status_flag_commands(status: &mut u32, command: u32) {
+    let signals = (0..8).map(|signal| (9 + 2 * signal, SP_STATUS_SIGNAL_0 << signal));
+    for (clear_bit, flag) in [
+        (5, SP_STATUS_SINGLE_STEP),
+        (7, SP_STATUS_INTERRUPT_ON_BREAK),
+    ]
+    .into_iter()
+    .chain(signals)
+    {
+        match decode_exclusive_clear_set(command, 1 << clear_bit, 2 << clear_bit) {
+            Some(ExclusiveClearSetCommand::Clear) => *status &= !flag,
+            Some(ExclusiveClearSetCommand::Set) => *status |= flag,
+            None => {}
+        }
+    }
 }
 
 /// One SP_STATUS signal command at a cumulative master-cycle offset from kick.

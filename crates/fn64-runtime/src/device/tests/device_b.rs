@@ -1228,6 +1228,23 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
     #[test]
+    fn sp_status_ignores_a_pair_with_both_bits_set() {
+        let mut fabric = fabric();
+        let pairs = [(5, SP_STATUS_SINGLE_STEP), (7, SP_STATUS_INTERRUPT_ON_BREAK)]
+            .into_iter()
+            .chain((0..8).map(|signal| (9 + 2 * signal, SP_STATUS_SIGNAL_0 << signal)));
+        for (clear_bit, state) in pairs {
+            let (clear, set) = (1 << clear_bit, 2 << clear_bit);
+            for (command, expected) in
+                [(set, state), (clear | set, state), (clear, 0), (clear | set, 0)]
+            {
+                fabric.write_mmio(SP_STATUS_REG, command).unwrap();
+                assert_eq!(fabric.sp_status() & state, expected, "command {command:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn sp_status_conflicting_halt_and_intr_pairs_are_noops_from_both_states() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0x100);

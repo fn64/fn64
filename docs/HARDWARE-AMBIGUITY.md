@@ -1727,3 +1727,19 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** LFV with element 1 from a window whose bytes 1 and 15 differ in
   bit 0.
+
+## 48. DPC_STATUS commands with both bits of a pair
+
+- **Decision** (`apply_dpc_status_mode_commands` in
+  `crates/fn64-runtime/src/device/mod.rs`, `RspMachine::write_dp_status`). For the
+  XBUS, FREEZE and FLUSH pairs of `DPC_STATUS` the set bit wins. For every pair of
+  `SP_STATUS` the flag stays as it was.
+- **Sources.** MIT nemu64-test 3.0.0
+  ([registers.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp/registers.rs))
+  settles `SP_STATUS` and has no such test for `DPC_STATUS`. ISC `ares` (read
+  2026-12-25) agrees on the first (`n64/rsp/io.cpp`) and lets the set bit win for
+  the second (`n64/rdp/io.cpp`).
+- **Alternatives.** Leave a `DPC_STATUS` flag alone as well.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** Write both bits of each `DPC_STATUS` pair with the flag clear, then
+  with it set.

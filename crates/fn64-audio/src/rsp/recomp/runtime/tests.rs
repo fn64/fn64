@@ -1314,6 +1314,32 @@ fn mtc0_sp_status_conflicting_halt_and_intr_pairs_are_noops_and_sequence_tracks_
 }
 
 #[test]
+fn mtc0_sp_status_ignores_a_pair_with_both_bits_set() {
+    use fn64_runtime::device::{SP_STATUS_INTERRUPT_ON_BREAK, SP_STATUS_SINGLE_STEP};
+
+    let mut rdram = vec![0u8; 16];
+    let mut m = RspMachine::new(&mut rdram);
+    let pairs = [
+        (5, SP_STATUS_SINGLE_STEP),
+        (7, SP_STATUS_INTERRUPT_ON_BREAK),
+    ]
+    .into_iter()
+    .chain((0..8).map(|signal| (9 + 2 * signal, 1 << (7 + signal))));
+    for (clear_bit, state) in pairs {
+        let (clear, set) = (1 << clear_bit, 2 << clear_bit);
+        for (command, expected) in [
+            (set, state),
+            (clear | set, state),
+            (clear, 0),
+            (clear | set, 0),
+        ] {
+            m.write_cp0(4, command);
+            assert_eq!(m.sp_status() & state, expected, "command {command:#x}");
+        }
+    }
+}
+
+#[test]
 fn dma_kick_without_address_writes_reuses_the_latched_addresses() {
     let mut rdram = vec![0u8; 0x1000];
     write_rdram_word(&mut rdram, 0x200, 0x1111_1111);

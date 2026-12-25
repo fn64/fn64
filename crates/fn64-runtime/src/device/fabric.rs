@@ -2301,23 +2301,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             }
             None => {}
         }
-        apply_device_clear_set_pair(&mut self.sp_status, command, 5, 6, SP_STATUS_SINGLE_STEP);
-        apply_device_clear_set_pair(
-            &mut self.sp_status,
-            command,
-            7,
-            8,
-            SP_STATUS_INTERRUPT_ON_BREAK,
-        );
-        for signal in 0..8 {
-            apply_device_clear_set_pair(
-                &mut self.sp_status,
-                command,
-                9 + signal * 2,
-                10 + signal * 2,
-                1 << (7 + signal),
-            );
-        }
+        apply_sp_status_flag_commands(&mut self.sp_status, command);
         self.observe_sp(crate::rcp_trace::SpEdge::AfterWrite, Some(command));
     }
 

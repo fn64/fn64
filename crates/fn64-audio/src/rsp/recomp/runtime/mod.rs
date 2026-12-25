@@ -1642,12 +1642,7 @@ impl<'a> RspMachine<'a> {
             }
             None => {}
         }
-        set_clear_pair(&mut self.sp_status, command, 5, 6, 5); // single step
-        set_clear_pair(&mut self.sp_status, command, 7, 8, 6); // interrupt on break
-        for signal in 0..8 {
-            let clear = 9 + signal * 2;
-            set_clear_pair(&mut self.sp_status, command, clear, clear + 1, 7 + signal);
-        }
+        fn64_runtime::device::apply_sp_status_flag_commands(&mut self.sp_status, command);
     }
 
     fn write_dp_status(&mut self, command: u32) {
