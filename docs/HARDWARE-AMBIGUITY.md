@@ -1606,3 +1606,19 @@ that path.
 - **Capture.** Run the suite's TLB tests on a console, then jump to
   0x1_8000_0000 plus a KSEG0 offset, and to an unmapped 0x1_0000_1000, with KX
   clear.
+
+## 43. The implementation number in FCR0
+
+- **Decision** (`RecompContext::read_fcr` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). CFC1 from FCR0 reads 0xA00:
+  implementation 0x0A, revision 0.
+- **Sources.** They disagree. The *VR4300 User's Manual* (7.2.5, p. 216) prints
+  implementation 0x0B, and N64brew ("VR4300", read 2026-12-24) says that every
+  VR4300 reports 0x0B, with revision 0 on retail units. MIT nemu64-test 3.0.0
+  ([cop1/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cop1/mod.rs),
+  `CFC1CTC1_0`) reads the register before and after a write and expects 0xA00
+  both times. ISC `ares` (`n64/cpu/cpu.hpp`, read 2026-12-24) has 0x0A too. The
+  test is the only one of these that executes the instruction, so fn64 follows it.
+- **Alternatives.** 0xB00, as fn64 had.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** Run that test on a console.

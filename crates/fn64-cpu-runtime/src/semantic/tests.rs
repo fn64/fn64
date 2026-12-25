@@ -1968,7 +1968,7 @@
         assert_eq!(ctx.r(5), 0x89AB_CDEF_0123_4567);
         assert_eq!(ctx.read_fcr(31), 0x0180_007F);
         assert_eq!(ctx.r(7), 0x0180_007F);
-        assert_eq!(ctx.r(8), 0x0000_0B00);
+        assert_eq!(ctx.r(8), 0x0000_0A00);
     }
 
     #[test]

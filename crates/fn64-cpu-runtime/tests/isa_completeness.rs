@@ -386,7 +386,7 @@ fn fcsr_rounding_modes_flags_and_all_compare_predicates() {
     const FLAG_V: u32 = 1 << 6;
 
     let mut ctx = RecompContext::new();
-    assert_eq!(ctx.read_fcr(0) >> 8 & 0xFF, 0x0B);
+    assert_eq!(ctx.read_fcr(0) >> 8 & 0xFF, 0x0A);
     ctx.write_fcr(31, 0x0180_007F);
     assert!(!ctx.fcsr_exception_pending());
     for exception in 0..5 {

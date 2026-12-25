@@ -268,8 +268,8 @@ compare funct 30–3F decode. The compare low nibble implements all sixteen
 F/UN/EQ/UEQ/OLT/ULT/OLE/ULE/SF/NGLE/SEQ/NGL/LT/NGE/LE/NGT predicates,
 including unordered/signaling invalid behavior.
 
-FCR0 reports VR4300 implementation `0x0B`; FCR31 preserves FS, condition,
-Cause, Enable, Flag, and RM fields. CVT.W/L and all fixed rounding instructions
+FCR0 reports VR4300 implementation `0x0A` (`docs/HARDWARE-AMBIGUITY.md`,
+entry 43); FCR31 preserves FS, condition, Cause, Enable, Flag, and RM fields. CVT.W/L and all fixed rounding instructions
 obey RM/fixed direction, return the integer-indefinite value on invalid, set
 Cause and sticky Flag bits, and trap loudly when enabled.
 

@@ -621,7 +621,7 @@ fn fcr_cases() -> Vec<Case> {
             ],
             status: CU1,
             args: [u64::MAX, 0x0100_0003, 0, 0],
-            want: returns(0xb00, 0x0100_0003),
+            want: returns(0xa00, 0x0100_0003),
         })
         .collect()
 }

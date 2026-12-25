@@ -1193,8 +1193,9 @@ impl RecompContext {
     #[inline]
     pub fn read_fcr(&self, idx: u8) -> u32 {
         match idx {
-            // VR4300 implementation number 0x0B, revision zero.
-            0 => 0x0000_0B00,
+            // Implementation 0x0A, revision 0. The manual prints 0x0B
+            // (docs/HARDWARE-AMBIGUITY.md, entry 43).
+            0 => 0x0000_0A00,
             31 => (self.fcsr & !(1 << 23)) | ((self.fpu_cond as u32) << 23),
             _ => trap_unsupported(format!("reserved COP1 control register FCR{idx}")),
         }
