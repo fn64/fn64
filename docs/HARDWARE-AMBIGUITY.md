@@ -1127,24 +1127,30 @@ that path.
   FREEZE and change XBUS in the write that clears it, with a different fill
   color at the same offset in RDRAM and DMEM. Repeat with a whole latched list.
 
-## 25. Reserved COP0 function codes
+## 25. Reserved COP0 encodings that do nothing
 
 - **Decision.** A COP0 word with the CO bit set and a function code other than
   TLBR, TLBWI, TLBWR, TLBP and ERET needs COP0 access and then does nothing.
   Code 0x10, the R3000's `RFE`, raises Reserved Instruction. The decoder
   (`crates/fn64-cpu-runtime/src/decoder/dispatch.rs`) ignores bits 6 to 24, as
-  it does for the five real functions.
+  it does for the five real functions. CFC0 (rs 2) and CTC0 (rs 6) need COP0
+  access and do nothing either: CFC0 leaves its register alone. The other rs
+  values below 0x10 that name no move or branch raise Reserved Instruction.
 - **Sources.** MIT nemu64-test 3.0.0
   ([reserved.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/exception_instructions/reserved.rs))
-  expects this for all 59 codes and calls it VR4300 behaviour. ISC `ares`
-  (`n64/cpu/decoder.cpp`, read 2026-12-24) does the same. The *VR4300 User's
-  Manual* does not say what a reserved code does. It leaves the encodings
-  undefined.
+  expects this for all 59 codes and calls it VR4300 behaviour. It expects no
+  exception from CFC0 and CTC0 either (`COP0RecognisedSubOpcodesDoNotTrap`). ISC
+  `ares` (`n64/cpu/decoder.cpp`, read 2026-12-24) does the same for both. The
+  *VR4300 User's Manual* (Figure 16-1, pp. 544 and 545) marks the CO=1 codes as
+  invalid without a Reserved Instruction exception, and 0x10 as raising one. Its
+  row of rs values marks the reserved ones, but not CF and CT. Yet CFCz is "not
+  valid for CP0" (p. 406), and nothing says what it then does.
 - **Alternatives.** Raise Reserved Instruction for every code, as fn64 did.
 - **Affected ROMs.** None known; the corpus was not searched. nemu64-test uses
   codes 0x20 and 0x2C at start-up to look for an emulator.
-- **Capture.** Run that test on a console. Nothing here has measured bits 6 to
-  24, which the test always leaves zero.
+- **Capture.** Run those tests on a console. Nothing here has measured bits 6 to
+  24, which the first test always leaves zero, nor a CFC0 or CTC0 with a register
+  in it.
 
 ## 26. State an ELF program finds at its entry point
 

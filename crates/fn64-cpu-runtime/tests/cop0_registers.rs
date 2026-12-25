@@ -1,7 +1,8 @@
 //! Moves to and from every COP0 register, and the Cause of an exception, in the
-//! interpreter and in compiled native code.
+//! interpreter and in compiled native code. Some also run in the dynamic lane, on
+//! both clocks, and one word at a time.
 //!
-//! Both lanes are held to one table of values, because comparing them with each
+//! The lanes are held to one table of values, because comparing them with each
 //! other cannot find a wrong result that they share. The fields are those of the
 //! VR4300 User's Manual (5.4, 6.3). What the manual leaves open is as
 //! n64-systemtest (MIT) `src/tests/cop0/mod.rs` and
@@ -15,6 +16,8 @@ use std::process::Command;
 mod support;
 use support::current_dev_interpreter_link_spec;
 
+use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
+use fn64_cpu_runtime::step::{CodeAddress, Stepped, SteppedWord};
 use fn64_cpu_runtime::{
     run_bank, BankId, BlockExit, BlockRun, CodeBank, CodeCatalog, CpuFault, CpuFaultKind,
     DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
@@ -419,6 +422,46 @@ fn mode_cases() -> Vec<Case> {
                 status,
                 args: [0xffff_ffff_8765_4321, 0, 0, 0],
                 want: refused.map_or(done, |fault| raises(fault, true)),
+            });
+        }
+    }
+    cases
+}
+
+/// CFC0 and CTC0 need COP0 and then do nothing. The reserved moves beside them
+/// raise Reserved Instruction where COP0 is usable.
+fn cop0_control_move_cases() -> Vec<Case> {
+    const UNUSABLE: Raised = ("CoprocessorUnusable Some(0)", 11, 0);
+    const RESERVED: Raised = ("ReservedInstruction None", 10, 0);
+    let mut cases = Vec::new();
+    for rs in [2, 3, 6, 7] {
+        for (status, slot) in [
+            (0, false),
+            (0, true),
+            (USER | CU0, false),
+            (USER, false),
+            (USER, true),
+        ] {
+            if status == USER && rs & 1 != 0 {
+                continue;
+            }
+            let word = 0x4000_0000 | rs << 21 | V0 << 16 | EPC << 11;
+            cases.push(Case {
+                name: format!("COP0 with rs {rs}, status {status:#x}, slot {slot}"),
+                words: if slot {
+                    vec![JR_RA, word]
+                } else {
+                    vec![word, JR_RA, NOP]
+                },
+                status,
+                args: [0; 4],
+                want: if status == USER {
+                    raises(UNUSABLE, slot)
+                } else if rs & 1 != 0 {
+                    raises(RESERVED, slot)
+                } else {
+                    returns(0x2222_2222_2222_2222, 0x3333_3333_3333_3333)
+                },
             });
         }
     }
@@ -1085,18 +1128,31 @@ fn compare_cases() -> Vec<Case> {
 
 fn cases() -> Vec<Case> {
     let mut cases = register_cases();
-    cases.extend(ll_addr_cases());
     cases.extend(tlb_cases());
     cases.extend(mode_cases());
     cases.extend(cause_cases());
     cases.extend(compare_cases());
     cases.extend(cop1_alignment_cases());
     cases.extend(odd_double_cases());
-    cases.extend(fcr_cases());
     cases.extend(cop2_cases());
     cases.extend(device_cases());
-    cases.extend(jump_cases());
+    cases.extend(cases_for_every_lane());
+    cases
+}
+
+fn cases_for_every_lane() -> Vec<Case> {
+    let mut cases = jump_cases();
     cases.extend(wide_jump_cases());
+    cases.extend(cases_for_the_stepper());
+    cases
+}
+
+/// The jump cases say how the block lanes count a jump in a slot. The stepper
+/// counts it word by word.
+fn cases_for_the_stepper() -> Vec<Case> {
+    let mut cases = ll_addr_cases();
+    cases.extend(fcr_cases());
+    cases.extend(cop0_control_move_cases());
     cases
 }
 
@@ -1129,6 +1185,50 @@ fn in_the_dynamic_lane(case: &Case) -> (String, String) {
     )
 }
 
+/// The lane that runs one word at a time, for the issue clock.
+fn in_the_stepper(case: &Case) -> (String, String) {
+    let bank = BankId::new(BANK);
+    let end = VRAM + 4 * case.words.len() as u32;
+    report(
+        case.status,
+        case.args,
+        &case.words,
+        |key, budget, ctx, mem| {
+            let mut pc = CodeAddress::current(ctx, key.pc);
+            let mut done = 0;
+            while done < budget.get() {
+                let mut stepped = SteppedWord::fetch(ctx, mem, bank, pc)?.execute(ctx, mem);
+                while let Stepped::Branch(slot) = stepped {
+                    done += 1;
+                    stepped = if slot.annulled() {
+                        Stepped::Done(slot.annul(ctx))
+                    } else {
+                        SteppedWord::fetch_slot(ctx, mem, slot)?.execute(ctx, mem)
+                    };
+                }
+                let Stepped::Done(run) = stepped else {
+                    unreachable!("a branch is followed by its slot")
+                };
+                done += run.instructions;
+                match run.exit {
+                    BlockExit::Checkpoint(next) if (VRAM..end).contains(&next.pc.get()) => {
+                        pc = CodeAddress::current(ctx, next.pc);
+                    }
+                    BlockExit::Checkpoint(next) => {
+                        let exit = BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: next.pc,
+                        };
+                        return Ok::<_, CpuFault>(BlockRun::new(exit, done));
+                    }
+                    exit => return Ok(BlockRun::new(exit, done)),
+                }
+            }
+            panic!("{} did not end", case.name)
+        },
+    )
+}
+
 /// Every case that ends otherwise than its table says, so one run shows them all.
 /// The lanes book the stalls of an instruction in different places, so only a
 /// case that says how many it wants is held to them.
@@ -1154,9 +1254,24 @@ fn the_interpreter_moves_cop0_registers_like_the_hardware() {
 }
 
 #[test]
-fn the_dynamic_lane_runs_jumps_in_delay_slots_like_the_hardware() {
-    let cases: Vec<_> = jump_cases().into_iter().chain(wide_jump_cases()).collect();
-    let wrong = mismatches(cases.iter().map(|case| (case, in_the_dynamic_lane(case).0)));
+fn the_dynamic_lane_ends_like_the_hardware() {
+    // This lane and the stepper fetch their words from KSEG0, which user mode
+    // may not.
+    let mut cases = cases_for_every_lane();
+    cases.retain(|case| case.status & USER == 0);
+    for issue_clock in [None, Some(TransferPolicy::Carry)] {
+        set_issue_timing(issue_clock);
+        let wrong = mismatches(cases.iter().map(|case| (case, in_the_dynamic_lane(case).0)));
+        assert!(wrong.is_empty(), "\n{issue_clock:?}\n{wrong}");
+    }
+    set_issue_timing(None);
+}
+
+#[test]
+fn the_stepper_ends_like_the_hardware() {
+    let mut cases = cases_for_the_stepper();
+    cases.retain(|case| case.status & USER == 0);
+    let wrong = mismatches(cases.iter().map(|case| (case, in_the_stepper(case).0)));
     assert!(wrong.is_empty(), "\n{wrong}");
 }
 

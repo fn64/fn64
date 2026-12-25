@@ -428,6 +428,8 @@ pub fn decode(w: u32) -> Instruction {
                         rt: rt(w),
                         cop0d: cop0d(w),
                     },
+                    // CFC0 and CTC0.
+                    0x02 | 0x06 => ReservedCop0 { word: w },
                     0x08 => match rt(w) & 0x3 {
                         0 => Bc0f { off: imm_s(w) },
                         1 => Bc0t { off: imm_s(w) },

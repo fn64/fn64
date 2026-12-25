@@ -171,11 +171,12 @@ write and honors an encoded `rd=0`.
 ## COP0
 
 MFC0, DMFC0, MTC0, DMTC0, BC0F/T/FL/TL, TLBR, TLBWI, TLBWR, TLBP, and ERET
-all decode. The other CO=1 function codes decode as `ReservedCop0`: they need
-COP0 access and then do nothing, except code 0x10, which raises Reserved
-Instruction (`docs/HARDWARE-AMBIGUITY.md`, entry 25). Code discovery and the
-whole-ROM recompiler still count both kinds as undecodable, because compilers
-never emit them and their words are also the floats 32.0 to 512.0.
+all decode. CFC0, CTC0 and the other CO=1 function codes decode as
+`ReservedCop0`: they need COP0 access and then do nothing, except code 0x10,
+which raises Reserved Instruction (`docs/HARDWARE-AMBIGUITY.md`, entry 25). Code
+discovery and the whole-ROM recompiler still count both kinds as undecodable,
+because compilers never emit them and their words are also the floats 3.0 to
+512.0.
 
 MFC0, DMFC0, MTC0 and DMTC0 reach all 32 registers in the generated and the
 interpreted lanes, from one table (`src/runtime/cop0.rs`) with the field widths

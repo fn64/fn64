@@ -284,6 +284,19 @@ fn reserved_cop0_functions_decode_as_no_ops_except_the_old_rfe_slot() {
 }
 
 #[test]
+fn cfc0_and_ctc0_decode_as_no_ops_and_the_reserved_moves_do_not() {
+    for rs in [2u32, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15] {
+        let word = 0x4000_0000 | rs << 21 | 0x0002_7000;
+        let expected = match rs {
+            2 | 6 => Instruction::ReservedCop0 { word },
+            _ => Instruction::Unknown { word },
+        };
+        assert_eq!(decode(word), expected, "{word:#010x}");
+        assert!(expected.is_unassigned_encoding(), "{word:#010x}");
+    }
+}
+
+#[test]
 fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
     let cop0_words = [
         0x4002_4800, // MFC0
@@ -300,6 +313,8 @@ fn every_decoded_cop0_shape_requires_kernel_or_cu0() {
         0x4200_0008, // TLBP
         0x4200_0018, // ERET
         0x4200_0020, // reserved CO=1 function
+        0x4040_0000, // CFC0
+        0x40C0_0000, // CTC0
     ];
     for word in cop0_words {
         let instruction = decode(word);
