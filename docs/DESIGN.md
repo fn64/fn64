@@ -4154,13 +4154,21 @@ batch counting loops.
   lines and may wrap once; a transfer longer than the whole part traps. In the
   public PI register convention, `PI_WR_LEN` starts device-to-RDRAM and
   `PI_RD_LEN` starts RDRAM-to-device; a ROM write is a loud typed rejection.
-  For raw ROM reads into 8-byte-aligned RDRAM, PI writes the final
-  halfword in full if it reaches the end of the 128-byte buffer or comes
-  after the first block. A 2 KiB RDRAM page boundary can end that block
-  early. Admission, timing and completion share the resulting byte span.
-  Misaligned first-block holes remain unmodeled (n64brew
-  [Peripheral Interface](https://n64brew.dev/wiki/Peripheral_Interface),
-  “Internal process” and “Internal process: first block”).
+  `fn64_runtime::pi_blocks::PiBlocks` says where every device-to-RDRAM
+  transfer puts its bytes, raw or managed, from ROM, SRAM, FlashRAM or open
+  bus. The PI moves at most 128 bytes at a time, ends a block at a 2 KiB RDRAM
+  page, and fetches whole halfwords. It writes an odd last byte's halfword in
+  full after the first block or at the end of the buffer. A misaligned first
+  block loses its last two, four or six bytes, so RDRAM keeps a hole; if that
+  block had fewer than eight bytes, the second loses as many. The request keeps
+  the length the guest asked for. `PiDmaRequest::rdram_end` bounds what it can
+  touch, which can pass `dram_addr + len` by up to six bytes. At completion
+  `PI_CART_ADDR` moves by the bytes fetched and `PI_DRAM_ADDR` to the next
+  eight-byte boundary, so a length write alone continues the transfer. Sources:
+  n64brew [Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface),
+  "DMA Transfers"; ISC ares `n64/pi/dma.cpp`; MIT n64-systemtest
+  `src/tests/cart_memory/dma.rs`. Entry 46 of `docs/HARDWARE-AMBIGUITY.md` has
+  what they leave open.
   The managed API reports that read-only rejection at submission, whereas the
   raw ABI traps at its length-register boundary; that public API distinction is
   retained rather than relabeled as timed transfer parity.

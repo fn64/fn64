@@ -1731,7 +1731,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// Shim entry path. Raw MMIO converges here after latching its registers.
     pub fn start_pi_dma(&mut self, request: PiDmaRequest) -> Result<(), DeviceFault> {
         let (physical, deadline) = self.preflight_pi_dma(request)?;
-        self.pi_cart_addr = physical;
+        self.pi_cart_addr = physical & !1;
         self.admit_pi_dma(request, deadline);
         Ok(())
     }

@@ -517,39 +517,40 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
         }
         let base = dram_addr.offset() as usize;
         let byte_len = len as usize;
+        let blocks = fn64_runtime::pi_blocks::PiBlocks::new(dram_addr.offset(), len);
         match direction {
             fn64_runtime::DmaDirection::ToRdram => match self.flash.mode {
                 FlashMode::SiliconId => {
-                    let mut buf = vec![0u8; byte_len];
+                    let mut buf = vec![0u8; blocks.fetched() as usize];
                     for (i, slot) in buf.iter_mut().enumerate() {
                         *slot = self
                             .flash
                             .silicon_id_byte_at((dom2_offset as usize).wrapping_add(i));
                     }
-                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                    blocks.write(rdram, &buf);
                 }
                 FlashMode::Status => {
                     let status = self.flash.status;
-                    let mut buf = vec![0u8; byte_len];
+                    let mut buf = vec![0u8; blocks.fetched() as usize];
                     for (i, slot) in buf.iter_mut().enumerate() {
                         let byte_index = (dom2_offset as usize).wrapping_add(i);
                         *slot = if byte_index & 1 == 0 { 0 } else { status };
                     }
-                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                    blocks.write(rdram, &buf);
                 }
                 FlashMode::LoadBytePage => {
                     let page = self.flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
-                    let mut buf = vec![0u8; byte_len];
+                    let mut buf = vec![0u8; blocks.fetched() as usize];
                     for (i, slot) in buf.iter_mut().enumerate() {
                         *slot = page[((dom2_offset as usize).wrapping_add(i)) & (FLASH_PAGE_SIZE - 1)];
                     }
-                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                    blocks.write(rdram, &buf);
                 }
                 FlashMode::ReadArray => {
                     let array_offset = self.flash.array_byte_offset(dom2_offset);
-                    let mut buf = vec![0u8; byte_len];
+                    let mut buf = vec![0u8; blocks.fetched() as usize];
                     pi_dma.sram_read_into(array_offset, &mut buf);
-                    rdram.dma_write_bytes(fn64_runtime::DmaWriterChannel::Pi, base, &buf);
+                    blocks.write(rdram, &buf);
                     pi_dma.push_save_operation(fn64_runtime::SaveOperationEvent {
                         at,
                         device: fn64_runtime::SaveType::FlashRam,

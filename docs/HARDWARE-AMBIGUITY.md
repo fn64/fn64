@@ -1675,3 +1675,31 @@ that path.
 - **Affected ROMs.** None known; the corpus was not searched. An LWL and LWR pair
   gives the same register as before, because the LWL has already sign-extended it.
 - **Capture.** Run those tests on a console, also with Status.KX clear.
+
+## 46. What a PI DMA leaves in its address registers
+
+- **Decision** (`PiBlocks` in `crates/fn64-runtime/src/pi_blocks.rs`, used by
+  `DeviceFabric` at completion).
+  1. After a device-to-RDRAM transfer `PI_CART_ADDR` is past the last halfword
+     fetched and `PI_DRAM_ADDR` is on the next eight-byte boundary. Both change
+     when the transfer completes, not block by block.
+  2. A transfer the guest resets leaves both at the values it started with.
+  3. After an RDRAM-to-device transfer both stay as written.
+  4. An odd length that ends one byte before a block cut by an RDRAM page keeps
+     its odd length. Only the end of the 128-byte buffer rounds it up.
+- **Sources.** The final values in 1 are settled: n64brew
+  ([Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface), "Followup
+  transfers") and MIT nemu64-test 3.0.0
+  ([dma.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cart_memory/dma.rs)).
+  n64brew also says that the registers move during the transfer. For 3 it expects
+  reads and writes to behave alike and says nobody has tested it; ISC `ares`
+  (`n64/pi/dma.cpp`, `PI::dmaRead`, read 2026-12-25) leaves both alone. For 4
+  n64brew and ares agree. A formula in the test rounds up there too, but none of
+  its values reaches the case. No source covers 2.
+- **Alternatives.** Move both registers after RDRAM-to-device as well. Move them
+  per block, as hardware does, which needs a time for each block.
+- **Affected ROMs.** None known; the corpus was not searched. A guest that writes
+  both addresses before every transfer cannot tell.
+- **Capture.** Read both registers in a loop during a long transfer, after a
+  reset halfway through one, and after a transfer in each direction. Then read 61
+  bytes into an address ending in 0x7c2.

@@ -709,8 +709,8 @@ pub(crate) fn start_timed_pi_dma(
     }
     if request.len > 0 && crate::has_gpu_resident_ranges() {
         let start = request.dram_addr.offset();
-        let end = start
-            .checked_add(request.len)
+        let end = request
+            .rdram_end()
             .expect("PI DMA RDRAM range end overflow");
         let range = fn64_render::ir::PhysicalRange::try_new(start, end)
             .expect("validated nonzero PI DMA RDRAM span must form a valid PhysicalRange");
@@ -1526,9 +1526,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 .pending_pi_request()
                 .expect("PI length write succeeded without a pending transfer");
             let end = request
-                .dram_addr
-                .offset()
-                .checked_add(request.len)
+                .rdram_end()
                 .expect("raw PI DMA RDRAM range overflow") as usize;
             assert!(
                 end <= rdram_len,

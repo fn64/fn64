@@ -30,6 +30,7 @@ use fn64_cpu_runtime::{
     GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
     TranslatedInstructionAddress, RDRAM_LEN,
 };
+use fn64_runtime::pi_blocks::PiBlocks;
 use fn64_runtime::{Ipl3Build, IplBootGlobals, TvType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2012,9 +2013,11 @@ fn execute_boot_capture_run_isolated(
             (state.pending_pi_dma.take(), state.pending_si_dma.take())
         });
         if let Some(dma) = pending_dma {
-            apply_synchronous_pi_dma(&rom.bytes, &mut mem, dma)?;
+            let blocks = apply_synchronous_pi_dma(&rom.bytes, &mut mem, dma)?;
             ACTIVE_BOOT_CAPTURE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.pi_dram_addr = blocks.dram_end() & 0x00ff_fffe;
+                    state.pi_cart_addr = state.pi_cart_addr.wrapping_add(blocks.fetched());
                     state.mi_intr |= MI_INTR_PI;
                 }
             });
@@ -2279,15 +2282,10 @@ fn apply_synchronous_pi_dma(
     rom_bytes: &[u8],
     mem: &mut Rdram<'_>,
     dma: PendingPiDma,
-) -> Result<(), BootCaptureError> {
-    let Some(dram_end) = dma.dram_phys.checked_add(dma.len) else {
-        return Err(BootCaptureError::InvalidPiDma {
-            rom_offset: dma.rom_offset,
-            dram_phys: dma.dram_phys,
-            len: dma.len,
-        });
-    };
-    let Some(rom_end) = dma.rom_offset.checked_add(dma.len) else {
+) -> Result<PiBlocks, BootCaptureError> {
+    let blocks = PiBlocks::new(dma.dram_phys, dma.len);
+    let dram_end = blocks.written_end().unwrap_or(dma.dram_phys);
+    let Some(rom_end) = dma.rom_offset.checked_add(blocks.fetched()) else {
         return Err(BootCaptureError::InvalidPiDma {
             rom_offset: dma.rom_offset,
             dram_phys: dma.dram_phys,
@@ -2302,13 +2300,15 @@ fn apply_synchronous_pi_dma(
         });
     }
     let slice = &rom_bytes[dma.rom_offset as usize..rom_end as usize];
-    let raw = mem.as_mut_slice();
-    for (idx, &byte) in slice.iter().enumerate() {
-        let phys = (dma.dram_phys as usize) + idx;
-        raw[phys ^ 3] = byte;
+    for run in blocks.runs() {
+        let raw = mem.as_mut_slice();
+        let fetched = &slice[run.fetched as usize..][..run.len as usize];
+        for (phys, &byte) in (run.dram as usize..).zip(fetched) {
+            raw[phys ^ 3] = byte;
+        }
+        notify_pi_dma_write(run.dram, run.len);
     }
-    notify_pi_dma_write(dma.dram_phys, dma.len);
-    Ok(())
+    Ok(blocks)
 }
 
 /// Commit a CPU-initiated SP DMA at the instruction boundary. RDRAM->SP marks
@@ -3111,6 +3111,22 @@ mod tests {
                 "synthetic_boot_entry",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_captured_pi_dma_leaves_the_hole_of_a_misaligned_first_block() {
+        let rom: Vec<u8> = (1..=16).collect();
+        let mut bytes = [0u8; 32];
+        let mut mem = Rdram::new(&mut bytes);
+        let dma = PendingPiDma {
+            dram_phys: 0x12,
+            rom_offset: 2,
+            len: 5,
+        };
+        let blocks = apply_synchronous_pi_dma(&rom, &mut mem, dma).unwrap();
+        assert_eq!((blocks.fetched(), blocks.dram_end()), (6, 0x18));
+        let written: Vec<u8> = (0x10..0x18).map(|at| mem.as_mut_slice()[at ^ 3]).collect();
+        assert_eq!(written, [0, 0, 3, 4, 5, 0, 0, 0]);
     }
 
     #[test]

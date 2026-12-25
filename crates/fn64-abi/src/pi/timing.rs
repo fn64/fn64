@@ -882,34 +882,28 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     .copied()
                     .expect("PI hardware completed without OS-side completion metadata");
                 pi_complete_cursor += 1;
-                if let (
-                    DmaDirection::ToRdram,
-                    fn64_runtime::PiDeviceAddress::RomOffset(rom_offset),
-                ) = (completion.direction, completion.device)
+                if let (Some(blocks), fn64_runtime::PiDeviceAddress::RomOffset(rom_offset)) =
+                    (completion.blocks(), completion.device)
                 {
                     if let Some(static_off) =
-                        sections.plan_static_mirror(rom_offset, completion.len)
+                        sections.plan_static_mirror(rom_offset, blocks.fetched())
                     {
-                        let mut bytes = vec![0u8; completion.len as usize];
+                        let mut bytes = vec![0u8; blocks.fetched() as usize];
                         pi_dma.read_rom_dma_bytes(rom_offset, &mut bytes);
                         let storage =
                             unsafe { fn64_runtime::RdramPtr::from_storage_ptr(pending.rdram) };
-                        let mirror = RdramAddr::from_offset(static_off);
-                        for (index, byte) in bytes.into_iter().enumerate() {
-                            unsafe {
-                                storage.write_u8(
-                                    mirror
-                                        .checked_add(
-                                            u32::try_from(index)
-                                                .expect("PI mirror length exceeds u32"),
-                                        )
-                                        .expect("PI mirror logical address overflow"),
-                                    byte,
-                                );
+                        for run in blocks.runs() {
+                            let mirror = static_off
+                                .checked_add(run.dram - completion.dram_addr.offset())
+                                .filter(|at| at.checked_add(run.len).is_some())
+                                .expect("PI mirror logical address overflow");
+                            let run_bytes = &bytes[run.fetched as usize..][..run.len as usize];
+                            for (at, &byte) in (mirror..).zip(run_bytes) {
+                                unsafe { storage.write_u8(RdramAddr::from_offset(at), byte) };
                             }
+                            #[cfg(feature = "recomp-rs")]
+                            fn64_cpu_runtime::notify_pi_dma_write(mirror, run.len);
                         }
-                        #[cfg(feature = "recomp-rs")]
-                        fn64_cpu_runtime::notify_pi_dma_write(mirror.offset(), completion.len);
                     }
                 }
             };
@@ -999,15 +993,14 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     );
 
                     if let (
-                        DmaDirection::ToRdram,
+                        Some(written_end),
                         fn64_runtime::PiDeviceAddress::RomOffset(rom_offset),
-                    ) = (completion.direction, completion.device)
-                    {
-                        overlays.push((
-                            rom_offset,
-                            completion.dram_addr.offset() | 0x8000_0000,
-                            completion.len,
-                        ));
+                    ) = (
+                        completion.blocks().and_then(|blocks| blocks.written_end()),
+                        completion.device,
+                    ) {
+                        let start = completion.dram_addr.offset();
+                        overlays.push((rom_offset, start | 0x8000_0000, written_end - start));
                     }
                     match pending.owner {
                         PendingPiCompletionOwner::Managed {
@@ -1461,7 +1454,13 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
         }
     }
 
-    let logical_end = usize::try_from(dram_addr.offset().checked_add(len).unwrap_or_else(|| {
+    let request = PiDmaRequest {
+        direction,
+        dram_addr,
+        device,
+        len,
+    };
+    let logical_end = usize::try_from(request.rdram_end().unwrap_or_else(|| {
         panic!(
             "osEPiStartDma_recomp: PI DMA RDRAM range overflow -- OSIoMesg at {:#010x} carries \
              dramAddr offset {:#010x} + size {len:#010x} (devAddr {dev_addr:#010x}); a garbage \
@@ -1480,12 +1479,7 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
     let result = start_timed_pi_dma(
         rdram,
         required_len,
-        PiDmaRequest {
-            direction,
-            dram_addr,
-            device,
-            len,
-        },
+        request,
         PendingPiCompletionOwner::Managed {
             ret_queue,
             ret_mesg,

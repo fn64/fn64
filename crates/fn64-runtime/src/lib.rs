@@ -26,6 +26,7 @@ pub mod multiplayer;
 pub mod overlay;
 pub mod peripherals;
 pub mod pfs;
+pub mod pi_blocks;
 pub mod rdram;
 pub mod rom;
 pub mod rsp;

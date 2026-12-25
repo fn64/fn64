@@ -1032,7 +1032,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(())
             }
             PI_CART_ADDR_REG => {
-                self.pi_cart_addr = value;
+                // Bit 0 is fixed 0 here too, and all 31 others hold (n64brew
+                // "Parallel Interface", PI_CART_ADDR; ISC ares
+                // `n64/pi/io.cpp`; n64-systemtest `CartAddressMasking`).
+                self.pi_cart_addr = value & !1;
                 Ok(())
             }
             PI_RD_LEN_REG | PI_WR_LEN_REG => {
@@ -1047,21 +1050,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     )
                 } else {
                     (pi_raw_trace::PiLengthRegister::Write, DmaDirection::ToRdram)
-                };
-                // n64brew Peripheral Interface, "Internal process: first block".
-                // Only the first buffer masks an odd trailing byte, except
-                // for its final halfword. A 2 KiB page can end that block early.
-                let start = self.pi_dram_addr.offset();
-                let len = if direction == DmaDirection::ToRdram
-                    && matches!(device, PiDeviceAddress::RomOffset(_))
-                    && start.is_multiple_of(8)
-                    && !len.is_multiple_of(2)
-                    && (len >= 127 || len > 0x800 - (start & 0x7ff))
-                {
-                    len.checked_add(1)
-                        .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?
-                } else {
-                    len
                 };
                 let request = PiDmaRequest {
                     direction,
@@ -1378,6 +1366,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         }
                     };
                     self.pending_pi = None;
+                    if let Some(blocks) = completion.blocks() {
+                        // A length write alone continues from here (n64brew
+                        // "Parallel Interface", "Followup transfers").
+                        let physical = physical_pi_device_range(request.device, request.len)?;
+                        self.pi_cart_addr = (physical & !1) + blocks.fetched();
+                        self.pi_dram_addr = RdramAddr::from_offset(blocks.dram_end() & 0x00ff_fffe);
+                    }
                     self.pi_status &= !PI_STATUS_DMA_BUSY;
                     if pi_raw_trace::enabled() {
                         pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Complete {

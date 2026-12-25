@@ -656,6 +656,20 @@ impl PiDmaRequest {
             PiDeviceAddress::SramOffset(_) => PiDomain::Domain2,
         }
     }
+
+    /// One past the RDRAM this transfer can touch. A device-to-RDRAM transfer
+    /// that leaves a hole can end a few bytes past `dram_addr + len`.
+    pub fn rdram_end(&self) -> Option<u32> {
+        let end = self.dram_addr.offset().checked_add(self.len)?;
+        end.checked_add(8)?;
+        match self.direction {
+            DmaDirection::FromRdram => Some(end),
+            DmaDirection::ToRdram => {
+                let blocks = crate::pi_blocks::PiBlocks::new(self.dram_addr.offset(), self.len);
+                Some(blocks.written_end().map_or(end, |written| written.max(end)))
+            }
+        }
+    }
 }
 
 /// Decode the physical PI CART latch only when a raw length-register write

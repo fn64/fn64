@@ -37,6 +37,7 @@
 //! that an asynchronous public API completed at its call site.
 
 use crate::device::Cycles;
+use crate::pi_blocks::PiBlocks;
 use crate::rdram::{RdramAddr, RdramPtr};
 use crate::save::{
     EepromError, EepromKind, EepromStatus, SaveOperationEvent, SaveOperationKind, SaveStorage,
@@ -324,6 +325,14 @@ pub struct DmaCompletion {
     pub dram_addr: RdramAddr,
     pub device: PiDeviceAddress,
     pub len: u32,
+}
+
+impl DmaCompletion {
+    /// Where a device-to-RDRAM transfer put its bytes; `None` the other way.
+    pub fn blocks(&self) -> Option<PiBlocks> {
+        (self.direction == DmaDirection::ToRdram)
+            .then(|| PiBlocks::new(self.dram_addr.offset(), self.len))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -768,13 +777,15 @@ impl<R: RomStorage> PiDma<R> {
         dom2_handler: &mut H,
     ) -> Result<DmaCompletion, PiDmaError> {
         let base = dram_addr.offset() as usize;
+        let blocks = || PiBlocks::new(dram_addr.offset(), len);
         match (direction, device) {
             // Cartridge-ROM read: big-endian ROM bytes swizzled into rdram's
             // native-word storage (dma_write_bytes does the swizzle).
             (DmaDirection::ToRdram, PiDeviceAddress::RomOffset(rom_offset)) => {
-                let mut buf = vec![0u8; len as usize];
+                let blocks = blocks();
+                let mut buf = vec![0u8; blocks.fetched() as usize];
                 self.read_rom_dma_bytes(rom_offset, &mut buf);
-                rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
+                blocks.write(rdram, &buf);
             }
             // Domain-2 Address-2 READ (device -> RDRAM): consult any installed
             // device-specific handler (e.g. FlashRAM mode sequencer) first,
@@ -784,9 +795,10 @@ impl<R: RomStorage> PiDma<R> {
                     .handle_dom2_dma(at, self, rdram, direction, dram_addr, sram_offset, len)
                     == PiDom2DmaHandling::DefaultSram
                 {
-                    let mut buf = vec![0u8; len as usize];
+                    let blocks = blocks();
+                    let mut buf = vec![0u8; blocks.fetched() as usize];
                     self.sram_read_into(sram_offset, &mut buf);
-                    rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
+                    blocks.write(rdram, &buf);
                 }
             }
             // Domain-2 Address-2 WRITE (RDRAM -> device): consult any installed
@@ -807,9 +819,10 @@ impl<R: RomStorage> PiDma<R> {
                 return Err(PiDmaError::ReadOnlyDevice { device });
             }
             (DmaDirection::ToRdram, PiDeviceAddress::Dom1Addr3Offset(offset)) => {
-                let mut buf = vec![0u8; len as usize];
+                let blocks = blocks();
+                let mut buf = vec![0u8; blocks.fetched() as usize];
                 fill_open_bus_dma(PI_DOM1_ADDR3_BASE.wrapping_add(offset), &mut buf);
-                rdram.dma_write_bytes(DmaWriterChannel::Pi, base, &buf);
+                blocks.write(rdram, &buf);
             }
             (DmaDirection::FromRdram, PiDeviceAddress::Dom1Addr3Offset(_)) => {}
         }

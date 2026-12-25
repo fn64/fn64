@@ -1909,15 +1909,85 @@ use super::*;
             device.write_mmio(PI_DRAM_ADDR_REG, start).unwrap();
             device.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
             device.write_mmio(PI_WR_LEN_REG, requested - 1).unwrap();
-            assert_eq!(device.pending_pi_request().unwrap().len, written);
+            assert_eq!(device.pending_pi_request().unwrap().len, requested);
             let events = device.advance_to(at(1), &mut ram).unwrap();
             assert!(matches!(
                 events.as_slice(),
-                [DeviceNotification::PiDmaComplete(done)] if done.len == written
+                [DeviceNotification::PiDmaComplete(done)] if done.len == requested
             ));
             assert_eq!(ram.read_bu(RdramAddr::from_offset(start + written - 1)), 0xa5);
             assert_eq!(ram.read_bu(RdramAddr::from_offset(start + written)), 0);
         }
+    }
+
+    #[test]
+    fn a_pi_length_write_alone_continues_the_last_transfer() {
+        let rom: Vec<u8> = (0..=255).collect();
+        let mut device = DeviceFabric::new(
+            PiDma::new(InMemoryRom::new(rom)),
+            FixedPiTiming(Cycles::new(1)),
+        );
+        let mut ram = Rdram::new(0x100);
+        device.write_mmio(PI_DRAM_ADDR_REG, 0x20).unwrap();
+        device.write_mmio(PI_CART_ADDR_REG, 0x1000_0010).unwrap();
+        for (turn, (len, dram, cart)) in
+            [(5, 0x28, 0x1000_0016), (8, 0x30, 0x1000_001e)].into_iter().enumerate()
+        {
+            device.write_mmio(PI_WR_LEN_REG, len - 1).unwrap();
+            device.advance_to(at(turn as u64 + 1), &mut ram).unwrap();
+            assert_eq!(device.read_mmio(PI_DRAM_ADDR_REG).unwrap(), dram);
+            assert_eq!(device.read_mmio(PI_CART_ADDR_REG).unwrap(), cart);
+        }
+        let bytes: Vec<u8> =
+            (0x20..0x31).map(|at| ram.read_bu(RdramAddr::from_offset(at))).collect();
+        assert_eq!(
+            bytes,
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0, 0, 0, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+                0x1d, 0
+            ]
+        );
+    }
+
+    #[test]
+    fn a_misaligned_pi_read_leaves_its_hole_in_rdram() {
+        let mut device = DeviceFabric::new(
+            PiDma::new(InMemoryRom::new(vec![0x5a; 0x200])),
+            FixedPiTiming(Cycles::new(1)),
+        );
+        let mut ram = Rdram::new(0x200);
+        device.write_mmio(PI_DRAM_ADDR_REG, 0x26).unwrap();
+        device.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
+        device.write_mmio(PI_WR_LEN_REG, 0xff).unwrap();
+        device.advance_to(at(1), &mut ram).unwrap();
+        for offset in 0x20..0x130 {
+            let written = (0x26..0x126).contains(&offset) && !(0x9a..0xa0).contains(&offset);
+            assert_eq!(
+                ram.read_bu(RdramAddr::from_offset(offset)),
+                if written { 0x5a } else { 0 },
+                "{offset:#x}"
+            );
+        }
+        assert_eq!(device.read_mmio(PI_DRAM_ADDR_REG).unwrap(), 0x128);
+        assert_eq!(device.read_mmio(PI_CART_ADDR_REG).unwrap(), 0x1000_0100);
+    }
+
+    #[test]
+    fn pi_cart_addr_drops_bit_zero_and_keeps_the_rest() {
+        let mut fabric = fabric();
+        for written in [0, 0xffff_ffff, 0xfedc_ba97] {
+            fabric.write_mmio(PI_CART_ADDR_REG, written).unwrap();
+            assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), written & !1);
+        }
+        fabric
+            .start_pi_dma(PiDmaRequest {
+                direction: DmaDirection::ToRdram,
+                dram_addr: RdramAddr::from_offset(0x20),
+                device: PiDeviceAddress::RomOffset(0x11),
+                len: 4,
+            })
+            .unwrap();
+        assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), 0x1000_0010);
     }
 
     #[test]
@@ -2042,9 +2112,9 @@ use super::*;
     fn raw_pi_device_windows_decode_boundaries_and_reject_gaps() {
         for (physical, device) in [
             (0x0800_0000, PiDeviceAddress::SramOffset(0)),
-            (0x0fff_ffff, PiDeviceAddress::SramOffset(0x07ff_ffff)),
+            (0x0fff_fffe, PiDeviceAddress::SramOffset(0x07ff_fffe)),
             (0x1000_0000, PiDeviceAddress::RomOffset(0)),
-            (0x1fbf_ffff, PiDeviceAddress::RomOffset(0x0fbf_ffff)),
+            (0x1fbf_fffe, PiDeviceAddress::RomOffset(0x0fbf_fffe)),
             (0x1fd0_0000, PiDeviceAddress::Dom1Addr3Offset(0)),
             (0x4f04_cc30, PiDeviceAddress::Dom1Addr3Offset(0x2f34_cc30)),
             (0x7fff_fffe, PiDeviceAddress::Dom1Addr3Offset(0x602f_fffe)),
@@ -2059,7 +2129,7 @@ use super::*;
             assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
         }
 
-        for physical in [0x07ff_ffff, 0x1fc0_0000, 0x1fcf_fffe] {
+        for physical in [0x07ff_fffe, 0x1fc0_0000, 0x1fcf_fffe] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
             assert_eq!(
@@ -2071,15 +2141,15 @@ use super::*;
         }
 
         for (physical, device) in [
-            (0x0fff_ffff, PiDeviceAddress::SramOffset(0x07ff_ffff)),
-            (0x1fbf_ffff, PiDeviceAddress::RomOffset(0x0fbf_ffff)),
-            (0xffff_ffff, PiDeviceAddress::Dom1Addr3Offset(0xe02f_ffff)),
+            (0x0fff_fffe, PiDeviceAddress::SramOffset(0x07ff_fffe)),
+            (0x1fbf_fffe, PiDeviceAddress::RomOffset(0x0fbf_fffe)),
+            (0xffff_fffe, PiDeviceAddress::Dom1Addr3Offset(0xe02f_fffe)),
         ] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
             assert_eq!(
-                fabric.write_mmio(PI_WR_LEN_REG, 1),
-                Err(DeviceFault::InvalidPiDeviceRange { device, len: 2 })
+                fabric.write_mmio(PI_WR_LEN_REG, 2),
+                Err(DeviceFault::InvalidPiDeviceRange { device, len: 3 })
             );
             assert_eq!(fabric.pending_pi_request(), None);
             assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
