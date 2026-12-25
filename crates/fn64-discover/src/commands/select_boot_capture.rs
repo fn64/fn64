@@ -253,6 +253,7 @@ mod tests {
                     bytes_sha256: String::new(),
                     bytes: cfg.instruction_budget.to_be_bytes().to_vec(),
                     seed_roots: vec![4],
+                    generation: 0,
                 });
                 Ok(r)
             },

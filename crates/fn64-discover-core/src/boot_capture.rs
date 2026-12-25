@@ -38,7 +38,11 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod generations;
 mod rsp_task_model;
+
+use generations::{captured_bank_name, check_generation_caps, GenerationLedger, ObservedRoots};
+pub use generations::{GenerationCap, MAX_GENERATIONS_PER_PAGE, MAX_TOTAL_GENERATIONS};
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
@@ -128,6 +132,11 @@ pub struct BootCaptureBankV1 {
     pub bytes_sha256: String,
     pub bytes: Vec<u8>,
     pub seed_roots: Vec<u32>,
+    /// Separates banks that hold the same addresses at different times: banks
+    /// of one generation are disjoint. Not a timeline, because an image loaded
+    /// again keeps its number.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub generation: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,8 +274,15 @@ pub enum BootCaptureError {
         dram_phys: u32,
         len: u32,
     },
-    #[error("already-executed captured physical RDRAM word 0x{physical_address:08x} was overwritten during boot capture")]
+    #[error("instruction at physical RDRAM word 0x{physical_address:08x} overwrote itself during boot capture")]
     CapturedCodeOverwrittenDuringBoot { physical_address: u32 },
+    #[error("boot capture exceeds the {cap:?} generation cap at physical 0x{physical_address:08x}")]
+    GenerationCapExceeded {
+        cap: GenerationCap,
+        physical_address: u32,
+    },
+    #[error("boot capture replaced executed code ({superseded_banks} superseded or later-generation bank(s)); generations cannot be admitted yet")]
+    GenerationalAdmissionUnsupported { superseded_banks: usize },
     #[error("guest attempted to execute unwritten non-boot physical RDRAM word 0x{physical_address:08x} at PC 0x{pc:08x}")]
     ExecutedUnwrittenRdram { pc: u32, physical_address: u32 },
     #[error("physical RDRAM word 0x{physical_address:08x} executed at competing virtual PCs 0x{first_va:08x} and 0x{second_va:08x}")]
@@ -374,6 +390,7 @@ pub fn verify_two_run_boot_capture(
             || b1.va_start != b2.va_start
             || b1.va_end != b2.va_end
             || b1.physical_start != b2.physical_start
+            || b1.generation != b2.generation
         {
             return Err(BootCaptureError::NonDeterministicCapture {
                 reason: format!(
@@ -574,6 +591,19 @@ impl Unestablished {
 struct IsolatedRun {
     snapshot: BootCaptureRunSnapshotV1,
     read: Unestablished,
+    /// Captured banks whose executed bytes are gone at the end of the run.
+    superseded_banks: usize,
+}
+
+impl IsolatedRun {
+    /// Admission composes banks as if each held for the whole session, and
+    /// nothing downstream selects one generation by live bytes.
+    fn require_admissible(superseded_banks: usize) -> Result<(), BootCaptureError> {
+        if superseded_banks != 0 {
+            return Err(BootCaptureError::GenerationalAdmissionUnsupported { superseded_banks });
+        }
+        Ok(())
+    }
 }
 
 /// Rerun a capture that read unestablished state with contrast fills, and
@@ -595,7 +625,9 @@ fn require_fill_independence(
         done.push(vary);
         let contrast = execute_on_fresh_thread(rom, config, vary.contrast_fills())
             .map_err(|error| vary.refusal(format!("the contrast run failed: {error}")))?;
-        if contrast.snapshot.banks != canonical.snapshot.banks {
+        if contrast.snapshot.banks != canonical.snapshot.banks
+            || contrast.superseded_banks != canonical.superseded_banks
+        {
             return Err(vary.refusal("the contrast run captured different banks".to_owned()));
         }
         read.cold_sp |= contrast.read.cold_sp;
@@ -611,18 +643,19 @@ pub fn run_deterministic_boot_capture(
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
     warn_if_ipl3_stores_unmeasured(rom);
-    two_run_boot_capture(rom, config)
+    two_run_boot_capture(rom, config).map(|(receipt, _)| receipt)
 }
 
+/// The receipt, and how many of its captured banks were superseded.
 fn two_run_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
-) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+) -> Result<(BootCaptureReceiptV1, usize), BootCaptureError> {
     let run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
     require_fill_independence(rom, config, &run1)?;
-    Ok(receipt)
+    Ok((receipt, run1.superseded_banks))
 }
 
 /// Once per capture entry point, not per run: the seeded words are a property
@@ -644,7 +677,7 @@ pub fn run_boot_capture_ladder(
     let mut attempts = Vec::with_capacity(rungs.len());
     for &config in rungs {
         match two_run_boot_capture(rom, config) {
-            Ok(receipt) => return Ok(receipt),
+            Ok((receipt, _)) => return Ok(receipt),
             Err(error) => attempts.push(format!(
                 "{:?}@{}: {error}",
                 config.rsp_launch_policy, config.instruction_budget
@@ -668,6 +701,13 @@ pub fn admit_boot_capture_receipt(
     receipt: &BootCaptureReceiptV1,
 ) -> Result<Vec<EvaluatedImageReceiptV1>, BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
+    IsolatedRun::require_admissible(
+        receipt
+            .banks
+            .iter()
+            .filter(|bank| bank.generation != 0)
+            .count(),
+    )?;
 
     let existing_images = facts.proven_bank_images();
     for bank in &receipt.banks {
@@ -694,13 +734,15 @@ pub fn admit_boot_capture_receipt(
     }
 
     // Full two-run replay & canonical receipt equality check BEFORE any FactDb mutation.
-    let replayed = run_deterministic_boot_capture(
+    warn_if_ipl3_stores_unmeasured(rom);
+    let (replayed, superseded_banks) = two_run_boot_capture(
         rom,
         BootCaptureConfigV1 {
             instruction_budget: receipt.instruction_budget,
             rsp_launch_policy: receipt.rsp_launch_policy,
         },
     )?;
+    IsolatedRun::require_admissible(superseded_banks)?;
     if replayed != *receipt {
         return Err(BootCaptureError::RederivationMismatch {
             bank: receipt.banks[0].bank.clone(),
@@ -842,8 +884,10 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
             byte_len,
         });
     }
-    let snapshot = execute_boot_capture_run(rom, config)?;
-    for bank in snapshot.banks {
+    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    require_fill_independence(rom, config, &run)?;
+    IsolatedRun::require_admissible(run.superseded_banks)?;
+    for bank in run.snapshot.banks {
         let bank_len = bank.va_end - bank.va_start;
         if bank.physical_start == physical_start && bank_len == byte_len {
             return Ok(bank.bytes);
@@ -864,8 +908,9 @@ fn validate_captured_banks(banks: &[BootCaptureBankV1]) -> Result<(), BootCaptur
     }
 
     let mut prev_name: Option<&str> = None;
-    let mut phys_intervals: Vec<(u32, u32, &str)> = Vec::with_capacity(banks.len());
-    let mut va_intervals: Vec<(u32, u32, &str)> = Vec::with_capacity(banks.len());
+    // Keyed by generation first: only banks of one generation must be disjoint.
+    let mut phys_intervals: Vec<(u32, u32, u32, &str)> = Vec::with_capacity(banks.len());
+    let mut va_intervals: Vec<(u32, u32, u32, &str)> = Vec::with_capacity(banks.len());
 
     for bank in banks {
         if let Err(reason) = BankId::try_new(&bank.bank) {
@@ -970,31 +1015,32 @@ fn validate_captured_banks(banks: &[BootCaptureBankV1]) -> Result<(), BootCaptur
             prev_root = Some(root);
         }
 
-        phys_intervals.push((bank.physical_start, physical_end, bank.bank.as_str()));
-        va_intervals.push((bank.va_start, bank.va_end, bank.bank.as_str()));
+        let name = bank.bank.as_str();
+        phys_intervals.push((bank.generation, bank.physical_start, physical_end, name));
+        va_intervals.push((bank.generation, bank.va_start, bank.va_end, name));
     }
 
-    phys_intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    phys_intervals.sort_unstable();
     for pair in phys_intervals.windows(2) {
-        if pair[1].0 < pair[0].1 {
+        if pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2 {
             return Err(BootCaptureError::OverlappingPhysicalSpans {
-                first: pair[0].2.to_owned(),
-                second: pair[1].2.to_owned(),
+                first: pair[0].3.to_owned(),
+                second: pair[1].3.to_owned(),
             });
         }
     }
 
-    va_intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    va_intervals.sort_unstable();
     for pair in va_intervals.windows(2) {
-        if pair[1].0 < pair[0].1 {
+        if pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2 {
             return Err(BootCaptureError::OverlappingVirtualSpans {
-                first: pair[0].2.to_owned(),
-                second: pair[1].2.to_owned(),
+                first: pair[0].3.to_owned(),
+                second: pair[1].3.to_owned(),
             });
         }
     }
 
-    Ok(())
+    check_generation_caps(banks)
 }
 
 fn validate_sha256_hex(field: &'static str, value: &str) -> Result<(), BootCaptureError> {
@@ -1234,10 +1280,8 @@ struct PendingSiDma {
 struct CaptureThreadState {
     rom_bytes: Vec<u8>,
     guest_written: WordBitmap,
-    executed_captured: WordBitmap,
     written_low_mem_words: [bool; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
     unit_written_words: Vec<u32>,
-    overwrite_fault: Option<u32>,
     pi_dram_addr: u32,
     pi_cart_addr: u32,
     pending_pi_dma: Option<PendingPiDma>,
@@ -1374,9 +1418,6 @@ impl CaptureThreadState {
             if phys < LOW_MEM_EXCEPTION_PAGE_END {
                 self.written_low_mem_words[word_idx] = true;
                 continue;
-            }
-            if self.executed_captured.get(word_idx) && self.overwrite_fault.is_none() {
-                self.overwrite_fault = Some(phys);
             }
             self.unit_written_words.push(phys);
             self.guest_written.set(word_idx);
@@ -1989,10 +2030,8 @@ fn execute_boot_capture_run_isolated(
     let _hooks = CaptureHooksGuard::install(CaptureThreadState {
         rom_bytes: rom.bytes.clone(),
         guest_written: WordBitmap::new(),
-        executed_captured: WordBitmap::new(),
         written_low_mem_words: [false; (LOW_MEM_EXCEPTION_PAGE_END / 4) as usize],
         unit_written_words: Vec::new(),
-        overwrite_fault: None,
         pi_dram_addr: 0,
         pi_cart_addr: 0,
         pending_pi_dma: None,
@@ -2038,7 +2077,8 @@ fn execute_boot_capture_run_isolated(
     let mut last_was_call = false;
 
     let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
-    let mut observed_roots: BTreeSet<u32> = BTreeSet::new();
+    let mut observed_roots = ObservedRoots::default();
+    let mut ledger = GenerationLedger::new(mem.as_mut_slice());
     let mut observed_boot_roots: BTreeSet<u32> = BTreeSet::from([boot_va_start]);
     let mut pending_rsp_launch_fault: Option<(u32, String)> = None;
 
@@ -2252,7 +2292,7 @@ fn execute_boot_capture_run_isolated(
         if !in_boot {
             let current_delta = i64::from(pc) - i64::from(primary_pa);
             if prev_in_boot || last_was_call || prev_delta != Some(current_delta) {
-                observed_roots.insert(pc);
+                observed_roots.insert(pc, primary_pa);
             }
             prev_delta = Some(current_delta);
         } else {
@@ -2355,13 +2395,17 @@ fn execute_boot_capture_run_isolated(
             });
         }
 
-        if let Some(overwritten_pa) =
-            ACTIVE_BOOT_CAPTURE.with(|slot| slot.borrow().as_ref().and_then(|s| s.overwrite_fault))
-        {
-            return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
-                physical_address: overwritten_pa,
-            });
-        }
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            let borrow = slot.borrow();
+            let state = borrow.as_ref().expect("active boot-capture state");
+            ledger.settle(
+                &state.unit_written_words,
+                mem.as_mut_slice(),
+                (boot_va_span, boot_phys_span),
+                &mut executed_by_pa,
+                &mut observed_roots,
+            )
+        })?;
 
         let (count_written, compare_written) = ctx.take_cop0_timing_writes();
         if compare_written.is_some() {
@@ -2432,7 +2476,7 @@ fn execute_boot_capture_run_isolated(
                         .is_some_and(|state| state.hit_rsp_or_rdp_launch)
                 });
                 if reached_rsp_launch {
-                    if !executed_by_pa.is_empty() {
+                    if !executed_by_pa.is_empty() || ledger.has_superseded() {
                         // Non-boot code has already unpacked, executed, and reached its
                         // first RSP/RDP task submission; stop capture cleanly before
                         // unmodeled RSP microcode or RDP commands run.
@@ -2485,16 +2529,17 @@ fn execute_boot_capture_run_isolated(
     } else {
         boot_va_start
     };
-    let banks = extract_captured_banks(&CapturedBankExtractionInput {
+    let live_banks = extract_captured_banks(&CapturedBankExtractionInput {
         mem: &mem,
         boot_rom_bytes: boot_rom_slice,
         boot_entry_point: boot_entry_for_roots,
         backing_view: &backing_view,
         executed_by_pa: &executed_by_pa,
-        observed_roots: &observed_roots,
+        observed_roots: observed_roots.addresses(),
         observed_boot_roots: &observed_boot_roots,
         final_translation: &final_translation,
     })?;
+    let (banks, superseded_banks) = ledger.finish(live_banks)?;
 
     if banks.is_empty() {
         if let Some((fault_pc, detail)) = pending_rsp_launch_fault {
@@ -2530,6 +2575,7 @@ fn execute_boot_capture_run_isolated(
             banks,
         },
         read,
+        superseded_banks,
     })
 }
 
@@ -2549,11 +2595,6 @@ fn record_executed_word(
         }
         return Ok(());
     }
-    ACTIVE_BOOT_CAPTURE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.executed_captured.set((physical_address >> 2) as usize);
-        }
-    });
     executed_by_pa.insert(
         physical_address,
         ExecutedObservation {
@@ -2810,6 +2851,22 @@ struct DraftCapturedBank {
     scanned_seed_count: usize,
 }
 
+impl DraftCapturedBank {
+    fn into_bank(self) -> BootCaptureBankV1 {
+        let bytes_sha256 = sha256_hex(&self.bytes);
+        BootCaptureBankV1 {
+            bank: captured_bank_name(self.geometry.virtual_span.start, 0),
+            va_start: self.geometry.virtual_span.start,
+            va_end: self.geometry.virtual_span.end,
+            physical_start: self.geometry.physical.start,
+            bytes_sha256,
+            bytes: self.bytes,
+            seed_roots: self.seed_roots.into_iter().collect(),
+            generation: 0,
+        }
+    }
+}
+
 /// Verify that a Step-2 CFG-promoted target decodes as executable MIPS III code
 /// rather than zero-filled BSS/padding or undecodable data: walk up to 16
 /// straight-line words starting at `target_va` inside `[va_start, va_end)` and
@@ -2981,26 +3038,20 @@ struct CapturedBankExtractionInput<'a> {
     final_translation: &'a TranslationSnapshot,
 }
 
-fn extract_captured_banks(
-    input: &CapturedBankExtractionInput<'_>,
-) -> Result<Vec<BootCaptureBankV1>, BootCaptureError> {
-    let mem = input.mem;
-    let boot_rom_bytes = input.boot_rom_bytes;
-    let boot_entry_point = input.boot_entry_point;
-    let backing_view = input.backing_view;
-    let executed_by_pa = input.executed_by_pa;
-    let observed_roots = input.observed_roots;
-    let observed_boot_roots = input.observed_boot_roots;
-    let final_translation = input.final_translation;
-
+/// Step 1: Partition executed non-boot physical words (both guest-written RDRAM
+/// and IPL3 boot physical words executed through a non-boot TLB/KSEG1 alias)
+/// into maximal contiguously VA-mapped sub-spans under each anchor's live
+/// pre-execution translation state.
+fn executed_span_drafts(
+    mem: &Rdram<'_>,
+    backing_view: &BootBackingView<'_>,
+    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    observed_roots: &BTreeSet<u32>,
+) -> Result<Vec<DraftCapturedBank>, BootCaptureError> {
     let mut drafts: Vec<DraftCapturedBank> = Vec::new();
     let mut claimed_phys: Vec<PhysicalSpan> = Vec::new();
     let mut claimed_va: Vec<VirtualSpan> = vec![backing_view.boot_va];
 
-    // Step 1: Partition executed non-boot physical words (both guest-written RDRAM
-    // and IPL3 boot physical words executed through a non-boot TLB/KSEG1 alias)
-    // into maximal contiguously VA-mapped sub-spans under each anchor's live
-    // pre-execution translation state.
     for (&anchor_pa_raw, anchor_obs) in executed_by_pa {
         let Some(anchor_pa) = RdramPhysAddr::from_word_aligned(anchor_pa_raw) else {
             continue;
@@ -3069,6 +3120,27 @@ fn extract_captured_banks(
             scanned_seed_count: 0,
         });
     }
+    Ok(drafts)
+}
+
+fn extract_captured_banks(
+    input: &CapturedBankExtractionInput<'_>,
+) -> Result<Vec<BootCaptureBankV1>, BootCaptureError> {
+    let mem = input.mem;
+    let boot_rom_bytes = input.boot_rom_bytes;
+    let boot_entry_point = input.boot_entry_point;
+    let backing_view = input.backing_view;
+    let executed_by_pa = input.executed_by_pa;
+    let observed_roots = input.observed_roots;
+    let observed_boot_roots = input.observed_boot_roots;
+    let final_translation = input.final_translation;
+
+    let mut drafts = executed_span_drafts(mem, backing_view, executed_by_pa, observed_roots)?;
+    let mut claimed_phys: Vec<PhysicalSpan> =
+        drafts.iter().map(|draft| draft.geometry.physical).collect();
+    let mut claimed_va: Vec<VirtualSpan> = std::iter::once(backing_view.boot_va)
+        .chain(drafts.iter().map(|draft| draft.geometry.virtual_span))
+        .collect();
 
     // Step 2: Deterministic value-set-closed CFG-reachability promotion over
     // backed & final-TLB-mapped RDRAM spans. Reuses `derive_boot_authority_roots`
@@ -3217,24 +3289,7 @@ fn extract_captured_banks(
         }
     }
 
-    let mut banks: Vec<BootCaptureBankV1> = drafts
-        .into_iter()
-        .map(|draft| {
-            let bytes_sha256 = sha256_hex(&draft.bytes);
-            BootCaptureBankV1 {
-                bank: format!("boot_capture_{:08x}", draft.geometry.virtual_span.start),
-                va_start: draft.geometry.virtual_span.start,
-                va_end: draft.geometry.virtual_span.end,
-                physical_start: draft.geometry.physical.start,
-                bytes_sha256,
-                bytes: draft.bytes,
-                seed_roots: draft.seed_roots.into_iter().collect(),
-            }
-        })
-        .collect();
-
-    banks.sort_by(|left, right| left.bank.cmp(&right.bank));
-    Ok(banks)
+    Ok(drafts.into_iter().map(DraftCapturedBank::into_bank).collect())
 }
 
 /// Whether IPL3 leaves RSP output anywhere in this physical span, after the
@@ -3686,6 +3741,7 @@ mod tests {
             bytes_sha256: sha256_hex(&payload),
             bytes: payload.clone(),
             seed_roots: vec![0x8020_0000],
+            generation: 0,
         };
         let make_run = |banks: Vec<BootCaptureBankV1>| BootCaptureRunSnapshotV1 {
             normalized_rom_sha256: rom.sha256.clone(),
@@ -3747,6 +3803,7 @@ mod tests {
                     bytes_sha256: sha256_hex(&payload),
                     bytes: payload,
                     seed_roots: vec![0x8020_0000],
+                    generation: 0,
                 },
             ]))
             .unwrap();
@@ -4702,6 +4759,220 @@ mod tests {
         );
     }
 
+    const SLOT: u32 = 0x8020_0000;
+
+    /// `addiu $v0, $zero, <value>`
+    const fn returns(value: u32) -> u32 {
+        0x2402_0000 | value
+    }
+
+    /// A ROM whose payload `i` at `0x2000 + i * 0x100` returns `i + 1`, and a
+    /// boot that runs `steps` with `$ra` preserved.
+    fn slot_rom(steps: &[Vec<u32>]) -> NormalizedRom {
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(steps.concat());
+        boot.extend_from_slice(&[
+            0x0200_f825, // or $ra, $s0, $zero
+            0x03e0_0008, // jr $ra
+            0x0000_0000,
+        ]);
+        let mut payloads = vec![0; 0x40 * 9];
+        for slot in 0..9 {
+            payloads[slot * 0x40..][..3]
+                .copy_from_slice(&[returns(slot as u32 + 1), 0x03e0_0008, 0]);
+        }
+        rom_with_boot_and_payload(&boot, &payloads)
+    }
+
+    /// PI DMA payload `index` into the slot and call it.
+    fn load_and_call(index: u32) -> Vec<u32> {
+        vec![
+            0x3c08_a460,                          // lui   $t0, 0xa460
+            0x3c09_0020,                          // lui   $t1, 0x0020
+            0xad09_0000,                          // sw    $t1, 0($t0)
+            0x3c09_1000,                          // lui   $t1, 0x1000
+            0x3529_0000 | (0x2000 + index * 0x100), // ori $t1, $t1, ...
+            0xad09_0004,                          // sw    $t1, 4($t0)
+            0x2409_000b,                          // addiu $t1, $zero, 11
+            0xad09_000c,                          // sw    $t1, 0x0c($t0)
+            0x0c08_0000,                          // jal   0x8020_0000
+            0x0000_0000,
+        ]
+    }
+
+    fn capture_slot(steps: &[Vec<u32>]) -> (NormalizedRom, BootCaptureReceiptV1) {
+        let rom = slot_rom(steps);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        validate_boot_capture_receipt(&receipt, &rom).unwrap();
+        (rom, receipt)
+    }
+
+    fn slot_images(receipt: &BootCaptureReceiptV1) -> Vec<(&str, u32, u8)> {
+        receipt
+            .banks
+            .iter()
+            .map(|bank| (bank.bank.as_str(), bank.generation, bank.bytes[3]))
+            .collect()
+    }
+
+    fn admit(
+        rom: &NormalizedRom,
+        receipt: &BootCaptureReceiptV1,
+    ) -> Result<usize, BootCaptureError> {
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(rom, &mut facts, receipt).map(|admitted| admitted.len())
+    }
+
+    #[test]
+    fn a_slot_loaded_twice_with_different_code_keeps_two_generations() {
+        let (rom, receipt) = capture_slot(&[load_and_call(0), load_and_call(1)]);
+        assert_eq!(
+            slot_images(&receipt),
+            [
+                ("boot_capture_80200000", 0, 1),
+                ("boot_capture_80200000_g1", 1, 2),
+            ]
+        );
+        for bank in &receipt.banks {
+            assert_eq!((bank.va_start, bank.va_end), (SLOT, SLOT + 12));
+            assert_eq!(bank.seed_roots, [SLOT]);
+        }
+        let json = serde_json::to_string(&receipt).unwrap();
+        assert!(json.contains("\"generation\":1") && !json.contains("\"generation\":0"));
+        assert_eq!(
+            serde_json::from_str::<BootCaptureReceiptV1>(&json).unwrap(),
+            receipt
+        );
+
+        // Nothing downstream selects a generation, so admission refuses, also
+        // when the later generation is stripped from the receipt.
+        assert_eq!(
+            admit(&rom, &receipt),
+            Err(BootCaptureError::GenerationalAdmissionUnsupported {
+                superseded_banks: 1
+            })
+        );
+        let mut first_only = receipt.clone();
+        first_only.banks.truncate(1);
+        assert_eq!(
+            admit(&rom, &first_only),
+            Err(BootCaptureError::GenerationalAdmissionUnsupported {
+                superseded_banks: 1
+            })
+        );
+        assert!(matches!(
+            rederive_boot_capture_physical_span_v1(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+                0x0020_0000,
+                12,
+            ),
+            Err(BootCaptureError::GenerationalAdmissionUnsupported { .. })
+        ));
+
+        // Without the generations the two banks collide.
+        let mut flat = receipt.clone();
+        flat.banks[1].generation = 0;
+        assert!(matches!(
+            validate_boot_capture_receipt(&flat, &rom),
+            Err(BootCaptureError::OverlappingPhysicalSpans { .. })
+        ));
+    }
+
+    #[test]
+    fn reloading_the_same_code_is_one_admissible_generation() {
+        let (rom, receipt) = capture_slot(&[load_and_call(0), load_and_call(0)]);
+        assert_eq!(slot_images(&receipt), [("boot_capture_80200000", 0, 1)]);
+        assert!(!serde_json::to_string(&receipt).unwrap().contains("\"generation\""));
+        assert_eq!(admit(&rom, &receipt), Ok(1));
+    }
+
+    #[test]
+    fn alternating_loads_keep_one_bank_per_image() {
+        let steps: Vec<_> = (0..20).map(|step| load_and_call(step % 2)).collect();
+        let (_, receipt) = capture_slot(&steps);
+        assert_eq!(
+            slot_images(&receipt),
+            [
+                ("boot_capture_80200000", 0, 1),
+                ("boot_capture_80200000_g1", 1, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_holds_eight_generations_and_refuses_a_ninth() {
+        let steps: Vec<_> = (0..8).map(load_and_call).collect();
+        let (_, receipt) = capture_slot(&steps);
+        let generations: Vec<u32> = receipt.banks.iter().map(|bank| bank.generation).collect();
+        assert_eq!(generations, (0..8).collect::<Vec<_>>());
+
+        let steps: Vec<_> = (0..9).map(load_and_call).collect();
+        assert_eq!(
+            run_deterministic_boot_capture(
+                &slot_rom(&steps),
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            ),
+            Err(BootCaptureError::GenerationCapExceeded {
+                cap: GenerationCap::PerPage,
+                physical_address: 0x0020_0000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_cpu_copy_over_run_code_keeps_the_whole_earlier_image() {
+        // Store a three-word routine one word at a time, call it, then store
+        // different words over it, again one at a time.
+        let store = |value: u32| {
+            vec![
+                0x3c08_8020,                      // lui $t0, 0x8020
+                0x3c09_0000 | (returns(value) >> 16), // lui $t1, ...
+                0x3529_0000 | value,              // ori $t1, $t1, value
+                0xad09_0000,                      // sw  $t1, 0($t0)
+                0x3c09_03e0,                      // lui $t1, 0x03e0
+                0x3529_0008,                      // ori $t1, $t1, 8
+                0xad09_0004,                      // sw  $t1, 4($t0)
+                0xad00_0008,                      // sw  $zero, 8($t0)
+                0x0c08_0000,                      // jal 0x8020_0000
+                0x0000_0000,
+            ]
+        };
+        let (_, receipt) = capture_slot(&[store(41), store(42)]);
+        assert_eq!(
+            slot_images(&receipt),
+            [
+                ("boot_capture_80200000", 0, 41),
+                ("boot_capture_80200000_g1", 1, 42),
+            ]
+        );
+        for bank in &receipt.banks {
+            assert_eq!(bank.bytes[4..], [0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn run_code_cleared_afterwards_is_captured_but_not_admitted() {
+        let clear = vec![
+            0x3c08_8020, // lui $t0, 0x8020
+            0xad00_0000, // sw  $zero, 0($t0)
+            0xad00_0004, // sw  $zero, 4($t0)
+        ];
+        let (rom, receipt) = capture_slot(&[load_and_call(0), clear]);
+        assert_eq!(slot_images(&receipt), [("boot_capture_80200000", 0, 1)]);
+        assert_eq!(
+            admit(&rom, &receipt),
+            Err(BootCaptureError::GenerationalAdmissionUnsupported {
+                superseded_banks: 1
+            })
+        );
+    }
+
     #[test]
     fn post_unpack_sp_status_dpc_start_and_delay_slot_launch_stops() {
         // Test 3 variants: SP_STATUS clear-halt (proving both-bits 0x3 is a
@@ -4860,27 +5131,30 @@ mod tests {
             "unwritten KUSEG physical page must fail closed, got {err:?}"
         );
 
-        // Negative control 2: overwriting an already-executed KUSEG-aliased boot-phys word
-        // must STILL fail closed with CapturedCodeOverwrittenDuringBoot.
+        // Negative control 2: a store over an already-executed KUSEG-aliased
+        // boot-phys word keeps both generations, and neither can be admitted.
         let mut overwrite_raw = raw.clone();
         put_u32(&mut overwrite_raw, 0x1040, 0x3c09_8000); // lui $t1, 0x8000
         put_u32(&mut overwrite_raw, 0x1044, 0xad20_0440); // sw  $zero, 0x0440($t1) (overwrites PA 0x440)
         put_u32(&mut overwrite_raw, 0x1048, 0x03e0_0008); // jr  $ra
         put_u32(&mut overwrite_raw, 0x104c, 0x0000_0000); // nop
         let overwrite_rom = normalize(&overwrite_raw).unwrap();
-        let err = run_deterministic_boot_capture(
+        let receipt = run_deterministic_boot_capture(
             &overwrite_rom,
             BootCaptureConfigV1::stop_at_first_launch(2_048),
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                BootCaptureError::CapturedCodeOverwrittenDuringBoot {
-                    physical_address: 0x0000_0440
-                }
-            ),
-            "self-overwriting an executed KUSEG boot-phys alias must fail closed, got {err:?}"
+        .unwrap();
+        let generations: Vec<(u32, u8)> = receipt
+            .banks
+            .iter()
+            .map(|bank| (bank.generation, bank.bytes[0x40]))
+            .collect();
+        assert_eq!(generations, [(0, 0x3c), (1, 0x00)]);
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        assert_eq!(
+            admit_boot_capture_receipt(&overwrite_rom, &mut facts, &receipt),
+            Err(BootCaptureError::GenerationalAdmissionUnsupported { superseded_banks: 1 })
         );
     }
 

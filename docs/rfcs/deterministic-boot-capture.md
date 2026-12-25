@@ -35,7 +35,7 @@ Instead of interpreting dynamic code at play time, fn64 executes the ROM's deter
   - `set_write_observer` records every committed physical RDRAM word `>= 0x0400` touched by `CpuInstructionStore`, `PiDma`, or `SiDma`. Non-boot instruction fetches (any VA outside `[boot_va_start, boot_va_end)` or PA outside `[boot_phys_start, boot_phys_end)`) are backed when the target physical word is guest-written OR lies within the IPL3-seeded `[boot_phys_start, boot_phys_end)` physical window accessed through a distinct VA (such as a runtime-installed `KUSEG`/`KSEG2` TLB alias). Executing an unwritten physical word outside `[boot_phys_start, boot_phys_end)` fails closed (`BootCaptureError::ExecutedUnwrittenRdram`).
   - `Cache` (`osInvalICache` / `osWritebackDCache`) instructions execute coherently against `Rdram`, while `tlbwi` and `tlbwr` update `RecompContext::tlb_entries`.
   - Every instruction unit fetched outside direct `BOOT_BANK` is translated through the live `RecompContext` (`KSEG0`, `KSEG1`, or TLB-mapped `KUSEG`/`KSEG2`), recording `(virtual_pc, physical_address)` and every cross-region or call entry root (`seed_roots`).
-  - Any write to an already-executed captured physical word (including a self-modifying first-entry instruction or an overwrite of an executed `KUSEG` boot-physical alias) fails closed with `BootCaptureError::CapturedCodeOverwrittenDuringBoot`.
+  - A write that changes an already-executed captured word keeps the earlier code as its own generation (see [generations](#27-generations)). An instruction that overwrites itself still fails closed with `BootCaptureError::CapturedCodeOverwrittenDuringBoot`.
 
 ### 2.2 SP memory and fill independence
 
@@ -120,12 +120,46 @@ Selection does not compile or run a runner. Pass the receipt through
 Only a successful compilation and harness run with zero unsupported
 destinations counts as a Stage A pass.
 
+### 2.7 Generations
+
+A boot that loads or unpacks over code it has run no longer stops there. At
+each instruction boundary capture compares the words written with RDRAM as of
+the previous boundary. When a write changes an executed word:
+
+- The whole executed span holding it is captured from the earlier RDRAM, so
+  the bank is the code as it ran and never a half-copied mixture.
+- Capture forgets that the span ran, so the rest of the same load does not
+  make another generation, and drops the entry roots of the changed words.
+- Rewriting a word with the value it holds changes nothing.
+
+`BootCaptureBankV1.generation` separates banks that hold the same addresses.
+Banks of one generation are disjoint. A new image takes one more than the
+highest superseded generation it overlaps. A repeat of a superseded image is
+the same bank, so a slot that alternates between two images yields two banks
+and the number is not a timeline. Generation 0 is omitted from JSON, so a
+receipt without reloads is unchanged. Calls out of a superseded bank do not
+promote targets in Step 2.
+
+A 4 KiB page holds at most `MAX_GENERATIONS_PER_PAGE` (8) generations. A
+capture holds at most `MAX_TOTAL_GENERATIONS` (32) superseded banks, and as
+many banks past generation 0. Past either cap it fails with
+`BootCaptureError::GenerationCapExceeded`.
+
+**Generations are captured but not yet admitted.** Composition treats each
+admitted bank as holding for the whole session, and nothing selects a
+generation by live bytes. So admission and re-derivation refuse, with
+`BootCaptureError::GenerationalAdmissionUnsupported`, any capture in which
+executed bytes are gone at the end of the run. `gate-rom-recompile` therefore
+refuses such a receipt until the epoch work in
+[the roadmap](#61-roadmap-across-the-50-rom-compressed--dynamic--tlb-tail)
+lands.
+
 ## 3. Mandatory Two-Run SHA-256 Determinism Gate
 
 A single dynamic run is never accepted as authority. `run_deterministic_boot_capture` executes **two independent runs** (`run1`, `run2`) from fresh allocations and passes both snapshots to `verify_two_run_boot_capture`:
 
-- Enforces identical `normalized_rom_sha256`, `instruction_budget`, `retired_instructions`, bank count, sorted per-bank geometry (`bank`, `va_start`, `va_end`, `physical_start`), raw `bytes`, SHA-256 digests (`bytes_sha256`), and `seed_roots`. Any 1-bit discrepancy fails closed with `BootCaptureError::NonDeterministicCapture`.
-- Enforces structural validity on every captured bank: non-empty 4-byte-aligned `[va_start, va_end)` and `physical_start`, physical extent within 8 MiB RDRAM (`<= 0x0080_0000`), canonical bank identifier distinct from `"boot"`, pairwise disjoint virtual and physical spans, and non-empty sorted 4-byte-aligned `seed_roots` strictly inside `[va_start, va_end)`.
+- Enforces identical `normalized_rom_sha256`, `instruction_budget`, `retired_instructions`, bank count, sorted per-bank geometry (`bank`, `va_start`, `va_end`, `physical_start`, `generation`), raw `bytes`, SHA-256 digests (`bytes_sha256`), and `seed_roots`. Any 1-bit discrepancy fails closed with `BootCaptureError::NonDeterministicCapture`.
+- Enforces structural validity on every captured bank: non-empty 4-byte-aligned `[va_start, va_end)` and `physical_start`, physical extent within 8 MiB RDRAM (`<= 0x0080_0000`), canonical bank identifier distinct from `"boot"`, virtual and physical spans pairwise disjoint within one generation, the [generation caps](#27-generations), and non-empty sorted 4-byte-aligned `seed_roots` strictly inside `[va_start, va_end)`.
 - Enforces identical `rsp_launch_policy` and `rsp_modeled_tasks`.
 - Emits `BootCaptureReceiptV1` (`schema = "fn64.boot-capture-receipt.v1"`, `deterministic_runs = 2`).
 
