@@ -309,6 +309,12 @@ impl ReferenceVu {
                 self.regs[inv.vd][inv.de & 7] = self.div_out as i16;
             }
             VuOp::Vnop => {}
+            VuOp::Vzero => {
+                for lane in 0..LANES {
+                    self.write_lo(lane, (vs[lane] as u16).wrapping_add(vt[lane] as u16));
+                }
+                self.regs[inv.vd] = [0; LANES];
+            }
         }
     }
 
@@ -605,8 +611,8 @@ fn invocation(e: usize) -> OpInvocation {
 }
 
 #[test]
-fn all_44_compute_ops_match_reference_at_instruction_boundaries() {
-    for op in ALL_VU_OPS {
+fn every_compute_op_matches_reference_at_instruction_boundaries() {
+    for op in ALL_VU_OPS.into_iter().chain([VuOp::Vzero]) {
         let elements: Vec<usize> = match op {
             VuOp::Vmacq | VuOp::Vnop => vec![0],
             _ => (0..16).collect(),

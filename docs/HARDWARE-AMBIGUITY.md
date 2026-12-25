@@ -1507,3 +1507,25 @@ that path.
   console in ares; a cached SD to one; LWL, LWR, LDL and LDR of a device; and SWL,
   SWR, SDL and SDR of part of a word. So does an access above 0x7FFF_FFFF.
 - **Capture.** SD to SP memory and to an RDRAM register, then LW of both words.
+
+## 40. RSP encodings that the Programmer's Guide leaves out
+
+- **Decision** (`crates/fn64-audio/src/rsp/recomp/decode.rs`, `vzero` in
+  `crates/fn64-audio/src/rsp/vu_ops/addsub.rs`).
+  1. The vector functions 0x12, 0x16-0x1C, 0x1E, 0x1F, 0x2E, 0x2F and
+     0x38-0x3E write the wrapped sum of VS and VT to the accumulator's low
+     lanes and zero to VD. They change no flag. Function 0x3F does nothing.
+  2. LWU loads as LW does. LWC2 function 0x0A (LWV) does nothing.
+  3. CFC2 and CTC2 look at the lower two bits of the register number. Numbers 2
+     and 3 both name VCE.
+- **Sources.** MIT nemu64-test 3.0.0 tests all of it, CTC2 to number 3 included
+  ([op_vector_arithmetic.rs, op_lwu.rs, op_vector_loads.rs and
+  op_cfc2_ctc2.rs](https://github.com/thelemmy/nemu64-test/tree/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp)).
+  ISC `ares` (`n64/rsp/decoder.cpp`, `interpreter-vpu.cpp`, read 2026-12-24)
+  does the same. The *RSP Programmer's Guide* calls 1 reserved.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Not modelled.** Every other word that the guide leaves out still stops fn64:
+  MULT, the 64-bit operations, MFC0 and MTC0 above register 15. ares ignores
+  them. How long LWV takes is not known; fn64 times it as a NOP.
+- **Capture.** Run the suite's RSP tests on a console.

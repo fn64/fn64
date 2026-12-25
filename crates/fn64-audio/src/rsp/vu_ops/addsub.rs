@@ -1,6 +1,6 @@
 //! The RSP VU **add/subtract** op family: `VADD`, `VADDC`, `VSUB`, `VSUBC`,
-//! `VABS`, and the (recompiler-unused-but-defined) `VZERO` pseudo-op
-//! (RSP-VU-ISA.md §6.3, §6.4, §6.5).
+//! `VABS`, and `VZERO`, which is what the reserved encodings do
+//! (RSP-VU-ISA.md §6.3, §6.4; docs/HARDWARE-AMBIGUITY.md, 40).
 //!
 //! Lane-parallel Rust against the [`super::super::vu`] `VuState` API:
 //! `i16` math with `i32` intermediates. Each op follows the spec exactly, in
@@ -27,9 +27,8 @@
 //!   *unclamped* wrapped `(-vt_e) & 0xFFFF` (so negating `0x8000` yields
 //!   `0x7FFF` in `vd` but `0x8000` in `acc_lo`); `vs==0` → `0` in both. No
 //!   flags.
-//! - **`VZERO`** (§6.5): `acc_lo[i] = vs[i] + vt_e[i]` (truncated, wrapped) and
-//!   `vd[i] = acc_lo[i]`; no clamp, no flags. The recompiler never emits it,
-//!   but it is defined for completeness.
+//! - **`VZERO`**: `acc_lo[i] = vs[i] + vt_e[i]` (truncated, wrapped) and
+//!   `vd[i] = 0`; no flags.
 
 use super::super::ops::{OpInvocation, OpStatus, VuOp};
 use super::sources;
@@ -45,6 +44,7 @@ pub fn dispatch_addsub(state: &mut VuState, op: VuOp, inv: &OpInvocation) -> Opt
         VuOp::Vsub => vsub(state, inv),
         VuOp::Vsubc => vsubc(state, inv),
         VuOp::Vabs => vabs(state, inv),
+        VuOp::Vzero => vzero(state, inv),
         _ => return None,
     }
     Some(OpStatus::Executed)
@@ -130,15 +130,14 @@ pub fn vabs(state: &mut VuState, inv: &OpInvocation) {
     write_clamped_and_wrapped(state, inv, signed);
 }
 
-/// `VZERO` — the recompiler-unused "add-and-discard-clamp" pseudo (RSP-VU-ISA.md
-/// §6.5): `acc_lo[i] = vs[i] + vt_e[i]` wrapped, `vd[i] = acc_lo[i]`; no clamp,
-/// no flags. Not dispatched (the recompiler never emits it), but defined for
-/// completeness and unit-tested.
+/// The reserved encodings: `acc_lo[i] = vs[i] + vt_e[i]` wrapped, `vd[i] = 0`,
+/// no flags (docs/HARDWARE-AMBIGUITY.md, 40).
 pub fn vzero(state: &mut VuState, inv: &OpInvocation) {
     let (vs, vt_e) = sources(state, inv);
-    let low = lanes(|i| vs[i].wrapping_add(vt_e[i]));
-    state.acc.write_lo_lanes(&low);
-    state.regs.r[inv.vd] = low;
+    state
+        .acc
+        .write_lo_lanes(&lanes(|i| vs[i].wrapping_add(vt_e[i])));
+    state.regs.r[inv.vd] = [0; LANES];
 }
 
 #[cfg(test)]
@@ -326,18 +325,17 @@ mod tests {
 
     // --- VZERO ------------------------------------------------------------
 
-    /// VZERO adds without clamp and writes acc_lo = vd. A signed-clamp bug
-    /// would corrupt the overflowing lane.
+    /// VZERO adds without clamp and writes the sum to acc_lo alone.
     #[test]
-    fn vzero_adds_without_clamp() {
+    fn vzero_adds_to_the_accumulator_and_clears_vd() {
         let mut st = VuState::new();
         // 0x7000 + 0x7000 = 0xE000 -> low 0xE000 (a clamp would give 0x7FFF).
         st.regs.r[2] = [0x7000, 1, 0, 0, 0, 0, 0, 0];
         st.regs.r[3] = [0x7000, 2, 0, 0, 0, 0, 0, 0];
+        st.regs.r[1] = [5; 8];
         vzero(&mut st, &inv(1, 2, 3, 0));
-        assert_eq!(st.regs.r[1][0] as u16, 0xE000, "no clamp: raw wrapped sum");
-        assert_eq!(st.regs.r[1][1], 3);
-        assert_eq!(st.acc.read_lo(0), 0xE000, "acc_lo = vd");
+        assert_eq!(st.regs.r[1], [0; 8]);
+        assert_eq!(st.acc.read_lo(0), 0xE000, "no clamp: raw wrapped sum");
         assert_eq!(st.acc.read_lo(1), 3);
     }
 
@@ -359,7 +357,14 @@ mod tests {
     fn dispatch_addsub_routes_family_only() {
         let mut st = VuState::new();
         let i = inv(1, 2, 3, 0);
-        for op in [VuOp::Vadd, VuOp::Vaddc, VuOp::Vsub, VuOp::Vsubc, VuOp::Vabs] {
+        for op in [
+            VuOp::Vadd,
+            VuOp::Vaddc,
+            VuOp::Vsub,
+            VuOp::Vsubc,
+            VuOp::Vabs,
+            VuOp::Vzero,
+        ] {
             assert_eq!(
                 dispatch_addsub(&mut st, op, &i),
                 Some(OpStatus::Executed),

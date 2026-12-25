@@ -4671,7 +4671,7 @@ verdict. For that, use a real `git worktree` checkout.
   a 20,000-case randomized equivalence test against a frozen copy of the old
   scalar shape (byte-identical `vd` AND accumulator state on every case),
   plus the existing hand-picked-boundary unit tests and the crate's own
-  `all_44_compute_ops_match_reference_at_instruction_boundaries` differential
+  `every_compute_op_matches_reference_at_instruction_boundaries` differential
   suite — all green.
 
   Disassembly (`otool -tV`, address-range-bounded on `nm`'s exact

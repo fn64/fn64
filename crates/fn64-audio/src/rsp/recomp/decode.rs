@@ -412,7 +412,8 @@ pub fn decode(word: u32, pc: u32) -> Instr {
         0x12 => decode_cop2(word),
         0x20 => load(LoadOp::Lb, word),
         0x21 => load(LoadOp::Lh, word),
-        0x23 => load(LoadOp::Lw, word),
+        // LWU too, as registers have 32 bits.
+        0x23 | 0x27 => load(LoadOp::Lw, word),
         0x24 => load(LoadOp::Lbu, word),
         0x25 => load(LoadOp::Lhu, word),
         0x28 => store(StoreOp::Sb, word),
@@ -546,21 +547,27 @@ fn decode_cop2(word: u32) -> Instr {
             vs: vs(word),
             elem: element_low(word),
         },
-        0x02 if rd(word) <= 2 => Instr::Cfc2 {
+        0x02 => Instr::Cfc2 {
             rt: rt(word),
-            cd: rd(word),
+            cd: control_register(word),
         },
         0x04 => Instr::Mtc2 {
             rt: rt(word),
             vs: vs(word),
             elem: element_low(word),
         },
-        0x06 if rd(word) <= 2 => Instr::Ctc2 {
+        0x06 => Instr::Ctc2 {
             rt: rt(word),
-            cd: rd(word),
+            cd: control_register(word),
         },
         _ => Instr::Unknown { word },
     }
+}
+
+/// VCO, VCC or VCE. The upper bits of the number do not count, and 3 is VCE too
+/// (docs/HARDWARE-AMBIGUITY.md, 40).
+fn control_register(word: u32) -> u8 {
+    (rd(word) & 3).min(2)
 }
 
 fn decode_vu(word: u32) -> Instr {
@@ -609,8 +616,10 @@ fn decode_vu(word: u32) -> Instr {
         0x34 => VuOp::Vrsq,
         0x35 => VuOp::Vrsql,
         0x36 => VuOp::Vrsqh,
-        0x37 => VuOp::Vnop,
-        _ => return Instr::Unknown { word },
+        // VNOP, and VNULL, which does nothing either.
+        0x37 | 0x3F => VuOp::Vnop,
+        0x12 | 0x16..=0x1C | 0x1E | 0x1F | 0x2E | 0x2F | 0x38..=0x3E => VuOp::Vzero,
+        0x40.. => unreachable!("a VU function has six bits"),
     };
     Instr::Vu {
         op: vu,
@@ -634,6 +643,8 @@ fn decode_lwc2(word: u32) -> Instr {
         0x07 => VLoadOp::Luv,
         0x08 => VLoadOp::Lhv,
         0x09 => VLoadOp::Lfv,
+        // LWV, which the RSP does not have. It does nothing.
+        0x0A => return Instr::Nop,
         0x0B => VLoadOp::Ltv,
         _ => return Instr::Unknown { word },
     };
@@ -918,11 +929,7 @@ mod tests {
                 "LWC2 subop {subop:#x}"
             );
         }
-        let reserved_lwv = (0x32u32 << 26) | (0x0A << 11);
-        assert_eq!(
-            decode(reserved_lwv, 0x1000),
-            Instr::Unknown { word: reserved_lwv }
-        );
+        assert_eq!(decode((0x32 << 26) | (0x0A << 11), 0x1000), Instr::Nop);
 
         let stores = [
             (0x00, VStoreOp::Sbv),
@@ -1106,11 +1113,37 @@ mod tests {
     }
 
     #[test]
-    fn reserved_cop_register_numbers_are_unknown() {
+    fn reserved_cop0_register_numbers_are_unknown() {
         let mfc0_c16 = (0x10u32 << 26) | (2 << 16) | (16 << 11);
-        let cfc2_c3 = (0x12u32 << 26) | (0x02 << 21) | (2 << 16) | (3 << 11);
         assert_eq!(decode(mfc0_c16, 0), Instr::Unknown { word: mfc0_c16 });
-        assert_eq!(decode(cfc2_c3, 0), Instr::Unknown { word: cfc2_c3 });
+    }
+
+    /// nemu64-test's "RSP CFC2 (index higher than three)" and its CTC2 sibling.
+    #[test]
+    fn every_cop2_control_register_number_names_a_flag_register() {
+        for number in 0..32u32 {
+            let word = |rs: u32| (0x12 << 26) | (rs << 21) | (2 << 16) | (number << 11);
+            let cd = [0, 1, 2, 2][number as usize % 4];
+            assert_eq!(decode(word(0x02), 0), Instr::Cfc2 { rt: 2, cd });
+            assert_eq!(decode(word(0x06), 0), Instr::Ctc2 { rt: 2, cd });
+        }
+    }
+
+    #[test]
+    fn reserved_vu_function_codes_and_lwu_decode() {
+        let vu = |function: u32| decode((0x25 << 25) | function, 0);
+        let op = |instr| match instr {
+            Instr::Vu { op, .. } => op,
+            other => panic!("{other:?}"),
+        };
+        for function in [
+            0x12, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F, 0x2E, 0x2F, 0x38, 0x39,
+            0x3A, 0x3B, 0x3C, 0x3D, 0x3E,
+        ] {
+            assert_eq!(op(vu(function)), VuOp::Vzero, "{function:#x}");
+        }
+        assert_eq!(op(vu(0x3F)), VuOp::Vnop);
+        assert_eq!(decode(0x9C41_0004, 0), decode(0x8C41_0004, 0));
     }
 
     #[test]

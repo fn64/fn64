@@ -103,6 +103,8 @@ pub enum VuOp {
     Vrsqh,
     // --- No-op (§6.5) ---
     Vnop,
+    // --- Reserved encodings: the sum to acc_lo, zero to vd (§6.5) ---
+    Vzero,
 }
 
 /// The 44 canonical, non-reserved RSP VU compute opcodes from the Programmer's
@@ -234,7 +236,8 @@ pub fn operand_shape(op: VuOp) -> OperandShape {
         | VuOp::Vmulu
         | VuOp::Vmulq
         | VuOp::Vnand
-        | VuOp::Vxor => vd_vs_vt,
+        | VuOp::Vxor
+        | VuOp::Vzero => vd_vs_vt,
         // Vd, Vs (Vt = None)
         VuOp::Vsar => OperandShape {
             operands: [Vd, Vs, None],
@@ -388,7 +391,7 @@ pub fn dispatch(state: &mut VuState, op: VuOp, inv: OpInvocation) -> OpStatus {
             OpStatus::Executed
         }
         // --- Add/subtract family (§6.3) + VABS (§6.4) ---
-        VuOp::Vadd | VuOp::Vaddc | VuOp::Vsub | VuOp::Vsubc | VuOp::Vabs => {
+        VuOp::Vadd | VuOp::Vaddc | VuOp::Vsub | VuOp::Vsubc | VuOp::Vabs | VuOp::Vzero => {
             super::vu_ops::addsub::dispatch_addsub(state, op, &inv)
                 .expect("addsub family op routed to dispatch_addsub")
         }
@@ -457,7 +460,7 @@ mod tests {
     fn every_canonical_vu_op_is_dispatched() {
         let mut state = VuState::new();
         let inv = OpInvocation::default();
-        for op in ALL_VU_OPS {
+        for op in ALL_VU_OPS.into_iter().chain([VuOp::Vzero]) {
             assert_eq!(dispatch(&mut state, op, inv), OpStatus::Executed, "{op:?}");
         }
     }
