@@ -966,11 +966,7 @@ pub(super) fn emit_straight(
         // --- Mult/Div (write HI/LO). MIPS keeps 32x32 -> 64 in {hi,lo}. ---
         Mult { rs, rt } => line(
             out,
-            format!(
-                "{{ let p = ({} as i64) * ({} as i64); ctx.lo = (p as i32) as i64 as u64; ctx.hi = ((p >> 32) as i32) as i64 as u64; }}",
-                rs32(rs),
-                rs32(rt)
-            ),
+            format!("ctx.mult_s32({}, {});", r(rs), r(rt)),
         ),
         Multu { rs, rt } => line(
             out,

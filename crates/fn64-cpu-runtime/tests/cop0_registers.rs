@@ -510,6 +510,52 @@ fn mode_cases() -> Vec<Case> {
     cases
 }
 
+/// `(rs, rt, HI, LO)`. The multiplier takes 64 bits of `rs` and 35 of `rt`.
+/// Values of nemu64-test 3.0.0, `src/tests/arithmetic/mul.rs`.
+const PRODUCTS: [[u64; 4]; 22] = [
+    [0x10, 0x10, 0, 0x100],
+    [0x0001_2334, 0x1234_5678, 0x14b5, 0x30eb_f860],
+    [u64::MAX, 0x10, u64::MAX, 0xffff_ffff_ffff_fff0],
+    [0x10, u64::MAX, u64::MAX, 0xffff_ffff_ffff_fff0],
+    [0xffff_ffff, 0x10, 0xf, 0xffff_ffff_ffff_fff0],
+    [0xee_ffff_ffff, 0x10, 0xeef, 0xffff_ffff_ffff_fff0],
+    [
+        0x10,
+        0xee_ffff_ffff,
+        0xffff_ffff_ffff_ffef,
+        0xffff_ffff_ffff_fff0,
+    ],
+    [0xff0_1234_5678, 0x0001_2334, 0x1221_2175, 0x30eb_f860],
+    [0x0001_2334, 0xff0_1234_5678, 0x14b5, 0x30eb_f860],
+    [0xf_7000_0001, 0x10, 0xf7, 0x10],
+    [0x10, 0xf_7000_0001, 0xffff_ffff_ffff_fff7, 0x10],
+    [0xf_0000_0000, 0x10, 0xf0, 0],
+    [0x10, 0xf_0000_0000, 0xffff_ffff_ffff_fff0, 0],
+    [0xc_0000_0000, 1, 0xc, 0],
+    [1, 0xc_0000_0000, 0xffff_ffff_ffff_fffc, 0],
+    [0x2_0000_0000, 1, 2, 0],
+    [1, 0x2_0000_0000, 2, 0],
+    [0x4_0000_0000, 1, 4, 0],
+    [1, 0x4_0000_0000, 0xffff_ffff_ffff_fffc, 0],
+    [0x8_0000_0000, 1, 8, 0],
+    [1, 0x8_0000_0000, 0, 0],
+    [1, 0x40_0000_0000, 0, 0],
+];
+
+fn mult_cases() -> Vec<Case> {
+    const MULT_A0_A1: u32 = 0x0085_0018;
+    const MFHI_V0: u32 = 0x0000_1010;
+    const MFLO_V1: u32 = 0x0000_1812;
+    let case = |[rs, rt, hi, lo]: [u64; 4]| Case {
+        name: format!("mult {rs:#x}, {rt:#x}"),
+        words: vec![MULT_A0_A1, MFHI_V0, MFLO_V1, JR_RA, NOP],
+        status: 0,
+        args: [rs, rt, 0, 0],
+        want: returns(hi, lo),
+    };
+    PRODUCTS.map(case).into()
+}
+
 /// CFC0 and CTC0 need COP0 and then do nothing. The reserved moves beside them
 /// raise Reserved Instruction where COP0 is usable.
 fn cop0_control_move_cases() -> Vec<Case> {
@@ -1654,7 +1700,8 @@ fn cases_for_every_lane() -> Vec<Case> {
 /// The jump cases say how the block lanes count a jump in a slot. The stepper
 /// counts it word by word.
 fn cases_for_the_stepper() -> Vec<Case> {
-    let mut cases = ll_addr_cases();
+    let mut cases = mult_cases();
+    cases.extend(ll_addr_cases());
     cases.extend(ll_bit_cases());
     cases.extend(unaligned_word_cases());
     cases.extend(fcr_cases());

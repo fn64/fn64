@@ -1760,3 +1760,19 @@ that path.
 - **Alternatives.** Run one or more instructions after the MTC0.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** Follow the MTC0 with a row of stores and count them.
+
+## 50. MULT of operands that are not sign-extended words
+
+- **Decision** (`RecompContext::mult_s32` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). MULT multiplies all 64 bits of
+  `rs` by the low 35 bits of `rt`, both signed. LO and HI are the low two words
+  of the product, sign-extended. MULTU takes the low word of each operand.
+- **Sources.** The *VR4300 User's Manual* (p. 479) defines MULT only for
+  sign-extended operands. MIT nemu64-test 3.0.0
+  ([mul.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/arithmetic/mul.rs),
+  `MULT` and `MULT (randomized)`) and ISC `ares` (`CPU::MULT` in
+  `n64/cpu/interpreter-ipu.cpp`, read 2026-12-25) agree on the rule above.
+- **Alternatives.** Multiply the low words, as fn64 did. For sign-extended
+  operands both give the same.
+- **Affected ROMs.** None known; the corpus was not searched.
+- **Capture.** Run the suite's MULT tests on a console.

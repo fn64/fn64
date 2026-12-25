@@ -1954,6 +1954,16 @@ impl RecompContext {
         self.cop0_count.wrapping_add(cycles / 2)
     }
 
+    /// Signed word multiplication (`MULT`). The multiplier takes all of `rs` and
+    /// the low 35 bits of `rt`, which shows only if one of them is not a
+    /// sign-extended word: `docs/HARDWARE-AMBIGUITY.md`, 50.
+    #[inline]
+    pub fn mult_s32(&mut self, rs: u64, rt: u64) {
+        let product = (rs as i64).wrapping_mul((rt as i64) << 29 >> 29);
+        self.lo = product as i32 as u64;
+        self.hi = (product >> 32) as i32 as u64;
+    }
+
     /// Signed word division (`DIV`). The zero-divisor results are not the VR4300
     /// manual's: `docs/HARDWARE-AMBIGUITY.md`, "Integer division by zero".
     pub fn div_s32(&mut self, dividend: i32, divisor: i32) {

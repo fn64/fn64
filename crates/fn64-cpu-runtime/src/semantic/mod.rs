@@ -2450,11 +2450,7 @@ fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
         Srav { rd, rt, rs } => ctx.set_r32(rd, (ctx.r_s64(rt) >> (ctx.r_u32(rs) & 31)) as i32),
 
         // --- Mult/Div (write HI/LO; 32x32 -> 64 sign-extended halves) ---
-        Mult { rs, rt } => {
-            let p = (ctx.r_s32(rs) as i64) * (ctx.r_s32(rt) as i64);
-            ctx.lo = (p as i32) as i64 as u64;
-            ctx.hi = ((p >> 32) as i32) as i64 as u64;
-        }
+        Mult { rs, rt } => ctx.mult_s32(ctx.r(rs), ctx.r(rt)),
         Multu { rs, rt } => {
             let p = (ctx.r_u32(rs) as u64) * (ctx.r_u32(rt) as u64);
             ctx.lo = (p as i32) as i64 as u64;
