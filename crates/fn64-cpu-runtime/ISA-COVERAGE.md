@@ -207,7 +207,8 @@ side effect. No match, V=0, and store with D=0 return distinct typed refill,
 invalid, and modified exceptions with precise EPC/BD/BadVAddr. Exception entry
 updates Context.BadVPN2 and EntryHi.VPN2 while preserving PTEBase/ASID, then
 selects the 32-bit refill vector only for a first-level miss; invalid, modified,
-and nested misses use the common vector. KSEG0/KSEG1 remain direct. The same
+and nested misses use the common vector. KSEG0/KSEG1 remain direct. The upper
+word of a 32-bit address counts as `docs/HARDWARE-AMBIGUITY.md`, entry 51, says. The same
 translator now applies Status.KSU plus UX/SX/KX to the documented 64-bit
 XUSEG/XKSSEG/XKUSEG, XSSEG, XKPHYS, and XKSEG ranges. Mapped entries compare
 EntryHi.Region plus the 40-bit VPN2; XKPHYS validates VA[58:32] before using

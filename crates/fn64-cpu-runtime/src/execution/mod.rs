@@ -808,12 +808,13 @@ impl CpuFault {
             // XContext gets Region plus VA[39:13], and EntryHi gets Region/VPN2.
             // Software keeps PTEBase and the ASID. An address error writes them
             // too: docs/HARDWARE-AMBIGUITY.md, 34.
+            let (bad_vaddr, page) = ctx.reported_fault_addresses(bad_vaddr);
             ctx.cop0_badvaddr = bad_vaddr;
-            ctx.cop0_context = (ctx.cop0_context & !0x007f_ffff) | ((bad_vaddr >> 9) & 0x007f_fff0);
+            ctx.cop0_context = (ctx.cop0_context & !0x007f_ffff) | ((page >> 9) & 0x007f_fff0);
             ctx.cop0_xcontext = (ctx.cop0_xcontext & 0xffff_fffe_0000_0000)
-                | ((bad_vaddr >> 31) & 0x0000_0001_8000_0000)
-                | ((bad_vaddr >> 9) & 0x0000_0000_7fff_fff0);
-            ctx.cop0_entry_hi = (bad_vaddr & 0xc000_00ff_ffff_e000) | (ctx.cop0_entry_hi & 0xff);
+                | ((page >> 31) & 0x0000_0001_8000_0000)
+                | ((page >> 9) & 0x0000_0000_7fff_fff0);
+            ctx.cop0_entry_hi = (page & 0xc000_00ff_ffff_e000) | (ctx.cop0_entry_hi & 0xff);
         }
         // Zero where no coprocessor is involved: docs/HARDWARE-AMBIGUITY.md, 30.
         let unit = coprocessor.unwrap_or(0);

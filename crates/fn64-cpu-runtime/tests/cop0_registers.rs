@@ -23,7 +23,7 @@ use fn64_cpu_runtime::{
     CpuFaultKind, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram,
     RecompContext, TlbEntryRaw,
 };
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
+use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering, TurnBank, TurnBlock};
 
 include!("support/cop0_registers_harness.rs");
 
@@ -554,6 +554,164 @@ fn mult_cases() -> Vec<Case> {
         want: returns(hi, lo),
     };
     PRODUCTS.map(case).into()
+}
+
+const KSU_3: u32 = SUPERVISOR | USER;
+
+/// What a fault in the first word leaves, `page` naming the address whose page
+/// goes to Context, XContext and EntryHi.
+fn faults_at(raised: Raised, bad_vaddr: u64, page: u64) -> String {
+    format!(
+        "{} fields {bad_vaddr:#x} {:#x} {:#x} {:#x}",
+        raises(raised, false),
+        (page >> 13 & 0x7_ffff) << 4,
+        page >> 62 << 31 | (page >> 13 & 0x7ff_ffff) << 4,
+        page & 0xc000_00ff_ffff_e000,
+    )
+}
+
+/// EXL keeps Cause.BD, which starts set.
+fn keep_bd(status: u32, fault: String) -> String {
+    if status & EXL == 0 {
+        return fault;
+    }
+    fault.replace("cause 0xfc", "cause 0x8000fc")
+}
+
+/// `lw v0, 0(a0)`, and a store there that is read back there and through the
+/// ordinary mapping of the same page.
+fn accesses(name: &str, status: u32, address: u64, faults: Option<[String; 2]>) -> [Case; 2] {
+    const LW_V0_A0: u32 = 0x8c82_0000;
+    const LW_V1_A2: u32 = 0x8cc3_0000;
+    const SW_A1_A0: u32 = 0xac85_0000;
+    const STORED: u64 = 0x1234_5678;
+    let [load, store] = match faults {
+        Some(faults) => faults,
+        None => [returns(0, 0x3333_3333_3333_3333), returns(STORED, STORED)],
+    };
+    [
+        ("lw", vec![LW_V0_A0, JR_RA, NOP], load),
+        ("sw", vec![SW_A1_A0, LW_V0_A0, LW_V1_A2, JR_RA, NOP], store),
+    ]
+    .map(|(instruction, words, want)| Case {
+        name: format!("{instruction} at {address:#x} in {name} mode"),
+        words,
+        status,
+        args: [address, STORED, MAPPED, 0],
+        want,
+    })
+}
+
+const ADDRESS_ERRORS: [Raised; 2] = [
+    ("AddressErrorLoad None", 4, 0),
+    ("AddressErrorStore None", 5, 0),
+];
+const REFILLS: [Raised; 2] = [("TlbRefillLoad None", 2, 0), ("TlbRefillStore None", 3, 0)];
+
+/// The upper bits of a 32-bit address below 0x8000_0000. After nemu64-test
+/// 3.0.0, `Privilege32UpperBitsTlbMatch` in `src/tests/privilege/mod.rs` and
+/// `AddressUpperBitsWithTlbEntry32` in `src/tests/address_error_exception/mod.rs`.
+fn upper_address_bit_cases() -> Vec<Case> {
+    const UPPERS: [u64; 9] = [
+        0,
+        0xffff_ffff,
+        0x4000_0000,
+        1,
+        0x80,
+        0x100,
+        0x2000_0000,
+        0x1234_5678,
+        0x5555_5555,
+    ];
+    let mut cases = Vec::new();
+    for (name, status, ignored) in [
+        ("kernel", 0, false),
+        ("user under EXL", USER | EXL, false),
+        ("supervisor", SUPERVISOR, false),
+        ("user", USER, true),
+        ("reserved", KSU_3, true),
+    ] {
+        for entry in [MAPPED].iter().chain(&UPPER_PAGES[..4]) {
+            for upper in UPPERS {
+                let low = entry & 0xffff_ffff;
+                let address = upper << 32 | low;
+                let compared = if ignored { low } else { address };
+                let hits = (compared ^ entry) & 0xc000_00ff_0000_0000 == 0;
+                let (bad_vaddr, page) = if ignored {
+                    (address & 0x3fff_ff00_ffff_ffff, low)
+                } else {
+                    (address, address)
+                };
+                let faults = (!hits).then(|| {
+                    REFILLS.map(|fault| keep_bd(status, faults_at(fault, bad_vaddr, page)))
+                });
+                cases.extend(accesses(name, status, address, faults));
+            }
+        }
+    }
+    cases
+}
+
+/// From 0x8000_0000 on, and with 64-bit addresses, the upper bits decide
+/// whether the address is valid. An address error names all of it.
+fn kseg_address_cases() -> Vec<Case> {
+    const KSEG0: u64 = 0x8000_2000;
+    const KSEG1: u64 = 0xa000_2000;
+    const KSSEG: u64 = 0xc000_2000;
+    const OTHER_REGION: u64 = 0xc000_4000;
+    const SIGN: u64 = 0xffff_ffff_0000_0000;
+    let mut cases = Vec::new();
+    for upper in [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0x5555_5555] {
+        for (name, status) in [("kernel", 0), ("supervisor", SUPERVISOR), ("user", USER)] {
+            for low in [KSEG0, KSEG1, KSSEG, OTHER_REGION] {
+                let address = upper << 32 | low;
+                let faults = ADDRESS_ERRORS.map(|fault| faults_at(fault, address, address));
+                cases.extend(accesses(name, status, address, Some(faults)));
+            }
+        }
+    }
+    for (name, status, low, fault) in [
+        ("kernel", 0, KSEG0, None),
+        ("kernel", 0, KSEG1, None),
+        ("kernel", 0, KSSEG, None),
+        // The entry has the page, but region 0.
+        ("kernel", 0, OTHER_REGION, Some(REFILLS)),
+        ("supervisor", SUPERVISOR, KSEG0, Some(ADDRESS_ERRORS)),
+        ("supervisor", SUPERVISOR, KSSEG, None),
+        ("supervisor", SUPERVISOR, OTHER_REGION, Some(REFILLS)),
+        ("user", USER, KSSEG, Some(ADDRESS_ERRORS)),
+        ("reserved", KSU_3, KSEG0, Some(ADDRESS_ERRORS)),
+    ] {
+        let address = SIGN | low;
+        let faults = fault.map(|fault| fault.map(|fault| faults_at(fault, address, address)));
+        cases.extend(accesses(name, status, address, faults));
+    }
+    let wide = 0x1234_5678_0000_0000 | MAPPED;
+    let faults = ADDRESS_ERRORS.map(|fault| faults_at(fault, wide, wide));
+    cases.extend(accesses("64-bit user", USER | UX, wide, Some(faults)));
+    cases
+}
+
+/// `Privilege32UserFaultFields` in nemu64-test, and the other modes.
+fn misaligned_address_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (name, status, ignored) in [
+        ("kernel", 0, false),
+        ("supervisor", SUPERVISOR, false),
+        ("user", USER, true),
+        ("reserved", KSU_3, true),
+    ] {
+        for address in [0xffff_ffff_0000_2001, 0x1234_5678_0000_2001, 0x8000_2001] {
+            let (bad_vaddr, page) = if ignored && address & 0x8000_0000 == 0 {
+                (address & 0x3fff_ff00_ffff_ffff, address & 0xffff_ffff)
+            } else {
+                (address, address)
+            };
+            let faults = ADDRESS_ERRORS.map(|fault| faults_at(fault, bad_vaddr, page));
+            cases.extend(accesses(name, status, address, Some(faults)));
+        }
+    }
+    cases
 }
 
 /// CFC0 and CTC0 need COP0 and then do nothing. The reserved moves beside them
@@ -1701,6 +1859,9 @@ fn cases_for_every_lane() -> Vec<Case> {
 /// counts it word by word.
 fn cases_for_the_stepper() -> Vec<Case> {
     let mut cases = mult_cases();
+    cases.extend(upper_address_bit_cases());
+    cases.extend(kseg_address_cases());
+    cases.extend(misaligned_address_cases());
     cases.extend(ll_addr_cases());
     cases.extend(ll_bit_cases());
     cases.extend(unaligned_word_cases());
@@ -1729,31 +1890,48 @@ fn in_the_interpreter(case: &Case) -> (String, String) {
     )
 }
 
+/// Where a lane that fetches its words has to enter the program. User and
+/// Supervisor mode may not fetch from KSEG0.
+fn entry_of(case: &Case, key: ExecutionKey) -> ExecutionKey {
+    if case.status & (EXL | ERL) != 0 || case.status & KSU_3 == 0 {
+        return key;
+    }
+    ExecutionKey::new(key.bank, GuestPc::new(MAPPED_VRAM))
+}
+
+/// The end of a run from [`entry_of`], as if it had started at [`VRAM`].
+fn as_in_kseg0((end, registers): (String, String)) -> (String, String) {
+    let page = |vram: u32| format!("{:#x}", vram >> 12);
+    (end.replace(&page(MAPPED_VRAM), &page(VRAM)), registers)
+}
+
 /// The lane that decodes live RDRAM, one block a turn.
 fn in_the_dynamic_lane(case: &Case) -> (String, String) {
     let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
-    report(
+    as_in_kseg0(report(
         case.status,
         case.args,
         &case.words,
         |key, budget, ctx, mem| {
+            let key = entry_of(case, key);
             catalog
                 .activate_and_run_basic_block_fast(key, budget, ctx, mem, |_| false, |_| false)
                 .map(|block| block.run)
         },
-    )
+    ))
 }
 
 /// The lane that runs one word at a time, for the issue clock.
 fn in_the_stepper(case: &Case) -> (String, String) {
     let bank = BankId::new(BANK);
-    let end = VRAM + 4 * case.words.len() as u32;
-    report(
+    as_in_kseg0(report(
         case.status,
         case.args,
         &case.words,
         |key, budget, ctx, mem| {
-            let mut pc = CodeAddress::current(ctx, key.pc);
+            let start = entry_of(case, key).pc;
+            let end = start.get() + 4 * case.words.len() as u32;
+            let mut pc = CodeAddress::current(ctx, start);
             let mut done = 0;
             while done < budget.get() {
                 let mut stepped = SteppedWord::fetch(ctx, mem, bank, pc)?.execute(ctx, mem);
@@ -1770,7 +1948,7 @@ fn in_the_stepper(case: &Case) -> (String, String) {
                 };
                 done += run.instructions;
                 match run.exit {
-                    BlockExit::Checkpoint(next) if (VRAM..end).contains(&next.pc.get()) => {
+                    BlockExit::Checkpoint(next) if (start.get()..end).contains(&next.pc.get()) => {
                         pc = CodeAddress::current(ctx, next.pc);
                     }
                     BlockExit::Checkpoint(next) => {
@@ -1785,19 +1963,24 @@ fn in_the_stepper(case: &Case) -> (String, String) {
             }
             panic!("{} did not end", case.name)
         },
-    )
+    ))
 }
 
 /// Every case that ends otherwise than its table says, so one run shows them all.
 /// The lanes book the stalls of an instruction in different places, so only a
-/// case that says how many it wants is held to them.
+/// case that says how many it wants is held to them, and the same goes for the
+/// address registers of a fault.
 fn mismatches<'a>(ends: impl Iterator<Item = (&'a Case, String)>) -> String {
     let mut wrong = String::new();
     for (case, end) in ends {
-        let end = match end.rsplit_once(" stalled ") {
-            Some((end, _)) if !case.want.contains(" stalled ") => end,
-            _ => &end,
-        };
+        let (end, stalled) = end.rsplit_once(" stalled ").unwrap_or((&end, ""));
+        let (stalled, fields) = stalled.split_once(" fields ").unwrap_or((stalled, ""));
+        let mut end = end.to_owned();
+        for (name, value) in [(" stalled ", stalled), (" fields ", fields)] {
+            if case.want.contains(name) {
+                end = end + name + value;
+            }
+        }
         if end != case.want {
             writeln!(wrong, "{}: got {end}, want {}", case.name, case.want).unwrap();
         }
@@ -1814,10 +1997,7 @@ fn the_interpreter_moves_cop0_registers_like_the_hardware() {
 
 #[test]
 fn the_dynamic_lane_ends_like_the_hardware() {
-    // This lane and the stepper fetch their words from KSEG0, which user mode
-    // may not.
-    let mut cases = cases_for_every_lane();
-    cases.retain(|case| case.status & USER == 0);
+    let cases = cases_for_every_lane();
     for issue_clock in [None, Some(TransferPolicy::Carry)] {
         set_issue_timing(issue_clock);
         let wrong = mismatches(cases.iter().map(|case| (case, in_the_dynamic_lane(case).0)));
@@ -1828,8 +2008,7 @@ fn the_dynamic_lane_ends_like_the_hardware() {
 
 #[test]
 fn the_stepper_ends_like_the_hardware() {
-    let mut cases = cases_for_the_stepper();
-    cases.retain(|case| case.status & USER == 0);
+    let cases = cases_for_the_stepper();
     let wrong = mismatches(cases.iter().map(|case| (case, in_the_stepper(case).0)));
     assert!(wrong.is_empty(), "\n{wrong}");
 }
@@ -1936,4 +2115,249 @@ fn native_code_moves_cop0_registers_like_the_hardware_and_the_interpreter() {
             case.name
         );
     }
+}
+
+/// Block-clock misaligned COP1 transfers must agree across the dynamic block
+/// lane, an ordinary generated bank, and a fixed native turn: a wide KUSEG
+/// miss raises TLBL/TLBS refill (`0x8000_0000`), a low-word mapped hit raises
+/// AdEL/AdES (`0x8000_0180`), and CU1=0 always takes CoprocessorUnusable first.
+#[test]
+fn cop1_misaligned_wide_address_matches_across_dynamic_bank_and_fixed_turn() {
+    const WIDE_MISS: u64 = 0x0000_0001_0040_0001;
+    const LOW_HIT: u64 = MAPPED | 1;
+    const REFILL: u32 = 0x8000_0000;
+    const GENERAL: u32 = 0x8000_0180;
+
+    struct Row {
+        name: String,
+        words: Vec<u32>,
+        status: u32,
+        a0: u64,
+        want_vector: u32,
+        want_exc_code: u32,
+        want_bd: bool,
+    }
+
+    let mut rows = Vec::new();
+    for (op_name, opcode, store) in [
+        ("lwc1", 0x31u32, false),
+        ("ldc1", 0x35, false),
+        ("swc1", 0x39, true),
+        ("sdc1", 0x3d, true),
+    ] {
+        let word = opcode << 26 | A0 << 21 | 2 << 16;
+        let tlb_code = if store { 3 } else { 2 };
+        let addr_code = if store { 5 } else { 4 };
+        for slot in [false, true] {
+            let words = if slot {
+                vec![JR_RA, word]
+            } else {
+                vec![word, JR_RA, NOP]
+            };
+            rows.push(Row {
+                name: format!("{op_name} wide miss, slot {slot}"),
+                words: words.clone(),
+                status: CU1,
+                a0: WIDE_MISS,
+                want_vector: REFILL,
+                want_exc_code: tlb_code,
+                want_bd: slot,
+            });
+            rows.push(Row {
+                name: format!("{op_name} low-word hit, slot {slot}"),
+                words: words.clone(),
+                status: CU1,
+                a0: LOW_HIT,
+                want_vector: GENERAL,
+                want_exc_code: addr_code,
+                want_bd: slot,
+            });
+            rows.push(Row {
+                name: format!("{op_name} wide miss CU1=0, slot {slot}"),
+                words,
+                status: 0,
+                a0: WIDE_MISS,
+                want_vector: GENERAL,
+                want_exc_code: 11,
+                want_bd: slot,
+            });
+        }
+    }
+
+    let mut programs: Vec<&[u32]> = rows.iter().map(|row| &row.words[..]).collect();
+    programs.sort_unstable();
+    programs.dedup();
+
+    let mut source = format!(
+        "#![allow(unused_imports)]\nuse fn64_cpu_runtime::*;\nconst BANK: u64 = {BANK:#x};\n{}",
+        include_str!("support/cop0_registers_harness.rs")
+    );
+    for (index, words) in programs.iter().enumerate() {
+        source.push_str(&emit_bank_runner(
+            &BankInput {
+                name: &format!("bank_{index}"),
+                bank: BankId::new(BANK),
+                vram: VRAM,
+                words,
+            },
+            LinkCallLowering::RuntimeResolved,
+        ));
+        let block = TurnBlock {
+            start_va: VRAM,
+            words,
+            next_word: None,
+            code_follows: false,
+        };
+        let layout = block.layout();
+        assert_eq!(
+            layout.turns()[0],
+            words.len() as u8,
+            "fixed native turn must admit program {index}: {words:#x?}"
+        );
+        let bank = TurnBank {
+            bank: BankId::new(BANK),
+            extent: VRAM..VRAM + words.len() as u32 * 4,
+            calls: LinkCallLowering::RuntimeResolved,
+        };
+        let shards = block
+            .emit(&bank, words.len(), |shard| format!("fixed_{index}_{shard}"))
+            .expect("emit fixed native turn");
+        assert_eq!(shards.len(), 1);
+        source.push_str(&shards[0].source);
+    }
+
+    source.push_str(
+        "type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\
+         fn run_fault(status: u32, a0: u64, words: &[u32], runner: Runner) -> String {\n\
+             let mut ctx = context(status, [a0, 0, 0, 0]);\n\
+             let mut storage = vec![0u8; 0x4000];\n\
+             for (vaddr, &word) in (0xffff_ffff_0000_0000 | u64::from(VRAM)..).step_by(4).zip(words) {\n\
+                 Rdram::new(&mut storage).store_w(vaddr, word);\n\
+             }\n\
+             fn64_cpu_runtime::cpi::reset_icache();\n\
+             fn64_cpu_runtime::cpi::block_fetch_cost(VRAM, VRAM & 0x1fff_ffff, 16);\n\
+             let run = runner(\n\
+                 ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),\n\
+                 InstructionBudget::new(128).unwrap(),\n\
+                 &mut ctx,\n\
+                 &mut Rdram::new(&mut storage),\n\
+             );\n\
+             let BlockExit::Fault(fault) = run.exit else {\n\
+                 panic!(\"expected fault, got {:?}\", run.exit);\n\
+             };\n\
+             let vector = fault.enter_exception(&mut ctx).expect(\"enter exception\").get();\n\
+             format!(\n\
+                 \"vec={vector:#x} cause={:#x} bd={} epc={:#x} bad={:#x} ctx={:#x} xctx={:#x} ehi={:#x}\",\n\
+                 ctx.cop0_cause,\n\
+                 ctx.cop0_cause >> 31,\n\
+                 ctx.cop0_epc,\n\
+                 ctx.cop0_badvaddr,\n\
+                 ctx.cop0_context,\n\
+                 ctx.cop0_xcontext,\n\
+                 ctx.cop0_entry_hi,\n\
+             )\n\
+         }\n\
+         const CASES: &[(Runner, Runner, u32, u64, &[u32])] = &[\n",
+    );
+    for row in &rows {
+        let program = programs.binary_search(&&row.words[..]).unwrap();
+        writeln!(
+            source,
+            "(bank_{program}, fixed_{program}_0, {}, {}, &{:?}),",
+            row.status, row.a0, row.words
+        )
+        .unwrap();
+    }
+    source.push_str(
+        "];\nfn main() {\n\
+             for &(bank_fn, fixed_fn, status, a0, words) in CASES {\n\
+                 println!(\"{}\", run_fault(status, a0, words, bank_fn));\n\
+                 println!(\"{}\", run_fault(status, a0, words, fixed_fn));\n\
+             }\n\
+         }\n",
+    );
+
+    let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let source_path = out_dir.join("fn64_cop1_misaligned_wide.rs");
+    let binary_path = out_dir.join("fn64_cop1_misaligned_wide");
+    std::fs::write(&source_path, source).expect("write cop1 misaligned wide source");
+    let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    compile.arg("--edition=2021").arg(&source_path);
+    current_dev_interpreter_link_spec().apply_to_rustc(&mut compile);
+    let compiled = compile
+        .arg("-o")
+        .arg(&binary_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary_path)
+        .output()
+        .expect("run cop1 misaligned wide probe");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2 * rows.len());
+
+    set_issue_timing(None);
+    let mut wrong = String::new();
+    for (row, pair) in rows.iter().zip(lines.chunks_exact(2)) {
+        let mut ctx = context(row.status, [row.a0, 0, 0, 0]);
+        let mut storage = vec![0u8; 0x4000];
+        for (vaddr, &word) in (0xffff_ffff_0000_0000 | u64::from(VRAM)..)
+            .step_by(4)
+            .zip(&row.words)
+        {
+            Rdram::new(&mut storage).store_w(vaddr, word);
+        }
+        fn64_cpu_runtime::cpi::reset_icache();
+        fn64_cpu_runtime::cpi::block_fetch_cost(VRAM, VRAM & 0x1fff_ffff, 16);
+        let run = DynamicMappedUnitCatalogV1::new([0x5a; 32])
+            .unwrap()
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),
+                InstructionBudget::new(128).unwrap(),
+                &mut ctx,
+                &mut Rdram::new(&mut storage),
+                |_| false,
+                |_| false,
+            )
+            .expect("dynamic block execution")
+            .run;
+        let BlockExit::Fault(fault) = run.exit else {
+            panic!("{}: expected fault, got {:?}", row.name, run.exit);
+        };
+        let vector = fault.enter_exception(&mut ctx).expect("enter exception").get();
+        let dyn_line = format!(
+            "vec={vector:#x} cause={:#x} bd={} epc={:#x} bad={:#x} ctx={:#x} xctx={:#x} ehi={:#x}",
+            ctx.cop0_cause,
+            ctx.cop0_cause >> 31,
+            ctx.cop0_epc,
+            ctx.cop0_badvaddr,
+            ctx.cop0_context,
+            ctx.cop0_xcontext,
+            ctx.cop0_entry_hi,
+        );
+        if vector != row.want_vector
+            || (ctx.cop0_cause >> 2 & 31) != row.want_exc_code
+            || (ctx.cop0_cause >> 31 != 0) != row.want_bd
+            || ctx.cop0_epc != GuestPc::new(VRAM).sign_extended()
+        {
+            writeln!(wrong, "{}: dynamic unexpected {dyn_line}", row.name).unwrap();
+        }
+        if pair[0] != dyn_line {
+            writeln!(wrong, "{}: bank={} vs dyn={dyn_line}", row.name, pair[0]).unwrap();
+        }
+        if pair[1] != dyn_line {
+            writeln!(wrong, "{}: fixed={} vs dyn={dyn_line}", row.name, pair[1]).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
 }

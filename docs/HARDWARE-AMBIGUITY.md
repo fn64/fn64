@@ -1418,8 +1418,7 @@ that path.
 - **Alternatives.** Keep the old values, as fn64 did.
 - **Affected ROMs.** None known; the corpus was not searched. An address error
   is fatal to most programs.
-- **Not modelled.** The suite finds that a fault in 32-bit User mode drops bits
-  from BadVAddr. fn64 keeps the whole address.
+- **Exception.** A fault in 32-bit User mode drops bits of the address (entry 48).
 - **Capture.** Run the suite's address-error tests on a console.
 
 ## 35. Doubles in odd registers under FR=0
@@ -1594,7 +1593,8 @@ that path.
   2. With 32-bit addresses, a fetch does not check that the address is
      sign-extended. Bits 31:0 pick the segment. In a mapped segment a TLB entry
      has to match the region and VPN2 of the whole address. If none does, the
-     fetch raises the ordinary TLB refill.
+     fetch raises the ordinary TLB refill. In User mode a fetch, like a load, uses
+     the low word alone (entry 48).
 - **Sources.** The *VR4300 User's Manual* gives the segments of 1 (5.2) and calls
   such an address invalid in 32-bit mode without saying what a fetch does. MIT
   nemu64-test 3.0.0 runs code in 64-bit segments and, for 2, at a mapped
@@ -1606,7 +1606,7 @@ that path.
   KSEG1 ignore the upper bits too, that a miss is a refill and what it writes to
   BadVAddr follow from the same rule.
 - **Alternatives.** Stop, as fn64 did at such a fetch, or go to the low word, as
-  it did for JR, JALR and ERET. Loads and stores in 32-bit mode are unchanged.
+  it did for JR, JALR and ERET. Loads and stores have entry 48.
 - **Affected ROMs.** None known; the corpus was not searched. A jump through a
   zero-extended KSEG0 address goes to the same word as before.
 - **Time.** On the exact issue clock each word costs what it does elsewhere. The
@@ -1776,3 +1776,40 @@ that path.
   operands both give the same.
 - **Affected ROMs.** None known; the corpus was not searched.
 - **Capture.** Run the suite's MULT tests on a console.
+
+## 51. The upper bits of an address with 32-bit addresses
+
+- **Decision** (`classify_32_bit_address` and `reported_fault_addresses` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). For a load or store with
+  Status.KX, SX or UX clear for the mode, bit 31 of the address decides.
+  1. Bit 31 clear: no upper bits make the address invalid. In Kernel and
+     Supervisor mode a TLB entry has to match bits 63:62 and 39:13. Bits 61:40
+     count for nothing. In User mode the address is its low word.
+  2. Bit 31 set: the address has to be sign-extended. Any other raises an address
+     error.
+  3. An exception writes the whole address to BadVAddr, and its page and region
+     to Context, XContext and EntryHi. In User mode with bit 31 clear BadVAddr
+     loses bits 63:62 and 39:32, and the page is that of the low word.
+  4. In Kernel mode with ERL set, an address with bit 31 clear goes to the
+     physical address in its low word.
+  5. The reserved Status.KSU value 3 is User mode.
+- **Sources.** The *VR4300 User's Manual* (5.2) calls an address that is not
+  sign-extended invalid in 32-bit mode. MIT nemu64-test 3.0.0 expects 1 to 3 of
+  loads and stores
+  ([address_error_exception/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/address_error_exception/mod.rs),
+  `AddressErrorVsTlbMiss32` and `AddressUpperBitsWithTlbEntry32`;
+  [privilege/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/privilege/mod.rs),
+  `Privilege32UpperBitsTlbMatch` and `Privilege32UserFaultFields`). ISC `ares`
+  (`n64/cpu/memory.cpp` and `n64/cpu/context.cpp`, read 2026-12-25) raises an
+  address error for all of 1, against the suite, and does 5.
+- **Not sourced.** 4 follows from ERL making KUSEG unmapped (5.2.4). That
+  instruction fetches follow 1 and 3 in User mode follows from loads; entry 42
+  has the other fetches. No source has KSU 3 with UX, SX or KX set; fn64 looks
+  at UX.
+- **Alternatives.** Raise an address error for 1, and accept a zero-extended
+  address in 2, as fn64 did. Compare bits 31:13 alone in the TLB, as it did.
+- **Affected ROMs.** None known; the corpus was not searched. A TLB entry whose
+  EntryHi has upper bits that its address lacks no longer matches. MTC0
+  sign-extends, so an entry above 0x8000_0000 written that way still does.
+- **Capture.** Run those tests on a console. Then load from 0x1_0000_1000 with
+  ERL set, and jump there in User mode.

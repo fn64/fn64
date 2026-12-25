@@ -786,7 +786,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
             0,
             crate::runtime::TlbEntryRaw {
                 page_mask: 0,
-                entry_hi: 0xffff_e000,
+                entry_hi: 0xc000_00ff_ffff_e000,
                 entry_lo0: instruction_entry_lo(0x0010_0000, true),
                 entry_lo1: instruction_entry_lo(0x0010_0000, true),
             },

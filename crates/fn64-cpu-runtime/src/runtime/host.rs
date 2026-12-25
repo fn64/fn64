@@ -2419,6 +2419,20 @@ impl<'a> Rdram<'a> {
             })
     }
 
+    /// Whether a misaligned COP1 transfer of `width` bytes reports its
+    /// alignment fault ahead of translation and backing checks. Shared between
+    /// the semantic step and generated block-clock runners so both lanes take
+    /// the same exception handler.
+    pub fn cop1_alignment_fault_first(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        access: DataAccessKind,
+        width: u64,
+    ) -> bool {
+        crate::cpi::issue_timing() || self.reaches_storage(ctx, vaddr, access, width)
+    }
+
     /// Where a span may make a data access of `width` bytes: it succeeds, and
     /// only RDRAM sees it. The answer is the same place in KSEG0, for which the
     /// accessors without a translation of their own cannot fail. `None` ends the

@@ -2060,9 +2060,8 @@ impl Interp<'_> {
                 let Some((access, width)) = data_access(instr) else {
                     return true;
                 };
-                crate::cpi::issue_timing()
-                    || !instr.requires_cop1()
-                    || mem.reaches_storage(ctx, addr, access, width)
+                !instr.requires_cop1()
+                    || mem.cop1_alignment_fault_first(ctx, addr, access, width)
             };
             if addr & (alignment - 1) != 0 && alignment_first() {
                 return Err(address_fault(exception, addr));

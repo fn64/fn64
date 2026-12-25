@@ -144,7 +144,12 @@ pub enum InstructionTranslationDiagnosticErrorV1 {
 enum AddressRoute {
     DirectVirtual(u64),
     DirectPhysical(u32),
-    Mapped { extended: bool },
+    /// A TLB entry has to match the region and VPN2 of `address`. `extended`
+    /// picks the refill vector.
+    Mapped {
+        address: u64,
+        extended: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1493,10 +1498,8 @@ impl RecompContext {
         match (self.cop0_status & STATUS_KSU_MASK) >> 3 {
             0 => CpuMode::Kernel,
             1 => CpuMode::Supervisor,
-            2 => CpuMode::User,
-            mode => trap_unsupported(format!(
-                "reserved VR4300 Status.KSU={mode} cannot classify an address"
-            )),
+            // 3 is reserved: docs/HARDWARE-AMBIGUITY.md, 51.
+            _ => CpuMode::User,
         }
     }
 
@@ -1527,8 +1530,7 @@ impl RecompContext {
     /// VR4300 User's Manual chapter 3, Tables 3-2 through 3-4, define the
     /// UX/SX/KX-selected user, supervisor, and kernel spaces. Kernel XKPHYS
     /// requires VA[58:32]=0 and supplies PA[31:0] directly; mapped 64-bit
-    /// spaces implement VA[39:0] plus EntryHi.Region. The four sign-extended
-    /// compatibility spaces retain the existing 32-bit behavior.
+    /// spaces implement VA[39:0] plus EntryHi.Region.
     fn classify_data_address(&self, vaddr: u64) -> Result<AddressRoute, ()> {
         const STATUS_ERL: u32 = 1 << 2;
         const LOW_40_MAX: u64 = 0x0000_00ff_ffff_ffff;
@@ -1539,42 +1541,25 @@ impl RecompContext {
 
         let mode = self.cpu_mode();
         let extended = self.has_64_bit_addresses(mode);
+        if !extended {
+            return self.classify_32_bit_address(mode, vaddr);
+        }
         if mode == CpuMode::Kernel && self.cop0_status & STATUS_ERL != 0 && vaddr <= 0x7fff_ffff {
             return Ok(AddressRoute::DirectPhysical(vaddr as u32));
         }
-        if !extended {
-            let upper = vaddr >> 32;
-            let low = vaddr as u32;
-            let compatibility = upper == 0 || (upper == u32::MAX as u64 && low & 0x8000_0000 != 0);
-            if !compatibility {
-                return Err(());
-            }
-            return match mode {
-                CpuMode::User if low < 0x8000_0000 => Ok(AddressRoute::Mapped { extended: false }),
-                CpuMode::Supervisor if low < 0x8000_0000 => {
-                    Ok(AddressRoute::Mapped { extended: false })
-                }
-                CpuMode::Supervisor if (0xc000_0000..0xe000_0000).contains(&low) => {
-                    Ok(AddressRoute::Mapped { extended: false })
-                }
-                CpuMode::Kernel if (0x8000_0000..0xc000_0000).contains(&low) => {
-                    Ok(AddressRoute::DirectVirtual(vaddr))
-                }
-                CpuMode::Kernel => Ok(AddressRoute::Mapped { extended: false }),
-                CpuMode::User | CpuMode::Supervisor => Err(()),
-            };
-        }
 
+        let mapped = AddressRoute::Mapped {
+            address: vaddr,
+            extended: true,
+        };
         match mode {
-            CpuMode::User => (vaddr <= LOW_40_MAX)
-                .then_some(AddressRoute::Mapped { extended: true })
-                .ok_or(()),
+            CpuMode::User => (vaddr <= LOW_40_MAX).then_some(mapped).ok_or(()),
             CpuMode::Supervisor => {
                 if vaddr <= LOW_40_MAX
                     || (SUPERVISOR_64_START..=SUPERVISOR_64_END).contains(&vaddr)
                     || (0xffff_ffff_c000_0000..=0xffff_ffff_dfff_ffff).contains(&vaddr)
                 {
-                    Ok(AddressRoute::Mapped { extended: true })
+                    Ok(mapped)
                 } else {
                     Err(())
                 }
@@ -1584,10 +1569,10 @@ impl RecompContext {
                     if self.cop0_status & STATUS_ERL != 0 {
                         return Err(());
                     }
-                    return Ok(AddressRoute::Mapped { extended: true });
+                    return Ok(mapped);
                 }
                 if (SUPERVISOR_64_START..=SUPERVISOR_64_END).contains(&vaddr) {
-                    return Ok(AddressRoute::Mapped { extended: true });
+                    return Ok(mapped);
                 }
                 if vaddr >> 62 == 0b10 {
                     return if vaddr & 0x07ff_ffff_0000_0000 == 0 {
@@ -1599,7 +1584,7 @@ impl RecompContext {
                 if (KERNEL_64_START..=KERNEL_64_END).contains(&vaddr)
                     || (0xffff_ffff_c000_0000..=u64::MAX).contains(&vaddr)
                 {
-                    return Ok(AddressRoute::Mapped { extended: true });
+                    return Ok(mapped);
                 }
                 if (0xffff_ffff_8000_0000..=0xffff_ffff_bfff_ffff).contains(&vaddr) {
                     return Ok(AddressRoute::DirectVirtual(vaddr));
@@ -1607,6 +1592,50 @@ impl RecompContext {
                 Err(())
             }
         }
+    }
+
+    /// [`Self::classify_data_address`] with 32-bit addresses. Below 0x8000_0000
+    /// no upper bits make an address invalid, but outside User mode a TLB entry
+    /// has to match them. From there on the address has to be sign-extended.
+    /// `docs/HARDWARE-AMBIGUITY.md`, 51.
+    fn classify_32_bit_address(&self, mode: CpuMode, vaddr: u64) -> Result<AddressRoute, ()> {
+        const STATUS_ERL: u32 = 1 << 2;
+
+        let low = vaddr as u32;
+        let mapped = |address| {
+            Ok(AddressRoute::Mapped {
+                address,
+                extended: false,
+            })
+        };
+        if low < 0x8000_0000 {
+            return match mode {
+                CpuMode::User => mapped(low.into()),
+                CpuMode::Kernel if self.cop0_status & STATUS_ERL != 0 => {
+                    Ok(AddressRoute::DirectPhysical(low))
+                }
+                CpuMode::Kernel | CpuMode::Supervisor => mapped(vaddr),
+            };
+        }
+        if vaddr >> 32 != u64::from(u32::MAX) {
+            return Err(());
+        }
+        match (mode, low >> 29) {
+            (CpuMode::Kernel, 4 | 5) => Ok(AddressRoute::DirectVirtual(vaddr)),
+            (CpuMode::Kernel, _) | (CpuMode::Supervisor, 6) => mapped(vaddr),
+            (CpuMode::User | CpuMode::Supervisor, _) => Err(()),
+        }
+    }
+
+    /// What an exception for `vaddr` writes to BadVAddr, and the address whose
+    /// page it writes to Context, XContext and EntryHi. They differ only below
+    /// 0x8000_0000 in 32-bit User mode: `docs/HARDWARE-AMBIGUITY.md`, 51.
+    pub(crate) fn reported_fault_addresses(&self, vaddr: u64) -> (u64, u64) {
+        let mode = self.cpu_mode();
+        if mode != CpuMode::User || self.has_64_bit_addresses(mode) || vaddr & 0x8000_0000 != 0 {
+            return (vaddr, vaddr);
+        }
+        (vaddr & 0x3fff_ff00_ffff_ffff, u64::from(vaddr as u32))
     }
 
     /// Translate one VR4300 guest data address.
@@ -1682,26 +1711,25 @@ impl RecompContext {
             AddressRoute::DirectPhysical(physical) => {
                 Ok(TranslatedDataAddress::DirectPhysical(physical))
             }
-            AddressRoute::Mapped { extended } => {
-                self.translate_mapped_data_address_diagnostic(vaddr, access, extended, extended)
+            AddressRoute::Mapped { address, extended } => {
+                self.translate_mapped_data_address_diagnostic(vaddr, address, access, extended)
             }
         }
     }
 
     /// The out-of-line TLB-scan path `translate_data_address_diagnostic`
     /// delegates `AddressRoute::Mapped` to. See that function's doc for why
-    /// this is a separate, deliberately non-`#[inline]` function. `extended`
-    /// picks the refill vector, `whole` the bits that an entry has to match.
+    /// this is a separate, deliberately non-`#[inline]` function. An entry has
+    /// to match `address`; a fault reports `vaddr`.
     fn translate_mapped_data_address_diagnostic(
         &self,
         vaddr: u64,
+        address: u64,
         access: DataAccessKind,
         extended: bool,
-        whole: bool,
     ) -> Result<TranslatedDataAddress, InstructionTranslationDiagnosticErrorV1> {
         const PAGE_MASK_BITS: u32 = 0x01ff_e000;
-        const VPN2_32_BITS: u64 = 0x0000_0000_ffff_e000;
-        const VPN2_64_BITS: u64 = 0x0000_00ff_ffff_e000;
+        const VPN2_BITS: u64 = 0x0000_00ff_ffff_e000;
         const REGION_BITS: u64 = 0xc000_0000_0000_0000;
         const ASID_BITS: u64 = 0xff;
         const GLOBAL: u32 = 1;
@@ -1729,12 +1757,8 @@ impl RecompContext {
                     },
                 );
             }
-            let compared_vpn = if whole {
-                (VPN2_64_BITS & !(u64::from(page_mask))) | REGION_BITS
-            } else {
-                VPN2_32_BITS & !(u64::from(page_mask))
-            };
-            let vpn_matches = (vaddr ^ entry.entry_hi) & compared_vpn == 0;
+            let compared_vpn = (VPN2_BITS & !(u64::from(page_mask))) | REGION_BITS;
+            let vpn_matches = (address ^ entry.entry_hi) & compared_vpn == 0;
             let global = entry.entry_lo0 & GLOBAL != 0 && entry.entry_lo1 & GLOBAL != 0;
             let asid_matches = (self.cop0_entry_hi ^ entry.entry_hi) & ASID_BITS == 0;
             if vpn_matches && (global || asid_matches) {
@@ -1820,23 +1844,29 @@ impl RecompContext {
         })
     }
 
-    /// Fetch ignores that `vaddr` is no 32-bit address: its low word picks the
-    /// segment, and a TLB entry has to match all of it
-    /// (`docs/HARDWARE-AMBIGUITY.md`, entry 42).
+    /// Unlike a load, a fetch from 0x8000_0000 up ignores that `vaddr` is not
+    /// sign-extended: its low word picks the segment. In a mapped one a TLB
+    /// entry has to match all of it (`docs/HARDWARE-AMBIGUITY.md`, entry 42).
     #[cold]
     fn translate_wide_fetch_in_32_bit_mode(
         &self,
         vaddr: u64,
     ) -> Result<TranslatedInstructionAddress, DataAccessError> {
         let access = DataAccessKind::Load;
-        let segment = crate::GuestPc::new(vaddr as u32).sign_extended();
+        let in_upper_half = vaddr & 0x8000_0000 != 0;
+        let segment = if in_upper_half {
+            crate::GuestPc::new(vaddr as u32).sign_extended()
+        } else {
+            vaddr
+        };
         let physical = match self.classify_data_address(segment) {
             Err(()) => return Err(DataAccessError::AddressError { vaddr, access }),
             Ok(AddressRoute::DirectVirtual(address)) => address as u32 & 0x1fff_ffff,
             Ok(AddressRoute::DirectPhysical(physical)) => physical,
-            Ok(AddressRoute::Mapped { .. }) => {
+            Ok(AddressRoute::Mapped { address, extended }) => {
+                let address = if in_upper_half { vaddr } else { address };
                 let scan =
-                    self.translate_mapped_data_address_diagnostic(vaddr, access, false, true);
+                    self.translate_mapped_data_address_diagnostic(vaddr, address, access, extended);
                 match trap_undefined_translation(scan)? {
                     TranslatedDataAddress::Mapped(physical) => physical,
                     direct => unreachable!("a TLB entry gave {direct:?}"),
@@ -1919,14 +1949,6 @@ impl RecompContext {
     /// Physical address of a load from the full 64-bit `vaddr`, for diagnostic
     /// tooling. `None` when it does not translate; never traps.
     pub fn translate_load_address_diagnostic_v1(&self, vaddr: u64) -> Option<u32> {
-        const STATUS_EXL_ERL: u32 = 0b110;
-        const STATUS_KSU_MASK: u32 = 0b11 << 3;
-        // `cpu_mode` traps on the reserved mode.
-        if self.cop0_status & STATUS_EXL_ERL == 0
-            && self.cop0_status & STATUS_KSU_MASK == STATUS_KSU_MASK
-        {
-            return None;
-        }
         match self
             .translate_data_address_diagnostic(vaddr, DataAccessKind::Load)
             .ok()?

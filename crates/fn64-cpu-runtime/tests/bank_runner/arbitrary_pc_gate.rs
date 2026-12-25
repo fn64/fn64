@@ -923,7 +923,7 @@ fn main() {{
     let mut eret_ctx = RecompContext::new();
     eret_ctx.cop0_status = 1 << 1;
     eret_ctx.cop0_epc = 0xffff_ffff_8000_8000;
-    eret_ctx.load_linked(0x8000_0040);
+    eret_ctx.load_linked(0xffff_ffff_8000_0040);
     let mut resolve_eret = |source: BankId, target: GuestPc| {{
         assert_eq!(source, eret_id);
         assert_eq!(target, GuestPc::new(0x8000_8000));

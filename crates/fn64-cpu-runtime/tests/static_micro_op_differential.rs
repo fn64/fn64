@@ -462,7 +462,7 @@ fn configure_case(name: &str, ctx: &mut RecompContext) {{
     if name == "eret_step_exit" {{
         ctx.cop0_status = 1 << 1;
         ctx.cop0_epc = 0xffff_ffff_8000_9000;
-        ctx.load_linked(0x8000_0040);
+        ctx.load_linked(0xffff_ffff_8000_0040);
     }}
 }}
 

@@ -6,6 +6,19 @@ const VRAM: u32 = 0x8000_1000;
 const MAPPED: u64 = 0x0040_0000;
 /// A KUSEG address that entry 1 maps to physical 0x7fff_fff8.
 const PI_END_MAPPED: u64 = 0x0060_0ff8;
+/// Where entry 2 maps [`VRAM`], for code outside kernel mode.
+#[allow(dead_code)]
+const MAPPED_VRAM: u32 = 0x0050_3000;
+/// Pages of entries 3 up, all mapped to physical 0x2000. Each entry matches
+/// other upper bits of an address.
+const UPPER_PAGES: [u64; 6] = [
+    0xffff_ffff_0042_0000,
+    0x4000_0000_0044_0000,
+    0x0000_0001_0046_0000,
+    0x1234_5678_0048_0000,
+    0xffff_ffff_c000_2000,
+    0x0000_0000_c000_4000,
+];
 
 thread_local! {
     static SENT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -53,6 +66,20 @@ fn context(status: u32, args: [u64; 4]) -> RecompContext {
             entry_lo1: 0x7_ffff << 6 | 0b111,
         },
     );
+    let pages = [(MAPPED_VRAM.into(), 0x0)]
+        .into_iter()
+        .chain(UPPER_PAGES.map(|page| (page, 0x2)));
+    for (index, (page, frame)) in (2..).zip(pages) {
+        ctx.tlb_entries.write(
+            index,
+            TlbEntryRaw {
+                page_mask: 0,
+                entry_hi: page & 0xc000_00ff_ffff_e000,
+                entry_lo0: frame << 6 | 0b111,
+                entry_lo1: (frame + 1) << 6 | 0b111,
+            },
+        );
+    }
     ctx
 }
 
@@ -139,6 +166,7 @@ fn report<E: std::fmt::Debug>(
                             exception,
                             epc,
                             coprocessor,
+                            bad_vaddr,
                             ..
                         },
                 },
@@ -148,8 +176,15 @@ fn report<E: std::fmt::Debug>(
                     CpuException::FloatingPoint => format!(" fcsr {:#x}", ctx.read_fcr(31)),
                     _ => String::new(),
                 };
+                let fields = match bad_vaddr {
+                    Some(_) => format!(
+                        " fields {:#x} {:#x} {:#x} {:#x}",
+                        ctx.cop0_badvaddr, ctx.cop0_context, ctx.cop0_xcontext, ctx.cop0_entry_hi
+                    ),
+                    None => String::new(),
+                };
                 format!(
-                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}{fcsr}{written}",
+                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}{fcsr}{written}{fields}",
                     at.pc.get(),
                     epc.get(),
                     ctx.cop0_cause,

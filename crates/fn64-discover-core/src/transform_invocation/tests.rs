@@ -707,7 +707,7 @@
     #[test]
     fn sequence_scratch_must_be_rewritten_before_a_later_step_reads_it() {
         const SCRATCH_PA: u32 = 0x5000;
-        const SCRATCH_VA: u64 = 0x8000_5000;
+        const SCRATCH_VA: u64 = 0xffff_ffff_8000_5000;
 
         let first_payload = b"first scratch stream".to_vec();
         let second_payload = b"second scratch stream".to_vec();
@@ -909,7 +909,7 @@
         ];
         let seeds = [GprSeedV1 {
             register: 10,
-            value: 0x8000_7000,
+            value: 0xffff_ffff_8000_7000,
         }];
         let zeros = vec![0; payload.len()];
         let mut request = request(&code, &zeros);

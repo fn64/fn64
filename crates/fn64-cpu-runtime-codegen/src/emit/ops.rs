@@ -369,42 +369,20 @@ pub(super) fn emit_bank_address_exception(
     already_counted: bool,
 ) -> bool {
     use Instruction::*;
-    let (base, off, alignment, exception) = match instr {
-        Lh { base, off, .. } | Lhu { base, off, .. } => (base, off, 2u32, "AddressErrorLoad"),
-        Lw { base, off, .. }
-        | Lwu { base, off, .. }
-        | Ll { base, off, .. }
-        | Lwc1 { base, off, .. } => (base, off, 4, "AddressErrorLoad"),
-        Ld { base, off, .. } | Lld { base, off, .. } | Ldc1 { base, off, .. } => {
-            (base, off, 8, "AddressErrorLoad")
+    let (base, off, alignment, exception, cop1) = match instr {
+        Lh { base, off, .. } | Lhu { base, off, .. } => (base, off, 2u32, "AddressErrorLoad", false),
+        Lw { base, off, .. } | Lwu { base, off, .. } | Ll { base, off, .. } => {
+            (base, off, 4, "AddressErrorLoad", false)
         }
-        Sh { base, off, .. } => (base, off, 2, "AddressErrorStore"),
-        Sw { base, off, .. } | Sc { base, off, .. } | Swc1 { base, off, .. } => {
-            (base, off, 4, "AddressErrorStore")
-        }
-        Sd { base, off, .. } | Scd { base, off, .. } | Sdc1 { base, off, .. } => {
-            (base, off, 8, "AddressErrorStore")
-        }
+        Lwc1 { base, off, .. } => (base, off, 4, "AddressErrorLoad", true),
+        Ld { base, off, .. } | Lld { base, off, .. } => (base, off, 8, "AddressErrorLoad", false),
+        Ldc1 { base, off, .. } => (base, off, 8, "AddressErrorLoad", true),
+        Sh { base, off, .. } => (base, off, 2, "AddressErrorStore", false),
+        Sw { base, off, .. } | Sc { base, off, .. } => (base, off, 4, "AddressErrorStore", false),
+        Swc1 { base, off, .. } => (base, off, 4, "AddressErrorStore", true),
+        Sd { base, off, .. } | Scd { base, off, .. } => (base, off, 8, "AddressErrorStore", false),
+        Sdc1 { base, off, .. } => (base, off, 8, "AddressErrorStore", true),
         _ => return false,
-    };
-    let _ = writeln!(
-        out,
-        "            let effective_address = Rdram::eff_addr({}, {});",
-        r(base),
-        off
-    );
-    let _ = writeln!(
-        out,
-        "            if effective_address & {:#010X} != 0 {{",
-        alignment - 1
-    );
-    if !already_counted {
-        let _ = writeln!(out, "                executed += 1;");
-    }
-    let site = if branch_delay {
-        format!("FaultSite::delay(expected_bank, {fault_vram:#010X}, {epc:#010X})")
-    } else {
-        format!("FaultSite::straight(expected_bank, {fault_vram:#010X})")
     };
     let kind = match exception {
         "AddressErrorLoad" => "DataAccessKind::Load",
@@ -413,7 +391,36 @@ pub(super) fn emit_bank_address_exception(
     };
     let _ = writeln!(
         out,
-        "                finish!(address_error({site}, {kind}, effective_address));"
+        "            let effective_address = Rdram::eff_addr({}, {});",
+        r(base),
+        off
+    );
+    if cop1 {
+        let _ = writeln!(out, "            let access = {kind};");
+        let _ = writeln!(
+            out,
+            "            if effective_address & {:#010X} != 0 && mem.cop1_alignment_fault_first(ctx, effective_address, access, {alignment}) {{",
+            alignment - 1
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "            if effective_address & {:#010X} != 0 {{",
+            alignment - 1
+        );
+    }
+    if !already_counted {
+        let _ = writeln!(out, "                executed += 1;");
+    }
+    let site = if branch_delay {
+        format!("FaultSite::delay(expected_bank, {fault_vram:#010X}, {epc:#010X})")
+    } else {
+        format!("FaultSite::straight(expected_bank, {fault_vram:#010X})")
+    };
+    let access_arg = if cop1 { "access" } else { kind };
+    let _ = writeln!(
+        out,
+        "                finish!(address_error({site}, {access_arg}, effective_address));"
     );
     let _ = writeln!(out, "            }}");
     emit_straight(

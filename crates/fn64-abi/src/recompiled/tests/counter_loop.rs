@@ -690,7 +690,7 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
                 let guest = Guest::boot_with_static(
                     &words,
                     PC,
-                    u64::from(PC),
+                    GuestPc::new(PC).sign_extended(),
                     4,
                     runner.map(|run| (INSTALL_BANK, GuestPc::new(PC), code::STORE.to_vec(), run)),
                 );
@@ -735,7 +735,7 @@ fn clock_oracle_load_interlock_survives_a_real_resume() {
                 (LOOP_PC + 8, 0),
             ],
             LOOP_PC,
-            0x8000_4000,
+            GuestPc::new(0x8000_4000).sign_extended(),
             budget,
         );
         guest.put(0x8000_4000, 3);
@@ -759,7 +759,7 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
             (LOOP_PC + 8, 0),
         ],
         LOOP_PC - 8,
-        0x8000_4000,
+        GuestPc::new(0x8000_4000).sign_extended(),
         1,
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
@@ -798,7 +798,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
                 (vector + 4, 0),
             ],
             pc,
-            0x8000_4000,
+            GuestPc::new(0x8000_4000).sign_extended(),
             1,
             runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::TRAP.to_vec(), run)),
         );
@@ -839,7 +839,7 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
             (vector + 12, 0),
         ],
         LOOP_PC - 8,
-        0x8000_4000,
+        GuestPc::new(0x8000_4000).sign_extended(),
         1,
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);

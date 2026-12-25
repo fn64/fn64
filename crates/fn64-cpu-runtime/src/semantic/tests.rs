@@ -400,7 +400,7 @@
         ctx.cop0_status = STATUS_EXL | STATUS_ERL;
         ctx.cop0_epc = 0xffff_ffff_8000_1000;
         ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-        ctx.load_linked(0x8000_0040);
+        ctx.load_linked(0xffff_ffff_8000_0040);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
 
@@ -435,7 +435,7 @@
         ctx.cop0_status = STATUS_EXL;
         ctx.cop0_epc = 0xffff_ffff_8000_2004;
         ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-        ctx.load_linked(0x8000_0040);
+        ctx.load_linked(0xffff_ffff_8000_0040);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
 
@@ -2112,7 +2112,7 @@
             };
             let catalog = catalog_of(&words);
             let mut ctx = RecompContext::new();
-            ctx.load_linked(0x8000_0040);
+            ctx.load_linked(0xffff_ffff_8000_0040);
             ctx.cop0_status = 2 << 3;
             ctx.set_r(2, 0x1122_3344_5566_7788);
             ctx.cop0_epc = 0x8000_2000;

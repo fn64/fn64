@@ -778,6 +778,7 @@ mod tests {
         let mut bytes: Vec<u8> = (0..LEN).map(|at| (at * 7 + at / 251) as u8).collect();
         let mem = Rdram::new(&mut bytes);
         let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
         let pages =
             [(1, DIRTY), (2, VALID), (0, 0), (3, DIRTY)].map(|(page, bits)| page << 6 | bits);
         for (index, pair) in pages.chunks(2).enumerate() {

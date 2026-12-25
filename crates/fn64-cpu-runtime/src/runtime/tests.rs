@@ -399,7 +399,7 @@ fn exception_return_prefers_error_epc_and_preserves_exl_under_erl() {
     ctx.cop0_status = (1 << 1) | (1 << 2);
     ctx.cop0_epc = 0xffff_ffff_8000_1000;
     ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
-    ctx.load_linked(0x8000_0040);
+    ctx.load_linked(0xffff_ffff_8000_0040);
 
     assert_eq!(ctx.exception_return_pc(), 0xBFC0_0200);
     assert_eq!(ctx.cop0_status & (1 << 2), 0);
@@ -908,7 +908,7 @@ fn direct_segments_bypass_tlb_while_mapped_invalid_is_typed() {
         0,
         TlbEntryRaw {
             page_mask: 0,
-            entry_hi: 0xc000_0000,
+            entry_hi: 0xc000_00ff_c000_0000,
             entry_lo0: 1,
             entry_lo1: 1,
         },
@@ -1229,7 +1229,8 @@ fn a_fetch_from_a_wide_address_uses_all_of_it() {
             access: DataAccessKind::Load,
         })
     };
-    let user = 0b10 << 3;
+    const ERL: u32 = 1 << 2;
+    let [supervisor, user, reserved] = [0b01, 0b10, 0b11].map(|ksu| ksu << 3);
     for (status, vaddr, want) in [
         // 32-bit addresses: the low word picks the segment.
         (0, 0x0000_0001_0040_0040, at(0x0020_0040)),
@@ -1237,8 +1238,21 @@ fn a_fetch_from_a_wide_address_uses_all_of_it() {
         (0, 0x0000_0002_0040_0040, refill(0x0000_0002_0040_0040, false)),
         (0, 0x0000_0001_8000_0040, at(0x40)),
         (0, 0x9800_0000_a000_0040, at(0x40)),
-        (user, 0x0000_0001_0040_0040, at(0x0020_0040)),
-        (user, 0x0000_0001_8000_0040, address_error(0x0000_0001_8000_0040)),
+        (supervisor, 0x0000_0001_0040_0040, at(0x0020_0040)),
+        (ERL, 0x0000_0001_0040_0040, at(0x0040_0040)),
+        // User mode takes the low word alone, as for a load.
+        (user, 0x0000_0001_0040_0040, at(0x0010_0040)),
+        (reserved, 0x0000_0001_0040_0040, at(0x0010_0040)),
+        (
+            user,
+            0x0000_0001_0050_0040,
+            refill(0x0000_0001_0050_0040, false),
+        ),
+        (
+            user,
+            0x0000_0001_8000_0040,
+            address_error(0x0000_0001_8000_0040),
+        ),
         // 64-bit addresses.
         (KX, 0x0000_0001_0040_0040, at(0x0020_0040)),
         (KX, 0xc000_0001_0040_0040, at(0x0030_0040)),
@@ -1250,6 +1264,51 @@ fn a_fetch_from_a_wide_address_uses_all_of_it() {
         ctx.cop0_status = status;
         let got = ctx.translate_instruction_address(vaddr);
         assert_eq!(got, want, "{vaddr:#018x} with Status {status:#x}");
+    }
+}
+
+/// What `tests/cop0_registers.rs` cannot reach: an access with ERL set, and the
+/// diagnostic view of an address.
+#[test]
+fn a_32_bit_address_keeps_only_the_upper_bits_that_count() {
+    const ERL: u32 = 1 << 2;
+    let mut ctx = RecompContext::new();
+    ctx.initialize_invalid_tlb_entries();
+    for (index, entry_hi) in [0x0040_0000, 0x4000_0001_0040_0000].into_iter().enumerate() {
+        ctx.tlb_entries.write(
+            index,
+            TlbEntryRaw {
+                page_mask: 0,
+                entry_hi,
+                entry_lo0: (0x1000 * (index as u32 + 1)) >> 6 | 0b111,
+                entry_lo1: 1,
+            },
+        );
+    }
+    let [supervisor, user, reserved] = [0b01, 0b10, 0b11].map(|ksu| ksu << 3);
+    for (status, vaddr, physical) in [
+        (0, 0x0000_0000_0040_0040, Some(0x1040)),
+        (0, 0x4000_0001_0040_0040, Some(0x2040)),
+        (0, 0x7fff_ff01_0040_0040, Some(0x2040)),
+        (0, 0x0000_0001_0040_0040, None),
+        (0, 0x0000_0000_8000_0040, None),
+        (supervisor, 0x4000_0001_0040_0040, Some(0x2040)),
+        (user, 0x4000_0001_0040_0040, Some(0x1040)),
+        (reserved, 0x4000_0001_0040_0040, Some(0x1040)),
+        (reserved, 0xffff_ffff_8000_0040, None),
+        (ERL, 0x4000_0001_0040_0040, Some(0x0040_0040)),
+        (ERL | user, 0x4000_0001_0040_0040, Some(0x0040_0040)),
+        (ERL, 0x4000_0001_8000_0040, None),
+    ] {
+        ctx.cop0_status = status;
+        let got = ctx.translate_load_address_diagnostic_v1(vaddr);
+        assert_eq!(got, physical, "{vaddr:#018x} with Status {status:#x}");
+        let load = ctx.translate_data_address(vaddr, DataAccessKind::Load);
+        assert_eq!(
+            load.is_ok(),
+            physical.is_some(),
+            "{vaddr:#018x} {status:#x}"
+        );
     }
 }
 

@@ -143,7 +143,8 @@ mod tests {
     fn pair(va: u32, asid: u8, physical: [u32; 2], flags: u32) -> TlbEntryRaw {
         TlbEntryRaw {
             page_mask: 0,
-            entry_hi: u64::from(va & !0x1fff | u32::from(asid)),
+            entry_hi: crate::GuestPc::new(va).sign_extended() & 0xc000_00ff_ffff_e000
+                | u64::from(asid),
             entry_lo0: physical[0] >> 6 | flags,
             entry_lo1: physical[1] >> 6 | flags,
         }
@@ -341,42 +342,24 @@ mod tests {
         }
     }
 
-    /// The entry matches only while its address bit 32 is not compared.
     #[test]
-    fn a_64_bit_mode_scans_again() {
-        let mut ctx = mapped();
-        let mut entry = ctx.tlb_entries[3];
-        entry.entry_hi |= 1 << 32;
-        ctx.tlb_entries.write(3, entry);
-        for status in [SUPERVISOR | SX, USER | UX, KX] {
-            ctx.cop0_status = 0;
-            assert_eq!(fetch(&ctx, VA), Some(0x10_0040));
-            assert!(remembered(&ctx, VA));
-            ctx.cop0_status = status;
-            assert_eq!(fetch(&ctx, VA), None, "Status {status:#x}");
+    fn the_upper_bits_of_an_entry_count_in_every_mode() {
+        for upper in [1 << 32, 1 << 39, 1 << 62, 1 << 63] {
+            let mut ctx = mapped();
+            let mut entry = ctx.tlb_entries[3];
+            entry.entry_hi |= upper;
+            ctx.tlb_entries.write(3, entry);
+            for status in [0, SUPERVISOR, USER, KX, SUPERVISOR | SX, USER | UX] {
+                ctx.cop0_status = status;
+                assert_eq!(fetch(&ctx, VA), None, "{upper:#x}, Status {status:#x}");
+            }
         }
-        // EXL forces 32-bit kernel mode again.
-        ctx.cop0_status = SUPERVISOR | SX | 1 << 1;
-        assert_eq!(fetch(&ctx, VA), Some(0x10_0040));
     }
 
     #[test]
     fn only_32_bit_kernel_fetches_from_kuseg_are_remembered() {
         assert_eq!(after(|ctx| ctx.cop0_status = ERL), Some(VA), "direct");
         assert_eq!(after(|ctx| ctx.cop0_status = USER), Some(0x10_0040));
-        // Only a 64-bit comparison tells these two apart.
-        let wide = |ctx: &mut RecompContext| {
-            let mut entry = pair(VA, 0, [0x20_0000, 0x30_0000], VALID);
-            entry.entry_hi |= 1 << 32;
-            ctx.tlb_entries.write(9, entry);
-        };
-        let ctx = &mut mapped();
-        wide(ctx);
-        ctx.cop0_status = KX;
-        assert_eq!(fetch(ctx, VA), Some(0x10_0040));
-        ctx.cop0_status = 0;
-        assert_eq!(fetch(ctx, VA), None);
-
         for status in [ERL, SUPERVISOR, USER, KX] {
             let mut ctx = mapped();
             ctx.cop0_status = status;
