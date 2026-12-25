@@ -691,7 +691,7 @@ const LONG_RUN: [u32; 102] = {
     (code[100], code[101]) = (JR_RA, NOP);
     code
 };
-const RESIDENT_CASES: [ResidentCase; 43] = {
+const RESIDENT_CASES: [ResidentCase; 44] = {
     const fn case(name: &'static str, code: &'static [u32], t1: u32) -> ResidentCase {
         ResidentCase {
             name,
@@ -863,6 +863,16 @@ const RESIDENT_CASES: [ResidentCase; 43] = {
         },
         case("a jump in a delay slot", &[JR_RA, JR_RA, NOP], OLD_T1),
         case("ERET in a delay slot", &[JR_RA, 0x4200_0018, NOP], OLD_T1),
+        ResidentCase {
+            compiled: 1,
+            instructions: 4,
+            ..case(
+                "jumps that end at their own second word, which is not compiled",
+                // jr ra; jr s1
+                &[JR_RA, 0x0220_0008, ADDIU_T1],
+                OLD_T1 + 10,
+            )
+        },
         ResidentCase {
             instructions: 3,
             ..case(

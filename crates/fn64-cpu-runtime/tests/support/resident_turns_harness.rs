@@ -240,9 +240,9 @@ impl Start<'_> {
         self.in_slot(last) || self.word(last) == ERET
     }
 
-    /// Whether `left` ended at a transfer with another in its slot. That always
-    /// leaves the bank, and stalls for what it runs at the first one's target,
-    /// which `tests/cop0_registers.rs` measures.
+    /// Whether `left` ended at a transfer with another in its slot. That leaves
+    /// the bank, except to one of the two words themselves, and stalls for what it
+    /// runs at the first one's target, which `tests/cop0_registers.rs` measures.
     fn ends_in_chain(&self, left: &Left) -> bool {
         (2..=left.retired.min(3)).any(|back| {
             let pc = self.pc + 4 * (left.retired - back);
@@ -430,7 +430,11 @@ impl Start<'_> {
                 )
             }
             BlockExit::Transfer(to) => {
-                let holds = to.bank == BANK && proven(to.pc) && (!straight || shard_ends);
+                // `run_jump_chain` proves its own two words, compiled or not. The
+                // live program looks up the target of either exit in the same way.
+                let own = self.ends_in_chain(left) && to == self.key(next - 4);
+                let holds =
+                    to.bank == BANK && (own || proven(to.pc)) && (!straight || shard_ends);
                 (holds, shard_ends.then_some(left.retired))
             }
             BlockExit::ResolveTransfer {
