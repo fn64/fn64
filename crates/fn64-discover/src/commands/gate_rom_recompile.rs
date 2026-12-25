@@ -231,6 +231,13 @@ fn run_impl() -> Result<(), String> {
         }
     };
 
+    let prepared = prepare_rom_recompile(
+        &rom,
+        facts,
+        discovery.selected,
+        boot_capture_receipt.as_ref(),
+    )?;
+    let pack_json = prepared.pack_json_bytes()?;
     let PreparedRomRecompile {
         resident,
         composed_bank_count,
@@ -241,18 +248,12 @@ fn run_impl() -> Result<(), String> {
         stubs,
         stub_regions,
         whole_pack,
-        pack_json,
         materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
         physical: _,
         overlay_text: _,
-    } = prepare_rom_recompile(
-        &rom,
-        facts,
-        discovery.selected,
-        boot_capture_receipt.as_ref(),
-    )?;
+    } = prepared;
     let snapshots = composed.snapshots();
 
     let total_blocks: usize = materialized.iter().map(|bank| bank.blocks.len()).sum();
@@ -534,10 +535,16 @@ struct PreparedRomRecompile {
     stubs: UnbackedTargetStubs,
     stub_regions: BTreeMap<u32, UnbackedFetchRegion>,
     whole_pack: BlockPackV1,
-    pack_json: Vec<u8>,
     materialized: Vec<MaterializedPackedBank>,
     emitted_bank_snapshot_indices: Vec<usize>,
     unreached_overlay_banks: Vec<String>,
+}
+
+impl PreparedRomRecompile {
+    fn pack_json_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&self.whole_pack)
+            .map_err(|error| format!("serializing whole-ROM BlockPack: {error}"))
+    }
 }
 
 fn load_validated_boot_capture_receipt(
@@ -701,8 +708,6 @@ fn prepare_rom_recompile(
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
     } = collect_whole_rom_block_pack(&composed, rom, &resident)?;
-    let pack_json = serde_json::to_vec(&whole_pack)
-        .map_err(|error| format!("serializing whole-ROM BlockPack: {error}"))?;
     let materialized = materialize_block_pack_with_facts(&whole_pack, rom, Some(&facts))
         .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
 
@@ -719,7 +724,6 @@ fn prepare_rom_recompile(
         stubs,
         stub_regions,
         whole_pack,
-        pack_json,
         materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
@@ -3802,7 +3806,7 @@ mod tests {
         );
         assert!(prepared.unsupported_reasons.is_empty());
         assert_eq!(prepared.materialized.len(), 2);
-        assert!(!prepared.pack_json.is_empty());
+        assert!(!prepared.pack_json_bytes().unwrap().is_empty());
 
         let mut all_shards = Vec::new();
         for (bank_index, bank) in prepared.materialized.iter().enumerate() {
