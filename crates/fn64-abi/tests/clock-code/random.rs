@@ -111,10 +111,13 @@ fn word(rng: &mut Rng, len: u32, rewrites: bool) -> u32 {
         65..=66 => i_type(0x23, 6, a, 0x08),                              // MI_INTR
         67 => i_type(0x23, 7, a, 0x10),                                   // VI_CURRENT
         68 => i_type(0x2b, 4, 5, 0x10),                                   // clears PI
-        69..=70 => 0x4000_0000 | a << 16 | rng.pick(&[1, 9, 9, 11, 12, 13, 14]) << 11, // mfc0
+        69..=70 => {
+            let move_from = rng.pick(&[0x4000_0000, 0x4020_0000]); // mfc0, dmfc0
+            move_from | a << 16 | rng.pick(&[1, 7, 9, 9, 11, 12, 13, 14]) << 11
+        }
         71..=72 => 0x4080_6000 | rng.pick(&[STATUS_ON, STATUS_ON, STATUS_OFF, STATUS_PART]) << 16,
         73 => 0x4080_0000 | a << 16 | rng.pick(&[9, 14]) << 11, // mtc0 Count, EPC
-        74 => rng.pick(&[0x4200_0001, 0x4200_0008]),            // tlbr, tlbp
+        74 => rng.pick(&[0x4200_0001, 0x4200_0008, 0x4200_0003]), // tlbr, tlbp, reserved
         // cache on the instruction and the data cache, over the program
         75..=76 => i_type(
             0x2f,
