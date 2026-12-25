@@ -183,10 +183,12 @@ pub(super) fn emit_fpu_compare(
 }
 
 /// Emit the shared kernel-or-Status.CU0 check before any COP0-visible effect,
-/// and the 32-bit-mode check for DMFC0 and DMTC0 behind it.
+/// and the check that the mode has 64-bit operations behind it. A turn that
+/// starts in kernel mode only (`kernel_only`) needs no such check.
 /// A COP0 branch is guarded before its delay slot; a COP0 instruction in
 /// another branch's delay slot retains the branch EPC and sets Cause.BD.
-pub(super) fn emit_bank_cop0_guard(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_bank_privilege_guard(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
@@ -194,6 +196,7 @@ pub(super) fn emit_bank_cop0_guard(
     branch_delay: bool,
     bank: BankId,
     already_counted: bool,
+    kernel_only: bool,
 ) {
     let mut guard = |refused: &str, exception: &str, coprocessor: &str| {
         let _ = writeln!(out, "            if {refused} {{");
@@ -222,9 +225,9 @@ pub(super) fn emit_bank_cop0_guard(
     if instr.requires_cop0() {
         guard("!ctx.cop0_usable()", "CoprocessorUnusable", "Some(0)");
     }
-    if instr.is_doubleword_cop0_move() {
+    if instr.is_64_bit_operation() && !kernel_only {
         guard(
-            "ctx.doubleword_cop0_move_reserved()",
+            "ctx.reserves_64_bit_operations()",
             "ReservedInstruction",
             "None",
         );

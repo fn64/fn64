@@ -1813,3 +1813,29 @@ that path.
   sign-extends, so an entry above 0x8000_0000 written that way still does.
 - **Capture.** Run those tests on a console. Then load from 0x1_0000_1000 with
   ERL set, and jump there in User mode.
+
+## 52. Which instructions are 64-bit operations
+
+- **Decision** (`Instruction::is_64_bit_operation` in
+  `crates/fn64-cpu-runtime/src/decoder/mod.rs`). These raise Reserved Instruction
+  in User mode without UX and in Supervisor mode without SX, before any effect
+  and after Coprocessor Unusable: the doubleword arithmetic, shifts,
+  multiplications and divisions; LD, LDL, LDR, LLD, LWU, SD, SDL, SDR and SCD;
+  DMFC0, DMTC0, DMFC1 and DMTC1; and the COP1 conversions to L. Cause.CE is zero.
+  LDC1, SDC1, DMFC2 and DMTC2 are not among them.
+- **Sources.** The *VR4300 User's Manual* (6.4.13) reserves "64-bit operations"
+  and lists the exception in the description of most of these instructions
+  (chapters 16 and 17). MIT nemu64-test 3.0.0
+  ([privilege/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/privilege/mod.rs),
+  `WidePrivilegeReservedInstructions`) confirms the CPU's own and those of COP0,
+  without LWU. ISC `ares` (`n64/cpu/interpreter-ipu.cpp` and
+  `interpreter-scc.cpp`, read 2026-12-25) has the same set as the suite.
+- **Not settled.** LWU, DMFC1, DMTC1 and the conversions rest on the manual
+  alone; ares runs them. The manual has no word on DMFC2 and DMTC2. That CE is
+  zero after a COP1 instruction follows from entry 30.
+- **Alternatives.** Run them, as fn64 did for all but DMFC0 and DMTC0.
+- **Affected ROMs.** None known; the corpus was not searched. Kernel mode has all
+  of them, whatever KX is.
+- **Not modelled.** The whole-function lane runs them in every mode.
+- **Capture.** Run that test on a console, with LWU, DMFC1, DMTC1, DMFC2, DMTC2
+  and CVT.L.S added.

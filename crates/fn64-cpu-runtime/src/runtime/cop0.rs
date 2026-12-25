@@ -193,9 +193,10 @@ impl RecompContext {
         }
     }
 
-    /// Whether DMFC0 and DMTC0 raise Reserved Instruction, as they do in 32-bit
-    /// User and Supervisor mode. Coprocessor Unusable comes first.
-    pub fn doubleword_cop0_move_reserved(&self) -> bool {
+    /// Whether a 64-bit operation raises Reserved Instruction, as it does in
+    /// 32-bit User and Supervisor mode. Coprocessor Unusable comes first.
+    #[inline]
+    pub fn reserves_64_bit_operations(&self) -> bool {
         const STATUS_KSU_SHIFT: u32 = 3;
         const STATUS_UX: u32 = 1 << 5;
         const STATUS_SX: u32 = 1 << 6;

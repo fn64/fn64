@@ -184,7 +184,8 @@ Context, BadVAddr, EntryHi, EPC, XContext and ErrorEPC hold 64 bits. Cause
 accepts its two writable software-pending bits while preserving hardware-pending
 lines. LL and LLD set LLAddr. `docs/HARDWARE-AMBIGUITY.md`, entry 27, covers the
 unassigned registers and what the manual leaves undefined. DMFC0 and DMTC0 raise
-Reserved Instruction in 32-bit User and Supervisor mode, once COP0 is usable.
+Reserved Instruction in 32-bit User and Supervisor mode, once COP0 is usable, as
+do the other 64-bit operations (`docs/HARDWARE-AMBIGUITY.md`, entry 52).
 Indexed TLB
 write/read/probe and random-indexed write share one 32-entry raw management
 array in both arbitrary-PC generated and interpreted lanes. The public manual supplies

@@ -459,6 +459,37 @@ mod admitted_counter_loop_tests {
         assert_eq!(bench.ctx.r(T0), 0xFFFF_FFFF_8000_0000);
     }
 
+    /// The next iteration raises Reserved Instruction, so nothing may be batched.
+    #[test]
+    fn a_daddiu_loop_is_not_batched_where_the_mode_reserves_it() {
+        const MAPPED_LOOP: u32 = 0x0040_2040;
+        const USER: u32 = 0b10 << 3;
+        const UX: u32 = 1 << 5;
+        for (delay, batched) in [(ADDIU_T0, [true, true]), (DADDIU_T0, [false, true])] {
+            let mut bench = Bench::new(B_SELF, delay, 8);
+            bench.ctx.initialize_invalid_tlb_entries();
+            bench.ctx.tlb_entries.write(
+                0,
+                crate::TlbEntryRaw {
+                    page_mask: 0,
+                    entry_hi: 0x0040_2000,
+                    entry_lo0: 0x2 << 6 | 0b111,
+                    entry_lo1: 0x3 << 6 | 0b111,
+                },
+            );
+            let at = bench.run(SOURCE, MAPPED_LOOP, |_| false).unwrap();
+            assert!(bench.witness(at).is_some(), "{delay:#x} in kernel mode");
+            for (status, batched) in [USER, USER | UX].into_iter().zip(batched) {
+                bench.ctx.cop0_status = status;
+                assert_eq!(
+                    bench.witness(at).is_some(),
+                    batched,
+                    "{delay:#x} {status:#x}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn daddiu_batches_match_single_steps_across_the_wrap_boundary() {
         for start in [

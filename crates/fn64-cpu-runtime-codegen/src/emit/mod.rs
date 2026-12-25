@@ -946,7 +946,16 @@ fn emit_dense_bank_runner_inner(
                     preceding_word_has_delay_slot
                 };
                 if in_predecessor_delay_slot {
-                    emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
+                    emit_bank_privilege_guard(
+                        &mut out,
+                        instr,
+                        vram,
+                        vram,
+                        false,
+                        bank,
+                        false,
+                        domain.dynamic_turns,
+                    );
                     emit_data_control_word(&mut out, vram);
                     let _ = writeln!(out, "        }}");
                     continue;
@@ -979,7 +988,16 @@ fn emit_dense_bank_runner_inner(
             emit_bank_control_transfer(&mut out, instr, vram, Some(delay), [instr_word, delay_word], bank, &domain);
         } else {
             if !domain.issue_clock {
-                emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
+                emit_bank_privilege_guard(
+                    &mut out,
+                    instr,
+                    vram,
+                    vram,
+                    false,
+                    bank,
+                    false,
+                    domain.dynamic_turns,
+                );
             }
             if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
                 && !emit_bank_eret(&mut out, instr, bank)
@@ -1269,7 +1287,16 @@ fn emit_sparse_bank_runner_inner(
         let delay_vram = vram.checked_add(4);
         let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
         if instr.has_delay_slot() && delay.is_none() {
-            emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
+            emit_bank_privilege_guard(
+                &mut out,
+                instr,
+                vram,
+                vram,
+                false,
+                bank.bank,
+                false,
+                domain.dynamic_turns,
+            );
             emit_data_control_word(&mut out, vram);
         } else if instr.has_delay_slot() {
             let delay_vram = delay_vram.expect("sparse bank delay-slot address exceeds u32");
@@ -1300,7 +1327,16 @@ fn emit_sparse_bank_runner_inner(
             );
         } else {
             if !domain.issue_clock {
-                emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank.bank, false);
+                emit_bank_privilege_guard(
+                    &mut out,
+                    instr,
+                    vram,
+                    vram,
+                    false,
+                    bank.bank,
+                    false,
+                    domain.dynamic_turns,
+                );
             }
             if !emit_cache_model(&mut out, instr, domain.dynamic_turns)
                 && !emit_bank_eret(&mut out, instr, bank.bank)
@@ -1633,7 +1669,16 @@ fn emit_pair_start(
         return;
     }
     out.push_str("            clock!(fetch);\n");
-    emit_bank_cop0_guard(out, branch, vram, vram, false, bank, false);
+    emit_bank_privilege_guard(
+        out,
+        branch,
+        vram,
+        vram,
+        false,
+        bank,
+        false,
+        domain.dynamic_turns,
+    );
     out.push_str("            clock!(slot);\n");
     emit_arm_stall(
         out,
@@ -1911,9 +1956,20 @@ fn emit_bank_control_transfer(
                 if samples_issue_time(slot_word) {
                     out.push_str("            clock!(issue executed - 1);\n");
                 }
-                emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
             }
             emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
+            if !domain.issue_clock {
+                emit_bank_privilege_guard(
+                    out,
+                    delay,
+                    delay_vram,
+                    vram,
+                    true,
+                    bank,
+                    true,
+                    domain.dynamic_turns,
+                );
+            }
             if !emit_cache_model(out, delay, domain.dynamic_turns)
                 && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
                 && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)

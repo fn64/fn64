@@ -575,7 +575,9 @@ fn keep_bd(status: u32, fault: String) -> String {
     if status & EXL == 0 {
         return fault;
     }
-    fault.replace("cause 0xfc", "cause 0x8000fc")
+    fault
+        .replace("cause 0xfc", "cause 0x8000fc")
+        .replace("cause 0x1000fc", "cause 0x9000fc")
 }
 
 /// `lw v0, 0(a0)`, and a store there that is read back there and through the
@@ -709,6 +711,88 @@ fn misaligned_address_cases() -> Vec<Case> {
             };
             let faults = ADDRESS_ERRORS.map(|fault| faults_at(fault, bad_vaddr, page));
             cases.extend(accesses(name, status, address, Some(faults)));
+        }
+    }
+    cases
+}
+
+/// The 64-bit operations are reserved in 32-bit User and Supervisor mode, and
+/// nothing else is. None of these words leaves a trace in `v0` or `v1`.
+fn doubleword_operation_cases() -> Vec<Case> {
+    const RESERVED: Raised = ("ReservedInstruction None", 10, 0);
+    const UNUSABLE: Raised = ("CoprocessorUnusable Some(1)", 11, 1);
+    let registers = |function: u32| A0 << 21 | A1 << 16 | function;
+    let memory = |opcode: u32| opcode << 26 | A0 << 21;
+    let mut operations: Vec<(u32, bool)> = Vec::new();
+    // DSLLV to DSRAV, DMULT to DDIVU, DADD to DSUBU, DSLL to DSRA32.
+    operations.extend([0x14, 0x16, 0x17].map(|function| (registers(function), true)));
+    operations.extend((0x1c..=0x1f).map(|function| (registers(function), true)));
+    operations.extend((0x2c..=0x2f).map(|function| (registers(function), true)));
+    operations.extend(
+        [0x38, 0x3a, 0x3b, 0x3c, 0x3e, 0x3f].map(|function| (A1 << 16 | 5 << 6 | function, true)),
+    );
+    // DADDI, DADDIU, LDL, LDR, LWU, SDL, SDR, LLD, LD, SCD, SD.
+    operations.extend(
+        [
+            0x18, 0x19, 0x1a, 0x1b, 0x27, 0x2c, 0x2d, 0x34, 0x37, 0x3c, 0x3f,
+        ]
+        .map(|opcode| (memory(opcode), true)),
+    );
+    operations.extend([(DMFC1, true), (DMTC1, true)]);
+    // ROUND.L to FLOOR.L and CVT.L, of a single and a double.
+    for function in [0x08, 0x09, 0x0a, 0x0b, 0x25] {
+        operations.extend([0x4600_0000, 0x4620_0000].map(|fmt| (fmt | 4 << 6 | function, true)));
+    }
+    // MULT, DIV, DADDU's word form, LDC1, SDC1, CVT.D.S.
+    operations.extend([
+        (registers(0x18), false),
+        (registers(0x1a), false),
+        (registers(0x21), false),
+        (memory(0x35), false),
+        (memory(0x3d), false),
+        (0x4600_0121, false),
+    ]);
+    let mut cases = Vec::new();
+    for (mode, status, refuses) in [
+        ("kernel", 0, false),
+        ("supervisor", SUPERVISOR, true),
+        ("supervisor with KX and UX", SUPERVISOR | KX | UX, true),
+        ("64-bit supervisor", SUPERVISOR | SX, false),
+        ("user", USER, true),
+        ("user with KX and SX", USER | KX | SX, true),
+        ("64-bit user", USER | UX, false),
+        ("user under EXL", USER | EXL, false),
+        ("reserved", KSU_3, true),
+    ] {
+        for &(word, doubleword) in &operations {
+            let needs_cop1 = matches!(word >> 26, 0x11 | 0x35 | 0x3d);
+            for cop1 in [CU1, 0] {
+                if cop1 == 0 && !needs_cop1 {
+                    continue;
+                }
+                for slot in [false, true] {
+                    cases.push(Case {
+                        name: format!(
+                            "{word:#010x} in {mode} mode, status {:#x}, slot {slot}",
+                            status | cop1
+                        ),
+                        words: if slot {
+                            vec![JR_RA, word]
+                        } else {
+                            vec![word, JR_RA, NOP]
+                        },
+                        status: status | cop1,
+                        args: [MAPPED, 3, 0, 0],
+                        want: if cop1 == 0 {
+                            keep_bd(status, raises(UNUSABLE, slot))
+                        } else if doubleword && refuses {
+                            raises(RESERVED, slot)
+                        } else {
+                            returns(0x2222_2222_2222_2222, 0x3333_3333_3333_3333)
+                        },
+                    });
+                }
+            }
         }
     }
     cases
@@ -1862,6 +1946,7 @@ fn cases_for_the_stepper() -> Vec<Case> {
     cases.extend(upper_address_bit_cases());
     cases.extend(kseg_address_cases());
     cases.extend(misaligned_address_cases());
+    cases.extend(doubleword_operation_cases());
     cases.extend(ll_addr_cases());
     cases.extend(ll_bit_cases());
     cases.extend(unaligned_word_cases());

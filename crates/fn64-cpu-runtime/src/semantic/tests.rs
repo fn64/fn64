@@ -821,8 +821,9 @@
             // Every opcode with every rs and function field.
             let fields = (random() as u32) & 0x001f_ffc0;
             let word = (shape >> 11) << 26 | (shape >> 6 & 31) << 21 | fields | (shape & 63);
-            // Kernel or user mode, with any coprocessors and either FR.
-            let status = (random() as u32) & 0x7400_0010;
+            // Kernel or user mode, with 32- or 64-bit addresses, any coprocessors
+            // and either FR.
+            let status = (random() as u32) & 0x7400_0030;
             let reserved_register = matches!(decode(word), Cfc1 { fs, .. } if fs != 31);
             if decode(word).has_delay_slot() || reserved_register {
                 continue;
@@ -855,7 +856,9 @@
             assert!(storage.iter().all(|byte| *byte == 0x5a), "{word:#010x}");
             // With COP0 usable these raise nothing. A random operand can trap in
             // fn64 instead, such as a TLB entry that equals another.
-            if decode(word).requires_cop0() && ctx.cop0_usable() {
+            let reserved =
+                decode(word).is_64_bit_operation() && ctx.reserves_64_bit_operations();
+            if decode(word).requires_cop0() && ctx.cop0_usable() && !reserved {
                 assert!(!foretold, "{word:#010x}");
                 continue;
             }

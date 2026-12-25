@@ -1607,7 +1607,11 @@ impl DynamicMappedUnitCatalogV1 {
         if !crate::idle_spin::is_self_pause(&decode(words[0].1), at.pc.get()) {
             return None;
         }
-        let increment = CounterIncrement::from_instruction(&decode(words[1].1))?;
+        let count = decode(words[1].1);
+        let increment = CounterIncrement::from_instruction(&count)?;
+        if count.is_64_bit_operation() && ctx.reserves_64_bit_operations() {
+            return None;
+        }
 
         let key = BlockKey64::from_words(&self.semantics_identity, &words);
         let unit_index = self.block_store.lookup_by_key(key)?;

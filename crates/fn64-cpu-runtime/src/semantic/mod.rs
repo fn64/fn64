@@ -1276,6 +1276,7 @@ pub(crate) fn raises_before_stalls(instr: Instruction, ctx: &RecompContext) -> b
         instr,
         Syscall { .. } | Break { .. } | Unknown { .. } | Cop2Op { .. }
     ) || unusable_coprocessor(instr, ctx).is_some()
+        || instr.is_64_bit_operation() && ctx.reserves_64_bit_operations()
 }
 
 /// Whether the word would raise an exception of its own now, on the issue clock.
@@ -1961,7 +1962,7 @@ impl Interp<'_> {
                     instruction_code: code,
                     bad_vaddr: None,
                     // Only a reserved COP2 encoding has one here.
-                    coprocessor: instr.optional_coprocessor(),
+                    coprocessor: matches!(instr, Instruction::Cop2Op { .. }).then_some(2),
                 },
             },
             attempted: if site.branch_delay { 2 } else { 1 },
@@ -2005,7 +2006,7 @@ impl Interp<'_> {
         // VR4300 §6, Coprocessor Unusable precedes memory access and
         // unsupported-operation handling, including in a delay slot.
         self.usable(site, instr, ctx)?;
-        if instr.is_doubleword_cop0_move() && ctx.doubleword_cop0_move_reserved() {
+        if instr.is_64_bit_operation() && ctx.reserves_64_bit_operations() {
             return Err(trap_exception(CpuException::ReservedInstruction, 0));
         }
 

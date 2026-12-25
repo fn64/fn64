@@ -1208,10 +1208,55 @@ impl Instruction {
         )
     }
 
-    /// Whether this is DMFC0 or DMTC0, which 32-bit User and Supervisor mode
-    /// do not have.
-    pub const fn is_doubleword_cop0_move(&self) -> bool {
-        matches!(self, Instruction::Dmfc0 { .. } | Instruction::Dmtc0 { .. })
+    /// Whether this is a 64-bit operation, which 32-bit User and Supervisor
+    /// mode do not have (UM 6.4.13). LDC1 and SDC1 are not among them.
+    pub const fn is_64_bit_operation(&self) -> bool {
+        use Instruction::*;
+        matches!(
+            self,
+            Dadd { .. }
+                | Daddi { .. }
+                | Daddiu { .. }
+                | Daddu { .. }
+                | Dsub { .. }
+                | Dsubu { .. }
+                | Dsll { .. }
+                | Dsrl { .. }
+                | Dsra { .. }
+                | Dsll32 { .. }
+                | Dsrl32 { .. }
+                | Dsra32 { .. }
+                | Dsllv { .. }
+                | Dsrlv { .. }
+                | Dsrav { .. }
+                | Dmult { .. }
+                | Dmultu { .. }
+                | Ddiv { .. }
+                | Ddivu { .. }
+                | Ld { .. }
+                | Ldl { .. }
+                | Ldr { .. }
+                | Lld { .. }
+                | Lwu { .. }
+                | Scd { .. }
+                | Sd { .. }
+                | Sdl { .. }
+                | Sdr { .. }
+                | Dmfc0 { .. }
+                | Dmtc0 { .. }
+                | Dmfc1 { .. }
+                | Dmtc1 { .. }
+                | CvtLS { .. }
+                | CvtLD { .. }
+                | RoundLS { .. }
+                | RoundLD { .. }
+                | TruncLS { .. }
+                | TruncLD { .. }
+                | CeilLS { .. }
+                | CeilLD { .. }
+                | FloorLS { .. }
+                | FloorLD { .. }
+        )
     }
 
     /// Whether this word is an encoding no toolchain emits. The CPU executes
