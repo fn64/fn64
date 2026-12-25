@@ -646,8 +646,10 @@ pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
     )
 }
 
-const VERIFY_LIVE_WORD: &str = r#"    macro_rules! verify_live_word {
-        ($bank:expr, $mem:expr, $pc:expr, $expected:expr, $fault_at:expr) => { if let Err(miss) = fn64_cpu_runtime::verify_precompiled_instruction_word($bank, GuestPc::new($pc), $expected, $mem) { finish!(BlockExit::ImageChanged { at: ExecutionKey::new($bank, GuestPc::new($fault_at)), miss }); } };
+const VERIFY_WORD_FN: &str = r#"    #[inline]
+    fn verify_word(bank: BankId, mem: &Rdram, pc: u32, expected: u32, fault_at: u32) -> Result<(), BlockExit> {
+        fn64_cpu_runtime::verify_precompiled_instruction_word(bank, GuestPc::new(pc), expected, mem)
+            .map_err(|miss| BlockExit::ImageChanged { at: ExecutionKey::new(bank, GuestPc::new(fault_at)), miss })
     }
 "#;
 
@@ -655,7 +657,7 @@ const VERIFY_LIVE_WORD: &str = r#"    macro_rules! verify_live_word {
 /// likely branch that is not taken never runs it.
 fn emit_slot_word_check(out: &mut String, branch: Instruction, vram: u32, slot_word: u32) {
     let check = format!(
-        "verify_live_word!(expected_bank, mem, {:#010X}, {slot_word:#010X}, {vram:#010X});",
+        "if let Err(exit) = verify_word(expected_bank, mem, {:#010X}, {slot_word:#010X}, {vram:#010X}) {{ break 'turn exit; }}",
         vram + 4
     );
     if branch.is_branch_likely() {
@@ -785,7 +787,7 @@ fn emit_dense_bank_runner_inner(
         runtime_predicate: None,
         calls,
         dynamic_turns: turns.is_some(),
-        issue_clock: clock.0.is_some(),
+        clock,
     };
 
     let mut out = String::new();
@@ -804,51 +806,54 @@ fn emit_dense_bank_runner_inner(
         name
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
-    clock.emit(&mut out);
+    clock.emit_locals(&mut out);
     clock.emit_imports(&mut out);
-    clock.emit_first_finish(&mut out, bank);
     let verify_each_word = verify_live_words && turns.is_none();
-    if verify_each_word && !domain.issue_clock {
-        out.push_str(VERIFY_LIVE_WORD);
+    if verify_each_word {
+        out.push_str(VERIFY_WORD_FN);
     }
     let _ = writeln!(
         out,
         "    let expected_bank = BankId::new({:#018X});",
         bank.get()
     );
-    let _ = writeln!(out, "    if entry.bank != expected_bank {{");
-    let _ = writeln!(
-        out,
-        "        finish!(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::UnknownBank }}));"
+
+    let mut body = String::new();
+    let dst = if clock.0.is_none() { &mut body } else { &mut out };
+    let _ = writeln!(dst, "    if entry.bank != expected_bank {{");
+    clock.emit_pre_turn_exit(
+        dst,
+        "BlockExit::Fault(CpuFault { at: entry, kind: CpuFaultKind::UnknownBank })",
+        8,
     );
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    if !entry.pc.is_instruction_aligned() {{");
-    clock.emit_misaligned_entry(&mut out);
-    let _ = writeln!(out, "    }}");
+    let _ = writeln!(dst, "    }}");
+    let _ = writeln!(dst, "    if !entry.pc.is_instruction_aligned() {{");
+    clock.emit_misaligned_entry(dst);
+    let _ = writeln!(dst, "    }}");
     if turns.is_some() || clock.0.is_some() {
-        let _ = write!(out, "    const EXPECTED_WORDS: &[u32] = &[");
+        let _ = write!(dst, "    const EXPECTED_WORDS: &[u32] = &[");
         let with_slot = turns.is_some() || clock.0.is_some();
         for word in words
             .iter()
             .chain(delay_lookahead.iter().filter(|_| with_slot))
         {
-            let _ = write!(out, "{word:#010X},");
+            let _ = write!(dst, "{word:#010X},");
         }
-        let _ = writeln!(out, "];");
+        let _ = writeln!(dst, "];");
     }
     if let Some(turns) = turns {
         let table: Vec<u8> = turns.iter().map(|turn| turn.encode()).collect();
-        let _ = writeln!(out, "    const TURN_WORDS: &[u8] = &{table:?};");
+        let _ = writeln!(dst, "    const TURN_WORDS: &[u8] = &{table:?};");
         let _ = writeln!(
-            out,
+            dst,
             "    let first_word = (entry.pc.get().wrapping_sub({base:#010X}) / 4) as usize;"
         );
         let _ = writeln!(
-            out,
+            dst,
             "    let turn_entry = TURN_WORDS.get(first_word).copied().unwrap_or(0);"
         );
         let _ = writeln!(
-            out,
+            dst,
             "    let turn_words = usize::from(turn_entry & {:#04x});",
             !FixedTurn::COP1
         );
@@ -860,18 +865,19 @@ fn emit_dense_bank_runner_inner(
         } else {
             "turn_words == 0 || !ctx.in_kernel_mode()".to_owned()
         };
-        let _ = writeln!(out, "    if {refused} {{");
-        let _ = writeln!(
-            out,
-            "        finish!(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::MissingAotEntry }}));"
+        let _ = writeln!(dst, "    if {refused} {{");
+        clock.emit_pre_turn_exit(
+            dst,
+            "BlockExit::Fault(CpuFault { at: entry, kind: CpuFaultKind::MissingAotEntry })",
+            8,
         );
-        let _ = writeln!(out, "    }}");
+        let _ = writeln!(dst, "    }}");
         let _ = writeln!(
-            out,
+            dst,
             "    let turn = &EXPECTED_WORDS[first_word..first_word + turn_words];"
         );
         let _ = writeln!(
-            out,
+            dst,
             "    let turn_end = entry.pc.get() + 4 * turn_words as u32;"
         );
         let before_branch: Vec<usize> = (turns.iter().enumerate())
@@ -881,26 +887,25 @@ fn emit_dense_bank_runner_inner(
         let checked = if before_branch.is_empty() {
             "turn"
         } else {
-            let _ = writeln!(out, "    const CHECKS_NEXT: &[usize] = &{before_branch:?};");
+            let _ = writeln!(dst, "    const CHECKS_NEXT: &[usize] = &{before_branch:?};");
             let _ = writeln!(
-                out,
+                dst,
                 "    let checked_words = turn_words + usize::from(turn_words == {} && CHECKS_NEXT.contains(&first_word));",
                 fn64_cpu_runtime::MAX_DYNAMIC_BLOCK_INSTRUCTIONS - 1
             );
             "&EXPECTED_WORDS[first_word..first_word + checked_words]"
         };
         let _ = writeln!(
-            out,
+            dst,
             "    let mut code = match fn64_cpu_runtime::VerifiedTurn::begin(entry, {checked}, mem) {{"
         );
-        let _ = writeln!(out, "        Ok(code) => code,");
-        let _ = writeln!(
-            out,
-            "        Err(refusal) => finish!(refusal),"
-        );
-        let _ = writeln!(out, "    }};");
+        let _ = writeln!(dst, "        Ok(code) => code,");
+        let _ = writeln!(dst, "        Err(refusal) => {{");
+        clock.emit_pre_turn_exit(dst, "refusal", 12);
+        let _ = writeln!(dst, "        }}");
+        let _ = writeln!(dst, "    }};");
     }
-    if let Some(policy) = clock.0 {
+    if clock.0.is_some() {
         let turn: Vec<u32> = words.iter().copied().chain(delay_lookahead).collect();
         let _ = writeln!(
             out,
@@ -921,15 +926,12 @@ fn emit_dense_bank_runner_inner(
             out,
             "    let costs = WORD_COSTS.get(first..).unwrap_or(&[]);"
         );
-        emit_turn_start(&mut out, policy);
-        if verify_each_word {
-            // It leaves the turn, so its `finish!` has to be the turn's.
-            out.push_str(VERIFY_LIVE_WORD);
-        }
+        emit_turn_start(&mut out);
     } else {
-        let _ = writeln!(out, "    let pc = entry.pc.get();");
+        let _ = writeln!(body, "    let pc = entry.pc.get();");
     }
-    let _ = writeln!(out, "    match pc {{");
+    let body_out = if clock.0.is_none() { &mut body } else { &mut out };
+    let _ = writeln!(body_out, "    match pc {{");
 
     let arms = turns.map(|turns| turn_arms(&instrs, turns));
     let mut segments: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
@@ -941,7 +943,7 @@ fn emit_dense_bank_runner_inner(
             continue;
         }
         let start = seg_start.get_or_insert(index);
-        let span_refused = domain.issue_clock
+        let span_refused = domain.is_issue()
             && !instr.has_delay_slot()
             && fn64_cpu_runtime::span::never_runs(instr);
         let continues = !instr.has_delay_slot()
@@ -961,12 +963,12 @@ fn emit_dense_bank_runner_inner(
         let first_vram = base + seg_first as u32 * 4;
         let last_vram = base + seg_last as u32 * 4;
         if seg_first == seg_last {
-            let _ = writeln!(out, "        {first_vram:#010X} => {{");
+            let _ = writeln!(body_out, "        {first_vram:#010X} => {{");
         } else {
-            let _ = writeln!(out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
+            let _ = writeln!(body_out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
         }
         let seg_vrams: Vec<u32> = segment.map(|i| base + i as u32 * 4).collect();
-        emit_segment_tree(&mut out, &seg_vrams, 12, &mut |out, vram, _indent| {
+        emit_segment_tree(body_out, &seg_vrams, 12, &mut |out, vram, _indent| {
             let index = ((vram - base) / 4) as usize;
             let instr = instrs[index];
             let instr_word = words[index];
@@ -976,11 +978,11 @@ fn emit_dense_bank_runner_inner(
             if verify_each_word {
                 let _ = writeln!(
                     out,
-                    "            verify_live_word!(expected_bank, mem, {vram:#010X}, {instr_word:#010X}, {vram:#010X});"
+                    "            if let Err(exit) = verify_word(expected_bank, mem, {vram:#010X}, {instr_word:#010X}, {vram:#010X}) {{ break 'turn exit; }}"
                 );
             }
             let slot = words.get(index + 1).copied().or(delay_lookahead);
-            if domain.issue_clock
+            if domain.is_issue()
                 && emit_span_checks(out, vram, instr_word, slot) == SpanWord::Refused
             {
                 let known = !instr.has_delay_slot() || slot.is_some();
@@ -991,7 +993,7 @@ fn emit_dense_bank_runner_inner(
             if !instr.has_delay_slot() {
                 emit_straight_start(out, &domain, dense_prev, instr_word);
             }
-            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, bank, false);
+            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, false, clock);
             if instr.has_delay_slot() {
                 let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
                     // When the preceding word (either inside this shard or at the
@@ -1012,9 +1014,9 @@ fn emit_dense_bank_runner_inner(
                             vram,
                             vram,
                             false,
-                            bank,
                             false,
                             domain.dynamic_turns,
+                            clock,
                         );
                         emit_data_control_word(out, vram);
                         return Ok(());
@@ -1031,7 +1033,7 @@ fn emit_dense_bank_runner_inner(
                 );
                 let _ = writeln!(
                     out,
-                    "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+                    "                break 'turn BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})));"
                 );
                 let _ = writeln!(out, "            }}");
                 emit_pair_start(
@@ -1039,7 +1041,6 @@ fn emit_dense_bank_runner_inner(
                     &domain,
                     instr,
                     vram,
-                    bank,
                     dense_prev,
                     [instr_word, delay_word],
                 );
@@ -1054,16 +1055,16 @@ fn emit_dense_bank_runner_inner(
                     &domain,
                 );
             } else {
-                if !domain.issue_clock {
+                if !domain.is_issue() {
                     emit_bank_privilege_guard(
                         out,
                         instr,
                         vram,
                         vram,
                         false,
-                        bank,
                         false,
                         domain.dynamic_turns,
+                        clock,
                     );
                 }
                 let fault = MemFault::Fault {
@@ -1071,14 +1072,14 @@ fn emit_dense_bank_runner_inner(
                     epc: vram,
                     branch_delay: false,
                     retired: "executed",
-                    in_span: domain.issue_clock,
+                    clock,
                 };
                 if !emit_cache(out, instr, "executed + 1", fault)
-                    && !emit_bank_eret(out, instr, bank)
-                    && !emit_bank_overflow(out, instr, vram, vram, false, bank, false)
-                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, bank, false)
-                    && !emit_bank_exception(out, instr, vram, vram, false, bank, false)
-                    && (domain.issue_clock
+                    && !emit_bank_eret(out, instr)
+                    && !emit_bank_overflow(out, instr, vram, vram, false, false, clock)
+                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, false, clock)
+                    && !emit_bank_exception(out, instr, vram, vram, false, false, clock)
+                    && (domain.is_issue()
                         || !emit_bank_address_exception(
                             out, instr, vram, vram, false, bank, false,
                         ))
@@ -1088,7 +1089,7 @@ fn emit_dense_bank_runner_inner(
                 if is_unconditional_straight_exit(instr) {
                     return Ok(());
                 }
-                let _ = writeln!(out, "            clock!(straight {:#010X});", instr_word);
+                clock.emit_straight_step(out);
                 let next = vram + 4;
                 let may_continue_locally = match arm {
                     None => (next < bank_end).to_string(),
@@ -1108,7 +1109,7 @@ fn emit_dense_bank_runner_inner(
                 {
                     if ends {
                         let _ = writeln!(out, "            if {next:#010X} == turn_end {{");
-                        emit_proven_or_resolved_transfer(out, bank, next, &domain, 16);
+                        emit_proven_or_resolved_transfer(out, next, &domain, 16);
                         let _ = writeln!(out, "            }}");
                     }
                     if domain.may_change_code(instr_word) {
@@ -1116,31 +1117,35 @@ fn emit_dense_bank_runner_inner(
                             out,
                             "            if !code.rest_unchanged(GuestPc::new({next:#010X}), turn, executed, mem) {{"
                         );
-                        emit_resolve_transfer(out, bank, next, 16);
+                        emit_resolve_transfer(out, next, 16);
                         let _ = writeln!(out, "            }}");
                     }
                 }
                 if !arm.map_or(next < bank_end, |arm| arm.continues) {
-                    emit_proven_or_resolved_transfer(out, bank, next, &domain, 12);
+                    emit_proven_or_resolved_transfer(out, next, &domain, 12);
                 }
             }
             Ok(())
         })?;
-        let _ = writeln!(out, "        }}");
+        let _ = writeln!(body_out, "        }}");
     }
 
-    let _ = writeln!(out, "        _ => finish!(BlockExit::Fault(CpuFault {{");
+    let _ = writeln!(body_out, "        _ => break 'turn BlockExit::Fault(CpuFault {{");
     let _ = writeln!(
-        out,
+        body_out,
         "            at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),"
     );
     let _ = writeln!(
-        out,
+        body_out,
         "            kind: CpuFaultKind::UnmappedPc {{ bank_start: {base:#010X}, bank_end: {bank_end:#010X} }},"
     );
-    let _ = writeln!(out, "        }})),");
-    let _ = writeln!(out, "    }}");
-    clock.emit_turn_end(&mut out);
+    let _ = writeln!(body_out, "        }}),");
+    let _ = writeln!(body_out, "    }}");
+    if clock.0.is_none() {
+        emit_block_turn_epilogue(&mut out, &body);
+    } else {
+        clock.emit_turn_end(&mut out);
+    }
     let _ = writeln!(out, "}}");
     if emit_registration {
         let _ = writeln!(out);
@@ -1259,7 +1264,7 @@ fn emit_sparse_bank_runner_inner(
         runtime_predicate: Some("admitted"),
         calls,
         dynamic_turns: false,
-        issue_clock: clock.0.is_some(),
+        clock,
     };
     let (bank_start, bank_end) = domain.bounds();
     let mut out = String::new();
@@ -1278,28 +1283,31 @@ fn emit_sparse_bank_runner_inner(
         bank.name
     );
     let _ = writeln!(out, "    let mut executed = 0u32;");
-    clock.emit(&mut out);
+    clock.emit_locals(&mut out);
     clock.emit_imports(&mut out);
-    clock.emit_first_finish(&mut out, bank.bank);
-    if bank.verify_live_words && !domain.issue_clock {
-        out.push_str(VERIFY_LIVE_WORD);
+    if bank.verify_live_words {
+        out.push_str(VERIFY_WORD_FN);
     }
     let _ = writeln!(
         out,
         "    let expected_bank = BankId::new({:#018X});",
         bank.bank.get()
     );
-    let _ = writeln!(out, "    if entry.bank != expected_bank {{");
-    let _ = writeln!(
-        out,
-        "        finish!(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::UnknownBank }}));"
+
+    let mut body = String::new();
+    let dst = if clock.0.is_none() { &mut body } else { &mut out };
+    let _ = writeln!(dst, "    if entry.bank != expected_bank {{");
+    clock.emit_pre_turn_exit(
+        dst,
+        "BlockExit::Fault(CpuFault { at: entry, kind: CpuFaultKind::UnknownBank })",
+        8,
     );
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    if !entry.pc.is_instruction_aligned() {{");
-    clock.emit_misaligned_entry(&mut out);
-    let _ = writeln!(out, "    }}");
+    let _ = writeln!(dst, "    }}");
+    let _ = writeln!(dst, "    if !entry.pc.is_instruction_aligned() {{");
+    clock.emit_misaligned_entry(dst);
+    let _ = writeln!(dst, "    }}");
     if clock.0.is_none() {
-        let _ = writeln!(out, "    let pc = entry.pc.get();");
+        let _ = writeln!(dst, "    let pc = entry.pc.get();");
     }
     let admitted_patterns = ranges
         .iter()
@@ -1310,10 +1318,10 @@ fn emit_sparse_bank_runner_inner(
         .collect::<Vec<_>>()
         .join(" | ");
     let _ = writeln!(
-        out,
+        dst,
         "    let admitted = |target: u32| matches!(target, {admitted_patterns});"
     );
-    if let Some(policy) = clock.0 {
+    if clock.0.is_some() {
         let _ = writeln!(
             out,
             "    let (words, costs): (&[u32], &[u64]) = match pc {{"
@@ -1330,13 +1338,10 @@ fn emit_sparse_bank_runner_inner(
         }
         let _ = writeln!(out, "        _ => (&[], &[]),");
         let _ = writeln!(out, "    }};");
-        emit_turn_start(&mut out, policy);
-        if bank.verify_live_words {
-            // As in a dense runner, its `finish!` has to be the turn's.
-            out.push_str(VERIFY_LIVE_WORD);
-        }
+        emit_turn_start(&mut out);
     }
-    let _ = writeln!(out, "    match pc {{");
+    let body_out = if clock.0.is_none() { &mut body } else { &mut out };
+    let _ = writeln!(body_out, "    match pc {{");
 
     let mut sparse_segments: Vec<Vec<u32>> = Vec::new();
     let mut cur_seg: Vec<u32> = Vec::new();
@@ -1345,7 +1350,7 @@ fn emit_sparse_bank_runner_inner(
             sparse_segments.push(std::mem::take(&mut cur_seg));
         }
         cur_seg.push(vram);
-        let span_refused = domain.issue_clock
+        let span_refused = domain.is_issue()
             && !instr.has_delay_slot()
             && fn64_cpu_runtime::span::never_runs(instr);
         let next = vram
@@ -1367,23 +1372,23 @@ fn emit_sparse_bank_runner_inner(
         let first_vram = *seg_vrams.first().unwrap();
         let last_vram = *seg_vrams.last().unwrap();
         if first_vram == last_vram {
-            let _ = writeln!(out, "        {first_vram:#010X} => {{");
+            let _ = writeln!(body_out, "        {first_vram:#010X} => {{");
         } else {
-            let _ = writeln!(out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
+            let _ = writeln!(body_out, "        {first_vram:#010X}..={last_vram:#010X} => {{");
         }
-        emit_segment_tree(&mut out, &seg_vrams, 12, &mut |out, vram, _indent| {
+        emit_segment_tree(body_out, &seg_vrams, 12, &mut |out, vram, _indent| {
             let instr = instrs[&vram];
             let sparse_prev = vram.checked_sub(4).and_then(|previous| raw.get(&previous).copied());
             let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
             if bank.verify_live_words {
                 let _ = writeln!(
                     out,
-                    "            verify_live_word!(expected_bank, mem, {vram:#010X}, {:#010X}, {vram:#010X});",
+                    "            if let Err(exit) = verify_word(expected_bank, mem, {vram:#010X}, {:#010X}, {vram:#010X}) {{ break 'turn exit; }}",
                     raw[&vram]
                 );
             }
             let slot = vram.checked_add(4).and_then(|slot| raw.get(&slot).copied());
-            if domain.issue_clock
+            if domain.is_issue()
                 && emit_span_checks(out, vram, raw[&vram], slot) == SpanWord::Refused
             {
                 return Ok(());
@@ -1391,7 +1396,7 @@ fn emit_sparse_bank_runner_inner(
             if !instr.has_delay_slot() {
                 emit_straight_start(out, &domain, sparse_prev, raw[&vram]);
             }
-            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, bank.bank, false);
+            emit_bank_optional_coprocessor_guard(out, instr, vram, vram, false, false, clock);
             let delay_vram = vram.checked_add(4);
             let delay = delay_vram.and_then(|address| instrs.get(&address).copied());
             if instr.has_delay_slot() && delay.is_none() {
@@ -1401,9 +1406,9 @@ fn emit_sparse_bank_runner_inner(
                     vram,
                     vram,
                     false,
-                    bank.bank,
                     false,
                     domain.dynamic_turns,
+                    clock,
                 );
                 emit_data_control_word(out, vram);
             } else if instr.has_delay_slot() {
@@ -1417,7 +1422,7 @@ fn emit_sparse_bank_runner_inner(
                 );
                 let _ = writeln!(
                     out,
-                    "                finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+                    "                break 'turn BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})));"
                 );
                 let _ = writeln!(out, "            }}");
                 emit_pair_start(
@@ -1425,7 +1430,6 @@ fn emit_sparse_bank_runner_inner(
                     &domain,
                     instr,
                     vram,
-                    bank.bank,
                     sparse_prev,
                     [raw[&vram], raw[&delay_vram]],
                 );
@@ -1440,16 +1444,16 @@ fn emit_sparse_bank_runner_inner(
                     &domain,
                 );
             } else {
-                if !domain.issue_clock {
+                if !domain.is_issue() {
                     emit_bank_privilege_guard(
                         out,
                         instr,
                         vram,
                         vram,
                         false,
-                        bank.bank,
                         false,
                         domain.dynamic_turns,
+                        clock,
                     );
                 }
                 let fault = MemFault::Fault {
@@ -1457,14 +1461,14 @@ fn emit_sparse_bank_runner_inner(
                     epc: vram,
                     branch_delay: false,
                     retired: "executed",
-                    in_span: domain.issue_clock,
+                    clock,
                 };
                 if !emit_cache(out, instr, "executed + 1", fault)
-                    && !emit_bank_eret(out, instr, bank.bank)
-                    && !emit_bank_overflow(out, instr, vram, vram, false, bank.bank, false)
-                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, bank.bank, false)
-                    && !emit_bank_exception(out, instr, vram, vram, false, bank.bank, false)
-                    && (domain.issue_clock
+                    && !emit_bank_eret(out, instr)
+                    && !emit_bank_overflow(out, instr, vram, vram, false, false, clock)
+                    && !emit_bank_fpu_trap(out, instr, vram, vram, false, false, clock)
+                    && !emit_bank_exception(out, instr, vram, vram, false, false, clock)
+                    && (domain.is_issue()
                         || !emit_bank_address_exception(
                             out, instr, vram, vram, false, bank.bank, false,
                         ))
@@ -1474,7 +1478,7 @@ fn emit_sparse_bank_runner_inner(
                 if is_unconditional_straight_exit(instr) {
                     return Ok(());
                 }
-                let _ = writeln!(out, "            clock!(straight {:#010X});", raw[&vram]);
+                clock.emit_straight_step(out);
                 let next = vram
                     .checked_add(4)
                     .expect("sparse bank fallthrough address exceeds u32");
@@ -1487,27 +1491,31 @@ fn emit_sparse_bank_runner_inner(
                     &may_continue_locally.to_string(),
                 );
                 if !may_continue_locally {
-                    emit_resolve_transfer(out, bank.bank, next, 12);
+                    emit_resolve_transfer(out, next, 12);
                 }
             }
             Ok(())
         })
         .expect("sparse bank segment emission cannot fail");
-        let _ = writeln!(out, "        }}");
+        let _ = writeln!(body_out, "        }}");
     }
 
-    let _ = writeln!(out, "        _ => finish!(BlockExit::Fault(CpuFault {{");
+    let _ = writeln!(body_out, "        _ => break 'turn BlockExit::Fault(CpuFault {{");
     let _ = writeln!(
-        out,
+        body_out,
         "            at: ExecutionKey::new(expected_bank, GuestPc::new(pc)),"
     );
     let _ = writeln!(
-        out,
+        body_out,
         "            kind: CpuFaultKind::UnmappedPc {{ bank_start: {bank_start:#010X}, bank_end: {bank_end:#010X} }},"
     );
-    let _ = writeln!(out, "        }})),");
-    let _ = writeln!(out, "    }}");
-    clock.emit_turn_end(&mut out);
+    let _ = writeln!(body_out, "        }}),");
+    let _ = writeln!(body_out, "    }}");
+    if clock.0.is_none() {
+        emit_block_turn_epilogue(&mut out, &body);
+    } else {
+        clock.emit_turn_end(&mut out);
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     if emit_registration {
@@ -1547,14 +1555,14 @@ impl TurnClock {
     fn allowed_lints(self) -> &'static str {
         match self.0 {
             None => "#[allow(unused_variables, unused_mut, unused_labels)]\n",
-            Some(_) => "#[allow(unused_variables, unused_mut, unused_labels, unused_macros, unused_assignments, unreachable_code)]\n",
+            Some(_) => "#[allow(unused_variables, unused_mut, unused_labels, unused_assignments, unreachable_code)]\n",
         }
     }
 
-    fn emit(self, out: &mut String) {
+    fn emit_locals(self, out: &mut String) {
         out.push_str(match self.0 {
-            None => BLOCK_CLOCK,
-            Some(_) => ISSUE_CLOCK,
+            None => "    let mut stall = 0u32;\n    let mut unfetched = 0u32;\n",
+            Some(_) => "    let pc = entry.pc.get();\n",
         });
     }
 
@@ -1566,30 +1574,49 @@ impl TurnClock {
         });
     }
 
-    /// `finish!` as it is before the first word. On the issue clock no turn has
+    /// Exit before the turn opens. On the block clock every exit goes through
+    /// `'turn`, which charges the turn once; on the issue clock no turn has
     /// started, so there is nothing to pay.
-    fn emit_first_finish(self, out: &mut String, bank: BankId) {
-        let _ = writeln!(out, "    macro_rules! finish {{");
-        let pay = match self.0 {
-            None => "clock!(finish executed - unfetched); ",
-            Some(_) => "",
-        };
-        let _ = writeln!(
-            out,
-            "        ($exit:expr) => {{{{ {pay}return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(BankId::new({:#018X}), $exit), executed) }}}};",
-            bank.get()
-        );
-        let _ = writeln!(out, "    }}");
+    fn emit_pre_turn_exit(self, out: &mut String, exit_expr: &str, indent: usize) {
+        let pad = " ".repeat(indent);
+        match self.0 {
+            None => {
+                let _ = writeln!(out, "{pad}break 'turn {exit_expr};");
+            }
+            Some(_) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(expected_bank, {exit_expr}), executed);"
+                );
+            }
+        }
     }
 
     fn emit_misaligned_entry(self, out: &mut String) {
-        out.push_str(match self.0 {
+        match self.0 {
             None => {
-                "        executed += 1;\n        unfetched = 1;\n        finish!(BlockExit::Fault(CpuFault::instruction_address_error(entry)));\n"
+                out.push_str("        executed += 1;\n        unfetched = 1;\n");
+                self.emit_pre_turn_exit(
+                    out,
+                    "BlockExit::Fault(CpuFault::instruction_address_error(entry))",
+                    8,
+                );
             }
             // The stepper raises it.
-            Some(_) => "        finish!(BlockExit::Checkpoint(entry));\n",
-        });
+            Some(_) => self.emit_pre_turn_exit(out, "BlockExit::Checkpoint(entry)", 8),
+        }
+    }
+
+    fn emit_straight_step(self, out: &mut String) {
+        match self.0 {
+            None => {
+                out.push_str("            ctx.advance_cop0_random(1);\n");
+                out.push_str("            executed += 1;\n");
+            }
+            Some(_) => {
+                out.push_str("            executed += 1;\n");
+            }
+        }
     }
 
     fn emit_turn_end(self, out: &mut String) {
@@ -1600,24 +1627,56 @@ impl TurnClock {
     }
 }
 
+/// Converge every normal block-clock exit (`'turn`) and data/jump-chain fault
+/// (`'fault`) to a single epilogue so `charge_turn` and
+/// `finalize_executable_write_exit` are emitted once per runner instead of
+/// duplicated at every instruction exit.
+fn emit_block_turn_epilogue(out: &mut String, body: &str) {
+    if body.contains("break 'fault ") {
+        let _ = writeln!(out, "    let run = 'fault: {{");
+        let _ = writeln!(out, "        let exit = 'turn: {{");
+        out.push_str(body);
+        let _ = writeln!(out, "        }};");
+        let _ = writeln!(
+            out,
+            "        fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), executed - unfetched, stall);"
+        );
+        let _ = writeln!(
+            out,
+            "        return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(expected_bank, exit), executed);"
+        );
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);"
+        );
+        let _ = writeln!(out, "    run");
+    } else {
+        let _ = writeln!(out, "    let exit = 'turn: {{");
+        out.push_str(body);
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), executed - unfetched, stall);"
+        );
+        let _ = writeln!(
+            out,
+            "    BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(expected_bank, exit), executed)"
+        );
+    }
+}
+
 /// Open the turn's account. From here every way out leaves the block, which is
 /// where the account is closed. A word that raises is undone instead, because
 /// the stepper has to raise it.
-fn emit_turn_start(out: &mut String, policy: fn64_cpu_runtime::cpi::TransferPolicy) {
+fn emit_turn_start(out: &mut String) {
     let _ = writeln!(
         out,
         r#"    let Some((mut account, budget)) = fn64_cpu_runtime::span::TurnAccount::open(entry, budget, words, costs) else {{
-        finish!(BlockExit::Checkpoint(entry));
+        return BlockRun::new(fn64_cpu_runtime::finalize_executable_write_exit(expected_bank, BlockExit::Checkpoint(entry)), executed);
     }};
     let (mut fcsr, mut link, mut annulled) = (0u32, 0u64, 0u32);
-    let exit = 'turn: {{
-    macro_rules! raise {{
-        ($epc:expr) => {{ return account.abandon_word($epc, fcsr, link, fn64_cpu_runtime::cpi::TransferPolicy::{policy:?}, ctx) }};
-    }}
-    macro_rules! finish {{
-        (BlockExit::Fault(CpuFault {{ at: $at:expr, kind: CpuFaultKind::Exception {{ exception: $exc:expr, epc: GuestPc::new($epc:expr), $($how:tt)* }} $(,)? }})) => {{ raise!($epc) }};
-        ($exit:expr) => {{ break 'turn $exit }};
-    }}"#
+    let exit = 'turn: {{"#
     );
 }
 
@@ -1662,7 +1721,7 @@ fn emit_span_checks(out: &mut String, vram: u32, word: u32, slot: Option<u32>) -
         access = span_address(word);
     }
     let stop = format!(
-        "finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X}))));"
+        "break 'turn BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})));"
     );
     if refused {
         let _ = writeln!(out, "            {stop}");
@@ -1700,51 +1759,6 @@ fn span_address(word: u32) -> Option<String> {
     ))
 }
 
-const BLOCK_CLOCK: &str = r#"    let mut stall = 0u32;
-    macro_rules! clock {
-        (fetch) => {};
-        (slot) => {};
-        (issue $retired:expr) => {};
-        (only_issue $body:block) => {};
-        (straight $word:expr) => {{
-            ctx.advance_cop0_random(1);
-            executed += 1;
-        }};
-        (transfer $word:expr) => {};
-        (clear) => {};
-        (fault $retired:expr, $run:expr) => {{
-            let run = $run;
-            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), run.instructions, stall);
-            return run;
-        }};
-        (finish $fetched:expr) => {
-            fn64_cpu_runtime::cpi::charge_turn(entry.pc.get(), $fetched, stall);
-        };
-    }
-    let mut unfetched = 0u32;
-"#;
-
-/// A span lets nothing see the clock within a turn, so a word only counts itself.
-/// What the other arms do for the block clock is part of closing the account.
-const ISSUE_CLOCK: &str = r#"    let pc = entry.pc.get();
-    macro_rules! clock {
-        (straight $word:expr) => { executed += 1; };
-        (fault $($run:tt)*) => { compile_error!("a data access of a span cannot fail") };
-        ($($block_clock:tt)*) => {};
-    }
-"#;
-
-// Only these operations observe the elapsed prefix. Keep it local across
-// register-only instructions, including the branch ahead of a slot.
-fn samples_issue_time(word: u32) -> bool {
-    fn64_cpu_runtime::cpi::is_memory_op(word)
-        || matches!(
-            decode(word),
-            Instruction::Mfc0 { cop0d, .. } | Instruction::Dmfc0 { cop0d, .. }
-                if Cop0ReadSource::of(cop0d) == Cop0ReadSource::Count
-        )
-}
-
 /// Whether a word of a span reads what the turn's account still holds back:
 /// Count, or Random.
 fn reads_the_account(word: u32) -> bool {
@@ -1761,13 +1775,12 @@ fn emit_straight_start(
     previous: Option<u32>,
     word: u32,
 ) {
-    if domain.issue_clock {
+    if domain.is_issue() {
         if reads_the_account(word) {
             out.push_str("            account.pay_for_a_read(ctx, executed + 1, executed);\n");
         }
         return;
     }
-    out.push_str("            clock!(fetch);\n");
     emit_arm_stall(out, fn64_cpu_runtime::cpi::own_stall(word), previous, word);
 }
 
@@ -1776,25 +1789,22 @@ fn emit_pair_start(
     domain: &ExecutionDomain<'_>,
     branch: Instruction,
     vram: u32,
-    bank: BankId,
     previous: Option<u32>,
     [branch_word, slot_word]: [u32; 2],
 ) {
-    if domain.issue_clock {
+    if domain.is_issue() {
         return;
     }
-    out.push_str("            clock!(fetch);\n");
     emit_bank_privilege_guard(
         out,
         branch,
         vram,
         vram,
         false,
-        bank,
         false,
         domain.dynamic_turns,
+        domain.clock,
     );
-    out.push_str("            clock!(slot);\n");
     emit_arm_stall(
         out,
         pair_stall(branch_word, slot_word),
@@ -1817,14 +1827,14 @@ fn emit_straight_end(
         data_access(instr),
         Some((fn64_cpu_runtime::DataAccessKind::Store, _))
     );
-    let check = if domain.issue_clock && !stores {
+    let check = if domain.is_issue() && !stores {
         "span::exit_after_plain_word"
     } else {
         "post_straight_instruction_exit"
     };
     let _ = writeln!(
         out,
-        "            if let Some(exit) = fn64_cpu_runtime::{check}(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}"
+        "            if let Some(exit) = fn64_cpu_runtime::{check}(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ break 'turn exit; }}"
     );
 }
 
@@ -1837,9 +1847,6 @@ fn emit_arm_stall(out: &mut String, own: u32, previous: Option<u32>, word: u32) 
     let interlock = previous.map_or(0, |previous| fn64_cpu_runtime::cpi::interlock_stall(previous, word));
     if interlock != 0 {
         let _ = writeln!(out, "            if executed != 0 {{ stall += {interlock}; }}");
-    }
-    if samples_issue_time(word) {
-        out.push_str("            clock!(issue executed);\n");
     }
     if own != 0 {
         let _ = writeln!(out, "            stall += {own};");
@@ -1859,16 +1866,20 @@ struct ExecutionDomain<'a> {
     calls: LinkCallLowering<'a>,
     /// Every turn stands in for one dynamic basic block.
     dynamic_turns: bool,
-    /// The words run inside a span. A static target is fetched as a turn of its
-    /// own and faults then.
-    issue_clock: bool,
+    /// The clock of the enclosing bank runner. On `Issue`, words run inside a
+    /// span and a static target is fetched as a turn of its own.
+    clock: TurnClock,
 }
 
 impl ExecutionDomain<'_> {
+    fn is_issue(&self) -> bool {
+        self.clock.0.is_some()
+    }
+
     /// Whether the code behind `word` can be another one after it ran. On the
     /// block clock a load can also reach a device that writes RDRAM.
     fn may_change_code(&self, word: u32) -> bool {
-        if self.issue_clock {
+        if self.is_issue() {
             let access = fn64_cpu_runtime::span::data_access(decode(word));
             return matches!(access, Some((fn64_cpu_runtime::DataAccessKind::Store, _)));
         }
@@ -1903,20 +1914,17 @@ impl ExecutionDomain<'_> {
 /// The fault exit for a static transfer into memory that holds no code; the
 /// gate counts these targets instead of refusing the ROM.
 fn unbacked_transfer_fault(
-    bank: BankId,
     target: u32,
     domain: &ExecutionDomain<'_>,
 ) -> Option<String> {
-    let region = UnbackedFetchRegion::classify(target).filter(|_| !domain.issue_clock)?;
+    let region = UnbackedFetchRegion::classify(target).filter(|_| !domain.is_issue())?;
     Some(format!(
-        "BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})), kind: CpuFaultKind::UnbackedTransferTarget {{ region: fn64_cpu_runtime::execution::UnbackedFetchRegion::{region:?} }} }})",
-        bank.get()
+        "BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(expected_bank, GuestPc::new({target:#010X})), kind: CpuFaultKind::UnbackedTransferTarget {{ region: fn64_cpu_runtime::execution::UnbackedFetchRegion::{region:?} }} }})"
     ))
 }
 
 fn emit_proven_or_resolved_transfer(
     out: &mut String,
-    bank: BankId,
     target: u32,
     domain: &ExecutionDomain<'_>,
     indent: usize,
@@ -1925,55 +1933,49 @@ fn emit_proven_or_resolved_transfer(
     if domain.contains(target) {
         let _ = writeln!(
             out,
-            "{pad}finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X}))));",
-            bank.get()
+            "{pad}break 'turn BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new({target:#010X})));"
         );
     } else {
-        emit_resolve_transfer(out, bank, target, indent);
+        emit_resolve_transfer(out, target, indent);
     }
 }
 
 fn emit_call_transfer(
     out: &mut String,
-    bank: BankId,
     target: u32,
     resume: u32,
     domain: &ExecutionDomain<'_>,
     indent: usize,
 ) {
-    if let Some(fault) = unbacked_transfer_fault(bank, target, domain) {
+    if let Some(fault) = unbacked_transfer_fault(target, domain) {
         let pad = " ".repeat(indent);
-        let _ = writeln!(out, "{pad}finish!({fault});");
+        let _ = writeln!(out, "{pad}break 'turn {fault};");
     } else if domain.calls.pinned_host(target) {
         let pad = " ".repeat(indent);
         let _ = writeln!(
             out,
-            "{pad}finish!(BlockExit::HostCall {{ vram: GuestPc::new({target:#010X}), resume: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({resume:#010X})) }});",
-            bank.get()
+            "{pad}break 'turn BlockExit::HostCall {{ vram: GuestPc::new({target:#010X}), resume: ExecutionKey::new(expected_bank, GuestPc::new({resume:#010X})) }};"
         );
     } else if domain.calls == LinkCallLowering::RuntimeResolved || !domain.contains(target) {
-        emit_resolve_call(out, bank, target, resume, indent);
+        emit_resolve_call(out, target, resume, indent);
     } else {
-        emit_proven_or_resolved_transfer(out, bank, target, domain, indent);
+        emit_proven_or_resolved_transfer(out, target, domain, indent);
     }
 }
 
-fn emit_resolve_call(out: &mut String, bank: BankId, target: u32, resume: u32, indent: usize) {
+fn emit_resolve_call(out: &mut String, target: u32, resume: u32, indent: usize) {
     let pad = " ".repeat(indent);
     let _ = writeln!(
         out,
-        "{pad}finish!(BlockExit::ResolveCall {{ source_bank: BankId::new({:#018X}), target_pc: GuestPc::new({target:#010X}), resume: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({resume:#010X})) }});",
-        bank.get(),
-        bank.get()
+        "{pad}break 'turn BlockExit::ResolveCall {{ source_bank: expected_bank, target_pc: GuestPc::new({target:#010X}), resume: ExecutionKey::new(expected_bank, GuestPc::new({resume:#010X})) }};"
     );
 }
 
-fn emit_resolve_transfer(out: &mut String, bank: BankId, target: u32, indent: usize) {
+fn emit_resolve_transfer(out: &mut String, target: u32, indent: usize) {
     let pad = " ".repeat(indent);
     let _ = writeln!(
         out,
-        "{pad}finish!(BlockExit::ResolveTransfer {{ source_bank: BankId::new({:#018X}), target_pc: GuestPc::new({target:#010X}) }});",
-        bank.get()
+        "{pad}break 'turn BlockExit::ResolveTransfer {{ source_bank: expected_bank, target_pc: GuestPc::new({target:#010X}) }};"
     );
 }
 
@@ -1984,6 +1986,7 @@ fn emit_cache(out: &mut String, instr: Instruction, words: &str, fault: MemFault
     let Instruction::Cache { op, base, off } = instr else {
         return false;
     };
+    debug_assert!(!fault.in_span(), "a span never runs CACHE");
     let _ = writeln!(
         out,
         "            if let Err(__fa) = fn64_cpu_runtime::cpi::cache_instruction(ctx, {op}, {}, Some(fn64_cpu_runtime::cpi::TurnFetch::generated(entry.pc.get(), {words}))) {{ {} }}",
@@ -1993,21 +1996,12 @@ fn emit_cache(out: &mut String, instr: Instruction, words: &str, fault: MemFault
     true
 }
 
-fn emit_annul(out: &mut String, domain: &ExecutionDomain<'_>, branch: u32, slot: u32) {
-    if domain.issue_clock {
+fn emit_annul(out: &mut String, domain: &ExecutionDomain<'_>) {
+    if domain.is_issue() {
         out.push_str("            annulled = 1;\n");
         return;
     }
-    emit_annul_clock(out, branch, slot);
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
-}
-
-fn emit_annul_clock(out: &mut String, branch: u32, slot: u32) {
-    let cancelled = pair_stall(branch, slot) - fn64_cpu_runtime::cpi::own_stall(branch);
-    if cancelled != 0 {
-        let _ = writeln!(out, "            clock!(only_issue {{ stall -= {cancelled}; }});");
-    }
-    let _ = writeln!(out, "            clock!(transfer {branch:#010X});");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2024,62 +2018,48 @@ fn emit_bank_control_transfer(
     let delay_vram = vram + 4;
     if delay.is_some_and(|delay| delay.is_prohibited_in_delay_slot()) {
         let _ = writeln!(out, "            // delay: {delay_vram:#010X}: {delay:?}");
-        let likely = instr
-            .is_branch_likely()
-            .then(|| branch_condition(&instr).expect("likely branch has condition"));
-        if let Some(condition) = &likely {
-            let _ = writeln!(out, "            let take = {condition};");
-        }
         let _ = writeln!(
             out,
-            "            let chain = fn64_cpu_runtime::run_jump_chain(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({vram:#010X})), [{branch_word:#010X}, {slot_word:#010X}], executed - 2, budget, ctx, mem);",
-            bank.get()
+            "            let chain = fn64_cpu_runtime::run_jump_chain(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})), [{branch_word:#010X}, {slot_word:#010X}], executed - 2, budget, ctx, mem);"
         );
         // Nothing retired: the interpreter stopped at a word that it cannot run.
-        out.push_str("            if chain.instructions == executed - 2 { clock!(fault executed - 2, chain); }\n");
+        out.push_str("            if chain.instructions == executed - 2 { break 'fault chain; }\n");
         // The address of an unaligned target counts, but is not fetched.
         out.push_str("            unfetched = chain.instructions.saturating_sub(executed);\n");
         out.push_str("            executed = chain.instructions;\n");
-        if likely.is_some() {
-            out.push_str("            if take {\n");
-        }
-        let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
-        if likely.is_some() {
-            out.push_str("            } else {\n");
-            emit_annul_clock(out, branch_word, slot_word);
-            out.push_str("            }\n");
-        }
-        out.push_str("            finish!(chain.exit);\n");
+        out.push_str("            break 'turn chain.exit;\n");
         return;
     }
     let target = branch_target(&instr, vram);
     let fallthrough = delay_vram + 4;
-    if !domain.issue_clock {
+    if !domain.is_issue() {
         let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
     }
     let emit_delay = |out: &mut String| {
         if let Some(delay) = delay {
             let _ = writeln!(out, "            // delay: {delay_vram:#010X}: {delay:?}");
-            if domain.issue_clock {
-                if reads_the_account(slot_word) {
-                    out.push_str("            account.pay_for_a_read(ctx, executed, executed - 1);\n");
-                }
-            } else {
-                if samples_issue_time(slot_word) {
-                    out.push_str("            clock!(issue executed - 1);\n");
-                }
+            if domain.is_issue() && reads_the_account(slot_word) {
+                out.push_str("            account.pay_for_a_read(ctx, executed, executed - 1);\n");
             }
-            emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
-            if !domain.issue_clock {
+            emit_bank_optional_coprocessor_guard(
+                out,
+                delay,
+                delay_vram,
+                vram,
+                true,
+                true,
+                domain.clock,
+            );
+            if !domain.is_issue() {
                 emit_bank_privilege_guard(
                     out,
                     delay,
                     delay_vram,
                     vram,
                     true,
-                    bank,
                     true,
                     domain.dynamic_turns,
+                    domain.clock,
                 );
             }
             let fault = MemFault::Fault {
@@ -2087,19 +2067,18 @@ fn emit_bank_control_transfer(
                 epc: vram,
                 branch_delay: true,
                 retired: "(executed - 2)",
-                in_span: domain.issue_clock,
+                clock: domain.clock,
             };
             if !emit_cache(out, delay, "executed", fault)
-                && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
-                && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
-                && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
-                && (domain.issue_clock
+                && !emit_bank_overflow(out, delay, delay_vram, vram, true, true, domain.clock)
+                && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, true, domain.clock)
+                && !emit_bank_exception(out, delay, delay_vram, vram, true, true, domain.clock)
+                && (domain.is_issue()
                     || !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true))
             {
                 emit_straight(out, delay, delay_vram, &fault);
             }
-            if !domain.issue_clock {
-                let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
+            if !domain.is_issue() {
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             }
         }
@@ -2111,8 +2090,7 @@ fn emit_bank_control_transfer(
         emit_delay(out);
         let _ = writeln!(
             out,
-            "            finish!(BlockExit::Yield(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({vram:#010X}))));",
-            bank.get()
+            "            break 'turn BlockExit::Yield(ExecutionKey::new(expected_bank, GuestPc::new({vram:#010X})));"
         );
         return;
     }
@@ -2138,8 +2116,8 @@ fn emit_bank_control_transfer(
         }
         J { .. } => {
             emit_delay(out);
-            let exit = static_target_expression(bank, target.expect("J has target"), domain);
-            let _ = writeln!(out, "            finish!({exit});");
+            let exit = static_target_expression(target.expect("J has target"), domain);
+            let _ = writeln!(out, "            break 'turn {exit};");
         }
         Jal { .. } => {
             let _ = writeln!(
@@ -2149,7 +2127,6 @@ fn emit_bank_control_transfer(
             emit_delay(out);
             emit_call_transfer(
                 out,
-                bank,
                 target.expect("JAL has target"),
                 fallthrough,
                 domain,
@@ -2167,21 +2144,21 @@ fn emit_bank_control_transfer(
             if instr.is_branch_likely() {
                 let _ = writeln!(out, "            if take {{");
                 emit_delay(out);
-                emit_call_transfer(out, bank, target, fallthrough, domain, 16);
+                emit_call_transfer(out, target, fallthrough, domain, 16);
                 let _ = writeln!(out, "            }}");
-                emit_annul(out, domain, branch_word, slot_word);
-                emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
+                emit_annul(out, domain);
+                emit_proven_or_resolved_transfer(out, fallthrough, domain, 12);
             } else {
                 if domain.calls.exits_as_call(target) {
                     let _ = writeln!(out, "            if take {{");
                     emit_delay(out);
-                    emit_call_transfer(out, bank, target, fallthrough, domain, 16);
+                    emit_call_transfer(out, target, fallthrough, domain, 16);
                     let _ = writeln!(out, "            }}");
                     emit_delay(out);
-                    emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
+                    emit_proven_or_resolved_transfer(out, fallthrough, domain, 12);
                 } else {
                     emit_delay(out);
-                    emit_conditional_transfer(out, bank, target, fallthrough, domain);
+                    emit_conditional_transfer(out, target, fallthrough, domain);
                 }
             }
         }
@@ -2190,18 +2167,18 @@ fn emit_bank_control_transfer(
             let target = target.expect("likely branch has target");
             let _ = writeln!(out, "            if {condition} {{");
             emit_delay(out);
-            let exit = static_target_expression(bank, target, domain);
-            let _ = writeln!(out, "                finish!({exit});");
+            let exit = static_target_expression(target, domain);
+            let _ = writeln!(out, "                break 'turn {exit};");
             let _ = writeln!(out, "            }}");
-            emit_annul(out, domain, branch_word, slot_word);
-            emit_proven_or_resolved_transfer(out, bank, fallthrough, domain, 12);
+            emit_annul(out, domain);
+            emit_proven_or_resolved_transfer(out, fallthrough, domain, 12);
         }
         _ => {
             let condition = branch_condition(&instr).expect("branch has condition");
             let target = target.expect("branch has target");
             let _ = writeln!(out, "            let take = {condition};");
             emit_delay(out);
-            emit_conditional_transfer(out, bank, target, fallthrough, domain);
+            emit_conditional_transfer(out, target, fallthrough, domain);
         }
     }
 }
@@ -2209,7 +2186,7 @@ fn emit_bank_control_transfer(
 /// Keep a jump target that is no 32-bit address, for [`emit_runtime_transfer`].
 /// A span ends before such a jump.
 fn emit_wide_target(out: &mut String, domain: &ExecutionDomain<'_>, rs: u8) {
-    if !domain.issue_clock {
+    if !domain.is_issue() {
         let _ = writeln!(
             out,
             "            let wide = fn64_cpu_runtime::WidePc::new(ctx.r({rs}));"
@@ -2228,11 +2205,10 @@ fn emit_runtime_transfer(
 ) {
     let pad = " ".repeat(indent);
     let link_pc = resume.map_or_else(|| "None".to_string(), |pc| format!("Some({pc:#010X})"));
-    if !domain.issue_clock {
+    if !domain.is_issue() {
         let _ = writeln!(
             out,
-            "{pad}if wide.is_some() {{ ctx.wide_pc = wide; finish!(BlockExit::WideTransfer {{ source_bank: BankId::new({:#018X}) }}); }}",
-            bank.get()
+            "{pad}if wide.is_some() {{ ctx.wide_pc = wide; break 'turn BlockExit::WideTransfer {{ source_bank: expected_bank }}; }}"
         );
     }
     let _ = writeln!(
@@ -2242,69 +2218,74 @@ fn emit_runtime_transfer(
     );
     if resume.is_none() {
         let _ = writeln!(out, "{pad}if ctx.is_thread_return(target) {{");
-        let _ = writeln!(out, "{pad}    finish!(BlockExit::ThreadReturn);");
+        let _ = writeln!(out, "{pad}    break 'turn BlockExit::ThreadReturn;");
         let _ = writeln!(out, "{pad}}}");
     }
     // A span ends before a jump to a misaligned target.
-    if !domain.issue_clock {
+    if !domain.is_issue() {
         let _ = writeln!(out, "{pad}if target & 3 != 0 {{");
         let _ = writeln!(
             out,
-            "{pad}    let at = ExecutionKey::new(BankId::new({:#018X}), GuestPc::new(target));",
-            bank.get()
+            "{pad}    let at = ExecutionKey::new(expected_bank, GuestPc::new(target));"
         );
         let _ = writeln!(out, "{pad}    if executed >= budget.get() {{");
-        let _ = writeln!(out, "{pad}        finish!(BlockExit::Checkpoint(at));");
+        let _ = writeln!(out, "{pad}        break 'turn BlockExit::Checkpoint(at);");
         let _ = writeln!(out, "{pad}    }}");
         let _ = writeln!(out, "{pad}    executed += 1;");
         let _ = writeln!(out, "{pad}    unfetched = 1;");
         let _ = writeln!(
             out,
-            "{pad}    finish!(BlockExit::Fault(CpuFault::instruction_address_error(at)));"
+            "{pad}    break 'turn BlockExit::Fault(CpuFault::instruction_address_error(at));"
         );
         let _ = writeln!(out, "{pad}}}");
     }
     if let Some(resume) = resume {
-        let _ = writeln!(out, "{pad}finish!(BlockExit::ResolveCall {{ source_bank: BankId::new({:#018X}), target_pc: GuestPc::new(target), resume: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({resume:#010X})) }});", bank.get(), bank.get());
+        let _ = writeln!(
+            out,
+            "{pad}break 'turn BlockExit::ResolveCall {{ source_bank: expected_bank, target_pc: GuestPc::new(target), resume: ExecutionKey::new(expected_bank, GuestPc::new({resume:#010X})) }};"
+        );
     } else {
         let condition = domain.runtime_condition("target");
         let _ = writeln!(out, "{pad}if {condition} {{");
-        let _ = writeln!(out, "{pad}    finish!(BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new(target))));", bank.get());
+        let _ = writeln!(
+            out,
+            "{pad}    break 'turn BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new(target)));"
+        );
         let _ = writeln!(out, "{pad}}}");
-        let _ = writeln!(out, "{pad}finish!(BlockExit::ResolveTransfer {{ source_bank: BankId::new({:#018X}), target_pc: GuestPc::new(target) }});", bank.get());
+        let _ = writeln!(
+            out,
+            "{pad}break 'turn BlockExit::ResolveTransfer {{ source_bank: expected_bank, target_pc: GuestPc::new(target) }};"
+        );
     }
 }
 
 fn emit_conditional_transfer(
     out: &mut String,
-    bank: BankId,
     target: u32,
     fallthrough: u32,
     domain: &ExecutionDomain<'_>,
 ) {
-    let target_expr = static_target_expression(bank, target, domain);
-    let fallthrough_expr = transfer_expression(bank, fallthrough, domain);
+    let target_expr = static_target_expression(target, domain);
+    let fallthrough_expr = transfer_expression(fallthrough, domain);
     let _ = writeln!(
         out,
-        "            finish!(if take {{ {target_expr} }} else {{ {fallthrough_expr} }});"
+        "            break 'turn if take {{ {target_expr} }} else {{ {fallthrough_expr} }};"
     );
 }
 
-fn static_target_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) -> String {
-    unbacked_transfer_fault(bank, target, domain)
-        .unwrap_or_else(|| transfer_expression(bank, target, domain))
+fn static_target_expression(target: u32, domain: &ExecutionDomain<'_>) -> String {
+    unbacked_transfer_fault(target, domain)
+        .unwrap_or_else(|| transfer_expression(target, domain))
 }
 
-fn transfer_expression(bank: BankId, target: u32, domain: &ExecutionDomain<'_>) -> String {
+fn transfer_expression(target: u32, domain: &ExecutionDomain<'_>) -> String {
     if domain.contains(target) {
         format!(
-            "BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})))",
-            bank.get()
+            "BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new({target:#010X})))"
         )
     } else {
         format!(
-            "BlockExit::ResolveTransfer {{ source_bank: BankId::new({:#018X}), target_pc: GuestPc::new({target:#010X}) }}",
-            bank.get()
+            "BlockExit::ResolveTransfer {{ source_bank: expected_bank, target_pc: GuestPc::new({target:#010X}) }}"
         )
     }
 }
@@ -2722,6 +2703,9 @@ mod clock_tests {
             }
             assert!(!src.contains("'run: loop"), "bank runner must be acyclic");
             assert!(!src.contains("continue 'run"), "bank runner must not loop back");
+            assert!(!src.contains("macro_rules!"), "bank runner must not emit per-function macros");
+            assert!(!src.contains("clock!("), "bank runner must not emit clock! macro calls");
+            assert!(!src.contains("finish!("), "bank runner must not emit finish! macro calls");
         }
     }
 
@@ -3052,7 +3036,7 @@ mod escaping_branch_tests {
         )
         .unwrap();
         assert!(
-            src.contains("run_jump_chain(ExecutionKey::new(BankId::new(0x0000000000000001), GuestPc::new(0x80000400)), [0x03E00008, 0x03E00008]")
+            src.contains("run_jump_chain(ExecutionKey::new(expected_bank, GuestPc::new(0x80000400)), [0x03E00008, 0x03E00008]")
                 && src.contains("control transfer at 0x80000404 has no admitted delay slot"),
             "a transfer in a delay slot runs in the interpreter, and by itself traps:\n{src}"
         );
@@ -3178,8 +3162,7 @@ mod link_call_lowering_tests {
 
     fn direct(target: u32) -> String {
         format!(
-            "BlockExit::Transfer(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({target:#010X})))",
-            7u64
+            "BlockExit::Transfer(ExecutionKey::new(expected_bank, GuestPc::new({target:#010X})))"
         )
     }
 

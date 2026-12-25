@@ -194,44 +194,82 @@ pub(super) fn emit_bank_privilege_guard(
     fault_vram: u32,
     epc: u32,
     branch_delay: bool,
-    bank: BankId,
     already_counted: bool,
     kernel_only: bool,
+    clock: TurnClock,
 ) {
-    let mut guard = |refused: &str, exception: &str, coprocessor: &str| {
-        let _ = writeln!(out, "            if {refused} {{");
-        if !already_counted {
-            let _ = writeln!(out, "                executed += 1;");
-        }
-        let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
-        let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-        let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
-        let _ = writeln!(
-            out,
-            "                        exception: CpuException::{exception},"
-        );
-        let _ = writeln!(
-            out,
-            "                        epc: GuestPc::new({epc:#010X}),"
-        );
-        let _ = writeln!(out, "                        branch_delay: {branch_delay},");
-        let _ = writeln!(out, "                        instruction_code: 0,");
-        let _ = writeln!(out, "                        bad_vaddr: None,");
-        let _ = writeln!(out, "                        coprocessor: {coprocessor},");
-        let _ = writeln!(out, "                    }},");
-        let _ = writeln!(out, "                }}));");
-        let _ = writeln!(out, "            }}");
-    };
     if instr.requires_cop0() {
-        guard("!ctx.cop0_usable()", "CoprocessorUnusable", "Some(0)");
+        let _ = writeln!(out, "            if !ctx.cop0_usable() {{");
+        emit_bank_exception_exit(
+            out,
+            clock,
+            fault_vram,
+            epc,
+            branch_delay,
+            "CoprocessorUnusable",
+            0,
+            Some(0),
+            already_counted,
+            16,
+        );
+        let _ = writeln!(out, "            }}");
     }
     if instr.is_64_bit_operation() && !kernel_only {
-        guard(
-            "ctx.reserves_64_bit_operations()",
+        let _ = writeln!(out, "            if ctx.reserves_64_bit_operations() {{");
+        emit_bank_exception_exit(
+            out,
+            clock,
+            fault_vram,
+            epc,
+            branch_delay,
             "ReservedInstruction",
-            "None",
+            0,
+            None,
+            already_counted,
+            16,
         );
+        let _ = writeln!(out, "            }}");
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_bank_exception_exit(
+    out: &mut String,
+    clock: TurnClock,
+    fault_vram: u32,
+    epc: u32,
+    branch_delay: bool,
+    exception: &str,
+    code: u32,
+    coprocessor: Option<u8>,
+    already_counted: bool,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    if let Some(policy) = clock.0 {
+        let _ = writeln!(
+            out,
+            "{pad}return account.abandon_word({epc:#010X}, fcsr, link, fn64_cpu_runtime::cpi::TransferPolicy::{policy:?}, ctx);"
+        );
+        return;
+    }
+    if !already_counted {
+        let _ = writeln!(out, "{pad}executed += 1;");
+    }
+    let _ = writeln!(out, "{pad}break 'turn BlockExit::Fault(CpuFault {{");
+    let _ = writeln!(
+        out,
+        "{pad}    at: ExecutionKey::new(expected_bank, GuestPc::new({fault_vram:#010X})),"
+    );
+    let _ = writeln!(out, "{pad}    kind: CpuFaultKind::Exception {{");
+    let _ = writeln!(out, "{pad}        exception: CpuException::{exception},");
+    let _ = writeln!(out, "{pad}        epc: GuestPc::new({epc:#010X}),");
+    let _ = writeln!(out, "{pad}        branch_delay: {branch_delay},");
+    let _ = writeln!(out, "{pad}        instruction_code: {code:#010X},");
+    let _ = writeln!(out, "{pad}        bad_vaddr: None,");
+    let _ = writeln!(out, "{pad}        coprocessor: {coprocessor:?},");
+    let _ = writeln!(out, "{pad}    }},");
+    let _ = writeln!(out, "{pad}}});");
 }
 
 /// The value of COP0 register `reg` as emitted code reads it. `None` where the
@@ -252,60 +290,45 @@ fn cop0_read(mem_fault: &MemFault, reg: u8) -> Option<String> {
 /// Guard optional coprocessors before any visible effect. A branch checks
 /// before its delay slot; a delay instruction checks after the branch has
 /// retired and therefore reports the branch EPC with Cause.BD set.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bank_optional_coprocessor_guard(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
     epc: u32,
     branch_delay: bool,
-    bank: BankId,
     already_counted: bool,
+    clock: TurnClock,
 ) {
     let Some(unit) = instr.optional_coprocessor() else {
         return;
     };
     let bit = 28 + unit;
     let _ = writeln!(out, "            if ctx.cop0_status & (1 << {bit}) == 0 {{");
-    if instr.has_delay_slot() && !already_counted {
-        // The block clock historically probes CU1 before pair admission.
-        out.push_str("                clock!(only_issue {\n");
-        let _ = writeln!(
-            out,
-            "                    if !budget.can_fit(executed, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {{ finish!(BlockExit::Checkpoint(ExecutionKey::new(expected_bank, GuestPc::new({fault_vram:#010X})))); }}"
-        );
-        out.push_str("                    clock!(fetch);\n                });\n");
-    }
-    if !already_counted {
-        let _ = writeln!(out, "                executed += 1;");
-    }
-    let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
-    let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-    let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
-    let _ = writeln!(
+    emit_bank_exception_exit(
         out,
-        "                        exception: CpuException::CoprocessorUnusable,"
+        clock,
+        fault_vram,
+        epc,
+        branch_delay,
+        "CoprocessorUnusable",
+        0,
+        Some(unit),
+        already_counted,
+        16,
     );
-    let _ = writeln!(
-        out,
-        "                        epc: GuestPc::new({epc:#010X}),"
-    );
-    let _ = writeln!(out, "                        branch_delay: {branch_delay},");
-    let _ = writeln!(out, "                        instruction_code: 0,");
-    let _ = writeln!(out, "                        bad_vaddr: None,");
-    let _ = writeln!(out, "                        coprocessor: Some({unit}),");
-    let _ = writeln!(out, "                    }},");
-    let _ = writeln!(out, "                }}));");
     let _ = writeln!(out, "            }}");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bank_overflow(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
     epc: u32,
     branch_delay: bool,
-    bank: BankId,
     already_counted: bool,
+    clock: TurnClock,
 ) -> bool {
     use Instruction::*;
     let (result, write) = match instr {
@@ -338,26 +361,18 @@ pub(super) fn emit_bank_overflow(
     let _ = writeln!(out, "            if let Some(value) = {result} {{");
     let _ = writeln!(out, "                {write}");
     let _ = writeln!(out, "            }} else {{");
-    if !already_counted {
-        let _ = writeln!(out, "                executed += 1;");
-    }
-    let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
-    let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-    let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
-    let _ = writeln!(
+    emit_bank_exception_exit(
         out,
-        "                        exception: CpuException::IntegerOverflow,"
+        clock,
+        fault_vram,
+        epc,
+        branch_delay,
+        "IntegerOverflow",
+        0,
+        None,
+        already_counted,
+        16,
     );
-    let _ = writeln!(
-        out,
-        "                        epc: GuestPc::new({epc:#010X}),"
-    );
-    let _ = writeln!(out, "                        branch_delay: {branch_delay},");
-    let _ = writeln!(out, "                        instruction_code: 0,");
-    let _ = writeln!(out, "                        bad_vaddr: None,");
-    let _ = writeln!(out, "                        coprocessor: None,");
-    let _ = writeln!(out, "                    }},");
-    let _ = writeln!(out, "                }}));");
     let _ = writeln!(out, "            }}");
     true
 }
@@ -426,7 +441,7 @@ pub(super) fn emit_bank_address_exception(
     let access_arg = if cop1 { "access" } else { kind };
     let _ = writeln!(
         out,
-        "                finish!(address_error({site}, {access_arg}, effective_address));"
+        "                break 'turn address_error({site}, {access_arg}, effective_address);"
     );
     let _ = writeln!(out, "            }}");
     emit_straight(
@@ -442,7 +457,7 @@ pub(super) fn emit_bank_address_exception(
             } else {
                 "executed"
             },
-            in_span: false,
+            clock: TurnClock(None),
         },
     );
     true
@@ -452,27 +467,21 @@ pub(super) fn emit_bank_address_exception(
 /// can express it directly as a resolved transfer after applying CP0/LLbit
 /// state; whole-function output retains its host-boundary trap because it has
 /// no typed transfer return.
-pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction, bank: BankId) -> bool {
+pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction) -> bool {
     if !matches!(instr, Instruction::Eret) {
         return false;
     }
     let _ = writeln!(out, "            executed += 1;");
     let _ = writeln!(out, "            let target = ctx.exception_return_pc();");
-    let _ = writeln!(out, "            clock!(clear);");
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
     let _ = writeln!(
         out,
-        "            if ctx.wide_pc.is_some() {{ finish!(BlockExit::WideTransfer {{ source_bank: BankId::new({:#018X}) }}); }}",
-        bank.get()
+        "            if ctx.wide_pc.is_some() {{ break 'turn BlockExit::WideTransfer {{ source_bank: expected_bank }}; }}"
     );
-    let _ = writeln!(out, "            finish!(BlockExit::ResolveTransfer {{");
-    let _ = writeln!(
-        out,
-        "                source_bank: BankId::new({:#018X}),",
-        bank.get()
-    );
+    let _ = writeln!(out, "            break 'turn BlockExit::ResolveTransfer {{");
+    let _ = writeln!(out, "                source_bank: expected_bank,");
     let _ = writeln!(out, "                target_pc: GuestPc::new(target),");
-    let _ = writeln!(out, "            }});");
+    let _ = writeln!(out, "            }};");
     true
 }
 
@@ -480,14 +489,15 @@ pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction, bank: BankId)
 /// Whole-function output retains its historical loud panic until it also has
 /// an exception-return ABI; the block lane can preserve exact bank/PC/EPC/BD
 /// context in its existing typed `BlockExit::Fault` boundary today.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bank_exception(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
     epc: u32,
     branch_delay: bool,
-    bank: BankId,
     already_counted: bool,
+    clock: TurnClock,
 ) -> bool {
     use Instruction::*;
     let (condition, exception, code) = match instr {
@@ -549,36 +559,19 @@ pub(super) fn emit_bank_exception(
     if let Some(condition) = &condition {
         let _ = writeln!(out, "            if {condition} {{");
     }
-    let pad = if condition.is_some() { "    " } else { "" };
-    if !already_counted {
-        let _ = writeln!(out, "            {pad}executed += 1;");
-    }
-    let _ = writeln!(out, "            {pad}finish!(BlockExit::Fault(CpuFault {{");
-    let _ = writeln!(out, "            {pad}    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-    let _ = writeln!(out, "            {pad}    kind: CpuFaultKind::Exception {{");
-    let _ = writeln!(
+    let indent = if condition.is_some() { 16 } else { 12 };
+    emit_bank_exception_exit(
         out,
-        "            {pad}        exception: CpuException::{exception},"
+        clock,
+        fault_vram,
+        epc,
+        branch_delay,
+        exception,
+        code,
+        coprocessor,
+        already_counted,
+        indent,
     );
-    let _ = writeln!(
-        out,
-        "            {pad}        epc: GuestPc::new({epc:#010X}),"
-    );
-    let _ = writeln!(
-        out,
-        "            {pad}        branch_delay: {branch_delay},"
-    );
-    let _ = writeln!(
-        out,
-        "            {pad}        instruction_code: {code:#010X},"
-    );
-    let _ = writeln!(out, "            {pad}        bad_vaddr: None,");
-    let _ = writeln!(
-        out,
-        "            {pad}        coprocessor: {coprocessor:?},"
-    );
-    let _ = writeln!(out, "            {pad}    }},");
-    let _ = writeln!(out, "            {pad}}}));");
     if condition.is_some() {
         let _ = writeln!(out, "            }}");
     }
@@ -610,16 +603,22 @@ pub(super) enum MemFault {
         epc: u32,
         branch_delay: bool,
         retired: &'static str,
-        /// The word already has the address in `at`, where the access cannot fail.
-        in_span: bool,
+        /// The clock of the enclosing bank runner; when `Issue`, the word
+        /// already has its validated address in `at` and cannot fail.
+        clock: TurnClock,
     },
 }
 
 impl MemFault {
+    pub(super) fn in_span(self) -> bool {
+        matches!(self, Self::Fault { clock, .. } if clock.0.is_some())
+    }
+
     pub(super) fn address(self, base: Reg, off: i16) -> String {
-        match self {
-            Self::Fault { in_span: true, .. } => "at".to_string(),
-            _ => format!("Rdram::eff_addr({}, {})", r(base), off),
+        if self.in_span() {
+            "at".to_string()
+        } else {
+            format!("Rdram::eff_addr({}, {})", r(base), off)
         }
     }
 
@@ -645,7 +644,7 @@ impl MemFault {
         match self {
             Self::Panic => unreachable!("panicking memory accesses do not emit a typed fault"),
             Self::Fault { retired, .. } => format!(
-                "clock!(fault {retired}, finish_data_access_error(__fa, {}, executed, {retired}))",
+                "break 'fault finish_data_access_error(__fa, {}, executed, {retired});",
                 self.site()
             ),
         }
@@ -658,28 +657,31 @@ impl MemFault {
                 pc,
                 epc,
                 branch_delay,
+                clock,
                 ..
             } => {
+                if let Some(policy) = clock.0 {
+                    return format!(
+                        "return account.abandon_word({epc:#010X}, fcsr, link, fn64_cpu_runtime::cpi::TransferPolicy::{policy:?}, ctx);"
+                    );
+                }
                 let count = if branch_delay { "" } else { "executed += 1; " };
                 format!(
-                    "{count}finish!(BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(expected_bank, GuestPc::new({pc:#010X})), kind: CpuFaultKind::Exception {{ exception: CpuException::FloatingPoint, epc: GuestPc::new({epc:#010X}), branch_delay: {branch_delay}, instruction_code: 0, bad_vaddr: None, coprocessor: None }} }}));"
+                    "{count}break 'turn BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(expected_bank, GuestPc::new({pc:#010X})), kind: CpuFaultKind::Exception {{ exception: CpuException::FloatingPoint, epc: GuestPc::new({epc:#010X}), branch_delay: {branch_delay}, instruction_code: 0, bad_vaddr: None, coprocessor: None }} }});"
                 )
             }
         }
     }
 
     fn store(self, out: &mut String, unchecked: &str, checked: &str) {
-        match self {
-            Self::Panic | Self::Fault { in_span: true, .. } => {
-                let _ = writeln!(out, "            {unchecked}");
-            }
-            Self::Fault { .. } => {
-                let _ = writeln!(
-                    out,
-                    "            if let Err(__fa) = {checked} {{ {} }}",
-                    self.finish()
-                );
-            }
+        if matches!(self, Self::Panic) || self.in_span() {
+            let _ = writeln!(out, "            {unchecked}");
+        } else {
+            let _ = writeln!(
+                out,
+                "            if let Err(__fa) = {checked} {{ {} }}",
+                self.finish()
+            );
         }
     }
 
@@ -690,49 +692,38 @@ impl MemFault {
         checked: &str,
         consume: impl FnOnce(&str) -> String,
     ) {
-        match self {
-            Self::Panic | Self::Fault { in_span: true, .. } => {
-                let _ = writeln!(out, "            {}", consume(unchecked));
-            }
-            Self::Fault { .. } => {
-                let _ = writeln!(
-                    out,
-                    "            let __mv = match {checked} {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; {}",
-                    self.finish(),
-                    consume("__mv")
-                );
-            }
+        if matches!(self, Self::Panic) || self.in_span() {
+            let _ = writeln!(out, "            {}", consume(unchecked));
+        } else {
+            let _ = writeln!(
+                out,
+                "            let __mv = match {checked} {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; {}",
+                self.finish(),
+                consume("__mv")
+            );
         }
     }
 }
 
 pub(super) fn emit_ll(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg, off: i16) {
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
-    match mem_fault {
-        MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(at); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
-        }
-        MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(addr); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
-        }
-        MemFault::Fault { .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_w_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r32({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
-        }
+    if mem_fault.in_span() {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(at); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
+    } else if matches!(mem_fault, MemFault::Panic) {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_w(addr); ctx.set_r32({rt}, value); ctx.load_linked(addr); }}");
+    } else {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_w_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r32({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
     }
 }
 
 pub(super) fn emit_lld(out: &mut String, mem_fault: MemFault, rt: Reg, base: Reg, off: i16) {
     let addr = format!("Rdram::eff_addr({}, {})", r(base), off);
-    match mem_fault {
-        MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(at); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
-        }
-        MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(addr); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
-        }
-        MemFault::Fault { .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_d_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
-        }
+    if mem_fault.in_span() {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(at); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
+    } else if matches!(mem_fault, MemFault::Panic) {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = mem.load_d(addr); ctx.set_r({rt}, value); ctx.load_linked(addr); }}");
+    } else {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = match mem.try_load_d_translated(ctx, addr) {{ Ok(value) => value, Err(__fa) => {{ {} }} }}; ctx.set_r({rt}, value); ctx.load_linked(addr); }}", mem_fault.finish());
     }
 }
 
@@ -750,17 +741,13 @@ pub(super) fn emit_sc(
     } else {
         (ru32(rt), "store_w", "try_store_w_translated")
     };
-    match mem_fault {
-        MemFault::Fault { in_span: true, .. } => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(at, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
-        }
-        MemFault::Panic => {
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(addr, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
-        }
-        MemFault::Fault { .. } => {
-            let finish = mem_fault.finish();
-            let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if let Err(__fa) = Rdram::check_store_translation(ctx, addr) {{ {finish} }} if ctx.ll_bit() {{ if let Err(__fa) = mem.{checked_store}(ctx, addr, value) {{ {finish} }} ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
-        }
+    if mem_fault.in_span() {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(at, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+    } else if matches!(mem_fault, MemFault::Panic) {
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if ctx.ll_bit() {{ mem.{store}(addr, value); ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
+    } else {
+        let finish = mem_fault.finish();
+        let _ = writeln!(out, "            {{ let addr = {addr}; let value = {value}; if let Err(__fa) = Rdram::check_store_translation(ctx, addr) {{ {finish} }} if ctx.ll_bit() {{ if let Err(__fa) = mem.{checked_store}(ctx, addr, value) {{ {finish} }} ctx.set_r({rt}, 1); }} else {{ ctx.set_r({rt}, 0); }} }}");
     }
 }
 
@@ -782,14 +769,15 @@ pub(super) fn emit_fpu_arith_call(call: &str) -> String {
 /// exception fired — the FCSR Cause field is written but the destination
 /// register and sticky Flags are not — and that turns into a typed ExcCode-15
 /// `BlockExit::Fault` carrying the exact EPC/BD.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bank_fpu_trap(
     out: &mut String,
     instr: Instruction,
     fault_vram: u32,
     epc: u32,
     branch_delay: bool,
-    bank: BankId,
     already_counted: bool,
+    clock: TurnClock,
 ) -> bool {
     use Instruction::*;
     let call = match instr {
@@ -811,26 +799,18 @@ pub(super) fn emit_bank_fpu_trap(
         _ => return false,
     };
     let _ = writeln!(out, "            if {call} {{");
-    if !already_counted {
-        let _ = writeln!(out, "                executed += 1;");
-    }
-    let _ = writeln!(out, "                finish!(BlockExit::Fault(CpuFault {{");
-    let _ = writeln!(out, "                    at: ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({fault_vram:#010X})),", bank.get());
-    let _ = writeln!(out, "                    kind: CpuFaultKind::Exception {{");
-    let _ = writeln!(
+    emit_bank_exception_exit(
         out,
-        "                        exception: CpuException::FloatingPoint,"
+        clock,
+        fault_vram,
+        epc,
+        branch_delay,
+        "FloatingPoint",
+        0,
+        None,
+        already_counted,
+        16,
     );
-    let _ = writeln!(
-        out,
-        "                        epc: GuestPc::new({epc:#010X}),"
-    );
-    let _ = writeln!(out, "                        branch_delay: {branch_delay},");
-    let _ = writeln!(out, "                        instruction_code: 0,");
-    let _ = writeln!(out, "                        bad_vaddr: None,");
-    let _ = writeln!(out, "                        coprocessor: None,");
-    let _ = writeln!(out, "                    }},");
-    let _ = writeln!(out, "                }}));");
     let _ = writeln!(out, "            }}");
     true
 }
@@ -1415,7 +1395,7 @@ pub(super) fn emit_straight(
                 // the MTC0 before later instructions run.
                 MemFault::Fault {
                     retired,
-                    in_span: false,
+                    clock: TurnClock(None),
                     branch_delay,
                     ..
                 } if cop0d == 9 => {

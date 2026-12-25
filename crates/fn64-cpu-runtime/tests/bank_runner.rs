@@ -1174,7 +1174,7 @@ fn dense_shared_post_step_measurably_compacts_one_subrunner() {
         let next = BASE + (index as u32 + 1) * 4;
         let may_continue_locally = index + 1 < words.len();
         let compact = format!(
-            "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ finish!(exit); }}\n"
+            "            if let Some(exit) = fn64_cpu_runtime::post_straight_instruction_exit(expected_bank, GuestPc::new({next:#010X}), executed, budget, {may_continue_locally}) {{ break 'turn exit; }}\n"
         );
         let mut inline = format!(
             "            if fn64_cpu_runtime::take_executable_write_boundary() {{\n                finish!(BlockExit::ExecutableWrite {{ source_bank: expected_bank, resume: ExecutionKey::new(expected_bank, GuestPc::new({next:#010X})) }});\n            }}\n"
@@ -1232,7 +1232,7 @@ fn dense_live_word_verification_is_table_backed_per_subrunner() {
         "one shared verifier must replace per-arm verification calls"
     );
     assert!(
-        emitted.contains("verify_live_word!(expected_bank, mem, 0x80001000, 0x00000000, 0x80001000);"),
+        emitted.contains("verify_word(expected_bank, mem, 0x80001000, 0x00000000, 0x80001000)"),
         "dense live-word verification must check each straight word before execution"
     );
     assert!(
@@ -1263,7 +1263,7 @@ fn dense_memory_fault_lowering_stays_shared_and_cold() {
     .unwrap();
 
     assert_eq!(
-        emitted.matches("finish!(address_error(").count(),
+        emitted.matches("break 'turn address_error(").count(),
         words.len()
     );
     assert_eq!(

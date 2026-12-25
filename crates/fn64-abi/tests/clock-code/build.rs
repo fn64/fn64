@@ -302,10 +302,7 @@ fn main() {
     emit(&mut out, "link_annul", &annul);
     sparse(&mut out, "link_annul_sparse", &annul);
     // Fixed turns leave ERET and SYSCALL to the dynamic lane.
-    out.push_str(
-        "#[expect(unreachable_code, reason = \"ERET and SYSCALL exit before the generated straight-line tail\")]\n\
-         mod terminal_words { use super::*;\n",
-    );
+    out.push_str("mod terminal_words { use super::*;\n");
     let return_words = [0x8fa8_0000, 0x4200_0018]; // lw t0,0(sp) / eret
     resident(&mut out, "return_words", &return_words);
     sparse(&mut out, "return_words_sparse", &return_words);
