@@ -80,7 +80,7 @@
 use crate::decoder::{decode, Instruction};
 use crate::execution::{
     BankId, BlockExit, BlockRun, CodeCatalog, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
-    GuestPc, InstructionBudget,
+    GuestPc, InstructionBudget, WidePc,
 };
 use crate::runtime::{
     Cop0ReadSource, DataAccessError, DataAccessKind, FpuException, Rdram, RecompContext,
@@ -90,7 +90,7 @@ use crate::runtime::{
 use crate::span::link_register;
 use crate::span::{data_access, encoded_base, takes_any_alignment};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-use crate::step::PendingSlot;
+use crate::step::{CodeAddress, PendingSlot};
 
 /// A hardware-register (KSEG1 MMIO) access the interpreter recognizes as
 /// *not* backed RDRAM and routes to a modeled device instead of faulting.
@@ -520,6 +520,75 @@ pub fn run_jump_chain(
     }
 }
 
+/// Run the instruction at [`RecompContext::wide_pc`], with its slot if it is a
+/// jump, for the block clock. Its words come from RDRAM. It retires as many as
+/// in the other lanes and books their stalls.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>) -> BlockRun {
+    use crate::fetch::InstructionFetchSite;
+    ctx.provenance = Default::default();
+    let wide = ctx.wide_pc.expect("a wide transfer names its target");
+    let pc = CodeAddress::new(wide.get());
+    let mut stalls = 0;
+    let mut previous = None;
+    let mut fetch = |site, at: CodeAddress, ctx: &RecompContext, mem: &Rdram<'_>| {
+        let live = match crate::fetch::snapshot_live_word(ctx, mem, bank, site, at) {
+            Ok(live) => live,
+            Err(crate::DynamicMappedErrorV1::Fetch {
+                fault,
+                attempted_instructions,
+            }) => return Err((fault, attempted_instructions)),
+            Err(error) => unreachable!("reading a live word admits nothing: {error}"),
+        };
+        stalls += at.fetch_cost(live.physical_address)
+            + crate::cpi::instruction_stall(previous.replace(live.word), live.word);
+        Ok(live.word)
+    };
+    let no_words = InstructionUnit {
+        bank,
+        entry: wide.low(),
+        words: &[],
+    };
+    let interp = Interp {
+        instructions: &no_words,
+        bank,
+    };
+    let site = FaultSite::straight(wide.low().get());
+    let run = fetch(InstructionFetchSite::primary(wide.low()), pc, ctx, mem).and_then(|word| {
+        let instr = decode(word);
+        let mut mmio = NoMmio;
+        let port = &mut MemoryPort::mmio_only(&mut mmio);
+        let ran = if instr.has_delay_slot() {
+            let slot = pc.plus(4);
+            let site = InstructionFetchSite::DelaySlot {
+                branch_pc: pc.low(),
+                pc: slot.low(),
+            };
+            let second = fetch(site, slot, ctx, mem)?;
+            interp.jump_chain(pc, instr, (second, decode(second)), true, ctx, mem, port, 0)
+        } else {
+            interp.straight(site, word, instr, ctx, mem, port, 0)
+        };
+        Ok(match ran {
+            Ok(Step::Fallthrough { retired, .. }) => (pc.plus(4).enter(bank, ctx), retired),
+            Ok(Step::Exit { exit, retired }) => (exit, retired),
+            Err(StepFault::Cpu { fault, attempted }) => {
+                report_memory_fault(ctx, fault, instr, None);
+                (BlockExit::Fault(fault), attempted)
+            }
+            Err(StepFault::Unsupported(op)) => (BlockExit::Fault(op.into_cpu_fault()), 0),
+        })
+    });
+    let (exit, retired) = run.unwrap_or_else(|(fault, attempted)| {
+        (BlockExit::Fault(fault), attempted)
+    });
+    if retired != 0 {
+        crate::charge_cpu_stall_cycles(stalls);
+    }
+    let at = ExecutionKey::new(bank, wide.low());
+    BlockRun::new(crate::execution::finish_stepped_word(at, exit), retired)
+}
+
 /// A production build runs only code that it has admitted, and the instruction
 /// at the target of such a jump is not known before the jump runs.
 #[cfg(not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")))]
@@ -783,9 +852,10 @@ fn is_plain_pair(
     ctx: &RecompContext,
     mem: &Rdram<'_>,
 ) -> bool {
-    // A target that cannot be fetched faults as a word of its own.
+    // A target that cannot be fetched faults as a word of its own, and no span
+    // goes on in wide code.
     if let Instruction::Jr { rs } | Instruction::Jalr { rs, .. } = branch {
-        if ctx.r_u32(rs) & 3 != 0 {
+        if ctx.r_u32(rs) & 3 != 0 || WidePc::new(ctx.r(rs)).is_some() {
             return false;
         }
     }
@@ -1478,6 +1548,16 @@ impl Interp<'_> {
         )
     }
 
+    fn wide_transfer(&self, target: WidePc, ctx: &mut RecompContext) -> Step {
+        ctx.wide_pc = Some(target);
+        Step::Exit {
+            exit: BlockExit::WideTransfer {
+                source_bank: self.bank,
+            },
+            retired: 2,
+        }
+    }
+
     /// Execute a control-transfer instruction and its delay slot, producing the
     /// typed [`BlockExit`]. `retired` is 2 on a committed branch/delay pair; a
     /// delay-slot [`CpuFault`] surfaces as `Err(StepFault::Cpu)` and the caller
@@ -1512,7 +1592,7 @@ impl Interp<'_> {
         #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
         if delay.is_prohibited_in_delay_slot() {
             return self.jump_chain(
-                pc,
+                CodeAddress::new(GuestPc::new(pc).sign_extended()),
                 instr,
                 (delay_word, delay),
                 attempt_runtime_fetch,
@@ -1577,7 +1657,11 @@ impl Interp<'_> {
                 // Snapshot the target BEFORE the delay slot: a delay instruction
                 // that writes `rs` must not redirect the already-issued jump.
                 let target = ctx.r_u32(rs);
+                let wide = WidePc::new(ctx.r(rs));
                 run_delay(ctx, mem, port)?;
+                if let Some(wide) = wide {
+                    return Ok(self.wide_transfer(wide, ctx));
+                }
                 ctx.record_indirect_transfer(self.bank.get(), pc, rs, target, None);
                 if ctx.is_thread_return(target) {
                     return Ok(Step::Exit {
@@ -1594,8 +1678,12 @@ impl Interp<'_> {
             }
             Jalr { rd, rs } => {
                 let target = ctx.r_u32(rs);
+                let wide = WidePc::new(ctx.r(rs));
                 ctx.set_r32(rd, fallthrough as i32);
                 run_delay(ctx, mem, port)?;
+                if let Some(wide) = wide {
+                    return Ok(self.wide_transfer(wide, ctx));
+                }
                 ctx.record_indirect_transfer(self.bank.get(), pc, rs, target, Some(fallthrough));
                 let (exit, target_fetch) =
                     self.runtime_transfer(target, attempt_runtime_fetch, Some(fallthrough));
@@ -1661,7 +1749,8 @@ impl Interp<'_> {
         Ok(Step::Exit { exit, retired: 2 })
     }
 
-    /// Execute a jump whose delay slot holds another jump, or an `ERET`.
+    /// Execute a jump whose delay slot holds another jump, or an `ERET`, and any
+    /// jump of wide code.
     ///
     /// The VR4300 manual leaves this undefined. `docs/HARDWARE-AMBIGUITY.md`,
     /// entry 41, says where the rule is from: a jump replaces the address behind
@@ -1673,7 +1762,7 @@ impl Interp<'_> {
     #[allow(clippy::too_many_arguments)]
     fn jump_chain(
         &self,
-        first_pc: u32,
+        first_pc: CodeAddress,
         first: Instruction,
         second: (u32, Instruction),
         attempt_runtime_fetch: bool,
@@ -1684,19 +1773,23 @@ impl Interp<'_> {
     ) -> Result<Step, StepFault> {
         let mut pending: Option<PendingSlot> = None;
         for step in 0..LONGEST_JUMP_CHAIN + 2 {
-            let site = pending.map_or(FaultSite::straight(first_pc), |jump| jump.fault_site());
+            let site = pending.map_or(FaultSite::straight(first_pc.low().get()), |jump| {
+                jump.fault_site()
+            });
+            let pc = pending.map_or(first_pc, |jump| jump.slot());
+            // Where an exception in this instruction returns to.
+            ctx.wide_pc = pending.map_or(first_pc, |jump| jump.branch()).wide();
             let (word, instr) = match step {
                 // Only the issue clock looks at the word of a branch.
                 0 => (0, first),
                 1 => second,
                 _ => {
-                    let (word, stall) = self.jump_target_word(site, ctx, mem)?;
+                    let (word, stall) = self.jump_target_word(site, pc, ctx, mem)?;
                     crate::charge_cpu_stall_cycles(1 + stall);
                     (word, decode(word))
                 }
             };
             if instr.has_delay_slot() {
-                let pc = GuestPc::new(site.pc);
                 let jump = crate::step::branch(self.bank, pc, pending, word, instr, ctx).map_err(
                     |fault| StepFault::Cpu {
                         fault,
@@ -1706,10 +1799,11 @@ impl Interp<'_> {
                 if jump.annulled() {
                     ctx.advance_cop0_random(1);
                     crate::charge_cpu_stall_cycles(step.min(1));
-                    return Ok(Step::Exit {
-                        exit: self.proven_or_resolved(jump.target().get()),
-                        retired: 2,
-                    });
+                    let exit = match jump.target().enter(self.bank, ctx) {
+                        BlockExit::Checkpoint(next) => self.proven_or_resolved(next.pc.get()),
+                        wide => wide,
+                    };
+                    return Ok(Step::Exit { exit, retired: 2 });
                 }
                 pending = Some(jump);
                 continue;
@@ -1734,7 +1828,7 @@ impl Interp<'_> {
             });
         }
         let (word, instr) = second;
-        Err(self.unsupported(first_pc.wrapping_add(4), instr, word))
+        Err(self.unsupported(first_pc.low().get().wrapping_add(4), instr, word))
     }
 
     fn unsupported(&self, pc: u32, instruction: Instruction, word: u32) -> StepFault {
@@ -1768,27 +1862,31 @@ impl Interp<'_> {
     fn jump_target_word(
         &self,
         site: FaultSite,
+        pc: CodeAddress,
         ctx: &RecompContext,
         mem: &Rdram<'_>,
     ) -> Result<(u32, u32), StepFault> {
-        let FaultSite { pc, epc, .. } = site;
-        let site = crate::fetch::InstructionFetchSite::DelaySlot {
-            branch_pc: GuestPc::new(epc),
-            pc: GuestPc::new(pc),
+        let fetch = crate::fetch::InstructionFetchSite::DelaySlot {
+            branch_pc: GuestPc::new(site.epc),
+            pc: pc.low(),
         };
-        let (_, physical_address) = crate::fetch::translate_instruction_site(ctx, self.bank, site)
-            .map_err(|fault| StepFault::Cpu {
-                fault,
-                attempted: 2,
-            })?;
-        self.instructions
-            .resolve(self.key(pc))
-            .ok()
+        let (_, physical_address) =
+            crate::fetch::translate_instruction_at(ctx, self.bank, fetch, pc.get()).map_err(
+                |fault| StepFault::Cpu {
+                    fault,
+                    attempted: 2,
+                },
+            )?;
+        let in_bank = match pc.wide() {
+            None => self.instructions.resolve(self.key(site.pc)).ok(),
+            Some(_) => None,
+        };
+        in_bank
             .or_else(|| mem.try_load_physical_w(physical_address))
-            .map(|word| (word, crate::cpi::block_fetch_cost(pc, physical_address, 1)))
+            .map(|word| (word, pc.fetch_cost(physical_address)))
             .ok_or(StepFault::Cpu {
                 fault: CpuFault {
-                    at: self.key(pc),
+                    at: self.key(site.pc),
                     kind: CpuFaultKind::UnmappedPhysicalInstruction { physical_address },
                 },
                 attempted: 0,
@@ -1908,13 +2006,16 @@ impl Interp<'_> {
         if matches!(instr, Instruction::Eret) {
             let target = ctx.exception_return_pc();
             ctx.advance_cop0_random(1);
-            return Ok(Step::Exit {
-                exit: BlockExit::ResolveTransfer {
-                    source_bank: self.bank,
+            let source_bank = self.bank;
+            let exit = if ctx.wide_pc.is_some() {
+                BlockExit::WideTransfer { source_bank }
+            } else {
+                BlockExit::ResolveTransfer {
+                    source_bank,
                     target_pc: GuestPc::new(target),
-                },
-                retired: 1,
-            });
+                }
+            };
+            return Ok(Step::Exit { exit, retired: 1 });
         }
 
         // Synchronous trapping instructions: SYSCALL, BREAK, and the twelve

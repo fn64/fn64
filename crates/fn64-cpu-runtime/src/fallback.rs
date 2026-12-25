@@ -370,7 +370,7 @@ mod tests {
         let mut storage = vec![0u8; 16];
         let mut mem = Rdram::new(&mut storage);
         let mut ctx = RecompContext::new();
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         let run = program.run(
             ExecutionKey::new(id, GuestPc::new(VA)),
             InstructionBudget::new(8).unwrap(),

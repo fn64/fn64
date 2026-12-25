@@ -1696,7 +1696,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   Format 4 records the accessory in each controller port. A Controller Pak that
   is not in its controller is not in the state. Format 6 stores COP0 Context,
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
-  COP0. Format 9 adds the COP2 latch.
+  COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
+  that is no sign-extended 32-bit one.
 - **A state records an accessory swap at any point.** Format 5 adds, per port,
   whether the slot is empty for a swap (since when, and what goes in next),
   whether the game has yet to see the new accessory, and whether its motor is

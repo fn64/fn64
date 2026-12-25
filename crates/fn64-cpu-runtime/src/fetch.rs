@@ -1623,10 +1623,20 @@ pub(crate) struct LiveFetchedInstruction {
     pub(crate) word: u32,
 }
 
-pub(crate) fn translate_instruction_site(
+fn translate_instruction_site(
     ctx: &RecompContext,
     bank: BankId,
     site: InstructionFetchSite,
+) -> Result<(GuestPc, u32), CpuFault> {
+    translate_instruction_at(ctx, bank, site, site.pc().sign_extended())
+}
+
+/// [`translate_instruction_site`] where `site` holds the low word of `vaddr`.
+pub(crate) fn translate_instruction_at(
+    ctx: &RecompContext,
+    bank: BankId,
+    site: InstructionFetchSite,
+    vaddr: u64,
 ) -> Result<(GuestPc, u32), CpuFault> {
     let pc = site.pc();
     let at = ExecutionKey::new(bank, pc);
@@ -1638,13 +1648,13 @@ pub(crate) fn translate_instruction_site(
                 epc: site.epc(),
                 branch_delay: site.branch_delay(),
                 instruction_code: 0,
-                bad_vaddr: Some(pc.sign_extended()),
+                bad_vaddr: Some(vaddr),
                 coprocessor: None,
             },
         });
     }
     let translated = ctx
-        .translate_instruction_address(pc.sign_extended())
+        .translate_instruction_address(vaddr)
         .map_err(|error| CpuFault {
             at,
             kind: match error {
@@ -1686,7 +1696,20 @@ pub(crate) fn snapshot_live_instruction(
     fault_bank: BankId,
     site: InstructionFetchSite,
 ) -> Result<LiveFetchedInstruction, DynamicMappedErrorV1> {
-    let (virtual_pc, physical_address) = translate_instruction_site(ctx, fault_bank, site)
+    let pc = crate::step::CodeAddress::new(site.pc().sign_extended());
+    snapshot_live_word(ctx, mem, fault_bank, site, pc)
+}
+
+/// [`snapshot_live_instruction`] where `site` holds the low word of `pc`.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn snapshot_live_word(
+    ctx: &RecompContext,
+    mem: &Rdram<'_>,
+    fault_bank: BankId,
+    site: InstructionFetchSite,
+    pc: crate::step::CodeAddress,
+) -> Result<LiveFetchedInstruction, DynamicMappedErrorV1> {
+    let (virtual_pc, physical_address) = translate_instruction_at(ctx, fault_bank, site, pc.get())
         .map_err(|fault| DynamicMappedErrorV1::Fetch {
             fault,
             attempted_instructions: attempted_fetches(fault, site.branch_delay()),

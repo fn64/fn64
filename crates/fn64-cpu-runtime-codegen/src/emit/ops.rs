@@ -447,6 +447,11 @@ pub(super) fn emit_bank_eret(out: &mut String, instr: Instruction, bank: BankId)
     let _ = writeln!(out, "            let target = ctx.exception_return_pc();");
     let _ = writeln!(out, "            clock!(clear);");
     let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
+    let _ = writeln!(
+        out,
+        "            if ctx.wide_pc.is_some() {{ finish!(BlockExit::WideTransfer {{ source_bank: BankId::new({:#018X}) }}); }}",
+        bank.get()
+    );
     let _ = writeln!(out, "            finish!(BlockExit::ResolveTransfer {{");
     let _ = writeln!(
         out,

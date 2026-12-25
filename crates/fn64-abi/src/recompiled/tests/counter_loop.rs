@@ -1131,7 +1131,7 @@ fn clock_oracle_slot_count_write_lands_one_cycle_late_on_a_misaligned_target() {
                 (vector + 4, 0x4009_4800), // mfc0 t1,Count
             ],
             pc,
-            u64::from(pc + 1),
+            GuestPc::new(pc + 1).sign_extended(),
             4,
             runner.map(|run| (INSTALL_BANK, GuestPc::new(pc), code::FAULT_SLOT.to_vec(), run)),
         );

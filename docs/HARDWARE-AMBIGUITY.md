@@ -1568,3 +1568,41 @@ that path.
   and a load at A's target does not delay the instruction at B's target. A build
   without the interpreter stops at any chain.
 - **Capture.** Run the suite's jump tests on a console, and read Count around one.
+
+## 42. Code at an address that is not a sign-extended 32-bit one
+
+- **Decision** (`translate_instruction_address` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`; the code runs through `step.rs`
+  and `run_wide_unit` in `semantic/mod.rs`). JR, JALR and ERET go to all 64 bits
+  of the register. Links, EPC and BadVAddr have all 64 bits as well.
+  1. With 64-bit addresses on (Status.KX, SX or UX for the mode), a fetch uses
+     the same segments as a load.
+  2. With 32-bit addresses, a fetch does not check that the address is
+     sign-extended. Bits 31:0 pick the segment. In a mapped segment a TLB entry
+     has to match the region and VPN2 of the whole address. If none does, the
+     fetch raises the ordinary TLB refill.
+- **Sources.** The *VR4300 User's Manual* gives the segments of 1 (5.2) and calls
+  such an address invalid in 32-bit mode without saying what a fetch does. MIT
+  nemu64-test 3.0.0 runs code in 64-bit segments and, for 2, at a mapped
+  0x1_0000_1000 with KX clear
+  ([exceptions.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/tlb/exceptions.rs),
+  `ExecuteTLBMappedNonCanonical32`). ISC `ares` (`CPU::vaddrAlignedError` in
+  `n64/cpu/memory.cpp`, read 2026-12-24) raises an address error for 2 instead.
+- **Not sourced.** The suite has only the hit in a mapped segment. That KSEG0 and
+  KSEG1 ignore the upper bits too, that a miss is a refill and what it writes to
+  BadVAddr follow from the same rule.
+- **Alternatives.** Stop, as fn64 did at such a fetch, or go to the low word, as
+  it did for JR, JALR and ERET. Loads and stores in 32-bit mode are unchanged.
+- **Affected ROMs.** None known; the corpus was not searched. A jump through a
+  zero-extended KSEG0 address goes to the same word as before.
+- **Time.** On the exact issue clock each word costs what it does elsewhere. The
+  block clock runs one instruction, or a jump and its slot, at a time and charges
+  their fetches and stalls, but no load delay across two of them.
+- **Not modelled.** Code that runs past the end of KUSEG goes on in KSEG0, as in
+  fn64's other lanes. fn64 stops where such code reaches a guest function that the
+  host replaces, because host functions answer to 32-bit addresses. The fetch takes its cacheability from the segment,
+  not from the TLB entry. A build without the interpreter stops at such a jump,
+  and the whole-function lane still goes to the low word.
+- **Capture.** Run the suite's TLB tests on a console, then jump to
+  0x1_8000_0000 plus a KSEG0 offset, and to an unmapped 0x1_0000_1000, with KX
+  clear.

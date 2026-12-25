@@ -89,7 +89,7 @@ fn driver_chains_aot_then_interpreter_then_exit() {
     let mut storage = vec![0u8; 16];
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = RecompContext::new();
-    ctx.set_r(31, 0x8000_9000); // $ra: where bank B's `jr $ra` computes to
+    ctx.set_r(31, 0xffff_ffff_8000_9000); // $ra: where bank B's `jr $ra` computes to
 
     // The AOT turn transfers directly into bank B; dispatch_until_boundary
     // follows that Transfer and runs bank B (the interpreter) in the SAME turn,
@@ -147,7 +147,7 @@ fn driver_reaches_a_clean_continue_when_the_resolver_maps_the_return() {
     let mut storage = vec![0u8; 16];
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = RecompContext::new();
-    ctx.set_r(31, u64::from(B_VA)); // $ra points back into bank B (a real admitted key)
+    ctx.set_r(31, GuestPc::new(B_VA).sign_extended()); // $ra points back into bank B (a real admitted key)
 
     let resume_key = ExecutionKey::new(BANK_B, GuestPc::new(B_VA));
     let mut resolver = move |_src: BankId, _target: GuestPc| -> Result<ExecutionKey, CpuFault> {

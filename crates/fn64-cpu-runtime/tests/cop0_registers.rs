@@ -211,12 +211,12 @@ fn register_cases() -> Vec<Case> {
             [0x1234_5678_8765_4321, 0],
             returns(0x8765_4321, sign_extended(0x8765_4322)),
         );
-        // The PC is 32 bits wide.
         case(
             format!("{name} to EPC, then eret"),
             &[write(A0, EPC), dmfc0(V0, EPC), mfc0(V1, EPC), ERET],
             [0x1234_5678_8000_4000, 0],
-            "0x1234567880004000 0xffffffff80004000 to 0x80004000".to_owned(),
+            "0x1234567880004000 0xffffffff80004000 to 0x1234567880004000 with ra 0xffffffff80009000"
+                .to_owned(),
         );
     }
     cases
@@ -769,7 +769,7 @@ fn jump_cases() -> Vec<Case> {
             name: name.to_owned(),
             words,
             status: 0,
-            args: [a0, 0, 0, 0],
+            args: [sign_extended(a0), 0, 0, 0],
             want,
         }
     };
@@ -976,6 +976,84 @@ fn jump_cases() -> Vec<Case> {
     ]
 }
 
+/// Jumps to an address that no 32-bit PC names.
+fn wide_jump_cases() -> Vec<Case> {
+    const RA: u32 = 31;
+    /// `addiu v0, zero, 7`
+    const MARK: u32 = 0x2402_0007;
+    /// Cached, through XKPHYS: word 8 of the program.
+    const HERE: u64 = 0x9800_0000_0000_0020 + (VRAM as u64 & 0x1fff_ffff);
+    const FAR: u64 = 0xc000_0abc_0ea0_0ff8;
+    const KX: u32 = 1 << 7;
+    let start = context(0, [0; 4]).r(RA as u8);
+    let to = |v0: u64, target: u64, ra: u64, stalled: u32| {
+        format!("{v0:#x} 0x3333333333333333 to {target:#x} with ra {ra:#x} stalled {stalled}")
+    };
+    let jr = |register: u32| register << 21 | 8;
+    let jalr = |link: u32, register: u32| register << 21 | link << 11 | 9;
+    let link = |word: u32| 0xffff_ffff_0000_0000 | u64::from(VRAM + 4 * word);
+    let case = |name: &str, words: &[u32], target: &[u32], a0: u64, want: String| {
+        let mut words = words.to_vec();
+        words.resize(8, NOP);
+        words.extend(target);
+        words.resize(16, NOP);
+        Case {
+            name: name.to_owned(),
+            words,
+            status: KX,
+            args: [a0, 0, 0, 0],
+            want,
+        }
+    };
+    vec![
+        case("JR", &[jr(A0), MARK], &[], FAR, to(7, FAR, start, 0)),
+        case(
+            "JR to a zero-extended address",
+            &[jr(A0), MARK],
+            &[],
+            0x8000_9000,
+            to(7, 0x8000_9000, start, 0),
+        ),
+        case(
+            "JR to a misaligned address",
+            &[jr(A0), MARK],
+            &[],
+            FAR + 2,
+            to(7, FAR + 2, start, 0),
+        ),
+        // The slot does not redirect the jump.
+        case(
+            "JR whose slot writes the register",
+            &[jr(A0), 0x2404_0000], // addiu a0, zero, 0
+            &[],
+            FAR,
+            to(0x2222_2222_2222_2222, FAR, start, 0),
+        ),
+        case(
+            "JALR",
+            &[jalr(RA, A0), MARK],
+            &[],
+            FAR,
+            to(7, FAR, link(2), 0),
+        ),
+        // The slot of the second jump is at the wide address.
+        case(
+            "BEQ in JR",
+            &[jr(A0), 0x1000_0004],
+            &[MARK],
+            HERE,
+            to(7, HERE + 16, start, 1),
+        ),
+        case(
+            "JALR in JR",
+            &[jr(A0), jalr(RA, A1)],
+            &[MARK],
+            HERE,
+            "0x7 0x3333333333333333 to 0x0 stalled 1".to_owned(),
+        ),
+    ]
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -1018,6 +1096,7 @@ fn cases() -> Vec<Case> {
     cases.extend(cop2_cases());
     cases.extend(device_cases());
     cases.extend(jump_cases());
+    cases.extend(wide_jump_cases());
     cases
 }
 
@@ -1076,7 +1155,7 @@ fn the_interpreter_moves_cop0_registers_like_the_hardware() {
 
 #[test]
 fn the_dynamic_lane_runs_jumps_in_delay_slots_like_the_hardware() {
-    let cases = jump_cases();
+    let cases: Vec<_> = jump_cases().into_iter().chain(wide_jump_cases()).collect();
     let wrong = mismatches(cases.iter().map(|case| (case, in_the_dynamic_lane(case).0)));
     assert!(wrong.is_empty(), "\n{wrong}");
 }

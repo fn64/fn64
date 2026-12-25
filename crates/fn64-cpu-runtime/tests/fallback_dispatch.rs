@@ -167,7 +167,7 @@ fn aot_to_dynamic_mips_transfer_and_back_keeps_bank_identity_and_matches_all_aot
     assert_eq!(mixed.evidence_class(b_id), Some(EvidenceClass::DynamicMips));
 
     let mut mixed_ctx = RecompContext::new();
-    mixed_ctx.set_r(31, {ra:#010X});
+    mixed_ctx.set_r(31, GuestPc::new({ra:#010X}).sign_extended());
     let mixed_run = {{
         let mut storage = vec![0u8; 16];
         let mut mem = Rdram::new(&mut storage);
@@ -183,7 +183,7 @@ fn aot_to_dynamic_mips_transfer_and_back_keeps_bank_identity_and_matches_all_aot
     assert_eq!(all_aot.evidence_class(b_id), Some(EvidenceClass::BlockAot));
 
     let mut aot_ctx = RecompContext::new();
-    aot_ctx.set_r(31, {ra:#010X});
+    aot_ctx.set_r(31, GuestPc::new({ra:#010X}).sign_extended());
     let aot_run = {{
         let mut storage = vec![0u8; 16];
         let mut mem = Rdram::new(&mut storage);

@@ -240,6 +240,7 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
 #[test]
 fn s6_peers_compare_an_open_step() {
     use crate::save_state::{leave_open, open_step, OpenSlot, OpenStep};
+    const AT: u64 = GuestPc::new(PC).sign_extended();
     let open_slot = |pc, target, annulled| OpenSlot {
         pc,
         target,
@@ -258,7 +259,7 @@ fn s6_peers_compare_an_open_step() {
     ]);
     let slot_of_jump = |entry| {
         with_peer(Lane::Stepped, &program, entry, |digest| {
-            while open_step().is_none_or(|step| step.pc != PC + 4 * 6) {
+            while open_step().is_none_or(|step| step.pc != AT + 4 * 6) {
                 assert!(crate::sim_time() < 100 && crate::run_one_step());
             }
             (crate::sim_time(), digest())
@@ -272,13 +273,13 @@ fn s6_peers_compare_an_open_step() {
     // A multiply waits before it runs, a jump before its slot does.
     for (words, ran, slot) in [
         ([0x18, 0], false, None),
-        ([0x0100_0008, 0], true, Some(open_slot(PC + 4, 0, false))),
+        ([0x0100_0008, 0], true, Some(open_slot(AT + 4, 0, false))),
     ] {
         let _guest = Guest::boot(Lane::Stepped, &stepped_words(&words), &Setup::default());
         while open_step().is_none() {
             assert!(crate::sim_time() < 100 && crate::run_one_step());
         }
-        assert_eq!(open_step(), Some(OpenStep { pc: PC, ran, slot }));
+        assert_eq!(open_step(), Some(OpenStep { pc: AT, ran, slot }));
     }
 
     with_peer_digest(|digest| {
@@ -290,14 +291,14 @@ fn s6_peers_compare_an_open_step() {
         let step = |pc, ran, slot| OpenStep { pc, ran, slot };
         let mut seen = vec![
             digest(),
-            at(step(PC, false, None)),
-            at(step(PC + 4, false, None)),
-            at(step(PC, true, None)),
-            at(step(PC, true, Some(open_slot(PC + 4, PC, false)))),
-            at(step(PC, true, Some(open_slot(PC + 4, PC, true)))),
-            at(step(PC, true, Some(open_slot(PC + 4, PC + 4, false)))),
+            at(step(AT, false, None)),
+            at(step(AT + 4, false, None)),
+            at(step(AT, true, None)),
+            at(step(AT, true, Some(open_slot(AT + 4, AT, false)))),
+            at(step(AT, true, Some(open_slot(AT + 4, AT, true)))),
+            at(step(AT, true, Some(open_slot(AT + 4, AT + 4, false)))),
             // A branch in the slot of another has its own at that one's target.
-            at(step(PC, true, Some(open_slot(PC + 8, PC, false)))),
+            at(step(AT, true, Some(open_slot(AT + 8, AT, false)))),
         ];
         assert_eq!(digest(), seen[0], "the step is over");
         seen.sort_by_key(|digest| *digest.as_bytes());

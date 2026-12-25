@@ -337,6 +337,31 @@ impl fmt::Display for GuestPc {
     }
 }
 
+/// An instruction address that no [`GuestPc`] names, because its upper half is
+/// not the sign of its lower half. No bank holds code there. It runs word by
+/// word, see [`BlockExit::WideTransfer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WidePc(u64);
+
+impl WidePc {
+    /// `None` if a [`GuestPc`] names `address`.
+    pub const fn new(address: u64) -> Option<Self> {
+        if GuestPc::new(address as u32).sign_extended() == address {
+            None
+        } else {
+            Some(Self(address))
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub const fn low(self) -> GuestPc {
+        GuestPc::new(self.0 as u32)
+    }
+}
+
 /// Complete identity of one CPU execution destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExecutionKey {
@@ -596,7 +621,7 @@ pub fn enter_pending_interrupt(
 
     crate::cpi::flush_predecessor();
     ctx.provenance.interrupt(interrupted_pc);
-    ctx.cop0_epc = interrupted_pc.sign_extended();
+    ctx.cop0_epc = ctx.take_full_pc(interrupted_pc);
     ctx.cop0_cause &= !(CAUSE_BD | CAUSE_CE_MASK | CAUSE_EXCCODE_MASK);
     ctx.cop0_status |= STATUS_EXL;
     Some(GuestPc::new(if ctx.cop0_status & STATUS_BEV != 0 {
@@ -769,8 +794,9 @@ impl CpuFault {
         const CAUSE_BD: u32 = 1 << 31;
 
         let was_exl = ctx.cop0_status & STATUS_EXL != 0;
+        let epc = ctx.take_full_pc(epc);
         if !was_exl {
-            ctx.cop0_epc = epc.sign_extended();
+            ctx.cop0_epc = epc;
             if branch_delay {
                 ctx.cop0_cause |= CAUSE_BD;
             } else {
@@ -870,6 +896,8 @@ pub enum BlockExit {
     },
     Checkpoint(ExecutionKey),
     Yield(ExecutionKey),
+    /// The CPU goes on at [`RecompContext::wide_pc`]. `source_bank` ran last.
+    WideTransfer { source_bank: BankId },
     /// The guest thread entry returned through its configured sentinel. This
     /// is distinct from an unmapped-PC fault: live runtimes may only finish a
     /// coroutine when generated code or an explicit return adapter emits this
@@ -967,6 +995,7 @@ pub(crate) fn finish_stepped_word(at: ExecutionKey, exit: BlockExit) -> BlockExi
             source_bank,
             target_pc,
         } => BlockExit::Checkpoint(ExecutionKey::new(source_bank, target_pc)),
+        // The dispatcher commits the store before it runs wide code.
         exit => exit,
     }
 }
@@ -1518,6 +1547,7 @@ where
                 BlockExit::Checkpoint(_)
                     | BlockExit::Transfer(_)
                     | BlockExit::ResolveTransfer { .. }
+                    | BlockExit::WideTransfer { .. }
                     | BlockExit::ResolveCall { .. }
                     | BlockExit::ExecutableWrite { .. }
                     | BlockExit::ExecutableWriteResolveCall { .. }

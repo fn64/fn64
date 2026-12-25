@@ -1468,7 +1468,9 @@ fn emit_span_checks(out: &mut String, word: u32, slot: Option<u32>) -> SpanWord 
     let refused;
     if instr.has_delay_slot() {
         if let Instruction::Jr { rs } | Instruction::Jalr { rs, .. } = instr {
-            refusal = Some(format!("ctx.r_u32({rs}) & 3 != 0"));
+            refusal = Some(format!(
+                "ctx.r_u32({rs}) & 3 != 0 || fn64_cpu_runtime::WidePc::new(ctx.r({rs})).is_some()"
+            ));
         }
         match slot.map(|slot| (slot, decode(slot))) {
             Some((slot_word, slot)) if !slot.is_prohibited_in_delay_slot() => {
@@ -1932,11 +1934,13 @@ fn emit_bank_control_transfer(
             // The target is read before the delay slot. A delay instruction
             // that writes `rs` must not redirect the already-issued jump.
             let _ = writeln!(out, "            let target = ctx.r_u32({rs});");
+            emit_wide_target(out, domain, rs);
             emit_delay(out);
             emit_runtime_transfer(out, bank, domain, vram, rs, None, 12);
         }
         Jalr { rd, rs } => {
             let _ = writeln!(out, "            let target = ctx.r_u32({rs});");
+            emit_wide_target(out, domain, rs);
             let _ = writeln!(
                 out,
                 "            ctx.set_r32({rd}, {fallthrough:#010X}u32 as i32);"
@@ -2014,6 +2018,17 @@ fn emit_bank_control_transfer(
     }
 }
 
+/// Keep a jump target that is no 32-bit address, for [`emit_runtime_transfer`].
+/// A span ends before such a jump.
+fn emit_wide_target(out: &mut String, domain: &ExecutionDomain<'_>, rs: u8) {
+    if !domain.issue_clock {
+        let _ = writeln!(
+            out,
+            "            let wide = fn64_cpu_runtime::WidePc::new(ctx.r({rs}));"
+        );
+    }
+}
+
 fn emit_runtime_transfer(
     out: &mut String,
     bank: BankId,
@@ -2025,6 +2040,13 @@ fn emit_runtime_transfer(
 ) {
     let pad = " ".repeat(indent);
     let link_pc = resume.map_or_else(|| "None".to_string(), |pc| format!("Some({pc:#010X})"));
+    if !domain.issue_clock {
+        let _ = writeln!(
+            out,
+            "{pad}if wide.is_some() {{ ctx.wide_pc = wide; finish!(BlockExit::WideTransfer {{ source_bank: BankId::new({:#018X}) }}); }}",
+            bank.get()
+        );
+    }
     let _ = writeln!(
         out,
         "{pad}ctx.record_indirect_transfer({:#018X}, {source_pc:#010X}, {source_register}, target, {link_pc});",

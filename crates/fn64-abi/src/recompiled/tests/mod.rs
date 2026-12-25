@@ -689,7 +689,7 @@ fn test_boot_context(entry: GuestPc) -> BootContext {
             .sha256
     });
     let mut gprs = [0u64; 32];
-    gprs[31] = u64::from(THREAD_RETURN_SENTINEL);
+    gprs[31] = GuestPc::new(THREAD_RETURN_SENTINEL).sign_extended();
     let (hi, lo) = if entry == LIVE_ENTRY {
         gprs[20] = 0xffff_ffff_cafe_babe;
         (0x1234, 0x5678)

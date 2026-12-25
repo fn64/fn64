@@ -87,7 +87,7 @@ fn programs() -> Vec<Program> {
             words: &[0x0320_F809, 0x2402_0007],
             entry: BASE,
             budget: 8,
-            init_regs: &[(25, 0x8000_9000)],
+            init_regs: &[(25, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -112,7 +112,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -135,7 +135,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -158,7 +158,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -181,7 +181,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 64,
             init_mem: &[
                 (0, 0x11),
@@ -213,7 +213,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 64,
             init_mem: &[],
         },
@@ -231,7 +231,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 64,
             init_mem: &[
                 (0, 0xDE),
@@ -260,7 +260,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000), (3, 0xFFFF_FFFF_1122_3344)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000), (3, 0xFFFF_FFFF_1122_3344)],
             rdram_len: 64,
             init_mem: &[
                 (0, 0x01),
@@ -289,7 +289,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000), (3, 0x55)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000), (3, 0x55)],
             rdram_len: 64,
             init_mem: &[(3, 0x09)],
         },
@@ -310,7 +310,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE + 0x0C,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -330,7 +330,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -349,7 +349,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -369,7 +369,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -388,7 +388,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -407,7 +407,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -427,7 +427,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(16, 0x8000_9000)],
+            init_regs: &[(16, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -446,7 +446,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -465,7 +465,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(16, 0x8000_9000)],
+            init_regs: &[(16, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -499,7 +499,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(8, 0x8000_2000)],
+            init_regs: &[(8, 0xffff_ffff_8000_2000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -519,7 +519,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 2,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 0,
             init_mem: &[],
         },
@@ -537,7 +537,7 @@ fn programs() -> Vec<Program> {
             ],
             entry: BASE,
             budget: 64,
-            init_regs: &[(31, 0x8000_9000)],
+            init_regs: &[(31, 0xffff_ffff_8000_9000)],
             rdram_len: 16,
             init_mem: &[],
         },
@@ -567,7 +567,7 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[
-                (31, 0x8000_9000),
+                (31, 0xffff_ffff_8000_9000),
                 (8, 0xC040_0000), // -3.0f
                 (9, 0x40E0_0000), // 7.0f
             ],
@@ -592,7 +592,7 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[
-                (31, 0x8000_9000),
+                (31, 0xffff_ffff_8000_9000),
                 (8, 0x3F80_0000), // 1.0f
                 (9, 0x4040_0000), // 3.0f
                 (10, 1),          // FCSR = RM(RZ)
@@ -619,7 +619,7 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[
-                (31, 0x8000_9000),
+                (31, 0xffff_ffff_8000_9000),
                 (8, 0x4000_0000), // 2.0f
                 (9, 0x40E0_0000), // 7.0f
                 (11, 1),          // $t3 nonzero
@@ -645,7 +645,7 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[
-                (31, 0x8000_9000),
+                (31, 0xffff_ffff_8000_9000),
                 (8, 0x4008_0000_0000_0000), // 3.0
                 (9, 0x401C_0000_0000_0000), // 7.0
             ],
@@ -670,7 +670,7 @@ fn programs() -> Vec<Program> {
             entry: BASE,
             budget: 64,
             init_regs: &[
-                (31, 0x8000_9000),
+                (31, 0xffff_ffff_8000_9000),
                 (8, 0x4008_0000_0000_0000), // 3.0
                 (9, 0x401C_0000_0000_0000), // 7.0
                 (10, 0x2400_0000),          // Status = CU1(1<<29) | FR(1<<26)

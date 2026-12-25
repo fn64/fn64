@@ -613,3 +613,4 @@ mod slots;
 mod spans;
 mod stepper;
 mod waits;
+mod wide;

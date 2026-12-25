@@ -551,6 +551,8 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub cop0_perr: u32,
     pub cop0_write_latch: u64,
     pub cop2_latch: u64,
+    /// [`RecompContext::wide_pc`], if there is one.
+    pub wide_pc: Option<u64>,
     pub os_interrupt_mask: u32,
     pub thread_return_pc: Option<u32>,
 }
@@ -694,6 +696,10 @@ pub struct RecompContext {
     /// The one register behind every COP2 register number
     /// (`docs/HARDWARE-AMBIGUITY.md`, entry 38).
     pub cop2_latch: u64,
+    /// The whole address of the current instruction, or of the branch in front
+    /// of its delay slot, while no [`GuestPc`](crate::GuestPc) names it. The next
+    /// exception or transfer takes it.
+    pub wide_pc: Option<WidePc>,
     /// Libultra's combined CPU/RCP interrupt mask associated with this
     /// OSThread. CPU gating is mirrored into `cop0_status`; the packed value
     /// is retained so `osSetIntMask` returns this context's prior mask rather
@@ -725,6 +731,27 @@ const fn random_span(wired: u32) -> u32 {
         32 - wired
     } else {
         96 - wired
+    }
+}
+
+/// Stop at a TLB state for which the VR4300 has no defined translation.
+fn trap_undefined_translation(
+    translated: Result<TranslatedDataAddress, InstructionTranslationDiagnosticErrorV1>,
+) -> Result<TranslatedDataAddress, DataAccessError> {
+    match translated {
+        Ok(translated) => Ok(translated),
+        Err(InstructionTranslationDiagnosticErrorV1::Access(error)) => Err(error),
+        Err(InstructionTranslationDiagnosticErrorV1::InvalidPageMaskEncoding {
+            index,
+            page_mask_raw,
+        }) => trap_unsupported(format!(
+            "TLB entry {index} has unsupported VR4300 PageMask {page_mask_raw:#010x}"
+        )),
+        Err(InstructionTranslationDiagnosticErrorV1::MultipleTlbMatches { vaddr, .. }) => {
+            trap_unsupported(format!(
+                "translation for {vaddr:#018x} matched multiple TLB entries; VR4300 behavior is undefined"
+            ))
+        }
     }
 }
 
@@ -783,6 +810,7 @@ impl RecompContext {
             cop0_perr: self.cop0_perr,
             cop0_write_latch: self.cop0_write_latch,
             cop2_latch: self.cop2_latch,
+            wide_pc: self.wide_pc.map(WidePc::get),
             os_interrupt_mask: self.os_interrupt_mask,
             thread_return_pc: self.thread_return_pc.map(core::num::NonZeroU32::get),
         }
@@ -791,7 +819,11 @@ impl RecompContext {
     /// Whether [`Self::restore_evidence_snapshot_v1`] accepts `snapshot`:
     /// Wired and Random must be in the range every live context keeps.
     pub fn accepts_evidence_snapshot_v1(snapshot: &RecompContextEvidenceSnapshotV1) -> bool {
-        snapshot.cop0_wired < 64 && snapshot.cop0_random_phase < random_span(snapshot.cop0_wired)
+        snapshot.cop0_wired < 64
+            && snapshot.cop0_random_phase < random_span(snapshot.cop0_wired)
+            && snapshot
+                .wide_pc
+                .is_none_or(|address| WidePc::new(address).is_some())
     }
 
     /// Replace every field [`Self::evidence_snapshot_v1`] captures, keeping
@@ -834,6 +866,7 @@ impl RecompContext {
             cop0_perr,
             cop0_write_latch,
             cop2_latch,
+            wide_pc,
             os_interrupt_mask,
             thread_return_pc,
         } = *snapshot;
@@ -874,6 +907,9 @@ impl RecompContext {
         self.cop0_perr = cop0_perr;
         self.cop0_write_latch = cop0_write_latch;
         self.cop2_latch = cop2_latch;
+        self.wide_pc = wide_pc.map(|address| {
+            WidePc::new(address).expect("a snapshot holds no wide PC that GuestPc names")
+        });
         self.os_interrupt_mask = os_interrupt_mask;
         self.thread_return_pc = thread_return_pc.and_then(core::num::NonZeroU32::new);
     }
@@ -926,6 +962,7 @@ impl RecompContext {
         self.cop0_tag_lo = cp0[28] as u32;
         self.cop0_write_latch = 0;
         self.cop2_latch = 0;
+        self.wide_pc = None;
         self.cop0_error_epc = sign_extended(cp0[30]);
         self.cop0_count_write = None;
         self.cop0_compare_write = None;
@@ -1217,7 +1254,9 @@ impl RecompContext {
     /// Apply the VR4300 ERET state transition and return its virtual target.
     /// User's Manual section 6.3 specifies ErrorEPC/ERL precedence over
     /// EPC/EXL and clearing the architectural LLbit on exception return.
-    /// fn64's PC is 32 bits wide, so the target is the register's low word.
+    /// The target is the register's low word. If that does not name the address,
+    /// [`Self::wide_pc`] does, and the caller leaves with
+    /// [`BlockExit::WideTransfer`](crate::BlockExit::WideTransfer).
     #[inline]
     pub fn exception_return_pc(&mut self) -> u32 {
         crate::cpi::flush_predecessor();
@@ -1229,15 +1268,17 @@ impl RecompContext {
             self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;
             self.note_interrupt_window();
-            self.cop0_error_epc as u32
+            self.cop0_error_epc
         } else {
             if self.cop0_status & STATUS_EXL != 0 {
                 self.provenance.return_to_epc(self.cop0_epc as u32);
             }
             self.cop0_status &= !STATUS_EXL;
             self.note_interrupt_window();
-            self.cop0_epc as u32
+            self.cop0_epc
         };
+        self.wide_pc = WidePc::new(target);
+        let target = target as u32;
         notify_exception_return(self, target);
         target
     }
@@ -1500,9 +1541,6 @@ impl RecompContext {
     /// compatibility spaces retain the existing 32-bit behavior.
     fn classify_data_address(&self, vaddr: u64) -> Result<AddressRoute, ()> {
         const STATUS_ERL: u32 = 1 << 2;
-        const STATUS_UX: u32 = 1 << 5;
-        const STATUS_SX: u32 = 1 << 6;
-        const STATUS_KX: u32 = 1 << 7;
         const LOW_40_MAX: u64 = 0x0000_00ff_ffff_ffff;
         const SUPERVISOR_64_START: u64 = 0x4000_0000_0000_0000;
         const SUPERVISOR_64_END: u64 = 0x4000_00ff_ffff_ffff;
@@ -1510,11 +1548,7 @@ impl RecompContext {
         const KERNEL_64_END: u64 = 0xc000_00ff_7fff_ffff;
 
         let mode = self.cpu_mode();
-        let extended = match mode {
-            CpuMode::Kernel => self.cop0_status & STATUS_KX != 0,
-            CpuMode::Supervisor => self.cop0_status & STATUS_SX != 0,
-            CpuMode::User => self.cop0_status & STATUS_UX != 0,
-        };
+        let extended = self.has_64_bit_addresses(mode);
         if mode == CpuMode::Kernel && self.cop0_status & STATUS_ERL != 0 && vaddr <= 0x7fff_ffff {
             return Ok(AddressRoute::DirectPhysical(vaddr as u32));
         }
@@ -1620,22 +1654,7 @@ impl RecompContext {
         vaddr: u64,
         access: DataAccessKind,
     ) -> Result<TranslatedDataAddress, DataAccessError> {
-        match self.translate_data_address_diagnostic(vaddr, access) {
-            Ok(translated) => Ok(translated),
-            Err(InstructionTranslationDiagnosticErrorV1::Access(error)) => Err(error),
-            Err(InstructionTranslationDiagnosticErrorV1::InvalidPageMaskEncoding {
-                index,
-                page_mask_raw,
-            }) => trap_unsupported(format!(
-                "TLB entry {index} has unsupported VR4300 PageMask {page_mask_raw:#010x}"
-            )),
-            Err(InstructionTranslationDiagnosticErrorV1::MultipleTlbMatches {
-                vaddr,
-                ..
-            }) => trap_unsupported(format!(
-                "data translation for {vaddr:#018x} matched multiple TLB entries; VR4300 behavior is undefined"
-            )),
-        }
+        trap_undefined_translation(self.translate_data_address_diagnostic(vaddr, access))
     }
 
     /// Classify `vaddr` and take the two direct routes inline; the mapped
@@ -1674,19 +1693,21 @@ impl RecompContext {
                 Ok(TranslatedDataAddress::DirectPhysical(physical))
             }
             AddressRoute::Mapped { extended } => {
-                self.translate_mapped_data_address_diagnostic(vaddr, access, extended)
+                self.translate_mapped_data_address_diagnostic(vaddr, access, extended, extended)
             }
         }
     }
 
     /// The out-of-line TLB-scan path `translate_data_address_diagnostic`
     /// delegates `AddressRoute::Mapped` to. See that function's doc for why
-    /// this is a separate, deliberately non-`#[inline]` function.
+    /// this is a separate, deliberately non-`#[inline]` function. `extended`
+    /// picks the refill vector, `whole` the bits that an entry has to match.
     fn translate_mapped_data_address_diagnostic(
         &self,
         vaddr: u64,
         access: DataAccessKind,
         extended: bool,
+        whole: bool,
     ) -> Result<TranslatedDataAddress, InstructionTranslationDiagnosticErrorV1> {
         const PAGE_MASK_BITS: u32 = 0x01ff_e000;
         const VPN2_32_BITS: u64 = 0x0000_0000_ffff_e000;
@@ -1718,7 +1739,7 @@ impl RecompContext {
                     },
                 );
             }
-            let compared_vpn = if extended {
+            let compared_vpn = if whole {
                 (VPN2_64_BITS & !(u64::from(page_mask))) | REGION_BITS
             } else {
                 VPN2_32_BITS & !(u64::from(page_mask))
@@ -1790,30 +1811,74 @@ impl RecompContext {
         ))
     }
 
-    /// Translate one canonical 32-bit architectural instruction address to
-    /// physical instruction-word identity.
+    /// Translate one architectural instruction address to physical
+    /// instruction-word identity.
     ///
     /// VR4300 User's Manual chapter 3 supplies the same KSEG0/KSEG1 direct and
     /// KUSEG/KSSEG/KSEG3 TLB geometry used by data translation. Fetch differs
     /// at the result boundary: callers receive only the physical address and
     /// must retain the architectural VA separately for branch/link/EPC state.
-    /// The currently unsupported 64-bit address spaces and non-kernel
-    /// privilege modes trap here instead of being approximated.
     pub fn translate_instruction_address(
         &self,
         vaddr: u64,
     ) -> Result<TranslatedInstructionAddress, DataAccessError> {
-        let upper = vaddr >> 32;
-        let low = vaddr as u32;
-        if upper != 0 && !(upper == u32::MAX as u64 && low & 0x8000_0000 != 0) {
-            trap_unsupported(format!(
-                "64-bit instruction address translation is unsupported for {vaddr:#018x}"
-            ));
+        if WidePc::new(vaddr).is_some() && !self.has_64_bit_addresses(self.cpu_mode()) {
+            return self.translate_wide_fetch_in_32_bit_mode(vaddr);
         }
-
         self.translate_fetch(vaddr, || {
             self.translate_data_address(vaddr, DataAccessKind::Load)
         })
+    }
+
+    /// Fetch ignores that `vaddr` is no 32-bit address: its low word picks the
+    /// segment, and a TLB entry has to match all of it
+    /// (`docs/HARDWARE-AMBIGUITY.md`, entry 42).
+    #[cold]
+    fn translate_wide_fetch_in_32_bit_mode(
+        &self,
+        vaddr: u64,
+    ) -> Result<TranslatedInstructionAddress, DataAccessError> {
+        let access = DataAccessKind::Load;
+        let segment = crate::GuestPc::new(vaddr as u32).sign_extended();
+        let physical = match self.classify_data_address(segment) {
+            Err(()) => return Err(DataAccessError::AddressError { vaddr, access }),
+            Ok(AddressRoute::DirectVirtual(address)) => address as u32 & 0x1fff_ffff,
+            Ok(AddressRoute::DirectPhysical(physical)) => physical,
+            Ok(AddressRoute::Mapped { .. }) => {
+                let scan =
+                    self.translate_mapped_data_address_diagnostic(vaddr, access, false, true);
+                match trap_undefined_translation(scan)? {
+                    TranslatedDataAddress::Mapped(physical) => physical,
+                    direct => unreachable!("a TLB entry gave {direct:?}"),
+                }
+            }
+        };
+        Ok(TranslatedInstructionAddress::new(physical))
+    }
+
+    /// Whether `mode` uses 64-bit addresses (Status.KX, SX or UX).
+    fn has_64_bit_addresses(&self, mode: CpuMode) -> bool {
+        const STATUS_UX: u32 = 1 << 5;
+        const STATUS_SX: u32 = 1 << 6;
+        const STATUS_KX: u32 = 1 << 7;
+        let bit = match mode {
+            CpuMode::Kernel => STATUS_KX,
+            CpuMode::Supervisor => STATUS_SX,
+            CpuMode::User => STATUS_UX,
+        };
+        self.cop0_status & bit != 0
+    }
+
+    /// The full address of the instruction that `low` names, once. An exception
+    /// or a transfer consumes [`Self::wide_pc`].
+    pub(crate) fn take_full_pc(&mut self, low: crate::GuestPc) -> u64 {
+        match self.wide_pc.take() {
+            Some(wide) => {
+                assert_eq!(wide.low(), low, "the wide PC is not at this instruction");
+                wide.get()
+            }
+            None => low.sign_extended(),
+        }
     }
 
     /// The physical address `scan` gives for a fetch from `vaddr`. Skips the
@@ -1932,6 +1997,7 @@ mod write_watch;
 pub use cop0::{CompareWrite, Cop0ReadSource};
 pub use fpu_ops::{round_ties_even_f32, round_ties_even_f64};
 pub use host::*;
+use crate::execution::WidePc;
 use tlb::FetchAddress;
 pub use tlb::{TLB_ENTRIES, Tlb};
 pub use write_watch::{

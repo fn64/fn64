@@ -40,7 +40,8 @@ use std::collections::HashMap;
 /// Version 7 adds the RDP drawing state and the policy that charges for it.
 /// Version 8 adds the CPU clock and the last executed word.
 /// Version 9 adds the COP2 latch.
-pub const FORMAT_VERSION: u32 = 9;
+/// Version 10 adds the CPU's wide PC, and 64-bit addresses in an open step.
+pub const FORMAT_VERSION: u32 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -105,7 +106,7 @@ fn with_parked<R>(f: impl FnOnce(&mut RecompContext, &mut BlockExit) -> R) -> Op
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OpenStep {
     /// The word, or the branch of a pending slot.
-    pub pc: u32,
+    pub pc: u64,
     /// The word there has run. Its own time or an exception's entry is left.
     pub ran: bool,
     pub slot: Option<OpenSlot>,
@@ -114,9 +115,9 @@ pub(crate) struct OpenStep {
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OpenSlot {
-    pub pc: u32,
+    pub pc: u64,
     /// Where its branch leads.
-    pub target: u32,
+    pub target: u64,
     pub annulled: bool,
 }
 
@@ -197,7 +198,7 @@ cpu_codec!(
     cop0_error_epc, cop0_badvaddr, cop0_context, cop0_xcontext, cop0_index, cop0_entry_lo0,
     cop0_entry_lo1, cop0_page_mask, cop0_wired, cop0_entry_hi, cop0_random_phase, cop0_watch_lo,
     cop0_watch_hi, cop0_config, cop0_tag_lo, cop0_ll_addr, cop0_perr,
-    cop0_write_latch, cop2_latch, os_interrupt_mask, thread_return_pc,
+    cop0_write_latch, cop2_latch, wide_pc, os_interrupt_mask, thread_return_pc,
 );
 
 /// The parked runner: its CPU and where the next slice starts. The bank that
@@ -205,6 +206,7 @@ cpu_codec!(
 /// keeps the live one.
 struct SavedRunner {
     cpu: SavedCpu,
+    /// The low word, if the CPU's `wide_pc` has the address.
     pc: u32,
     shared_tlb: Option<SavedTlb>,
     /// The clock that counted this session, by name, so that a later version
@@ -434,9 +436,13 @@ state_struct!(SessionState {
 });
 
 /// The exit a slice stopped at, when the next slice simply continues there.
-fn resume_key(exit: BlockExit) -> Option<ExecutionKey> {
+fn resume_key(ctx: &RecompContext, exit: BlockExit) -> Option<ExecutionKey> {
     match exit {
         BlockExit::Checkpoint(next) | BlockExit::Yield(next) => Some(next),
+        BlockExit::WideTransfer { source_bank } => {
+            let wide = ctx.wide_pc.expect("a wide transfer names its target");
+            Some(ExecutionKey::new(source_bank, wide.low()))
+        }
         _ => None,
     }
 }
@@ -458,7 +464,7 @@ pub fn blocker() -> Option<SaveBlocker> {
     if with_host(|host| host.runtime_rdram_len != DEFAULT_RDRAM_SIZE) {
         return Some(SaveBlocker::Unsupported("this program does not run in the catalog lane"));
     }
-    if with_parked(|_, exit| resume_key(*exit)).flatten().is_none() {
+    if with_parked(|ctx, exit| resume_key(ctx, *exit)).flatten().is_none() {
         return Some(SaveBlocker::Busy("the CPU is not at a block boundary"));
     }
     if task_dispatch::HLE_RENDER_CONTINUATION.with_borrow(Option::is_some)
@@ -631,7 +637,7 @@ fn read_session() -> Result<SessionState, SaveStateError> {
         .map(|state| Some(StateBytes(state)))
     })?;
     let runner = with_parked(|ctx, exit| {
-        let next = resume_key(*exit).expect("checked by blocker");
+        let next = resume_key(ctx, *exit).expect("checked by blocker");
         SavedRunner {
             cpu: SavedCpu(ctx.evidence_snapshot_v1()),
             pc: next.pc.get(),
@@ -734,9 +740,14 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     fn64_cpu_runtime::discard_executable_write_boundary();
     fn64_cpu_runtime::discard_interrupt_window_boundary();
     with_parked(|ctx, exit| {
+        let live = resume_key(ctx, *exit).expect("checked by blocker");
         ctx.restore_evidence_snapshot_v1(&runner.cpu.0);
-        let live = resume_key(*exit).expect("checked by blocker");
-        *exit = BlockExit::Checkpoint(ExecutionKey::new(live.bank, GuestPc::new(runner.pc)));
+        *exit = match ctx.wide_pc {
+            Some(_) => BlockExit::WideTransfer {
+                source_bank: live.bank,
+            },
+            None => BlockExit::Checkpoint(ExecutionKey::new(live.bank, GuestPc::new(runner.pc))),
+        };
     })
     .expect("the runner is still parked");
     Ok(())

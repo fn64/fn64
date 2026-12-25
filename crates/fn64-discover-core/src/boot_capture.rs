@@ -2133,6 +2133,12 @@ fn execute_boot_capture_run_isolated(
                 last_was_call = false;
                 pc = at.pc.get();
             }
+            BlockExit::WideTransfer { .. } => {
+                return Err(BootCaptureError::ExecutionFault {
+                    pc,
+                    detail: format!("left the 32-bit address space for {:x?}", ctx.wide_pc),
+                });
+            }
             BlockExit::ThreadReturn => break,
             BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => {
                 if let Some(model_fault) = ACTIVE_BOOT_CAPTURE

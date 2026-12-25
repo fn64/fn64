@@ -10,7 +10,7 @@
 use super::*;
 use crate::save_state::OpenStep;
 use fn64_cpu_runtime::cpi::EXCEPTION_ENTRY_STALL;
-use fn64_cpu_runtime::step::{PendingSlot, Stepped, SteppedWord};
+use fn64_cpu_runtime::step::{CodeAddress, PendingSlot, Stepped, SteppedWord};
 use fn64_cpu_runtime::{BlockRun, DispatchRun};
 use fn64_runtime::{CheckpointPreemption, Yield};
 
@@ -65,8 +65,8 @@ struct Ran {
 enum Then {
     /// The slot of the branch that ran.
     Slot(PendingSlot),
-    /// [`BlockExit::Checkpoint`], [`BlockExit::HostCall`] or
-    /// [`BlockExit::ThreadReturn`].
+    /// [`BlockExit::Checkpoint`], [`BlockExit::WideTransfer`],
+    /// [`BlockExit::HostCall`] or [`BlockExit::ThreadReturn`].
     Exit(BlockExit),
     /// The word again, or the branch of its slot, with nothing to pay.
     Again,
@@ -86,13 +86,14 @@ pub(super) fn step(
     mem: &mut Rdram<'_>,
 ) -> DispatchRun {
     load_shared_tlb(ctx);
-    let mut at = target.key();
+    let ExecutionKey { mut bank, pc } = target.key();
+    let mut at = CodeAddress::current(ctx, pc);
     let mut slot = None;
     let mut instructions = 0;
     loop {
         let ran = match slot {
             Some(slot) if PendingSlot::annulled(&slot) => annul(live, slot, ctx, mem),
-            _ => run_word(live, at, slot, ctx, mem),
+            _ => run_word(live, bank, at, slot, ctx, mem),
         };
         instructions += ran.instructions;
         match ran.then {
@@ -105,7 +106,7 @@ pub(super) fn step(
             }
             // No image holds this address. Its fetch faults as the next word.
             Then::Exit(BlockExit::Checkpoint(next)) if !next.pc.is_instruction_aligned() => {
-                (at, slot) = (next, None);
+                (bank, at, slot) = (next.bank, CodeAddress::new(next.pc.sign_extended()), None);
             }
             Then::Exit(exit) => {
                 let mut run = DispatchRun {
@@ -121,9 +122,9 @@ pub(super) fn step(
     }
 }
 
-fn open_step(at: ExecutionKey, ran: bool, slot: Option<PendingSlot>) -> OpenStep {
+fn open_step(at: CodeAddress, ran: bool, slot: Option<PendingSlot>) -> OpenStep {
     OpenStep {
-        pc: at.pc.get(),
+        pc: at.get(),
         ran,
         slot: slot.map(|slot| crate::save_state::OpenSlot {
             pc: slot.slot().get(),
@@ -136,14 +137,15 @@ fn open_step(at: ExecutionKey, ran: bool, slot: Option<PendingSlot>) -> OpenStep
 /// Run the word at `at`, or the slot of the branch there.
 fn run_word(
     live: &CanonicalLiveBlockProgramV1,
-    at: ExecutionKey,
+    bank: BankId,
+    at: CodeAddress,
     slot: Option<PendingSlot>,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Ran {
     let word = match slot {
         Some(slot) => SteppedWord::fetch_slot(ctx, mem, slot),
-        None => SteppedWord::fetch(ctx, mem, at),
+        None => SteppedWord::fetch(ctx, mem, bank, at),
     };
     if let Ok(word) = &word {
         wait(live, open_step(at, false, slot), word.issue(ctx), ctx, mem);
@@ -153,16 +155,19 @@ fn run_word(
         instructions: 0,
         stalls: 1 + entry,
         preemption,
-        then: Then::Exit(BlockExit::Checkpoint(next)),
+        then: Then::Exit(next),
     };
     let raises = |ctx: &RsContext| word.as_ref().map_or(true, |word| word.raises(ctx, mem));
-    match decide(ctx, at.pc, slot.is_some(), raises) {
+    match decide(ctx, at.low(), slot.is_some(), raises) {
         Decision::Run => (),
         Decision::Vector(vector) => {
-            let next = ExecutionKey::new(at.bank, vector);
+            let next = BlockExit::Checkpoint(ExecutionKey::new(bank, vector));
             return replaced(next, EXCEPTION_ENTRY_STALL, CheckpointPreemption::Held);
         }
-        Decision::GiveWay => return replaced(at, 0, CheckpointPreemption::Interruptible),
+        Decision::GiveWay => {
+            let again = at.enter(bank, ctx);
+            return replaced(again, 0, CheckpointPreemption::Interruptible);
+        }
         Decision::Served => {
             return Ran {
                 instructions: 0,
@@ -185,7 +190,9 @@ fn run_word(
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
     live.invalidate_pending_physical_writes(mem);
-    if live.dynamic_withheld_static_key.get() == Some(at) {
+    if at.wide().is_none()
+        && live.dynamic_withheld_static_key.get() == Some(ExecutionKey::new(bank, at.low()))
+    {
         live.dynamic_withheld_static_key.set(None);
     }
     let (then, instructions, stalls) = match ran {
@@ -250,7 +257,8 @@ fn stop_if_host_scheduled(
         stall_cycles: EXCEPTION_ENTRY_STALL + fn64_cpu_runtime::take_mmio_stall_cycles(),
         preemption: CheckpointPreemption::Held,
     };
-    elapse(live, open_step(fault.at, true, None), entry, ctx, mem);
+    let at = CodeAddress::current(ctx, fault.at.pc);
+    elapse(live, open_step(at, true, None), entry, ctx, mem);
     park_host_scheduled_exception(Some(live), fault, ctx, mem);
     unreachable!("a stopped thread does not resume at its fault")
 }
@@ -264,7 +272,7 @@ pub(super) fn destination(
     mem: &mut Rdram<'_>,
 ) -> BlockExit {
     BlockExit::Checkpoint(match exit {
-        BlockExit::ThreadReturn => return exit,
+        BlockExit::ThreadReturn | BlockExit::WideTransfer { .. } => return exit,
         BlockExit::Checkpoint(next) | BlockExit::Yield(next) => next,
         BlockExit::ExecutableWrite {
             source_bank,

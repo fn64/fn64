@@ -1838,7 +1838,7 @@ mod tests {
         });
         let mut gprs = [0u64; 32];
         gprs[29] = 0xffff_ffff_8000_f000;
-        gprs[31] = u64::from(THREAD_RETURN_SENTINEL);
+        gprs[31] = GuestPc::new(THREAD_RETURN_SENTINEL).sign_extended();
         let mut cp0 = [0u64; 32];
         cp0[1] = 31;
         cp0[12] = 0x3400_0000;

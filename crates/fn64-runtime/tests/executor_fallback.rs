@@ -94,7 +94,7 @@ fn executor_drives_a_fallback_program_across_both_lanes_to_completion() {
         let mut storage = vec![0u8; 16];
         let mut mem = Rdram::new(&mut storage);
         let mut ctx = RecompContext::new();
-        ctx.set_r(31, u64::from(B_VA)); // $ra: bank B's computed return target
+        ctx.set_r(31, GuestPc::new(B_VA).sign_extended()); // $ra: bank B's computed return target
 
         // Resolve bank B's computed return to bank B's own admitted entry, so
         // the interpreter re-runs under budget and the dispatch terminates at a
@@ -270,7 +270,7 @@ fn only_one_fallback_turn_is_ever_in_flight_across_interleaved_threads() {
                 let mut storage = vec![0u8; 16];
                 let mut mem = Rdram::new(&mut storage);
                 let mut ctx = RecompContext::new();
-                ctx.set_r(31, 0x8000_9000);
+                ctx.set_r(31, 0xffff_ffff_8000_9000);
                 let mut resolver = |_s: BankId, _t: GuestPc| -> Result<ExecutionKey, CpuFault> {
                     Err(CpuFault {
                         at: ExecutionKey::new(BANK_B, GuestPc::new(0x8000_9000)),

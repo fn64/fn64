@@ -183,7 +183,7 @@
         ];
         let catalog = catalog_of(&words);
         let mut ctx = RecompContext::new();
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         ctx.cop0_entry_hi = 0x1234_500a;
         ctx.cop0_entry_lo0 = 0x46;
         ctx.cop0_entry_lo1 = 0x86;
@@ -311,7 +311,7 @@
         ];
         let catalog = catalog_of(&words);
         let mut ctx = RecompContext::new();
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         // Simulate the block-entry boundary sync: the live executor's
         // authoritative Count at the moment this block was dispatched.
         const ENTRY_COUNT: u32 = 1_000;
@@ -377,7 +377,7 @@
         // retired instruction. This state was previously lost at the live
         // executor -> block-context boundary.
         let mut odd_phase_ctx = RecompContext::new();
-        odd_phase_ctx.set_r(31, 0x8000_9000);
+        odd_phase_ctx.set_r(31, 0xffff_ffff_8000_9000);
         odd_phase_ctx.synchronize_cop0_timing(ENTRY_COUNT, 1, 0);
         let odd_phase_result = run(&catalog, VA, words.len() as u32, &mut odd_phase_ctx).unwrap();
         assert_eq!(odd_phase_result.instructions, words.len() as u32);
@@ -398,8 +398,8 @@
         let catalog = catalog_of(&[ERET]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = STATUS_EXL | STATUS_ERL;
-        ctx.cop0_epc = 0x8000_1000;
-        ctx.cop0_error_epc = 0xBFC0_0200;
+        ctx.cop0_epc = 0xffff_ffff_8000_1000;
+        ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
         ctx.set_ll_reservation(0x8000_0040, 4);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
@@ -433,8 +433,8 @@
         let catalog = catalog_of(&[ERET]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = STATUS_EXL;
-        ctx.cop0_epc = 0x8000_2004;
-        ctx.cop0_error_epc = 0xBFC0_0200;
+        ctx.cop0_epc = 0xffff_ffff_8000_2004;
+        ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
         ctx.set_ll_reservation(0x8000_0040, 4);
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
@@ -466,7 +466,7 @@
         let catalog = catalog_of(&[ERET, 0x0000_0000]);
         let mut ctx = RecompContext::new();
         ctx.cop0_status = 0;
-        ctx.cop0_epc = VA.into(); // in-bank, but must still be ResolveTransfer
+        ctx.cop0_epc = GuestPc::new(VA).sign_extended(); // in-bank, but must still be ResolveTransfer
 
         let result = run(&catalog, VA, 8, &mut ctx).unwrap();
         assert_eq!(
@@ -605,7 +605,7 @@
         let mut ctx = RecompContext::new();
         ctx.cop0_status = STATUS_IE_IM2 | 0b10;
         ctx.cop0_cause = CAUSE_IP2;
-        ctx.cop0_epc = 0x8000_2004;
+        ctx.cop0_epc = 0xffff_ffff_8000_2004;
 
         let run = run(&catalog, VA, 8, &mut ctx).unwrap();
 
@@ -671,7 +671,7 @@
         // jr $t0 ; addiu $t0,$zero,0x1234 (delay overwrites $t0)
         let catalog = catalog_of(&[0x0100_0008, 0x2408_1234]);
         let mut ctx = RecompContext::new();
-        ctx.set_r(8, 0x8000_2000);
+        ctx.set_r(8, 0xffff_ffff_8000_2000);
         let run = run(&catalog, VA, 8, &mut ctx).unwrap();
         assert_eq!(ctx.r_u32(8), 0x1234, "the delay slot ran");
         assert_eq!(
@@ -1853,7 +1853,7 @@
         let sc_catalog = catalog_of(&[0xe088_0000, 0x2402_0001, 0x03e0_0008, 0]);
         ctx.set_r(4, 0xffff_ffff_8000_0020);
         ctx.set_r(8, 0x5566_7788);
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         let failed = run_bank(
             &sc_catalog,
             BANK,
@@ -1917,7 +1917,7 @@
             let mut ctx = RecompContext::new();
             ctx.set_r(4, 0xffff_ffff_8000_0020);
             ctx.set_r(8, 0x1122_3344);
-            ctx.set_r(9, u64::from(target.pc.get()));
+            ctx.set_r(9, target.pc.sign_extended());
             crate::runtime::set_guest_write_boundary_observer(Some(executable_boundary));
             let run = run_bank(
                 &catalog,

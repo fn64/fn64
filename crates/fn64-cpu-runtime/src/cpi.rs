@@ -295,6 +295,12 @@ pub fn block_fetch_cost(va: u32, pa: u32, retired: u32) -> u32 {
     with_clock(|clock| clock.fetch(va, pa, retired))
 }
 
+/// The part of [`block_fetch_cost`] for one word that goes through the cache.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) fn cached_fetch_cost(pa: u32) -> u32 {
+    fetch_lines(&[ICacheLine::new(pa)])
+}
+
 /// Whether a `CACHE` operation works on the instruction cache.
 pub(crate) const fn is_icache_op(op: u8) -> bool {
     op & 3 == 0

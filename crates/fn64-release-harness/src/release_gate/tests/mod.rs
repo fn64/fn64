@@ -98,6 +98,7 @@ fn publication_cpu_snapshot(seed: u64) -> fn64_cpu_runtime::RecompContextEvidenc
         cop0_perr: seed as u32 & 0xff,
         cop0_write_latch: seed ^ 0x3c3d_3e3f_4041_4243,
         cop2_latch: seed ^ 0x4445_4647_4849_4a4b,
+        wide_pc: None,
         os_interrupt_mask: seed as u32 ^ 0x3031_3233,
         thread_return_pc: Some(seed as u32 ^ 0xffff_fffc),
     }

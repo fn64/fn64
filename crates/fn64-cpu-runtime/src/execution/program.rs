@@ -1638,6 +1638,7 @@ impl BlockProgram {
                     BlockExit::Checkpoint(_)
                         | BlockExit::Transfer(_)
                         | BlockExit::ResolveTransfer { .. }
+                        | BlockExit::WideTransfer { .. }
                         | BlockExit::ResolveCall { .. }
                         | BlockExit::ExecutableWrite { .. }
                         | BlockExit::ExecutableWriteResolveCall { .. }

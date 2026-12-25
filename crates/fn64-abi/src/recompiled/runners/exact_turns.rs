@@ -19,8 +19,8 @@ pub(super) fn selected() -> bool {
     fn64_cpu_runtime::cpi::issue_timing()
 }
 
-/// Run from `target` and pay for it. The exit is a checkpoint, a host call or
-/// the thread's return.
+/// Run from `target` and pay for it. The exit is a checkpoint, a transfer to
+/// wide code, a host call or the thread's return.
 pub(super) fn run(
     live: &CanonicalLiveBlockProgramV1,
     target: UnifiedCatalogTargetV1,
@@ -33,7 +33,8 @@ pub(super) fn run(
     }
     super::super::machine_snapshot::checkpoint(ctx, target.key().pc);
     fn64_runtime::rcp_trace::dispatch(target.key().pc.get());
-    if let Some(room) = span_room(ctx) {
+    let steps_only = matches!(target, UnifiedCatalogTargetV1::Wide(_));
+    if let Some(room) = (!steps_only).then(|| span_room(ctx)).flatten() {
         if let Some(run) = span(live, target, room, ctx, mem) {
             return run;
         }

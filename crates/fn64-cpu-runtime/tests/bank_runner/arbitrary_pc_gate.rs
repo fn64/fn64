@@ -921,7 +921,7 @@ fn main() {{
     ).unwrap();
     let mut eret_ctx = RecompContext::new();
     eret_ctx.cop0_status = 1 << 1;
-    eret_ctx.cop0_epc = 0x8000_8000;
+    eret_ctx.cop0_epc = 0xffff_ffff_8000_8000;
     eret_ctx.set_ll_reservation(0x8000_0040, 4);
     let mut resolve_eret = |source: BankId, target: GuestPc| {{
         assert_eq!(source, eret_id);
@@ -990,7 +990,7 @@ fn main() {{
     );
 
     // JR snapshots its target before a delay slot that overwrites the source.
-    ctx.set_r(8, 0x8000_2000);
+    ctx.set_r(8, 0xffff_ffff_8000_2000);
     let exit = run_test_bank(
         ExecutionKey::new(BankId::new(0xA5), GuestPc::new(0x8000_1010)),
         InstructionBudget::new(64).unwrap(),
@@ -1044,7 +1044,7 @@ fn main() {{
     // A computed unaligned target faults on the following instruction-fetch
     // attempt, after the branch and its delay slot have retired. If the pair
     // exactly exhausts the budget, that fetch is checkpointed first.
-    ctx.set_r(8, 0x8000_2002);
+    ctx.set_r(8, 0xffff_ffff_8000_2002);
     let unaligned_target = run_test_bank(
         ExecutionKey::new(BankId::new(0xA5), GuestPc::new(0x8000_1010)),
         InstructionBudget::new(64).unwrap(),
@@ -1067,7 +1067,7 @@ fn main() {{
         }}) if pc == GuestPc::new(0x8000_2002) && epc == GuestPc::new(0x8000_2002)
     ));
 
-    ctx.set_r(8, 0x8000_2002);
+    ctx.set_r(8, 0xffff_ffff_8000_2002);
     let checkpointed_fetch = run_test_bank(
         ExecutionKey::new(BankId::new(0xA5), GuestPc::new(0x8000_1010)),
         InstructionBudget::new(2).unwrap(),
@@ -1139,13 +1139,13 @@ fn main() {{
     let mut function_storage = vec![0u8; 64];
     let mut function_mem = Rdram::new(&mut function_storage);
     let mut function_ctx = RecompContext::new();
-    function_ctx.set_r(31, 0x8000_4000);
+    function_ctx.set_r(31, 0xffff_ffff_8000_4000);
     run_leaf_function(&mut function_ctx, &mut function_mem);
 
     let mut block_storage = vec![0u8; 64];
     let mut block_mem = Rdram::new(&mut block_storage);
     let mut block_ctx = RecompContext::new();
-    block_ctx.set_r(31, 0x8000_4000);
+    block_ctx.set_r(31, 0xffff_ffff_8000_4000);
     let leaf_exit = run_leaf_bank(
         ExecutionKey::new(BankId::new(0xB6), GuestPc::new(0x8000_3000)),
         InstructionBudget::new(64).unwrap(),
@@ -1258,7 +1258,7 @@ fn main() {{
 
     // Computed transfers into the same hole must go back through the active
     // mapping resolver, never acquire same-bank proof from bounding geometry.
-    sparse_ctx.set_r(8, 0x8000_5010);
+    sparse_ctx.set_r(8, 0xffff_ffff_8000_5010);
     let sparse_computed = run_sparse_bank(
         ExecutionKey::new(BankId::new(0xC7), GuestPc::new(0x8000_5020)),
         InstructionBudget::new(64).unwrap(),

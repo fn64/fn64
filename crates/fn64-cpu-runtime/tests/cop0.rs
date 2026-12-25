@@ -863,8 +863,8 @@ fn interpreted_eret_prefers_error_epc_over_epc_under_erl_and_clears_llbit() {
     let catalog = eret_catalog();
     let mut ctx = RecompContext::new();
     ctx.cop0_status = STATUS_EXL | STATUS_ERL;
-    ctx.cop0_epc = 0x8000_9000;
-    ctx.cop0_error_epc = 0xBFC0_0200;
+    ctx.cop0_epc = 0xffff_ffff_8000_9000;
+    ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
     ctx.set_ll_reservation(0x8000_0040, 4);
 
     let mut storage = vec![0u8; 16];
@@ -908,8 +908,8 @@ fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
     let catalog = eret_catalog();
     let mut ctx = RecompContext::new();
     ctx.cop0_status = STATUS_EXL;
-    ctx.cop0_epc = 0x8000_9000;
-    ctx.cop0_error_epc = 0xBFC0_0200;
+    ctx.cop0_epc = 0xffff_ffff_8000_9000;
+    ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
     ctx.set_ll_reservation(0x8000_0040, 4);
 
     let mut storage = vec![0u8; 16];
@@ -999,7 +999,7 @@ fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen(
     ctx.set_r(4, 0xDEAD_BEEF);
     ctx.set_r(5, 0xFFFF_FFFF);
     ctx.set_r(6, 0x1234_5678);
-    ctx.set_r(31, 0x8000_2000);
+    ctx.set_r(31, 0xffff_ffff_8000_2000);
     let mut storage = vec![0u8; 0x100];
     let mut mem = Rdram::new(&mut storage);
     let run = run_bank(

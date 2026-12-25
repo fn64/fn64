@@ -467,6 +467,7 @@ pub(super) fn run_block_program(
                     });
             }
             BlockExit::ThreadReturn => return,
+            BlockExit::WideTransfer { .. } => wide_code_gap(ctx),
             BlockExit::Fault(_) if unresolved_generation_entry.is_some() => {
                 entry = unresolved_generation_entry
                     .expect("attempted-fetch generation was checked above");
@@ -512,6 +513,15 @@ pub(super) fn run_block_program(
             }
         }
     }
+}
+
+/// A build that holds only proven code has nothing to run there.
+fn wide_code_gap(ctx: &RsContext) -> ! {
+    let wide = ctx.wide_pc.expect("a wide transfer names its target");
+    recompiled_gap_panic(format!(
+        "jump to {:#018X}, which is no 32-bit address: only the dynamic lane runs code there",
+        wide.get()
+    ))
 }
 
 fn resolve_catalog_transfer_with_activation(
@@ -622,13 +632,26 @@ pub(super) enum UnifiedCatalogTargetV1 {
         source_bank: BankId,
         target_pc: GuestPc,
     },
+    /// The context's `wide_pc`, whose low word this is. No catalog holds it.
+    Wide(ExecutionKey),
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]
 impl UnifiedCatalogTargetV1 {
+    fn wide(
+        live: &CanonicalLiveBlockProgramV1,
+        source_bank: BankId,
+        ctx: &RsContext,
+        mem: &Rdram<'_>,
+    ) -> Self {
+        let wide = ctx.wide_pc.expect("a wide transfer names its target");
+        trap_wide_host_function(live, wide, ctx, mem);
+        Self::Wide(ExecutionKey::new(source_bank, wide.low()))
+    }
+
     const fn key(self) -> ExecutionKey {
         match self {
-            Self::Static(entry) => entry,
+            Self::Static(entry) | Self::Wide(entry) => entry,
             Self::Dynamic {
                 source_bank,
                 target_pc,
@@ -846,6 +869,60 @@ fn checked_add_unified_work(
     Ok(())
 }
 
+/// A host function answers to 32-bit addresses only. The guest's own copy of it
+/// must not run unnoticed.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn trap_wide_host_function(
+    live: &CanonicalLiveBlockProgramV1,
+    wide: fn64_cpu_runtime::WidePc,
+    ctx: &RsContext,
+    mem: &Rdram<'_>,
+) {
+    let Ok(physical) = ctx.translate_instruction_address(wide.get()) else {
+        return; // The fetch raises it.
+    };
+    if physical.get() >= 0x2000_0000 {
+        return;
+    }
+    let alias = GuestPc::new(0x8000_0000 | physical.get());
+    live.refresh_dynamic_host_bindings_at(alias, ctx, mem);
+    if live.resolve_active_host(alias.get(), ctx).is_some() {
+        recompiled_gap_panic(format!(
+            "code at {:#018X}, which is no 32-bit address, reached the host function {alias}",
+            wide.get()
+        ));
+    }
+}
+
+/// One instruction of wide code, with its slot if it is a jump. The slice ends
+/// there, so what it wrote is committed before the next instruction.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn run_wide_slice(
+    live: &CanonicalLiveBlockProgramV1,
+    source_bank: BankId,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> fn64_cpu_runtime::DispatchRun {
+    fn64_cpu_runtime::note_external_rdram_writer();
+    let run = fn64_cpu_runtime::with_mmio_turn(0, || {
+        let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
+        fn64_cpu_runtime::run_wide_unit(source_bank, ctx, mem)
+    });
+    let exit = match run.exit {
+        BlockExit::ResolveCall { .. } => stepper::destination(live, run.exit, ctx, mem),
+        exit => exit,
+    };
+    let run = fn64_cpu_runtime::DispatchRun {
+        exit,
+        instructions: run.instructions,
+        blocks: 1,
+    };
+    if dispatch_census::enabled() {
+        dispatch_census::record_slice(&run);
+    }
+    run
+}
+
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub(super) fn dispatch_unified_catalog_slice(
     live: &CanonicalLiveBlockProgramV1,
@@ -931,6 +1008,9 @@ pub(super) fn dispatch_unified_catalog_slice_within(
             0
         };
         let run = match target {
+            UnifiedCatalogTargetV1::Wide(entry) => {
+                unreachable!("no catalog holds wide code at {entry}")
+            }
             UnifiedCatalogTargetV1::Static(entry) => {
                 let dispatched = fn64_cpu_runtime::with_mmio_turn(instructions, || {
                     fn64_cpu_runtime::span::within(room, || {
@@ -1146,6 +1226,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                 run.exit,
                 BlockExit::Transfer(_)
                     | BlockExit::ResolveTransfer { .. }
+                    | BlockExit::WideTransfer { .. }
                     | BlockExit::ResolveCall { .. }
                     | BlockExit::ExecutableWrite { .. }
                     | BlockExit::ExecutableWriteResolveCall { .. }
@@ -1472,6 +1553,7 @@ pub(super) mod dispatch_census {
         match exit {
             E::Transfer(_) => "Transfer",
             E::ResolveTransfer { .. } => "ResolveTransfer",
+            E::WideTransfer { .. } => "WideTransfer",
             E::ResolveCall { .. } => "ResolveCall",
             E::HostCall { .. } => "HostCall",
             E::ExecutableWrite { .. } => "ExecutableWrite",
@@ -1498,7 +1580,7 @@ pub(super) mod dispatch_census {
             E::ExecutableWrite { resume, .. } => resume.pc.get(),
             E::ExecutableWriteFault(fault) | E::Fault(fault) => fault.at.pc.get(),
             E::ImageChanged { at, .. } => at.pc.get(),
-            E::ThreadReturn => 0,
+            E::ThreadReturn | E::WideTransfer { .. } => 0,
         }
     }
 
@@ -1620,8 +1702,11 @@ fn run_block_slice(
         .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
     let budget = InstructionBudget::new(budget.get().min(horizon))
         .expect("both dispatch limits are positive");
-    let mut dispatched = dispatch_unified_catalog_slice(live, *target, budget, ctx, mem)
-        .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+    let mut dispatched = match *target {
+        UnifiedCatalogTargetV1::Wide(entry) => run_wide_slice(live, entry.bank, ctx, mem),
+        _ => dispatch_unified_catalog_slice(live, *target, budget, ctx, mem)
+            .unwrap_or_else(|error| recompiled_gap_panic(error.to_string())),
+    };
     // Every slice, not only one whose final TLB differs: a slice can map
     // the global, install it, and restore the entry before it ends.
     publish_shared_tlb(ctx, &tlb_at_start);
@@ -1702,6 +1787,9 @@ fn run_catalog_block_program_dynamic(
         };
 
         match dispatched.exit {
+            BlockExit::WideTransfer { source_bank } => {
+                target = UnifiedCatalogTargetV1::wide(live, source_bank, ctx, mem);
+            }
             BlockExit::Checkpoint(next) | BlockExit::Yield(next) => {
                 target = resolve_unified_catalog_target(live, next.bank, next.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
@@ -2042,6 +2130,7 @@ pub(super) fn run_catalog_block_program(
                         ))
                     });
             }
+            BlockExit::WideTransfer { .. } => wide_code_gap(ctx),
             BlockExit::ThreadReturn => {
                 live.publish_returned(ctx);
                 return;

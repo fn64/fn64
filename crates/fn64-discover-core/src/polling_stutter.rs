@@ -821,6 +821,8 @@ fn hash_state_snapshot(
     digest.update(snapshot.cop2_latch.to_be_bytes());
     digest.update(snapshot.os_interrupt_mask.to_be_bytes());
     update_option_u32(&mut digest, snapshot.thread_return_pc);
+    // `next_key` refuses the only exit that sets one.
+    assert_eq!(snapshot.wide_pc, None, "the loop leaves no wide PC behind");
     hex(digest.finalize().into())
 }
 

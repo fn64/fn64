@@ -218,7 +218,7 @@ set_guest_write_boundary_observer(Some(executable_boundary));
 let mut contiguous_ctx = RecompContext::new();
 contiguous_ctx.set_r(4, 0xffff_ffff_8000_0020);
 contiguous_ctx.set_r(8, 0x1122_3344);
-contiguous_ctx.set_r(31, 0x8000_9000);
+contiguous_ctx.set_r(31, 0xffff_ffff_8000_9000);
 let stopped = run_exec_write_contiguous(
     ExecutionKey::new(BankId::new({}), GuestPc::new({BASE:#010x})),
     InstructionBudget::new(8).unwrap(),
@@ -238,7 +238,7 @@ assert_eq!(stopped.exit, BlockExit::ExecutableWrite {{
 let mut ordinary_ctx = RecompContext::new();
 ordinary_ctx.set_r(4, 0xffff_ffff_8000_0010);
 ordinary_ctx.set_r(8, 0x5566_7788);
-ordinary_ctx.set_r(31, 0x8000_9000);
+ordinary_ctx.set_r(31, 0xffff_ffff_8000_9000);
 let ordinary = run_exec_write_contiguous(
     ExecutionKey::new(BankId::new({}), GuestPc::new({BASE:#010x})),
     InstructionBudget::new(8).unwrap(),
@@ -251,7 +251,7 @@ assert!(!matches!(ordinary.exit, BlockExit::ExecutableWrite {{ .. }}));
 let mut sparse_ctx = RecompContext::new();
 sparse_ctx.set_r(4, 0xffff_ffff_8000_0020);
 sparse_ctx.set_r(8, 0x99aa_bbcc);
-sparse_ctx.set_r(31, 0x8000_9000);
+sparse_ctx.set_r(31, 0xffff_ffff_8000_9000);
 let sparse_stopped = run_exec_write_sparse(
     ExecutionKey::new(BankId::new({}), GuestPc::new({sparse_base:#010x})),
     InstructionBudget::new(8).unwrap(),
@@ -471,7 +471,7 @@ for entry_offset in [0u32, 8] {{
         let mut aot_ctx = RecompContext::new();
         aot_ctx.set_r(4, 0xffff_ffff_8000_0020);
         aot_ctx.set_r(8, 0x1122_3344);
-        aot_ctx.set_r(9, 0x8000_2002);
+        aot_ctx.set_r(9, 0xffff_ffff_8000_2002);
         set_guest_write_boundary_observer(Some(executable_boundary));
         let aot = run_exec_write_unaligned(
             ExecutionKey::new(BankId::new({}), GuestPc::new({BASE:#010x} + entry_offset)),
@@ -492,7 +492,7 @@ for entry_offset in [0u32, 8] {{
         let mut interp_ctx = RecompContext::new();
         interp_ctx.set_r(4, 0xffff_ffff_8000_0020);
         interp_ctx.set_r(8, 0x1122_3344);
-        interp_ctx.set_r(9, 0x8000_2002);
+        interp_ctx.set_r(9, 0xffff_ffff_8000_2002);
         set_guest_write_boundary_observer(Some(executable_boundary));
         let interpreted = run_bank(
             &catalog,
@@ -572,7 +572,7 @@ fn emitted_and_interpreted_tlb_translation_and_faults_are_identical() {
         let mut ctx = RecompContext::new();
         ctx.set_r(4, 0x0040_0000);
         ctx.set_r(3, 0xa1b2_c3d4);
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         ctx.cop0_entry_hi = 0x0040_002a;
         if install {
             ctx.tlb_entries.write(
@@ -701,7 +701,7 @@ fn emitted_and_interpreted_extended_address_spaces_are_identical() {
         ctx.cop0_entry_hi = 0x2a;
         ctx.set_r(4, address);
         ctx.set_r(3, 0xa1b2_c3d4);
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
         if install {
             ctx.tlb_entries.write(
                 7,
@@ -820,7 +820,7 @@ fn emitted_and_interpreted_doubleword_translation_register_moves_are_identical()
     for ctx in [&mut ictx, &mut actx] {
         ctx.set_r(4, 0x4000_0088_7654_3f5a);
         ctx.set_r(5, 0x1234_5678_9abc_def0);
-        ctx.set_r(31, 0x8000_9000);
+        ctx.set_r(31, 0xffff_ffff_8000_9000);
     }
     let mut imem = [];
     let mut amem = [];
@@ -875,7 +875,7 @@ fn emitted_random_and_tlbwr_use_explicit_instruction_order() {
     let mut bytes = vec![];
     let mut mem = Rdram::new(&mut bytes);
     let mut ctx = RecompContext::new();
-    ctx.set_r(31, 0x8000_9000);
+    ctx.set_r(31, 0xffff_ffff_8000_9000);
     ctx.cop0_entry_hi = 0x1234_500a;
     ctx.cop0_entry_lo0 = 0x46;
     ctx.cop0_entry_lo1 = 0x86;

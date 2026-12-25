@@ -282,6 +282,8 @@ fn exit_name(run: &BlockRun, budget: InstructionBudget) -> String {
         BlockExit::ResolveCall {
             target_pc, resume, ..
         } => format!("call {target_pc} {}", resume.pc),
+        // The registers have the address.
+        BlockExit::WideTransfer { .. } => "to wide code".to_owned(),
         BlockExit::Fault(fault) => format!("fault {} {:?}", fault.at.pc, fault.kind),
         other => format!("{other:?}"),
     }

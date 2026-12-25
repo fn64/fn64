@@ -123,6 +123,10 @@ pub enum ExecutorAction {
         source_bank: crate::execution::BankId,
         target_pc: GuestPc,
     },
+    /// Guest execution goes on at the context's
+    /// [`wide_pc`](crate::RecompContext::wide_pc), which no bank holds
+    /// ([`BlockExit::WideTransfer`]).
+    ContinueWide { source_bank: crate::execution::BankId },
     /// A computed call whose target still needs the active mapping/host ABI
     /// resolver. The already-executed link destination remains bank-qualified.
     ResolveCall {
@@ -183,6 +187,7 @@ impl ExecutorAction {
                 source_bank,
                 target_pc,
             },
+            BlockExit::WideTransfer { source_bank } => ExecutorAction::ContinueWide { source_bank },
             BlockExit::ResolveCall {
                 source_bank,
                 target_pc,

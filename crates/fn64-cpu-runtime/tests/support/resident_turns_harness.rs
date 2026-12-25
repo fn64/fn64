@@ -127,6 +127,7 @@ fn left_through(exit: &BlockExit) -> String {
         BlockExit::ResolveCall {
             target_pc, resume, ..
         } => format!("call {target_pc} {}", resume.pc),
+        BlockExit::WideTransfer { .. } => "to wide code".to_owned(),
         BlockExit::Fault(fault) => format!("fault {} {:?}", fault.at.pc, fault.kind),
         other => format!("{other:?}"),
     }
@@ -451,6 +452,7 @@ impl Start<'_> {
                 (banks && resolvable(target_pc) && !straight, None)
             }
             BlockExit::Yield(at) => (at.bank == BANK && !straight, None),
+            BlockExit::WideTransfer { source_bank } => (source_bank == BANK && !straight, None),
             BlockExit::Fault(fault) => (fault.at.bank == BANK, None),
             _ => (false, None),
         };

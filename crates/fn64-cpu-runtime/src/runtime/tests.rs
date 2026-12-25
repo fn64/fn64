@@ -126,6 +126,7 @@ fn context_from_evidence_for_test(
         cop0_perr: snapshot.cop0_perr,
         cop0_write_latch: snapshot.cop0_write_latch,
         cop2_latch: snapshot.cop2_latch,
+        wide_pc: snapshot.wide_pc.and_then(crate::WidePc::new),
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
         indirect_transfers: std::collections::VecDeque::new(),
@@ -181,6 +182,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     context.cop0_perr = 0x5a;
     context.cop0_write_latch = 0x1357_9bdf_0246_8ace;
     context.cop2_latch = 0x2468_ace0_1357_9bdf;
+    context.wide_pc = crate::WidePc::new(0xc000_0abc_0ea0_0000);
     context.os_interrupt_mask = 0x1357_9bdf;
     context.set_thread_return_pc(Some(0xffff_fffc));
 
@@ -236,6 +238,7 @@ fn recomp_context_evidence_v1_round_trips_and_detects_each_owned_field() {
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_perr ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop0_write_latch ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.cop2_latch ^= 1);
+    changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.wide_pc = None);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.os_interrupt_mask ^= 1);
     changed!(|s: &mut super::RecompContextEvidenceSnapshotV1| s.thread_return_pc = None);
 
@@ -394,8 +397,8 @@ fn unsupported_observer_runs_before_the_named_panic() {
 fn exception_return_prefers_error_epc_and_preserves_exl_under_erl() {
     let mut ctx = RecompContext::new();
     ctx.cop0_status = (1 << 1) | (1 << 2);
-    ctx.cop0_epc = 0x8000_1000;
-    ctx.cop0_error_epc = 0xBFC0_0200;
+    ctx.cop0_epc = 0xffff_ffff_8000_1000;
+    ctx.cop0_error_epc = 0xffff_ffff_BFC0_0200;
     ctx.set_ll_reservation(0x8000_0040, 4);
 
     assert_eq!(ctx.exception_return_pc(), 0xBFC0_0200);
@@ -1176,22 +1179,7 @@ fn diagnostic_instruction_translation_types_undefined_tlb_inputs() {
 }
 
 #[test]
-fn unsupported_instruction_width_stays_loud_while_privilege_is_typed() {
-    let result = std::panic::catch_unwind(|| {
-        RecompContext::new().translate_instruction_address(0x0000_0001_0000_0000)
-    });
-    let message = result
-        .expect_err("64-bit instruction translation must remain loud")
-        .downcast::<String>()
-        .map(|message| *message)
-        .unwrap_or_else(|payload| {
-            payload
-                .downcast::<&'static str>()
-                .map(|message| (*message).to_owned())
-                .unwrap_or_default()
-        });
-    assert!(message.contains("64-bit instruction address translation is unsupported"));
-
+fn user_mode_fetches_only_from_its_own_segment() {
     let mut user = RecompContext::new();
     user.cop0_status = 0b10 << 3;
     assert_eq!(
@@ -1210,6 +1198,71 @@ fn unsupported_instruction_width_stays_loud_while_privilege_is_typed() {
             access: DataAccessKind::Load,
         })
     );
+}
+
+/// Entry 42 of `docs/HARDWARE-AMBIGUITY.md`, and the 64-bit segments.
+#[test]
+fn a_fetch_from_a_wide_address_uses_all_of_it() {
+    const KX: u32 = 1 << 7;
+    let mut ctx = RecompContext::new();
+    let page = |entry_hi: u64, physical: u32| TlbEntryRaw {
+        page_mask: 0,
+        entry_hi,
+        entry_lo0: (physical >> 6) | 0b111,
+        entry_lo1: 1,
+    };
+    ctx.tlb_entries.write(0, page(0x0040_0000, 0x0010_0000));
+    ctx.tlb_entries.write(1, page(0x0000_0001_0040_0000, 0x0020_0000));
+    ctx.tlb_entries.write(2, page(0xc000_0001_0040_0000, 0x0030_0000));
+    let at = |physical| Ok(TranslatedInstructionAddress::new(physical));
+    let refill = |vaddr, extended| {
+        Err(DataAccessError::Tlb(TlbFault {
+            vaddr,
+            access: DataAccessKind::Load,
+            kind: TlbFaultKind::Refill,
+            extended,
+        }))
+    };
+    let address_error = |vaddr| {
+        Err(DataAccessError::AddressError {
+            vaddr,
+            access: DataAccessKind::Load,
+        })
+    };
+    let user = 0b10 << 3;
+    for (status, vaddr, want) in [
+        // 32-bit addresses: the low word picks the segment.
+        (0, 0x0000_0001_0040_0040, at(0x0020_0040)),
+        (0, 0xc000_0001_0040_0040, at(0x0030_0040)),
+        (0, 0x0000_0002_0040_0040, refill(0x0000_0002_0040_0040, false)),
+        (0, 0x0000_0001_8000_0040, at(0x40)),
+        (0, 0x9800_0000_a000_0040, at(0x40)),
+        (user, 0x0000_0001_0040_0040, at(0x0020_0040)),
+        (user, 0x0000_0001_8000_0040, address_error(0x0000_0001_8000_0040)),
+        // 64-bit addresses.
+        (KX, 0x0000_0001_0040_0040, at(0x0020_0040)),
+        (KX, 0xc000_0001_0040_0040, at(0x0030_0040)),
+        (KX, 0x0000_0002_0040_0040, refill(0x0000_0002_0040_0040, true)),
+        (KX, 0x9800_0000_0123_4560, at(0x0123_4560)),
+        (KX, 0x9800_0001_0000_0000, address_error(0x9800_0001_0000_0000)),
+        (KX, 0x0000_0100_0000_0000, address_error(0x0000_0100_0000_0000)),
+    ] {
+        ctx.cop0_status = status;
+        let got = ctx.translate_instruction_address(vaddr);
+        assert_eq!(got, want, "{vaddr:#018x} with Status {status:#x}");
+    }
+}
+
+#[test]
+fn a_snapshot_keeps_a_wide_pc_and_refuses_one_that_is_not_wide() {
+    let mut ctx = RecompContext::new();
+    ctx.wide_pc = crate::WidePc::new(0x9800_0000_0000_3000);
+    let mut snapshot = ctx.evidence_snapshot_v1();
+    let mut restored = RecompContext::new();
+    restored.restore_evidence_snapshot_v1(&snapshot);
+    assert_eq!(restored.wide_pc, ctx.wide_pc);
+    snapshot.wide_pc = Some(0xffff_ffff_8000_3000);
+    assert!(!RecompContext::accepts_evidence_snapshot_v1(&snapshot));
 }
 
 #[test]
@@ -2032,7 +2085,7 @@ fn eret_into_live_line(status: u32, line: bool) -> bool {
     let previous = super::set_rcp_interrupt_line(Some(ip2_level));
     let mut ctx = RecompContext::new();
     ctx.cop0_status = status | STATUS_EXL;
-    ctx.cop0_epc = 0x8000_0300;
+    ctx.cop0_epc = 0xffff_ffff_8000_0300;
     assert_eq!(ctx.exception_return_pc(), 0x8000_0300);
     let requested = super::take_interrupt_window_boundary();
     super::set_rcp_interrupt_line(previous);
@@ -2146,7 +2199,7 @@ fn eret_into_an_enabled_context_with_a_thread_switch_held_opens_the_window() {
     let previous = super::set_held_thread_switch(Some(switch_held));
     let mut ctx = RecompContext::new();
     ctx.cop0_status = STATUS_IE | STATUS_IM2 | STATUS_EXL;
-    ctx.cop0_epc = 0x8000_0300;
+    ctx.cop0_epc = 0xffff_ffff_8000_0300;
     assert_eq!(ctx.exception_return_pc(), 0x8000_0300);
     assert!(super::take_interrupt_window_boundary());
     super::set_held_thread_switch(previous);

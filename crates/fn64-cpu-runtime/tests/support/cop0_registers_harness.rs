@@ -115,6 +115,13 @@ fn report<E: std::fmt::Debug>(
                     target_pc.get()
                 )
             }
+            BlockExit::WideTransfer { .. } => format!(
+                "{:#x} {:#x} to {:#x} with ra {:#x}{written}",
+                ctx.r(2),
+                ctx.r(3),
+                ctx.wide_pc.unwrap().get(),
+                ctx.r(31)
+            ),
             BlockExit::ResolveCall {
                 target_pc, resume, ..
             } => format!(

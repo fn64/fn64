@@ -9,12 +9,79 @@
 //! caller drops it when an interrupt takes the slot's place. If that word is
 //! another branch, its slot is where the first one goes
 //! (`docs/HARDWARE-AMBIGUITY.md`, entry 41).
+//!
+//! Code at an address that no [`GuestPc`] names ([`WidePc`]) runs here on both
+//! clocks. No other lane holds it.
 
 use crate::semantic::{self, FaultSite, Step, StepFault};
 use crate::{
     cpi, decode, BankId, BlockExit, BlockRun, CpuFault, DynamicMappedErrorV1, ExecutionKey,
-    GuestPc, Instruction, InstructionFetchSite, Rdram, RecompContext,
+    GuestPc, Instruction, InstructionFetchSite, Rdram, RecompContext, WidePc,
 };
+
+/// Where an instruction is, with all 64 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeAddress(u64);
+
+impl CodeAddress {
+    pub fn new(address: u64) -> Self {
+        Self(address)
+    }
+
+    /// The instruction that the CPU is at, where `pc` is its low word.
+    pub fn current(ctx: &RecompContext, pc: GuestPc) -> Self {
+        Self(ctx.wide_pc.map_or(pc.sign_extended(), WidePc::get))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The address itself, unless [`Self::wide`] gives one.
+    pub fn low(self) -> GuestPc {
+        GuestPc::new(self.0 as u32)
+    }
+
+    pub fn wide(self) -> Option<WidePc> {
+        WidePc::new(self.0)
+    }
+
+    /// As in the lanes for 32-bit code, KUSEG runs on into KSEG0.
+    pub(crate) fn plus(self, bytes: i32) -> Self {
+        Self(match self.wide() {
+            Some(wide) => wide.get().wrapping_add_signed(bytes.into()),
+            None => GuestPc::new((self.0 as u32).wrapping_add(bytes as u32)).sign_extended(),
+        })
+    }
+
+    /// Whether the fetch bypasses the instruction cache: KSEG1, or the uncached
+    /// part of XKPHYS.
+    fn uncached(self) -> bool {
+        const XKPHYS_UNCACHED: u64 = 0b10_010;
+        match self.wide() {
+            Some(wide) => wide.get() >> 59 == XKPHYS_UNCACHED,
+            None => cpi::fetch_is_uncached(self.0 as u32),
+        }
+    }
+
+    pub(crate) fn fetch_cost(self, physical: u32) -> u32 {
+        if self.uncached() {
+            cpi::UNCACHED_FETCH_EXTRA_CYCLES
+        } else {
+            cpi::cached_fetch_cost(physical)
+        }
+    }
+
+    /// Go on here behind `bank`.
+    pub fn enter(self, bank: BankId, ctx: &mut RecompContext) -> BlockExit {
+        ctx.wide_pc = self.wide();
+        if ctx.wide_pc.is_some() {
+            BlockExit::WideTransfer { source_bank: bank }
+        } else {
+            BlockExit::Checkpoint(ExecutionKey::new(bank, self.low()))
+        }
+    }
+}
 
 /// A word read at the start of its step. It keeps that value even if a device
 /// overwrites its memory while the step waits.
@@ -22,7 +89,7 @@ use crate::{
 pub struct SteppedWord {
     bank: BankId,
     slot: Option<PendingSlot>,
-    pc: GuestPc,
+    pc: CodeAddress,
     physical: u32,
     word: u32,
     instruction: Instruction,
@@ -39,12 +106,13 @@ pub enum Stepped {
 /// A branch that has retired and whose slot has not run.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingSlot {
-    at: ExecutionKey,
+    bank: BankId,
+    branch: CodeAddress,
     word: u32,
     /// Behind the branch, unless the branch is itself in a slot.
-    slot: GuestPc,
+    slot: CodeAddress,
     /// Fixed by the branch: its slot may write the registers it read.
-    target: GuestPc,
+    target: CodeAddress,
     /// The branch linked and was taken.
     call: bool,
     /// The register JR or JALR read its target from.
@@ -54,21 +122,21 @@ pub struct PendingSlot {
 
 impl PendingSlot {
     /// Where an exception in the slot returns to.
-    pub fn branch(&self) -> ExecutionKey {
-        self.at
+    pub fn branch(&self) -> CodeAddress {
+        self.branch
     }
 
     /// Where its slot is.
-    pub fn slot(&self) -> GuestPc {
+    pub fn slot(&self) -> CodeAddress {
         self.slot
     }
 
     pub(crate) fn fault_site(&self) -> FaultSite {
-        FaultSite::in_slot(self.slot.get(), self.at.pc.get())
+        FaultSite::in_slot(self.slot.low().get(), self.branch.low().get())
     }
 
     /// Where the branch goes once its slot has passed.
-    pub fn target(&self) -> GuestPc {
+    pub fn target(&self) -> CodeAddress {
         self.target
     }
 
@@ -92,42 +160,49 @@ impl PendingSlot {
 
     pub(crate) fn leave(self, ctx: &mut RecompContext) -> BlockExit {
         let Self {
-            at,
+            bank,
+            branch,
             slot,
             target,
             call,
             register,
             ..
         } = self;
-        let resume = behind(slot);
+        let next = target.enter(bank, ctx);
+        if target.wide().is_some() {
+            return next;
+        }
+        let (target_pc, resume) = (target.low(), slot.plus(4));
         if let Some(register) = register {
-            let link = call.then_some(resume.get());
-            ctx.record_indirect_transfer(at.bank.get(), at.pc.get(), register, target.get(), link);
-            if link.is_none() && ctx.is_thread_return(target.get()) {
+            let (from, link) = (branch.low().get(), call.then_some(resume.low().get()));
+            ctx.record_indirect_transfer(bank.get(), from, register, target_pc.get(), link);
+            if link.is_none() && ctx.is_thread_return(target_pc.get()) {
                 return BlockExit::ThreadReturn;
             }
         }
-        // A target that cannot be fetched faults there, not in the call.
-        if call && target.is_instruction_aligned() {
+        // A target that cannot be fetched faults there, not in the call. The host
+        // cannot come back to a wide address, so it does not take a call from one.
+        if call && target_pc.is_instruction_aligned() && resume.wide().is_none() {
             return BlockExit::ResolveCall {
-                source_bank: at.bank,
-                target_pc: target,
-                resume: ExecutionKey::new(at.bank, resume),
+                source_bank: bank,
+                target_pc,
+                resume: ExecutionKey::new(bank, resume.low()),
             };
         }
-        BlockExit::Checkpoint(ExecutionKey::new(at.bank, target))
+        next
     }
 }
 
-fn behind(word: GuestPc) -> GuestPc {
-    GuestPc::new(word.get().wrapping_add(4))
-}
-
 impl SteppedWord {
-    /// Translate and read the word at `at`. Changes nothing.
-    pub fn fetch(ctx: &RecompContext, mem: &Rdram<'_>, at: ExecutionKey) -> Result<Self, CpuFault> {
-        let site = InstructionFetchSite::primary(at.pc);
-        Self::read(ctx, mem, at.bank, site, None)
+    /// Translate and read the word at `pc`. Changes nothing.
+    pub fn fetch(
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        bank: BankId,
+        pc: CodeAddress,
+    ) -> Result<Self, CpuFault> {
+        let site = InstructionFetchSite::primary(pc.low());
+        Self::read(ctx, mem, bank, site, pc, None)
     }
 
     /// [`Self::fetch`] for a slot. A fault names the branch.
@@ -137,10 +212,10 @@ impl SteppedWord {
         slot: PendingSlot,
     ) -> Result<Self, CpuFault> {
         let site = InstructionFetchSite::DelaySlot {
-            branch_pc: slot.at.pc,
-            pc: slot.slot,
+            branch_pc: slot.branch.low(),
+            pc: slot.slot.low(),
         };
-        Self::read(ctx, mem, slot.at.bank, site, Some(slot))
+        Self::read(ctx, mem, slot.bank, site, slot.slot, Some(slot))
     }
 
     fn read(
@@ -148,9 +223,10 @@ impl SteppedWord {
         mem: &Rdram<'_>,
         bank: BankId,
         site: InstructionFetchSite,
+        pc: CodeAddress,
         slot: Option<PendingSlot>,
     ) -> Result<Self, CpuFault> {
-        let live = match crate::fetch::snapshot_live_instruction(ctx, mem, bank, site) {
+        let live = match crate::fetch::snapshot_live_word(ctx, mem, bank, site, pc) {
             Ok(live) => live,
             Err(DynamicMappedErrorV1::Fetch { fault, .. }) => return Err(fault),
             Err(error) => unreachable!("reading a live word admits nothing: {error}"),
@@ -158,7 +234,7 @@ impl SteppedWord {
         Ok(Self {
             bank,
             slot,
-            pc: site.pc(),
+            pc,
             physical: live.physical_address,
             word: live.word,
             instruction: decode(live.word),
@@ -183,7 +259,7 @@ impl SteppedWord {
     }
 
     fn refill(&self) -> u32 {
-        cpi::block_fetch_cost(self.pc.get(), self.physical, 1)
+        self.pc.fetch_cost(self.physical)
     }
 
     /// Run the word in the current cycle. A device access happens in that
@@ -197,20 +273,23 @@ impl SteppedWord {
             instruction,
             ..
         } = self;
-        let at = ExecutionKey::new(bank, pc);
+        let at = ExecutionKey::new(bank, pc.low());
         ctx.provenance = Default::default();
+        // Where an exception in this word returns to.
+        ctx.wide_pc = slot.map_or(pc, |slot| slot.branch).wide();
         if instruction.has_delay_slot() {
             return match branch(bank, pc, slot, word, instruction, ctx) {
                 Ok(pending) => {
+                    ctx.wide_pc = pc.wide();
                     cpi::retire_straight(word);
                     Stepped::Branch(pending)
                 }
                 Err(fault) => Stepped::Done(BlockRun::new(BlockExit::Fault(fault), 1)),
             };
         }
-        let site = slot.map_or(FaultSite::straight(pc.get()), |slot| slot.fault_site());
+        let site = slot.map_or(FaultSite::straight(at.pc.get()), |slot| slot.fault_site());
         let (exit, attempted) = match semantic::execute_word_at(bank, site, word, 0, ctx, mem) {
-            Ok(Step::Fallthrough { next, retired }) => {
+            Ok(Step::Fallthrough { retired, .. }) => {
                 let exit = match slot {
                     Some(slot) => {
                         cpi::retire_transfer(word);
@@ -218,7 +297,7 @@ impl SteppedWord {
                     }
                     None => {
                         cpi::retire_straight(word);
-                        BlockExit::Checkpoint(ExecutionKey::new(bank, GuestPc::new(next)))
+                        pc.plus(4).enter(bank, ctx)
                     }
                 };
                 (exit, retired)
@@ -226,7 +305,7 @@ impl SteppedWord {
             // ERET.
             Ok(Step::Exit { exit, retired }) => (exit, retired),
             Err(StepFault::Cpu { fault, attempted }) => {
-                let branch = slot.map(|slot| slot.at.pc.get());
+                let branch = slot.map(|slot| slot.branch.low().get());
                 semantic::report_memory_fault(ctx, fault, instruction, branch);
                 // The branch has been counted already.
                 (BlockExit::Fault(fault), attempted.min(1))
@@ -242,7 +321,7 @@ impl SteppedWord {
 /// it is in. Its offset, its link and the way past it count from its own slot.
 pub(crate) fn branch(
     bank: BankId,
-    pc: GuestPc,
+    pc: CodeAddress,
     pending: Option<PendingSlot>,
     word: u32,
     instruction: Instruction,
@@ -250,31 +329,36 @@ pub(crate) fn branch(
 ) -> Result<PendingSlot, CpuFault> {
     use Instruction::*;
     if let Some(unit) = semantic::unusable_coprocessor(instruction, ctx) {
-        let site = pending.map_or(FaultSite::straight(pc.get()), |pending| {
+        let site = pending.map_or(FaultSite::straight(pc.low().get()), |pending| {
             pending.fault_site()
         });
         return Err(semantic::coprocessor_unusable(bank, site, unit));
     }
-    let slot = pending.map_or(behind(pc), |pending| pending.target);
-    let after = behind(slot).get();
+    let slot = pending.map_or(pc.plus(4), |pending| pending.target);
+    let after = slot.plus(4);
     let (target, call, register, annulled) = match instruction {
-        Jr { rs } => (ctx.r_u32(rs), false, Some(rs), false),
+        Jr { rs } => (CodeAddress(ctx.r(rs)), false, Some(rs), false),
         Jalr { rd, rs } => {
-            let target = ctx.r_u32(rs);
-            ctx.set_r32(rd, after as i32);
+            let target = CodeAddress(ctx.r(rs));
+            ctx.set_r(rd, after.0);
             (target, true, Some(rs), false)
         }
         _ => {
             // J and JAL carry no condition.
             let taken = semantic::branch_condition(&instruction, ctx).unwrap_or(true);
-            let target = semantic::branch_target(&instruction, slot.get().wrapping_sub(4))
+            // As if the slot were at 0: an offset, or the low bits of the target.
+            let from_slot = semantic::branch_target(&instruction, 0u32.wrapping_sub(4))
                 .expect("every other branch has a static target");
+            let target = match instruction {
+                J { .. } | Jal { .. } => CodeAddress(slot.0 & !0x0fff_ffff | u64::from(from_slot)),
+                _ => slot.plus(from_slot as i32),
+            };
             let links = matches!(
                 instruction,
                 Jal { .. } | Bltzal { .. } | Bgezal { .. } | Bltzall { .. } | Bgezall { .. }
             );
             if links {
-                ctx.set_r32(31, after as i32);
+                ctx.set_r(31, after.0);
             }
             (
                 if taken { target } else { after },
@@ -286,10 +370,11 @@ pub(crate) fn branch(
     };
     ctx.advance_cop0_random(1);
     Ok(PendingSlot {
-        at: ExecutionKey::new(bank, pc),
+        bank,
+        branch: pc,
         word,
         slot,
-        target: GuestPc::new(target),
+        target,
         call,
         register,
         annulled,

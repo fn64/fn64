@@ -78,6 +78,10 @@ pub(super) fn encode_publication_cpu_snapshot(
     );
     push_u32(out, snapshot.os_interrupt_mask);
     push_option_u32(out, snapshot.thread_return_pc);
+    // Only with an exit of tag 12, so older publications keep their digest.
+    if let Some(address) = snapshot.wide_pc {
+        push_u64(out, address);
+    }
     Ok(())
 }
 
@@ -292,6 +296,10 @@ pub(super) fn encode_block_exit_v1(out: &mut Vec<u8>, exit: fn64_cpu_runtime::Bl
         BlockExit::Fault(fault) => {
             out.push(11);
             encode_cpu_fault_v1(out, fault);
+        }
+        BlockExit::WideTransfer { source_bank } => {
+            out.push(12);
+            push_u64(out, source_bank.get());
         }
     }
 }
