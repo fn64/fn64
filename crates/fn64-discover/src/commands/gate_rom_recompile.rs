@@ -50,7 +50,7 @@ use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
     LinkCallLowering,
 };
-use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
+use fn64_discover::banks::BOOT_BANK;
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v2, materialize_block_pack_with_facts, BlockPackError, BlockPackV1,
     MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
@@ -80,16 +80,13 @@ use fn64_discover::overlay_recipe::{
     admitted_overlay_load_recipes_v1, OverlayLoadRecipeV1, OverlayRecipeError,
     OVERLAY_RECIPE_SCHEMA_V1,
 };
-use fn64_discover::overlay_regions::{OverlayRecovery, SearchConfig};
+use fn64_discover::overlay_regions::{recover_overlay_regions, OverlayRecovery, SearchConfig};
 use fn64_discover::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
 use fn64_discover::snapshot::{
     compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
     MultiBankCompositionLimits, ValidatedComposedSnapshotsV2,
 };
-use fn64_discover::{
-    required_env_path, run_discovery_with_recovered_overlay_regions, DiscoveryStrategy, Fact,
-    FactDb, RecoveredOverlayInput, RomAddressSpace,
-};
+use fn64_discover::{required_env_path, DiscoveryStrategy, Fact, FactDb, RomAddressSpace};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,10 +216,10 @@ fn run_impl() -> Result<(), String> {
     }
     let runtime_link_args = cargo_artifacts::runtime_link_args()?;
     let rom_bytes = std::fs::read(&rom_path).map_err(|error| format!("reading ROM: {error}"))?;
-    let discovery = fn64_discover::run_discovery_auto(&rom_bytes)
+    let detailed = fn64_discover::run_discovery_auto_detailed(&rom_bytes)
         .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
-    let rom = discovery.rom;
-    let facts = discovery.facts;
+    let rom = detailed.discovery.rom;
+    let facts = detailed.discovery.facts;
     let boot_capture_receipt = match std::env::var("FN64_BOOT_CAPTURE_RECEIPT") {
         Ok(raw_path) => Some(load_validated_boot_capture_receipt(&raw_path, &rom)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -234,7 +231,8 @@ fn run_impl() -> Result<(), String> {
     let prepared = prepare_rom_recompile(
         &rom,
         facts,
-        discovery.selected,
+        detailed.discovery.selected,
+        detailed.overlay_recovery.as_ref(),
         boot_capture_receipt.as_ref(),
     )?;
     let pack_json = prepared.pack_json_bytes()?;
@@ -574,13 +572,14 @@ fn load_validated_boot_capture_receipt(
 }
 
 pub(super) fn capture_unsupported_count(
-    discovery: &fn64_discover::AutoDiscovery,
+    detailed: &fn64_discover::AutoDiscoveryDetailed,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<u64, String> {
     prepare_rom_recompile(
-        &discovery.rom,
-        discovery.facts.clone(),
-        discovery.selected,
+        &detailed.discovery.rom,
+        detailed.discovery.facts.clone(),
+        detailed.discovery.selected,
+        detailed.overlay_recovery.as_ref(),
         Some(receipt),
     )
     .map(|prepared| prepared.blocking_unsupported)
@@ -590,6 +589,7 @@ fn prepare_rom_recompile(
     rom: &fn64_discover::NormalizedRom,
     mut facts: FactDb,
     selected_strategy: DiscoveryStrategy,
+    overlay_recovery: Option<&OverlayRecovery>,
     boot_capture_receipt: Option<&BootCaptureReceiptV1>,
 ) -> Result<PreparedRomRecompile, String> {
     if let Some(receipt) = boot_capture_receipt {
@@ -688,7 +688,14 @@ fn prepare_rom_recompile(
         if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks {
             let captured_banks =
                 boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
-            compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs, captured_banks)?
+            compose_catalog_bound_overlay_snapshots(
+                rom,
+                &facts,
+                &physical,
+                &inputs,
+                overlay_recovery,
+                captured_banks,
+            )?
         } else {
             let composed = compose_materialized_banks_validated_v2_with_limits(
                 rom,
@@ -766,49 +773,49 @@ fn print_scoreboard(label: &str, board: &ClosureScoreboard) {
     println!("  total_destinations={}", board.total_destinations);
 }
 
+#[cfg(test)]
+thread_local! {
+    static OVERLAY_RECOVERY_REDERIVE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Compose an AKI-family overlay ROM (`DiscoveryStrategy::RecoveredOverlays`)
 /// through the catalog-bound direct-transfer fixed point, so cross-bank
 /// authority (a proven call from the boot bank landing at an overlay's load
 /// address) can reach each overlay's blocks. See the call site in `run()` for
 /// why the single-pass composer cannot do this at all.
 ///
-/// This re-runs `run_discovery_with_recovered_overlay_regions` to obtain the
-/// `OverlayRecovery` object `run_discovery_auto` selected internally but does
-/// not return (`AutoDiscovery` carries only the winning `FactDb`). The search
-/// config mirrors exactly what `run_discovery_auto` tries for this strategy
-/// (`lib.rs`, `overlay_input` in `run_discovery_auto_with_limits`): AKI-family
-/// geometry, the same table/bank naming. Re-deriving is cheap (one more ROM
-/// scan) and deterministic -- it is the same mechanical recovery over the
-/// same bytes, so it reproduces the identical recovery `run_discovery_auto`
-/// already selected, not a second guess. A generic gate must not hardcode
-/// `aki_family()` for its OWN sake (the ROM might have selected the sibling
-/// `RecoveredVrom`/`vrom_family()` strategy instead, which this function is
-/// never called for); it is hardcoded here only because this function is
-/// reached exclusively when `discovery.selected == RecoveredOverlays`, which
-/// `run_discovery_auto` only ever concludes from the `aki_family()` attempt.
+/// Reuses the winning `OverlayRecovery` already produced by
+/// `run_discovery_auto_detailed` when supplied, avoiding a duplicate ROM scan,
+/// re-normalization, and duplicate Phase 3 harvest. Only direct callers that
+/// do not supply the precomputed recovery (e.g. synthetic unit tests) fall back
+/// to running `recover_overlay_regions` over normalized `&rom.bytes` directly.
 fn compose_catalog_bound_overlay_snapshots(
     rom: &fn64_discover::NormalizedRom,
     facts: &FactDb,
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
+    precomputed_recovery: Option<&OverlayRecovery>,
     captured_banks: &[BootCaptureBankV1],
 ) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
-    let search = SearchConfig::aki_family();
-    let overlay_input = RecoveredOverlayInput {
-        min_mapped_regions: search.min_records,
-        search,
-        delta_vote: DeltaVoteConfig::default(),
-        table_name: "recovered_overlay_descriptors".to_string(),
-        bank_name: BankNamePattern::new("recovered_overlay_", 0, ""),
-    };
-    // Always feed normalized big-endian `.z64` bytes (`&rom.bytes`) to both
-    // recovery and every descriptor reader so `.v64`/`.n64` inputs behave
-    // identically to `.z64`.
-    let overlay_recovery_start = std::time::Instant::now();
-    let (_, _, recovery) = run_discovery_with_recovered_overlay_regions(&rom.bytes, &overlay_input)
-        .map_err(|error| format!("re-deriving overlay recovery: {error:?}"))?;
-    let overlay_recovery_secs = overlay_recovery_start.elapsed().as_secs_f64();
-    let overlay_recovery_reused = false;
+    let owned_recovery;
+    let (recovery, overlay_recovery_secs, overlay_recovery_reused) =
+        if let Some(recovery) = precomputed_recovery {
+            (recovery, 0.0, true)
+        } else {
+            #[cfg(test)]
+            OVERLAY_RECOVERY_REDERIVE_CALLS.with(|count| count.set(count.get() + 1));
+            let search = SearchConfig::aki_family();
+            let delta_vote = DeltaVoteConfig::default();
+            // Always feed normalized big-endian `.z64` bytes (`&rom.bytes`) to
+            // both recovery and every descriptor reader so `.v64`/`.n64` inputs
+            // behave identically to `.z64`.
+            let overlay_recovery_start = std::time::Instant::now();
+            owned_recovery =
+                recover_overlay_regions(&rom.bytes, &search, &delta_vote, search.min_records);
+            let overlay_recovery_secs = overlay_recovery_start.elapsed().as_secs_f64();
+            (&owned_recovery, overlay_recovery_secs, false)
+        };
     let overlay_banks: Vec<&PhysicalBank> = physical
         .iter()
         .filter(|bank| bank.bank != BOOT_BANK)
@@ -3738,7 +3745,7 @@ mod tests {
         };
 
         let baseline =
-            prepare_rom_recompile(&rom, make_boot_facts(), selected_strategy, None).unwrap();
+            prepare_rom_recompile(&rom, make_boot_facts(), selected_strategy, None, None).unwrap();
         assert_eq!(baseline.board.unsupported, 1);
         assert_eq!(
             baseline
@@ -3825,6 +3832,7 @@ mod tests {
             &rom,
             make_boot_facts(),
             selected_strategy,
+            None,
             Some(&loaded),
         )
         .unwrap();
@@ -3864,6 +3872,7 @@ mod tests {
             &rom,
             make_boot_facts(),
             DiscoveryStrategy::RecoveredOverlays,
+            None,
             Some(&loaded),
         )
         .expect("RecoveredOverlays without proven overlay banks must admit boot-capture receipt");
@@ -3891,6 +3900,7 @@ mod tests {
             &rom,
             facts_with_overlay,
             DiscoveryStrategy::RecoveredOverlays,
+            None,
             Some(&loaded),
         )
         .err()

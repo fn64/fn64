@@ -97,12 +97,13 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
         return Err("receipt output already exists".into());
     }
     let bytes = super::boot_capture::read_rom_bounded(&args.rom)?;
-    let discovery = fn64_discover::run_discovery_auto(&bytes)
+    let detailed = fn64_discover::run_discovery_auto_detailed(&bytes)
         .map_err(|e| format!("automatic discovery rejected the ROM: {e:?}"))?;
+    let discovery = &detailed.discovery;
     drop(bytes);
     let selection = select(
         |cfg| run_deterministic_boot_capture(&discovery.rom, cfg).map_err(|e| e.to_string()),
-        |receipt| capture_unsupported_count(&discovery, receipt),
+        |receipt| capture_unsupported_count(&detailed, receipt),
     );
     let publication = publish(&args.output, &selection);
     let selected_index = publication

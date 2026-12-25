@@ -180,8 +180,14 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     })?;
     let discovery = detailed.discovery;
     let discovery_timings = detailed.timings;
-    let prepared = prepare_rom_recompile(&discovery.rom, discovery.facts, discovery.selected, None)
-        .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
+    let prepared = prepare_rom_recompile(
+        &discovery.rom,
+        discovery.facts,
+        discovery.selected,
+        detailed.overlay_recovery.as_ref(),
+        None,
+    )
+    .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
     let prepare_timings = prepared.timings;
     if args.overlays == OverlayPolicy::Refuse && prepared.board.unsupported != 0 {
         return Err(Refusal::UnsupportedDestinations {

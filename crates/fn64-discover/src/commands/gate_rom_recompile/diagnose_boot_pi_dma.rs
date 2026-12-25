@@ -1,7 +1,7 @@
 use fn64_discover::banks::{diagnose_boot_pi_dma_pairs, discover_boot_bank};
 use fn64_discover::cold_sweep::COLD_ROM_MAX_INPUT_BYTES;
 use fn64_discover::facts::FactDb;
-use fn64_discover::{normalize, run_discovery_auto, DiscoveryStrategy};
+use fn64_discover::{normalize, run_discovery_auto_detailed, DiscoveryStrategy};
 use serde::Serialize;
 use std::io::Read;
 
@@ -45,16 +45,22 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
         return Err("ROM exceeds the cold discovery limit".into());
     }
     let (rom, cold) = if args.cold_preparation {
-        let discovery = run_discovery_auto(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
-        let strategy = discovery.selected;
-        let cold = match super::prepare_rom_recompile(&discovery.rom, discovery.facts, strategy, None) {
+        let detailed = run_discovery_auto_detailed(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
+        let strategy = detailed.discovery.selected;
+        let cold = match super::prepare_rom_recompile(
+            &detailed.discovery.rom,
+            detailed.discovery.facts,
+            strategy,
+            detailed.overlay_recovery.as_ref(),
+            None,
+        ) {
             Ok(prepared) => ColdPreparation::Prepared {
                 strategy,
                 blocking_unsupported: prepared.blocking_unsupported,
             },
             Err(_) => ColdPreparation::Refused { strategy },
         };
-        (discovery.rom, Some(cold))
+        (detailed.discovery.rom, Some(cold))
     } else {
         (normalize(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?, None)
     };

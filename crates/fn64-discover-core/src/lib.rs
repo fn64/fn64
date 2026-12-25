@@ -1133,10 +1133,13 @@ pub struct AutoDiscoveryTimings {
     pub total_secs: f64,
 }
 
-/// Full automatic discovery result paired with its phase timing breakdown.
+/// Full automatic discovery result paired with its phase timing breakdown and
+/// any winning recovered-overlay artifact needed by downstream composition.
 #[derive(Debug, Clone)]
 pub struct AutoDiscoveryDetailed {
     pub discovery: AutoDiscovery,
+    /// Present if and only if `discovery.selected == DiscoveryStrategy::RecoveredOverlays`.
+    pub overlay_recovery: Option<overlay_regions::OverlayRecovery>,
     pub timings: AutoDiscoveryTimings,
 }
 
@@ -1313,14 +1316,20 @@ pub fn run_discovery_auto_with_limits_detailed(
         wrapper_shape_rejections: WrapperRejectionCounts::default(),
         thread_global_trust_wrappers: 0,
     }];
-    // (strategy, facts, proven mappings, admitted tables). Proven mappings
-    // rank first; admitted tables break a tie. A strategy that admitted a
-    // descriptor table carries strictly better evidence than one that
-    // inferred regions with no table at all, even when both prove the same
+    // (strategy, facts, proven mappings, admitted tables, overlay recovery).
+    // Proven mappings rank first; admitted tables break a tie. A strategy that
+    // admitted a descriptor table carries strictly better evidence than one
+    // that inferred regions with no table at all, even when both prove the same
     // mapping count -- measured on five corpus ROMs where `recovered_overlays`
     // admitted real tables (Ogre Battle 64: 2 tables, 17 intervals) and lost a
     // 1-vs-1 mappings tie to a tableless strategy.
-    let mut best: Option<(DiscoveryStrategy, FactDb, usize, usize)> = None;
+    let mut best: Option<(
+        DiscoveryStrategy,
+        FactDb,
+        usize,
+        usize,
+        Option<overlay_regions::OverlayRecovery>,
+    )> = None;
 
     let vrom_mappings = vrom_db.proven_rom_mappings().len();
     outcomes.push(StrategyOutcome {
@@ -1357,6 +1366,7 @@ pub fn run_discovery_auto_with_limits_detailed(
             vrom_db,
             vrom_mappings,
             vrom_admitted,
+            None,
         ));
     }
 
@@ -1392,15 +1402,18 @@ pub fn run_discovery_auto_with_limits_detailed(
     // proven mappings, and discarding it leaves the ROM with strictly less
     // evidence than was recovered.
     if (overlay_mappings > baseline_mappings || overlay_admitted > 0)
-        && best.as_ref().is_none_or(|(_, _, best_mappings, best_admitted)| {
-            (overlay_mappings, overlay_admitted) > (*best_mappings, *best_admitted)
-        })
+        && best
+            .as_ref()
+            .is_none_or(|(_, _, best_mappings, best_admitted, _)| {
+                (overlay_mappings, overlay_admitted) > (*best_mappings, *best_admitted)
+            })
     {
         best = Some((
             DiscoveryStrategy::RecoveredOverlays,
             overlay_db,
             overlay_mappings,
             overlay_admitted,
+            Some(overlay_recovery),
         ));
     }
 
@@ -1435,6 +1448,7 @@ pub fn run_discovery_auto_with_limits_detailed(
                 boot_pi_dma_db,
                 boot_pi_dma_mappings,
                 0,
+                None,
             ));
         }
     }
@@ -1469,6 +1483,7 @@ pub fn run_discovery_auto_with_limits_detailed(
                 boot_tlb_db,
                 boot_tlb_mappings,
                 0,
+                None,
             ));
         }
     }
@@ -1686,6 +1701,7 @@ pub fn run_discovery_auto_with_limits_detailed(
                 selected,
                 outcomes,
             },
+            overlay_recovery: None,
             timings: AutoDiscoveryTimings {
                 normalize_secs,
                 baseline_candidate_secs,
@@ -1700,7 +1716,7 @@ pub fn run_discovery_auto_with_limits_detailed(
     }
 
     let selection_and_fallback_secs = selection_start.elapsed().as_secs_f64();
-    let (selected, mut facts, _, _) =
+    let (selected, mut facts, _, _, overlay_recovery) =
         best.expect("a corroborated table strategy was recorded");
     let harvest_start = std::time::Instant::now();
     harvest_for_auto(
@@ -1717,6 +1733,7 @@ pub fn run_discovery_auto_with_limits_detailed(
             selected,
             outcomes,
         },
+        overlay_recovery,
         timings: AutoDiscoveryTimings {
             normalize_secs,
             baseline_candidate_secs,
