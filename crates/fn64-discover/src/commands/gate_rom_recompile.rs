@@ -29,8 +29,8 @@
 //! * `FN64_CARGO_ARTIFACTS` — JSON messages from the Cargo build of this binary.
 //! * `FN64_RECOMPILE_REPORT` — optional content-free JSON receipt path.
 //! * `FN64_RECOMPILE_JOBS` — optional cap on concurrent shard `rustc`
-//!   processes (default: available parallelism, at most 8). Direct `rustc`
-//!   spawns do not share Cargo's job limit, so corpus sweeps set this.
+//!   processes (default: available parallelism, reserving 2 cores above 8).
+//!   Direct `rustc` spawns do not share Cargo's job limit, so corpus sweeps set this.
 
 pub(super) mod build_profile;
 mod called_functions;
@@ -2201,6 +2201,8 @@ struct CompiledShards {
     hits: usize,
 }
 
+type ShardOutcome = Result<(PathBuf, CacheDisposition), String>;
+
 fn compile_shards(
     units: &[CompileUnit],
     shards: &[BankShard],
@@ -2208,17 +2210,39 @@ fn compile_shards(
     runtime_link_args: &[std::ffi::OsString],
 ) -> Result<CompiledShards, String> {
     let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
+    let worker_count = shard_worker_count(shard_compile_jobs()?, units.len());
+    run_scheduled_shards(units, shards, worker_count, |unit_index, unit| {
+        // Each shard only references `fn64_cpu_runtime` (the emitted bank
+        // runners are self-contained); shards never call into one another,
+        // so only the driver links them all.
+        let shard_source = render_shard_source(unit, shards);
+        cache.compile_or_get_shard(
+            unit_index,
+            &shard_source,
+            &flags.shard,
+            runtime_link_args,
+        )
+    })
+}
+
+fn run_scheduled_shards<F>(
+    units: &[CompileUnit],
+    shards: &[BankShard],
+    worker_count: usize,
+    compile_unit: F,
+) -> Result<CompiledShards, String>
+where
+    F: Fn(usize, &CompileUnit) -> ShardOutcome + Sync,
+{
     // Compile independent shard crates with bounded parallelism so multi-unit
-    // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc` onto one core. Each unit
-    // writes its result into its fixed index slot so `shard_rlibs` order and
-    // error reporting remain strictly deterministic.
-    let worker_count = shard_compile_jobs()?
-        .min(8 / flags.shard_cgus)
-        .min(units.len().max(1));
-    let next_unit = std::sync::atomic::AtomicUsize::new(0);
+    // ROMs don't serialize `rustc` onto one core. Each unit writes its result
+    // into its fixed index slot so `shard_rlibs` order remains strictly
+    // deterministic; real compiler errors always take precedence over unrun
+    // `None` slots left by early abort.
+    let schedule = schedule_units_longest_first(units, shards);
+    let next_slot = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
-    type ShardResult = Result<(PathBuf, CacheDisposition), String>;
-    let results: Vec<std::sync::Mutex<Option<ShardResult>>> = (0..units.len())
+    let results: Vec<std::sync::Mutex<Option<ShardOutcome>>> = (0..units.len())
         .map(|_| std::sync::Mutex::new(None))
         .collect();
     std::thread::scope(|scope| {
@@ -2227,21 +2251,11 @@ fn compile_shards(
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let unit_index = next_unit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if unit_index >= units.len() {
+                let slot = next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&unit_index) = schedule.get(slot) else {
                     break;
-                }
-                let unit = &units[unit_index];
-                // Each shard only references `fn64_cpu_runtime` (the emitted bank
-                // runners are self-contained); shards never call into one another,
-                // so only the driver links them all.
-                let shard_source = render_shard_source(unit, shards);
-                let outcome = cache.compile_or_get_shard(
-                    unit_index,
-                    &shard_source,
-                    &flags.shard,
-                    runtime_link_args,
-                );
+                };
+                let outcome = compile_unit(unit_index, &units[unit_index]);
                 if outcome.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2251,7 +2265,9 @@ fn compile_shards(
     });
     let mut hits = 0;
     let mut shard_rlibs = Vec::with_capacity(units.len());
+    let mut killed_err = None;
     let mut first_err = None;
+    let mut missing = None;
     for (unit_index, slot) in results.into_iter().enumerate() {
         match slot.into_inner().unwrap() {
             Some(Ok((rlib, disposition))) => {
@@ -2259,16 +2275,20 @@ fn compile_shards(
                 shard_rlibs.push(rlib);
             }
             Some(Err(err)) => {
-                first_err.get_or_insert(err);
+                if err.starts_with(COMPILER_KILLED) {
+                    killed_err.get_or_insert(err);
+                } else {
+                    first_err.get_or_insert(err);
+                }
             }
             None => {
-                first_err.get_or_insert_with(|| {
+                missing.get_or_insert_with(|| {
                     format!("shard {unit_index} compilation produced no result")
                 });
             }
         }
     }
-    if let Some(err) = first_err {
+    if let Some(err) = killed_err.or(first_err).or(missing) {
         return Err(err);
     }
 
@@ -2333,13 +2353,50 @@ fn link_failure(report: Option<&Path>, stderr: &[u8]) -> String {
     format!("{prefix}: {summary} (full stderr in {})", log.display())
 }
 
+fn default_shard_compile_jobs(available_parallelism: usize) -> usize {
+    if available_parallelism <= 8 {
+        available_parallelism.max(1)
+    } else {
+        available_parallelism.saturating_sub(2).max(8)
+    }
+}
+
+fn shard_worker_count(jobs: usize, unit_count: usize) -> usize {
+    jobs.min(unit_count.max(1)).max(1)
+}
+
+fn unit_source_bytes(unit: &CompileUnit, shards: &[BankShard]) -> usize {
+    GENERATED_PRELUDE.len()
+        + unit
+            .shard_indices
+            .iter()
+            .map(|&index| shards[index].source.len() + 1)
+            .sum::<usize>()
+}
+
+/// Schedule compile units longest-first (rendered Rust byte length descending)
+/// so the slowest shards start first and shrink tail latency. Equal sizes
+/// break ties by ascending unit index for determinism.
+fn schedule_units_longest_first(units: &[CompileUnit], shards: &[BankShard]) -> Vec<usize> {
+    let mut order: Vec<(usize, usize)> = units
+        .iter()
+        .enumerate()
+        .map(|(unit_index, unit)| (unit_source_bytes(unit, shards), unit_index))
+        .collect();
+    order.sort_by(|&(bytes_a, idx_a), &(bytes_b, idx_b)| {
+        bytes_b.cmp(&bytes_a).then_with(|| idx_a.cmp(&idx_b))
+    });
+    order.into_iter().map(|(_, unit_index)| unit_index).collect()
+}
+
 fn shard_compile_jobs() -> Result<usize, String> {
     match std::env::var("FN64_RECOMPILE_JOBS") {
         Ok(raw) => parse_recompile_jobs(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1)
-            .clamp(1, 8)),
+        Err(std::env::VarError::NotPresent) => Ok(default_shard_compile_jobs(
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1),
+        )),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("FN64_RECOMPILE_JOBS is not valid UTF-8".to_owned())
         }
@@ -2415,9 +2472,177 @@ mod tests {
     fn recompile_jobs_accepts_only_positive_integers() {
         assert_eq!(parse_recompile_jobs("6"), Ok(6));
         assert_eq!(parse_recompile_jobs("1"), Ok(1));
+        assert_eq!(parse_recompile_jobs("12"), Ok(12));
+        assert_eq!(parse_recompile_jobs("16"), Ok(16));
         for bad in ["0", "-1", "", " 6", "six", "6.0"] {
             assert!(parse_recompile_jobs(bad).is_err(), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn shard_compile_jobs_scales_past_eight() {
+        assert_eq!(default_shard_compile_jobs(0), 1);
+        assert_eq!(default_shard_compile_jobs(1), 1);
+        assert_eq!(default_shard_compile_jobs(2), 2);
+        assert_eq!(default_shard_compile_jobs(4), 4);
+        assert_eq!(default_shard_compile_jobs(8), 8);
+        assert_eq!(default_shard_compile_jobs(9), 8);
+        assert_eq!(default_shard_compile_jobs(10), 8);
+        assert_eq!(default_shard_compile_jobs(14), 12);
+        assert_eq!(default_shard_compile_jobs(18), 16);
+
+        assert_eq!(shard_worker_count(16, 89), 16);
+        assert_eq!(shard_worker_count(12, 68), 12);
+        assert_eq!(shard_worker_count(16, 5), 5);
+        assert_eq!(shard_worker_count(16, 0), 1);
+        assert_eq!(shard_worker_count(0, 5), 1);
+    }
+
+    #[test]
+    fn schedule_units_longest_first_orders_by_source_bytes_descending() {
+        let shard = |idx: usize, len: usize| BankShard {
+            bank_index: 0,
+            shard_index: idx,
+            start_va: 0x8000_0000 + (idx as u32) * 0x100,
+            end_va: 0x8000_0000 + (idx as u32) * 0x100 + 4,
+            source: "x".repeat(len),
+        };
+        let shards = vec![
+            shard(0, 100),
+            shard(1, 500),
+            shard(2, 200),
+            shard(3, 300),
+            shard(4, 500),
+        ];
+        // Unit 0: 100 bytes; Unit 1: 500 bytes; Unit 2: 200 + 300 = 500 (+1 newline = 501); Unit 3: 500 bytes.
+        let units = vec![
+            CompileUnit {
+                shard_indices: vec![0],
+            },
+            CompileUnit {
+                shard_indices: vec![1],
+            },
+            CompileUnit {
+                shard_indices: vec![2, 3],
+            },
+            CompileUnit {
+                shard_indices: vec![4],
+            },
+        ];
+        for unit in &units {
+            assert_eq!(
+                unit_source_bytes(unit, &shards),
+                render_shard_source(unit, &shards).len()
+            );
+        }
+        assert_eq!(schedule_units_longest_first(&units, &shards), vec![2, 1, 3, 0]);
+        assert_eq!(schedule_units_longest_first(&[], &shards), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn longest_first_failure_preserves_compiler_error_over_unrun_slots() {
+        // Unit 11 is the longest and runs first; when it fails, unit 0 is still
+        // queued (`None`). The real compiler error (and COMPILER_KILLED prefix)
+        // must win instead of "shard 0 compilation produced no result".
+        let shards: Vec<BankShard> = (0..12)
+            .map(|i| BankShard {
+                bank_index: 0,
+                shard_index: i,
+                start_va: 0x8000_0000 + (i as u32) * 0x100,
+                end_va: 0x8000_0000 + (i as u32) * 0x100 + 4,
+                source: "x".repeat(100 * (i + 1)),
+            })
+            .collect();
+        let units: Vec<CompileUnit> = (0..12)
+            .map(|i| CompileUnit {
+                shard_indices: vec![i],
+            })
+            .collect();
+
+        // Happy path: rlibs come back in ascending unit_index order despite
+        // descending schedule order.
+        let ok = run_scheduled_shards(&units, &shards, 4, |unit_index, _| {
+            Ok((
+                PathBuf::from(format!("unit_{unit_index}.rlib")),
+                CacheDisposition::Miss,
+            ))
+        })
+        .unwrap();
+        let expected_paths: Vec<PathBuf> = (0..12)
+            .map(|i| PathBuf::from(format!("unit_{i}.rlib")))
+            .collect();
+        assert_eq!(ok.rlibs, expected_paths);
+
+        // Failure path: both 1-worker (deterministic immediate abort) and
+        // 4-worker (barrier forces siblings to stay in flight while unit 11
+        // fails and unit 0 remains unrun).
+        for (workers, failing_err, expected_prefix) in [
+            (
+                1,
+                format!("{COMPILER_KILLED}: signal: 9 (SIGKILL)"),
+                COMPILER_KILLED,
+            ),
+            (
+                4,
+                format!("{COMPILER_KILLED}: signal: 9 (SIGKILL)"),
+                COMPILER_KILLED,
+            ),
+            (
+                1,
+                "generated shard 11 failed to compile: error: the real diagnostic".to_owned(),
+                "generated shard 11 failed to compile",
+            ),
+            (
+                4,
+                "generated shard 11 failed to compile: error: the real diagnostic".to_owned(),
+                "generated shard 11 failed to compile",
+            ),
+        ] {
+            let barrier = std::sync::Barrier::new(workers);
+            let err = run_scheduled_shards(&units, &shards, workers, |unit_index, _| {
+                if unit_index >= 12 - workers {
+                    barrier.wait();
+                }
+                if unit_index == 11 {
+                    return Err(failing_err.clone());
+                }
+                Ok((
+                    PathBuf::from(format!("unit_{unit_index}.rlib")),
+                    CacheDisposition::Miss,
+                ))
+            })
+            .err()
+            .expect("unit 11 failure must fail the run");
+            assert!(
+                err.starts_with(expected_prefix),
+                "workers={workers}: got {err:?}, expected prefix {expected_prefix:?}"
+            );
+        }
+
+        // Concurrent signal kill + ordinary compile error: COMPILER_KILLED wins
+        // so a transient kill is never persisted as a ROM compile failure.
+        let barrier = std::sync::Barrier::new(2);
+        let err = run_scheduled_shards(&units, &shards, 2, |unit_index, _| {
+            if unit_index >= 10 {
+                barrier.wait();
+            }
+            if unit_index == 11 {
+                return Err(format!("{COMPILER_KILLED}: signal: 9 (SIGKILL)"));
+            }
+            if unit_index == 10 {
+                return Err("generated shard 10 failed to compile: truncated".to_owned());
+            }
+            Ok((
+                PathBuf::from(format!("unit_{unit_index}.rlib")),
+                CacheDisposition::Miss,
+            ))
+        })
+        .err()
+        .unwrap();
+        assert!(
+            err.starts_with(COMPILER_KILLED),
+            "expected COMPILER_KILLED to win over ordinary error, got {err:?}"
+        );
     }
 
     fn fixture_cache() -> ShardCacheContext {

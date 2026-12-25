@@ -22,7 +22,6 @@ pub(in crate::commands) enum BuildProfile {
 pub(super) struct CompilerFlags {
     pub shard: Vec<&'static str>,
     pub driver: Vec<&'static str>,
-    pub shard_cgus: usize,
 }
 
 impl BuildProfile {
@@ -89,11 +88,7 @@ impl BuildProfile {
                 flags.extend(["-C", "target-cpu=native"]);
             }
         }
-        CompilerFlags {
-            shard,
-            driver,
-            shard_cgus,
-        }
+        CompilerFlags { shard, driver }
     }
 }
 
@@ -147,7 +142,12 @@ mod tests {
                 "opt-level=3"
             };
             assert!(flags.shard.contains(&opt) && flags.driver.contains(&opt));
-            assert_eq!(flags.shard_cgus, if name.contains("cgu4") { 4 } else { 1 });
+            let shard_cgu_flag = if name.contains("cgu4") {
+                "codegen-units=4"
+            } else {
+                "codegen-units=1"
+            };
+            assert!(flags.shard.contains(&shard_cgu_flag));
             let thin = name.ends_with("-thin");
             assert!(flags.shard.contains(&if thin {
                 "embed-bitcode=yes"
@@ -157,7 +157,7 @@ mod tests {
             assert!(flags
                 .driver
                 .contains(&if thin { "lto=thin" } else { "lto=off" }));
-            assert!(combinations.insert((opt, flags.shard_cgus, thin)));
+            assert!(combinations.insert((opt, shard_cgu_flag, thin)));
         }
         assert_eq!(combinations.len(), 8);
         let native = BuildProfile::PlayNative.flags();
