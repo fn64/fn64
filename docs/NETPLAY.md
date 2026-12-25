@@ -488,7 +488,8 @@ cannot be fetched, the SP DMA registers and the low bits of an SP DMA skip (#115
 raises Unimplemented Operation for a COP1 encoding that has no operation (#1150). Protocol 16
 changes what COP1 does with a NaN, a denormal in ABS and NEG, a conversion to L of 2^53 or more
 and an overflow in a directed rounding mode, and the high word of a single or W result and of
-MOV.S (#1151).
+MOV.S (#1151). Protocol 17 changes the RSP's PC after a BREAK, what a PI DMA writes to RDRAM and
+leaves in its address registers, and byte and halfword accesses to devices (#1152).
 
 ### Bridge
 

@@ -1169,6 +1169,10 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | f78525bf2 | A COP1 conversion to L of a magnitude of 2^53 or more raises Unimplemented Operation. The limit used to be 2^63 (#1151). | None known; the corpus was not run |
 | 080dd1df8 | A single or W result of COP1 clears the high word of `fd`, and MOV.S copies it. Both used to keep it (#1151). | None known; the corpus was not run |
 | 9f3c4556a | An overflow that a directed rounding mode cuts to the largest finite number raises Overflow with Inexact. It used to raise Inexact alone (#1151). Simulation protocol 16. | None known; the corpus was not run. Every script stamped with protocol 15 |
+| 139a3a4b1 | After a BREAK the RSP's PC is on the next instruction, or on the branch target if the BREAK is in a delay slot. A BREAK outside a delay slot used to leave the PC on itself (#1152). | Rows that read `SP_PC`, or restart the RSP without writing it. None known; the corpus was not run |
+| e2c3f53b0 | A PI read into misaligned RDRAM leaves the PI's hole of up to six bytes, odd lengths round as the PI does for every device, `PI_CART_ADDR` and `PI_DRAM_ADDR` move past the transfer, and `PI_CART_ADDR` drops bit 0 (#1152). | Rows that read into misaligned RDRAM or read either register. None known; the corpus was not run |
+| fa7004a1e | A byte or halfword access to the PI bus starts at its own halfword: LH at cartridge offset 2 returns the halfword at 4. It used to read the aligned word (#1152). | Rows that read ROM, SRAM or FlashRAM with LB or LH. None known; the corpus was not run |
+| 4012aedf8 | SB and SH put the whole shifted register on a device's bus. The lanes above the addressed one used to be zero (#1152). Simulation protocol 17. | Rows that store bytes or halfwords to devices. None known; the corpus was not run. Every script stamped with protocol 16 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
