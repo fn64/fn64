@@ -6,7 +6,11 @@ pub(super) fn start_rsp_wait(tail: usize) {
     let mut words = vec![0x4002_2000u32, 0x3042_0080, 0x1040_fffd, 0];
     words.extend(vec![0; tail]);
     words.push(0x0000_000d);
-    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+    kick_rsp(&words);
+}
+
+pub(super) fn kick_rsp(words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_be_bytes).collect();
     with_host(|host| {
         let imem = fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0);
         host.device_fabric
@@ -19,7 +23,7 @@ pub(super) fn start_rsp_wait(tail: usize) {
 }
 
 /// Read from the trace: one long guest slice can cover the signal and the halt.
-fn sp_halted_at() -> Option<u64> {
+pub(super) fn sp_halted_at() -> Option<u64> {
     with_host(|host| {
         let mut trace = host.device_fabric.trace().iter();
         trace

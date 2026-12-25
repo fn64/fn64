@@ -1708,7 +1708,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   section still applies to them.
 - **Waits:** a save or load first steps the session, for at most two fields,
   until no RDP batch, interrupt delivery or private DMA is in flight. A
-  suspended RSP phase is saved as it is.
+  suspended RSP phase is saved as it is, also one that stands still in a counted
+  wait (format 13).
 - **Determinism:** a save encodes the session and then continues from the
   encoded state, so both timelines start from the same machine. The
   `fn64-session` test `a_loaded_session_replays_120_fields_bit_for_bit` compares
@@ -4027,7 +4028,8 @@ pass runs the device queue, then the RSP, then the host kernel, then OS timers.
 Work a pass inserts for the same cycle runs in another pass, so nothing is due
 at the target when the loop returns, unless it holds on missing input. A cycle
 still busy after 4,096 passes traps and names its deadline. Every RSP wait is a
-central deadline: a paced slice, a poll's retry, a graphics task's next chunk.
+central deadline: a paced slice, the end of a counted wait, a poll's retry, a
+graphics task's next chunk.
 The number of times the host stops therefore moves no event.
 
 The experimental issue clock (#1096) fetches only after admission and

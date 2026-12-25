@@ -7,8 +7,10 @@
 //! SGI *Nintendo 64 RSP Programmer's Guide* and MIT Rabbitizer tables; no GPL
 //! runtime implementation was consulted.
 
+mod counted_wait;
 mod poll;
-pub use poll::RspPoll;
+pub use counted_wait::RspCountedWait;
+pub use poll::{RspPoll, RspSliceWait};
 
 use super::context::RspExitReason;
 use super::decode::{

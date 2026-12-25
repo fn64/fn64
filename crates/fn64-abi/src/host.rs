@@ -2336,11 +2336,14 @@ mod simulation_digest {
                 host.rsp_interpreter_state,
                 RspInterpreterStateEvidenceSnapshot::InFlight { .. }
             ) {
-                // A paced phase stops at an exact instruction with its memory
-                // and registers committed, so peers can compare it. The field
-                // exists only then; every other digest keeps its encoding.
-                crate::task_dispatch::with_paced_rsp(|resume_at, steps, machine| {
+                // A paced phase and a counted wait stop at an exact instruction
+                // with their memory and registers committed, so peers can
+                // compare them. The fields exist only then; every other digest
+                // keeps its encoding.
+                crate::task_dispatch::with_paced_rsp(|resume_at, at, steps, machine| {
                     state.field(&resume_at);
+                    // Its tag tells a counted wait from a paced phase.
+                    state.field(&at);
                     state.field(&steps);
                     state.field(machine);
                 })

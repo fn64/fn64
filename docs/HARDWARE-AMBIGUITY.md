@@ -53,6 +53,41 @@ next lane doesn't argue it again and a capture can settle it later.
   loop began. Signals the RSP sets in a resumed slice are published when that
   slice starts, not at their own cycles.
 
+## RSP waits with a counted timeout
+
+- **Decision** (#1160) — A raw kick can wait for a CPU signal and give up after a
+  number of passes. Such a loop never repeats its state, so the rule above does
+  not find it, and the RSP used to count to the end before the CPU ran again.
+  `counted_wait.rs` recognizes a loop of one SP_STATUS read, one mask of its
+  signal bits, one branch out on them, one counter and one branch back on that
+  counter, with NOPs. Any other instruction in it, such as a read of the semaphore,
+  a DMA or a store, makes it no wait. The RSP looks after 64, 128, 256 and so on
+  up to 4,096 steps and then every 4,096. The RSP then stands still
+  (`RspWait::Counted`) until a CPU write changes SP_STATUS or the count is over.
+  The passes in between are added at once, and a pass under way at the write still
+  sees the old status. Signals set in front of the wait, and those set after it,
+  keep their issue cycles.
+- **Why not paced slices** — A paced slice runs up to 4,096 steps ahead of the
+  clock. A signal that the CPU sets and takes back within one is lost, and the count
+  is that far ahead. A wait can stand still because nothing outside the RSP can see
+  it count.
+- **Evidence** — MIT nemu64-test 3.0.0
+  ([rsp/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp/mod.rs),
+  `ParallelRunning`) waits for 10,000 passes and fails if none is left when the
+  CPU answers its first signal.
+- **Limits** — The start of the wait is found with a delay, up to as many steps as
+  the program ran before it and at most 4,096. Until the clock gets there a signal takes
+  effect at that point, and one taken back by then is lost. A wait of fewer passes
+  than that delay runs whole. So does any loop with other instructions. The
+  position inside a pass is not modelled. An IMEM write by the CPU during the wait
+  is seen at the next retry, 65,536 steps after the last.
+- **Affected ROMs** — None known. No such wait was found in `3e82a0ca1dd7` and
+  `b8b0db1259ca` over 10,800 fields, or in `d3b01e935aec`, `e8e3734c5d24`,
+  `1cc9cb70686b`, `d42bf9fd1a49` and `df1b87cac94b` over 3,600, and no column of
+  their field traces changed. The rest of the corpus was not run.
+- **Capture** — Have the CPU set a signal and clear it after a varied number of
+  cycles, and record the passes that the RSP had left.
+
 ## Chunks of a high-level graphics task
 
 - **Decision** — On the issue clock (#1087) a resumable renderer's chunk takes
@@ -70,7 +105,7 @@ next lane doesn't argue it again and a capture can settle it later.
 
 ## Raw RSP signal publication
 
-- **Decision** — For an uninterrupted raw kick, `RspMachine` records the
+- **Decision** — For a raw kick, up to its first polling loop, `RspMachine` records the
   eight signal command pairs at the end of each modeled issue cycle. This
   includes transfer stalls and excludes the bubble after a taken delay slot.
   The issue rules in `fn64_audio::rsp::pipeline` choose pairs before stalls.
@@ -104,7 +139,8 @@ next lane doesn't argue it again and a capture can settle it later.
   Each slice runs when the master clock reaches its first cycle, after every
   device event of that cycle, so its RDRAM accesses happen at most one slice
   early. Signal pairs keep their issue cycles, and the completion time is
-  unchanged. Every other RSP program still runs whole at the kick. The slice
+  unchanged. Every other RSP program still runs whole at the kick, up to the first
+  wait for the CPU. The slice
   length is a host policy.
 - **Evidence** — `df1b87cac94b` kicks its synthesis task while up to ten
   384-byte sample transfers are still on, or queued for, the PI bus. Over 30

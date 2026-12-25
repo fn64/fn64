@@ -1712,6 +1712,59 @@ mod lockstep {
         assert_eq!(digest(), digest());
     }
 
+    /// The same for an RSP that counts passes until the CPU signals (#1160). Peers
+    /// differ if one has counted further.
+    #[cfg(feature = "recomp-rs")]
+    #[test]
+    fn simulation_state_digest_covers_a_counted_wait() {
+        use fn64_cpu_runtime::cpi::{set_issue_timing, TransferPolicy};
+        // Load the passes to wait for from DMEM, then wait for signal 1.
+        const WAIT: [u32; 9] = [
+            0x8c11_0000,
+            0x4010_2000,
+            0x3210_0100,
+            0x1600_0004,
+            0,
+            0x2631_ffff,
+            0x1e20_fffa,
+            0,
+            0x0000_000d,
+        ];
+        fn write(bank: fn64_runtime::RspMemoryBank, words: &[u32]) {
+            let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_be_bytes).collect();
+            let at = fn64_runtime::RspMemAddr::from_parts(bank, 0);
+            let write = |host: &mut crate::HostState| {
+                host.device_fabric.rsp_memory_mut().write_bytes(at, &bytes)
+            };
+            with_host(write).unwrap();
+        }
+        let digest = |clock: Option<TransferPolicy>, passes: u32| {
+            use fn64_runtime::RspMemoryBank::{Dmem, Imem};
+            reset();
+            crate::load_rom(vec![0; 64]);
+            set_issue_timing(clock);
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let (_ingress, _gate) = install_digest_gate(0);
+            write(Imem, &WAIT);
+            write(Dmem, &[passes]);
+            crate::pi::set_live_sp_pc(0);
+            assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+            assert!(crate::task_dispatch::lle_poll_pending());
+            // From here on only the counter tells the peers apart.
+            write(Dmem, &[0]);
+            let digest = simulation_state_digest().expect("a counted wait is comparable");
+            crate::task_dispatch::abandon_lle_poll();
+            set_issue_timing(None);
+            reset();
+            digest
+        };
+        for clock in [None, Some(TransferPolicy::Carry)] {
+            assert_eq!(digest(clock, 9_000), digest(clock, 9_000));
+            assert_ne!(digest(clock, 9_000), digest(clock, 30_000));
+        }
+    }
+
     #[test]
     fn simulation_state_digest_perturbation_matrix() {
         use fn64_runtime::{ControllerPak, Cycles, InMemorySaveStorage, InterruptSource, SaveType};

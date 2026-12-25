@@ -829,6 +829,13 @@ impl RspMachineState {
         self.diagnostic_steps
     }
 
+    /// Leave `passes` passes of a counted wait behind without running them.
+    pub fn skip_passes(&mut self, wait: &crate::rsp::interpreter::RspCountedWait, passes: u64) {
+        let counter = &mut self.architectural.gprs[usize::from(wait.counter)];
+        *counter = counter.wrapping_add((wait.delta as u32).wrapping_mul(passes as u32));
+        self.diagnostic_steps = self.diagnostic_steps.saturating_add(passes * wait.pass_steps);
+    }
+
     /// Refresh fabric-owned transaction and pipeline flags in the RSP snapshot.
     pub fn sync_dpc_transaction_status(&mut self, live_dpc_status: u32) {
         self.architectural

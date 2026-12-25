@@ -112,6 +112,68 @@ fn s2_a_load_replaces_the_cache_tags_and_the_last_word() {
     }
 }
 
+/// #1160: a whole session saved while the RSP stands still in a counted wait, and
+/// loaded after that wait is over. The CPU's signal then finds the passes it would
+/// have found without a save.
+#[test]
+fn s1160_a_session_save_keeps_a_counted_wait() {
+    const PASSES: u32 = 2_000;
+    const SET_SIG1: u32 = 1 << 12;
+    let wait = [
+        0x2411_0000 | PASSES,
+        0x4010_2000, // mfc0 s0, SP_STATUS
+        0x3210_0100, // SIG1
+        0x1600_0004,
+        0,
+        0x2631_ffff, // addiu s1, s1, -1
+        0x1e20_fffa,
+        0,
+        0xac11_0000, // sw s1, 0(zero)
+        0x0000_000d,
+    ];
+    let program = program!(XSIGNAL, xsignal, xsignal_sparse, xsignal_fixed);
+    let step_to = |at: u64| {
+        while crate::sim_time() < at {
+            assert!(crate::run_one_step());
+        }
+    };
+    for clock in [TimingRevision::Block, TimingRevision::Issue] {
+        let run = |save: Save| {
+            let setup = Setup { budget: 64, ..Setup::default() };
+            let _guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+            select_clock(clock);
+            waits::kick_rsp(&wait);
+            step_to(10_000);
+            assert!(crate::task_dispatch::lle_poll_pending());
+            if !matches!(save, Save::None) {
+                let state = capture().expect("a counted wait can be saved");
+                if matches!(save, Save::Loaded) {
+                    step_to(60_000);
+                    assert!(!crate::task_dispatch::lle_poll_pending());
+                    LoadableState::decode(&state).unwrap().restore().unwrap();
+                    assert!(crate::task_dispatch::lle_poll_pending());
+                    assert!(crate::sim_time() < 20_000);
+                }
+            }
+            step_to(20_000);
+            assert!(crate::pi::write_live_device_mmio(SP_STATUS, SET_SIG1));
+            step_to(21_000);
+            assert!(!crate::task_dispatch::lle_poll_pending());
+            let left = with_host(|host| {
+                let memory = host.device_fabric.rsp_memory();
+                let dmem = memory.bank(fn64_runtime::RspMemoryBank::Dmem);
+                u32::from_be_bytes(dmem[..4].try_into().unwrap())
+            });
+            assert!((1..PASSES).contains(&left), "{clock:?} {save:?}: {left}");
+            (left, crate::sim_time(), crate::pi::live_sp_status())
+        };
+        let undisturbed = run(Save::None);
+        for save in [Save::Taken, Save::Loaded] {
+            assert_eq!(run(save), undisturbed, "{clock:?} {save:?}");
+        }
+    }
+}
+
 /// Fields that decode but that no session of this build can hold.
 #[test]
 fn s2_an_impossible_save_is_refused_before_anything_changes() {

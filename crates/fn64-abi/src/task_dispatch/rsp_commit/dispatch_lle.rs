@@ -55,7 +55,8 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 }
 
 mod polling;
-use polling::{PollingTask, RspWait};
+use fn64_audio::rsp::{interpreter::RspSliceWait, rsp_cycles_to_master};
+use polling::{CountedWait, PollingTask, RspWait};
 pub(crate) use polling::{
     abandon_lle_poll, advance_due_rsp_waits, advance_lle_poll, cancel_lle_poll_on_cpu_halt,
     lle_poll_pending, rsp_wait_deadline, take_poll_observation,
@@ -143,6 +144,8 @@ unsafe fn run_segment(
     /// 0.1 ms; see "RSP progress against PI transfers" in
     /// docs/HARDWARE-AMBIGUITY.md for the measured margin.
     const PACED_SLICE_STEPS: u64 = 1 << 12;
+    /// A polling loop that nothing wakes looks again after this many steps.
+    const POLL_RETRY_STEPS: u64 = 1 << 16;
 
     // The HLE renderer records its own preflight boundary. Graphics LLE then
     // bypasses that boundary and forwards raw DPC work directly, so record the
@@ -197,7 +200,8 @@ unsafe fn run_segment(
         Segment::Resume(pending) => pending.audio_task,
         _ => fn64_runtime::OsTaskHeader::from_dmem(&dmem).task_type == M_AUDTASK,
     };
-    let paced = pollable && task_addr.is_none() && audio_task;
+    let raw_kick = pollable && task_addr.is_none();
+    let paced = raw_kick && audio_task;
     let finish_segment = |suspended, steps: u64, interpreter_ns, rdp_ns| {
         #[cfg(feature = "field-costs")]
         fn64_runtime::field_costs::finish_segment(audio_task, paced, suspended, steps);
@@ -239,11 +243,13 @@ unsafe fn run_segment(
         }
     };
     let first_slice = matches!(segment, Segment::Start);
-    let slice_origin = match &segment {
-        Segment::Resume(pending) if pending.wait == RspWait::Paced => pending.next_poll,
-        // Agrees with the fabric, which times this segment's completion.
-        _ if crate::pi::issue_clock() => with_host(|host| host.device_fabric.now().get()),
-        _ => crate::sim_time(),
+    let (slice_origin, counted) = match &segment {
+        Segment::Resume(pending) => match pending.wait {
+            RspWait::Paced => (pending.next_poll, false),
+            RspWait::Counted(wait) => (wait.at, true),
+            RspWait::Poll(_) => (polling::now(), false),
+        },
+        _ => (polling::now(), false),
     };
     if fn64_runtime::rcp_trace::active() {
         fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Segment {
@@ -293,7 +299,9 @@ unsafe fn run_segment(
         // CPU and RDP kept running: every device register is the fabric's.
         if matches!(
             pending.wait,
-            RspWait::Paced | RspWait::Poll(fn64_audio::rsp::interpreter::RspPoll::FrozenDpc)
+            RspWait::Paced
+                | RspWait::Counted(_)
+                | RspWait::Poll(fn64_audio::rsp::interpreter::RspPoll::FrozenDpc)
         ) {
             let fabric = with_host(|host| host.device_fabric.rsp_execution_state());
             machine.overlay_device_execution_state(fabric);
@@ -307,7 +315,7 @@ unsafe fn run_segment(
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
-    if paced || (first_slice && task_addr.is_none()) {
+    if raw_kick {
         machine.capture_signal_writes();
     }
     let mut total_steps = prior_steps;
@@ -346,9 +354,21 @@ unsafe fn run_segment(
             );
             let spent = total_steps - prior_steps + result.steps >= PACED_SLICE_STEPS;
             (result, spent.then_some(RspWait::Paced))
+        } else if raw_kick {
+            let ran = total_steps - prior_steps;
+            let slice = chunk.min(POLL_RETRY_STEPS);
+            let (result, wait) = cached_program.run_watched_slice(pc, &mut machine, slice, ran);
+            let wait = wait.map(|wait| match wait {
+                RspSliceWait::Poll(poll) => RspWait::Poll(poll),
+                RspSliceWait::Counted(wait) => {
+                    let ran = rsp_cycles_to_master(total_rsp_cycles + result.rsp_cycles);
+                    RspWait::Counted(CountedWait { wait, at: slice_origin.saturating_add(ran) })
+                }
+            });
+            (result, wait)
         } else if pollable {
             let (result, poll) =
-                cached_program.run_pollable_slice(pc, &mut machine, chunk.min(1 << 16));
+                cached_program.run_pollable_slice(pc, &mut machine, chunk.min(POLL_RETRY_STEPS));
             (result, poll.map(RspWait::Poll))
         } else {
             (
@@ -458,9 +478,13 @@ unsafe fn run_segment(
     let commit = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Commit);
     dmem = machine.dmem_logical();
     // Retained polls commit at suspension and overlay live CPU state at
-    // resume. An uninterrupted raw kick and a paced slice have one issue-time
-    // origin each.
-    let signals_queued = paced || (first_slice && task_addr.is_none() && wait.is_none());
+    // resume. An uninterrupted raw kick, a paced slice and what runs up to or
+    // from a counted wait have one issue-time origin each.
+    let signals_queued = match wait {
+        Some(RspWait::Poll(_)) => false,
+        Some(RspWait::Paced | RspWait::Counted(_)) => true,
+        None => paced || counted || (first_slice && raw_kick),
+    };
     let signal_writes = if signals_queued {
         machine.take_signal_writes()
     } else {
@@ -594,6 +618,14 @@ unsafe fn run_segment(
         }
         crate::pi::publish_live_sp_signals(total_rsp_cycles, &signal_writes)
             .unwrap_or_else(|error| panic!("suspended RSP signals: {error}"));
+        let ran_to =
+            slice_origin.saturating_add(rsp_cycles_to_master(total_rsp_cycles));
+        let next_poll = match wait {
+            RspWait::Counted(wait) => {
+                wait.ends_at().min(ran_to + rsp_cycles_to_master(POLL_RETRY_STEPS))
+            }
+            RspWait::Paced | RspWait::Poll(_) => ran_to,
+        };
         polling::suspend(Box::new(PollingTask {
             owner,
             audio_task,
@@ -608,8 +640,7 @@ unsafe fn run_segment(
             initial_imem,
             initial_generation,
             replacements,
-            next_poll: slice_origin
-                .saturating_add(fn64_audio::rsp::rsp_cycles_to_master(total_rsp_cycles)),
+            next_poll,
         }));
         #[cfg(feature = "field-costs")]
         drop(commit);

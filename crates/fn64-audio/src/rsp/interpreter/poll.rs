@@ -12,6 +12,16 @@ pub enum RspPoll {
 }
 fn64_runtime::state_enum!(RspPoll { 0 => Signal, 1 => ReadDma, 2 => FrozenDpc });
 
+/// What an exhausted slice was found to wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RspSliceWait {
+    Poll(RspPoll),
+    Counted(RspCountedWait),
+}
+
+/// The last steps of a slice, which look for a stable loop.
+const TAIL: u64 = 64;
+
 impl CachedImemProgram {
     /// The tail of an exhausted slice is single-stepped to prove that a
     /// complete loop returns to the same PC, registers, DMEM and DPC queue.
@@ -22,14 +32,58 @@ impl CachedImemProgram {
         machine: &mut RspMachine<'_>,
         budget: u64,
     ) -> (InterpreterResult, Option<RspPoll>) {
-        const TAIL: u64 = 64;
         if budget <= TAIL {
             return (run_cached_imem(self, pc, machine, budget), None);
         }
-        let mut result = run_cached_imem(self, pc, machine, budget - TAIL);
+        let result = run_cached_imem(self, pc, machine, budget - TAIL);
         if result.reason != RspExitReason::StepLimit {
             return (result, None);
         }
+        self.run_tail(result, machine, budget)
+    }
+
+    /// [`Self::run_pollable_slice`], which stops at a counted wait as well. It
+    /// looks for one after `ran` steps, the steps of this run so far, and then
+    /// whenever the run has doubled, at least every `EVERY` steps: a wait
+    /// that starts early is found before it has gone on for long. Looking changes
+    /// nothing, so the tail comes where it did.
+    pub fn run_watched_slice(
+        &self,
+        pc: u32,
+        machine: &mut RspMachine<'_>,
+        budget: u64,
+        ran: u64,
+    ) -> (InterpreterResult, Option<RspSliceWait>) {
+        const EVERY: u64 = 1 << 12;
+        if budget <= TAIL {
+            return (run_cached_imem(self, pc, machine, budget), None);
+        }
+        let mut result = InterpreterResult {
+            reason: RspExitReason::StepLimit,
+            pc,
+            steps: 0,
+            rsp_cycles: 0,
+        };
+        while result.steps < budget - TAIL {
+            if let Some(wait) = self.measured_counted_wait(&mut result, machine) {
+                return (result, Some(RspSliceWait::Counted(wait)));
+            }
+            let steps = (ran + result.steps).clamp(TAIL, EVERY).min(budget - TAIL - result.steps);
+            result = append(result, run_cached_imem(self, result.pc, machine, steps));
+            if result.reason != RspExitReason::StepLimit {
+                return (result, None);
+            }
+        }
+        let (result, poll) = self.run_tail(result, machine, budget);
+        (result, poll.map(RspSliceWait::Poll))
+    }
+
+    fn run_tail(
+        &self,
+        mut result: InterpreterResult,
+        machine: &mut RspMachine<'_>,
+        budget: u64,
+    ) -> (InterpreterResult, Option<RspPoll>) {
         let start = result.pc;
         let registers = machine.snapshot_architectural_state();
         let dmem = machine.dmem_logical();
@@ -87,7 +141,7 @@ impl CachedImemProgram {
     }
 }
 
-fn append(previous: InterpreterResult, mut next: InterpreterResult) -> InterpreterResult {
+pub(super) fn append(previous: InterpreterResult, mut next: InterpreterResult) -> InterpreterResult {
     next.steps += previous.steps;
     next.rsp_cycles += previous.rsp_cycles;
     next

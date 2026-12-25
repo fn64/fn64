@@ -44,7 +44,8 @@ use std::collections::HashMap;
 /// Version 11 stores LLbit instead of an address and a width.
 /// Version 12 stores what the SP DMA registers read as, instead of the last
 /// lengths written.
-pub const FORMAT_VERSION: u32 = 12;
+/// Version 13 adds the counted wait of an RSP phase.
+pub const FORMAT_VERSION: u32 = 13;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
