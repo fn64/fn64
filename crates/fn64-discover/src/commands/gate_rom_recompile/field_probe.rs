@@ -1615,6 +1615,7 @@ mod tests {
                 bytes_sha256: bytes_sha.to_owned(),
                 bytes: vec![0; 8],
                 seed_roots: roots,
+                generation: 0,
             }],
         };
         let args_with = |extra: &[&str]| {

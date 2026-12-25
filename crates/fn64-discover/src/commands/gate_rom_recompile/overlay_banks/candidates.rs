@@ -868,6 +868,7 @@ mod tests {
             bytes_sha256: sha,
             bytes,
             seed_roots,
+            generation: 0,
         }
     }
 
