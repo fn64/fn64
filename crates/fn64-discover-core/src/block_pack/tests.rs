@@ -884,15 +884,28 @@ fn main() {{
     }
 
     fn extract_match_arm(src: &str, pc: u32) -> &str {
-        let header = format!("        {pc:#010X} => {{\n");
-        let start = src
-            .find(&header)
-            .unwrap_or_else(|| panic!("missing match arm for {pc:#010X}:\n{src}"));
-        let body = &src[start + header.len()..];
-        let end = body
+        let exact = format!("        {pc:#010X} => {{\n");
+        let (arm_tail, merged) = if let Some(start) = src.find(&exact) {
+            (&src[start + exact.len()..], false)
+        } else {
+            let range_end = format!("..={pc:#010X} => {{\n");
+            let arm_start = src
+                .find(&range_end)
+                .unwrap_or_else(|| panic!("missing match arm for {pc:#010X}:\n{src}"));
+            (&src[arm_start + range_end.len()..], true)
+        };
+        let end = arm_tail
             .find("\n        }\n")
             .unwrap_or_else(|| panic!("unterminated match arm for {pc:#010X}:\n{src}"));
-        &body[..end]
+        let arm = &arm_tail[..end];
+        if !merged {
+            return arm;
+        }
+        let comment = format!("            // {pc:#010X}: ");
+        let word_start = arm
+            .find(&comment)
+            .unwrap_or_else(|| panic!("missing word section for {pc:#010X}:\n{arm}"));
+        &arm[word_start..]
     }
 
     #[test]
@@ -1031,13 +1044,17 @@ fn main() {{
                 .unwrap_or_else(|| panic!("unterminated branch-likely taken block:\n{branch_arm}"));
 
             assert!(
+                src.contains(&format!("let expected_bank = BankId::new({BANK_A:#018X});")),
+                "shard must bind expected_bank to {BANK_A:#018X}:\n{src}"
+            );
+            assert!(
                 !before_taken.contains("ReservedInstruction")
                     && !before_taken.contains("BlockExit::Fault"),
                 "delay-slot fault must not execute before branch-likely condition:\n{branch_arm}"
             );
             assert!(
                 taken_body.contains(&format!(
-                    "at: ExecutionKey::new(BankId::new({BANK_A:#018X}), GuestPc::new({delay_pc:#010X})),"
+                    "at: ExecutionKey::new(expected_bank, GuestPc::new({delay_pc:#010X})),"
                 )),
                 "branch arm taken path must fault at delay-slot PC {delay_pc:#010X}:\n{taken_body}"
             );
