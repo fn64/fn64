@@ -302,6 +302,18 @@ struct Identity {
     observed_plan_digest: ObservedPlanDigest,
 }
 
+impl Identity {
+    /// Whether two identities share the same engine, clock, profile, overlay
+    /// policy, and capture policy (ignoring `observed_plan_digest`).
+    fn matches_engine(&self, other: &Self) -> bool {
+        self.timing_revision == other.timing_revision
+            && self.engine_revision == other.engine_revision
+            && self.profile == other.profile
+            && self.overlays == other.overlays
+            && self.capture_policy == other.capture_policy
+    }
+}
+
 type CacheIdentity = Identity;
 
 #[derive(Serialize, Deserialize)]
@@ -393,6 +405,24 @@ impl Cache {
         self.dir(sha).join("observed")
     }
 
+    /// Staged observed-plan upgrade candidate for `sha`, compiled and trialed
+    /// without retiring the currently active working native build.
+    fn refresh_dir(&self, sha: &str) -> PathBuf {
+        self.dir(sha).join("refresh")
+    }
+
+    fn refresh_executable(&self, sha: &str) -> PathBuf {
+        self.refresh_dir(sha).join(format!("fn64-{sha}"))
+    }
+
+    fn refresh_receipt(&self, sha: &str) -> PathBuf {
+        self.refresh_dir(sha).join(format!("fn64-{sha}.json"))
+    }
+
+    fn refresh_trial_file(&self, sha: &str) -> PathBuf {
+        self.refresh_dir(sha).join("trial.json")
+    }
+
     /// Whether this engine could have stored a build here.
     fn has_any(&self) -> bool {
         !self.revision.is_empty() && exists(&self.root).unwrap_or(false)
@@ -462,40 +492,92 @@ impl Cache {
         serde_json::from_slice(&std::fs::read(self.receipt(sha)).ok()?).ok()
     }
 
-    fn standing(&self, sha: &str) -> Standing {
-        let expected = self.identity_for(sha);
-        let failure = std::fs::read(self.failure(sha))
+    fn read_refresh_receipt(&self, sha: &str) -> Option<Receipt> {
+        serde_json::from_slice(&std::fs::read(self.refresh_receipt(sha)).ok()?).ok()
+    }
+
+    fn read_failure(&self, sha: &str) -> Option<FailureRecord> {
+        std::fs::read(self.failure(sha))
             .ok()
             .and_then(|text| serde_json::from_slice::<FailureRecord>(&text).ok())
-            .filter(|failure| failure.schema == FAILURE_SCHEMA && failure.identity == expected);
-        // First: a build that crashed at the start is still there.
-        if let Some(failure) = failure {
-            return Standing::Failed(failure.reason);
-        }
-        let Some(build) = self.intact(sha) else {
-            return match self.read_receipt(sha) {
-                Some(_) => Standing::Stale,
-                None => Standing::Missing,
+            .filter(|failure| failure.schema == FAILURE_SCHEMA)
+    }
+
+    fn standing(&self, sha: &str) -> Standing {
+        let expected = self.identity_for(sha);
+        self.standing_for(sha, &expected)
+    }
+
+    fn standing_for(&self, sha: &str, expected: &CacheIdentity) -> Standing {
+        let failure_record = self.read_failure(sha);
+        let failure_for_expected = failure_record
+            .as_ref()
+            .filter(|failure| failure.identity == *expected);
+
+        if let Some(build) = self.intact_exact(sha, expected) {
+            // First: a build that crashed at the start is still there.
+            if let Some(failure) = failure_for_expected {
+                return Standing::Failed(failure.reason.clone());
+            }
+            let executable = &build.executable_sha256;
+            let trials = self.trials(sha, executable);
+            return if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
+                // Nobody recorded a failure if fn64 itself ended every time.
+                Standing::Failed(format!("{} tests of it did not finish", trials.attempts))
+            } else if trials.passed.is_none() {
+                Standing::Untried
+            } else if std::fs::read_to_string(self.declined(sha))
+                .is_ok_and(|text| text == *executable)
+            {
+                Standing::Declined
+            } else {
+                Standing::Current
             };
-        };
-        let executable = &build.executable_sha256;
-        let trials = self.trials(sha, executable);
-        if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
-            // Nobody recorded a failure if fn64 itself ended every time.
-            Standing::Failed(format!("{} tests of it did not finish", trials.attempts))
-        } else if trials.passed.is_none() {
-            Standing::Untried
-        } else if std::fs::read_to_string(self.declined(sha)).is_ok_and(|text| text == *executable)
-        {
-            Standing::Declined
-        } else {
-            Standing::Current
+        }
+
+        // N2: If a working, trial-passed native build already exists for this
+        // engine and only `observed_plan_digest` differs, keep the working
+        // native build active while compiling and trialing the upgrade in the
+        // background (`RefreshObserved` / `RefreshUntried`).
+        if let Some(active) = self.has_working_native(sha, expected, failure_record.as_ref()) {
+            if std::fs::read_to_string(self.declined(sha))
+                .is_ok_and(|text| text == active.executable_sha256)
+            {
+                return Standing::Declined;
+            }
+            if expected.observed_plan_digest.is_none() || failure_for_expected.is_some() {
+                return Standing::Current;
+            }
+            if let Some(candidate) = self.intact_refresh(sha, expected) {
+                let trials = self.refresh_trials(sha, &candidate.executable_sha256);
+                if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
+                    return Standing::Current;
+                }
+                return Standing::RefreshUntried;
+            }
+            return Standing::RefreshObserved;
+        }
+
+        if let Some(failure) = failure_for_expected {
+            return Standing::Failed(failure.reason.clone());
+        }
+        match self.read_receipt(sha) {
+            Some(_) => Standing::Stale,
+            None => Standing::Missing,
         }
     }
 
     /// What the trials of `executable`, the build of `sha`, came to so far.
     fn trials(&self, sha: &str, executable: &str) -> TrialRecord {
-        std::fs::read(self.trial_file(sha))
+        self.trials_at(&self.trial_file(sha), executable)
+    }
+
+    fn refresh_trials(&self, sha: &str, executable: &str) -> TrialRecord {
+        self.trials_at(&self.refresh_trial_file(sha), executable)
+    }
+
+    fn trials_at(&self, path: &Path, executable: &str) -> TrialRecord {
+        std::fs::read(path)
             .ok()
             .and_then(|text| serde_json::from_slice::<TrialRecord>(&text).ok())
             .filter(|record| {
@@ -511,10 +593,19 @@ impl Cache {
 
     /// Whole or not at all, so a launch never reads half of it.
     fn record_trial(&self, sha: &str, record: &TrialRecord) -> std::io::Result<()> {
+        self.record_trial_at(&self.trial_file(sha), record)
+    }
+
+    fn record_refresh_trial(&self, sha: &str, record: &TrialRecord) -> std::io::Result<()> {
+        self.own(&self.refresh_dir(sha))?;
+        self.record_trial_at(&self.refresh_trial_file(sha), record)
+    }
+
+    fn record_trial_at(&self, path: &Path, record: &TrialRecord) -> std::io::Result<()> {
         use std::io::Write as _;
-        let fresh = self.trial_file(sha).with_extension("new");
+        let fresh = path.with_extension("new");
         new_file(&fresh)?.write_all(&serde_json::to_vec_pretty(record)?)?;
-        std::fs::rename(fresh, self.trial_file(sha))
+        std::fs::rename(fresh, path)
     }
 
     /// Give a finished build that failed its trials, or crashed for the player,
@@ -543,14 +634,37 @@ impl Cache {
         new_file(&self.declined(sha))?.write_all(build.executable_sha256.as_bytes())
     }
 
+    #[cfg(test)]
     fn record_failure(&self, sha: &str, reason: &str) -> std::io::Result<()> {
+        self.record_failure_for(sha, self.identity_for(sha), reason)
+    }
+
+    /// N1: Bind every failure record to the exact `CacheIdentity` (including
+    /// the exact `observed_plan_digest`) that was actually built or tried, so
+    /// a newer `observed/plan.json` written while a build was in flight is
+    /// never poisoned by the older plan's failure.
+    fn record_failure_for(
+        &self,
+        sha: &str,
+        identity: CacheIdentity,
+        reason: &str,
+    ) -> std::io::Result<()> {
         use std::io::Write as _;
         let record = FailureRecord {
             schema: FAILURE_SCHEMA.to_owned(),
-            identity: self.identity_for(sha),
+            identity,
             reason: reason.to_owned(),
         };
         new_file(&self.failure(sha))?.write_all(&serde_json::to_vec_pretty(&record)?)
+    }
+
+    fn clear_refresh(&self, sha: &str) -> std::io::Result<()> {
+        let dir = self.refresh_dir(sha);
+        if exists(&dir)? {
+            self.own(&dir)?;
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
     }
 
     /// The builder's `TMPDIR` for `sha`, holding only shards this engine
@@ -609,6 +723,10 @@ impl Cache {
         match lock.try_lock() {
             Ok(()) => {
                 remove_stagings(&self.dir(sha))?;
+                let expected = self.identity_for(sha);
+                if self.intact_refresh(sha, &expected).is_none() {
+                    self.clear_refresh(sha)?;
+                }
                 self.prune_scratch(sha)
             }
             Err(TryLockError::WouldBlock) => Ok(()),
@@ -616,14 +734,57 @@ impl Cache {
         }
     }
 
-    /// The receipt of the native game for `sha`, if this engine built it and it
-    /// is intact.
+    /// The receipt of the native game for `sha`, if this engine built it with
+    /// the exact current identity (including `observed_plan_digest`) and it is
+    /// intact.
     fn intact(&self, sha: &str) -> Option<Receipt> {
+        self.intact_exact(sha, &self.identity_for(sha))
+    }
+
+    fn intact_exact(&self, sha: &str, expected: &CacheIdentity) -> Option<Receipt> {
         let receipt = self.read_receipt(sha)?;
-        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != self.identity_for(sha) {
+        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != *expected {
             return None;
         }
         let bytes = std::fs::read(self.executable(sha)).ok()?;
+        (hex_digest(&bytes) == receipt.executable_sha256).then_some(receipt)
+    }
+
+    /// Whether an intact, trial-passed native build for `sha` exists for the
+    /// same engine/clock/profile/overlay/capture policy (even if its
+    /// `observed_plan_digest` differs from `expected`), and has not itself been
+    /// ruled out by a failure record for its own identity.
+    fn has_working_native(
+        &self,
+        sha: &str,
+        expected: &CacheIdentity,
+        failure: Option<&FailureRecord>,
+    ) -> Option<Receipt> {
+        let receipt = self.read_receipt(sha)?;
+        if receipt.schema != RECEIPT_SCHEMA || !receipt.identity.matches_engine(expected) {
+            return None;
+        }
+        if failure.is_some_and(|record| record.identity == receipt.identity) {
+            return None;
+        }
+        let bytes = std::fs::read(self.executable(sha)).ok()?;
+        if hex_digest(&bytes) != receipt.executable_sha256 {
+            return None;
+        }
+        self.trials(sha, &receipt.executable_sha256)
+            .passed
+            .is_some()
+            .then_some(receipt)
+    }
+
+    /// An intact staged observed-plan upgrade candidate for `expected` waiting
+    /// in `refresh/` for its out-of-sight trial before atomic swap-in.
+    fn intact_refresh(&self, sha: &str, expected: &CacheIdentity) -> Option<Receipt> {
+        let receipt = self.read_refresh_receipt(sha)?;
+        if receipt.schema != RECEIPT_SCHEMA || receipt.identity != *expected {
+            return None;
+        }
+        let bytes = std::fs::read(self.refresh_executable(sha)).ok()?;
         (hex_digest(&bytes) == receipt.executable_sha256).then_some(receipt)
     }
 
@@ -666,6 +827,32 @@ impl Cache {
         Ok(())
     }
 
+    /// Stage an observed-plan upgrade build into `refresh/` without touching
+    /// the active working native executable, its receipt, or its trial record.
+    /// Needs the build lock.
+    fn commit_refresh(&self, sha: &str, built: &Path) -> std::io::Result<()> {
+        self.clear_refresh(sha)?;
+        self.own(&self.refresh_dir(sha))?;
+        std::fs::rename(built, self.refresh_executable(sha))?;
+        std::fs::rename(built.with_extension("json"), self.refresh_receipt(sha))?;
+        Ok(())
+    }
+
+    /// Atomically swap a trial-passed `refresh/` upgrade build over the active
+    /// native build. Needs both the build lock and the publish lock.
+    fn promote_refresh(&self, sha: &str, record: &TrialRecord) -> std::io::Result<()> {
+        self.record_refresh_trial(sha, record)?;
+        std::fs::rename(self.refresh_executable(sha), self.executable(sha))?;
+        std::fs::rename(self.refresh_receipt(sha), self.receipt(sha))?;
+        std::fs::rename(self.refresh_trial_file(sha), self.trial_file(sha))?;
+        let _ = self.clear_refresh(sha);
+        let failure = remove_if_there(&self.failure(sha));
+        if let Err(error) = failure.and(native_start::forget(&self.dir(sha), None)) {
+            eprintln!("[fn64-shell] cannot forget an earlier build's failure: {error}");
+        }
+        Ok(())
+    }
+
     /// The native game for `sha`, held for a launch: it cannot be replaced
     /// before the caller becomes it, which closes the lock, or gives up. What
     /// its earlier starts came to can rule it out: see [`crate::native_start`].
@@ -676,7 +863,7 @@ impl Cache {
         let lock = self.lock_file(sha, PUBLISH_LOCK)?;
         lock.lock()?;
         match self.standing(sha) {
-            Standing::Current => {}
+            Standing::Current | Standing::RefreshObserved | Standing::RefreshUntried => {}
             Standing::Declined => return Ok(Err(NotNative::Declined)),
             Standing::Missing | Standing::Stale | Standing::Untried | Standing::Failed(_) => {
                 return Ok(Err(NotNative::NoBuild));
@@ -695,7 +882,8 @@ impl Cache {
                 return Ok(Err(NotNative::CrashedEarly));
             }
             Next::Never => {
-                self.record_failure(sha, native_start::CRASHED_TWICE)?;
+                // N1: record the crash against the exact build identity that crashed.
+                self.record_failure_for(sha, receipt.identity, native_start::CRASHED_TWICE)?;
                 native_start::forget(&self.dir(sha), None)?;
                 return Ok(Err(NotNative::NoBuild));
             }
@@ -728,7 +916,10 @@ impl Cache {
         lock.lock()?;
         let standing = self.standing(sha);
         let refusal = match &standing {
-            Standing::Current | Standing::Declined => {
+            Standing::Current
+            | Standing::RefreshObserved
+            | Standing::RefreshUntried
+            | Standing::Declined => {
                 let Some(build) = self.read_receipt(sha) else {
                     return Ok(gone());
                 };
@@ -1042,11 +1233,18 @@ impl From<&Standing> for Phase {
         match standing {
             Standing::Missing | Standing::Stale => Self::InstantReady,
             Standing::Untried => Self::Untried,
-            Standing::Current => Self::Ready,
+            Standing::Current | Standing::RefreshObserved | Standing::RefreshUntried => Self::Ready,
             Standing::Declined => Self::Declined,
             Standing::Failed(reason) => Self::Failed(reason.clone()),
         }
     }
+}
+
+fn is_refresh_standing(standing: &Standing) -> bool {
+    matches!(
+        standing,
+        Standing::RefreshObserved | Standing::RefreshUntried
+    )
 }
 
 #[derive(Deserialize)]
@@ -1231,7 +1429,11 @@ impl State {
         let waiting = self.waiting.iter().find(|job| job.key == rom);
         let work = running.as_ref().or(waiting).map(|job| job.work);
         self.waiting.retain(|job| job.key != rom);
-        let phase = work.map_or(Phase::InstantReady, Phase::without);
+        let phase = if self.standings.get(rom).is_some_and(is_refresh_standing) {
+            Phase::Ready
+        } else {
+            work.map_or(Phase::InstantReady, Phase::without)
+        };
         self.phases.insert(rom.to_path_buf(), phase);
     }
 
@@ -1261,8 +1463,12 @@ enum Stop {
     /// By something other than the game, such as a full disk. This process
     /// does not try again unasked, a later one does.
     Failed(String),
-    /// The compiler's verdict on the game, recorded for this engine.
-    Rejected(String),
+    /// The compiler's or trial's verdict on the game, recorded against the
+    /// exact `identity` (including `observed_plan_digest`) that was built/tried.
+    Rejected {
+        reason: String,
+        identity: CacheIdentity,
+    },
 }
 
 impl From<String> for Stop {
@@ -1356,22 +1562,38 @@ impl Shared {
                 if job.reason.is_automatic() {
                     job.order = order;
                 }
-            } else if matches!(
-                state.phases.get(&game.path),
-                Some(Phase::InstantReady | Phase::Untried)
-            ) {
-                let due = state.standings.get(&game.path).and_then(|standing| {
-                    Work::after(standing).zip(aot_policy::reason_to_build(game.source, standing))
-                });
-                if let Some((work, reason)) = due {
-                    let phase = Phase::waiting_for(work);
-                    state.phases.insert(game.path.clone(), phase);
-                    state.waiting.push(Job {
-                        key: game.path.clone(),
-                        work,
-                        reason,
-                        order,
+            } else {
+                let in_flight = state
+                    .running
+                    .iter()
+                    .any(|run| !run.cancelled && run.build.job.key == game.path);
+                let is_refresh = state
+                    .standings
+                    .get(&game.path)
+                    .is_some_and(is_refresh_standing);
+                let eligible = !in_flight
+                    && (is_refresh
+                        || matches!(
+                            state.phases.get(&game.path),
+                            Some(Phase::InstantReady | Phase::Untried)
+                        ));
+                if eligible {
+                    let due = state.standings.get(&game.path).and_then(|standing| {
+                        Work::after(standing)
+                            .zip(aot_policy::reason_to_build(game.source, standing))
                     });
+                    if let Some((work, reason)) = due {
+                        if !is_refresh {
+                            let phase = Phase::waiting_for(work);
+                            state.phases.insert(game.path.clone(), phase);
+                        }
+                        state.waiting.push(Job {
+                            key: game.path.clone(),
+                            work,
+                            reason,
+                            order,
+                        });
+                    }
                 }
             }
             state.shelf.push(game);
@@ -1403,7 +1625,9 @@ impl Shared {
                 Step::Start(rom, pace) => self.start(state, &rom, pace),
                 Step::PutBack(rom) => {
                     let job = state.kill(&rom).expect("only live builds are put back");
-                    state.phases.insert(rom, Phase::waiting_for(job.work));
+                    if !state.standings.get(&rom).is_some_and(is_refresh_standing) {
+                        state.phases.insert(rom, Phase::waiting_for(job.work));
+                    }
                     state.waiting.push(job);
                     // Even if that game is over before this process ended.
                     state.closing |= state.finishing;
@@ -1436,8 +1660,10 @@ impl Shared {
         let path = rom.to_path_buf();
         if let Err(error) = spawn("fn64-aot-build", move || shared.run(&path, work, pace)) {
             state.running.pop();
-            let phase = Phase::Failed(format!("cannot start a build: {error}"));
-            state.phases.insert(rom.to_path_buf(), phase);
+            if !state.standings.get(rom).is_some_and(is_refresh_standing) {
+                let phase = Phase::Failed(format!("cannot start a build: {error}"));
+                state.phases.insert(rom.to_path_buf(), phase);
+            }
         }
     }
 
@@ -1473,7 +1699,7 @@ impl Shared {
         let running = state.running.remove(at);
         let standing = match result {
             Ok(standing) => Some(standing),
-            Err(Stop::Failed(reason) | Stop::Rejected(reason)) if !running.cancelled => {
+            Err(Stop::Failed(reason) | Stop::Rejected { reason, .. }) if !running.cancelled => {
                 Some(Standing::Failed(reason))
             }
             Err(_) => None,
@@ -1495,7 +1721,11 @@ impl Shared {
             let phase = match (next, job) {
                 (Some(work), Some(job)) => {
                     state.waiting.push(Job { work, ..job });
-                    Some(Phase::waiting_for(work))
+                    Some(if is_refresh_standing(&standing) {
+                        Phase::Ready
+                    } else {
+                        Phase::waiting_for(work)
+                    })
                 }
                 // The player stopped it: see [`State::stop`].
                 (Some(_), None) if !state.standings.contains_key(rom) => None,
@@ -1529,7 +1759,9 @@ impl Shared {
 
     fn progress(&self, rom: &Path, phase: Phase) {
         let mut state = self.state();
-        if state.live(rom).is_some() {
+        if state.live(rom).is_some()
+            && !state.standings.get(rom).is_some_and(is_refresh_standing)
+        {
             state.phases.insert(rom.to_path_buf(), phase);
         }
         drop(state);
@@ -1579,6 +1811,7 @@ impl Shared {
                 standing = self.cache.standing(sha);
             }
         }
+        let is_refresh = is_refresh_standing(&standing);
         let failed = matches!(standing, Standing::Failed(_));
         let due = if failed {
             Some(Work::Build)
@@ -1589,8 +1822,8 @@ impl Shared {
             return Ok(standing);
         }
         let result = match work {
-            Work::Build => self.compile(engine, rom, &image, pace),
-            Work::Trial => self.try_out(engine, rom, &image),
+            Work::Build => self.compile(engine, rom, &image, pace).map(Some),
+            Work::Trial => self.try_out(engine, rom, &image, is_refresh),
         };
         // First, so there is room for the record.
         if work == Work::Build && !matches!(result, Err(Stop::Interrupted)) {
@@ -1598,20 +1831,58 @@ impl Shared {
                 eprintln!("[fn64-shell] cannot remove a build's scratch folder: {error}");
             }
         }
-        if let Err(Stop::Rejected(reason)) = &result {
-            if let Err(error) = self.cache.record_failure(sha, reason) {
-                eprintln!("[fn64-shell] cannot record a failed native build: {error}");
+        match result {
+            Ok(Some(built_identity)) => {
+                // Verify readback against the exact identity we just produced
+                // so a concurrent `observed/plan.json` update during the build
+                // is not misreported as readback corruption.
+                let readback = self.cache.standing_for(sha, &built_identity);
+                if Work::after(&readback) == Some(work) {
+                    return Err(Stop::Failed(
+                        "its native game cannot be read back".to_owned(),
+                    ));
+                }
+                Ok(self.cache.standing(sha))
             }
+            Ok(None) => Ok(self.cache.standing(sha)),
+            Err(Stop::Rejected { reason, identity }) => {
+                // N1: record failure against the exact identity that was built/tried.
+                if let Err(error) = self.cache.record_failure_for(sha, identity.clone(), &reason) {
+                    eprintln!("[fn64-shell] cannot record a failed native build: {error}");
+                }
+                let after = self.cache.standing(sha);
+                if matches!(
+                    after,
+                    Standing::Current | Standing::RefreshObserved | Standing::RefreshUntried
+                ) {
+                    eprintln!(
+                        "[fn64-shell] native refresh build of {} failed (keeping active native build): {reason}",
+                        rom.display()
+                    );
+                    Ok(after)
+                } else if !matches!(after, Standing::Failed(_)) {
+                    // A newer observed plan arrived while this build was failing;
+                    // the newer plan was never built and must not be marked Failed.
+                    eprintln!(
+                        "[fn64-shell] native build of {} failed on an older observed plan (retrying newer plan): {reason}",
+                        rom.display()
+                    );
+                    Ok(after)
+                } else {
+                    Err(Stop::Rejected { reason, identity })
+                }
+            }
+            Err(Stop::Failed(reason)) if is_refresh => {
+                // Transient error during a background refresh keeps the active
+                // working native build intact and lets a later process retry.
+                eprintln!(
+                    "[fn64-shell] native refresh build of {} stopped (keeping active native build): {reason}",
+                    rom.display()
+                );
+                Ok(Standing::Current)
+            }
+            Err(stop) => Err(stop),
         }
-        result?;
-        let standing = self.cache.standing(sha);
-        // Doing it again would not end.
-        if Work::after(&standing) == Some(work) {
-            return Err(Stop::Failed(
-                "its native game cannot be read back".to_owned(),
-            ));
-        }
-        Ok(standing)
     }
 
     /// The interleaving closed here: the player stops a build and asks for it
@@ -1743,48 +2014,100 @@ impl Shared {
         engine: &Engine,
         rom: &Path,
         image: &RomImage,
-    ) -> Result<(), Stop> {
+        is_refresh: bool,
+    ) -> Result<Option<CacheIdentity>, Stop> {
         const WHAT: &str = "cannot record a trial";
         let sha = &image.sha256;
         let dir = self.cache.dir(sha);
         engine.check_space(&dir)?;
         remove_stagings(&dir).map_err(io("cannot clean the native cache folder"))?;
-        let build = self.cache.intact(sha).ok_or(Stop::Interrupted)?;
-        let mut record = self.cache.trials(sha, &build.executable_sha256);
+        let expected = self.cache.identity_for(sha);
+        let (build, executable) = if is_refresh {
+            let Some(cand) = self.cache.intact_refresh(sha, &expected) else {
+                // `observed/plan.json` changed before this trial started.
+                return Ok(None);
+            };
+            (cand, self.cache.refresh_executable(sha))
+        } else {
+            let build = self.cache.intact(sha).ok_or(Stop::Interrupted)?;
+            (build, self.cache.executable(sha))
+        };
+        let built_identity = build.identity.clone();
+        let mut record = if is_refresh {
+            self.cache.refresh_trials(sha, &build.executable_sha256)
+        } else {
+            self.cache.trials(sha, &build.executable_sha256)
+        };
+        let save_trial = |record: &TrialRecord| {
+            if is_refresh {
+                self.cache.record_refresh_trial(sha, record)
+            } else {
+                self.cache.record_trial(sha, record)
+            }
+        };
         // Counted before it runs: a trial that takes this process or the whole
         // computer down must not come back forever.
         record.attempts += 1;
-        self.cache.record_trial(sha, &record).map_err(io(WHAT))?;
+        save_trial(&record).map_err(io(WHAT))?;
         let log = dir.join("trial.log");
         let errors = new_file(&log).map_err(io("cannot create the trial log"))?;
-        let play = |native| self.play_out_of_sight(engine, rom, image, native, &errors);
+        let play = |native| {
+            self.play_out_of_sight(engine, rom, image, &executable, native, &errors)
+        };
         let verdict = play(true).and_then(|native| aot_trial::judge(native, || play(false)));
         match verdict {
             Ok(Verdict::Passed { flat }) => {
                 let fields = aot_trial::FIELDS;
                 record.passed = Some(Passed { fields, flat });
-                // First: once it is recorded, another process may start the
-                // game, and this one may end.
                 let _ = std::fs::remove_file(log);
-                self.cache.record_trial(sha, &record).map_err(io(WHAT))?;
+                if is_refresh {
+                    let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
+                    // Same interleaving closure as `compile`: never promote a
+                    // refresh build after cancellation/shutdown reached it.
+                    let mut state = self.state();
+                    self.advance(&mut state);
+                    self.uninterrupted(&mut state, rom)?;
+                    self.cache
+                        .promote_refresh(sha, &record)
+                        .map_err(io("cannot promote upgraded native build"))?;
+                    drop(state);
+                } else {
+                    // First: once it is recorded, another process may start the
+                    // game, and this one may end.
+                    save_trial(&record).map_err(io(WHAT))?;
+                }
                 println!(
                     "[fn64-shell] the native build of {} played its first {fields} fields{}",
                     rom.display(),
                     if flat { ", without a picture yet" } else { "" }
                 );
-                Ok(())
+                Ok(Some(built_identity))
             }
-            Ok(Verdict::Refused(reason)) => Err(Stop::Rejected(reason)),
-            Ok(Verdict::Undecided(reason)) if record.attempts >= aot_trial::ATTEMPTS => Err(
-                Stop::Rejected(format!("{reason}, {} times in a row", record.attempts)),
-            ),
+            Ok(Verdict::Refused(reason)) => {
+                if is_refresh {
+                    let _ = self.cache.clear_refresh(sha);
+                }
+                Err(Stop::Rejected {
+                    reason,
+                    identity: built_identity,
+                })
+            }
+            Ok(Verdict::Undecided(reason)) if record.attempts >= aot_trial::ATTEMPTS => {
+                if is_refresh {
+                    let _ = self.cache.clear_refresh(sha);
+                }
+                Err(Stop::Rejected {
+                    reason: format!("{reason}, {} times in a row", record.attempts),
+                    identity: built_identity,
+                })
+            }
             Ok(Verdict::Undecided(reason)) => Err(Stop::Failed(format!(
                 "{reason}; fn64 will try it again later"
             ))),
             Err(stop) => {
                 if matches!(stop, Stop::Interrupted) {
                     record.attempts -= 1;
-                    if let Err(error) = self.cache.record_trial(sha, &record) {
+                    if let Err(error) = save_trial(&record) {
                         eprintln!("[fn64-shell] {WHAT}: {error}");
                     }
                 }
@@ -1793,13 +2116,14 @@ impl Shared {
         }
     }
 
-    /// Play the first fields of the finished build, or of the same executable
+    /// Play the first fields of `executable`, or of the same executable
     /// without its native code, with a profile of its own that is then removed.
     fn play_out_of_sight(
         self: &Arc<Self>,
         engine: &Engine,
         rom: &Path,
         image: &RomImage,
+        executable: &Path,
         native: bool,
         log: &File,
     ) -> Result<Outcome, Stop> {
@@ -1817,7 +2141,7 @@ impl Shared {
         let mut command = Command::new("/usr/bin/nice");
         command
             .args(["-n", "10"])
-            .arg(self.cache.executable(sha))
+            .arg(executable)
             .args(["--trial-start", "--no-audio", PLAYERS_GAME_FLAG])
             .arg("--profile-dir")
             .arg(&staging.0)
@@ -1850,7 +2174,7 @@ impl Shared {
         rom: &Path,
         image: &RomImage,
         pace: Pace,
-    ) -> Result<(), Stop> {
+    ) -> Result<CacheIdentity, Stop> {
         let sha = &image.sha256;
         let dir = self.cache.dir(sha);
         remove_stagings(&dir).map_err(io("cannot clean the native cache folder"))?;
@@ -1904,49 +2228,79 @@ impl Shared {
                 build_secs,
             }) if status.success() => {
                 if rom_sha256 != *sha {
-                    return Err(Stop::Rejected(format!(
-                        "the compiler built {rom_sha256}, not this ROM ({sha})"
-                    )));
+                    return Err(Stop::Rejected {
+                        reason: format!("the compiler built {rom_sha256}, not this ROM ({sha})"),
+                        identity: expected_identity,
+                    });
                 }
-                if identity != expected_identity || dirty != "false" {
-                    return Err(Stop::Rejected(format!(
-                        "the compiler is not this engine's: it reports {identity:?}, dirty {dirty}"
-                    )));
+                let observed_matches = identity.observed_plan_digest
+                    == expected_identity.observed_plan_digest
+                    || (observed_store.is_some()
+                        && identity.observed_plan_digest
+                            == self.cache.observed_plan_digest_for(sha));
+                if !identity.matches_engine(&expected_identity)
+                    || !observed_matches
+                    || dirty != "false"
+                {
+                    return Err(Stop::Rejected {
+                        reason: format!(
+                            "the compiler is not this engine's: it reports {identity:?}, dirty {dirty}"
+                        ),
+                        identity: expected_identity,
+                    });
                 }
                 const WHAT: &str = "cannot store the native game";
+                let built_identity = identity;
                 self.cache
-                    .stage(&out, expected_identity, build_secs)
+                    .stage(&out, built_identity.clone(), build_secs)
                     .map_err(io(WHAT))?;
-                let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
-                // The interleaving closed here: the build is cancelled while it
-                // waits for a launch to let go of that lock. No cancellation
-                // fits between this look and the renames, which take the mutex
-                // only for as long as two renames do.
-                let mut state = self.state();
-                self.advance(&mut state);
-                self.uninterrupted(&mut state, rom)?;
-                self.cache.commit(sha, &out).map_err(io(WHAT))?;
-                drop(state);
+                let failure = self.cache.read_failure(sha);
+                let stage_as_refresh = self
+                    .cache
+                    .has_working_native(sha, &built_identity, failure.as_ref())
+                    .is_some_and(|active| {
+                        active.identity.observed_plan_digest != built_identity.observed_plan_digest
+                    });
+                if stage_as_refresh {
+                    // N2: Keep the active working native build intact while the
+                    // upgraded candidate waits for its out-of-sight trial.
+                    let mut state = self.state();
+                    self.advance(&mut state);
+                    self.uninterrupted(&mut state, rom)?;
+                    self.cache.commit_refresh(sha, &out).map_err(io(WHAT))?;
+                    drop(state);
+                } else {
+                    let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
+                    // The interleaving closed here: the build is cancelled while it
+                    // waits for a launch to let go of that lock. No cancellation
+                    // fits between this look and the renames, which take the mutex
+                    // only for as long as two renames do.
+                    let mut state = self.state();
+                    self.advance(&mut state);
+                    self.uninterrupted(&mut state, rom)?;
+                    self.cache.commit(sha, &out).map_err(io(WHAT))?;
+                    drop(state);
+                }
                 println!(
                     "[fn64-shell] compiled {} natively in {build_secs:.1}s",
                     rom.display()
                 );
-                Ok(())
+                Ok(built_identity)
             }
-            Some(BuildRecord::Refused { reason }) => Err(Stop::Rejected(format!(
-                "not supported yet ({})",
-                reason.replace('_', " ")
-            ))),
+            Some(BuildRecord::Refused { reason }) => Err(Stop::Rejected {
+                reason: format!("not supported yet ({})", reason.replace('_', " ")),
+                identity: expected_identity,
+            }),
             last => {
                 if status.code().is_none() || last == Some(BuildRecord::Interrupted) {
                     return Err(Stop::Failed("the system stopped the compiler".to_owned()));
                 }
                 // It may have filled the disk itself.
                 engine.check_space(&dir)?;
-                Err(Stop::Rejected(format!(
-                    "compiler error, see {}",
-                    log.display()
-                )))
+                Err(Stop::Rejected {
+                    reason: format!("compiler error, see {}", log.display()),
+                    identity: expected_identity,
+                })
             }
         }
     }
@@ -2295,7 +2649,15 @@ impl AotManager {
                 };
                 let mut state = shared.state();
                 // Without a compiler there is nothing to say about the others.
-                if compiles || matches!(standing, Standing::Current | Standing::Declined) {
+                if compiles
+                    || matches!(
+                        standing,
+                        Standing::Current
+                            | Standing::RefreshObserved
+                            | Standing::RefreshUntried
+                            | Standing::Declined
+                    )
+                {
                     // Requested meanwhile: the build's phase is newer.
                     state
                         .phases
@@ -2422,8 +2784,24 @@ impl AotManager {
     /// change of the answer. Trials do not count: none runs beside a game.
     pub fn is_building(&self) -> bool {
         let state = self.shared.state();
-        let mut phases = state.phases.values();
-        phases.any(|phase| matches!(phase, Phase::Discovering | Phase::Compiling))
+        state
+            .phases
+            .values()
+            .any(|phase| matches!(phase, Phase::Discovering | Phase::Compiling))
+            || state
+                .running
+                .iter()
+                .any(|running| !running.cancelled && running.build.job.work == Work::Build)
+    }
+
+    /// Whether `rom` already has a working native build and a newer observed
+    /// plan awaits a background refresh build or trial.
+    pub fn needs_observed_refresh(&self, rom: &Path) -> bool {
+        self.shared
+            .state()
+            .standings
+            .get(rom)
+            .is_some_and(is_refresh_standing)
     }
 
     /// Kill running builds and return the player's unfinished requests.
@@ -3036,8 +3414,16 @@ pub(crate) mod tests {
             observed_plan_digest: ObservedPlanDigest(Some("a".repeat(64))),
             ..plain.clone()
         };
-        assert_eq!(with_observed.standing(&sha), Standing::Stale);
+        // N2: a newer observed plan triggers a non-blocking background refresh
+        // without retiring the working native build into Stale.
+        assert_eq!(with_observed.standing(&sha), Standing::RefreshObserved);
         assert!(with_observed.lookup(&sha).is_none());
+        let app = bench.dir.path().join("fn64");
+        let launch = with_observed
+            .relaunch_target(&sha, None, Some(&app))
+            .expect("working native build must stay launchable during RefreshObserved");
+        assert_eq!(name_of(&launch.game), "plain");
+        launch.give_up();
     }
 
     #[test]
@@ -3116,18 +3502,21 @@ pub(crate) mod tests {
         // Builder echoes observed_plan_digest from $AS_OBSERVED_STORE/plan.json when passed.
         let bench = Bench::new(
             r#"echo "${AS_OBSERVED_STORE:-none}" >> "$B/stores"
-game obs
 OBS_FIELD=""
+TAG="plain"
 if [ -n "$AS_OBSERVED_STORE" ]; then
   DIGEST=$(sed -n 's/.*"plan_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$AS_OBSERVED_STORE/plan.json" | head -n 1)
   OBS_FIELD=",\"observed_plan_digest\":\"$DIGEST\""
+  TAG="obs-$DIGEST"
 fi
+game "$TAG"
 echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"timing_revision\":\"$AS_CLOCK\",\"fn64_sha\":\"0123abcd\",\"dirty\":\"false\",\"profile\":\"$AS_PROFILE\",\"overlay_policy\":\"$AS_OVERLAYS\",\"build_secs\":1.0${OBS_FIELD}}"
 "#,
         );
         let rom = bench.rom("a.z64", 1);
         let sha = rom_sha256(&rom).unwrap();
         let cache = bench.cache(REVISION);
+        let app = bench.dir.path().join("fn64");
 
         // Build 1: no observed/plan.json -> plain native build succeeds.
         let manager = manager_with(
@@ -3142,13 +3531,19 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         assert_eq!(cache.standing(&sha), Standing::Current);
         assert!(cache.read_receipt(&sha).unwrap().identity.observed_plan_digest.is_none());
 
-        // Write observed/plan.json (Plan 1) -> CacheIdentity immediately busts!
+        // Write observed/plan.json (Plan 1) -> RefreshObserved while plain build stays active!
         let obs_dir = cache.observed_dir(&sha);
         let digest_1 = write_plan(&obs_dir, &sha, 0x8020_0000, &"1".repeat(64));
-        assert_eq!(cache.standing(&sha), Standing::Stale);
-        assert!(cache.lookup(&sha).is_none());
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        {
+            let launch_before = cache
+                .relaunch_target(&sha, None, Some(&app))
+                .expect("plain build stays launchable before refresh completes");
+            assert_eq!(name_of(&launch_before.game), "plain");
+            launch_before.give_up();
+        }
 
-        // Build 2: manager rebuilds passing --observed-store and binds digest_1.
+        // Build 2: manager refreshes in background passing --observed-store and promotes digest_1.
         drop(manager);
         let manager2 = manager_with(
             bench.dir.path(),
@@ -3158,20 +3553,36 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             || {},
         );
         manager2.shelve(shelf(&[(&rom, Source::Played)]));
-        until("ready obs1", || manager2.phase(&rom) == Some(Phase::Ready));
-        assert_eq!(cache.standing(&sha), Standing::Current);
+        until("promoted obs1", || {
+            cache.standing(&sha) == Standing::Current && !manager2.needs_observed_refresh(&rom)
+        });
+        assert_eq!(manager2.phase(&rom), Some(Phase::Ready));
         assert_eq!(
             cache.read_receipt(&sha).unwrap().identity.observed_plan_digest,
             ObservedPlanDigest(Some(digest_1.clone()))
         );
+        {
+            let launch_after = cache
+                .relaunch_target(&sha, None, Some(&app))
+                .expect("promoted obs1 build is launchable");
+            assert_eq!(name_of(&launch_after.game), format!("obs-{digest_1}"));
+            launch_after.give_up();
+        }
 
-        // Update observed/plan.json (Plan 2 with different page digest) -> busts again!
+        // Update observed/plan.json (Plan 2 with different page digest) -> RefreshObserved again,
+        // keeping obs1 active until Plan 2 succeeds!
         let digest_2 = write_plan(&obs_dir, &sha, 0x8020_0000, &"2".repeat(64));
         assert_ne!(digest_1, digest_2);
-        assert_eq!(cache.standing(&sha), Standing::Stale);
-        assert!(cache.lookup(&sha).is_none());
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        {
+            let launch_obs1 = cache
+                .relaunch_target(&sha, None, Some(&app))
+                .expect("obs1 build stays launchable while Plan 2 awaits refresh");
+            assert_eq!(name_of(&launch_obs1.game), format!("obs-{digest_1}"));
+            launch_obs1.give_up();
+        }
 
-        // Tampered plan_sha256 is rejected safely (falls back to None, does not trust fake digest).
+        // Tampered plan_sha256 is rejected safely (falls back to None, does not degrade active build).
         std::fs::write(
             obs_dir.join("plan.json"),
             format!(
@@ -3185,12 +3596,327 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             cache.observed_plan_digest_for(&sha),
             ObservedPlanDigest::none()
         );
+        assert_eq!(cache.standing(&sha), Standing::Current);
 
         let stores = std::fs::read_to_string(bench.dir.path().join("stores")).unwrap();
         let lines: Vec<&str> = stores.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "none");
         assert_eq!(PathBuf::from(lines[1]), obs_dir);
+    }
+
+    fn write_test_observed_plan(
+        observed_dir: &Path,
+        rom_sha: &str,
+        va: u32,
+        page_sha: &str,
+    ) -> String {
+        std::fs::create_dir_all(observed_dir).unwrap();
+        let persisted = PersistedObservedPlan {
+            schema: OBSERVED_PLAN_SCHEMA.to_owned(),
+            rom_sha256: rom_sha.to_owned(),
+            word_limit: 256 * 1024,
+            image_limit: 256,
+            plan_sha256: String::new(),
+            pages: vec![PersistedObservedPlanPage {
+                va_start: va,
+                pa_start: va & 0x1fff_ffff,
+                byte_len: 4096,
+                page_sha256: page_sha.to_owned(),
+                multi_version: false,
+            }],
+        };
+        let digest = compute_observed_plan_sha256(&persisted);
+        let payload = serde_json::json!({
+            "schema": OBSERVED_PLAN_SCHEMA,
+            "rom_sha256": rom_sha,
+            "word_limit": 256 * 1024,
+            "image_limit": 256,
+            "total_dynamic_instructions": 100_000,
+            "plan_sha256": digest,
+            "pages": [{
+                "va_start": va,
+                "pa_start": va & 0x1fff_ffff,
+                "byte_len": 4096,
+                "page_sha256": page_sha,
+                "executed_instructions": 100_000,
+                "executions": 25_000,
+                "admissions": 1,
+                "executed_words": 32,
+                "multi_version": false,
+            }],
+        });
+        std::fs::write(
+            observed_dir.join("plan.json"),
+            serde_json::to_vec_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+        digest
+    }
+
+    /// Opus R1 N1 regression test (forced interleaving via `$B/go` barrier):
+    /// If `observed/plan.json` changes to Plan 2 while a Plan 1 build is in
+    /// flight and Plan 1 fails, the failure record MUST bind to Plan 1's exact
+    /// `observed_plan_digest` so Plan 2 is NOT poisoned and builds cleanly.
+    #[test]
+    fn failed_build_binds_failure_record_to_built_observed_plan_digest() {
+        let bench = Bench::new(
+            r#"DIGEST=$(sed -n 's/.*"plan_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$AS_OBSERVED_STORE/plan.json" | head -n 1)
+echo "$DIGEST" >> "$B/built_digests"
+if [ "$DIGEST" = "$(cat "$B/plan1_digest")" ]; then
+  touch "$B/plan1_started"
+  while [ ! -e "$B/go_plan1" ]; do sleep 0.01; done
+  exit 3
+fi
+game "plan2-$DIGEST"
+echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"timing_revision\":\"$AS_CLOCK\",\"fn64_sha\":\"0123abcd\",\"dirty\":\"false\",\"profile\":\"$AS_PROFILE\",\"overlay_policy\":\"$AS_OVERLAYS\",\"build_secs\":1.0,\"observed_plan_digest\":\"$DIGEST\"}"
+"#,
+        );
+        let rom = bench.rom("a.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let cache = bench.cache(REVISION);
+        let obs_dir = cache.observed_dir(&sha);
+
+        let plan1 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"1".repeat(64));
+        std::fs::write(bench.dir.path().join("plan1_digest"), &plan1).unwrap();
+
+        let manager = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager.shelve(shelf(&[(&rom, Source::Played)]));
+        until("plan1 build in flight", || {
+            bench.dir.path().join("plan1_started").exists()
+        });
+
+        // Interleaving: write Plan 2 while Plan 1's build is still in flight.
+        let plan2 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"2".repeat(64));
+        assert_ne!(plan1, plan2);
+
+        // Release Plan 1 so it fails. Its failure must bind to Plan 1, NOT Plan 2,
+        // allowing the manager to immediately build and publish Plan 2.
+        bench.touch("go_plan1");
+        until("plan2 built and ready", || {
+            manager.phase(&rom) == Some(Phase::Ready)
+                && cache.standing(&sha) == Standing::Current
+                && cache.read_receipt(&sha).is_some_and(|r| {
+                    r.identity.observed_plan_digest == ObservedPlanDigest(Some(plan2.clone()))
+                })
+        });
+        assert_eq!(manager.phase(&rom), Some(Phase::Ready));
+        let digests = bench.lines("built_digests");
+        assert_eq!(digests, vec![plan1.clone(), plan2.clone()]);
+
+        // Also verify directly at the cache layer: a failure recorded while
+        // building Plan 1 never masks Plan 2.
+        let mut plan1_id = cache.identity_for(&sha);
+        plan1_id.observed_plan_digest = ObservedPlanDigest(Some(plan1));
+        cache
+            .record_failure_for(&sha, plan1_id.clone(), "plan1 compiler error")
+            .unwrap();
+        let stored = cache.read_failure(&sha).expect("failure stored");
+        assert_eq!(stored.identity, plan1_id);
+        assert_eq!(
+            cache.standing(&sha),
+            Standing::Current,
+            "Plan 1 failure record must not poison Plan 2"
+        );
+    }
+
+    /// Opus R1 N2 regression test (forced interleaving via `$B/go` barrier):
+    /// Writing a newer `observed/plan.json` MUST NOT retire a working native
+    /// build into `Stale` or force dynamic fallback — the active build remains
+    /// launchable (`Phase::Ready`) while `RefreshObserved` compiles and trials
+    /// in the background, keeps active on both compile failure and trial
+    /// refusal, and atomically swaps in only once the upgraded build passes its
+    /// trial.
+    #[test]
+    fn newer_observed_plan_keeps_working_native_build_active_through_refresh_and_failure() {
+        let bench = Bench::new(
+            r#"OBS_FIELD=""
+TAG="v1"
+if [ -n "$AS_OBSERVED_STORE" ]; then
+  DIGEST=$(sed -n 's/.*"plan_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$AS_OBSERVED_STORE/plan.json" | head -n 1)
+  OBS_FIELD=",\"observed_plan_digest\":\"$DIGEST\""
+  echo "$DIGEST" >> "$B/refresh_attempts"
+  if [ "$DIGEST" = "$(cat "$B/plan1_digest" 2>/dev/null)" ]; then
+    touch "$B/plan1_building"
+    while [ ! -e "$B/go_plan1" ]; do sleep 0.01; done
+    exit 3
+  fi
+  if [ "$DIGEST" = "$(cat "$B/plan2_digest" 2>/dev/null)" ]; then
+    TAG="v2-bad-trial"
+  else
+    touch "$B/plan3_building"
+    while [ ! -e "$B/go_plan3" ]; do sleep 0.01; done
+    TAG="v3-good"
+  fi
+fi
+game "$TAG"
+echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"timing_revision\":\"$AS_CLOCK\",\"fn64_sha\":\"0123abcd\",\"dirty\":\"false\",\"profile\":\"$AS_PROFILE\",\"overlay_policy\":\"$AS_OVERLAYS\",\"build_secs\":1.0${OBS_FIELD}}"
+"#,
+        );
+        // Make `v2-bad-trial` fail its native trial (exit 1) while `v1` and `v3-good` pass.
+        bench.plays(
+            r#"if [ "$NATIVE" = yes ] && grep -q '# v2-bad-trial' "$0"; then exit 1; fi"#,
+        );
+
+        let rom = bench.rom("a.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let cache = bench.cache(REVISION);
+        let app = bench.dir.path().join("fn64");
+        let obs_dir = cache.observed_dir(&sha);
+
+        let active_name = || -> String {
+            let launch = cache
+                .relaunch_target(&sha, None, Some(&app))
+                .expect("working native build must stay launchable throughout N2");
+            let name = name_of(&launch.game);
+            launch.give_up();
+            name
+        };
+
+        // 1. Build working baseline native build (v1).
+        let manager = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager.shelve(shelf(&[(&rom, Source::Played)]));
+        until("v1 ready", || cache.standing(&sha) == Standing::Current);
+        assert_eq!(active_name(), "v1");
+        drop(manager);
+
+        // 2. Write Plan 1 -> Standing::RefreshObserved (NOT Stale), v1 stays active.
+        let plan1 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"1".repeat(64));
+        std::fs::write(bench.dir.path().join("plan1_digest"), &plan1).unwrap();
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        assert_eq!(active_name(), "v1");
+
+        // Start background refresh for Plan 1; verify v1 stays active while compiling
+        // AND stays active after Plan 1's compile fails (no Failed phase, no loop).
+        let manager1 = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager1.shelve(shelf(&[(&rom, Source::Played)]));
+        until("plan1 compiling", || {
+            bench.dir.path().join("plan1_building").exists()
+        });
+        assert_eq!(manager1.phase(&rom), Some(Phase::Ready));
+        assert!(manager1.is_building());
+        assert_eq!(active_name(), "v1");
+
+        bench.touch("go_plan1");
+        until("plan1 failure settled", || {
+            cache.standing(&sha) == Standing::Current && !manager1.is_building()
+        });
+        assert_eq!(manager1.phase(&rom), Some(Phase::Ready));
+        assert_eq!(active_name(), "v1");
+        assert_eq!(
+            cache.read_failure(&sha).unwrap().identity.observed_plan_digest,
+            ObservedPlanDigest(Some(plan1.clone()))
+        );
+        drop(manager1);
+
+        // 3. Write Plan 2 (compiles into refresh/ but FAILS its trial!) -> v1 STILL stays active!
+        let plan2 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"2".repeat(64));
+        std::fs::write(bench.dir.path().join("plan2_digest"), &plan2).unwrap();
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        let manager2 = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager2.shelve(shelf(&[(&rom, Source::Played)]));
+        until("plan2 trial refusal settled", || {
+            cache.standing(&sha) == Standing::Current
+                && !manager2.needs_observed_refresh(&rom)
+                && cache.read_failure(&sha).is_some_and(|f| {
+                    f.identity.observed_plan_digest == ObservedPlanDigest(Some(plan2.clone()))
+                })
+        });
+        assert_eq!(manager2.phase(&rom), Some(Phase::Ready));
+        assert_eq!(active_name(), "v1");
+        assert!(!cache.refresh_dir(&sha).exists(), "failed refresh candidate must be cleaned");
+        drop(manager2);
+
+        // 4. Write Plan 3 while another solo game is playing (BesideGame::Background):
+        //    compile runs in background -> RefreshUntried (v1 STILL active!) ->
+        //    once solo game ends, trial passes -> atomic swap to v3-good!
+        let plan3 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"3".repeat(64));
+        let lease = bench.lease();
+        let manager3 = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Background,
+            Play::Nothing,
+            || {},
+        );
+        manager3.shelve(shelf(&[(&rom, Source::Played)]));
+        until("plan3 compiling beside game", || {
+            bench.dir.path().join("plan3_building").exists()
+        });
+        assert_eq!(active_name(), "v1");
+        bench.touch("go_plan3");
+        until("plan3 compiled and waiting for trial", || {
+            cache.standing(&sha) == Standing::RefreshUntried
+                && manager3.needs_observed_refresh(&rom)
+                && !manager3.is_building()
+        });
+        assert_eq!(manager3.phase(&rom), Some(Phase::Ready));
+        assert!(manager3.needs_observed_refresh(&rom));
+        assert_eq!(
+            active_name(),
+            "v1",
+            "active native build must stay v1 while upgraded candidate awaits trial"
+        );
+
+        // End the other game -> trial runs on refresh/ candidate and promotes v3-good.
+        drop(lease);
+        until("plan3 promoted", || {
+            cache.standing(&sha) == Standing::Current && !manager3.needs_observed_refresh(&rom)
+        });
+        assert_eq!(manager3.phase(&rom), Some(Phase::Ready));
+        assert!(!manager3.needs_observed_refresh(&rom));
+        assert_eq!(active_name(), "v3-good");
+        assert_eq!(
+            cache.read_receipt(&sha).unwrap().identity.observed_plan_digest,
+            ObservedPlanDigest(Some(plan3))
+        );
+        assert!(!cache.refresh_dir(&sha).exists());
+        drop(manager3);
+
+        // 5. Post-session `finish()` (the `--finish-native-build` path) picks up a
+        //    newly flushed Plan 4, builds + trials in background, and promotes it
+        //    while keeping v3-good active until promotion.
+        let plan4 = write_test_observed_plan(&obs_dir, &sha, 0x8020_0000, &"4".repeat(64));
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        assert_eq!(active_name(), "v3-good");
+        let finisher = manager_with(
+            bench.dir.path(),
+            cache.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        finisher.finish(rom.clone());
+        assert_eq!(cache.standing(&sha), Standing::Current);
+        assert_eq!(
+            cache.read_receipt(&sha).unwrap().identity.observed_plan_digest,
+            ObservedPlanDigest(Some(plan4))
+        );
+        assert_eq!(active_name(), "v3-good");
     }
 
     /// Apps before #1041 built with `--overlays dynamic`.

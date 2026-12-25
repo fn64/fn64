@@ -22,15 +22,15 @@ const EMPTY_SLOT_IDX: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
 struct ActivePageSlot {
     va_page: u32,
-    stamp: Option<CodePageStamp>,
     entry_idx: u32,
+    stamp: Option<CodePageStamp>,
 }
 
 impl ActivePageSlot {
     const EMPTY: Self = Self {
         va_page: 0,
-        stamp: None,
         entry_idx: EMPTY_SLOT_IDX,
+        stamp: None,
     };
 }
 
@@ -162,7 +162,7 @@ impl ObservedCodeRecorder {
             .saturating_add(u64::from(retired));
 
         let stamp = mem.code_page_stamp(pa_page);
-        let slot = self.active_pages[page_idx];
+        let slot = &self.active_pages[page_idx];
         if slot.entry_idx != EMPTY_SLOT_IDX
             && slot.va_page == va_page
             && stamp.is_some()
@@ -176,7 +176,15 @@ impl ObservedCodeRecorder {
             if newly_admitted {
                 entry.admissions = entry.admissions.saturating_add(1);
             }
-            mark_page_words(&mut entry.executed_word_bitmap, pa_page, word_pas);
+            // Fast path: once a block's entry word is marked for this unchanged
+            // `CodePageStamp` (and it was not newly admitted), all of its words
+            // were already recorded into `executed_word_bitmap`.
+            let first_word = ((pa_first & 0xfff) >> 2) as usize;
+            if newly_admitted
+                || (entry.executed_word_bitmap[first_word >> 6] & (1u64 << (first_word & 63))) == 0
+            {
+                mark_page_words(&mut entry.executed_word_bitmap, pa_page, word_pas);
+            }
             return;
         }
 
@@ -307,34 +315,55 @@ fn mark_page_words(
     }
 }
 
+struct RecorderSlot {
+    /// Non-null iff recording is currently enabled on this thread; points into
+    /// `owner` so hot dynamic hooks pay ONE TLS load and zero `RefCell` checks.
+    active_ptr: Cell<*mut ObservedCodeRecorder>,
+    owner: RefCell<Option<Box<ObservedCodeRecorder>>>,
+}
+
+impl RecorderSlot {
+    const fn new() -> Self {
+        Self {
+            active_ptr: Cell::new(std::ptr::null_mut()),
+            owner: RefCell::new(None),
+        }
+    }
+}
+
+impl Drop for RecorderSlot {
+    fn drop(&mut self) {
+        self.active_ptr.set(std::ptr::null_mut());
+    }
+}
+
 thread_local! {
-    static OBSERVED_CODE_ENABLED: Cell<bool> = const { Cell::new(false) };
-    static OBSERVED_CODE_RECORDER: RefCell<Option<ObservedCodeRecorder>> =
-        const { RefCell::new(None) };
+    static OBSERVED_CODE_SLOT: RecorderSlot = const { RecorderSlot::new() };
 }
 
 /// Enable or disable runtime dynamic-page observation on this thread.
 /// Enabling lazily allocates the 32 KiB L1-resident page cache.
 pub fn set_observed_code_recording_enabled(enabled: bool) {
-    OBSERVED_CODE_ENABLED.set(enabled);
-    if enabled {
-        OBSERVED_CODE_RECORDER.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            if borrow.is_none() {
-                *borrow = Some(ObservedCodeRecorder::new());
-            }
-        });
-    }
+    OBSERVED_CODE_SLOT.with(|slot| {
+        if enabled {
+            let mut owner = slot.owner.borrow_mut();
+            let recorder = owner.get_or_insert_with(|| Box::new(ObservedCodeRecorder::new()));
+            let ptr: *mut ObservedCodeRecorder = &mut **recorder;
+            slot.active_ptr.set(ptr);
+        } else {
+            slot.active_ptr.set(std::ptr::null_mut());
+        }
+    });
 }
 
 pub fn is_observed_code_recording_enabled() -> bool {
-    OBSERVED_CODE_ENABLED.get()
+    OBSERVED_CODE_SLOT.with(|slot| !slot.active_ptr.get().is_null())
 }
 
 /// Clear all recorded observed pages, volatile flags, and fast-path cache slots.
 pub fn reset_observed_code_recorder() {
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        if let Some(recorder) = slot.borrow_mut().as_mut() {
+    OBSERVED_CODE_SLOT.with(|slot| {
+        if let Some(recorder) = slot.owner.borrow_mut().as_mut() {
             recorder.clear();
         }
     });
@@ -344,8 +373,8 @@ pub fn reset_observed_code_recorder() {
 /// entries). Called on save-state load / undo so restored memory re-verifies
 /// cleanly without mixing pre-load and post-load timelines.
 pub fn invalidate_observed_code_active_cache() {
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        if let Some(recorder) = slot.borrow_mut().as_mut() {
+    OBSERVED_CODE_SLOT.with(|slot| {
+        if let Some(recorder) = slot.owner.borrow_mut().as_mut() {
             recorder.invalidate_active_cache();
         }
     });
@@ -353,18 +382,19 @@ pub fn invalidate_observed_code_active_cache() {
 
 /// Clone the current observed page snapshot without clearing the recorder.
 pub fn snapshot_observed_code() -> ObservedCodeSnapshot {
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        slot.borrow()
-            .as_ref()
+    OBSERVED_CODE_SLOT.with(|slot| {
+        slot.owner
+            .borrow()
+            .as_deref()
             .map_or_else(ObservedCodeSnapshot::default, ObservedCodeRecorder::snapshot)
     })
 }
 
 /// Return the current observed page snapshot and clear the recorder.
 pub fn take_observed_code() -> ObservedCodeSnapshot {
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        match borrow.as_mut() {
+    OBSERVED_CODE_SLOT.with(|slot| {
+        let mut borrow = slot.owner.borrow_mut();
+        match borrow.as_deref_mut() {
             Some(recorder) => {
                 let snap = recorder.snapshot();
                 recorder.clear();
@@ -385,56 +415,61 @@ pub(super) fn record_dynamic_block(
     ctx: &RsContext,
     mem: &Rdram<'_>,
 ) {
-    if !OBSERVED_CODE_ENABLED.get() {
-        return;
-    }
-    let retired = dynamic.run.instructions;
-    if retired == 0 || ctx.reverse_endian_active() {
-        return;
-    }
-    let va_raw = va_pc.get();
-    if !ctx.in_kernel_mode() && va_raw >= 0x8000_0000 {
-        return;
-    }
-    let pa_first = dynamic.first_pa().get();
-    let newly_admitted = dynamic.disposition().is_newly_admitted();
-    let instr_count = dynamic.instruction_physical_addrs().len() as u32;
-    let last_pa = dynamic.last_pa();
-
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let recorder = borrow.get_or_insert_with(ObservedCodeRecorder::new);
-        let cross_page_delay = last_pa.filter(|pa| (pa.get() & !0xfff) != (pa_first & !0xfff));
-        if let Some(delay_pa) = cross_page_delay.filter(|_| instr_count > 1 && retired >= instr_count)
-        {
-            let primary_retired = retired - 1;
-            recorder.record_page_hit(
-                va_raw,
-                pa_first,
-                primary_retired,
-                newly_admitted,
-                dynamic.instruction_physical_addrs(),
-                mem,
-            );
-            let delay_va = va_raw.wrapping_add((instr_count - 1) * 4);
-            recorder.record_page_hit(
-                delay_va,
-                delay_pa.get(),
-                1,
-                newly_admitted,
-                std::iter::once(delay_pa),
-                mem,
-            );
-        } else {
-            recorder.record_page_hit(
-                va_raw,
-                pa_first,
-                retired,
-                newly_admitted,
-                dynamic.instruction_physical_addrs(),
-                mem,
-            );
+    OBSERVED_CODE_SLOT.with(|slot| {
+        let ptr = slot.active_ptr.get();
+        if ptr.is_null() {
+            return;
         }
+        let retired = dynamic.run.instructions;
+        if retired == 0 || ctx.reverse_endian_active() {
+            return;
+        }
+        let va_raw = va_pc.get();
+        if !ctx.in_kernel_mode() && va_raw >= 0x8000_0000 {
+            return;
+        }
+        let pa_first = dynamic.first_pa().get();
+        let newly_admitted = dynamic.disposition().is_newly_admitted();
+        let last_pa = dynamic.last_pa();
+
+        // SAFETY: `ptr` points to the heap-allocated `Box<ObservedCodeRecorder>`
+        // owned by this thread's `OBSERVED_CODE_SLOT` and is never aliased:
+        // `record_dynamic_block` is strictly non-reentrant and never invokes
+        // callbacks or yields coroutines while holding `&mut ObservedCodeRecorder`.
+        let recorder = unsafe { &mut *ptr };
+        let cross_page_delay = last_pa.filter(|pa| ((pa.get() ^ pa_first) & !0xfff) != 0);
+        if let Some(delay_pa) = cross_page_delay {
+            let instr_count = dynamic.instruction_physical_addrs().len() as u32;
+            if instr_count > 1 && retired >= instr_count {
+                let primary_retired = retired - 1;
+                recorder.record_page_hit(
+                    va_raw,
+                    pa_first,
+                    primary_retired,
+                    newly_admitted,
+                    dynamic.instruction_physical_addrs(),
+                    mem,
+                );
+                let delay_va = va_raw.wrapping_add((instr_count - 1) * 4);
+                recorder.record_page_hit(
+                    delay_va,
+                    delay_pa.get(),
+                    1,
+                    newly_admitted,
+                    std::iter::once(delay_pa),
+                    mem,
+                );
+                return;
+            }
+        }
+        recorder.record_page_hit(
+            va_raw,
+            pa_first,
+            retired,
+            newly_admitted,
+            dynamic.instruction_physical_addrs(),
+            mem,
+        );
     });
 }
 
@@ -447,22 +482,23 @@ pub(super) fn record_dynamic_word(
     ctx: &RsContext,
     mem: &Rdram<'_>,
 ) {
-    if !OBSERVED_CODE_ENABLED.get() {
-        return;
-    }
-    if ctx.reverse_endian_active() {
-        return;
-    }
-    let va_raw = va_pc.get();
-    if !ctx.in_kernel_mode() && va_raw >= 0x8000_0000 {
-        return;
-    }
-    let Some(pa_word) = PhysicalWordAddr::try_new(pa) else {
-        return;
-    };
-    OBSERVED_CODE_RECORDER.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let recorder = borrow.get_or_insert_with(ObservedCodeRecorder::new);
+    OBSERVED_CODE_SLOT.with(|slot| {
+        let ptr = slot.active_ptr.get();
+        if ptr.is_null() {
+            return;
+        }
+        if ctx.reverse_endian_active() {
+            return;
+        }
+        let va_raw = va_pc.get();
+        if !ctx.in_kernel_mode() && va_raw >= 0x8000_0000 {
+            return;
+        }
+        let Some(pa_word) = PhysicalWordAddr::try_new(pa) else {
+            return;
+        };
+        // SAFETY: same thread-local, non-reentrant invariant as `record_dynamic_block`.
+        let recorder = unsafe { &mut *ptr };
         recorder.record_page_hit(va_raw, pa, 1, false, std::iter::once(pa_word), mem);
     });
 }

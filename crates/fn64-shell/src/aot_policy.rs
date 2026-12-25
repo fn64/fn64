@@ -24,6 +24,12 @@ pub enum Standing {
     /// Built and never tried, so not offered: see [`crate::aot_trial`].
     Untried,
     Current,
+    /// Working native build is active, and a newer observed execution plan is
+    /// ready to compile in the background without retiring the active build.
+    RefreshObserved,
+    /// Working native build is active, and a compiled observed-plan upgrade
+    /// sits staged in `refresh/` awaiting its out-of-sight trial before swap.
+    RefreshUntried,
     /// As good as [`Self::Current`], but the player went back to Instant Play.
     Declined,
     /// This engine already tried and could not.
@@ -42,8 +48,8 @@ impl Work {
     /// What `standing` leaves to do. A failure is final unless asked for.
     pub fn after(standing: &Standing) -> Option<Self> {
         match standing {
-            Standing::Missing | Standing::Stale => Some(Self::Build),
-            Standing::Untried => Some(Self::Trial),
+            Standing::Missing | Standing::Stale | Standing::RefreshObserved => Some(Self::Build),
+            Standing::Untried | Standing::RefreshUntried => Some(Self::Trial),
             Standing::Current | Standing::Declined | Standing::Failed(_) => None,
         }
     }
@@ -64,6 +70,8 @@ pub enum Reason {
     Played,
     Added,
     EngineChanged,
+    /// A newer observed execution plan is ready to upgrade an active native build.
+    ObservedUpdated,
     /// There is a build that nobody has tried yet.
     Built,
 }
@@ -95,6 +103,7 @@ impl Reason {
             Self::Launch { .. } => 0,
             Self::Requested | Self::Resumed => 1,
             Self::Played | Self::Added | Self::EngineChanged | Self::Built => 2,
+            Self::ObservedUpdated => 3,
         }
     }
 }
@@ -105,6 +114,7 @@ pub fn reason_to_build(source: Source, standing: &Standing) -> Option<Reason> {
         (Standing::Current | Standing::Declined | Standing::Failed(_), _) => None,
         (Standing::Untried, _) => Some(Reason::Built),
         (Standing::Stale, _) => Some(Reason::EngineChanged),
+        (Standing::RefreshObserved | Standing::RefreshUntried, _) => Some(Reason::ObservedUpdated),
         (Standing::Missing, Source::Played) => Some(Reason::Played),
         (Standing::Missing, Source::Added) => Some(Reason::Added),
         // A folder can hold hundreds of games the player never opens.
@@ -285,6 +295,10 @@ mod tests {
             (Played, Standing::Current, None),
             (Played, Standing::Declined, None),
             (Played, failed, None),
+            (Played, Standing::RefreshObserved, Some(Reason::ObservedUpdated)),
+            (Found, Standing::RefreshObserved, Some(Reason::ObservedUpdated)),
+            (Played, Standing::RefreshUntried, Some(Reason::ObservedUpdated)),
+            (Found, Standing::RefreshUntried, Some(Reason::ObservedUpdated)),
             // Built before apps tried their builds, perhaps.
             (Found, Standing::Untried, Some(Reason::Built)),
         ] {
@@ -294,6 +308,34 @@ mod tests {
                 "{source:?} {standing:?}"
             );
         }
+        assert_eq!(Work::after(&Standing::RefreshObserved), Some(Work::Build));
+        assert_eq!(Work::after(&Standing::RefreshUntried), Some(Work::Trial));
+    }
+
+    #[test]
+    fn observed_refreshes_yield_to_first_time_builds_and_respect_automatic_toggle() {
+        let waiting = [
+            job("refresh", Reason::ObservedUpdated, 0),
+            job("first_build", Reason::Played, 5),
+            job("stale_build", Reason::EngineChanged, 6),
+        ];
+        assert_eq!(
+            decide(RULES, Play::Nothing, &waiting, &[]),
+            [
+                Step::Start("first_build", Pace::Full),
+                Step::Start("stale_build", Pace::Full),
+            ],
+            "games without a working native build go ahead of observed refreshes"
+        );
+        let off = Rules {
+            automatic: false,
+            ..BESIDE
+        };
+        assert_eq!(
+            decide(off, Play::Nothing, &waiting[..1], &[]),
+            [Step::Cancel("refresh")],
+            "automatic toggle cancels background observed refreshes"
+        );
     }
 
     #[test]

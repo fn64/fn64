@@ -1116,6 +1116,13 @@ mod game {
         av_sync_frame_dump_dir: Option<std::path::PathBuf>,
         #[cfg(not(fn64_game_linked))]
         early_play: crate::native_start::EarlyPlay,
+        /// Private `observed/` store directory when runtime observed-code
+        /// recording is active for this attended solo play session.
+        #[cfg(not(fn64_game_linked))]
+        observed_store_dir: Option<std::path::PathBuf>,
+        /// True once clean exit flushed a changed non-empty `observed/plan.json`.
+        #[cfg(not(fn64_game_linked))]
+        observed_plan_updated: bool,
         perf: crate::perf::Recorder,
         perf_report: Option<std::path::PathBuf>,
         audio_enabled: bool,
@@ -2240,6 +2247,23 @@ mod game {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
             #[cfg(not(fn64_game_linked))]
+            let observed_store_dir = if knobs.is_attended()
+                && !knobs.trial_start
+                && knobs.netplay.is_none()
+                && (!cfg!(feature = "play-recording") || knobs.debug.record_flight.is_none())
+            {
+                fn64_session::enable_observed_code_recording();
+                Some(
+                    profile_paths
+                        .aot_cache_dir()
+                        .join(identity.id())
+                        .join("observed"),
+                )
+            } else {
+                fn64_session::disable_observed_code_recording();
+                None
+            };
+            #[cfg(not(fn64_game_linked))]
             if let Some(states) = &save_states {
                 states.check_runtime_availability();
             }
@@ -2499,6 +2523,10 @@ mod game {
                 av_sync_frame_dump_dir: knobs.diagnostics.sinks.av_sync_frame_dump.clone(),
                 #[cfg(not(fn64_game_linked))]
                 early_play: Default::default(),
+                #[cfg(not(fn64_game_linked))]
+                observed_store_dir,
+                #[cfg(not(fn64_game_linked))]
+                observed_plan_updated: false,
                 perf: crate::perf::Recorder::new(lane, knobs.diagnostics.perf_probe),
                 perf_report: knobs.diagnostics.perf_report.clone(),
                 audio_enabled: knobs.audio.enabled,
@@ -4888,6 +4916,8 @@ mod game {
         }
 
         fn seal(&mut self) -> Self::Sealed {
+            #[cfg(not(fn64_game_linked))]
+            fn64_session::disable_observed_code_recording();
             settle_finished_flash();
             let crash = fn64_abi::session_crash();
             let flush_err = crate::save_file::flush_save_storage_at_exit(crash, || {
@@ -5013,6 +5043,8 @@ mod game {
         prepare_clean_exit(&mut shell, path, &mut abi);
         ExitReport {
             exit_code: shell.exit_code,
+            #[cfg(not(fn64_game_linked))]
+            observed_plan_updated: shell.observed_plan_updated,
         }
     }
 
@@ -5487,6 +5519,30 @@ mod game {
                 "[fn64-presentation-trace] records={} bytes={} sha256={}",
                 receipt.records, receipt.bytes, receipt.sha256
             );
+        }
+        #[cfg(not(fn64_game_linked))]
+        if let Some(store_dir) = shell.observed_store_dir.take() {
+            let clean_exit = !std::thread::panicking()
+                && fn64_abi::session_crash().is_none()
+                && shell.exit_code.unwrap_or(0) == 0
+                && !matches!(path, "window-create-failed" | "window-session-dropped");
+            if clean_exit {
+                match fn64_session::flush_observed_code_to_store(&store_dir, shell.identity.id()) {
+                    Ok(Some(report)) => {
+                        shell.observed_plan_updated = report.plan_changed;
+                        println!(
+                            "[fn64-shell] observed code flushed: pages_in_plan={} plan_changed={}",
+                            report.pages_in_plan, report.plan_changed
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("[fn64-shell] cannot save observed code profile: {error}");
+                    }
+                }
+            } else {
+                fn64_session::disable_observed_code_recording();
+            }
         }
         let (exit, flush_err) = abi.seal();
         let left_un_detached = exit.threads - exit.detached_coroutines;

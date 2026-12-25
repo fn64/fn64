@@ -151,6 +151,10 @@ pub(super) enum EmuCommand {
 /// Handed back after `fn64-emu` finished its ABI teardown.
 pub(super) struct ExitReport {
     pub exit_code: Option<i32>,
+    /// True iff this session flushed a changed non-empty `observed/plan.json`
+    /// on clean exit (warranting a background `RefreshObserved` build).
+    #[cfg(not(fn64_game_linked))]
+    pub observed_plan_updated: bool,
 }
 
 /// The window-owned settings of [`VideoConfig`] the emulation side reads.

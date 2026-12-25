@@ -463,7 +463,10 @@ fn leave_during_a_pak_write(knobs: Knobs) {
             },
         };
         run_paced(&mut game, &endpoint);
-        ExitReport { exit_code: None }
+        ExitReport {
+            exit_code: None,
+            observed_plan_updated: false,
+        }
     })
     .unwrap();
 
@@ -667,7 +670,10 @@ fn saved_game(knobs: Knobs, disk: Disk) -> (EmuSession, Receiver<SessionEvent>, 
             disk_fails: disk != Disk::Works,
         };
         run_paced(&mut game, &endpoint);
-        ExitReport { exit_code: None }
+        ExitReport {
+            exit_code: None,
+            observed_plan_updated: false,
+        }
     })
     .unwrap();
     let board = has_played.recv().unwrap();

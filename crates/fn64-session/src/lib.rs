@@ -23,6 +23,7 @@ mod context;
 mod discover;
 mod elf_boot;
 pub mod headless;
+mod observed;
 pub mod save_states;
 mod start;
 #[cfg(test)]
@@ -31,6 +32,10 @@ mod synthetic_kernel;
 pub use context::default_entry_count;
 pub use discover::{DiscoverOptions, PreparedRom, SessionError};
 pub use elf_boot::ElfBootError;
+pub use observed::{
+    disable_observed_code_recording, enable_observed_code_recording,
+    flush_observed_code_to_store, ObservedFlushReport,
+};
 pub use start::{configure_interactive_observation, GeneratedProgram, InstalledRom, StartOptions};
 
 /// Length of the guest RDRAM allocation the ABI owns after

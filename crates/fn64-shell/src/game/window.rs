@@ -131,7 +131,18 @@ impl NativeBuild {
             self.builds.phase(&self.rom),
             Some(Phase::Ready | Phase::Declined | Phase::Failed(_))
         );
-        !settled && !self.running && !self.in_match && self.builds.automatic() == Some(true)
+        ((!settled && !self.running) || self.builds.needs_observed_refresh(&self.rom))
+            && !self.in_match
+            && self.builds.automatic() == Some(true)
+    }
+
+    /// Whether a newly flushed `observed/plan.json` from this session may spawn
+    /// a background `RefreshObserved` upgrade build after the game exits.
+    fn may_finish_observed_refresh(&self) -> bool {
+        use crate::aot_manager::Phase;
+        !self.in_match
+            && self.builds.automatic() == Some(true)
+            && self.builds.phase(&self.rom) != Some(Phase::Declined)
     }
 
     /// Whether this process is building any game, if that may have changed
@@ -439,22 +450,31 @@ impl WindowApp {
     pub(super) fn finish(&mut self) -> Option<ExitReport> {
         // A build must not outlive this process image into a restart.
         #[cfg(not(fn64_game_linked))]
-        if let Some(native) = self.native.take() {
-            self.leaves_a_build = native.is_unfinished()
-                && !self.restart.requested()
-                && !self.census_armed
-                && ["window-close", "escape-key"].contains(&self.exit_path);
-            let unfinished = native.builds.shutdown();
-            let saved = crate::rom_shelf::add_unfinished_builds(&native.paths, &unfinished);
-            if let Err(error) = saved {
-                eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
-            }
-        }
+        let (clean_close, was_unfinished, can_finish_refresh) =
+            if let Some(native) = self.native.take() {
+                let clean_close = !self.restart.requested()
+                    && !self.census_armed
+                    && ["window-close", "escape-key"].contains(&self.exit_path);
+                let was_unfinished = native.is_unfinished();
+                let can_finish_refresh = native.may_finish_observed_refresh();
+                let unfinished = native.builds.shutdown();
+                let saved = crate::rom_shelf::add_unfinished_builds(&native.paths, &unfinished);
+                if let Err(error) = saved {
+                    eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
+                }
+                (clean_close, was_unfinished, can_finish_refresh)
+            } else {
+                (false, false, false)
+            };
         self.join_session();
         match self.joined.take()? {
             Ok(report) => {
                 #[cfg(not(fn64_game_linked))]
-                crate::native_start::ended();
+                {
+                    self.leaves_a_build = clean_close
+                        && (was_unfinished || (can_finish_refresh && report.observed_plan_updated));
+                    crate::native_start::ended();
+                }
                 Some(report)
             }
             Err(panic) => std::panic::resume_unwind(panic),
