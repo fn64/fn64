@@ -2051,17 +2051,22 @@ that path.
 ## 59. State the deterministic boot capture cannot establish
 
 - **Decision** (`require_fill_independence` and `RunFills` in
-  `crates/fn64-discover-core/src/boot_capture.rs`). Boot capture seeds SP
-  memory with the measured IPL3 exit banks of entries 10 and 14. A build with
-  no measured exit leaves every word unmeasured. A read of such a word is
-  answered with `0x00000000`, and the capture is then rerun with
-  `0xa5a55a5a`. The capture is refused unless both runs capture byte-identical
-  banks. Neither value is a claim about hardware.
-- **Sources.** No allowed source settles SP memory after an unmeasured IPL3.
-- **Alternatives.** Fault on the first read, as capture did before. Assume
-  zero fill.
+  `crates/fn64-discover-core/src/boot_capture.rs`).
+  1. SP memory is seeded with the measured IPL3 exit banks of entries 10 and
+     14. A build with no measured exit leaves every word unmeasured. A read of
+     such a word is answered with `0x00000000`, and the capture is rerun with
+     `0xa5a55a5a`.
+  2. The cartridge save starts erased to `0xff`. A result that depends on its
+     contents makes the capture rerun erased to `0x5a`.
+  Either capture is refused unless every run captures byte-identical banks.
+  None of the four values is a claim about hardware.
+- **Sources.** No allowed source settles SP memory after an unmeasured IPL3,
+  or what a player's cartridge holds.
+- **Alternatives.** Fault on the first read, as capture did before. Assume one
+  fill.
 - **Limit.** Two values cannot prove independence. A branch on any third value
-  takes the same arm in both runs.
+  takes the same arm in both runs, so a loader keyed to a particular save
+  signature is captured as an empty save sends it.
 - **Affected ROMs.** 59875835b9a5 and f9ad43f64c3a faulted on an SP read
   before the measured banks were seeded (reported in FactoryOS 1023; not
   rerun here).

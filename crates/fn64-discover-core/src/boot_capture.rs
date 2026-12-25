@@ -31,7 +31,8 @@ use fn64_cpu_runtime::{
     TranslatedInstructionAddress, RDRAM_LEN,
 };
 use fn64_runtime::pi_blocks::PiBlocks;
-use fn64_runtime::{Ipl3Build, IplBootGlobals, TvType};
+use fn64_abi::{BootCaptureDom2, BootDeviceProfile};
+use fn64_runtime::{Cycles, DmaDirection, Ipl3Build, IplBootGlobals, TvType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -185,6 +186,10 @@ pub enum BootCaptureError {
     NoCapturedBanks,
     #[error("boot capture depends on cold SP memory no measured IPL3 establishes: {detail}")]
     ColdSpDependentCapture { detail: String },
+    #[error("boot capture depends on cartridge save contents: {detail}")]
+    SaveDependentCapture { detail: String },
+    #[error("boot capture save device refused: {detail}")]
+    SaveDeviceRefused { detail: String },
     #[error("boot capture RSP task model refused at guest PC 0x{pc:08x}: {detail}")]
     RspTaskModelRefused { pc: u32, detail: String },
     #[error("boot-capture receipt claims {rsp_modeled_tasks} modeled RSP task(s) under {policy:?}")]
@@ -254,9 +259,9 @@ pub enum BootCaptureError {
     InvalidBootGeometry { reason: String },
     #[error("boot capture faulted at guest PC 0x{pc:08x}: {detail}")]
     ExecutionFault { pc: u32, detail: String },
-    #[error("boot capture PI DMA [cart_off=0x{rom_offset:x}, dram=0x{dram_phys:x}, len=0x{len:x}) is out of bounds")]
+    #[error("boot capture PI DMA [cart=0x{cart_addr:08x}, dram=0x{dram_phys:x}, len=0x{len:x}) is out of bounds or targets an unmodeled window")]
     InvalidPiDma {
-        rom_offset: u32,
+        cart_addr: u32,
         dram_phys: u32,
         len: u32,
     },
@@ -491,47 +496,110 @@ pub fn verify_live_rdram_against_boot_capture_bank(
     Ok(())
 }
 
-/// Cold SP word of the canonical run, and the one a contrast run substitutes.
-/// Neither is a hardware claim: a capture whose banks differ between them is
-/// refused (docs/HARDWARE-AMBIGUITY.md, 59).
+/// Cold SP word and save byte of the canonical run, and the ones a contrast run
+/// substitutes. None is a hardware claim: a capture whose banks differ between
+/// them is refused (docs/HARDWARE-AMBIGUITY.md, 59).
 const COLD_SP_FILL: u32 = 0;
 const COLD_SP_CONTRAST_FILL: u32 = 0xa5a5_5a5a;
+const SAVE_FILL: u8 = 0xff;
+const SAVE_CONTRAST_FILL: u8 = 0x5a;
 
 /// Which fill each unestablished input takes in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RunFills {
     cold_sp: u32,
+    save: u8,
 }
 
 impl RunFills {
     const CANONICAL: Self = Self {
         cold_sp: COLD_SP_FILL,
+        save: SAVE_FILL,
     };
+}
+
+/// The unestablished inputs a run's results depended on, or the ones a contrast
+/// run varies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Unestablished {
+    cold_sp: bool,
+    save: bool,
+}
+
+impl Unestablished {
+    /// Each input alone, then together: two varied at once could cancel.
+    const CONTRASTS: [Self; 3] = [
+        Self {
+            cold_sp: true,
+            save: false,
+        },
+        Self {
+            cold_sp: false,
+            save: true,
+        },
+        Self {
+            cold_sp: true,
+            save: true,
+        },
+    ];
+
+    fn covers(self, other: Self) -> bool {
+        (self.cold_sp || !other.cold_sp) && (self.save || !other.save)
+    }
+
+    fn contrast_fills(self) -> RunFills {
+        RunFills {
+            cold_sp: if self.cold_sp {
+                COLD_SP_CONTRAST_FILL
+            } else {
+                COLD_SP_FILL
+            },
+            save: if self.save {
+                SAVE_CONTRAST_FILL
+            } else {
+                SAVE_FILL
+            },
+        }
+    }
+
+    fn refusal(self, detail: String) -> BootCaptureError {
+        if self.save {
+            BootCaptureError::SaveDependentCapture { detail }
+        } else {
+            BootCaptureError::ColdSpDependentCapture { detail }
+        }
+    }
 }
 
 struct IsolatedRun {
     snapshot: BootCaptureRunSnapshotV1,
-    cold_sp_read: bool,
+    read: Unestablished,
 }
 
-/// Rerun a capture that read cold SP memory with the contrast fill, and refuse
-/// it unless the banks are byte-identical. Retirement counts may differ.
+/// Rerun a capture that read unestablished state with contrast fills, and
+/// refuse it unless every rerun captures byte-identical banks. Retirement
+/// counts may differ.
 fn require_fill_independence(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
     canonical: &IsolatedRun,
 ) -> Result<(), BootCaptureError> {
-    if !canonical.cold_sp_read {
-        return Ok(());
-    }
-    let fills = RunFills {
-        cold_sp: COLD_SP_CONTRAST_FILL,
-    };
-    let refuse = |detail| BootCaptureError::ColdSpDependentCapture { detail };
-    let contrast = execute_on_fresh_thread(rom, config, fills)
-        .map_err(|error| refuse(format!("the contrast run failed: {error}")))?;
-    if contrast.snapshot.banks != canonical.snapshot.banks {
-        return Err(refuse("the contrast run captured different banks".to_owned()));
+    let mut read = canonical.read;
+    let mut done = Vec::new();
+    // A contrast run can take a path that reads the other input, so look again
+    // after each one.
+    while let Some(vary) = Unestablished::CONTRASTS
+        .into_iter()
+        .find(|vary| read.covers(*vary) && !done.contains(vary))
+    {
+        done.push(vary);
+        let contrast = execute_on_fresh_thread(rom, config, vary.contrast_fills())
+            .map_err(|error| vary.refusal(format!("the contrast run failed: {error}")))?;
+        if contrast.snapshot.banks != canonical.snapshot.banks {
+            return Err(vary.refusal("the contrast run captured different banks".to_owned()));
+        }
+        read.cold_sp |= contrast.read.cold_sp;
+        read.save |= contrast.read.save;
     }
     Ok(())
 }
@@ -1104,14 +1172,46 @@ impl WordBitmap {
     }
 }
 
+/// Byte offset into the cartridge ROM window at physical `0x1000_0000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RomOffset(u32);
+
+/// Byte offset into the PI Domain 2 save window at physical `0x0800_0000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dom2Offset(u32);
+
+/// The device a PI bus address selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiBusTarget {
+    CartRom(RomOffset),
+    Dom2Save(Dom2Offset),
+}
+
+impl PiBusTarget {
+    /// Decode `PI_CART_ADDR` or a direct CPU access. `None` is a window this
+    /// capture models neither ROM nor save storage behind.
+    fn decode(address: u32) -> Option<Self> {
+        let physical = address & 0x1fff_ffff;
+        match physical {
+            0x0800_0000..=0x0fff_ffff => {
+                Some(Self::Dom2Save(Dom2Offset(physical - 0x0800_0000)))
+            }
+            0x1000_0000..=0x1fbf_ffff => Some(Self::CartRom(RomOffset(physical - 0x1000_0000))),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingPiDma {
     dram_phys: u32,
-    rom_offset: u32,
+    cart_addr: u32,
     len: u32,
+    direction: DmaDirection,
 }
 
-fn boot_pif(boot: &[u8], start: u32) -> Result<fn64_abi::BootCapturePif, fn64_abi::BootPifError> {
+/// The V1 neutral device profile: the save device the boot bank's drivers name.
+fn boot_device_profile(boot: &[u8], start: u32) -> BootDeviceProfile {
     use crate::host_bindings::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
 
     let words: Vec<_> = boot
@@ -1122,7 +1222,7 @@ fn boot_pif(boot: &[u8], start: u32) -> Result<fn64_abi::BootCapturePif, fn64_ab
         .collect();
     let pio = discover_programmed_io_host_bindings(&words, start);
     let flash = discover_flash_host_bindings(&words, start, &pio);
-    fn64_abi::BootCapturePif::new(fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty()))
+    BootDeviceProfile::neutral_v1(flash.is_empty())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1153,6 +1253,15 @@ struct CaptureThreadState {
     rsp_model_fault: Option<RspModelFault>,
     pif_ram: [u8; 64],
     hit_rsp_or_rdp_launch: bool,
+    boot_va_start: u32,
+    boot_copy_len: u32,
+    /// Discovered on the first device access that needs it.
+    device_profile: Option<BootDeviceProfile>,
+    dom2: Option<BootCaptureDom2>,
+    save_fill: u8,
+    dom2_fault: Option<String>,
+    /// Retired instructions, the clock FlashRAM deadlines run on.
+    now: u64,
 }
 
 fn pi_open_bus_word(low: u32) -> u32 {
@@ -1181,6 +1290,8 @@ fn is_boot_capture_mmio_addr(vaddr: u64) -> bool {
         || (0x03f0_0000..0x0490_0000).contains(&phys)
         // Absent N64DD ASIC (PI_DOM2_ADDR1) and IPL ROM (PI_DOM1_ADDR1)
         || (0x0500_0000..0x0800_0000).contains(&phys)
+        // Cartridge save storage (PI_DOM2_ADDR2)
+        || (0x0800_0000..0x1000_0000).contains(&phys)
         // PIF RAM
         || (0x1fc0_07c0..0x1fc0_0800).contains(&phys)
         // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit)
@@ -1204,6 +1315,38 @@ fn is_boot_capture_word_start(phys: u32) -> bool {
 }
 
 impl CaptureThreadState {
+    fn device_profile(&mut self) -> BootDeviceProfile {
+        let start = BOOT_COPY_ROM_START as usize;
+        *self.device_profile.get_or_insert_with(|| {
+            boot_device_profile(
+                &self.rom_bytes[start..start + self.boot_copy_len as usize],
+                self.boot_va_start,
+            )
+        })
+    }
+
+    /// Run `access` on the save device, building it on first use. A refusal is
+    /// recorded so the faulting instruction can name it.
+    fn with_dom2<T>(
+        &mut self,
+        access: impl FnOnce(&mut BootCaptureDom2, Cycles) -> Result<T, fn64_abi::BootDom2Error>,
+    ) -> Result<T, String> {
+        let now = Cycles::new(self.now);
+        let result = match &mut self.dom2 {
+            Some(dom2) => access(dom2, now),
+            None => {
+                let profile = self.device_profile();
+                BootCaptureDom2::new(profile, self.save_fill)
+                    .and_then(|dom2| access(self.dom2.insert(dom2), now))
+            }
+        };
+        result.map_err(|error| {
+            let detail = error.to_string();
+            self.dom2_fault = Some(detail.clone());
+            detail
+        })
+    }
+
     fn read_cartridge_word(&self, rom_offset: u32, low: u32) -> Option<u32> {
         let start = usize::try_from(rom_offset).ok()?;
         if start >= self.rom_bytes.len() {
@@ -1240,7 +1383,7 @@ impl CaptureThreadState {
         }
     }
 
-    fn mmio_read_word(&self, vaddr: u64) -> Option<u32> {
+    fn mmio_read_word(&mut self, vaddr: u64) -> Option<u32> {
         let low = canonical_direct_kseg_low(vaddr)?;
         let phys = low & 0x1fff_ffff;
         if !is_boot_capture_word_start(phys) {
@@ -1254,9 +1397,16 @@ impl CaptureThreadState {
             // answered and checked against a contrast run.
             return self.sp_scratchpad.read(idx);
         }
-        if (0x1000_0000..0x1fc0_0000).contains(&phys) {
-            let rom_offset = phys - 0x1000_0000;
-            return self.read_cartridge_word(rom_offset, low);
+        match PiBusTarget::decode(phys) {
+            Some(PiBusTarget::CartRom(offset)) => {
+                return self.read_cartridge_word(offset.0, low);
+            }
+            Some(PiBusTarget::Dom2Save(offset)) => {
+                return self
+                    .with_dom2(|dom2, now| Ok(dom2.read_word(now, offset.0)))
+                    .ok();
+            }
+            None => {}
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
             let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
@@ -1302,7 +1452,8 @@ impl CaptureThreadState {
             0x0440_0010 => Some(self.vi_current),
             // AI registers (audio output DMA has no RDRAM write side effect)
             0x0450_0000..=0x0450_0014 => Some(0),
-            // PI registers (cart-read DMA & BSD timing; PI_RD_LEN 0x0460_0008 faults)
+            // PI registers (DMA addresses & BSD timing; the length registers
+            // are not read back)
             0x0460_0000 => Some(self.pi_dram_addr),
             0x0460_0004 => Some(self.pi_cart_addr),
             0x0460_000c => Some(0),
@@ -1313,7 +1464,7 @@ impl CaptureThreadState {
             // SI registers
             0x0480_0000 => Some(self.si_dram_addr),
             0x0480_0018 => Some(0), // SI_STATUS_REG: idle
-            // All other registers (including SP_RD_LEN/SP_WR_LEN, PI_RD_LEN,
+            // All other registers (including SP_RD_LEN/SP_WR_LEN, PI_RD_LEN/WR_LEN,
             // DPC_START/END) fail loudly rather than returning synthetic zeros.
             _ => None,
         }
@@ -1326,6 +1477,11 @@ impl CaptureThreadState {
         let phys = low & 0x1fff_ffff;
         if !is_boot_capture_word_start(phys) {
             return false;
+        }
+        if let Some(PiBusTarget::Dom2Save(offset)) = PiBusTarget::decode(phys) {
+            return self
+                .with_dom2(|dom2, now| dom2.write_word(now, offset.0, value))
+                .is_ok();
         }
         if (0x0080_0000..0x03f0_0000).contains(&phys)
             || (0x0500_0000..0x0800_0000).contains(&phys)
@@ -1458,7 +1614,7 @@ impl CaptureThreadState {
                 self.mi_intr &= !MI_INTR_AI;
                 true
             }
-            // PI cart->RDRAM DMA & BSD timing (PI_RD_LEN 0x0460_0008 faults loudly)
+            // PI DMA & BSD timing
             0x0460_0000 => {
                 self.pi_dram_addr = value & 0x00ff_fffe;
                 true
@@ -1467,13 +1623,26 @@ impl CaptureThreadState {
                 self.pi_cart_addr = value & 0xffff_fffe;
                 true
             }
-            0x0460_000c => {
-                let len = (value & 0x00ff_ffff) + 1;
-                let rom_offset = (self.pi_cart_addr & 0x1fff_ffff).wrapping_sub(0x1000_0000);
+            0x0460_0008 | 0x0460_000c => {
+                let direction = if phys == 0x0460_000c {
+                    DmaDirection::ToRdram
+                } else {
+                    DmaDirection::FromRdram
+                };
+                // Only save storage takes an RDRAM-to-device transfer here.
+                if direction == DmaDirection::FromRdram
+                    && !matches!(
+                        PiBusTarget::decode(self.pi_cart_addr),
+                        Some(PiBusTarget::Dom2Save(_))
+                    )
+                {
+                    return false;
+                }
                 self.pending_pi_dma = Some(PendingPiDma {
                     dram_phys: self.pi_dram_addr,
-                    rom_offset,
-                    len,
+                    cart_addr: self.pi_cart_addr,
+                    len: (value & 0x00ff_ffff) + 1,
+                    direction,
                 });
                 true
             }
@@ -1507,7 +1676,7 @@ impl CaptureThreadState {
                 self.mi_intr &= !MI_INTR_SI;
                 true
             }
-            // Unsupported MMIO writes (e.g., PI_RD_LEN, unmodeled registers) fault loudly.
+            // Unsupported MMIO writes (unmodeled registers) fault loudly.
             _ => false,
         }
     }
@@ -1528,8 +1697,8 @@ fn boot_capture_write_observer(event: GuestWriteEvent) {
 
 fn boot_capture_mmio_read(vaddr: u64) -> Option<u32> {
     ACTIVE_BOOT_CAPTURE.with(|slot| {
-        slot.borrow()
-            .as_ref()
+        slot.borrow_mut()
+            .as_mut()
             .and_then(|state| state.mmio_read_word(vaddr))
     })
 }
@@ -1839,6 +2008,13 @@ fn execute_boot_capture_run_isolated(
         rsp_model_fault: None,
         pif_ram: [0; 64],
         hit_rsp_or_rdp_launch: false,
+        boot_va_start,
+        boot_copy_len,
+        device_profile: None,
+        dom2: None,
+        save_fill: fills.save,
+        dom2_fault: None,
+        now: 0,
     });
 
     let mut ctx = RecompContext::new();
@@ -1917,6 +2093,7 @@ fn execute_boot_capture_run_isolated(
             ACTIVE_BOOT_CAPTURE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.vi_current = vi_line;
+                    state.now = u64::from(*retired);
                     if vi_field_crossed {
                         state.mi_intr |= MI_INTR_VI;
                     }
@@ -1954,6 +2131,7 @@ fn execute_boot_capture_run_isolated(
                 state.unit_written_words.clear();
                 state.hit_rsp_or_rdp_launch = false;
                 state.rsp_model_fault = None;
+                state.dom2_fault = None;
             }
         });
 
@@ -2095,8 +2273,12 @@ fn execute_boot_capture_run_isolated(
             let blocks = apply_synchronous_pi_dma(&rom.bytes, &mut mem, dma)?;
             ACTIVE_BOOT_CAPTURE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.pi_dram_addr = blocks.dram_end() & 0x00ff_fffe;
-                    state.pi_cart_addr = state.pi_cart_addr.wrapping_add(blocks.fetched());
+                    // An RDRAM-to-device transfer leaves both addresses as
+                    // written (docs/HARDWARE-AMBIGUITY.md, 46).
+                    if let Some(blocks) = blocks {
+                        state.pi_dram_addr = blocks.dram_end() & 0x00ff_fffe;
+                        state.pi_cart_addr = state.pi_cart_addr.wrapping_add(blocks.fetched());
+                    }
                     state.mi_intr |= MI_INTR_PI;
                 }
             });
@@ -2131,7 +2313,13 @@ fn execute_boot_capture_run_isolated(
                 if pif_latch.runs_pif(fn64_runtime::SiDmaKind::PifToDram, &ram) {
                     // Defer the flash probe until a read actually executes the PIF.
                     let device = pif.get_or_insert_with(|| {
-                        boot_pif(&rom.bytes[rom_boot_start..rom_boot_end], boot_va_start)
+                        let profile = ACTIVE_BOOT_CAPTURE.with(|slot| {
+                            slot.borrow_mut()
+                                .as_mut()
+                                .expect("active state")
+                                .device_profile()
+                        });
+                        fn64_abi::BootCapturePif::new(profile)
                     });
                     let fault = |e: &fn64_abi::BootPifError| BootCaptureError::ExecutionFault {
                         pc,
@@ -2231,6 +2419,13 @@ fn execute_boot_capture_run_isolated(
                         detail: model_fault.to_string(),
                     });
                 }
+                if let Some(detail) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|state| state.dom2_fault.clone())
+                }) {
+                    return Err(BootCaptureError::SaveDeviceRefused { detail });
+                }
                 let reached_rsp_launch = ACTIVE_BOOT_CAPTURE.with(|slot| {
                     slot.borrow()
                         .as_ref()
@@ -2311,13 +2506,19 @@ fn execute_boot_capture_run_isolated(
     }
 
     let rsp_launch_policy = config.rsp_launch_policy;
-    let (rsp_modeled_tasks, cold_sp_read) = ACTIVE_BOOT_CAPTURE.with(|slot| {
-        slot.borrow().as_ref().map_or((0, false), |state| {
-            (
-                state.sp_regs.modeled_tasks(),
-                state.sp_scratchpad.cold_read(),
-            )
-        })
+    let (rsp_modeled_tasks, read) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+        let borrow = slot.borrow();
+        let state = borrow.as_ref().expect("active boot-capture state");
+        (
+            state.sp_regs.modeled_tasks(),
+            Unestablished {
+                cold_sp: state.sp_scratchpad.cold_read(),
+                save: state
+                    .dom2
+                    .as_ref()
+                    .is_some_and(BootCaptureDom2::contents_read),
+            },
+        )
     });
     Ok(IsolatedRun {
         snapshot: BootCaptureRunSnapshotV1 {
@@ -2328,7 +2529,7 @@ fn execute_boot_capture_run_isolated(
             rsp_modeled_tasks,
             banks,
         },
-        cold_sp_read,
+        read,
     })
 }
 
@@ -2363,37 +2564,75 @@ fn record_executed_word(
     Ok(())
 }
 
+/// Commit a PI DMA at the instruction boundary. A device-to-RDRAM transfer
+/// returns the blocks it moved.
 fn apply_synchronous_pi_dma(
     rom_bytes: &[u8],
     mem: &mut Rdram<'_>,
     dma: PendingPiDma,
-) -> Result<PiBlocks, BootCaptureError> {
+) -> Result<Option<PiBlocks>, BootCaptureError> {
+    let out_of_bounds = || BootCaptureError::InvalidPiDma {
+        cart_addr: dma.cart_addr,
+        dram_phys: dma.dram_phys,
+        len: dma.len,
+    };
+    let target = PiBusTarget::decode(dma.cart_addr).ok_or_else(out_of_bounds)?;
+    let save_access = |access: &mut dyn FnMut(
+        &mut BootCaptureDom2,
+        Cycles,
+    ) -> Result<(), fn64_abi::BootDom2Error>| {
+        ACTIVE_BOOT_CAPTURE
+            .with(|slot| {
+                slot.borrow_mut()
+                    .as_mut()
+                    .expect("active boot-capture state")
+                    .with_dom2(|dom2, now| access(dom2, now))
+            })
+            .map_err(|detail| BootCaptureError::SaveDeviceRefused { detail })
+    };
+    if dma.direction == DmaDirection::FromRdram {
+        let PiBusTarget::Dom2Save(offset) = target else {
+            return Err(out_of_bounds());
+        };
+        let start = dma.dram_phys as usize;
+        let end = start + dma.len as usize;
+        if end > MAX_BOOT_CAPTURE_RDRAM_BYTES as usize {
+            return Err(out_of_bounds());
+        }
+        let raw = mem.as_mut_slice();
+        let data: Vec<u8> = (start..end).map(|at| raw[at ^ 3]).collect();
+        save_access(&mut |dom2, now| dom2.write_dma(now, offset.0, &data))?;
+        return Ok(None);
+    }
     let blocks = PiBlocks::new(dma.dram_phys, dma.len);
     let dram_end = blocks.written_end().unwrap_or(dma.dram_phys);
-    let Some(rom_end) = dma.rom_offset.checked_add(blocks.fetched()) else {
-        return Err(BootCaptureError::InvalidPiDma {
-            rom_offset: dma.rom_offset,
-            dram_phys: dma.dram_phys,
-            len: dma.len,
-        });
-    };
-    if dram_end > MAX_BOOT_CAPTURE_RDRAM_BYTES || (rom_end as usize) > rom_bytes.len() {
-        return Err(BootCaptureError::InvalidPiDma {
-            rom_offset: dma.rom_offset,
-            dram_phys: dma.dram_phys,
-            len: dma.len,
-        });
+    if dram_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+        return Err(out_of_bounds());
     }
-    let slice = &rom_bytes[dma.rom_offset as usize..rom_end as usize];
+    let fetched = match target {
+        PiBusTarget::CartRom(RomOffset(start)) => {
+            let end = start.checked_add(blocks.fetched()).ok_or_else(out_of_bounds)?;
+            std::borrow::Cow::Borrowed(
+                rom_bytes
+                    .get(start as usize..end as usize)
+                    .ok_or_else(out_of_bounds)?,
+            )
+        }
+        PiBusTarget::Dom2Save(offset) => {
+            let mut buf = vec![0; blocks.fetched() as usize];
+            save_access(&mut |dom2, now| dom2.read_dma(now, offset.0, &mut buf))?;
+            std::borrow::Cow::Owned(buf)
+        }
+    };
     for run in blocks.runs() {
         let raw = mem.as_mut_slice();
-        let fetched = &slice[run.fetched as usize..][..run.len as usize];
-        for (phys, &byte) in (run.dram as usize..).zip(fetched) {
+        let bytes = &fetched[run.fetched as usize..][..run.len as usize];
+        for (phys, &byte) in (run.dram as usize..).zip(bytes) {
             raw[phys ^ 3] = byte;
         }
         notify_pi_dma_write(run.dram, run.len);
     }
-    Ok(blocks)
+    Ok(Some(blocks))
 }
 
 /// Commit a CPU-initiated SP DMA at the instruction boundary. RDRAM->SP marks
@@ -3207,10 +3446,13 @@ mod tests {
         let mut mem = Rdram::new(&mut bytes);
         let dma = PendingPiDma {
             dram_phys: 0x12,
-            rom_offset: 2,
+            cart_addr: 0x1000_0002,
             len: 5,
+            direction: DmaDirection::ToRdram,
         };
-        let blocks = apply_synchronous_pi_dma(&rom, &mut mem, dma).unwrap();
+        let blocks = apply_synchronous_pi_dma(&rom, &mut mem, dma)
+            .unwrap()
+            .unwrap();
         assert_eq!((blocks.fetched(), blocks.dram_end()), (6, 0x18));
         let written: Vec<u8> = (0x10..0x18).map(|at| mem.as_mut_slice()[at ^ 3]).collect();
         assert_eq!(written, [0, 0, 3, 4, 5, 0, 0, 0]);
@@ -4235,7 +4477,7 @@ mod tests {
             RunFills::CANONICAL,
         )
         .unwrap();
-        assert!(!run.cold_sp_read);
+        assert!(!run.read.cold_sp);
         assert_eq!(run.snapshot.banks.len(), 1, "every SP read must match");
     }
 
@@ -4286,6 +4528,178 @@ mod tests {
                 "got {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn pi_bus_addresses_decode_to_rom_save_or_nothing() {
+        use PiBusTarget::{CartRom, Dom2Save};
+        for (address, target) in [
+            (0x0800_0000, Some(Dom2Save(Dom2Offset(0)))),
+            (0xa801_0000, Some(Dom2Save(Dom2Offset(0x1_0000)))),
+            (0x0fff_fffe, Some(Dom2Save(Dom2Offset(0x07ff_fffe)))),
+            (0x1000_0000, Some(CartRom(RomOffset(0)))),
+            (0xb000_2000, Some(CartRom(RomOffset(0x2000)))),
+            (0x1fc0_0000, None),
+            (0x0500_0000, None),
+            (0, None),
+        ] {
+            assert_eq!(PiBusTarget::decode(address), target, "{address:#x}");
+        }
+    }
+
+    fn capture_boot_and_returning_payload(boot: &[u32]) -> (NormalizedRom, IsolatedRun) {
+        let rom = rom_with_boot_and_payload(boot, &RETURNING_PAYLOAD);
+        let run = execute_on_fresh_thread(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+            RunFills::CANONICAL,
+        )
+        .unwrap();
+        (rom, run)
+    }
+
+    #[test]
+    fn a_save_byte_the_banks_ignore_does_not_refuse_capture() {
+        let mut boot = load_word_into(11, 0xa800_0000).to_vec();
+        boot.extend_from_slice(&[
+            0x3c0b_a800, // lui $t3, 0xa800
+            0x916c_0001, // lbu $t4, 1($t3)
+        ]);
+        boot.extend_from_slice(&PAYLOAD_DMA);
+        boot.extend_from_slice(&ENTER_PAYLOAD);
+        let (rom, run) = capture_boot_and_returning_payload(&boot);
+        assert!(run.read.save);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks, run.snapshot.banks);
+    }
+
+    #[test]
+    fn loaded_code_that_depends_on_the_save_is_refused() {
+        // A CPU load patched into the payload's immediate.
+        let mut patched = PAYLOAD_DMA.to_vec();
+        patched.extend_from_slice(&[
+            0x3c0b_a800, // lui $t3, 0xa800
+            0x916c_0000, // lbu $t4, 0($t3)
+            0x3c0d_8020, // lui $t5, 0x8020
+            0xa1ac_0003, // sb  $t4, 3($t5)
+        ]);
+        patched.extend_from_slice(&ENTER_PAYLOAD);
+        // A save DMA into the span the payload is captured with.
+        let mut copied = PAYLOAD_DMA.to_vec();
+        copied.extend_from_slice(&[
+            0x3c08_a460, // lui $t0, 0xa460
+            0x3c09_0020, // lui $t1, 0x0020
+            0x3529_000c, // ori $t1, $t1, 0x000c
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x3c09_0800, // lui $t1, 0x0800
+            0xad09_0004, // sw  $t1, 4($t0)
+            0x2409_0007, // addiu $t1, $zero, 7
+            0xad09_000c, // sw  $t1, 0x0c($t0) (PI_WR_LEN)
+        ]);
+        copied.extend_from_slice(&ENTER_PAYLOAD);
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        for boot in [patched, copied] {
+            let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+            for result in [
+                run_deterministic_boot_capture(&rom, config).map(|_| ()),
+                execute_boot_capture_run(&rom, config).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(BootCaptureError::SaveDependentCapture { .. })),
+                    "got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pi_rd_len_stores_to_save_storage_and_the_copy_back_is_captured() {
+        let boot = [
+            // Build `addiu $v0, $zero, 1; jr $ra; nop; nop` at 0x8030_0000.
+            0x3c0e_8030, // lui $t6, 0x8030
+            0x3c0f_2402, // lui $t7, 0x2402
+            0x35ef_0001, // ori $t7, $t7, 1
+            0xadcf_0000, // sw  $t7, 0($t6)
+            0x3c0f_03e0, // lui $t7, 0x03e0
+            0x35ef_0008, // ori $t7, $t7, 8
+            0xadcf_0004, // sw  $t7, 4($t6)
+            0xadc0_0008, // sw  $zero, 8($t6)
+            0xadc0_000c, // sw  $zero, 0xc($t6)
+            // PI_RD_LEN: RDRAM 0x0030_0000 -> save offset 0.
+            0x3c08_a460, // lui $t0, 0xa460
+            0x3c09_0030, // lui $t1, 0x0030
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x3c09_0800, // lui $t1, 0x0800
+            0xad09_0004, // sw  $t1, 4($t0)
+            0x2409_000f, // addiu $t1, $zero, 15
+            0xad09_0008, // sw  $t1, 8($t0)
+            // PI_WR_LEN: save offset 0 -> RDRAM 0x0020_0000.
+            0x3c09_0020, // lui $t1, 0x0020
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x2409_000f, // addiu $t1, $zero, 15
+            0xad09_000c, // sw  $t1, 0x0c($t0)
+            0x3c08_8020, // lui $t0, 0x8020
+            0x0100_0008, // jr  $t0
+            0x0000_0000, // nop
+        ];
+        let (rom, run) = capture_boot_and_returning_payload(&boot);
+        assert!(run.read.save);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(
+            receipt.banks[0].bytes[..8],
+            [0x24, 0x02, 0x00, 0x01, 0x03, 0xe0, 0x00, 0x08]
+        );
+    }
+
+    #[test]
+    fn unmodeled_save_accesses_fail_closed() {
+        // A FlashRAM command under the banked-SRAM profile.
+        let command = [
+            0x3c08_a801, // lui $t0, 0xa801
+            0x3c09_e100, // lui $t1, 0xe100
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ];
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&command, &[]),
+            BootCaptureConfigV1::stop_at_first_launch(128),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BootCaptureError::SaveDeviceRefused { detail } if detail.contains("banked-SRAM")),
+            "got {err:?}"
+        );
+
+        // PI_RD_LEN aimed at cartridge ROM.
+        let rom_write = [
+            0x3c08_a460, // lui $t0, 0xa460
+            0x3c09_1000, // lui $t1, 0x1000
+            0xad09_0004, // sw  $t1, 4($t0)
+            0x2409_000f, // addiu $t1, $zero, 15
+            0xad09_0008, // sw  $t1, 8($t0)
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ];
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&rom_write, &[]),
+            BootCaptureConfigV1::stop_at_first_launch(128),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BootCaptureError::ExecutionFault { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]

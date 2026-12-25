@@ -23,6 +23,9 @@
 use super::*;
 use crate::pi::with_pi_dma;
 
+mod boot_capture;
+pub use boot_capture::{BootCaptureDom2, BootDom2Error};
+
 const EEPROM_TYPE_4K: i32 = 1;
 const EEPROM_TYPE_16K: i32 = 2;
 const CONT_NO_RESPONSE_ERROR: i32 = 8;
@@ -515,69 +518,98 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
         if let Some(event) = self.flash.settle_at_with_pi_dma(at, pi_dma) {
             pi_dma.push_save_operation(event);
         }
-        let base = dram_addr.offset() as usize;
-        let byte_len = len as usize;
-        let blocks = fn64_runtime::pi_blocks::PiBlocks::new(dram_addr.offset(), len);
         match direction {
-            fn64_runtime::DmaDirection::ToRdram => match self.flash.mode {
-                FlashMode::SiliconId => {
-                    let mut buf = vec![0u8; blocks.fetched() as usize];
-                    for (i, slot) in buf.iter_mut().enumerate() {
-                        *slot = self
-                            .flash
-                            .silicon_id_byte_at((dom2_offset as usize).wrapping_add(i));
-                    }
-                    blocks.write(rdram, &buf);
-                }
-                FlashMode::Status => {
-                    let status = self.flash.status;
-                    let mut buf = vec![0u8; blocks.fetched() as usize];
-                    for (i, slot) in buf.iter_mut().enumerate() {
-                        let byte_index = (dom2_offset as usize).wrapping_add(i);
-                        *slot = if byte_index & 1 == 0 { 0 } else { status };
-                    }
-                    blocks.write(rdram, &buf);
-                }
-                FlashMode::LoadBytePage => {
-                    let page = self.flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
-                    let mut buf = vec![0u8; blocks.fetched() as usize];
-                    for (i, slot) in buf.iter_mut().enumerate() {
-                        *slot = page[((dom2_offset as usize).wrapping_add(i)) & (FLASH_PAGE_SIZE - 1)];
-                    }
-                    blocks.write(rdram, &buf);
-                }
-                FlashMode::ReadArray => {
-                    let array_offset = self.flash.array_byte_offset(dom2_offset);
-                    let mut buf = vec![0u8; blocks.fetched() as usize];
-                    pi_dma.sram_read_into(array_offset, &mut buf);
-                    blocks.write(rdram, &buf);
+            fn64_runtime::DmaDirection::ToRdram => {
+                let blocks = fn64_runtime::pi_blocks::PiBlocks::new(dram_addr.offset(), len);
+                let mut buf = vec![0u8; blocks.fetched() as usize];
+                let array_offset = self.flash.bus_fill(pi_dma, dom2_offset, &mut buf);
+                blocks.write(rdram, &buf);
+                if let Some(offset) = array_offset {
                     pi_dma.push_save_operation(fn64_runtime::SaveOperationEvent {
                         at,
                         device: fn64_runtime::SaveType::FlashRam,
                         operation: fn64_runtime::SaveOperationKind::Read,
-                        offset: array_offset & (FLASH_LEN as u32 - 1),
+                        offset,
                         len,
                     });
                 }
-            },
+            }
             fn64_runtime::DmaDirection::FromRdram => {
-                let flat = rdram.dma_read_bytes_flat(base, byte_len);
-                match self.flash.mode {
-                    FlashMode::LoadBytePage => {
-                        self.flash.stage_page_bytes(dom2_offset, &flat);
-                    }
-                    FlashMode::Status => {
-                        if flat.len() >= 2 {
-                            let first_halfword = u16::from_be_bytes([flat[0], flat[1]]);
-                            self.flash.apply_status_write(dom2_offset, first_halfword);
-                        }
-                    }
-                    // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
-                    FlashMode::ReadArray | FlashMode::SiliconId => {}
-                }
+                let flat = rdram.dma_read_bytes_flat(dram_addr.offset() as usize, len as usize);
+                self.flash.bus_accept(dom2_offset, &flat);
             }
         }
         fn64_runtime::PiDom2DmaHandling::Handled
+    }
+}
+
+impl FlashState {
+    /// Fill `buf` with what the bus carries from `offset` in the current mode,
+    /// and return the array offset when that is save contents.
+    fn bus_fill<R: fn64_runtime::RomStorage>(
+        &self,
+        pi_dma: &mut fn64_runtime::PiDma<R>,
+        offset: u32,
+        buf: &mut [u8],
+    ) -> Option<u32> {
+        let at = |i: usize| (offset as usize).wrapping_add(i);
+        match self.mode {
+            FlashMode::SiliconId => {
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = self.silicon_id_byte_at(at(i));
+                }
+            }
+            FlashMode::Status => {
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = if at(i) & 1 == 0 { 0 } else { self.status };
+                }
+            }
+            FlashMode::LoadBytePage => {
+                let page = self.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = page[at(i) & (FLASH_PAGE_SIZE - 1)];
+                }
+            }
+            FlashMode::ReadArray => {
+                pi_dma.sram_read_into(self.array_byte_offset(offset), buf);
+                return Some(self.array_byte_offset(offset) & (FLASH_LEN as u32 - 1));
+            }
+        }
+        None
+    }
+
+    /// Consume an RDRAM-to-device transfer.
+    fn bus_accept(&mut self, offset: u32, data: &[u8]) {
+        match self.mode {
+            FlashMode::LoadBytePage => self.stage_page_bytes(offset, data),
+            FlashMode::Status => {
+                if let Some(halfword) = data.first_chunk::<2>() {
+                    self.apply_status_write(offset, u16::from_be_bytes(*halfword));
+                }
+            }
+            // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
+            FlashMode::ReadArray | FlashMode::SiliconId => {}
+        }
+    }
+
+    /// A programmed 32-bit store at `offset`, the command register included.
+    fn bus_store_word(
+        &mut self,
+        now: Cycles,
+        offset: u32,
+        value: u32,
+    ) -> Result<(), UnknownFlashCommand> {
+        if offset == FLASH_COMMAND_REGISTER_OFFSET {
+            self.apply_hardware_command(now, FlashCommand::decode(value)?);
+            return Ok(());
+        }
+        match self.mode {
+            FlashMode::Status => self.apply_status_write(offset, (value >> 16) as u16),
+            FlashMode::LoadBytePage => self.stage_page_bytes(offset, &value.to_be_bytes()),
+            // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
+            FlashMode::ReadArray | FlashMode::SiliconId => {}
+        }
+        Ok(())
     }
 }
 
@@ -586,41 +618,13 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
 pub(crate) fn flash_mmio_read_word(offset: u32) -> u32 {
     settle_flash_at_current_time();
     let (word, read_array_offset) = with_host(|host| {
-        let flash = &host.flash;
-        match flash.mode {
-            FlashMode::Status => {
-                let status = u32::from(flash.status);
-                ((status << 16) | status, None)
-            }
-            FlashMode::SiliconId => {
-                let base = offset as usize;
-                let bytes = [
-                    flash.silicon_id_byte_at(base),
-                    flash.silicon_id_byte_at(base.wrapping_add(1)),
-                    flash.silicon_id_byte_at(base.wrapping_add(2)),
-                    flash.silicon_id_byte_at(base.wrapping_add(3)),
-                ];
-                (u32::from_be_bytes(bytes), None)
-            }
-            FlashMode::LoadBytePage => {
-                let page = flash.write_buffer.unwrap_or([0xFF; FLASH_PAGE_SIZE]);
-                let bytes = std::array::from_fn(|i| {
-                    page[(offset as usize).wrapping_add(i) & (FLASH_PAGE_SIZE - 1)]
-                });
-                (u32::from_be_bytes(bytes), None)
-            }
-            FlashMode::ReadArray => {
-                let array_offset = flash.array_byte_offset(offset);
-                let mut bytes = [0u8; 4];
-                host.device_fabric
-                    .pi_dma_mut()
-                    .sram_read_into(array_offset, &mut bytes);
-                (
-                    u32::from_be_bytes(bytes),
-                    Some(array_offset & (FLASH_LEN as u32 - 1)),
-                )
-            }
-        }
+        let mut bytes = [0u8; 4];
+        let array_offset = host.flash.bus_fill(
+            host.device_fabric.pi_dma_mut(),
+            offset,
+            &mut bytes,
+        );
+        (u32::from_be_bytes(bytes), array_offset)
     });
     if let Some(array_offset) = read_array_offset {
         crate::record_save_operation(
@@ -639,33 +643,18 @@ pub(crate) fn flash_mmio_write_word(offset: u32, value: u32) {
     settle_flash_at_current_time();
     let now = Cycles::new(crate::sim_time());
     with_host(|host| {
-        if offset == FLASH_COMMAND_REGISTER_OFFSET {
-            let command = FlashCommand::decode(value).unwrap_or_else(|UnknownFlashCommand(raw)| {
-                let message = format!(
-                    "FlashRAM CIR write at PI_DOM2_ADDR2+{offset:#x}: unsupported command {raw:#010x}"
-                );
-                fn64_runtime::record_unsupported_event(
-                    fn64_runtime::UnsupportedSubsystem::Abi,
-                    "abi.save.flash.unknown-cir-command",
-                    &message,
-                    Some(now),
-                    fn64_runtime::UnsupportedDisposition::LoudTrap,
-                );
-                panic!("{message}");
-            });
-            host.flash.apply_hardware_command(now, command);
-            return;
-        }
-        match host.flash.mode {
-            FlashMode::Status => {
-                host.flash
-                    .apply_status_write(offset, (value >> 16) as u16);
-            }
-            FlashMode::LoadBytePage => {
-                host.flash.stage_page_bytes(offset, &value.to_be_bytes());
-            }
-            // Hardware ignores writes in read-only Flash modes (ISC ares flash.cpp).
-            FlashMode::ReadArray | FlashMode::SiliconId => {}
+        if let Err(UnknownFlashCommand(raw)) = host.flash.bus_store_word(now, offset, value) {
+            let message = format!(
+                "FlashRAM CIR write at PI_DOM2_ADDR2+{offset:#x}: unsupported command {raw:#010x}"
+            );
+            fn64_runtime::record_unsupported_event(
+                fn64_runtime::UnsupportedSubsystem::Abi,
+                "abi.save.flash.unknown-cir-command",
+                &message,
+                Some(now),
+                fn64_runtime::UnsupportedDisposition::LoudTrap,
+            );
+            panic!("{message}");
         }
     });
 }
