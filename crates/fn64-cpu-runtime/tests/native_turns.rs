@@ -569,7 +569,7 @@ fn scenarios() -> (Vec<Program>, String) {
             &[],
             &[],
             0,
-            (LINE_MISS, old_t1 + 5, 0),
+            (LINE_MISS, old_t1, 0),
         ),
         case(
             8,
@@ -1032,7 +1032,6 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
     let (mut programs, cases) = scenarios();
     let cases = resident_scenarios(&mut programs, cases);
     let known = [
-        ("a COP1 branch without COP1", "Cop1BranchWithoutCop1"),
         (
             "a trap in a delay slot that is not taken",
             "RandomAfterUntakenTrap",

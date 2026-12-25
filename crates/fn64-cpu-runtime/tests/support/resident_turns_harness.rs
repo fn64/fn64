@@ -577,9 +577,6 @@ fn registers_that_differ(
 /// (U10504EJ7V0UM00).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Known {
-    /// The dynamic lane evaluates BC1 while COP1 is unusable. The manual has
-    /// Coprocessor Unusable with CE = 1, as the resident lane (6.4.12, p. 193).
-    Cop1BranchWithoutCop1,
     /// The dynamic lane does not step Random for a trap that is not taken. In
     /// the manual every executed instruction steps it, as in the resident lane.
     RandomAfterUntakenTrap,
@@ -660,10 +657,6 @@ fn known_instruction(
     }
     let only = |name: &str| found.machine.len() == 1 && found.machine.contains(name);
     let end = start.pc + 4 * native.retired;
-    if native.retired > 0 && start.word(end - 4) >> 21 == 0x228 && native.fault().is_some() {
-        return branch_without_cop1(start, catalog, native, dynamic, end - 4)
-            .then_some(Known::Cop1BranchWithoutCop1);
-    }
     let [a, b] = [native, dynamic].map(|left| left.machine.ctx.evidence_snapshot_v1());
     if only("random") {
         let steps = start.untaken_traps(catalog, native);
@@ -729,47 +722,6 @@ const fn unusable(unit: u8, epc: u32, branch_delay: bool) -> CpuFaultKind {
         bad_vaddr: None,
         coprocessor: Some(unit),
     }
-}
-
-/// Whether the native lane did all in front of the BC1 at `pc` and then raised
-/// COP1 unusable, and the dynamic lane ran the branch and its slot.
-fn branch_without_cop1(
-    start: &Start,
-    catalog: &mut DynamicMappedUnitCatalogV1,
-    native: &Left,
-    dynamic: &Left,
-    pc: u32,
-) -> bool {
-    // The dynamic lane does what its interpreter does with the same words.
-    let interpreted = start.unfetched(Some(native.retired + 1));
-    if !compare_turn(dynamic, &interpreted, true).is_empty() {
-        return false;
-    }
-    let mut before = start.after(catalog, native.retired - 1);
-    // See `RandomAfterUntakenTrap`.
-    let steps = start.untaken_traps(catalog, native);
-    before.machine.ctx.advance_cop0_random(steps);
-    let ctx = &before.machine.ctx;
-    let usable = ctx.cop0_status & 1 << 29 != 0;
-    let word = start.word(pc);
-    let to = if taken(word, ctx) {
-        (pc + 4).wrapping_add((word as i16 as u32) << 2)
-    } else {
-        pc + 8
-    };
-    let faulted_in_slot = dynamic.fault().is_some_and(|fault| {
-        let epc = GuestPc::new(pc);
-        fault.at.pc.get() == pc + 4
-            && matches!(fault.kind, CpuFaultKind::Exception { epc: at, branch_delay: true, .. } if at == epc)
-    });
-    let went_on =
-        dynamic.retired == native.retired + 1 && (dynamic.next == Some(to) || faulted_in_slot);
-    let fault = CpuFault {
-        at: start.key(pc),
-        kind: unusable(1, pc, false),
-    };
-    let raised = before.raising(fault, native.retired);
-    !usable && went_on && compare_turn(native, &raised, true).is_empty()
 }
 
 /// What the resident lane says of a transfer in the delay slot at `pc`.

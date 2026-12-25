@@ -930,7 +930,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         // overwrite either operand. The target can equal the fallthrough.
         let slot_offset = if let Some(clock) = timing.as_deref_mut() {
             fetch.begin(&mut clock.extra, pc, branch.pa.get());
-            if unusable_branch_coprocessor(branch.instr, ctx).is_none() {
+            if unusable_coprocessor(branch.instr, ctx).is_none() {
                 fetch.slot(&mut clock.extra, delay_pc, delay.pa.get());
             }
             offset(clock, retired + 1, straight_count + 1)
@@ -1437,12 +1437,7 @@ impl Interp<'_> {
     ) -> Result<Step, StepFault> {
         use Instruction::*;
 
-        if let Some(unit) = unusable_branch_coprocessor(instr, ctx) {
-            return Err(StepFault::Cpu {
-                fault: coprocessor_unusable(self.key(pc), unit),
-                attempted: 1,
-            });
-        }
+        self.usable(FaultSite::straight(pc), instr, ctx)?;
 
         let fallthrough = delay_pc.wrapping_add(4);
         let target = branch_target(&instr, pc);
@@ -1582,6 +1577,22 @@ impl Interp<'_> {
         Ok(Step::Exit { exit, retired: 2 })
     }
 
+    /// Coprocessor Unusable, where the unit that `instr` needs is off.
+    fn usable(
+        &self,
+        site: FaultSite,
+        instr: Instruction,
+        ctx: &RecompContext,
+    ) -> Result<(), StepFault> {
+        match unusable_coprocessor(instr, ctx) {
+            None => Ok(()),
+            Some(unit) => Err(StepFault::Cpu {
+                fault: coprocessor_unusable(self.bank, site, unit),
+                attempted: if site.branch_delay { 2 } else { 1 },
+            }),
+        }
+    }
+
     /// Execute one ordinary (non-control-transfer) instruction against `ctx` and
     /// `mem`. Returns [`Step::Fallthrough`] with `retired == 1` on success.
     /// Semantics mirror `emit_straight` exactly (the AOT lane is the oracle).
@@ -1688,46 +1699,11 @@ impl Interp<'_> {
             attempted: if site.branch_delay { 2 } else { 1 },
         };
 
-        if instr.requires_cop0() && !ctx.cop0_usable() {
-            return Err(StepFault::Cpu {
-                fault: CpuFault {
-                    at: self.key(site.pc),
-                    kind: CpuFaultKind::Exception {
-                        exception: CpuException::CoprocessorUnusable,
-                        epc: GuestPc::new(site.epc),
-                        branch_delay: site.branch_delay,
-                        instruction_code: 0,
-                        bad_vaddr: None,
-                        coprocessor: Some(0),
-                    },
-                },
-                attempted: if site.branch_delay { 2 } else { 1 },
-            });
-        }
-        if instr.is_doubleword_cop0_move() && ctx.doubleword_cop0_move_reserved() {
-            return Err(trap_exception(CpuException::ReservedInstruction, 0));
-        }
-
         // VR4300 §6, Coprocessor Unusable precedes memory access and
         // unsupported-operation handling, including in a delay slot.
-        if let Some(unit) = instr
-            .optional_coprocessor()
-            .filter(|unit| ctx.cop0_status & (1 << (28 + unit)) == 0)
-        {
-            return Err(StepFault::Cpu {
-                fault: CpuFault {
-                    at: self.key(site.pc),
-                    kind: CpuFaultKind::Exception {
-                        exception: CpuException::CoprocessorUnusable,
-                        epc: GuestPc::new(site.epc),
-                        branch_delay: site.branch_delay,
-                        instruction_code: 0,
-                        bad_vaddr: None,
-                        coprocessor: Some(unit),
-                    },
-                },
-                attempted: if site.branch_delay { 2 } else { 1 },
-            });
+        self.usable(site, instr, ctx)?;
+        if instr.is_doubleword_cop0_move() && ctx.doubleword_cop0_move_reserved() {
+            return Err(trap_exception(CpuException::ReservedInstruction, 0));
         }
 
         // ERET has no delay slot, but it is a transfer rather than ordinary
@@ -1940,20 +1916,14 @@ pub(crate) fn unusable_coprocessor(instr: Instruction, ctx: &RecompContext) -> O
         .filter(|unit| ctx.cop0_status & (1 << (28 + unit)) == 0)
 }
 
-/// [`unusable_coprocessor`] for a block's branch. On the block clock this lane
-/// runs BC1 with COP1 disabled, and existing recordings depend on it.
-fn unusable_branch_coprocessor(instr: Instruction, ctx: &RecompContext) -> Option<u8> {
-    unusable_coprocessor(instr, ctx).filter(|unit| *unit == 0 || crate::cpi::issue_timing())
-}
-
-/// The fault of a branch that needs a disabled coprocessor.
-pub(crate) fn coprocessor_unusable(at: ExecutionKey, unit: u8) -> CpuFault {
+/// The fault of an instruction that needs a disabled coprocessor.
+pub(crate) fn coprocessor_unusable(bank: BankId, site: FaultSite, unit: u8) -> CpuFault {
     CpuFault {
-        at,
+        at: ExecutionKey::new(bank, GuestPc::new(site.pc)),
         kind: CpuFaultKind::Exception {
             exception: CpuException::CoprocessorUnusable,
-            epc: at.pc,
-            branch_delay: false,
+            epc: GuestPc::new(site.epc),
+            branch_delay: site.branch_delay,
             instruction_code: 0,
             bad_vaddr: None,
             coprocessor: Some(unit),

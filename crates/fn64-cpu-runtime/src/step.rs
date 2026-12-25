@@ -237,7 +237,11 @@ fn branch(
 ) -> Result<PendingSlot, CpuFault> {
     use Instruction::*;
     if let Some(unit) = semantic::unusable_coprocessor(instruction, ctx) {
-        return Err(semantic::coprocessor_unusable(at, unit));
+        return Err(semantic::coprocessor_unusable(
+            at.bank,
+            FaultSite::straight(at.pc.get()),
+            unit,
+        ));
     }
     let after = after_slot(at.pc).get();
     let (target, call, register, annulled) = match instruction {
