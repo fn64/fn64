@@ -918,8 +918,8 @@ fn emit_dense_bank_runner_inner(
                 // tail of the immediately preceding shard of the same block)
                 // is itself a control transfer, this final word is its
                 // architectural delay slot rather than a severed transfer
-                // missing its own delay slot. Emit the same loud UNPREDICTABLE
-                // runtime trap as `emit_sparse_bank_runner`.
+                // missing its own delay slot. Entered directly, it traps as in
+                // `emit_sparse_bank_runner`.
                 let in_predecessor_delay_slot = if index > 0 {
                     instrs[index - 1].has_delay_slot()
                 } else {
@@ -1815,12 +1815,16 @@ fn emit_annul(out: &mut String, domain: &ExecutionDomain<'_>, branch: u32, slot:
         out.push_str("            annulled = 1;\n");
         return;
     }
+    emit_annul_clock(out, branch, slot);
+    let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
+}
+
+fn emit_annul_clock(out: &mut String, branch: u32, slot: u32) {
     let cancelled = pair_stall(branch, slot) - fn64_cpu_runtime::cpi::own_stall(branch);
     if cancelled != 0 {
         let _ = writeln!(out, "            clock!(only_issue {{ stall -= {cancelled}; }});");
     }
     let _ = writeln!(out, "            clock!(transfer {branch:#010X});");
-    let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1835,6 +1839,36 @@ fn emit_bank_control_transfer(
 ) {
     use Instruction::*;
     let delay_vram = vram + 4;
+    if delay.is_some_and(|delay| delay.is_prohibited_in_delay_slot()) {
+        let _ = writeln!(out, "            // delay: {delay_vram:#010X}: {delay:?}");
+        let likely = instr
+            .is_branch_likely()
+            .then(|| branch_condition(&instr).expect("likely branch has condition"));
+        if let Some(condition) = &likely {
+            let _ = writeln!(out, "            let take = {condition};");
+        }
+        let _ = writeln!(
+            out,
+            "            let chain = fn64_cpu_runtime::run_jump_chain(ExecutionKey::new(BankId::new({:#018X}), GuestPc::new({vram:#010X})), [{branch_word:#010X}, {slot_word:#010X}], executed - 2, budget, ctx, mem);",
+            bank.get()
+        );
+        // Nothing retired: the interpreter stopped at a word that it cannot run.
+        out.push_str("            if chain.instructions == executed - 2 { clock!(fault executed - 2, chain); }\n");
+        // The address of an unaligned target counts, but is not fetched.
+        out.push_str("            unfetched = chain.instructions.saturating_sub(executed);\n");
+        out.push_str("            executed = chain.instructions;\n");
+        if likely.is_some() {
+            out.push_str("            if take {\n");
+        }
+        let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
+        if likely.is_some() {
+            out.push_str("            } else {\n");
+            emit_annul_clock(out, branch_word, slot_word);
+            out.push_str("            }\n");
+        }
+        out.push_str("            finish!(chain.exit);\n");
+        return;
+    }
     let target = branch_target(&instr, vram);
     let fallthrough = delay_vram + 4;
     if !domain.issue_clock {
@@ -1843,48 +1877,40 @@ fn emit_bank_control_transfer(
     let emit_delay = |out: &mut String| {
         if let Some(delay) = delay {
             let _ = writeln!(out, "            // delay: {delay_vram:#010X}: {delay:?}");
-            if delay.is_prohibited_in_delay_slot() {
-                emit_data_control_word(out, delay_vram);
+            if domain.issue_clock {
+                if reads_the_account(slot_word) {
+                    out.push_str("            account.pay_for_a_read(ctx, executed, executed - 1);\n");
+                }
             } else {
-                if domain.issue_clock {
-                    if reads_the_account(slot_word) {
-                        out.push_str(
-                            "            account.pay_for_a_read(ctx, executed, executed - 1);\n",
-                        );
-                    }
-                } else {
-                    if samples_issue_time(slot_word) {
-                        out.push_str("            clock!(issue executed - 1);\n");
-                    }
-                    emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
+                if samples_issue_time(slot_word) {
+                    out.push_str("            clock!(issue executed - 1);\n");
                 }
-                emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
-                if !emit_cache_model(out, delay, domain.dynamic_turns)
-                    && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
-                    && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
-                    && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
-                    && (domain.issue_clock
-                        || !emit_bank_address_exception(
-                            out, delay, delay_vram, vram, true, bank, true,
-                        ))
-                {
-                    emit_straight(
-                        out,
-                        delay,
-                        delay_vram,
-                        &MemFault::Fault {
-                            pc: delay_vram,
-                            epc: vram,
-                            branch_delay: true,
-                            retired: "(executed - 2)",
-                            in_span: domain.issue_clock,
-                        },
-                    );
-                }
-                if !domain.issue_clock {
-                    let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
-                    let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
-                }
+                emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
+            }
+            emit_bank_optional_coprocessor_guard(out, delay, delay_vram, vram, true, bank, true);
+            if !emit_cache_model(out, delay, domain.dynamic_turns)
+                && !emit_bank_overflow(out, delay, delay_vram, vram, true, bank, true)
+                && !emit_bank_fpu_trap(out, delay, delay_vram, vram, true, bank, true)
+                && !emit_bank_exception(out, delay, delay_vram, vram, true, bank, true)
+                && (domain.issue_clock
+                    || !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true))
+            {
+                emit_straight(
+                    out,
+                    delay,
+                    delay_vram,
+                    &MemFault::Fault {
+                        pc: delay_vram,
+                        epc: vram,
+                        branch_delay: true,
+                        retired: "(executed - 2)",
+                        in_span: domain.issue_clock,
+                    },
+                );
+            }
+            if !domain.issue_clock {
+                let _ = writeln!(out, "            clock!(transfer {slot_word:#010X});");
+                let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
             }
         }
     };
@@ -2744,9 +2770,9 @@ mod escaping_branch_tests {
             DenseEmitError::MissingArchitecturalDelayWord { pc: 0x8000_0404 }
         );
 
-        // When the final control transfer is the delay slot of the immediately
-        // preceding control transfer, both words emit loud UNPREDICTABLE traps
-        // (matching `emit_sparse_bank_runner`) instead of failing sharding.
+        // The final control transfer is the delay slot of the one in front of
+        // it. The pair runs as a chain. Entered directly, the final one has no
+        // slot of its own to run and traps, as in `emit_sparse_bank_runner`.
         let back_to_back = [jr_ra, jr_ra];
         let src = emit_dense_bank_shard_runner_function(
             &DenseBankShardInput {
@@ -2765,8 +2791,9 @@ mod escaping_branch_tests {
         )
         .unwrap();
         assert!(
-            src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
-            "control-in-delay-slot word must emit loud UNPREDICTABLE trap:\n{src}"
+            src.contains("run_jump_chain(ExecutionKey::new(BankId::new(0x0000000000000001), GuestPc::new(0x80000400)), [0x03E00008, 0x03E00008]")
+                && src.contains("control transfer at 0x80000404 has no admitted delay slot"),
+            "a transfer in a delay slot runs in the interpreter, and by itself traps:\n{src}"
         );
 
         // Splitting between the two `jr $ra` words places the second `jr $ra`
@@ -2790,7 +2817,7 @@ mod escaping_branch_tests {
         )
         .unwrap();
         assert!(
-            split_src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
+            split_src.contains("control transfer at 0x80000404 has no admitted delay slot"),
             "split delay-slot control word must emit identical loud trap:\n{split_src}"
         );
         assert_eq!(
@@ -2813,8 +2840,7 @@ mod escaping_branch_tests {
             Err(DenseEmitError::MissingArchitecturalDelayWord { pc: 0x8000_0404 })
         );
 
-        // `ERET` in a delay slot is also architecturally UNPREDICTABLE and must
-        // emit the loud delay-slot trap rather than executing as a straight op.
+        // `ERET` in a delay slot is a transfer too, but has no slot of its own.
         let eret: u32 = 0x4200_0018;
         let eret_delay = [jr_ra, eret];
         let eret_src = emit_dense_bank_shard_runner_function(
@@ -2834,8 +2860,9 @@ mod escaping_branch_tests {
         )
         .unwrap();
         assert!(
-            eret_src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
-            "ERET in a delay slot must emit the loud UNPREDICTABLE trap:\n{eret_src}"
+            eret_src.contains("[0x03E00008, 0x42000018], executed - 2, budget, ctx, mem)")
+                && !eret_src.contains("has no admitted delay slot"),
+            "ERET in a delay slot runs in the interpreter:\n{eret_src}"
         );
     }
 }

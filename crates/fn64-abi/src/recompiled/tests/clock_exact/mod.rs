@@ -501,6 +501,8 @@ fn walk(program: &Program, entry: u32) -> Vec<Word> {
         path.push(Word { run, taken, annulled });
         next_run = run + 1;
         loaded = None;
+        // A branch's slot, and its offset and link count from there.
+        let behind = slot.map_or(index + 1, |(_, target, _)| target);
         let mut branch = None;
         if !annulled {
             match (op, word) {
@@ -512,21 +514,18 @@ fn walk(program: &Program, entry: u32) -> Vec<Word> {
                 (0, 0x0108_4821) => t1 = t0 + t0,
                 (9, _) => t1 += 1,
                 (4, _) => {
-                    let target = (index + 1).wrapping_add_signed(i32::from(word as u16 as i16));
+                    let target = behind.wrapping_add_signed(i32::from(word as u16 as i16));
                     branch = Some((pc, target, false));
                 }
-                (21, _) => branch = Some((pc, index + 2, true)), // never taken here
+                (21, _) => branch = Some((pc, behind + 1, true)), // never taken here
                 (3, _) => {
-                    ra = pc + 8;
+                    ra = program.at + 4 * (behind + 1);
                     branch = Some((pc, ((word & 0x03ff_ffff) << 2 | 0x8000_0000).wrapping_sub(program.at) / 4, false));
                 }
                 _ => panic!("the walk does not model {word:#010x}"),
             }
         }
-        index = match slot.take() {
-            Some((_, target, _)) => target,
-            None => index + 1,
-        };
+        index = behind;
         slot = branch;
     }
     path

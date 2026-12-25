@@ -1971,7 +1971,10 @@ impl<'a> Rdram<'a> {
     /// lie inside the installed RDRAM allocation. Live mapped instruction
     /// admission uses this checked form so a translated fetch beyond backing
     /// becomes a typed CPU fault rather than an indexing panic.
-    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[cfg_attr(
+        not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn try_load_physical_w(&self, physical: u32) -> Option<u32> {
         if (physical & 3) != 0 || physical >= RDRAM_LEN as u32 {

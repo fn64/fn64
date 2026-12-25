@@ -962,7 +962,7 @@
         ctx.set_d_bits(2, 7);
         ctx.set_r(8, addr);
         let site = if slot {
-            FaultSite::delay_slot(VA)
+            FaultSite::in_slot(VA + 4, VA)
         } else {
             FaultSite::straight(VA)
         };

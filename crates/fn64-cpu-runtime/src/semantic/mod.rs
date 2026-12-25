@@ -89,6 +89,8 @@ use crate::runtime::{
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::span::link_register;
 use crate::span::{data_access, encoded_base, takes_any_alignment};
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::step::PendingSlot;
 
 /// A hardware-register (KSEG1 MMIO) access the interpreter recognizes as
 /// *not* backed RDRAM and routes to a modeled device instead of faulting.
@@ -319,9 +321,10 @@ impl FaultSite {
         }
     }
 
-    pub(crate) const fn delay_slot(branch: u32) -> Self {
+    /// The slot of `branch`, which another branch may have moved.
+    pub(crate) const fn in_slot(pc: u32, branch: u32) -> Self {
         Self {
-            pc: branch.wrapping_add(4),
+            pc,
             epc: branch,
             branch_delay: true,
         }
@@ -465,6 +468,73 @@ pub fn run_bank_with_memory_port(
         bank,
     };
     interp.run(entry, budget, ctx, mem, port)
+}
+
+/// How many jumps may stand in each other's delay slots. A longer chain stops
+/// loudly: on a console, only an interrupt would end one that repeats.
+const LONGEST_JUMP_CHAIN: u32 = 8;
+
+/// Run a jump and the jump in its delay slot for compiled code, which has
+/// verified both `words`. One interpreter routine has the rules for all lanes.
+/// The instructions of the run include the `executed` ones in front of the pair.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub fn run_jump_chain(
+    entry: ExecutionKey,
+    words: [u32; 2],
+    executed: u32,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+) -> BlockRun {
+    let instructions = InstructionUnit {
+        bank: entry.bank,
+        entry: entry.pc,
+        words: &words,
+    };
+    let interp = Interp {
+        instructions: &instructions,
+        bank: entry.bank,
+    };
+    let [instr, slot] = words.map(decode);
+    let pc = entry.pc.get();
+    match interp.control_transfer(
+        pc,
+        instr,
+        pc.wrapping_add(4),
+        words[1],
+        slot,
+        executed + 2 < budget.get(),
+        ctx,
+        mem,
+        &mut MemoryPort::mmio_only(&mut NoMmio),
+        executed,
+    ) {
+        Ok(Step::Exit { exit, retired }) => BlockRun::new(exit, executed + retired),
+        Ok(Step::Fallthrough { .. }) => unreachable!("a control transfer never falls through"),
+        Err(StepFault::Cpu { fault, attempted }) => {
+            BlockRun::new(BlockExit::Fault(fault), executed + attempted)
+        }
+        Err(StepFault::Unsupported(op)) => {
+            BlockRun::new(BlockExit::Fault(op.into_cpu_fault()), executed)
+        }
+    }
+}
+
+/// A production build runs only code that it has admitted, and the instruction
+/// at the target of such a jump is not known before the jump runs.
+#[cfg(not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")))]
+pub fn run_jump_chain(
+    entry: ExecutionKey,
+    _words: [u32; 2],
+    _executed: u32,
+    _budget: InstructionBudget,
+    _ctx: &mut RecompContext,
+    _mem: &mut Rdram<'_>,
+) -> BlockRun {
+    panic!(
+        "control transfer at {:#010X} has another in its delay slot, which only the interpreter runs",
+        entry.pc.get()
+    )
 }
 
 trait InstructionSource {
@@ -1439,6 +1509,20 @@ impl Interp<'_> {
 
         self.usable(FaultSite::straight(pc), instr, ctx)?;
 
+        #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+        if delay.is_prohibited_in_delay_slot() {
+            return self.jump_chain(
+                pc,
+                instr,
+                (delay_word, delay),
+                attempt_runtime_fetch,
+                ctx,
+                mem,
+                port,
+                retired_before,
+            );
+        }
+
         let fallthrough = delay_pc.wrapping_add(4);
         let target = branch_target(&instr, pc);
 
@@ -1577,6 +1661,90 @@ impl Interp<'_> {
         Ok(Step::Exit { exit, retired: 2 })
     }
 
+    /// Execute a jump whose delay slot holds another jump, or an `ERET`.
+    ///
+    /// The VR4300 manual leaves this undefined. `docs/HARDWARE-AMBIGUITY.md`,
+    /// entry 41, says where the rule is from: a jump replaces the address behind
+    /// its delay slot, wherever that slot is, and counts from the slot.
+    ///
+    /// The unit retires two instructions, so that it fits where any branch does.
+    /// Each instruction past them is charged as one stalled cycle and its fetch.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[allow(clippy::too_many_arguments)]
+    fn jump_chain(
+        &self,
+        first_pc: u32,
+        first: Instruction,
+        second: (u32, Instruction),
+        attempt_runtime_fetch: bool,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        port: &mut MemoryPort<'_>,
+        retired_before: u32,
+    ) -> Result<Step, StepFault> {
+        let mut pending: Option<PendingSlot> = None;
+        for step in 0..LONGEST_JUMP_CHAIN + 2 {
+            let site = pending.map_or(FaultSite::straight(first_pc), |jump| jump.fault_site());
+            let (word, instr) = match step {
+                // Only the issue clock looks at the word of a branch.
+                0 => (0, first),
+                1 => second,
+                _ => {
+                    let (word, stall) = self.jump_target_word(site, ctx, mem)?;
+                    crate::charge_cpu_stall_cycles(1 + stall);
+                    (word, decode(word))
+                }
+            };
+            if instr.has_delay_slot() {
+                let pc = GuestPc::new(site.pc);
+                let jump = crate::step::branch(self.bank, pc, pending, word, instr, ctx).map_err(
+                    |fault| StepFault::Cpu {
+                        fault,
+                        attempted: if site.branch_delay { 2 } else { 1 },
+                    },
+                )?;
+                if jump.annulled() {
+                    ctx.advance_cop0_random(1);
+                    crate::charge_cpu_stall_cycles(step.min(1));
+                    return Ok(Step::Exit {
+                        exit: self.proven_or_resolved(jump.target().get()),
+                        retired: 2,
+                    });
+                }
+                pending = Some(jump);
+                continue;
+            }
+            if let Step::Exit { exit, .. } =
+                self.straight(site, word, instr, ctx, mem, port, retired_before)?
+            {
+                return Ok(Step::Exit { exit, retired: 2 });
+            }
+            let jump = pending.expect("the first instruction is a jump");
+            let (exit, fetched) = match jump.leave(ctx) {
+                BlockExit::Checkpoint(target) => {
+                    self.runtime_transfer(target.pc.get(), attempt_runtime_fetch, None)
+                }
+                exit => (exit, 0),
+            };
+            return Ok(Step::Exit {
+                exit: crate::execution::finalize_executable_write_exit_after(self.bank, exit, || {
+                    crate::StoreSite::Exact(GuestPc::new(site.pc))
+                }),
+                retired: 2 + fetched,
+            });
+        }
+        let (word, instr) = second;
+        Err(self.unsupported(first_pc.wrapping_add(4), instr, word))
+    }
+
+    fn unsupported(&self, pc: u32, instruction: Instruction, word: u32) -> StepFault {
+        StepFault::Unsupported(UnsupportedOp {
+            at: self.key(pc),
+            instruction,
+            word,
+        })
+    }
+
     /// Coprocessor Unusable, where the unit that `instr` needs is off.
     fn usable(
         &self,
@@ -1591,6 +1759,40 @@ impl Interp<'_> {
                 attempted: if site.branch_delay { 2 } else { 1 },
             }),
         }
+    }
+
+    /// The word at a jump's target, fetched as the delay slot `site`, and the
+    /// cycles that the fetch stalls. The bank answers for its own words, and
+    /// RDRAM for all others.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    fn jump_target_word(
+        &self,
+        site: FaultSite,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+    ) -> Result<(u32, u32), StepFault> {
+        let FaultSite { pc, epc, .. } = site;
+        let site = crate::fetch::InstructionFetchSite::DelaySlot {
+            branch_pc: GuestPc::new(epc),
+            pc: GuestPc::new(pc),
+        };
+        let (_, physical_address) = crate::fetch::translate_instruction_site(ctx, self.bank, site)
+            .map_err(|fault| StepFault::Cpu {
+                fault,
+                attempted: 2,
+            })?;
+        self.instructions
+            .resolve(self.key(pc))
+            .ok()
+            .or_else(|| mem.try_load_physical_w(physical_address))
+            .map(|word| (word, crate::cpi::block_fetch_cost(pc, physical_address, 1)))
+            .ok_or(StepFault::Cpu {
+                fault: CpuFault {
+                    at: self.key(pc),
+                    kind: CpuFaultKind::UnmappedPhysicalInstruction { physical_address },
+                },
+                attempted: 0,
+            })
     }
 
     /// Execute one ordinary (non-control-transfer) instruction against `ctx` and
@@ -1638,13 +1840,7 @@ impl Interp<'_> {
             },
             attempted: if site.branch_delay { 2 } else { 1 },
         };
-        let unsupported = || {
-            StepFault::Unsupported(UnsupportedOp {
-                at: self.key(site.pc),
-                instruction: instr,
-                word,
-            })
-        };
+        let unsupported = || self.unsupported(site.pc, instr, word);
         // SYSCALL/BREAK and a taken conditional trap. `instruction_code` carries
         // the architectural code field so a handler can read it back, matching
         // the AOT lane's trap emission.

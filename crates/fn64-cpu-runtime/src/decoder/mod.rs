@@ -1420,8 +1420,8 @@ impl Instruction {
             )
     }
 
-    /// Whether placing this instruction in a branch or jump delay slot is
-    /// architecturally UNPREDICTABLE on VR4300: any branch/jump with a delay
+    /// Whether the VR4300 manual leaves this instruction undefined in a branch
+    /// or jump delay slot (16.3, p. 369): any branch/jump with a delay
     /// slot, plus `ERET` (a control transfer that has no delay slot of its
     /// own).
     pub fn is_prohibited_in_delay_slot(&self) -> bool {

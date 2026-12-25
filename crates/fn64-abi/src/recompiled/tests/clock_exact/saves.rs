@@ -239,7 +239,12 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
 /// Two peers that stop inside a step compare where they stand in it.
 #[test]
 fn s6_peers_compare_an_open_step() {
-    use crate::save_state::{leave_open, open_step, OpenStep};
+    use crate::save_state::{leave_open, open_step, OpenSlot, OpenStep};
+    let open_slot = |pc, target, annulled| OpenSlot {
+        pc,
+        target,
+        annulled,
+    };
     // The same jump at the same cycle, to a target only the registers hold.
     let program = stepped_words(&[
         0x3408_2020, // ori t0,zero,0x2020
@@ -267,7 +272,7 @@ fn s6_peers_compare_an_open_step() {
     // A multiply waits before it runs, a jump before its slot does.
     for (words, ran, slot) in [
         ([0x18, 0], false, None),
-        ([0x0100_0008, 0], true, Some((0, false))),
+        ([0x0100_0008, 0], true, Some(open_slot(PC + 4, 0, false))),
     ] {
         let _guest = Guest::boot(Lane::Stepped, &stepped_words(&words), &Setup::default());
         while open_step().is_none() {
@@ -288,13 +293,15 @@ fn s6_peers_compare_an_open_step() {
             at(step(PC, false, None)),
             at(step(PC + 4, false, None)),
             at(step(PC, true, None)),
-            at(step(PC, true, Some((PC, false)))),
-            at(step(PC, true, Some((PC, true)))),
-            at(step(PC, true, Some((PC + 4, false)))),
+            at(step(PC, true, Some(open_slot(PC + 4, PC, false)))),
+            at(step(PC, true, Some(open_slot(PC + 4, PC, true)))),
+            at(step(PC, true, Some(open_slot(PC + 4, PC + 4, false)))),
+            // A branch in the slot of another has its own at that one's target.
+            at(step(PC, true, Some(open_slot(PC + 8, PC, false)))),
         ];
         assert_eq!(digest(), seen[0], "the step is over");
         seen.sort_by_key(|digest| *digest.as_bytes());
         seen.dedup();
-        assert_eq!(seen.len(), 7);
+        assert_eq!(seen.len(), 8);
     });
 }

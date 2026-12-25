@@ -17,7 +17,8 @@ use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::{
     run_bank, BankId, BlockExit, BlockRun, CodeBank, CodeCatalog, CpuFault, CpuFaultKind,
-    ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext, TlbEntryRaw,
+    DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram, RecompContext,
+    TlbEntryRaw,
 };
 use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering};
 
@@ -739,6 +740,242 @@ fn device_cases() -> Vec<Case> {
     cases
 }
 
+/// Jumps in the delay slots of jumps: nemu64-test's `jumps/*.rs` and the ERET
+/// tests of `exception_instructions/mod.rs`. Word 8 is the first jump's target.
+fn jump_cases() -> Vec<Case> {
+    const RA: u32 = 31;
+    const OUT: u32 = 0x8000_9000;
+    /// `addiu v0, zero, 7`, which shows that the slot ran.
+    const MARK: u32 = 0x2402_0007;
+    const RAN: u64 = 7;
+    const V: u64 = 0x2222_2222_2222_2222;
+    const TARGET: u32 = VRAM + 0x20;
+    const ERET: u32 = 0x4200_0018;
+    let jump = |link: u32, to: u32| (2 + link) << 26 | (to >> 2 & 0x03ff_ffff);
+    let jr = |register: u32| register << 21 | 8;
+    let jalr = |link: u32, register: u32| register << 21 | link << 11 | 9;
+    // A branch to word `to`, if its slot is behind word `at`.
+    let branch = |op: u32, at: i32, to: i32| op | ((to - at - 1) as u32 & 0xffff);
+    let (beq, bne, beql) = (0x1000_0000, 0x1400_0000, 0x5000_0000);
+    let (bnel, bgezal, bc1f) = (0x5400_0000, 0x0411_0000, 0x4500_0000);
+    let to = |v0: u64, target: u32, stalled: u32| {
+        format!("{v0:#x} 0x3333333333333333 to {target:#x} stalled {stalled}")
+    };
+    let case = |name: &str, first: u32, second: u32, target: &[u32], a0: u64, want: String| {
+        let mut words = vec![first, second, NOP, NOP, NOP, NOP, NOP, NOP];
+        words.extend(target);
+        words.resize(16, NOP);
+        Case {
+            name: name.to_owned(),
+            words,
+            status: 0,
+            args: [a0, 0, 0, 0],
+            want,
+        }
+    };
+    let j = jump(0, TARGET);
+    let out = to(RAN, OUT, 1);
+    let fault = |name: &str, code: u32, at: u32, epc: u32, slot: u32, after: &str| {
+        let cause = slot << 31 | 0xfc00 | code << 2;
+        format!("{name} at {at:#x} epc {epc:#x} cause {cause:#x} after {after}")
+    };
+    let unusable = |at, epc, slot, after| {
+        let cause = slot << 31 | 1 << 28 | 0xfc00 | 11 << 2;
+        format!("CoprocessorUnusable Some(1) at {at:#x} epc {epc:#x} cause {cause:#x} after {after} stalled 0")
+    };
+    let calls = |resume: u32| {
+        let link = 0xffff_ffff_0000_0000 | u64::from(resume);
+        format!("0x7 calls {OUT:#x} from {resume:#x} with ra {link:#x} stalled 1")
+    };
+    vec![
+        case("J in J", j, jump(0, OUT), &[MARK], 0, out.clone()),
+        case("JR in J", j, jr(RA), &[MARK], 0, out.clone()),
+        case(
+            "J in JR",
+            jr(A0),
+            jump(0, OUT),
+            &[MARK],
+            TARGET.into(),
+            out.clone(),
+        ),
+        case(
+            "J in taken BEQ",
+            branch(beq, 0, 8),
+            jump(0, OUT),
+            &[MARK],
+            0,
+            out.clone(),
+        ),
+        case(
+            "J in taken BEQL",
+            branch(beql, 0, 8),
+            jump(0, OUT),
+            &[MARK],
+            0,
+            out,
+        ),
+        case("JAL in J", j, jump(1, OUT), &[MARK], 0, calls(TARGET + 4)),
+        case(
+            "JALR in J",
+            j,
+            jalr(RA, A0),
+            &[MARK],
+            OUT.into(),
+            calls(TARGET + 4),
+        ),
+        // The first jump's link is there for the second one.
+        case(
+            "JR RA in JAL",
+            jump(1, TARGET),
+            jr(RA),
+            &[MARK],
+            0,
+            to(RAN, VRAM + 8, 1),
+        ),
+        case(
+            "BEQ in J",
+            j,
+            branch(beq, 7, 12),
+            &[MARK],
+            0,
+            to(RAN, VRAM + 0x30, 1),
+        ),
+        case("BGEZAL in J", j, branch(bgezal, 7, 12), &[MARK], 0, {
+            let link = 0xffff_ffff_0000_0000 | u64::from(TARGET + 4);
+            let (to, from) = (VRAM + 0x30, TARGET + 4);
+            format!("0x7 calls {to:#x} from {from:#x} with ra {link:#x} stalled 1")
+        }),
+        case(
+            "BNE in J, not taken",
+            j,
+            branch(bne, 1, 12),
+            &[MARK],
+            0,
+            to(RAN, TARGET + 4, 1),
+        ),
+        case(
+            "BNEL in J, not taken",
+            j,
+            branch(bnel, 1, 12),
+            &[MARK],
+            0,
+            to(V, TARGET + 4, 1),
+        ),
+        case(
+            "J in BNE, not taken",
+            branch(bne, 0, 8),
+            jump(0, OUT),
+            &[MARK],
+            0,
+            to(V, OUT, 1),
+        ),
+        case(
+            "J in BNEL, not taken",
+            branch(bnel, 0, 8),
+            jump(0, OUT),
+            &[MARK],
+            0,
+            to(V, VRAM + 8, 0),
+        ),
+        case("ERET in J", j, ERET, &[MARK], 0, to(V, 0, 0)),
+        case(
+            "ERET in BNE, not taken",
+            branch(bne, 0, 8),
+            ERET,
+            &[MARK],
+            0,
+            to(V, 0, 0),
+        ),
+        // The jump at the target is a delay slot too, so its own is at word 12.
+        case(
+            "J in J in J",
+            j,
+            jump(0, VRAM + 0x30),
+            &[jump(0, OUT), NOP, NOP, NOP, MARK],
+            0,
+            to(RAN, OUT, 2),
+        ),
+        case(
+            "J behind BNE in J",
+            j,
+            branch(bne, 1, 12),
+            &[jump(0, OUT), MARK],
+            0,
+            to(RAN, OUT, 2),
+        ),
+        case(
+            "SYSCALL in J in J",
+            j,
+            jump(0, OUT),
+            &[0x0000_000c],
+            0,
+            fault("Syscall None", 8, TARGET, VRAM + 4, 1, "2 stalled 1"),
+        ),
+        case(
+            "an unmapped slot",
+            jr(A0),
+            jump(0, OUT),
+            &[],
+            0x0050_0000,
+            fault(
+                "TlbRefillLoad None",
+                2,
+                0x0050_0000,
+                VRAM + 4,
+                1,
+                "2 stalled 0",
+            ),
+        ),
+        case(
+            "an unaligned slot",
+            jr(A0),
+            jump(0, OUT),
+            &[],
+            u64::from(TARGET + 2),
+            fault(
+                "AddressErrorLoad None",
+                4,
+                TARGET + 2,
+                VRAM + 4,
+                1,
+                "2 stalled 0",
+            ),
+        ),
+        case(
+            "BC1F in J",
+            j,
+            branch(bc1f, 1, 12),
+            &[MARK],
+            0,
+            unusable(VRAM + 4, VRAM, 1, 2),
+        ),
+        case(
+            "BC1F in BNE, not taken",
+            branch(bne, 0, 8),
+            branch(bc1f, 1, 12),
+            &[MARK],
+            0,
+            unusable(VRAM + 4, VRAM, 1, 2),
+        ),
+        case(
+            "BC1F",
+            branch(bc1f, 0, 8),
+            NOP,
+            &[],
+            0,
+            unusable(VRAM, VRAM, 0, 1),
+        ),
+        case(
+            "J in BC1F",
+            branch(bc1f, 0, 8),
+            jump(0, OUT),
+            &[MARK],
+            0,
+            unusable(VRAM, VRAM, 0, 1),
+        ),
+    ]
+}
+
 /// A Compare write is timed as a Count read is: by the instructions in front of
 /// it, where a slot counts from its branch.
 fn compare_cases() -> Vec<Case> {
@@ -780,6 +1017,7 @@ fn cases() -> Vec<Case> {
     cases.extend(fcr_cases());
     cases.extend(cop2_cases());
     cases.extend(device_cases());
+    cases.extend(jump_cases());
     cases
 }
 
@@ -789,15 +1027,39 @@ fn in_the_interpreter(case: &Case) -> (String, String) {
     catalog
         .register(CodeBank::new(bank, GuestPc::new(VRAM), case.words.clone()).unwrap())
         .unwrap();
-    report(case.status, case.args, |key, budget, ctx, mem| {
-        run_bank(&catalog, bank, key, budget, ctx, mem)
-    })
+    report(
+        case.status,
+        case.args,
+        &case.words,
+        |key, budget, ctx, mem| run_bank(&catalog, bank, key, budget, ctx, mem),
+    )
+}
+
+/// The lane that decodes live RDRAM, one block a turn.
+fn in_the_dynamic_lane(case: &Case) -> (String, String) {
+    let mut catalog = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+    report(
+        case.status,
+        case.args,
+        &case.words,
+        |key, budget, ctx, mem| {
+            catalog
+                .activate_and_run_basic_block_fast(key, budget, ctx, mem, |_| false, |_| false)
+                .map(|block| block.run)
+        },
+    )
 }
 
 /// Every case that ends otherwise than its table says, so one run shows them all.
+/// The lanes book the stalls of an instruction in different places, so only a
+/// case that says how many it wants is held to them.
 fn mismatches<'a>(ends: impl Iterator<Item = (&'a Case, String)>) -> String {
     let mut wrong = String::new();
     for (case, end) in ends {
+        let end = match end.rsplit_once(" stalled ") {
+            Some((end, _)) if !case.want.contains(" stalled ") => end,
+            _ => &end,
+        };
         if end != case.want {
             writeln!(wrong, "{}: got {end}, want {}", case.name, case.want).unwrap();
         }
@@ -810,6 +1072,28 @@ fn the_interpreter_moves_cop0_registers_like_the_hardware() {
     let cases = cases();
     let wrong = mismatches(cases.iter().map(|case| (case, in_the_interpreter(case).0)));
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn the_dynamic_lane_runs_jumps_in_delay_slots_like_the_hardware() {
+    let cases = jump_cases();
+    let wrong = mismatches(cases.iter().map(|case| (case, in_the_dynamic_lane(case).0)));
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// A console would go round this one until an interrupt.
+#[test]
+fn a_chain_of_jumps_without_an_end_stops_loudly() {
+    let to_itself = 0x0800_0000 | (VRAM >> 2 & 0x03ff_ffff);
+    let case = Case {
+        name: "J to itself in its own slot".to_owned(),
+        words: vec![to_itself, to_itself],
+        status: 0,
+        args: [0; 4],
+        want: String::new(),
+    };
+    let end = in_the_dynamic_lane(&case).0;
+    assert!(end.contains("UnsupportedInstruction"), "{end}");
 }
 
 #[test]
@@ -836,22 +1120,22 @@ fn native_code_moves_cop0_registers_like_the_hardware_and_the_interpreter() {
     }
     source.push_str(
         "type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\
-         const CASES: &[(Runner, u32, [u64; 4])] = &[\n",
+         const CASES: &[(Runner, u32, [u64; 4], &[u32])] = &[\n",
     );
     for case in &cases {
         let program = programs.binary_search(&&case.words[..]).unwrap();
         writeln!(
             source,
-            "(program_{program}, {}, {:?}),",
-            case.status, case.args
+            "(program_{program}, {}, {:?}, &{:?}),",
+            case.status, case.args, case.words
         )
         .unwrap();
     }
     source.push_str(
         "];\nfn main() {
     std::panic::set_hook(Box::new(|_| {}));
-    for &(runner, status, args) in CASES {
-        let (end, registers) = report(status, args, |key, budget, ctx, mem| {
+    for &(runner, status, args, words) in CASES {
+        let (end, registers) = report(status, args, words, |key, budget, ctx, mem| {
             Ok::<_, ()>(runner(key, budget, ctx, mem))
         });
         println!(\"{end}\\n{registers}\");

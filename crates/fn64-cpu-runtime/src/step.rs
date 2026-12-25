@@ -6,12 +6,14 @@
 //!
 //! A branch and its slot are two words. The branch retires with its link
 //! written and leaves a [`PendingSlot`]. The slot's word spends it, or the
-//! caller drops it when an interrupt takes the slot's place.
+//! caller drops it when an interrupt takes the slot's place. If that word is
+//! another branch, its slot is where the first one goes
+//! (`docs/HARDWARE-AMBIGUITY.md`, entry 41).
 
 use crate::semantic::{self, FaultSite, Step, StepFault};
 use crate::{
-    cpi, decode, BankId, BlockExit, BlockRun, CpuFault, CpuFaultKind, DynamicMappedErrorV1,
-    ExecutionKey, GuestPc, Instruction, InstructionFetchSite, Rdram, RecompContext,
+    cpi, decode, BankId, BlockExit, BlockRun, CpuFault, DynamicMappedErrorV1, ExecutionKey,
+    GuestPc, Instruction, InstructionFetchSite, Rdram, RecompContext,
 };
 
 /// A word read at the start of its step. It keeps that value even if a device
@@ -39,6 +41,8 @@ pub enum Stepped {
 pub struct PendingSlot {
     at: ExecutionKey,
     word: u32,
+    /// Behind the branch, unless the branch is itself in a slot.
+    slot: GuestPc,
     /// Fixed by the branch: its slot may write the registers it read.
     target: GuestPc,
     /// The branch linked and was taken.
@@ -52,6 +56,15 @@ impl PendingSlot {
     /// Where an exception in the slot returns to.
     pub fn branch(&self) -> ExecutionKey {
         self.at
+    }
+
+    /// Where its slot is.
+    pub fn slot(&self) -> GuestPc {
+        self.slot
+    }
+
+    pub(crate) fn fault_site(&self) -> FaultSite {
+        FaultSite::in_slot(self.slot.get(), self.at.pc.get())
     }
 
     /// Where the branch goes once its slot has passed.
@@ -77,15 +90,16 @@ impl PendingSlot {
         BlockRun::new(self.leave(ctx), 1)
     }
 
-    fn leave(self, ctx: &mut RecompContext) -> BlockExit {
+    pub(crate) fn leave(self, ctx: &mut RecompContext) -> BlockExit {
         let Self {
             at,
+            slot,
             target,
             call,
             register,
             ..
         } = self;
-        let resume = after_slot(at.pc);
+        let resume = behind(slot);
         if let Some(register) = register {
             let link = call.then_some(resume.get());
             ctx.record_indirect_transfer(at.bank.get(), at.pc.get(), register, target.get(), link);
@@ -105,8 +119,8 @@ impl PendingSlot {
     }
 }
 
-fn after_slot(branch: GuestPc) -> GuestPc {
-    GuestPc::new(branch.get().wrapping_add(8))
+fn behind(word: GuestPc) -> GuestPc {
+    GuestPc::new(word.get().wrapping_add(4))
 }
 
 impl SteppedWord {
@@ -122,7 +136,10 @@ impl SteppedWord {
         mem: &Rdram<'_>,
         slot: PendingSlot,
     ) -> Result<Self, CpuFault> {
-        let site = InstructionFetchSite::delay_slot(slot.at.pc);
+        let site = InstructionFetchSite::DelaySlot {
+            branch_pc: slot.at.pc,
+            pc: slot.slot,
+        };
         Self::read(ctx, mem, slot.at.bank, site, Some(slot))
     }
 
@@ -183,22 +200,15 @@ impl SteppedWord {
         let at = ExecutionKey::new(bank, pc);
         ctx.provenance = Default::default();
         if instruction.has_delay_slot() {
-            let taken = match slot {
-                None => branch(at, word, instruction, ctx),
-                // The block lanes run no branch in a slot either.
-                Some(_) => Err(CpuFault {
-                    at,
-                    kind: CpuFaultKind::UnsupportedInstruction { word },
-                }),
-            };
-            return match taken {
-                Ok(slot) => Stepped::Branch(slot),
+            return match branch(bank, pc, slot, word, instruction, ctx) {
+                Ok(pending) => {
+                    cpi::retire_straight(word);
+                    Stepped::Branch(pending)
+                }
                 Err(fault) => Stepped::Done(BlockRun::new(BlockExit::Fault(fault), 1)),
             };
         }
-        let site = slot.map_or(FaultSite::straight(pc.get()), |slot| {
-            FaultSite::delay_slot(slot.at.pc.get())
-        });
+        let site = slot.map_or(FaultSite::straight(pc.get()), |slot| slot.fault_site());
         let (exit, attempted) = match semantic::execute_word_at(bank, site, word, 0, ctx, mem) {
             Ok(Step::Fallthrough { next, retired }) => {
                 let exit = match slot {
@@ -228,22 +238,25 @@ impl SteppedWord {
     }
 }
 
-/// Run a branch or jump without its slot.
-fn branch(
-    at: ExecutionKey,
+/// Run a branch or jump without its slot. `pending` is the branch whose slot
+/// it is in. Its offset, its link and the way past it count from its own slot.
+pub(crate) fn branch(
+    bank: BankId,
+    pc: GuestPc,
+    pending: Option<PendingSlot>,
     word: u32,
     instruction: Instruction,
     ctx: &mut RecompContext,
 ) -> Result<PendingSlot, CpuFault> {
     use Instruction::*;
     if let Some(unit) = semantic::unusable_coprocessor(instruction, ctx) {
-        return Err(semantic::coprocessor_unusable(
-            at.bank,
-            FaultSite::straight(at.pc.get()),
-            unit,
-        ));
+        let site = pending.map_or(FaultSite::straight(pc.get()), |pending| {
+            pending.fault_site()
+        });
+        return Err(semantic::coprocessor_unusable(bank, site, unit));
     }
-    let after = after_slot(at.pc).get();
+    let slot = pending.map_or(behind(pc), |pending| pending.target);
+    let after = behind(slot).get();
     let (target, call, register, annulled) = match instruction {
         Jr { rs } => (ctx.r_u32(rs), false, Some(rs), false),
         Jalr { rd, rs } => {
@@ -254,7 +267,7 @@ fn branch(
         _ => {
             // J and JAL carry no condition.
             let taken = semantic::branch_condition(&instruction, ctx).unwrap_or(true);
-            let target = semantic::branch_target(&instruction, at.pc.get())
+            let target = semantic::branch_target(&instruction, slot.get().wrapping_sub(4))
                 .expect("every other branch has a static target");
             let links = matches!(
                 instruction,
@@ -272,10 +285,10 @@ fn branch(
         }
     };
     ctx.advance_cop0_random(1);
-    cpi::retire_straight(word);
     Ok(PendingSlot {
-        at,
+        at: ExecutionKey::new(bank, pc),
         word,
+        slot,
         target: GuestPc::new(target),
         call,
         register,

@@ -1529,3 +1529,42 @@ that path.
   MULT, the 64-bit operations, MFC0 and MTC0 above register 15. ares ignores
   them. How long LWV takes is not known; fn64 times it as a NOP.
 - **Capture.** Run the suite's RSP tests on a console.
+
+## 41. A jump in the delay slot of a jump
+
+- **Decision** (`branch` in `crates/fn64-cpu-runtime/src/step.rs`, for every lane;
+  on the block clock through `Interp::jump_chain` in
+  `crates/fn64-cpu-runtime/src/semantic/mod.rs`). A jump replaces the address
+  behind its delay slot, wherever that slot is. So, for jump A with jump B in its
+  slot:
+  1. If A is taken, the instruction at A's target is B's delay slot. It runs, and
+     control goes on at B's target.
+  2. B counts from that instruction, not from its own address: a branch adds its
+     offset to A's target, and a link register gets A's target plus 4. A fault in
+     that instruction sets Cause.BD, and EPC is B's address.
+  3. If A is a branch that is not taken, the instruction behind B is B's delay
+     slot as usual. If A is a likely branch, B does not run.
+  4. If B is a likely branch that is not taken, the instruction at A's target
+     does not run. Control goes on behind it.
+  5. ERET in the slot of A goes to EPC, unless 3 keeps it from running.
+- **Sources.** The *VR4300 User's Manual* leaves a branch in a delay slot
+  undefined (16.3, p. 369). Its descriptions of single jumps already count offset
+  and link from the delay slot. MIT nemu64-test 3.0.0 tests 1 to 5
+  ([jumps/, exception_instructions/mod.rs and
+  tlb/cross_page_exec.rs](https://github.com/thelemmy/nemu64-test/tree/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests)).
+  ISC `ares` (`Pipeline` in `n64/cpu/cpu.hpp`, `interpreter-ipu.cpp`, read
+  2026-12-24) does the same.
+- **Alternatives.** Stop, as fn64 did.
+- **Affected ROMs.** None known; the corpus was not searched. Discovery still
+  drops guessed code blocks of this shape, because data often looks like one.
+- **Time.** On the exact issue clock each of these instructions is a word of its
+  own. An interrupt in a slot returns to the last jump, B, as a fault does, and B
+  then runs with the word behind it as its slot. On the block clock the pair
+  retires two instructions. What runs past them is charged as one stalled cycle
+  each, with the fetch of A's target. That keeps the pair inside the budget that
+  every branch has. The sources do not say what it costs.
+- **Not modelled.** On the block clock no interrupt comes between the
+  instructions of a chain, more than eight jumps in each other's slots stop fn64,
+  and a load at A's target does not delay the instruction at B's target. A build
+  without the interpreter stops at any chain.
+- **Capture.** Run the suite's jump tests on a console, and read Count around one.

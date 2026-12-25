@@ -105,9 +105,9 @@ pub fn never_runs(instr: Instruction) -> bool {
 }
 
 /// [`never_runs`] for a slot. Its branch may still change what an MTC0 there
-/// writes.
+/// writes. Another branch there has its own slot elsewhere.
 pub fn never_runs_in_slot(instr: Instruction) -> bool {
-    never_runs(instr) || matches!(instr, Instruction::Mtc0 { .. })
+    never_runs(instr) || instr.has_delay_slot() || matches!(instr, Instruction::Mtc0 { .. })
 }
 
 /// The kind and width in bytes of the data access `instr` makes.

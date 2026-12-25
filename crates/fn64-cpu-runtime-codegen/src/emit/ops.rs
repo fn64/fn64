@@ -578,7 +578,7 @@ pub(super) fn emit_trap(out: &mut String, condition: &str, mnemonic: &str, code:
 pub(super) fn emit_data_control_word(out: &mut String, vram: u32) {
     let _ = writeln!(
         out,
-        "            panic!(\"control transfer at {vram:#010X} has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot\");"
+        "            panic!(\"control transfer at {vram:#010X} has no admitted delay slot\");"
     );
 }
 

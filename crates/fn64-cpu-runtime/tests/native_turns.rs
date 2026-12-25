@@ -1040,12 +1040,6 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
         ("Count in a delay slot", "CountInDelaySlot"),
         ("an unsupported ldc2", "Unsupported"),
         ("an unsupported lwc2", "Unsupported"),
-        ("a jump in a delay slot", "TransferInDelaySlot"),
-        ("ERET in a delay slot", "EretInDelaySlot"),
-        (
-            "a branch in a delay slot without COP1",
-            "TransferInDelaySlot",
-        ),
         (
             "a branch at the limit that is not in memory",
             "CodeOutsideMemory",

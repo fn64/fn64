@@ -60,6 +60,7 @@ fn context(status: u32, args: [u64; 4]) -> RecompContext {
 fn report<E: std::fmt::Debug>(
     status: u32,
     args: [u64; 4],
+    words: &[u32],
     run: impl FnOnce(
         ExecutionKey,
         InstructionBudget,
@@ -69,8 +70,18 @@ fn report<E: std::fmt::Debug>(
 ) -> (String, String) {
     let mut ctx = context(status, args);
     let mut storage = vec![0u8; 0x4000];
+    for (vaddr, &word) in (0xffff_ffff_0000_0000 | u64::from(VRAM)..)
+        .step_by(4)
+        .zip(words)
+    {
+        Rdram::new(&mut storage).store_w(vaddr, word);
+    }
     fn64_cpu_runtime::set_mmio_hooks(Some(device_read), Some(device_write));
     SENT.take();
+    // The program is in the instruction cache, because the interpreter does not
+    // charge the fetches that other lanes do.
+    fn64_cpu_runtime::cpi::reset_icache();
+    fn64_cpu_runtime::cpi::block_fetch_cost(VRAM, VRAM & 0x1fff_ffff, 16);
     // A read of Count sees the stalls that earlier runs in this thread booked.
     fn64_cpu_runtime::runtime::take_mmio_stall_cycles();
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -91,10 +102,12 @@ fn report<E: std::fmt::Debug>(
         }
         _ => String::new(),
     };
-    let written = written + &SENT.take();
+    let stalled = fn64_cpu_runtime::runtime::take_mmio_stall_cycles();
+    let written = format!("{written}{} stalled {stalled}", SENT.take());
     let end = match ended {
         Ok(Ok(run)) => match run.exit {
-            BlockExit::ResolveTransfer { target_pc, .. } => {
+            BlockExit::ResolveTransfer { target_pc, .. }
+            | BlockExit::Transfer(ExecutionKey { pc: target_pc, .. }) => {
                 format!(
                     "{:#x} {:#x} to {:#x}{written}",
                     ctx.r(2),
@@ -102,6 +115,15 @@ fn report<E: std::fmt::Debug>(
                     target_pc.get()
                 )
             }
+            BlockExit::ResolveCall {
+                target_pc, resume, ..
+            } => format!(
+                "{:#x} calls {:#x} from {:#x} with ra {:#x}{written}",
+                ctx.r(2),
+                target_pc.get(),
+                resume.pc.get(),
+                ctx.r(31)
+            ),
             BlockExit::Fault(
                 fault @ CpuFault {
                     at,
@@ -116,7 +138,7 @@ fn report<E: std::fmt::Debug>(
             ) => {
                 fault.enter_exception(&mut ctx);
                 format!(
-                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}",
+                    "{exception:?} {coprocessor:?} at {:#x} epc {:#x} cause {:#x} after {}{written}",
                     at.pc.get(),
                     epc.get(),
                     ctx.cop0_cause,

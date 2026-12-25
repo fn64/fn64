@@ -473,6 +473,7 @@ pub use semantic::{
     MemoryPort, MmioOutcome, MmioPort, NoMmio,
 };
 pub use turn::VerifiedTurn;
+pub use semantic::run_jump_chain;
 pub use static_micro_op::{
     static_micro_op_format_source_receipt_v1, static_micro_op_format_source_receipt_v2,
     StaticMicroOpFormatSourceReceiptV1, StaticMicroOpFormatSourceReceiptV2,

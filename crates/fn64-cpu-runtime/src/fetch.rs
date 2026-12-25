@@ -1623,7 +1623,7 @@ pub(crate) struct LiveFetchedInstruction {
     pub(crate) word: u32,
 }
 
-fn translate_instruction_site(
+pub(crate) fn translate_instruction_site(
     ctx: &RecompContext,
     bank: BankId,
     site: InstructionFetchSite,

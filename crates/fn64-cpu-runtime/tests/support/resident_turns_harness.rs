@@ -239,6 +239,17 @@ impl Start<'_> {
         self.in_slot(last) || self.word(last) == ERET
     }
 
+    /// Whether `left` ended at a transfer with another in its slot. That always
+    /// leaves the bank, and stalls for what it runs at the first one's target,
+    /// which `tests/cop0_registers.rs` measures.
+    fn ends_in_chain(&self, left: &Left) -> bool {
+        (2..=left.retired.min(3)).any(|back| {
+            let pc = self.pc + 4 * (left.retired - back);
+            self.has_slot(pc)
+                && fn64_cpu_runtime::decode(self.word(pc + 4)).is_prohibited_in_delay_slot()
+        })
+    }
+
     /// The state in which the turn starts, as if a lane had stopped at once.
     fn untouched(&self) -> Left {
         let stay = BlockExit::Checkpoint(self.key(self.pc));
@@ -426,7 +437,7 @@ impl Start<'_> {
                 target_pc,
             } => {
                 let holds = source_bank == BANK
-                    && !proven(target_pc)
+                    && (self.ends_in_chain(left) || !proven(target_pc))
                     && resolvable(target_pc)
                     && (!straight || shard_ends);
                 (holds, shard_ends.then_some(left.retired))
@@ -577,6 +588,9 @@ fn registers_that_differ(
 /// (U10504EJ7V0UM00).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Known {
+    /// The dynamic lane evaluates BC1 while COP1 is unusable. The manual has
+    /// Coprocessor Unusable with CE = 1, as the resident lane (6.4.12, p. 193).
+    Cop1BranchWithoutCop1,
     /// The dynamic lane does not step Random for a trap that is not taken. In
     /// the manual every executed instruction steps it, as in the resident lane.
     RandomAfterUntakenTrap,
@@ -590,13 +604,6 @@ enum Known {
     /// The resident lane panics at an instruction neither lane models, where the
     /// dynamic lane has a typed fault.
     Unsupported,
-    /// The resident lane panics at a transfer in a delay slot. The dynamic lane
-    /// has a typed fault: unusable for a BC1 without COP1, else unsupported.
-    /// The manual leaves a branch there undefined (16.3, p. 369).
-    TransferInDelaySlot,
-    /// ERET in a delay slot: the resident lane panics in front of it, the dynamic
-    /// lane behind it, in code that should be unreachable.
-    EretInDelaySlot,
     /// The resident lane panics where code runs past memory, and the dynamic
     /// lane has a typed fault.
     CodeOutsideMemory,
@@ -649,8 +656,7 @@ fn known_instruction(
     found: &TurnDifference,
 ) -> Option<Known> {
     if let Err(panic) = &native.raw {
-        return known_panic(start, native, dynamic, panic)
-            .or_else(|| eret_in_slot(start, catalog, native, dynamic, panic));
+        return known_panic(start, native, dynamic, panic);
     }
     if !found.time.is_empty() {
         return None;
@@ -713,66 +719,6 @@ fn known_instruction(
     (only("exit") && refuses && goes).then_some(Known::NoDeviceTarget)
 }
 
-const fn unusable(unit: u8, epc: u32, branch_delay: bool) -> CpuFaultKind {
-    CpuFaultKind::Exception {
-        exception: CpuException::CoprocessorUnusable,
-        epc: GuestPc::new(epc),
-        branch_delay,
-        instruction_code: 0,
-        bad_vaddr: None,
-        coprocessor: Some(unit),
-    }
-}
-
-/// What the resident lane says of a transfer in the delay slot at `pc`.
-fn transfer_in_slot(pc: u32) -> String {
-    format!(
-        "control transfer at {pc:#010X} has no admitted delay slot or is architecturally \
-         UNPREDICTABLE in a delay slot"
-    )
-}
-
-/// Whether both lanes panicked at ERET in a delay slot, the native one in front of
-/// it and the dynamic one after it. Both follow from the state before the pair.
-fn eret_in_slot(
-    start: &Start,
-    catalog: &mut DynamicMappedUnitCatalogV1,
-    native: &Left,
-    dynamic: &Left,
-    panic: &str,
-) -> Option<Known> {
-    let behind = "internal error: entered unreachable code: a delay-slot instruction is never \
-                  itself a control transfer";
-    let end = start.pc + 4 * start.program.code.len() as u32;
-    let branch = (start.pc..end).step_by(4).find(|&pc| start.has_slot(pc))?;
-    let mut state = start.after(catalog, (branch - start.pc) / 4);
-    let ctx = &mut state.machine.ctx;
-    ctx.advance_cop0_random(1);
-    if let Some(link) = link_register(start.word(branch)) {
-        ctx.set_r32(link, (branch + 8) as i32);
-    }
-    let stopped = state_that_differs(native, &state).is_empty();
-    let ctx = &mut state.machine.ctx;
-    ctx.exception_return_pc();
-    ctx.advance_cop0_random(1);
-    (start.word(branch + 4) == ERET
-        && panic == transfer_in_slot(branch + 4)
-        && dynamic.raw == Err(behind.to_owned())
-        && stopped
-        && state_that_differs(dynamic, &state).is_empty())
-    .then_some(Known::EretInDelaySlot)
-}
-
-/// The register that the transfer `word` links into, taken or not.
-fn link_register(word: u32) -> Option<u8> {
-    match word >> 26 {
-        0 if word & 0x3f == 9 => Some((word >> 11 & 31) as u8),
-        1 if word >> 20 & 1 == 1 => Some(31),
-        3 => Some(31),
-        _ => None,
-    }
-}
-
 /// The native lane panicked. Until then it did what the dynamic lane did, which
 /// has a typed fault for the same instruction.
 fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Option<Known> {
@@ -783,18 +729,11 @@ fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Opt
         return None;
     }
     let before = start.retired_before(pc);
-    let in_slot = start.in_slot(pc)
-        && fn64_cpu_runtime::decode(word).is_prohibited_in_delay_slot()
-        && panic == transfer_in_slot(pc);
     match fault.kind {
         CpuFaultKind::UnsupportedInstruction { word: named }
             if named == word && dynamic.retired == before =>
         {
-            if in_slot {
-                Some(Known::TransferInDelaySlot)
-            } else {
-                (unsupported(word).as_deref() == Some(panic)).then_some(Known::Unsupported)
-            }
+            (unsupported(word).as_deref() == Some(panic)).then_some(Known::Unsupported)
         }
         CpuFaultKind::UnmappedPhysicalInstruction { physical_address } => {
             let (end, len) = (physical_address + 4, native.machine.storage.len());
@@ -805,19 +744,7 @@ fn known_panic(start: &Start, native: &Left, dynamic: &Left, panic: &str) -> Opt
                 && panic == past)
                 .then_some(Known::CodeOutsideMemory)
         }
-        kind => {
-            let ctx = &native.machine.ctx;
-            let (unit, usable) = if fn64_cpu_runtime::decode(word).requires_cop0() {
-                (0, ctx.cop0_usable())
-            } else {
-                (1, word >> 21 != 0x228 || ctx.cop0_status & 1 << 29 != 0)
-            };
-            (in_slot
-                && !usable
-                && kind == unusable(unit, pc - 4, true)
-                && dynamic.retired == before + 2)
-                .then_some(Known::TransferInDelaySlot)
-        }
+        _ => None,
     }
 }
 
@@ -1050,7 +977,9 @@ fn compare_resident(
                     Ok(_) => start.timed(&native),
                     Err(_) => start.untouched(),
                 };
-                own.compare_time(&native, &timed);
+                if !start.ends_in_chain(&native) {
+                    own.compare_time(&native, &timed);
+                }
                 for left in [&native, &dynamic] {
                     if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
                         if left.stall != 0 {

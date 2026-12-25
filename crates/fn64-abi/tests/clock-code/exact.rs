@@ -54,6 +54,12 @@ pub fn emit_all(out: &mut String) {
     // jal +3 / addiu t1,t1,1 / skipped
     let jal = 0x0c00_0000 | ((START + 24) >> 2) & 0x03ff_ffff;
     all("xjal", spin_after(&[0, 0, 0, jal, 0x2529_0001, 0, 0, 0, 0]));
+    // b +4 with jal +8 in its slot, whose own is at word 6. Then b +1 in b +1.
+    let jal = 0x0c00_0000 | ((START + 36) >> 2) & 0x03ff_ffff;
+    let mut chain = vec![ADDIU_T1; 12];
+    (chain[1], chain[2]) = (0x1000_0004, jal);
+    (chain[9], chain[10]) = (0x1000_0001, 0x1000_0001);
+    all("xchain", spin_after(&chain));
     // bnel zero,zero,+2 / addiu t1,t1,1, annulled
     all(
         "xannul",

@@ -96,7 +96,8 @@ pub(super) fn step(
         };
         instructions += ran.instructions;
         match ran.then {
-            Then::Slot(pending) => slot = Some(pending),
+            // An exception in the slot returns to the last branch.
+            Then::Slot(pending) => (at, slot) = (pending.branch(), Some(pending)),
             Then::Again => {
                 slot = None;
                 reenter(live, ctx, mem);
@@ -124,7 +125,11 @@ fn open_step(at: ExecutionKey, ran: bool, slot: Option<PendingSlot>) -> OpenStep
     OpenStep {
         pc: at.pc.get(),
         ran,
-        slot: slot.map(|slot| (slot.target().get(), slot.annulled())),
+        slot: slot.map(|slot| crate::save_state::OpenSlot {
+            pc: slot.slot().get(),
+            target: slot.target().get(),
+            annulled: slot.annulled(),
+        }),
     }
 }
 

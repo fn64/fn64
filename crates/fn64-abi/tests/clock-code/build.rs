@@ -328,6 +328,12 @@ fn main() {
     jump[8] = 0x1000_0001;
     emit(&mut out, "misaligned", &jump);
     sparse(&mut out, "misaligned_sparse", &jump);
+    // beq a0,zero,+9 to the third line, with b +3 from there in its slot.
+    let mut chain = [0; 24];
+    chain[6..8].copy_from_slice(&[0x1080_0009, 0x1000_0003]);
+    chain[16] = 0x2408_0007; // li t0,7
+    resident(&mut out, "chain", &chain);
+    sparse(&mut out, "chain_sparse", &chain);
     for (name, words) in compare_writes() {
         emit(&mut out, name, &words);
         sparse(&mut out, &format!("{name}_sparse"), &words);

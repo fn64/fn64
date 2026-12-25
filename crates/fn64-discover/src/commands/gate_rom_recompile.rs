@@ -2897,7 +2897,7 @@ mod tests {
         );
         assert!(
             !shards[0].source.contains("has no admitted delay slot"),
-            "must not emit UNPREDICTABLE delay-slot panic by borrowing own first word"
+            "must not emit a missing-slot panic by borrowing own first word"
         );
 
         // Moving Block B past a 4-byte gap leaves Block A's trailing `jr $ra`
@@ -2956,14 +2956,14 @@ mod tests {
 
         // Unsplit (single shard) and split (2,048 + 1 words cutting right
         // between the two `jr $ra` words) must both succeed and emit the same
-        // loud UNPREDICTABLE delay-slot trap on the trailing word.
+        // loud trap on the trailing word, which has no slot of its own.
         let unsplit =
             plan_bank_shards_with_bound(&test_bank, 0, MAX_SHARD_WORDS + 8).unwrap();
         assert_eq!(unsplit.len(), 1);
         let split = plan_bank_shards_with_bound(&test_bank, 0, MAX_SHARD_WORDS).unwrap();
         assert_eq!(split.len(), 2);
         let expected_trap = format!(
-            "control transfer at {:#010X} has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot",
+            "control transfer at {:#010X} has no admitted delay slot",
             0x8000_0400u32 + (MAX_SHARD_WORDS as u32) * 4
         );
         assert!(unsplit[0].source.contains(&expected_trap));

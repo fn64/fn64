@@ -1184,6 +1184,42 @@ fn a_misaligned_jump_counts_the_fault_without_fetching_another_word() {
 }
 
 #[test]
+fn a_jump_in_a_delay_slot_costs_its_target_the_same_in_all_lanes() {
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for (lane, runner) in [
+        (Lane::Dynamic, code::chain as GeneratedBankFn),
+        (Lane::Resident, code::chain),
+        (Lane::Sparse, code::chain_sparse),
+    ] {
+        for (clock, taken) in [(Block, true), (Block, false), (Issue, true), (Issue, false)] {
+            let mut m = Machine::new(lane, code::CHAIN, runner, runner);
+            super::super::execution::select_clock(clock);
+            m.cpu.set_r32(4, i32::from(!taken));
+            let run = run_attempt(&mut m, runner, 5, 8);
+            let at = format!("{lane:?} {clock:?} taken {taken}: {run:?}");
+            if clock == Issue && lane != Lane::Dynamic {
+                assert!(left_to_the_stepper(&m, &run, PC + 24), "{at}");
+                assert_eq!((run.instructions, take_mmio_stall_cycles()), (1, 49));
+                continue;
+            }
+            let next = match run.exit {
+                BlockExit::Transfer(to) => to.pc,
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                _ => panic!("{at}"),
+            };
+            // The second branch counts from its slot, whose line is cold as well.
+            assert_eq!(next.get(), PC + 4 * if taken { 19 } else { 11 }, "{at}");
+            assert_eq!(run.instructions, 3, "{at}");
+            assert_eq!(take_mmio_stall_cycles(), 49 + 50, "{at}");
+            assert_eq!(m.cpu.r(8), if taken { 7 } else { 0 }, "{at}");
+            assert_eq!(m.cpu.cop0_random(), 27, "{at}");
+            let last = (clock == Issue).then_some(code::CHAIN[7]);
+            assert_eq!(cpi::predecessor(), last, "{at}");
+        }
+    }
+}
+
+#[test]
 fn a_refused_fixed_entry_preserves_the_preceding_turns() {
     let mut m = Machine::slip(Lane::Fixed);
     cpi::set_issue_timing(Some(cpi::TransferPolicy::Carry));

@@ -108,8 +108,16 @@ pub(crate) struct OpenStep {
     pub pc: u32,
     /// The word there has run. Its own time or an exception's entry is left.
     pub ran: bool,
-    /// Where the pending slot leads and whether it is annulled.
-    pub slot: Option<(u32, bool)>,
+    pub slot: Option<OpenSlot>,
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenSlot {
+    pub pc: u32,
+    /// Where its branch leads.
+    pub target: u32,
+    pub annulled: bool,
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]

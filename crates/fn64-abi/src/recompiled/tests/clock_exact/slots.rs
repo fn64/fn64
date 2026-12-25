@@ -74,6 +74,23 @@ lanes!(
     )
 );
 stepped!(
+    s5b_an_interrupt_in_a_chain_of_branches_names_the_last_one,
+    sweep(
+        program!(XCHAIN, xchain, xchain_sparse, xchain_fixed),
+        Source::Pi,
+        WHOLE
+    )
+);
+lanes!(
+    s6_an_interrupt_in_a_chain_of_branches_names_the_last_one_dynamic,
+    s7_an_interrupt_in_a_chain_of_branches_names_the_last_one_native,
+    sweep(
+        program!(XCHAIN, xchain, xchain_sparse, xchain_fixed),
+        Source::Pi,
+        WHOLE
+    )
+);
+stepped!(
     s5b_an_interrupt_lands_on_its_own_word_in_mixed_code,
     sweep(
         program!(XMIXED, xmixed, xmixed_sparse, xmixed_fixed),
@@ -107,6 +124,7 @@ fn branch_exceptions(lane: Lane, report: &mut Report) {
     const SYSCALL_CODE: u32 = 8;
     const COPROCESSOR: u32 = 11;
     const JAL: u32 = 0x0c00_0000 | (PC >> 2 & 0x03ff_ffff);
+    const J: u32 = JAL ^ 0x0400_0000;
     const JALR: u32 = 0x0100_f809; // jalr ra,t0
     const JR: u32 = 0x0100_0008; // jr t0
     const MISS: u32 = 0x8de9_0000; // lw t1,0(t7), unmapped
@@ -142,6 +160,37 @@ fn branch_exceptions(lane: Lane, report: &mut Report) {
             "JALR to a misaligned address",
             &[lui, ori, JALR, ADDIU_T1],
             (PC + 2, false, ADDRESS_LOAD, 1, PC + 16),
+        ),
+        // The slot of the second jump is where the first one goes.
+        (
+            "SYSCALL in J in J",
+            &[J | 4, J | 5, ADDIU_T1, ADDIU_T1, SYSCALL, ADDIU_T1],
+            (PC + 4, true, SYSCALL_CODE, 0, NO_LINK),
+        ),
+        (
+            "a fault in the slot of JAL in J",
+            &[J | 4, JAL | 5, ADDIU_T1, ADDIU_T1, MISS, ADDIU_T1],
+            (PC + 4, true, TLB_LOAD, 0, PC + 20),
+        ),
+        (
+            "BC1T in J with COP1 disabled",
+            &[J | 4, 0x4501_0001, ADDIU_T1, ADDIU_T1, ADDIU_T1],
+            (PC, true, COPROCESSOR, 0, NO_LINK),
+        ),
+        (
+            "J in BNE that is not taken",
+            &[0x1400_0002, J | 4, ADDIU_T1, ADDIU_T1, SYSCALL],
+            (PC + 16, false, SYSCALL_CODE, 1, NO_LINK),
+        ),
+        (
+            "BNEL in J that is not taken",
+            &[J | 3, 0x5400_0001, ADDIU_T1, ADDIU_T1, SYSCALL],
+            (PC + 16, false, SYSCALL_CODE, 0, NO_LINK),
+        ),
+        (
+            "ERET in J",
+            &[J | 4, 0x4200_0018, ADDIU_T1, ADDIU_T1, ADDIU_T1],
+            (0, false, TLB_LOAD, 0, NO_LINK),
         ),
         (
             "a slot that writes the register of its JR",

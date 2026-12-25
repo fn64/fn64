@@ -2410,8 +2410,9 @@ mod simulation_digest {
                 let crate::save_state::OpenStep { pc, ran, slot } = step;
                 state.field(&pc);
                 state.field(&ran);
-                state.field(&slot.map(|(target, _)| target));
-                state.field(&slot.map(|(_, annulled)| annulled));
+                state.field(&slot.map(|slot| slot.pc));
+                state.field(&slot.map(|slot| slot.target));
+                state.field(&slot.map(|slot| slot.annulled));
             }
         }
 
