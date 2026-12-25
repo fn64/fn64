@@ -175,104 +175,6 @@
   "icache: Cache(HitWriteBack)": [
    ""
   ],
-  "cart: Read16": [
-   ""
-  ],
-  "cart: Read8": [
-   ""
-  ],
-  "cart-writing: Write8 (with offset), Read32": [
-   ""
-  ],
-  "cart_memory: cart address (masking)": [
-   ""
-  ],
-  "cart_memory: DMA CART -> DMEM": [
-   ""
-  ],
-  "cart_memory: DMA CART -> RDRAM (small sizes)": [
-   "1",
-   "2",
-   "3",
-   "4",
-   "5",
-   "7",
-   "7c",
-   "7d",
-   "7e",
-   "7f",
-   "80",
-   "81",
-   "83",
-   "85"
-  ],
-  "cart_memory: DMA CART -> RDRAM (misaligned)": [
-   "(6, 1)",
-   "(6, 2)",
-   "(6, 6)",
-   "(6, 7)",
-   "(6, 8)",
-   "(6, 10)",
-   "(6, 77)",
-   "(6, 78)",
-   "(6, 79)",
-   "(6, 7a)",
-   "(6, 80)",
-   "(6, 11c)"
-  ],
-  "cart_memory: DMA CART -> RDRAM (misaligned, cross page)": [
-   "(6, 1)",
-   "(6, 2)",
-   "(6, 6)",
-   "(6, 7)",
-   "(6, 8)",
-   "(6, 10)",
-   "(6, 32)",
-   "(6, 33)",
-   "(6, 34)",
-   "(6, 35)",
-   "(6, 42)",
-   "(6, 11c)"
-  ],
-  "cart_memory: DMA CART -> RDRAM (misaligned, end of page)": [
-   "(2, 1)",
-   "(2, 2)",
-   "(2, 4)",
-   "(2, 6)",
-   "(2, 7)",
-   "(2, 8)",
-   "(2, 10)",
-   "(2, 83)",
-   "(2, 84)",
-   "(2, 85)",
-   "(2, e0)",
-   "(4, 1)",
-   "(4, 2)",
-   "(4, 3)",
-   "(4, 4)",
-   "(4, 6)",
-   "(4, 7)",
-   "(4, 8)",
-   "(4, 10)",
-   "(4, 7f)",
-   "(4, 80)",
-   "(4, 81)",
-   "(4, 82)",
-   "(4, 85)",
-   "(4, e0)",
-   "(6, 1)",
-   "(6, 2)",
-   "(6, 4)",
-   "(6, 6)",
-   "(6, 7)",
-   "(6, 8)",
-   "(6, 10)",
-   "(6, 7b)",
-   "(6, 7c)",
-   "(6, 7d)",
-   "(6, 7e)",
-   "(6, e0)"
-  ],
   "Count": [
    ""
   ],
@@ -348,18 +250,6 @@
   "MI Repeat: Wrap2KiB": [
    ""
   ],
-  "pifram: SH (offset 2)": [
-   ""
-  ],
-  "pifram: SB (offset 1)": [
-   ""
-  ],
-  "pifram: SB (offset 2)": [
-   ""
-  ],
-  "pifram: SB (offset 3)": [
-   ""
-  ],
   "RDP STATUS: Flags during a run": [
    ""
   ],
@@ -375,94 +265,8 @@
   "rdram-regs: Read more": [
    ""
   ],
-  "RSP BREAK": [
-   ""
-  ],
-  "RSP Wrap around": [
-   ""
-  ],
   "RSP running in parallel to the CPU": [
    ""
-  ],
-  "RSP BEQ": [
-   "(true, 0, 0)",
-   "(true, 1, 1)",
-   "(false, 1, 0)",
-   "(true, 7fffffff, 7fffffff)",
-   "(false, ffffffff, 7ffffffe)",
-   "(true, 1)",
-   "true"
-  ],
-  "RSP BNE": [
-   "(false, 0, 0)",
-   "(false, 1, 1)",
-   "(true, 1, 0)",
-   "(false, 7fffffff, 7fffffff)",
-   "(true, ffffffff, 7ffffffe)",
-   "(false, 1)",
-   "false"
-  ],
-  "RSP BLEZ": [
-   "(true, 0)",
-   "(false, 1)",
-   "(false, 7fffffff)",
-   "(true, ffffffff)",
-   "(true, ffff0000)",
-   "true"
-  ],
-  "RSP BGTZ": [
-   "(false, 0)",
-   "(true, 1)",
-   "(true, 7fffffff)",
-   "(false, ffffffff)",
-   "(false, ffff0000)",
-   "false"
-  ],
-  "RSP BLTZ": [
-   "(false, 0)",
-   "(false, 1)",
-   "(false, 7fffffff)",
-   "(true, ffffffff)",
-   "(true, ffff0000)",
-   "false"
-  ],
-  "RSP BGEZ": [
-   "(true, 0)",
-   "(true, 1)",
-   "(true, 7fffffff)",
-   "(false, ffffffff)",
-   "(false, ffff0000)",
-   "true"
-  ],
-  "RSP BLTZAL": [
-   "(false, 0)",
-   "(false, 1)",
-   "(false, 7fffffff)",
-   "(true, ffffffff)",
-   "(true, ffff0000)",
-   "false"
-  ],
-  "RSP BLTZAL (test RA)": [
-   "(false, 0)",
-   "(false, 1)",
-   "(false, 7fffffff)",
-   "(true, ffffffff)",
-   "(true, ffff0000)"
-  ],
-  "RSP BGEZAL": [
-   "(true, 0)",
-   "(true, 1)",
-   "(true, 7fffffff)",
-   "(false, ffffffff)",
-   "(false, ffff0000)",
-   "true"
-  ],
-  "RSP BGEZAL (test RA)": [
-   "(true, 0)",
-   "(true, 1)",
-   "(true, 7fffffff)",
-   "(false, ffffffff)",
-   "(false, ffff0000)"
   ],
   "RSP SHV": [
    ""
@@ -527,9 +331,6 @@
   "RSP VMOV": [
    ""
   ],
-  "SP Set/Clear Halt": [
-   ""
-  ],
   "SP Set/Clear Signal": [
    "0",
    "1",
@@ -547,12 +348,6 @@
    ""
   ],
   "SP halt itself through Status.halt": [
-   ""
-  ],
-  "spmem: SH": [
-   ""
-  ],
-  "spmem: SB": [
    ""
   ]
  },
@@ -970,6 +765,8 @@
   "icache: Self-modifying code within basic block (with implicit dcache write back (SWL))",
   "icache: Self-modifying code within basic block (with i-cache invalidation)",
   "cart: Read32",
+  "cart: Read16",
+  "cart: Read8",
   "cart-writing: Write32, Read32 (same location)",
   "cart-writing: Write32, Read32 (different location, nearby)",
   "cart-writing: Write32, Read32 (beginning of rom)",
@@ -979,9 +776,16 @@
   "cart-writing: Write32, Read8",
   "cart-writing: Write32, Read16",
   "cart-writing: Write8, Read32",
+  "cart-writing: Write8 (with offset), Read32",
   "cart-writing: Write16, Read32",
   "cart-writing: Write64, Read32",
   "cart-writing: Write32, check PI.STATUS IOBUSY",
+  "cart_memory: cart address (masking)",
+  "cart_memory: DMA CART -> DMEM",
+  "cart_memory: DMA CART -> RDRAM (small sizes)",
+  "cart_memory: DMA CART -> RDRAM (misaligned)",
+  "cart_memory: DMA CART -> RDRAM (misaligned, cross page)",
+  "cart_memory: DMA CART -> RDRAM (misaligned, end of page)",
   "Index (masking)",
   "Context (masking)",
   "Wired (masking)",
@@ -1226,7 +1030,11 @@
   "DADDI (overflow, into R0)",
   "pifram: SW",
   "pifram: SH (offset 0)",
+  "pifram: SH (offset 2)",
   "pifram: SB (offset 0)",
+  "pifram: SB (offset 1)",
+  "pifram: SB (offset 2)",
+  "pifram: SB (offset 3)",
   "pifram: LB",
   "pifram: LH",
   "RDP START & END REG (masking)",
@@ -1241,8 +1049,10 @@
   "rdram: SDR",
   "rdram-regs: Read 0x00",
   "RSP PC REG",
+  "RSP BREAK",
   "RSP BREAK (within delay slot)",
   "RSP BREAK (within delay slot of a branch that wasn't taken)",
+  "RSP Wrap around",
   "RSP ADD",
   "RSP ADDU",
   "RSP SUB",
@@ -1279,6 +1089,16 @@
   "RSP JALR: Register change in delay slot",
   "RSP JALR: Return address in delay slot",
   "RSP JALR: Return register is equal to target register",
+  "RSP BEQ",
+  "RSP BNE",
+  "RSP BLEZ",
+  "RSP BGTZ",
+  "RSP BLTZ",
+  "RSP BGEZ",
+  "RSP BLTZAL",
+  "RSP BLTZAL (test RA)",
+  "RSP BGEZAL",
+  "RSP BGEZAL (test RA)",
   "RSP SLL",
   "RSP SRL",
   "RSP SRA",
@@ -1424,12 +1244,15 @@
   "RSP VRNDN (accumulator itself overflowed)",
   "RSP VRNDN (Negative accumulator is clamped before writing the result)",
   "SP Set/Clear Interrupt",
+  "SP Set/Clear Halt",
   "SP Semaphore Register (CPU only)",
   "SP Semaphore Register (RSP only)",
   "SP Semaphore Register (CPU and RSP)",
   "SP Semaphore Register (CPU and RSP) #2",
   "spmem: SW",
   "spmem: SW (out of bounds)",
+  "spmem: SH",
+  "spmem: SB",
   "spmem: SD",
   "spmem: LB",
   "spmem: LH",
