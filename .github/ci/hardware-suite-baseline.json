@@ -4,12 +4,6 @@
  "stopped_in": null,
  "checks": 4715,
  "failed": {
-  "Unaligned CACHE (data) address": [
-   ""
-  ],
-  "Unaligned CACHE (instruction) address": [
-   ""
-  ],
   "cache: Read cached vs uncached": [
    ""
   ],
@@ -115,16 +109,7 @@
   "icache: Cache(Fill)": [
    ""
   ],
-  "icache: Cache(IndexStoreTag)": [
-   ""
-  ],
   "icache: Cache(HitWriteBack)": [
-   ""
-  ],
-  "CACHE icache index invalidate clears valid (TagLo via load tag)": [
-   ""
-  ],
-  "CACHE icache hit invalidate clears valid when line hits": [
    ""
   ],
   "ICACHE: uncached patch does not affect fetched line until invalidate": [
@@ -147,9 +132,6 @@
   ],
   "CACHE dcache hit writeback invalidate (0x15)": [
    ""
-  ],
-  "RSP running in parallel to the CPU": [
-   ""
   ]
  },
  "passed": [
@@ -159,6 +141,8 @@
   "Unaligned LWC1 exception (with high bits of context set)",
   "Unaligned LW exception (delay slot)",
   "Unaligned SW exception",
+  "Unaligned CACHE (data) address",
+  "Unaligned CACHE (instruction) address",
   "Unaligned jump exception",
   "Unaligned jump exception with delay slot",
   "LW with address not sign extended",
@@ -571,6 +555,7 @@
   "icache: Self-modifying code within basic block (with implicit dcache write back (SW))",
   "icache: Self-modifying code within basic block (with implicit dcache write back (SWL))",
   "icache: Self-modifying code within basic block (with i-cache invalidation)",
+  "icache: Cache(IndexStoreTag)",
   "cart: Read32",
   "cart: Read16",
   "cart: Read8",
@@ -618,6 +603,8 @@
   "Compare (signalling)",
   "Compare (past)",
   "CACHE icache store tag then load tag (TagLo)",
+  "CACHE icache index invalidate clears valid (TagLo via load tag)",
+  "CACHE icache hit invalidate clears valid when line hits",
   "ICACHE: fetch matches instruction words in RAM",
   "CACHE icache fill (0x14) loads line from memory",
   "DCACHE: cached LW observes word written uncached",
@@ -881,6 +868,7 @@
   "RSP BREAK (within delay slot)",
   "RSP BREAK (within delay slot of a branch that wasn't taken)",
   "RSP Wrap around",
+  "RSP running in parallel to the CPU",
   "RSP ADD",
   "RSP ADDU",
   "RSP SUB",
