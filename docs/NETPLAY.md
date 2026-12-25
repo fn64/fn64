@@ -475,7 +475,9 @@ the COP0 registers and TLB entries keep, and made `DMFC0` and `DMTC0` reach ever
 register (#1145). Protocol 9 sets RDP completion times by the work drawn instead
 of the number of triangles (#1142). Protocol 10 clears the coprocessor number in
 Cause on every exception that has none, and lets Compare match only behind the
-write (#1146).
+write (#1146). Protocol 11 gives a result to CPU, bus, SP DMA, XBUS and RSP
+cases that used to stop fn64, and writes Context, XContext and EntryHi on an
+address error (#1149).
 
 ### Bridge
 
