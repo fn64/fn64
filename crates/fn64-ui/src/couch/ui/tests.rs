@@ -1,7 +1,7 @@
 use super::*;
 use crate::couch::{
-    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LinkQuality, MemberGame,
-    NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
+    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LaunchCard, LaunchStage, LinkQuality,
+    MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
     SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
 };
 
@@ -365,7 +365,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         ..home()
     };
     let frame = home_frame(&mut ui, &idle);
-    assert!(label(&frame, "Instant Ready").is_some());
+    assert!(label(&frame, "No Native Build").is_some());
     click(&mut ui, &frame, "Compile Native");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
@@ -531,6 +531,116 @@ fn a_ready_native_build_waits_until_the_match_is_left() {
         game_frame(&mut ui, &playing).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
     );
+}
+
+fn launch(stage: LaunchStage<'static>) -> CouchHomeSnapshot<'static> {
+    CouchHomeSnapshot {
+        launch: Some(LaunchCard {
+            title: "Alpha Racer",
+            stage,
+        }),
+        ..home()
+    }
+}
+
+fn building(step: NativeStatus<'static>) -> CouchHomeSnapshot<'static> {
+    launch(LaunchStage::Building {
+        step,
+        elapsed: std::time::Duration::from_secs(75),
+    })
+}
+
+#[test]
+fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
+    let mut ui = CouchUi::new();
+    let compiling = building(NativeStatus::Compiling);
+    let frame = home_frame(&mut ui, &compiling);
+    for text in [
+        "Compiling native build for Alpha Racer",
+        "Building native version…",
+        "1:15",
+    ] {
+        assert!(label(&frame, text).is_some(), "missing {text:?}");
+    }
+    for hidden in ["Play Now", "LIBRARY", "Try Again"] {
+        assert!(
+            label(&frame, hidden).is_none(),
+            "{hidden:?} is out of place"
+        );
+    }
+    for (text, command) in [
+        ("Cancel", CouchCommand::CancelLaunch),
+        (
+            "Play on Dynamic While Building",
+            CouchCommand::PlayOnDynamic,
+        ),
+    ] {
+        click(&mut ui, &frame, text);
+        assert_eq!(home_frame(&mut ui, &compiling).commands, [command]);
+    }
+
+    click(&mut ui, &frame, "Multiplayer");
+    home_frame(&mut ui, &compiling);
+    assert_eq!(ui.home_tab(), HomeTab::Library);
+
+    let stopped = launch(LaunchStage::Stopped {
+        reason: "not supported yet",
+    });
+    let frame = home_frame(&mut ui, &stopped);
+    for text in ["No native build for Alpha Racer", "not supported yet"] {
+        assert!(label(&frame, text).is_some(), "missing {text:?}");
+    }
+    for (text, command) in [
+        ("Try Again", CouchCommand::RetryLaunch),
+        ("Play on Dynamic", CouchCommand::PlayOnDynamic),
+        ("Back", CouchCommand::CancelLaunch),
+    ] {
+        click(&mut ui, &frame, text);
+        assert_eq!(home_frame(&mut ui, &stopped).commands, [command]);
+    }
+}
+
+#[test]
+fn a_gamepad_cannot_start_a_hidden_game_or_the_dynamic_engine_by_accident() {
+    let mut ui = CouchUi::new();
+    let compiling = building(NativeStatus::Compiling);
+    home_frame(&mut ui, &compiling);
+    // The press that started the game, once more.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+    assert_eq!(home_frame(&mut ui, &compiling).commands, []);
+    assert_eq!(ui.home_tab(), HomeTab::Library);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let commands = home_frame(&mut ui, &compiling).commands;
+    assert_eq!(commands, [CouchCommand::CancelLaunch]);
+
+    let mut reached = Vec::new();
+    for _ in 0..8 {
+        ui.handle_gamepad_nav(GamepadNavEvent::Right);
+        home_frame(&mut ui, &compiling);
+        ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        reached.extend(home_frame(&mut ui, &compiling).commands);
+    }
+    assert!(
+        reached.contains(&CouchCommand::PlayOnDynamic),
+        "{reached:?}"
+    );
+    assert!(!reached.contains(&CouchCommand::Play { id: "a".into() }));
+}
+
+#[test]
+fn small_windows_keep_the_launch_buttons_visible() {
+    let mut ui = CouchUi::new();
+    let size = (640, 480);
+    let snapshot = building(NativeStatus::TrialQueued);
+    let mut first = ui.run_home(size, 1.0, &snapshot);
+    first.full_output.textures_delta.clear();
+    let mut frame = ui.run_home(size, 1.0, &snapshot);
+    frame.full_output.textures_delta.clear();
+    for text in ["Cancel", "Play on Dynamic While Building"] {
+        let at = label(&frame, text).unwrap_or_else(|| panic!("missing {text:?}"));
+        assert!(at.x < 640.0 && at.y < 480.0 - 76.0, "{text:?} at {at:?}");
+    }
 }
 
 #[test]

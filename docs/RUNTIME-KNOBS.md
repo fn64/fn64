@@ -188,7 +188,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-discover | `FN64_REBUILD_DUMP_ASM_DIR` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output directory for disassembly dumps. |
 | fn64-discover | `FN64_REBUILD_OUT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuilt ROM. |
 | fn64-discover | `FN64_REBUILD_REPORT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuild report. |
-| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 6 | runtime | test-only | Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit. |
+| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 7 | runtime | test-only | Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit. |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 3 | runtime | test-only | Recompile gate: output path for the recompilation report. |
 | fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
 | fn64-discover-core | `FN64_BLOCK_PROGRAM_CLOCK` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | Constant in an emitted block program, not read from the environment: the guest clock its runners charge. |
@@ -333,7 +333,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |
 | fn64-shell | `FN64_PRESENTATION_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the presentation trace to one identifier. |
 | fn64-shell | `FN64_PRESENT_CACHE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | A/B control for the present-frame cache. |
-| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 10 | unknown | diagnostic | Census of the shell's frame-pump loop. |
+| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 11 | unknown | diagnostic | Census of the shell's frame-pump loop. |
 | fn64-shell | `FN64_PUMP_CENSUS_PUMPS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Pump-count breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_SEQUENCE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Per-sequence breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_WARMUP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Warmup pump count before the pump census starts counting. |

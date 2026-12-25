@@ -1,10 +1,13 @@
-//! The window an unlinked build opens when no ROM was given.
+//! The window an unlinked build opens when no ROM was given, or when the given
+//! one is to be compiled before it is played ([`crate::before_play`]).
 //!
 //! It shows `fn64-ui`'s Couch Console ([`CouchUi::run_home`]) and boots a ROM
 //! dropped on it, picked in the file dialog, or played from the shelf.
 //! `fn64-abi` state and winit's event loop are both once-per-process, so
 //! booting is a [`crate::relaunch`] with `--rom <path>`, exactly like the ROM
-//! linker. That relaunch enters the ROM's native build if one is cached.
+//! linker. That relaunch enters the ROM's native build if one is cached. While
+//! automatic builds are on, a game without one waits here until it has it, or
+//! until the player starts it on the dynamic engine.
 //! Several ROMs or a folder dropped at once are not a request to play: they
 //! join the shelf, whose games are compiled in the background
 //! ([`crate::aot_manager`]).
@@ -34,12 +37,14 @@ use winit::window::{Window, WindowId};
 
 use crate::aot_manager::{AotManager, Phase};
 use crate::aot_policy::Play;
+use crate::before_play::{VettedRom, Waiting};
 use crate::cli::Knobs;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
 use crate::cli::ConfigLocation;
 use crate::display_title::title_from_path;
 use crate::profile_paths::ProfilePaths;
+use crate::relaunch::StartedBy;
 use crate::rom_shelf::ShelfRom;
 use crate::room_games::{KnownGames, ShellGames};
 use crate::room_ui::{RoomScreen, room_command};
@@ -49,34 +54,56 @@ use crate::save_lock::{in_use, IN_USE};
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(32);
 
-/// Check that `path` holds a ROM this build can boot, and return the absolute
-/// path to relaunch with and the game's SHA-256.
-pub fn vet_rom(path: &Path) -> Result<(PathBuf, String), String> {
+/// Check that `path` holds a ROM this build can boot.
+pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
     let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
     let image = fn64_rom_intake::ingest_rom_file(path).map_err(|error| describe(&error))?;
     fn64_session::PreparedRom::discover(&image.bytes, Default::default())
         .map_err(|error| describe(&error))?;
     let path = std::path::absolute(path).map_err(|error| describe(&error))?;
-    Ok((path, image.sha256))
+    Ok(VettedRom {
+        path,
+        sha256: image.sha256,
+    })
+}
+
+/// [`vet_rom`], and that no other window plays it.
+pub fn vet_to_play(path: &Path, saves: &Path) -> Result<VettedRom, String> {
+    free_to_play(vet_rom(path)?, saves)
 }
 
 /// The ROM to start, unless another window plays it.
-fn free_to_play(game: (PathBuf, String), saves: &Path) -> Result<PathBuf, String> {
-    let (rom, sha256) = game;
-    if in_use(&save_path_for_sha(saves, &sha256)) {
+fn free_to_play(rom: VettedRom, saves: &Path) -> Result<VettedRom, String> {
+    if in_use(&save_path_for_sha(saves, &rom.sha256)) {
         return Err(IN_USE.to_owned());
     }
     Ok(rom)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Boot {
+    rom: PathBuf,
+    started_by: StartedBy,
+    /// The next process may hold the game back, should its build be gone.
+    build_first: bool,
+}
+
+/// How this window ended. The first way counts.
+///
+/// The interleaving closed here: the player closes the window and, before the
+/// event loop ends, a build finishes and its game would start after all.
+fn end(ended: &mut Option<Outcome>, how: Outcome) {
+    ended.get_or_insert(how);
+}
+
 enum Outcome {
     Quit,
-    Boot(PathBuf),
+    Boot(Boot),
     Failed(String),
 }
 
 enum Wake {
-    Vetted(Result<PathBuf, String>),
+    Vetted(Result<VettedRom, String>),
     /// The file dialog closed; `None` is a cancel.
     Picked(Result<Option<PathBuf>, String>),
     /// A native build moved on.
@@ -97,16 +124,38 @@ enum Wake {
 
 const LEAVE_THE_ROOM: &str = "Leave the room to play on your own.";
 
-/// What a solo game that passed its check does now, or why it does not start.
+/// The solo game that passed its check, unless it cannot start any more.
 ///
 /// The interleaving closed here: the player starts a game, joins a room while
 /// a large ROM is still being checked, and the check ends during the match.
 /// Booting would drop the room and stop its game.
-fn vetted(rom: PathBuf, in_room: bool) -> Result<Outcome, &'static str> {
+fn vetted(rom: VettedRom, in_room: bool) -> Result<VettedRom, &'static str> {
     if in_room {
         return Err(LEAVE_THE_ROOM);
     }
-    Ok(Outcome::Boot(rom))
+    Ok(rom)
+}
+
+/// What the game `waiting` holds back does now: `None` while it waits. An
+/// error ends the wait.
+///
+/// The interleaving closed here: another window starts the same game during
+/// the minutes its build takes. Both would write its save.
+fn follow(
+    waiting: &mut Waiting,
+    native: &AotManager,
+    saves: &Path,
+) -> Option<Result<Boot, String>> {
+    waiting.follow(native).then(|| boot(waiting, saves, true))
+}
+
+fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, String> {
+    let rom = free_to_play(waiting.rom.clone(), saves)?;
+    Ok(Boot {
+        rom: rom.path,
+        started_by: waiting.started_by,
+        build_first,
+    })
 }
 
 /// The room this window is in, and what it did about the room's game.
@@ -158,8 +207,11 @@ struct RomDropApp {
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
     vetting: Option<String>,
+    /// The game that starts once its native build is ready.
+    waiting: Option<Waiting>,
     error: Option<String>,
-    outcome: Outcome,
+    /// Set once this window is to close.
+    outcome: Option<Outcome>,
     relay_url: String,
     config: ConfigLocation,
     room: Option<Room>,
@@ -171,13 +223,57 @@ struct RomDropApp {
 
 impl RomDropApp {
     fn finish(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
-        self.outcome = outcome;
+        end(&mut self.outcome, outcome);
         event_loop.exit();
     }
 
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    /// Start a game that passed its check, once it has its native build.
+    fn start(&mut self, event_loop: &ActiveEventLoop, rom: VettedRom) {
+        if self.native.automatic() != Some(true) {
+            // The next process says so if the player did not choose this.
+            let boot = Boot {
+                rom: rom.path,
+                started_by: StartedBy::Player,
+                build_first: true,
+            };
+            self.finish(event_loop, Outcome::Boot(boot));
+            return;
+        }
+        if (self.waiting.as_ref()).is_some_and(|waiting| waiting.rom != rom) {
+            self.cancel_launch();
+        }
+        self.waiting = Some(Waiting::begin(&self.native, rom, StartedBy::Player));
+        self.follow_launch(event_loop);
+    }
+
+    fn follow_launch(&mut self, event_loop: &ActiveEventLoop) {
+        let saves = self.paths.saves_dir();
+        let next = (self.waiting.as_mut()).and_then(|waiting| follow(waiting, &self.native, saves));
+        if let Some(boot) = next {
+            self.leave_for(event_loop, boot);
+        }
+        self.request_redraw();
+    }
+
+    fn leave_for(&mut self, event_loop: &ActiveEventLoop, boot: Result<Boot, String>) {
+        match boot {
+            Ok(boot) => self.finish(event_loop, Outcome::Boot(boot)),
+            Err(error) => {
+                self.waiting = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn cancel_launch(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.cancel(&self.native);
         }
     }
 
@@ -194,9 +290,8 @@ impl RomDropApp {
             .spawn(move || {
                 // Discovery must not strand the window in "Checking…" if an
                 // unusual image trips one of its invariants.
-                let result = std::panic::catch_unwind(|| vet_rom(&path))
-                    .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())))
-                    .and_then(|game| free_to_play(game, &saves));
+                let result = std::panic::catch_unwind(|| vet_to_play(&path, &saves))
+                    .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())));
                 // A closed loop has nobody left to tell.
                 let _ = proxy.send_event(Wake::Vetted(result));
             });
@@ -284,8 +379,20 @@ impl RomDropApp {
         }
     }
 
-    fn apply(&mut self, command: CouchCommand) {
+    fn apply(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
         match command {
+            CouchCommand::CancelLaunch => self.cancel_launch(),
+            CouchCommand::RetryLaunch => {
+                if let Some(waiting) = &mut self.waiting {
+                    waiting.retry(&self.native);
+                }
+            }
+            CouchCommand::PlayOnDynamic => {
+                let saves = self.paths.saves_dir();
+                if let Some(boot) = self.waiting.as_ref().map(|game| boot(game, saves, false)) {
+                    self.leave_for(event_loop, boot);
+                }
+            }
             CouchCommand::CompileNative { id } => {
                 let rom = self.shelf_path(&id);
                 self.compile(rom.into_iter().collect());
@@ -363,8 +470,8 @@ impl RomDropApp {
         self.spawn("fn64-rom-identify", move || {
             let game = std::panic::catch_unwind(|| vet_rom(&rom))
                 .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", rom.display())))
-                .and_then(|(rom, _)| {
-                    crate::room_games::identify(&rom, &title, &known)
+                .and_then(|vetted| {
+                    crate::room_games::identify(&vetted.path, &title, &known)
                         .map_err(|error| format!("{}: {error}", rom.display()))
                 });
             Wake::Identified { game, private }
@@ -530,7 +637,12 @@ impl RomDropApp {
                 }
             })
         };
+        let launching =
+            (self.waiting.as_ref()).map(|game| (game, self.native.phase(&game.rom.path)));
         let snapshot = CouchHomeSnapshot {
+            launch: launching
+                .as_ref()
+                .map(|(game, phase)| game.card(phase.as_ref(), Instant::now())),
             games: &games,
             automatic_native: self.native.automatic(),
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
@@ -575,7 +687,7 @@ impl RomDropApp {
                 CouchCommand::RomDropped(path) | CouchCommand::PathDropped(path) => {
                     drops.push(path);
                 }
-                command => self.apply(command),
+                command => self.apply(event_loop, command),
             }
         }
         self.take_drops(drops);
@@ -596,7 +708,15 @@ impl RomDropApp {
         let presenter = Presenter::new(Arc::clone(&window), 320, 240)
             .map_err(|error| format!("cannot create the presentation surface: {error}"))?;
         window.request_redraw();
-        println!("[fn64-shell] no ROM given -- drop a .z64, .n64 or .v64 ROM on the window");
+        match &self.waiting {
+            Some(waiting) => println!(
+                "[fn64-shell] compiling {} before it starts (--no-build-first plays at once)",
+                waiting.rom.path.display()
+            ),
+            None => {
+                println!("[fn64-shell] no ROM given -- drop a .z64, .n64 or .v64 ROM on the window")
+            }
+        }
         self.window = Some(window);
         self.presenter = Some(presenter);
         Ok(())
@@ -614,10 +734,10 @@ impl ApplicationHandler<Wake> for RomDropApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
-            Wake::Vetted(Ok(path)) => {
+            Wake::Vetted(Ok(rom)) => {
                 self.vetting = None;
-                match vetted(path, self.room.is_some()) {
-                    Ok(outcome) => self.finish(event_loop, outcome),
+                match vetted(rom, self.room.is_some()) {
+                    Ok(rom) => self.start(event_loop, rom),
                     Err(status) => {
                         self.status = Some(status.to_owned());
                         self.request_redraw();
@@ -632,7 +752,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.error = Some(error);
                 self.request_redraw();
             }
-            Wake::NativePhase => self.request_redraw(),
+            Wake::NativePhase => self.follow_launch(event_loop),
             Wake::Room => {
                 self.follow_room();
                 self.request_redraw();
@@ -738,7 +858,8 @@ impl ApplicationHandler<Wake> for RomDropApp {
         for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
             consumed |= self.couch.handle_gamepad_nav(event);
         }
-        if consumed {
+        let ticked = (self.waiting.as_mut()).is_some_and(|game| game.take_tick(Instant::now()));
+        if consumed || ticked {
             self.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
@@ -804,7 +925,8 @@ pub(crate) fn resume_unfinished_builds(native: &AotManager, paths: &ProfilePaths
 }
 
 /// Run the window, then relaunch into the chosen ROM or exit the process.
-pub fn run(knobs: &Knobs) -> ! {
+/// `given` is the ROM of the command line, to be compiled first.
+pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
@@ -826,8 +948,9 @@ pub fn run(knobs: &Knobs) -> ! {
         window: None,
         presenter: None,
         vetting: None,
+        waiting: None,
         error: None,
-        outcome: Outcome::Quit,
+        outcome: None,
         relay_url: knobs.netplay_relay_url.clone(),
         config: knobs.config_location(),
         room: None,
@@ -835,10 +958,11 @@ pub fn run(knobs: &Knobs) -> ! {
         player_name,
         shortcut_held: false,
     };
+    app.waiting = given.map(|rom| Waiting::begin(&app.native, rom, StartedBy::CommandLine));
     app.refresh_shelf();
     resume_unfinished_builds(&app.native, &app.paths);
     if let Err(error) = event_loop.run_app(&mut app) {
-        app.outcome = Outcome::Failed(format!("event loop error: {error}"));
+        app.outcome = Some(Outcome::Failed(format!("event loop error: {error}")));
     }
     // Leaves the room and stops a running match; `process::exit` would not.
     app.room = None;
@@ -848,10 +972,11 @@ pub fn run(knobs: &Knobs) -> ! {
     if let Err(error) = crate::rom_shelf::save_unfinished_builds(&app.paths, &unfinished) {
         eprintln!("[fn64-shell] cannot record unfinished native builds: {error}");
     }
-    match app.outcome {
+    match app.outcome.unwrap_or(Outcome::Quit) {
         Outcome::Quit => std::process::exit(0),
-        Outcome::Boot(path) => {
-            let error = crate::relaunch::start_players_game(&path);
+        Outcome::Boot(boot) => {
+            let path = &boot.rom;
+            let error = crate::relaunch::start_from_home(path, boot.started_by, boot.build_first);
             eprintln!(
                 "[fn64-shell] FATAL: cannot relaunch into {}: {error}",
                 path.display()
@@ -866,27 +991,91 @@ pub fn run(knobs: &Knobs) -> ! {
 mod tests {
     use super::*;
 
+    fn game(path: &str, digit: &str) -> VettedRom {
+        VettedRom {
+            path: path.into(),
+            sha256: digit.repeat(64),
+        }
+    }
+
     /// Joining is possible during the check, and the check ends in a message
     /// that is handled later. Only what holds then may decide.
     #[test]
     fn a_solo_game_checked_before_joining_a_room_does_not_leave_it() {
-        let rom = || PathBuf::from("game.z64");
-        assert!(matches!(vetted(rom(), false), Ok(Outcome::Boot(path)) if path == rom()));
-        assert_eq!(vetted(rom(), true).err(), Some(LEAVE_THE_ROOM));
+        let rom = game("game.z64", "a");
+        assert_eq!(vetted(rom.clone(), false), Ok(rom.clone()));
+        assert_eq!(vetted(rom, true), Err(LEAVE_THE_ROOM));
+    }
+
+    #[test]
+    fn a_build_that_finishes_while_the_window_closes_starts_nothing() {
+        let boot = || {
+            Outcome::Boot(Boot {
+                rom: "game.z64".into(),
+                started_by: StartedBy::Player,
+                build_first: true,
+            })
+        };
+        let mut ended = None;
+        end(&mut ended, Outcome::Quit);
+        end(&mut ended, boot());
+        assert!(matches!(ended, Some(Outcome::Quit)));
+        let mut ended = None;
+        end(&mut ended, boot());
+        end(&mut ended, Outcome::Quit);
+        assert!(matches!(ended, Some(Outcome::Boot(_))));
     }
 
     #[test]
     fn a_game_that_another_window_plays_does_not_start_from_the_library() {
         let dir = tempfile::tempdir().unwrap();
         let saves = dir.path().join("saves");
-        let [played, another] = ["a", "b"].map(|digit| digit.repeat(64));
-        let start = |game: &String| free_to_play(("game.z64".into(), game.clone()), &saves);
-        assert_eq!(start(&played), Ok("game.z64".into()));
+        let [played, another] = ["a", "b"].map(|digit| game("game.z64", digit));
+        let start = |game: &VettedRom| free_to_play(game.clone(), &saves);
+        assert_eq!(start(&played), Ok(played.clone()));
         assert!(!saves.exists(), "asking makes no folder");
-        let save = save_path_for_sha(&saves, &played);
+        let save = save_path_for_sha(&saves, &played.sha256);
         let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
         assert_eq!(start(&played), Err(IN_USE.to_owned()));
-        assert_eq!(start(&another), Ok("game.z64".into()));
+        assert_eq!(start(&another), Ok(another.clone()));
+    }
+
+    /// Another window may start the game during the minutes its build takes.
+    #[cfg(unix)]
+    #[test]
+    fn a_built_game_starts_natively_unless_another_window_plays_it_by_then() {
+        use crate::aot_manager::tests::{until, Bench, BUILT};
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let rom = bench.rom("a.z64", 1);
+        let saves = rom.with_file_name("saves");
+        let native = bench.without_a_game();
+        let rom = VettedRom {
+            sha256: crate::aot_manager::rom_sha256(&rom).unwrap(),
+            path: rom,
+        };
+        for started_by in [StartedBy::Player, StartedBy::CommandLine] {
+            let mut waiting = Waiting::begin(&native, rom.clone(), started_by);
+            let mut next = None;
+            until("over", || {
+                next = follow(&mut waiting, &native, &saves);
+                next.is_some()
+            });
+            let started = |build_first| {
+                Ok(Boot {
+                    rom: rom.path.clone(),
+                    started_by,
+                    build_first,
+                })
+            };
+            assert_eq!(next, Some(started(true)));
+            assert_eq!(boot(&waiting, &saves, false), started(false));
+        }
+        let save = save_path_for_sha(&saves, &rom.sha256);
+        let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
+        let mut waiting = Waiting::begin(&native, rom, StartedBy::Player);
+        let refused = Err(IN_USE.to_owned());
+        assert_eq!(follow(&mut waiting, &native, &saves), Some(refused.clone()));
+        assert_eq!(boot(&waiting, &saves, false), refused);
     }
 
     #[test]

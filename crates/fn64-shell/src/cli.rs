@@ -341,6 +341,12 @@ pub struct Cli {
     #[arg(long)]
     pub no_native: bool,
 
+    /// If the ROM has no native build yet, play it on the dynamic engine at
+    /// once and build beside it, instead of building first. The app adds this
+    /// when the player asks for it.
+    #[arg(long)]
+    pub no_build_first: bool,
+
     /// How fn64 starts itself after a game: build `--rom` natively, without a
     /// window, and end.
     #[arg(long, hide = true)]
@@ -795,7 +801,8 @@ pub struct FileNative {
 /// has a switch for `automatic`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeKnobs {
-    /// Compile games the player added or played, without being asked.
+    /// Compile games the player added or played, without being asked, and a
+    /// game they start before it starts.
     pub automatic: bool,
     pub beside_game: BesideGame,
 }
@@ -892,6 +899,10 @@ pub struct Knobs {
     pub native: NativeKnobs,
     /// Ignore a cached native build of `rom`.
     pub no_native: bool,
+    /// Do not hold `rom` back until its native build is there.
+    pub no_build_first: bool,
+    /// Why `rom` plays on the dynamic engine, if the player should be told.
+    pub dynamic_note: Option<String>,
     pub finish_native_build: bool,
     pub trial_start: bool,
     /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
@@ -941,6 +952,8 @@ impl PartialEq for Knobs {
             && self.netplay_relay_url == other.netplay_relay_url
             && self.native == other.native
             && self.no_native == other.no_native
+            && self.no_build_first == other.no_build_first
+            && self.dynamic_note == other.dynamic_note
             && self.finish_native_build == other.finish_native_build
             && self.trial_start == other.trial_start
             && self.players_game == other.players_game
@@ -1242,6 +1255,8 @@ impl Default for Knobs {
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
             native: NativeKnobs::default(),
             no_native: false,
+            no_build_first: false,
+            dynamic_note: None,
             finish_native_build: false,
             trial_start: false,
             players_game: false,
@@ -1799,6 +1814,8 @@ impl Knobs {
                 beside_game: file.native.beside_game.unwrap_or(default.native.beside_game),
             },
             no_native: cli.no_native,
+            no_build_first: cli.no_build_first,
+            dynamic_note: None,
             finish_native_build: cli.finish_native_build,
             trial_start: cli.trial_start,
             players_game: cli.players_game,
@@ -1964,16 +1981,35 @@ impl Knobs {
     /// picked in the app, offline, whose input is not recorded or scripted and
     /// whose picture is not dumped for a comparison.
     pub fn is_players_own_game(&self) -> bool {
-        self.players_game
-            && self.netplay.is_none()
-            && self.field_replay.is_none()
-            && self.controller_replay.is_none()
-            && self.debug.record_flight.is_none()
-            && self.debug.replay_flight.is_none()
-            && self.diagnostics.input_probe.is_none()
-            && self.diagnostics.wm2000_capture_dir.is_none()
-            && self.diagnostics.frame_dump.is_none()
-            && self.diagnostics.sinks.av_sync_frame_dump.is_none()
+        self.players_game && !self.is_scripted()
+    }
+
+    /// Online, or with input that is recorded or scripted, or with a picture
+    /// that is dumped for a comparison.
+    fn is_scripted(&self) -> bool {
+        self.netplay.is_some()
+            || self.field_replay.is_some()
+            || self.controller_replay.is_some()
+            || self.debug.record_flight.is_some()
+            || self.debug.replay_flight.is_some()
+            || self.diagnostics.input_probe.is_some()
+            || self.diagnostics.wm2000_capture_dir.is_some()
+            || self.diagnostics.frame_dump.is_some()
+            || self.diagnostics.sinks.av_sync_frame_dump.is_some()
+    }
+
+    /// Whether somebody sits in front of this launch of `--rom` and only wants
+    /// to play. A launch that measures, traces, exports or replays keeps the
+    /// engine it finds and never waits for a click.
+    pub fn is_attended(&self) -> bool {
+        self.rom.is_some()
+            && !self.is_scripted()
+            && !self.demo
+            && self.room_link.is_none()
+            && self.debug.export_video.is_none()
+            && self.diagnostics.perf_probe.is_none()
+            && self.diagnostics.perf_report.is_none()
+            && self.diagnostics.sinks == SinkKnobs::default()
     }
 
     /// Resolve the profile directories (`config/`, `saves/`, `roms/`) honoring

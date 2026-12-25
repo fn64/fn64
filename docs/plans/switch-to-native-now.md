@@ -2,8 +2,9 @@
 
 Status: proposal only. Nothing here is built. Card #1077 stops at this page.
 
-**Problem.** A native build finishes while the player is in the game, which
-still runs on the dynamic engine. Today the drawer offers "Restart in Native".
+**Problem.** A game is compiled before it starts, unless the player chooses
+Play on Dynamic While Building. Then the build finishes while they are in the
+game, which still runs on the dynamic engine. Today the drawer offers "Restart in Native".
 That boots the game from its title screen and loses unsaved progress.
 
 **Proposal.** When the running game's build is ready, the drawer offers "Switch

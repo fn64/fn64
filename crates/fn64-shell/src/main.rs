@@ -86,6 +86,8 @@
 mod aot_manager;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod aot_guard;
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod before_play;
 /// The native build of a game the player just closed.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod finishing;
@@ -389,22 +391,44 @@ pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> Gener
 
 /// Become the native build of `--rom` if one is cached. Every way of starting
 /// a game goes through here: the command line, and the relaunches behind the
-/// shelf, a dropped ROM and a restart.
+/// shelf, a dropped ROM and a restart. Returns the game if it is to be held
+/// back until it has such a build.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-fn enter_native_build(knobs: &mut cli::Knobs) {
-    let Some(rom) = knobs.rom.as_deref().filter(|_| !knobs.no_native) else {
-        return;
-    };
-    match aot_manager::choose_start(&knobs.profile_paths(), rom) {
-        aot_manager::Start::AsIs => {}
-        aot_manager::Start::Dynamic => knobs.no_native = true,
-        aot_manager::Start::Become(launch) => {
+fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> {
+    use aot_manager::{NotNative, Start};
+    use before_play::Next;
+    let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
+    let paths = knobs.profile_paths();
+    let (why, dynamic) = match aot_manager::choose_start(&paths, &rom) {
+        // An ordinary build of fn64 compiles nothing, and says so.
+        Start::AsIs
+            if aot_manager::engine_revision().is_none()
+                && native_program::installed().is_none() =>
+        {
+            (NotNative::NoBuild, false)
+        }
+        Start::AsIs => return None,
+        Start::Dynamic(why) => (why, true),
+        Start::Become(launch) => {
             println!("[fn64-shell] starting native build {}", launch.game.display());
             let error = relaunch::exec(&launch.game, None);
             launch.give_up();
             eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
+            let why = format!("its native version cannot be started ({error})");
+            (NotNative::Unknown(why), false)
         }
-    }
+    };
+    let held = match before_play::next(knobs, &why, aot_manager::check_engine(&paths)) {
+        Next::Dynamic(note) => {
+            knobs.dynamic_note = note;
+            None
+        }
+        // A file that cannot boot, or a game another window plays, is refused
+        // by the boot path, as ever.
+        Next::BuildFirst => rom_drop::vet_to_play(&rom, paths.saves_dir()).ok(),
+    };
+    knobs.no_native |= dynamic && held.is_none();
+    held
 }
 
 #[cfg(not(fn64_game_linked))]
@@ -439,7 +463,9 @@ fn run_unlinked() {
         return game::try_start(&knobs);
     }
     #[cfg(fn64_runtime_rom)]
-    enter_native_build(&mut knobs);
+    if let Some(rom) = enter_native_build(&mut knobs) {
+        rom_drop::run(&knobs, Some(rom));
+    }
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
     println!("{}", stack::banner(&knobs, None));
@@ -490,7 +516,7 @@ fn run_unlinked() {
             fn64_abi::install_crash_panic_hook();
             game::run(&knobs);
         } else {
-            rom_drop::run(&knobs);
+            rom_drop::run(&knobs, None);
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -5249,6 +5275,10 @@ mod game {
             if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
                 eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
             }
+        }
+        if let Some(note) = &effective_knobs.dynamic_note {
+            // As a failure, so it stays long enough to read.
+            ready.save_states.post(note.clone(), true);
         }
         let room = effective_knobs
             .room_link

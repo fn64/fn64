@@ -481,17 +481,21 @@ impl Cache {
     /// The native game for `sha`, held for a launch: it cannot be replaced
     /// before the caller becomes it, which closes the lock, or gives up. What
     /// its earlier starts came to can rule it out: see [`crate::native_start`].
-    fn hold_for_launch(&self, sha: &str) -> std::io::Result<Option<Launch>> {
+    fn hold_for_launch(&self, sha: &str) -> std::io::Result<Result<Launch, NotNative>> {
         if self.read_receipt(sha).is_none() {
-            return Ok(None);
+            return Ok(Err(NotNative::NoBuild));
         }
         let lock = self.lock_file(sha, PUBLISH_LOCK)?;
         lock.lock()?;
-        let Some(receipt) = self
-            .read_receipt(sha)
-            .filter(|_| self.standing(sha) == Standing::Current)
-        else {
-            return Ok(None);
+        match self.standing(sha) {
+            Standing::Current => {}
+            Standing::Declined => return Ok(Err(NotNative::Declined)),
+            Standing::Missing | Standing::Stale | Standing::Untried | Standing::Failed(_) => {
+                return Ok(Err(NotNative::NoBuild));
+            }
+        }
+        let Some(receipt) = self.read_receipt(sha) else {
+            return Ok(Err(NotNative::NoBuild));
         };
         let marker = match native_start::next(&self.dir(sha), &receipt.executable_sha256)? {
             Next::Native(marker) => marker,
@@ -500,15 +504,15 @@ impl Cache {
                     "[fn64-shell] the native build crashed early in the game; \
                      using the dynamic engine this time"
                 );
-                return Ok(None);
+                return Ok(Err(NotNative::CrashedEarly));
             }
             Next::Never => {
                 self.record_failure(sha, native_start::CRASHED_TWICE)?;
                 native_start::forget(&self.dir(sha), None)?;
-                return Ok(None);
+                return Ok(Err(NotNative::NoBuild));
             }
         };
-        Ok(Some(Launch {
+        Ok(Ok(Launch {
             game: self.executable(sha),
             marker,
             _lock: lock,
@@ -581,7 +585,7 @@ impl Cache {
         let hold = || {
             self.hold_for_launch(sha).unwrap_or_else(|error| {
                 eprintln!("[fn64-shell] using the dynamic engine: {error}");
-                None
+                Err(NotNative::Unknown(error.to_string()))
             })
         };
         if installed == Some(sha) {
@@ -593,16 +597,21 @@ impl Cache {
             // No launcher chose this start: the game restarted itself. What
             // rules a build out, the player's choice included, counts here too.
             return match hold() {
-                Some(launch) => {
+                Ok(launch) => {
                     launch.begin_here(&self.dir(sha));
                     Start::AsIs
                 }
-                None => Start::Dynamic,
+                Err(why) => Start::Dynamic(why),
             };
         }
         // An unknown executable could be the game itself.
-        let Some((current_exe, launch)) = current_exe.and_then(|exe| Some((exe, hold()?))) else {
-            return Start::Dynamic;
+        let Some(current_exe) = current_exe else {
+            let why = "fn64 cannot find its own executable".to_owned();
+            return Start::Dynamic(NotNative::Unknown(why));
+        };
+        let launch = match hold() {
+            Ok(launch) => launch,
+            Err(why) => return Start::Dynamic(why),
         };
         let game = &launch.game;
         if !same_file(current_exe, game) {
@@ -617,8 +626,10 @@ impl Cache {
         );
         if let Err(error) = std::fs::remove_file(self.receipt(sha)) {
             eprintln!("[fn64-shell] cannot discard it: {error}");
+            // A build would find it there and come back to the same game.
+            return Start::Dynamic(NotNative::Unknown(error.to_string()));
         }
-        Start::Dynamic
+        Start::Dynamic(NotNative::NoBuild)
     }
 }
 
@@ -629,7 +640,20 @@ pub enum Start {
     /// With any native code it carries for this ROM.
     AsIs,
     /// Without native code, even if it carries some.
-    Dynamic,
+    Dynamic(NotNative),
+}
+
+/// Why a start is not the native game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotNative {
+    /// This engine has no build that passed its trial, or one that is ruled out.
+    NoBuild,
+    /// The player chose Instant Play for the build that is there.
+    Declined,
+    /// It crashed early last time: see [`crate::native_start`].
+    CrashedEarly,
+    /// Its build could not be looked at.
+    Unknown(String),
 }
 
 /// A native game about to be started.
@@ -741,6 +765,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// The compiler for this app's revision.
+fn open_engine(paths: &ProfilePaths) -> Result<Engine, String> {
+    match engine_revision() {
+        Some(revision) => Engine::open(&paths.aot_engine_dir(), revision),
+        None => Err("this build has no native engine: run scripts/install-desktop-app.sh".into()),
+    }
+}
+
+/// Why this app cannot compile games, if so.
+pub fn check_engine(paths: &ProfilePaths) -> Result<(), String> {
+    open_engine(paths).map(drop)
 }
 
 /// How this process should play `rom`, given the profile's native builds.
@@ -1050,7 +1087,7 @@ struct Shared {
     profile: ProfileState,
     beside_game: BesideGame,
     worker_limit: usize,
-    jobs_per_worker: usize,
+    cores: usize,
 }
 
 impl Shared {
@@ -1335,7 +1372,7 @@ impl Shared {
             let mut state = self.state();
             let running = self.uninterrupted(&mut state, rom)?;
             running.lock = Some(lock);
-            running.build.job.reason == Reason::Requested
+            running.build.job.reason.asks_again()
         };
         let mut standing = self.cache.standing(sha);
         if let Standing::Failed(reason) = &standing {
@@ -1636,7 +1673,13 @@ impl Shared {
         let log = dir.join("build.log");
         let stderr = new_file(&log).map_err(io("cannot create the build log"))?;
         let identity = self.cache.identity();
-        let jobs = self.jobs_per_worker;
+        let jobs = {
+            let mut state = self.state();
+            match self.uninterrupted(&mut state, rom)?.build.job.reason {
+                Reason::Launch { .. } => self.cores,
+                _ => (self.cores / self.worker_limit).max(1),
+            }
+        };
         let command = engine.command(&identity, &staged_rom, &out, &scratch, jobs, pace);
 
         let mut last = None;
@@ -1842,12 +1885,8 @@ impl AotManager {
         play: Play,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        let engine = open_engine(paths);
         let revision = engine_revision().unwrap_or_default();
-        let engine = if revision.is_empty() {
-            Err("this build has no native engine: run scripts/install-desktop-app.sh".to_owned())
-        } else {
-            Engine::open(&paths.aot_engine_dir(), revision)
-        };
         let cache = Cache::new(paths.aot_cache_dir(), revision);
         let profile = ProfileState::new(paths, config_file);
         Self::with_engine(cache, engine, profile, beside_game, play, notify)
@@ -1876,7 +1915,7 @@ impl AotManager {
             profile,
             beside_game,
             worker_limit,
-            jobs_per_worker: (cores / worker_limit).max(1),
+            cores,
         };
         Self {
             shared: Arc::new(shared),
@@ -2069,6 +2108,12 @@ impl AotManager {
         self.enqueue(roms, Reason::Resumed);
     }
 
+    /// Build and try `rom` before anything else, with every core: the player
+    /// started it and waits. A failure stays one unless they ask for it `again`.
+    pub fn launch(&self, rom: PathBuf, again: bool) {
+        self.enqueue([rom], Reason::Launch { again });
+    }
+
     fn enqueue(&self, roms: impl IntoIterator<Item = PathBuf>, reason: Reason) {
         if self.unavailable().is_some() {
             return;
@@ -2090,12 +2135,13 @@ impl AotManager {
                     None => state.waiting.iter_mut().find(|job| job.key == rom),
                 };
                 match known {
-                    // It now goes first and outlives the automatic setting.
-                    Some(job) if job.reason.is_automatic() => {
-                        (job.reason, job.order) = (reason, order);
+                    Some(job) => {
+                        // It now goes first and outlives the automatic setting.
+                        if job.reason.is_automatic() {
+                            job.order = order;
+                        }
+                        job.reason = job.reason.joined_by(reason);
                     }
-                    Some(job) if reason == Reason::Requested => job.reason = reason,
-                    Some(_) => {}
                     None => {
                         state.phases.insert(rom.clone(), Phase::waiting_for(work));
                         state.waiting.push(Job {
@@ -2307,10 +2353,14 @@ pub(crate) mod tests {
             self.profile().enter(Play::Solo).unwrap()
         }
 
-        fn pids(&self) -> Vec<String> {
-            let started = std::fs::read_to_string(self.dir.path().join("started"));
-            let started = started.unwrap_or_default();
-            started.lines().map(str::to_owned).collect()
+        pub(crate) fn pids(&self) -> Vec<String> {
+            self.lines("started")
+        }
+
+        pub(crate) fn lines(&self, file: &str) -> Vec<String> {
+            let text = std::fs::read_to_string(self.dir.path().join(file));
+            let text = text.unwrap_or_default();
+            text.lines().map(str::to_owned).collect()
         }
 
         pub(crate) fn touch(&self, name: &str) {
@@ -2342,6 +2392,12 @@ pub(crate) mod tests {
             sha
         }
 
+        /// How the app starts `rom` now.
+        pub(crate) fn start(&self, rom: &Path) -> Start {
+            let app = self.dir.path().join("app");
+            self.cache(REVISION).start_rom(rom, None, Some(&app))
+        }
+
         /// What a launch in another window records after two crashes.
         pub(crate) fn rule_out(&self, rom: &Path) {
             let sha = rom_sha256(rom).unwrap();
@@ -2349,9 +2405,8 @@ pub(crate) mod tests {
             recorded.unwrap();
         }
 
-        fn count(&self, file: &str) -> usize {
-            std::fs::read_to_string(self.dir.path().join(file))
-                .map_or(0, |text| text.lines().count())
+        pub(crate) fn count(&self, file: &str) -> usize {
+            self.lines(file).len()
         }
     }
 
@@ -2390,7 +2445,7 @@ pub(crate) mod tests {
         ) -> Option<Launch> {
             match self.start_rom(rom, installed, exe) {
                 Start::Become(launch) => Some(launch),
-                Start::AsIs | Start::Dynamic => None,
+                Start::AsIs | Start::Dynamic(_) => None,
             }
         }
 
@@ -2402,7 +2457,7 @@ pub(crate) mod tests {
         ) -> Option<Launch> {
             match self.start(sha, installed, exe) {
                 Start::Become(launch) => Some(launch),
-                Start::AsIs | Start::Dynamic => None,
+                Start::AsIs | Start::Dynamic(_) => None,
             }
         }
     }
@@ -2471,7 +2526,7 @@ pub(crate) mod tests {
             .to_owned()
     }
 
-    fn all_gone(pids: &[String]) -> bool {
+    pub(crate) fn all_gone(pids: &[String]) -> bool {
         assert!(!pids.is_empty());
         pids.iter().all(|pid| {
             let stat = ps("stat", pid);
@@ -2509,7 +2564,7 @@ pub(crate) mod tests {
     }
 
     /// A builder with a child of its own that runs until `$B/go` exists.
-    const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
+    pub(crate) const WAIT: &str = "echo $$ >> $B/started\nsleep 600 &\necho $! >> $B/started\n\
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
     /// Reports what this engine should, except what the script has set.
     pub(crate) const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"timing_revision\":\"${CLOCK-$AS_CLOCK}\",\"overlays\":{\"compiled\":3}}""#;
@@ -3872,7 +3927,7 @@ pub(crate) mod tests {
         if std::env::var_os(RESTARTED).is_some() {
             // Its settings restarted it, so nothing launched this process.
             let own = cache.executable(&sha);
-            if matches!(cache.start(&sha, Some(&sha), Some(&own)), Start::Dynamic) {
+            if matches!(cache.start(&sha, Some(&sha), Some(&own)), Start::Dynamic(_)) {
                 return;
             }
         }
@@ -4004,6 +4059,33 @@ pub(crate) mod tests {
             publish_native_game(&bench, "game");
             assert!(play("exit"), "{crash}: which also forgets the first one");
         }
+    }
+
+    #[test]
+    fn a_start_that_is_not_native_says_why() {
+        let (bench, cache, sha) = with_native_game();
+        let app = bench.dir.path().join("app");
+        let why = || match cache.start(&sha, None, Some(&app)) {
+            Start::Dynamic(why) => Some(why),
+            Start::AsIs => panic!("this process has no code for it"),
+            Start::Become(launch) => {
+                launch.give_up();
+                None
+            }
+        };
+        assert_eq!(why(), None);
+        assert!(play_until(&bench, "abort"));
+        assert_eq!(why(), Some(NotNative::CrashedEarly));
+        assert_eq!(why(), None, "it gets one more chance");
+        assert!(play_until(&bench, "abort"));
+        assert_eq!(why(), Some(NotNative::NoBuild), "it is ruled out");
+        publish_native_game(&bench, "game");
+        cache.decline(&sha, true).unwrap();
+        assert_eq!(why(), Some(NotNative::Declined));
+        let absent = cache.start(&"b".repeat(64), None, Some(&app));
+        assert!(matches!(absent, Start::Dynamic(NotNative::NoBuild)));
+        let lost = cache.start(&sha, None, None);
+        assert!(matches!(lost, Start::Dynamic(NotNative::Unknown(_))));
     }
 
     #[test]

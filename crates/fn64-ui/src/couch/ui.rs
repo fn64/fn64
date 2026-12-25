@@ -45,6 +45,8 @@ pub struct CouchUi {
     ptt_held: bool,
     /// Game ids from the last home frame, for gamepad navigation.
     game_ids: Vec<String>,
+    /// That frame showed a [`super::LaunchCard`], not the tabs.
+    launching: bool,
     events: Vec<egui::Event>,
     pending: Vec<CouchCommand>,
     hovering_file: bool,
@@ -74,6 +76,7 @@ impl CouchUi {
             drawer_open: true,
             ptt_held: false,
             game_ids: Vec::new(),
+            launching: false,
             events: Vec::new(),
             pending: Vec::new(),
             hovering_file: false,
@@ -228,6 +231,26 @@ impl CouchUi {
             return false;
         }
         let focused = self.context().memory(|memory| memory.focused()).is_some();
+        if self.view == View::Home && self.launching {
+            match event {
+                // The shelf and its selected game are out of sight.
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Activate if !focused => return true,
+                GamepadNavEvent::Left => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    return true;
+                }
+                GamepadNavEvent::Right => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    return true;
+                }
+                GamepadNavEvent::Back => {
+                    self.pending.push(CouchCommand::CancelLaunch);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
                 self.release_focus();
@@ -358,6 +381,9 @@ impl CouchUi {
                         Key::Named(NamedKey::ArrowLeft) => Some(GamepadNavEvent::Left),
                         Key::Named(NamedKey::ArrowRight) => Some(GamepadNavEvent::Right),
                         Key::Named(NamedKey::Enter) => Some(GamepadNavEvent::Activate),
+                        Key::Named(NamedKey::Escape) if self.launching => {
+                            Some(GamepadNavEvent::Back)
+                        }
                         _ => None,
                     };
                     if let Some(nav) = nav {
@@ -405,6 +431,7 @@ impl CouchUi {
             self.release_focus();
             self.view = View::Home;
         }
+        self.launching = snapshot.launch.is_some();
         // Follow the selected game by id when the host reorders the list.
         let selected_id = self.game_ids.get(self.home.selected).cloned();
         self.game_ids = snapshot.games.iter().map(|g| g.id.to_owned()).collect();

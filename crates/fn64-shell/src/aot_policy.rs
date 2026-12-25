@@ -56,6 +56,11 @@ pub enum Reason {
     /// They did so before fn64 last ended. It goes on where it was, and is not
     /// another chance for a build that failed since.
     Resumed,
+    /// They started this game and wait for it, so it is built alone.
+    /// `again` is another chance for a build that failed.
+    Launch {
+        again: bool,
+    },
     Played,
     Added,
     EngineChanged,
@@ -65,7 +70,32 @@ pub enum Reason {
 
 impl Reason {
     pub fn is_automatic(self) -> bool {
-        !matches!(self, Self::Requested | Self::Resumed)
+        !matches!(self, Self::Requested | Self::Resumed | Self::Launch { .. })
+    }
+
+    /// Whether the player gives a build that failed another chance.
+    pub fn asks_again(self) -> bool {
+        matches!(self, Self::Requested | Self::Launch { again: true })
+    }
+
+    /// Why a job that is there for `self` is done once `later` asks for it too.
+    pub fn joined_by(self, later: Self) -> Self {
+        match (self, later) {
+            (Self::Launch { again }, other) | (other, Self::Launch { again }) => Self::Launch {
+                again: again || other.asks_again(),
+            },
+            (earlier, later) if earlier.is_automatic() => later,
+            (_, Self::Requested) => Self::Requested,
+            (earlier, _) => earlier,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Launch { .. } => 0,
+            Self::Requested | Self::Resumed => 1,
+            Self::Played | Self::Added | Self::EngineChanged | Self::Built => 2,
+        }
     }
 }
 
@@ -172,16 +202,20 @@ pub fn decide<K: Clone>(
         .map(|build| (&build.job, Item::Running(build)))
         .chain(waiting.iter().map(|job| (job, Item::Waiting(job))))
         .collect();
-    // Requests first. Then a build under way keeps its place, so a new
-    // arrival never displaces one that is nearly done.
+    // The game the player waits for, then requests. Then a build under way
+    // keeps its place, so a new arrival never displaces one that is nearly done.
     items.sort_by_key(|(job, item)| {
         (
-            job.reason.is_automatic(),
+            job.reason.rank(),
             matches!(item, Item::Waiting(_)),
             job.order,
         )
     });
+    let mut jobs = items.iter().map(|(job, _)| job);
+    let waited_for = jobs.any(|job| matches!(job.reason, Reason::Launch { .. }));
     let (mut free, pace) = match play {
+        // The player looks at a clock until it is done, so nothing slows it.
+        Play::Nothing if waited_for => (1, Pace::Full),
         Play::Nothing => (rules.workers, Pace::Full),
         Play::Solo => (1, Pace::Background),
         Play::Match => (0, Pace::Background),
@@ -301,6 +335,54 @@ mod tests {
             [],
             "started work is finished before new work"
         );
+    }
+
+    #[test]
+    fn the_game_the_player_waits_for_is_built_alone() {
+        let running = [
+            build(job("one", Reason::Requested, 0), Pace::Full),
+            build(job("two", Reason::Requested, 1), Pace::Full),
+        ];
+        let launch = job("launch", Reason::Launch { again: false }, 9);
+        assert_eq!(
+            decide(RULES, Play::Nothing, from_ref(&launch), &running),
+            [
+                Step::Start("launch", Pace::Full),
+                Step::PutBack("one"),
+                Step::PutBack("two")
+            ],
+            "it has the machine to itself"
+        );
+        let off = Rules {
+            automatic: false,
+            ..RULES
+        };
+        assert_eq!(
+            decide(off, Play::Solo, from_ref(&launch), &[]),
+            [Step::Start("launch", Pace::Background)],
+            "the switch and another window's game do not hold it"
+        );
+    }
+
+    #[test]
+    fn a_job_that_is_asked_for_twice_keeps_the_stronger_reason() {
+        use Reason::{Launch, Played, Requested, Resumed};
+        let again = Launch { again: true };
+        let once = Launch { again: false };
+        for (earlier, later, joined) in [
+            (Played, Resumed, Resumed),
+            (Played, Requested, Requested),
+            (Resumed, Requested, Requested),
+            (Requested, Resumed, Requested),
+            (Played, once, once),
+            (Resumed, once, once),
+            (Requested, once, again),
+            (once, Requested, again),
+            (once, Resumed, once),
+            (again, once, again),
+        ] {
+            assert_eq!(earlier.joined_by(later), joined, "{earlier:?} {later:?}");
+        }
     }
 
     #[test]

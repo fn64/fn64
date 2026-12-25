@@ -320,6 +320,9 @@ impl WindowApp {
             shelf.extend(others.into_iter().filter(|game| game.path != rom));
         }
         builds.shelve(shelf);
+        if crate::before_play::builds_beside(knobs) && !running {
+            builds.resume([rom.clone()]);
+        }
         self.native = Some(NativeBuild {
             changed,
             builds,
@@ -502,15 +505,18 @@ impl WindowApp {
             return;
         }
         match crate::rom_drop::vet_rom(&path) {
-            Ok((_, sha256))
-                if (self.native.as_ref()).is_some_and(|own| own.is_open_elsewhere(&sha256)) =>
+            Ok(rom)
+                if (self.native.as_ref()).is_some_and(|own| own.is_open_elsewhere(&rom.sha256)) =>
             {
                 self.couch_note(IN_USE);
                 self.request_redraw_if_visible();
             }
-            Ok((path, _)) => {
-                println!("[fn64-shell] switching to dropped ROM {}", path.display());
-                self.restart("dropped-rom", Some(path));
+            Ok(rom) => {
+                println!(
+                    "[fn64-shell] switching to dropped ROM {}",
+                    rom.path.display()
+                );
+                self.restart("dropped-rom", Some(rom.path));
             }
             Err(error) => {
                 #[cfg(windows)]
@@ -1131,6 +1137,9 @@ impl WindowApp {
             | CouchCommand::SetPushToTalk(_)
             | CouchCommand::OpenRomDialog
             | CouchCommand::PathDropped(_)
+            | CouchCommand::CancelLaunch
+            | CouchCommand::RetryLaunch
+            | CouchCommand::PlayOnDynamic
             | CouchCommand::CompileNative { .. }
             | CouchCommand::StopNative { .. }
             | CouchCommand::ChooseEngine { .. }

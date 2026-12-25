@@ -1,6 +1,7 @@
 //! Snapshot and command types for the Couch views.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::model::FrameRateTarget;
 
@@ -45,7 +46,7 @@ impl NativeStatus<'_> {
     pub const fn label(self) -> Option<&'static str> {
         match self {
             Self::Unavailable => None,
-            Self::InstantReady => Some("Instant Ready"),
+            Self::InstantReady => Some("No Native Build"),
             Self::Queued => Some("Waiting to build"),
             Self::Discovering => Some("Reading the game…"),
             Self::Compiling => Some("Building native version…"),
@@ -160,6 +161,24 @@ pub struct RoomInfo<'a> {
     pub notice: Option<RoomNotice<'a>>,
 }
 
+/// A game the player started that waits for its native build. Shown in place
+/// of the tabs until it starts or they go back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchCard<'a> {
+    pub title: &'a str,
+    pub stage: LaunchStage<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStage<'a> {
+    Building {
+        step: NativeStatus<'a>,
+        elapsed: Duration,
+    },
+    /// Nothing is coming unless the player asks again.
+    Stopped { reason: &'a str },
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_home`].
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
@@ -174,6 +193,7 @@ pub struct CouchHomeSnapshot<'a> {
     pub room: Option<RoomInfo<'a>>,
     /// Room chat, shown while in a room.
     pub chat: &'a [ChatLine<'a>],
+    pub launch: Option<LaunchCard<'a>>,
     pub status: Option<&'a str>,
     pub error: Option<&'a str>,
 }
@@ -351,6 +371,12 @@ pub enum CouchCommand {
     Play {
         id: String,
     },
+    /// Go back to the library instead of waiting for the [`LaunchCard`]'s game.
+    CancelLaunch,
+    /// Start its native build again.
+    RetryLaunch,
+    /// Start it on the dynamic engine now.
+    PlayOnDynamic,
     /// Compile this game to native code in the background.
     CompileNative {
         id: String,

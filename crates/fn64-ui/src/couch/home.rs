@@ -5,7 +5,8 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use super::cover::{cover_art, paint_cover};
 use super::logo::paint_controller_port;
 use super::model::{
-    CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab, NativeStatus, PortOccupant,
+    CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab, LaunchCard, LaunchStage,
+    NativeStatus, PortOccupant,
 };
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
@@ -76,6 +77,10 @@ pub(super) fn draw_home(
             if let Some(status) = snapshot.status {
                 ui.label(RichText::new(status).color(TEXT_MUTED));
             }
+            if let Some(launch) = &snapshot.launch {
+                draw_launch(ui, launch, commands);
+                return;
+            }
             match state.tab {
                 HomeTab::Library => {
                     draw_library(ui, snapshot, state, hovering_file, commands);
@@ -112,16 +117,19 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, snapshot: &CouchHomeSnapshot<'_>, state
         paint_controller_port(ui.painter(), mark, TEXT, CANVAS);
         ui.label(RichText::new("fn64").heading().strong());
         ui.add_space(20.0);
-        for (value, label) in [
-            (HomeTab::Library, "Library"),
-            (HomeTab::Multiplayer, "Multiplayer"),
-            (HomeTab::AddRom, "Add ROM"),
-        ] {
-            if tab(ui, label, state.tab == value) {
-                state.tab = value;
+        // Behind a waiting game there is no tab to see.
+        ui.add_enabled_ui(snapshot.launch.is_none(), |ui| {
+            for (value, label) in [
+                (HomeTab::Library, "Library"),
+                (HomeTab::Multiplayer, "Multiplayer"),
+                (HomeTab::AddRom, "Add ROM"),
+            ] {
+                if tab(ui, label, state.tab == value) {
+                    state.tab = value;
+                }
+                ui.add_space(6.0);
             }
-            ui.add_space(6.0);
-        }
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(16.0);
             ui.add(
@@ -137,6 +145,66 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, snapshot: &CouchHomeSnapshot<'_>, state
                 HAIRLINE
             };
             ui.painter().circle_filled(dot.center(), 4.0, color);
+        });
+    });
+}
+
+fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCommand>) {
+    ui.add_space((ui.available_height() * 0.2).min(120.0));
+    let cover = Vec2::new(CARD.x, CARD.y.min(ui.available_height() * 0.6));
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            let (art, _) = ui.allocate_exact_size(cover, Sense::hover());
+            paint_cover(ui.painter(), art, cover_art("", launch.title), launch.title);
+            ui.add_space(12.0);
+            ui.vertical(|ui| match launch.stage {
+                LaunchStage::Building { step, elapsed } => {
+                    let title = format!("Compiling native build for {}", launch.title);
+                    ui.add(egui::Label::new(RichText::new(title).heading().strong()).truncate());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(step.label().unwrap_or("Starting…")).color(AMBER));
+                        let seconds = elapsed.as_secs();
+                        let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+                        ui.label(RichText::new(clock).monospace().color(TEXT_MUTED));
+                    });
+                    let text = match step {
+                        NativeStatus::TrialQueued => {
+                            "The build is done. fn64 tests it once no other game is running, then starts it."
+                        }
+                        _ => "The game starts when this is done. It is needed once, and again after an fn64 update.",
+                    };
+                    ui.label(RichText::new(text).color(TEXT_MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            commands.push(CouchCommand::CancelLaunch);
+                        }
+                        if ui.button("Play on Dynamic While Building").clicked() {
+                            commands.push(CouchCommand::PlayOnDynamic);
+                        }
+                    });
+                }
+                LaunchStage::Stopped { reason } => {
+                    let title = format!("No native build for {}", launch.title);
+                    ui.add(egui::Label::new(RichText::new(title).heading().strong()).truncate());
+                    ui.label(RichText::new(reason).color(ALERT));
+                    let text = "You can still play it on the dynamic engine, which is slower.";
+                    ui.label(RichText::new(text).color(TEXT_MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if primary_button(ui, "Try Again").clicked() {
+                            commands.push(CouchCommand::RetryLaunch);
+                        }
+                        if ui.button("Play on Dynamic").clicked() {
+                            commands.push(CouchCommand::PlayOnDynamic);
+                        }
+                        if ui.button("Back").clicked() {
+                            commands.push(CouchCommand::CancelLaunch);
+                        }
+                    });
+                }
+            });
         });
     });
 }

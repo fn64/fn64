@@ -1053,7 +1053,7 @@ at a time plays a game that has a save file (`save_lock.rs`).
 **Local native builds.** On this lane `crates/fn64-shell/src/aot_manager.rs`
 compiles a ROM on the user's machine and `--rom` prefers the result, whether it
 comes from the command line, the shelf, a drop or a restart (`--no-native`
-skips it once). The builder is the field builder, `fn64-discover
+skips it once). A game without one is compiled before it is played: see below. The builder is the field builder, `fn64-discover
 build-aot-probe --host shell` ([FAST-LOOP](FAST-LOOP.md#comparing-resident-aot-and-dynamic-fields)):
 the driver it links calls `run_native` in the shell itself, built as a library
 by `crates/fn64-shell/play/Cargo.toml`, so a native game is the ordinary shell
@@ -1084,7 +1084,7 @@ so do Ctrl-C, SIGTERM and SIGHUP. A minute is six times
 the trial below and covers what a player does first: leave the title screen,
 load a save, open the drawer. A longer count would take more forced quits for
 crashes. A marker nobody holds is a start that crashed, or hung until it was
-killed. The launch after it uses the dynamic engine, and the
+killed. The launch after it uses the dynamic engine and says so, and the
 one after that tries the native game once more. If that crashes too, with no
 good start of this build in between, the build is recorded as failed and the
 game stays on the dynamic engine until the player asks for another build or the
@@ -1103,6 +1103,36 @@ attract matches. The dynamic engine diverged from itself at the same field when
 `--diag-entry-count` moved the entry Count from 0 to 5000. Native games embed
 code derived from the user's ROM and are tuned to the local CPU: they are
 private and must not be distributed.
+
+**Building before play.** The dynamic engine is never the unannounced default.
+With `[native] automatic` on and the engine installed, a game the player starts
+that has no tried build of this engine is held back in the home window
+(`before_play.rs`, `rom_drop.rs`). That window shows the game, the step its
+build is at, the time so far and two ways out, and starts the game natively as
+soon as the build has passed its trial. It is the same for Play, a dropped ROM
+and `--rom`.
+
+- **Order.** The game waited for is built alone and with every core. All other
+  builds of that window, requested ones included, give way and start over later.
+- **Leaving.** Cancel goes back to the library and stops the build. Closing the
+  window kills it, and the next home window goes on with it. Play on Dynamic
+  While Building starts the game with `--no-build-first`; the build then goes on
+  beside it under the system's background policy and is tried after the game. A
+  restart of that game keeps the flag, another game does not.
+- **No build.** A build that fails, is refused or is stopped from another window
+  leaves the reason and three buttons: Try Again, Play on Dynamic, Back. A
+  recorded failure is shown again on the next start, not built again.
+- **Dynamic at once, and said.** Three starts do not wait: the engine is not
+  installed or fn64 is an ordinary `cargo` build, the native version crashed
+  early last time (below), or the build could not be read. A message over the
+  game names the cause.
+- **Dynamic at once, by choice.** `--no-native`, automatic builds switched off,
+  Instant Play chosen for the build that is there, and an online match.
+- **Nobody waiting.** A launch that replays, records, traces, measures, dumps
+  frames or exports keeps the engine it finds and opens no window of its own
+  (`Knobs::is_attended`). A file that cannot boot, or a game another window
+  plays, is refused as before. The second is checked again after the build,
+  which can take minutes.
 
 **Automatic native builds.** `aot_policy.rs` decides what to build, in what
 order and when to yield. It is pure; `aot_manager.rs` builds, publishes and

@@ -72,11 +72,43 @@ pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
 /// without it and keep the plain ones.
 pub const PLAYERS_GAME_FLAG: &str = "--players-game";
 
+/// The player does not wait for this game's native build. A restart of the
+/// same game keeps it; another game is another question.
+pub const NO_BUILD_FIRST_FLAG: &str = "--no-build-first";
+
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
 pub fn start_players_game(rom: &Path) -> io::Error {
+    start_from_home(rom, StartedBy::Player, true)
+}
+
+/// Who started a game, and so what its relaunch looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartedBy {
+    /// Picked in the window.
+    Player,
+    /// Named by `--rom`, whose other options stay as they are.
+    CommandLine,
+}
+
+/// Relaunch into a ROM from the home window.
+pub fn start_from_home(rom: &Path, started_by: StartedBy, build_first: bool) -> io::Error {
     match std::env::current_exe() {
-        Ok(exe) => exec_args(&exe, with_players_game_flag(relaunch_args(&exe, Some(rom)))),
+        Ok(exe) => {
+            let args = relaunch_args(&exe, Some(rom));
+            exec_args(&exe, home_argv(args, started_by, build_first))
+        }
         Err(error) => error,
+    }
+}
+
+fn home_argv(mut argv: Vec<OsString>, started_by: StartedBy, build_first: bool) -> Vec<OsString> {
+    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
+    if !build_first {
+        argv.push(NO_BUILD_FIRST_FLAG.into());
+    }
+    match started_by {
+        StartedBy::Player => with_players_game_flag(argv),
+        StartedBy::CommandLine => argv,
     }
 }
 
@@ -211,6 +243,36 @@ mod tests {
         assert_eq!(build_relaunch_argv(&picked, None), picked);
         let scripted = os(&["/app/fn64", "--rom", "/a.z64"]);
         assert_eq!(build_relaunch_argv(&scripted, None), scripted);
+    }
+
+    #[test]
+    fn playing_without_waiting_is_for_one_game_and_its_restarts() {
+        let shelf = os(&["/app/fn64", "--rom", "/a.z64"]);
+        let now = home_argv(shelf.clone(), StartedBy::Player, false);
+        assert_eq!(
+            now,
+            os(&[
+                "/app/fn64",
+                "--rom",
+                "/a.z64",
+                "--no-build-first",
+                "--players-game"
+            ])
+        );
+        assert_eq!(
+            home_argv(now.clone(), StartedBy::Player, false).len(),
+            now.len()
+        );
+        let restart = build_relaunch_argv(&now, Some(Path::new("/a.z64")));
+        assert!(restart.iter().any(|arg| arg == NO_BUILD_FIRST_FLAG));
+        let next = home_argv(now, StartedBy::Player, true);
+        assert!(!next.iter().any(|arg| arg == NO_BUILD_FIRST_FLAG));
+
+        // A script's launch stays one.
+        assert_eq!(
+            home_argv(shelf.clone(), StartedBy::CommandLine, true),
+            shelf
+        );
     }
 
     #[test]

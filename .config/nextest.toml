@@ -10,7 +10,7 @@ fail-fast = false
 # disk cannot fail them (they take up to 5 s). This limit is what fails a real
 # hang. It stays under the 600 s that their stand-in processes live.
 [[profile.default.overrides]]
-filter = "package(fn64-shell) & test(/^aot_manager::|a_build_of_another_game_is_a_running_build/)"
+filter = "package(fn64-shell) & test(/^aot_manager::|^before_play::|a_build_of_another_game_is_a_running_build|a_built_game_starts_natively/)"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # Used by scripts/ci-feature-lanes.py (the portable Linux/Windows lanes). No
