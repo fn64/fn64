@@ -491,7 +491,9 @@ and an overflow in a directed rounding mode, and the high word of a single or W 
 MOV.S (#1151). Protocol 17 changes the RSP's PC after a BREAK, what a PI DMA writes to RDRAM and
 leaves in its address registers, and byte and halfword accesses to devices (#1152). Protocol 18
 changes which elements and bytes RSP vector loads, stores, MTC2 and VMOV move, what `SP_STATUS`
-does with both bits of a pair, and stops an RSP that sets its own HALT (#1153).
+does with both bits of a pair, and stops an RSP that sets its own HALT (#1153). Protocol 19
+changes MULT of operands that are not sign-extended words, what the upper half of a 32-bit address
+does, and 64-bit operations in 32-bit User and Supervisor mode (#1154).
 
 ### Bridge
 

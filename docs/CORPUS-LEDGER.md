@@ -1177,6 +1177,9 @@ after main's instead of ejecting it (`scripts/append-tables.json`, see
 | 8f34a83d6 | VMOV with an element below 8 takes its source lane from the destination element. It used to take the lane that the element field names (#1153). | Rows whose microcode uses such a VMOV. None known; the corpus was not run |
 | 988821a5b | An `SP_STATUS` write with both the clear and the set bit of SSTEP, INTBREAK or a signal leaves that flag alone. It used to set it (#1153, HARDWARE-AMBIGUITY 48). | None known; the corpus was not run |
 | 25c9b696a | An RSP that sets its own HALT stops there, without BROKE or the SP interrupt. It used to run on to BREAK (#1153, HARDWARE-AMBIGUITY 49). Simulation protocol 18. | Rows whose microcode halts itself. None known; the corpus was not run. Every script stamped with protocol 17 |
+| 874357a98 | MULT multiplies 64 bits of `rs` by 35 bits of `rt`. It used to take the low word of each, which differs only for operands that are not sign-extended (#1154, HARDWARE-AMBIGUITY 50). | None known; the corpus was not run |
+| ceb6e9abc | With 32-bit addresses, a TLB entry has to match the region and bits 39 to 32 of an address below 0x8000_0000, User mode uses the low word, and a KSEG address that is not sign-extended raises an address error. fn64 used to take a zero-extended address for a sign-extended one and refuse the rest (#1154, HARDWARE-AMBIGUITY 51). | Rows that use zero-extended KSEG pointers. None known; the corpus was not run |
+| 4be436bf1 | A 64-bit operation raises Reserved Instruction in 32-bit User and Supervisor mode. Only DMFC0 and DMTC0 did (#1154, HARDWARE-AMBIGUITY 52). Simulation protocol 19. | Rows that run outside kernel mode. None known; the corpus was not run. Every script stamped with protocol 18 |
 
 The ledger does not store which runs measured each change, because that list
 grows with every run. To find them, list `runs.fn64_sha` and keep the runs
