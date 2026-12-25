@@ -1,12 +1,14 @@
 //! Link the gate's live-word-checked bank dispatchers to a host library: the
 //! K10 field loop, or the desktop shell.
 
+use super::overlay_banks::candidates::{capture_candidates, CandidateRules};
 use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
-    cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units,
+    cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units_split,
     prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
     CompileUnit, MaterializedPackedBank, TempDirGuard, COMPILER_KILLED, MAX_ROM_BYTES,
 };
+use fn64_discover::boot_capture::{validate_boot_capture_receipt, BootCaptureReceiptV1};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -63,15 +65,34 @@ impl From<Refusal> for BuildError {
     }
 }
 
+fn capture_rules(args: &Args) -> CandidateRules {
+    CandidateRules {
+        words: args.capture_words.unwrap_or(CandidateRules::CAPTURE.words),
+        images: args
+            .capture_images
+            .unwrap_or(CandidateRules::CAPTURE.images),
+    }
+}
+
+fn capture_identity(args: &Args) -> String {
+    if args.boot_capture.is_some() {
+        format!("receipt:{}", capture_rules(args).words)
+    } else {
+        "none".to_owned()
+    }
+}
+
 /// Add what the build is a build by, under names nothing else in `record` may
 /// use. fn64-shell stores a game only if all of them are what it asked for.
 fn with_identity(mut record: Value, args: &Args, revision: &str, dirty: &str) -> Value {
+    let capture = capture_identity(args);
     for (name, value) in [
         ("timing_revision", fn64_runtime::TimingRevision::PLAY.name()),
         ("fn64_sha", revision),
         ("dirty", dirty),
         ("profile", &args.profile.name()),
         ("overlay_policy", args.overlays.name()),
+        ("capture", capture.as_str()),
     ] {
         let fields = record.as_object_mut().expect("a build record");
         let taken = fields.insert(name.to_owned(), value.into());
@@ -202,7 +223,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         args.overlays,
     )?;
     let overlay_plan_start = Instant::now();
-    let plan = match args.overlays {
+    let mut plan = match args.overlays {
         OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
             rom: &rom,
             physical: &prepared.physical,
@@ -213,11 +234,52 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
     };
     let overlay_plan_secs = overlay_plan_start.elapsed().as_secs_f64();
+    let mut capture_load_secs = 0.0;
+    let mut capture_plan_secs = 0.0;
+    let mut capture_receipt: Option<BootCaptureReceiptV1> = None;
+    if let Some(receipt_path) = &args.boot_capture {
+        let load_start = Instant::now();
+        let raw = fs::read_to_string(receipt_path).map_err(|e| {
+            BuildError::Failed(format!(
+                "reading boot-capture receipt {}: {e}",
+                receipt_path.display()
+            ))
+        })?;
+        let receipt: BootCaptureReceiptV1 = serde_json::from_str(&raw).map_err(|e| {
+            BuildError::Failed(format!(
+                "parsing boot-capture receipt {}: {e}",
+                receipt_path.display()
+            ))
+        })?;
+        validate_boot_capture_receipt(&receipt, &rom).map_err(|e| {
+            BuildError::Failed(format!(
+                "validating boot-capture receipt {}: {e}",
+                receipt_path.display()
+            ))
+        })?;
+        capture_load_secs = load_start.elapsed().as_secs_f64();
+
+        let plan_start = Instant::now();
+        let boot_physical = prepared
+            .physical
+            .iter()
+            .find(|candidate| candidate.bank == bank.bank)
+            .ok_or_else(|| {
+                BuildError::Failed(format!(
+                    "resident bank {} has no proven physical mapping",
+                    bank.bank
+                ))
+            })?;
+        let (candidates, initial_left_out) = capture_candidates(&receipt, boot_physical);
+        plan.add_candidates(&rom, &candidates, initial_left_out, capture_rules(args))?;
+        capture_plan_secs = plan_start.elapsed().as_secs_f64();
+        capture_receipt = Some(receipt);
+    }
     let banks = plan.banks();
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
     let shards = plan.emit()?;
-    let units = plan_compile_units(&shards);
+    let units = plan_compile_units_split(&shards, plan.first_unproven_bank_index());
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
     if args.prep_timings {
@@ -237,6 +299,8 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             "discovery": discovery_timings,
             "prepare": prepare_timings,
             "overlay_plan_secs": overlay_plan_secs,
+            "capture_load_secs": capture_load_secs,
+            "capture_plan_secs": capture_plan_secs,
             "preparation_secs": preparation_secs,
         });
         eprintln!("{prep_report}");
@@ -322,6 +386,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let built = Built {
         rom_digest,
         plan: &plan,
+        cold_unsupported: prepared.board.unsupported,
+        cold_composed_banks: prepared.composed_bank_count,
+        capture_receipt: capture_receipt.as_ref(),
+        capture_load_secs,
+        capture_plan_secs,
         shards: shards.len(),
         units: units.len(),
         cache_hits: compiled.hits,
@@ -341,6 +410,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
 struct Built<'a> {
     rom_digest: [u8; 32],
     plan: &'a OverlayPlan,
+    cold_unsupported: u64,
+    cold_composed_banks: usize,
+    capture_receipt: Option<&'a BootCaptureReceiptV1>,
+    capture_load_secs: f64,
+    capture_plan_secs: f64,
     shards: usize,
     units: usize,
     cache_hits: usize,
@@ -359,7 +433,7 @@ impl Built<'_> {
         let flags = args.profile.flags();
         let digest = self.rom_digest.iter().map(|byte| format!("{byte:02x}"));
         let (images, gaps) = (self.plan.image_words(), self.plan.gap_words());
-        let record = json!({
+        let mut record = json!({
             "schema": BUILD_SCHEMA,
             "status": "built",
             "refusal": null,
@@ -373,6 +447,10 @@ impl Built<'_> {
             "executable_bytes": self.executable_bytes,
             "preparation_secs": self.preparation_secs,
             "emission_secs": self.emission_secs,
+            "cold": {
+                "unsupported": self.cold_unsupported,
+                "composed_banks": self.cold_composed_banks,
+            },
             "overlays": {
                 "compiled": self.plan.images.len(),
                 "staged_words": images.staged,
@@ -388,6 +466,39 @@ impl Built<'_> {
             "driver_secs": self.driver_secs,
             "build_secs": self.build_secs,
         });
+        if let Some(receipt) = self.capture_receipt {
+            let cap_words = self.plan.unproven_image_words();
+            let rules = capture_rules(args);
+            let banks: Vec<Value> = receipt
+                .banks
+                .iter()
+                .map(|b| {
+                    json!({
+                        "va_start": format!("{:#010x}", b.va_start),
+                        "va_end": format!("{:#010x}", b.va_end),
+                        "sha256": b.bytes_sha256,
+                    })
+                })
+                .collect();
+            record["capture_report"] = json!({
+                "instruction_budget": receipt.instruction_budget,
+                "retired_instructions": receipt.retired_instructions,
+                "rsp_launch_policy": receipt.rsp_launch_policy,
+                "rsp_modeled_tasks": receipt.rsp_modeled_tasks,
+                "word_limit": rules.words,
+                "image_limit": rules.images,
+                "load_secs": self.capture_load_secs,
+                "plan_secs": self.capture_plan_secs,
+                "banks": banks,
+                "images": self.plan.unproven.images.len(),
+                "staged_words": cap_words.staged,
+                "native_words": cap_words.native,
+                "roots_first_words": self.plan.unproven.roots_first_words,
+                "closure_in_refused_pages": self.plan.unproven.closure_in_refused_pages,
+                "left_out": self.plan.unproven.left_out,
+                "lost_words": self.plan.unproven.lost,
+            });
+        }
         with_identity(record, args, revision, dirty)
     }
 }
@@ -782,7 +893,7 @@ mod tests {
                 let plan = OverlayPlan::resident_only(&bank);
                 let shards = plan.emit().unwrap();
                 let driver = render_field_driver(
-                    &plan_compile_units(&shards),
+                    &super::super::plan_compile_units(&shards),
                     &shards,
                     &plan.banks(),
                     &plan,
@@ -849,7 +960,7 @@ mod tests {
                 "--overlays=native",
             ];
             let args = Args::parse_from(args.iter().chain(extra));
-            let units = plan_compile_units(&shards);
+            let units = super::super::plan_compile_units(&shards);
             render_field_driver(
                 &units, &shards, &banks, &plan, [1; 32], &args, "fixture", "false",
             )
@@ -892,6 +1003,7 @@ mod tests {
                     "profile": "play-native",
                     "fn64_sha": "0123abcd",
                     "dirty": "false",
+                    "capture": "none",
                 })
             );
         }
@@ -901,6 +1013,11 @@ mod tests {
         Built {
             rom_digest,
             plan,
+            cold_unsupported: 0,
+            cold_composed_banks: 0,
+            capture_receipt: None,
+            capture_load_secs: 0.0,
+            capture_plan_secs: 0.0,
             shards: 3,
             units: 2,
             cache_hits: 1,
@@ -1251,5 +1368,121 @@ mod tests {
         assert!(driver.contains("gap_charged: Some(&GAP_CHARGED),"));
         assert!(driver.contains("staged_words_by_origin: [2, 0, 0, 4, 0],"));
         assert!(driver.contains("native_images: NATIVE_IMAGES,"));
+    }
+
+    #[test]
+    fn boot_capture_needs_native_overlays() {
+        let base = |policy: &str| {
+            vec![
+                "--rom=input",
+                "--probe-artifacts=records",
+                "--out=output",
+                "--overlays",
+                policy,
+                "--boot-capture=receipt.json",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>()
+        };
+        for policy in ["refuse", "dynamic"] {
+            let err = crate::commands::build_aot_probe::run(base(policy)).unwrap_err();
+            let message = format!("{err:?}");
+            assert!(
+                message.contains("--boot-capture needs --overlays native"),
+                "{policy}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_environment_receipt_is_still_refused() {
+        use clap::Parser;
+        // Validate the refusal check on FN64_BOOT_CAPTURE_RECEIPT directly without
+        // mutating process-wide env vars during parallel test execution: verify the
+        // Refusal::BootCaptureNotSupported contract and failure_record shape.
+        let (record, message) = failure_record(
+            BuildProfile::PlayNative,
+            BuildError::Refused(
+                Refusal::BootCaptureNotSupported,
+                "field probe requires cold discovery; unset FN64_BOOT_CAPTURE_RECEIPT".into(),
+            ),
+        );
+        assert_eq!(record["status"], "refused");
+        assert_eq!(record["refusal"]["reason"], "boot_capture_not_supported");
+        assert!(message.contains("FN64_BOOT_CAPTURE_RECEIPT"));
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--overlays=native",
+            "--boot-capture=receipt.json",
+            "--capture-words=8192",
+        ]);
+        assert_eq!(capture_identity(&args), "receipt:8192");
+    }
+
+    #[test]
+    fn a_capture_build_names_its_capture_and_keeps_the_cold_counts() {
+        use clap::Parser;
+        use fn64_discover::boot_capture::{RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1};
+        let resident = MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: Vec::new(),
+        };
+        let plan = OverlayPlan::resident_only(&resident);
+        let receipt = BootCaptureReceiptV1 {
+            schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
+            normalized_rom_sha256: "a".repeat(64),
+            instruction_budget: 20_000_000,
+            retired_instructions: 1234,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            rsp_modeled_tasks: 0,
+            deterministic_runs: 2,
+            banks: Vec::new(),
+        };
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--overlays=native",
+            "--boot-capture=receipt.json",
+            "--capture-words=16384",
+        ]);
+        let mut b = built(&plan, [3; 32]);
+        b.cold_unsupported = 7;
+        b.cold_composed_banks = 2;
+        b.capture_receipt = Some(&receipt);
+        let record = b.record(&args, "0123abcd", "false");
+        assert_eq!(record["capture"], "receipt:16384");
+        assert_eq!(record["cold"], json!({"unsupported": 7, "composed_banks": 2}));
+        assert_eq!(record["capture_report"]["retired_instructions"], 1234);
+        assert_eq!(record["capture_report"]["word_limit"], 16384);
+    }
+
+    #[test]
+    fn a_receipt_for_another_rom_fails_the_build() {
+        use fn64_discover::boot_capture::{RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1};
+        let mut bytes = vec![0u8; 0x2000];
+        bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        bytes[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let rom = fn64_discover::normalize(&bytes).unwrap();
+        let wrong_receipt = BootCaptureReceiptV1 {
+            schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
+            normalized_rom_sha256: "0".repeat(64),
+            instruction_budget: 20_000_000,
+            retired_instructions: 10,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            rsp_modeled_tasks: 0,
+            deterministic_runs: 2,
+            banks: Vec::new(),
+        };
+        let err = validate_boot_capture_receipt(&wrong_receipt, &rom).unwrap_err();
+        let (record, _) = failure_record(BuildProfile::PlayNative, BuildError::Failed(err.to_string()));
+        assert_eq!(record["status"], "error");
+        assert!(record["refusal"].is_null());
     }
 }

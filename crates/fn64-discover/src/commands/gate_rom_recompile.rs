@@ -1539,12 +1539,24 @@ struct CompileUnit {
 /// from the already-planned shards, iterated in the caller's fixed order) so
 /// two runs on the same ROM produce identical unit boundaries.
 fn plan_compile_units(shards: &[BankShard]) -> Vec<CompileUnit> {
+    plan_compile_units_split(shards, usize::MAX)
+}
+
+/// [`plan_compile_units`] starting a fresh compile unit at the first shard
+/// whose `bank_index >= split_bank_index`, so adding unproven banks never
+/// changes the unit boundaries or cached rlibs of earlier proven banks.
+fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Vec<CompileUnit> {
     let mut units = Vec::new();
     let mut current = Vec::new();
     let mut current_words = 0usize;
+    let mut in_unproven = false;
     for (index, shard) in shards.iter().enumerate() {
         let shard_words = ((shard.end_va - shard.start_va) / 4) as usize;
-        if !current.is_empty() && current_words + shard_words > MAX_COMPILE_UNIT_WORDS {
+        let crosses_split = !in_unproven && shard.bank_index >= split_bank_index;
+        if crosses_split {
+            in_unproven = true;
+        }
+        if !current.is_empty() && (crosses_split || current_words + shard_words > MAX_COMPILE_UNIT_WORDS) {
             units.push(CompileUnit {
                 shard_indices: std::mem::take(&mut current),
             });

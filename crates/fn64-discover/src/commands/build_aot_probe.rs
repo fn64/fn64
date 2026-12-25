@@ -57,6 +57,16 @@ pub(super) struct Args {
     pub(super) profile: BuildProfile,
     #[arg(long, value_enum, default_value = "refuse")]
     pub(super) overlays: OverlayPolicy,
+    /// A validated boot-capture receipt whose direct-mapped code pages are
+    /// compiled as guarded native images. Cold discovery never sees it.
+    #[arg(long)]
+    pub(super) boot_capture: Option<PathBuf>,
+    /// Lab calibration cap: maximum captured code words to compile (default 32 Ki).
+    #[arg(long)]
+    pub(super) capture_words: Option<usize>,
+    /// Lab calibration cap: maximum captured images to compile (default 64).
+    #[arg(long)]
+    pub(super) capture_images: Option<usize>,
     /// Print one JSON stage line per build phase before the final record.
     #[arg(long)]
     pub(super) progress: bool,
@@ -88,6 +98,23 @@ pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     if args.turn_check && args.host == Host::Shell {
         return Err(crate::CommandError::Message(
             "--turn-check is for the field probe only".to_owned(),
+        ));
+    }
+    if args.boot_capture.is_some() && args.overlays != OverlayPolicy::Native {
+        return Err(crate::CommandError::Message(
+            "--boot-capture needs --overlays native".to_owned(),
+        ));
+    }
+    if args.boot_capture.is_some() && args.driver_cache {
+        return Err(crate::CommandError::Message(
+            "--boot-capture builds are ineligible for --driver-cache".to_owned(),
+        ));
+    }
+    if (args.capture_words.is_some() || args.capture_images.is_some())
+        && args.boot_capture.is_none()
+    {
+        return Err(crate::CommandError::Message(
+            "--capture-words/--capture-images require --boot-capture".to_owned(),
         ));
     }
     super::gate_rom_recompile::field_probe::build(args).map_err(crate::CommandError::Message)

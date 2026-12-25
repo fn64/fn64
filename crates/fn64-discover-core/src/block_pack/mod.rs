@@ -121,13 +121,13 @@ pub struct BlockPackV1 {
     pub banks: Vec<PackedBankV1>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializedPackedBlock {
     pub start_va: u32,
     pub words: Vec<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializedPackedBank {
     pub bank: String,
     pub bank_id: u64,

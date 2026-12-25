@@ -9,6 +9,8 @@
 //! holds an address of proven resident code: whatever is loaded there, that
 //! address takes the same path as in the dynamic build.
 
+pub(super) mod candidates;
+
 use super::called_functions::{CallTally, CalledFunctions, follow_calls};
 use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
 use fn64_cpu_runtime::{
@@ -23,7 +25,7 @@ use std::ops::Range;
 
 /// Bounds generated code on a ROM whose overlays exceed any seen so far.
 /// Words, across all overlay images: 2 MiB of guest text.
-const MAX_OVERLAY_WORDS: usize = 512 * 1024;
+pub(super) const MAX_OVERLAY_WORDS: usize = 512 * 1024;
 /// Bounds generated code on a boot image whose calls lead further than any seen
 /// so far: 256 KiB of guest text, a quarter of what IPL3 copies.
 const MAX_CALLED_WORDS: usize = 64 * 1024;
@@ -79,10 +81,13 @@ pub(super) struct OverlayPlan {
     /// runs, so data among them is inert.
     pub(super) gaps: Vec<ResidentGap>,
     pub(super) called: CallTally,
-    /// Overlay code, one contiguous block each. An overlay yields several.
+    /// Proven overlay code, one contiguous block each. An overlay yields several.
     pub(super) images: Vec<OverlayImage>,
     pub(super) excluded: Vec<OverlayExclusion>,
     pub(super) lost: LostWords,
+    /// Unproven guarded images (e.g. startup captures) added strictly after the
+    /// proven plan is frozen.
+    pub(super) unproven: candidates::Unproven,
 }
 
 impl OverlayPlan {
@@ -94,10 +99,21 @@ impl OverlayPlan {
             images: Vec::new(),
             excluded: Vec::new(),
             lost: LostWords::default(),
+            unproven: candidates::Unproven::default(),
         }
     }
 
-    /// Every bank in driver order.
+    pub(super) fn all_images(&self) -> impl Iterator<Item = &OverlayImage> {
+        self.images.iter().chain(self.unproven.images.iter())
+    }
+
+    /// Driver bank index of the first unproven image (used to start a fresh
+    /// compile unit so every proven unit stays a shard-cache hit).
+    pub(super) fn first_unproven_bank_index(&self) -> usize {
+        1 + self.images.len()
+    }
+
+    /// Every bank in driver order: resident, proven overlays, then unproven images.
     pub(super) fn banks(&self) -> Vec<MaterializedPackedBank> {
         let mut resident = self.resident.clone();
         resident
@@ -105,7 +121,7 @@ impl OverlayPlan {
             .extend(self.gaps.iter().map(|gap| gap.block.clone()));
         resident.blocks.sort_by_key(|block| block.start_va);
         std::iter::once(resident)
-            .chain(self.images.iter().map(|image| image.bank.clone()))
+            .chain(self.all_images().map(|image| image.bank.clone()))
             .collect()
     }
 
@@ -113,7 +129,7 @@ impl OverlayPlan {
     /// driver order. A gap beyond the proven resident code lies outside.
     pub(super) fn proven_extents(&self) -> Vec<Range<u32>> {
         std::iter::once(&self.resident)
-            .chain(self.images.iter().map(|image| &image.bank))
+            .chain(self.all_images().map(|image| &image.bank))
             .map(extent)
             .collect()
     }
@@ -135,7 +151,7 @@ impl OverlayPlan {
             let turns = gap.turns();
             shards.extend(emit_turns(&self.resident, within, 0, first_shard, &turns)?);
         }
-        for (index, image) in self.images.iter().enumerate() {
+        for (index, image) in self.all_images().enumerate() {
             let within = extent(&image.bank);
             shards.extend(emit_turns(
                 &image.bank,
@@ -152,19 +168,29 @@ impl OverlayPlan {
         self.gaps.iter().map(|gap| gap.turns()).collect()
     }
 
+    /// Proven overlay image words only (unproven images are reported separately
+    /// via [`Self::unproven_image_words`]).
     pub(super) fn image_words(&self) -> StagedWords {
         self.images.iter().map(OverlayImage::block).collect()
     }
 
+    pub(super) fn unproven_image_words(&self) -> StagedWords {
+        self.unproven
+            .images
+            .iter()
+            .map(OverlayImage::block)
+            .collect()
+    }
+
     pub(super) fn image_origins(&self) -> Vec<CodeOrigin> {
-        self.images.iter().map(|image| image.origin).collect()
+        self.all_images().map(|image| image.origin).collect()
     }
 
     pub(super) fn staged_words_by_origin(&self) -> [u64; CodeOrigin::COUNT] {
         let mut counts = [0u64; CodeOrigin::COUNT];
         counts[CodeOrigin::ProvenResident.index()] = words(&self.resident) as u64;
         counts[CodeOrigin::ResidentGap.index()] = self.gap_words().staged as u64;
-        for image in &self.images {
+        for image in self.all_images() {
             counts[image.origin.index()] += words(&image.bank) as u64;
         }
         counts
@@ -188,7 +214,7 @@ impl<'a> FromIterator<TurnBlock<'a>> for StagedWords {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResidentGap {
     pub(super) block: MaterializedPackedBlock,
     next_word: u32,
@@ -196,7 +222,7 @@ pub(super) struct ResidentGap {
     code_follows: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OverlayImage {
     /// Holds one block.
     pub(super) bank: MaterializedPackedBank,
@@ -591,6 +617,14 @@ fn rom_words(
         .collect())
 }
 
+/// The runs of code pages in an arbitrary direct-mapped word slice at `start_va`.
+fn code_runs_of(start_va: u32, words: &[u32]) -> Vec<Range<u32>> {
+    page_runs(start_va, words.len(), |page| looks_like_code(&words[page]))
+        .into_iter()
+        .map(|run| start_va + run.start as u32 * 4..start_va + run.end as u32 * 4)
+        .collect()
+}
+
 /// The runs of code pages in one overlay image.
 ///
 /// A load image usually carries data the guest writes, and one changed byte
@@ -602,30 +636,30 @@ fn code_runs(
     extent: &Range<u32>,
 ) -> Result<Vec<Range<u32>>, String> {
     let words = rom_words(rom, mapping, extent)?;
-    let runs = page_runs(extent.start, words.len(), |page| {
-        looks_like_code(&words[page])
-    });
-    Ok(runs
-        .into_iter()
-        .map(|run| extent.start + run.start as u32 * 4..extent.start + run.end as u32 * 4)
-        .collect())
+    Ok(code_runs_of(extent.start, &words))
 }
 
-/// The images of one run of code pages, cut around resident code.
-fn code_images(
+/// The images of one contiguous run of code words at `run_start`, cut around
+/// proven resident code and tagged with `origin`.
+fn code_images_of(
     rom: &NormalizedRom,
-    mapping: &PhysicalBank,
-    run: &Range<u32>,
+    bank_name: &str,
+    run_start: u32,
+    run_words: &[u32],
     resident_code: &[Range<u32>],
+    origin: CodeOrigin,
     lost: &mut LostWords,
-) -> Result<Vec<OverlayImage>, String> {
+) -> Vec<OverlayImage> {
+    let run = run_start..run_start + run_words.len() as u32 * 4;
     let mut images = Vec::new();
-    let pieces = without(run, resident_code);
+    let pieces = without(&run, resident_code);
     let kept: usize = pieces.iter().map(ExactSizeIterator::len).sum();
     lost.under_resident_code += (run.len() - kept) / 4;
     for piece in &pieces {
-        let mut words = rom_words(rom, mapping, piece)?;
-        if piece != run && words.len() < MIN_PIECE_WORDS {
+        let from = (piece.start - run_start) as usize / 4;
+        let len = (piece.end - piece.start) as usize / 4;
+        let mut words = run_words[from..from + len].to_vec();
+        if piece != &run && words.len() < MIN_PIECE_WORDS {
             lost.in_short_pieces += words.len();
             continue;
         }
@@ -646,15 +680,10 @@ fn code_images(
         words.truncate(covered);
         images.push(OverlayImage {
             code_follows: code_follows && open == 0,
-            origin: CodeOrigin::ProvenOverlay,
+            origin,
             bank: MaterializedPackedBank {
-                bank: mapping.bank.clone(),
-                bank_id: dense_aot_artifact_bank_id(
-                    &rom.sha256,
-                    &mapping.bank,
-                    piece.start,
-                    &words,
-                ),
+                bank: bank_name.to_owned(),
+                bank_id: dense_aot_artifact_bank_id(&rom.sha256, bank_name, piece.start, &words),
                 blocks: vec![MaterializedPackedBlock {
                     start_va: piece.start,
                     words,
@@ -662,7 +691,27 @@ fn code_images(
             },
         });
     }
-    Ok(images)
+    images
+}
+
+/// The images of one run of code pages, cut around resident code.
+fn code_images(
+    rom: &NormalizedRom,
+    mapping: &PhysicalBank,
+    run: &Range<u32>,
+    resident_code: &[Range<u32>],
+    lost: &mut LostWords,
+) -> Result<Vec<OverlayImage>, String> {
+    let words = rom_words(rom, mapping, run)?;
+    Ok(code_images_of(
+        rom,
+        &mapping.bank,
+        run.start,
+        &words,
+        resident_code,
+        CodeOrigin::ProvenOverlay,
+        lost,
+    ))
 }
 
 /// What is left of `run` without the sorted, disjoint `holes`.

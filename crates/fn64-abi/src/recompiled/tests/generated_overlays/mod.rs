@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod captured;
 #[cfg(feature = "turn-check")]
 mod observed_turns;
 mod turn_writes;
