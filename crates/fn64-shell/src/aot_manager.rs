@@ -1533,8 +1533,10 @@ impl Shared {
             Ok(Verdict::Passed { flat }) => {
                 let fields = aot_trial::FIELDS;
                 record.passed = Some(Passed { fields, flat });
-                self.cache.record_trial(sha, &record).map_err(io(WHAT))?;
+                // First: once it is recorded, another process may start the
+                // game, and this one may end.
                 let _ = std::fs::remove_file(log);
+                self.cache.record_trial(sha, &record).map_err(io(WHAT))?;
                 println!(
                     "[fn64-shell] the native build of {} played its first {fields} fields{}",
                     rom.display(),
