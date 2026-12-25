@@ -2049,6 +2049,16 @@ the branch EPC and sets Cause.BD (NEC VR4300 User's Manual, p. 193).
 Usable COP2 is one 64-bit register that the six COP2 moves share. Its loads and
 stores remain unsupported.
 
+A mapped branch at the end of a page can have a slot whose page raises a TLB
+exception as the slot is fetched. The branch is the older instruction, so it
+runs first: it writes its link, and an exception of its own replaces that of the
+slot. A likely branch that is not taken annuls the slot, raises nothing and goes
+on after it. The live lanes, mapped compiled units and wide code share
+`step::branch_with_missing_slot` for this. Source: VR4300 User's Manual, 3.2.3
+and chapter 16, and nemu64-test's `tlb/exceptions.rs`. A slot whose translated
+address has no code or memory behind it still stops the turn without running the
+branch.
+
 Reserved words in a dense bank now emit the architectural RI
 exception (ExcCode 10), including
 precise EPC/BD in a delay slot, rather than failing Rust code generation. The

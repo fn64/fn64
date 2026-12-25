@@ -146,13 +146,15 @@ impl UnitIndex {
 }
 
 /// Whether a dynamic unit/block lookup admitted a brand-new slab entry,
-/// reused an existing one, or checkpointed before admission (e.g. a 1-instruction
-/// budget encountering an unmapped delay slot).
+/// reused an existing one, or admitted nothing because a delay slot could not be
+/// fetched: a 1-instruction budget checkpoints before the branch, and a branch
+/// that annuls the slot goes on without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionDisposition {
     NewlyAdmitted,
     Reused,
     UnadmittedCheckpoint,
+    UnadmittedAnnul,
 }
 
 impl AdmissionDisposition {

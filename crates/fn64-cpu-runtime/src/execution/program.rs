@@ -1381,7 +1381,7 @@ impl BlockProgram {
                 return BlockRun::new(BlockExit::Checkpoint(entry), 0);
             }
             if let Some(block) = self.mapped_aot.get(&entry) {
-                if let Err(run) = block.preflight(&self.physical_code, ctx) {
+                if let Err(run) = block.preflight(&self.physical_code, budget, ctx) {
                     return crate::run_evidence::rejected(ctx, run);
                 }
                 let result = block.run_preflighted(budget, ctx, mem);
@@ -1403,7 +1403,13 @@ impl BlockProgram {
             }
             #[cfg(feature = "dev-interpreter")]
             {
-                let unit = match admit_mapped_unit(&self.physical_code, entry.bank, entry.pc, ctx) {
+                let unit = match admit_mapped_unit(
+                    &self.physical_code,
+                    entry.bank,
+                    entry.pc,
+                    budget,
+                    ctx,
+                ) {
                     Ok(unit) => unit,
                     Err(run) => return crate::run_evidence::rejected(ctx, run),
                 };

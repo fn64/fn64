@@ -12,11 +12,24 @@
 //!
 //! Code at an address that no [`GuestPc`] names ([`WidePc`]) runs here on both
 //! clocks. No other lane holds it.
+//!
+//! A build without a live lane has only the branch, for a slot that its compiled
+//! code cannot fetch.
 
-use crate::semantic::{self, FaultSite, Step, StepFault};
+#![cfg_attr(
+    not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")),
+    allow(dead_code)
+)]
+
+use crate::semantic::{self, FaultSite};
 use crate::{
-    cpi, decode, BankId, BlockExit, BlockRun, CpuFault, DynamicMappedErrorV1, ExecutionKey,
-    GuestPc, Instruction, InstructionFetchSite, Rdram, RecompContext, WidePc,
+    cpi, decode, BankId, BlockExit, BlockRun, CpuFault, ExecutionKey, GuestPc, Instruction,
+    RecompContext, WidePc,
+};
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::{
+    semantic::{Step, StepFault},
+    DynamicMappedErrorV1, InstructionFetchSite, Rdram,
 };
 
 /// Where an instruction is, with all 64 bits.
@@ -64,6 +77,7 @@ impl CodeAddress {
         }
     }
 
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     pub(crate) fn fetch_cost(self, physical: u32) -> u32 {
         if self.uncached() {
             cpi::UNCACHED_FETCH_EXTRA_CYCLES
@@ -85,6 +99,7 @@ impl CodeAddress {
 
 /// A word read at the start of its step. It keeps that value even if a device
 /// overwrites its memory while the step waits.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug)]
 pub struct SteppedWord {
     bank: BankId,
@@ -96,6 +111,7 @@ pub struct SteppedWord {
 }
 
 /// What a word that ran leads to.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug)]
 pub enum Stepped {
     Done(BlockRun),
@@ -147,6 +163,7 @@ impl PendingSlot {
 
     /// Bring an annulled slot's line in and return the cycles that takes. A
     /// slot that cannot be fetched costs nothing: the annul drops the fault.
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     pub fn annulled_refill(&self, ctx: &RecompContext, mem: &Rdram<'_>) -> u32 {
         SteppedWord::fetch_slot(ctx, mem, *self).map_or(0, |word| word.refill())
     }
@@ -193,6 +210,7 @@ impl PendingSlot {
     }
 }
 
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 impl SteppedWord {
     /// Translate and read the word at `pc`. Changes nothing.
     pub fn fetch(
@@ -315,6 +333,32 @@ impl SteppedWord {
         let exit = crate::execution::finish_stepped_word(at, exit);
         Stepped::Done(BlockRun::new(exit, attempted))
     }
+}
+
+/// Run the branch at `pc` whose slot raises `missing` as it is fetched. The
+/// branch is the older of the two, so it links, and an exception of its own
+/// comes first. If it annuls the slot, nothing is raised and it goes on.
+///
+/// The error is the fault and the instructions attempted.
+pub(crate) fn branch_with_missing_slot(
+    bank: BankId,
+    pc: CodeAddress,
+    word: u32,
+    missing: CpuFault,
+    ctx: &mut RecompContext,
+) -> Result<BlockExit, (CpuFault, u32)> {
+    let pending = branch(bank, pc, None, word, decode(word), ctx).map_err(|fault| (fault, 1))?;
+    if !pending.annulled {
+        return Err((missing, 2));
+    }
+    ctx.advance_cop0_random(1);
+    Ok(match pending.leave(ctx) {
+        BlockExit::Checkpoint(next) => BlockExit::ResolveTransfer {
+            source_bank: bank,
+            target_pc: next.pc,
+        },
+        wide => wide,
+    })
 }
 
 /// Run a branch or jump without its slot. `pending` is the branch whose slot

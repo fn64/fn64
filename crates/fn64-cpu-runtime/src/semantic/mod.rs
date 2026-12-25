@@ -564,8 +564,17 @@ pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>)
                 branch_pc: pc.low(),
                 pc: slot.low(),
             };
-            let second = fetch(site, slot, ctx, mem)?;
-            interp.jump_chain(pc, instr, (second, decode(second)), true, ctx, mem, port, 0)
+            match fetch(site, slot, ctx, mem) {
+                Ok(second) => {
+                    interp.jump_chain(pc, instr, (second, decode(second)), true, ctx, mem, port, 0)
+                }
+                Err((missing, 2)) => {
+                    crate::step::branch_with_missing_slot(bank, pc, word, missing, ctx)
+                        .map(|exit| Step::Exit { exit, retired: 2 })
+                        .map_err(|(fault, attempted)| StepFault::Cpu { fault, attempted })
+                }
+                Err(stop) => return Err(stop),
+            }
         } else {
             interp.straight(site, word, instr, ctx, mem, port, 0)
         };

@@ -654,83 +654,39 @@ impl DynamicMappedUnitCatalogV1 {
             attempted_entry.bank,
             InstructionFetchSite::primary(attempted_entry.pc),
         )?;
-        let l1_slot = ((primary.physical_address >> 2) as usize) & (DYNAMIC_UNIT_L1_SLOTS - 1);
-        let cached_id = self.l1_by_pa0[l1_slot];
-
-        // Fast L1 probe: verifies live `(pa0, word0)` (and live delay slot for
-        // control transfers) before reusing the cached identity and pre-decoded
-        // `Instruction`s. Live-word verification preserves unconditional SMC
-        // soundness even against unattributed memory writes.
-        let mut prefetched_delay: Option<LiveFetchedInstruction> = None;
-        let mut predecoded_primary: Option<Instruction> = None;
-        let (unit_id, newly_admitted) = if cached_id != u32::MAX {
-            let candidate = self.units[cached_id as usize];
-            if candidate.pa0 == primary.physical_address && candidate.word0 == primary.word {
-                if candidate.len == 1 {
-                    if reserved_by_static_program(candidate.bank) {
-                        return Err(DynamicMappedErrorV1::BankCollision {
-                            bank: candidate.bank,
-                            identity: candidate.identity,
-                            registered_identity: Some(candidate.identity),
-                            reserved_by_static_program: true,
-                        });
-                    }
-                    (cached_id, false)
-                } else {
-                    let delay = snapshot_live_instruction(
-                        ctx,
-                        mem,
-                        attempted_entry.bank,
-                        InstructionFetchSite::delay_slot(attempted_entry.pc),
-                    )?;
-                    if candidate.delay == Some((delay.physical_address, delay.word)) {
-                        if reserved_by_static_program(candidate.bank) {
-                            return Err(DynamicMappedErrorV1::BankCollision {
-                                bank: candidate.bank,
-                                identity: candidate.identity,
-                                registered_identity: Some(candidate.identity),
-                                reserved_by_static_program: true,
-                            });
-                        }
-                        (cached_id, false)
-                    } else {
-                        prefetched_delay = Some(delay);
-                        predecoded_primary = Some(candidate.instr0);
-                        self.resolve_or_admit_slow(
-                            primary,
-                            prefetched_delay,
-                            predecoded_primary,
-                            l1_slot,
-                            attempted_entry,
-                            ctx,
-                            mem,
-                            &mut reserved_by_static_program,
-                        )?
-                    }
-                }
-            } else {
-                self.resolve_or_admit_slow(
+        let (unit_id, newly_admitted) = match self.resolve_or_admit(
+            primary,
+            attempted_entry,
+            ctx,
+            mem,
+            &mut reserved_by_static_program,
+        ) {
+            Ok(unit) => unit,
+            Err(DynamicMappedErrorV1::Fetch {
+                fault,
+                attempted_instructions: 2,
+            }) if budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) => {
+                let exit = run_branch_with_missing_slot(attempted_entry, primary.word, fault, ctx)?;
+                // L1 does not get this unit, because a hit there would take the
+                // branch for an instruction without a slot.
+                let (unit_id, newly_admitted) = self.admit_unit(
                     primary,
-                    prefetched_delay,
-                    predecoded_primary,
-                    l1_slot,
-                    attempted_entry,
-                    ctx,
-                    mem,
+                    decode(primary.word),
+                    None,
                     &mut reserved_by_static_program,
-                )?
+                )?;
+                let admitted = self.units[unit_id as usize];
+                return Ok(DynamicMappedFastRunV1 {
+                    unit_id,
+                    entry: ExecutionKey::new(admitted.bank, attempted_entry.pc),
+                    identity: admitted.identity,
+                    instructions: admitted.word_identities,
+                    instruction_len: admitted.len,
+                    newly_admitted,
+                    run: BlockRun::new(exit, 2),
+                });
             }
-        } else {
-            self.resolve_or_admit_slow(
-                primary,
-                prefetched_delay,
-                predecoded_primary,
-                l1_slot,
-                attempted_entry,
-                ctx,
-                mem,
-                &mut reserved_by_static_program,
-            )?
+            Err(error) => return Err(error),
         };
 
         let admitted = self.units[unit_id as usize];
@@ -1142,17 +1098,40 @@ impl DynamicMappedUnitCatalogV1 {
                             run: BlockRun::new(BlockExit::Checkpoint(attempted_entry), 0),
                         });
                     }
-                    Err(
-                        err @ DynamicMappedErrorV1::Fetch {
-                            attempted_instructions: 2,
-                            ..
-                        },
-                    ) if crate::cpi::issue_timing() && span_room.is_none() => {
-                        // A translated branch issued. Its faulting slot has no PA.
-                        let cost = crate::cpi::block_fetch_cost(attempted_entry.pc.get(), pa0.get(), 1)
-                            + crate::cpi::incoming_stall(primary.word);
-                        crate::charge_cpu_stall_cycles(cost);
-                        return Err(err);
+                    Err(DynamicMappedErrorV1::Fetch {
+                        fault,
+                        attempted_instructions: 2,
+                    }) if span_room.is_none() => {
+                        // The branch issued. Its faulting slot has no PA.
+                        let issue = crate::cpi::issue_timing();
+                        let charge = || {
+                            let interlock = if issue { crate::cpi::incoming_stall(primary.word) } else { 0 };
+                            crate::charge_cpu_stall_cycles(
+                                crate::cpi::block_fetch_cost(attempted_entry.pc.get(), pa0.get(), 1)
+                                    + interlock,
+                            );
+                        };
+                        if issue {
+                            charge();
+                        }
+                        let exit = run_branch_with_missing_slot(attempted_entry, primary.word, fault, ctx)?;
+                        if !issue {
+                            charge();
+                        }
+                        let block_key = BlockKey64::from_words(
+                            &self.semantics_identity,
+                            &[(pa0, primary.word)],
+                        );
+                        return Ok(DynamicMappedBlockViewV1 {
+                            unit_index: None,
+                            block_key,
+                            entry: attempted_entry,
+                            identity: block_key.into_unit_identity(),
+                            first_pa: pa0,
+                            instrs: &[],
+                            disposition: AdmissionDisposition::UnadmittedAnnul,
+                            run: BlockRun::new(exit, 2),
+                        });
                     }
                     Err(err) => return Err(err),
                 }
@@ -1402,6 +1381,61 @@ impl DynamicMappedUnitCatalogV1 {
         Ok((unit_index, disposition, end))
     }
 
+    /// The unit at `primary`, from L1 or by way of [`Self::resolve_or_admit_slow`].
+    fn resolve_or_admit(
+        &mut self,
+        primary: LiveFetchedInstruction,
+        attempted_entry: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Result<(u32, bool), DynamicMappedErrorV1> {
+        let l1_slot = ((primary.physical_address >> 2) as usize) & (DYNAMIC_UNIT_L1_SLOTS - 1);
+        let cached_id = self.l1_by_pa0[l1_slot];
+
+        // Fast L1 probe: verifies live `(pa0, word0)` (and live delay slot for
+        // control transfers) before reusing the cached identity and pre-decoded
+        // `Instruction`s. Live-word verification preserves unconditional SMC
+        // soundness even against unattributed memory writes.
+        let candidate = self
+            .units
+            .get(cached_id as usize)
+            .copied()
+            .filter(|unit| unit.pa0 == primary.physical_address && unit.word0 == primary.word);
+        let mut prefetched_delay = None;
+        if let Some(candidate) = candidate {
+            if candidate.len > 1 {
+                prefetched_delay = Some(snapshot_live_instruction(
+                    ctx,
+                    mem,
+                    attempted_entry.bank,
+                    InstructionFetchSite::delay_slot(attempted_entry.pc),
+                )?);
+            }
+            if candidate.delay == prefetched_delay.map(|slot| (slot.physical_address, slot.word)) {
+                if reserved_by_static_program(candidate.bank) {
+                    return Err(DynamicMappedErrorV1::BankCollision {
+                        bank: candidate.bank,
+                        identity: candidate.identity,
+                        registered_identity: Some(candidate.identity),
+                        reserved_by_static_program: true,
+                    });
+                }
+                return Ok((cached_id, false));
+            }
+        }
+        self.resolve_or_admit_slow(
+            primary,
+            prefetched_delay,
+            candidate.map(|unit| unit.instr0),
+            l1_slot,
+            attempted_entry,
+            ctx,
+            mem,
+            reserved_by_static_program,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_or_admit_slow(
         &mut self,
@@ -1429,6 +1463,19 @@ impl DynamicMappedUnitCatalogV1 {
         } else {
             None
         };
+        let unit = self.admit_unit(primary, instr0, delay_fetched, reserved_by_static_program)?;
+        self.l1_by_pa0[l1_slot] = unit.0;
+        Ok(unit)
+    }
+
+    /// The unit of these words, by its key or newly admitted.
+    fn admit_unit(
+        &mut self,
+        primary: LiveFetchedInstruction,
+        instr0: Instruction,
+        delay_fetched: Option<LiveFetchedInstruction>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Result<(u32, bool), DynamicMappedErrorV1> {
         let raw_key = RawDynamicUnitKey {
             pa0: primary.physical_address,
             word0: primary.word,
@@ -1444,7 +1491,6 @@ impl DynamicMappedUnitCatalogV1 {
                     reserved_by_static_program: true,
                 });
             }
-            self.l1_by_pa0[l1_slot] = existing_id;
             return Ok((existing_id, false));
         }
 
@@ -1476,7 +1522,6 @@ impl DynamicMappedUnitCatalogV1 {
             len: len as u8,
         });
         self.l2_by_key.insert(raw_key, unit_id);
-        self.l1_by_pa0[l1_slot] = unit_id;
         Ok((unit_id, newly_admitted))
     }
 
@@ -1729,6 +1774,23 @@ pub(crate) fn snapshot_live_word(
     })
 }
 
+/// [`crate::step::branch_with_missing_slot`] for a branch at a 32-bit address.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+fn run_branch_with_missing_slot(
+    at: ExecutionKey,
+    word: u32,
+    missing: CpuFault,
+    ctx: &mut RecompContext,
+) -> Result<BlockExit, DynamicMappedErrorV1> {
+    let pc = crate::step::CodeAddress::new(at.pc.sign_extended());
+    crate::step::branch_with_missing_slot(at.bank, pc, word, missing, ctx).map_err(
+        |(fault, attempted_instructions)| DynamicMappedErrorV1::Fetch {
+            fault,
+            attempted_instructions,
+        },
+    )
+}
+
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 fn dynamic_mapped_unit_identity(
     semantics_identity: [u8; 32],
@@ -1779,6 +1841,30 @@ fn attempted_fetches(fault: CpuFault, delay_slot: bool) -> u32 {
     }
 }
 
+/// The run of a unit whose slot faults as it is fetched. Like the whole pair, it
+/// does not start in a budget of one instruction.
+fn run_without_slot(
+    bank: BankId,
+    entry: GuestPc,
+    word: u32,
+    fault: CpuFault,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+) -> BlockRun {
+    let attempted = attempted_fetches(fault, true);
+    if attempted == 0 {
+        return BlockRun::new(BlockExit::Fault(fault), 0);
+    }
+    if !budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
+        return BlockRun::new(BlockExit::Checkpoint(ExecutionKey::new(bank, entry)), 0);
+    }
+    let pc = crate::step::CodeAddress::new(entry.sign_extended());
+    match crate::step::branch_with_missing_slot(bank, pc, word, fault, ctx) {
+        Ok(exit) => BlockRun::new(exit, attempted),
+        Err((fault, attempted)) => BlockRun::new(BlockExit::Fault(fault), attempted),
+    }
+}
+
 /// One complete straight or branch/delay unit admitted through mapped fetch.
 ///
 /// Construction is private to [`admit_mapped_unit`], so owning dispatchers may
@@ -1791,21 +1877,21 @@ pub(crate) struct AdmittedMappedUnit {
     words: Vec<u32>,
 }
 
+/// The error is the run of a unit that cannot be fetched whole.
 #[cfg(feature = "dev-interpreter")]
 pub(crate) fn admit_mapped_unit(
     catalog: &PhysicalCodeCatalog,
     bank: BankId,
     entry: GuestPc,
-    ctx: &RecompContext,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
 ) -> Result<AdmittedMappedUnit, BlockRun> {
     let primary = fetch_instruction(catalog, ctx, bank, InstructionFetchSite::primary(entry))
         .map_err(|fault| BlockRun::new(BlockExit::Fault(fault), attempted_fetches(fault, false)))?;
     let mut words = vec![primary.word];
     if decode(primary.word).has_delay_slot() {
         let delay = fetch_instruction(catalog, ctx, bank, InstructionFetchSite::delay_slot(entry))
-            .map_err(|fault| {
-                BlockRun::new(BlockExit::Fault(fault), attempted_fetches(fault, true))
-            })?;
+            .map_err(|fault| run_without_slot(bank, entry, primary.word, fault, budget, ctx))?;
         words.push(delay.word);
     }
     Ok(AdmittedMappedUnit { bank, entry, words })
@@ -1887,7 +1973,7 @@ pub fn run_mapped_bank_with_memory_port(
     mem: &mut Rdram<'_>,
     port: &mut MemoryPort<'_>,
 ) -> Result<BlockRun, UnsupportedOp> {
-    let unit = match admit_mapped_unit(catalog, bank, entry, ctx) {
+    let unit = match admit_mapped_unit(catalog, bank, entry, budget, ctx) {
         Ok(unit) => unit,
         Err(run) => return Ok(crate::run_evidence::rejected(ctx, run)),
     };
@@ -1999,16 +2085,18 @@ impl MappedAotBlock {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> BlockRun {
-        if let Err(run) = self.preflight(catalog, ctx) {
+        if let Err(run) = self.preflight(catalog, budget, ctx) {
             return crate::run_evidence::rejected(ctx, run);
         }
         self.run_preflighted(budget, ctx, mem)
     }
 
+    /// The error is the run of a block that cannot be fetched whole.
     pub(crate) fn preflight(
         &self,
         catalog: &PhysicalCodeCatalog,
-        ctx: &RecompContext,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
     ) -> Result<(), BlockRun> {
         for (index, expected) in self.expected.iter().copied().enumerate() {
             let site = if index == 0 {
@@ -2018,11 +2106,17 @@ impl MappedAotBlock {
             };
             let actual = match fetch_instruction(catalog, ctx, self.bank, site) {
                 Ok(actual) => actual,
-                Err(fault) => {
+                Err(fault) if index == 0 => {
                     return Err(BlockRun::new(
                         BlockExit::Fault(fault),
-                        attempted_fetches(fault, index != 0),
+                        attempted_fetches(fault, false),
                     ))
+                }
+                Err(fault) => {
+                    let word = self.expected[0].word;
+                    return Err(run_without_slot(
+                        self.bank, self.entry, word, fault, budget, ctx,
+                    ));
                 }
             };
             if actual.identity != expected.identity || actual.word != expected.word {
@@ -3031,8 +3125,15 @@ mod dynamic_mapped_tests {
         let mut mem = Rdram::new(&mut bytes);
         let mut ctx = RecompContext::new();
         ctx.set_r32(4, 0xb000_0000u32 as i32);
-        let unit =
-            admit_mapped_unit(&catalog, ATTEMPT_BANK, GuestPc::new(0x8000_0040), &ctx).unwrap();
+        let budget = InstructionBudget::new(1).unwrap();
+        let unit = admit_mapped_unit(
+            &catalog,
+            ATTEMPT_BANK,
+            GuestPc::new(0x8000_0040),
+            budget,
+            &mut ctx,
+        )
+        .unwrap();
         let mut cartridge = DynamicCartridgePort { reads: 0 };
         let mut no_mmio = NoMmio;
         let run = run_admitted_mapped_unit_with_memory_port(

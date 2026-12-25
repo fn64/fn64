@@ -362,7 +362,6 @@ mod semantic;
 pub mod span;
 pub mod static_micro_op;
 pub mod static_micro_op_exec;
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub mod step;
 mod turn;
 

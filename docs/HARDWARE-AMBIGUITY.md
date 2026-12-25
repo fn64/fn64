@@ -1357,7 +1357,9 @@ that path.
 - **Decision (#1087).** Ten choices, each made once in
   `crates/fn64-abi/src/recompiled/runners/stepper.rs` (functions named below)
   or `SteppedWord::issue` in `crates/fn64-cpu-runtime/src/step.rs`. Only the
-  experimental issue clock uses them; play stays on the block clock.
+  experimental issue clock uses them; play stays on the block clock. The one
+  exception is the dropped fault of choice 9, which every lane has on both
+  clocks since #1150 (`branch_with_missing_slot` in the same file).
   1. An RCP event can be accepted in the cycle it is due, with no delay
      (`decide`).
   2. A word's base cycle is its first cycle in the DC stage. Its stall cycles
