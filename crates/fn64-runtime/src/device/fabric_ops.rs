@@ -434,6 +434,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             DeviceEvent::Sp { token: sp_token }
         };
         self.events.insert((sp_deadline, sp_token), stop);
+        // A task that waited has committed its registers at BREAK, with HALT in them.
+        self.sp_status &= !(SP_STATUS_HALT | SP_STATUS_BROKE);
         self.observe_sp(crate::rcp_trace::SpEdge::Schedule, None);
         crate::rcp_trace::record(crate::rcp_trace::Event::Deadline {
             token: sp_token,

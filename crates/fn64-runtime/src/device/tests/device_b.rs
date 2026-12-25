@@ -1227,6 +1227,22 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(15)));
     }
 
+    /// The interpreter's registers at BREAK have HALT set. They are committed when a
+    /// waiting task goes on, before the cycles that it still takes.
+    #[test]
+    fn a_begun_task_runs_until_its_completion_whatever_its_registers_say() {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(0x100);
+        fabric.begin_rcp_task().unwrap();
+        fabric.commit_rsp_execution_state(0x20, SP_STATUS_HALT | SP_STATUS_BROKE);
+        fabric.finish_rcp_task(RcpTaskCompletionPlan::SpOnly, Cycles::new(5)).unwrap();
+        assert_eq!(fabric.sp_halt_wait(), SpHaltWait::CompletesAt(at(5)));
+        fabric.advance_to(at(4), &mut rdram).unwrap();
+        assert_eq!(fabric.sp_status(), 0);
+        fabric.advance_to(at(5), &mut rdram).unwrap();
+        assert_eq!(fabric.sp_status(), SP_STATUS_HALT | SP_STATUS_BROKE);
+    }
+
     #[test]
     fn a_task_that_halts_itself_sets_halt_alone_and_still_completes_the_dp() {
         let mut fabric = fabric();
