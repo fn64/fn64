@@ -2227,9 +2227,9 @@ mod ready_dpc_fabric_commit_tests {
     }
 
     #[test]
-    fn prepare_rejects_dmem_end_outside_the_4kib_bank() {
-        // DMEM's `validate_dpc_range` upper bound is `RSP_MEMORY_BANK_SIZE`,
-        // not the 24-bit RDP bus RDRAM uses -- this is the source-aware half
+    fn prepare_rejects_a_dmem_range_longer_than_the_4kib_bank() {
+        // `validate_dpc_range` lets a DMEM range be `RSP_MEMORY_BANK_SIZE`
+        // long, not the 24-bit RDP bus RDRAM uses -- this is the source-aware half
         // of `validate_dpc_range` that
         // `prepare_rejects_end_outside_the_24_bit_rdp_address_space` (below)
         // does not exercise.

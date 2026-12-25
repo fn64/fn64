@@ -78,10 +78,11 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
         .token
         .expect("try_dispatch_raw_dpc_via_session: transaction committed twice");
     let xbus = source.submission.source() == fn64_render::RawDpcSource::XbusDmem;
-    let observation_start = source.submission.start();
-    let observation_end = source.submission.end();
     let observation_words = source.submission.command_words();
-    maybe_dump_session_raw_dpc(&source.submission, &observation_words, real);
+    let wrapped = source.submission.is_ring_wrapped();
+    if !wrapped {
+        maybe_dump_session_raw_dpc(&source.submission, &observation_words, real);
+    }
     let cmd_end =
         fn64_render::ir::TemporalBoundary::new(token, fn64_render::ir::DpInterruptState::Clear);
 
@@ -117,7 +118,16 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
              incomplete tails must be parked by the fabric, never dispatched"
         ),
     };
-    let capture = if full_sync_sites == 0 {
+    let capture = if wrapped {
+        let lengths: Vec<usize> = source
+            .submission
+            .segments()
+            .iter()
+            .map(|segment| segment.byte_len() as usize)
+            .collect();
+        let sites = count_full_sync_sites_per_segment(&observation_words, &lengths);
+        build_owned_raw_dpc_capture_with_segment_syncs(real, source.submission, &sites, token).0
+    } else if full_sync_sites == 0 {
         fn64_render::OwnedRawDpcCapture::new(source.submission, memory_layout, token, cmd_end)
     } else {
         // Interleaving closed exactly as `preflight_raw_dpc_completion`
@@ -179,7 +189,12 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
         )
     };
 
-    let observation = dpc_observation(xbus, observation_start, observation_end, &observation_words);
+    let observation = dpc_observation(
+        xbus,
+        source.range.start,
+        source.range.end,
+        &observation_words,
+    );
     let full_sync = dispatch_owned_raw_dpc_capture_via_session(
         real,
         capture,

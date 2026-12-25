@@ -379,6 +379,46 @@ fn xbus_producer_routes_through_the_session_when_registered() {
     teardown();
 }
 
+/// nemu64-test's "RDP STATUS: Run from DMEM (xbus) (overflowing dmem)".
+#[test]
+fn an_xbus_range_past_dmem_goes_on_at_its_start() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend(rdram.len());
+    let words = one_load_block_words();
+    let bytes = words_to_be_bytes(&words);
+    let start = 0xff8;
+    let end = start + bytes.len() as u32;
+    assert!(end > 0x1008);
+    with_host(|host| {
+        let start = fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Dmem, 0xff8);
+        host.device_fabric
+            .rsp_memory_mut()
+            .write_wrapped(start, &bytes);
+    });
+
+    let submission = admit_dmem_submission(start, end);
+    unsafe {
+        crate::task_dispatch::dispatch_dpc_submission(rdram.as_mut_ptr(), submission, Vec::new());
+    }
+
+    assert_eq!(
+        with_host(|host| host
+            .device_fabric
+            .read_mmio(fn64_runtime::MmioAddr::new(0xa410_0008))),
+        Ok(end),
+        "CURRENT keeps the address past DMEM"
+    );
+    assert!(matches!(
+        copy_rsp_rdp_observations().as_slice(),
+        [observation] if matches!(
+            observation.kind,
+            RspRdpObservationKind::XbusDpcCommitted { start: 0xff8, end: at, .. } if at == end
+        )
+    ));
+    teardown();
+}
+
 #[test]
 fn xbus_producer_preserves_exact_source_bytes_into_the_submission_identity() {
     // Hostile: the legacy `dispatch_captured_raw_rdp` path stages a

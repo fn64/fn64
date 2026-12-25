@@ -296,11 +296,13 @@ unsafe fn capture_raw_dpc_words(
         }
         fn64_runtime::DpcSubmissionSource::Dmem => {
             let exposed = with_host(|host| {
-                let dmem = host
-                    .device_fabric
+                let start = fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    (newly_exposed_start % fn64_runtime::RSP_MEMORY_BANK_SIZE as u32) as u16,
+                );
+                host.device_fabric
                     .rsp_memory()
-                    .bank(fn64_runtime::RspMemoryBank::Dmem);
-                dmem[newly_exposed_start as usize..end as usize]
+                    .read_wrapped(start, (end - newly_exposed_start) as usize)
                     .chunks_exact(4)
                     .map(|word| u32::from_be_bytes(word.try_into().expect("four DMEM bytes")))
                     .collect::<Vec<_>>()
@@ -309,6 +311,30 @@ unsafe fn capture_raw_dpc_words(
         }
     }
     words
+}
+
+/// The renderer's view of an XBUS range that starts at the bus address `start`: a
+/// segment for each part of it between two ends of DMEM.
+fn xbus_submission(
+    start: u32,
+    payload: &[u8],
+) -> Result<fn64_render::OwnedRawDpcSubmission, fn64_render::RawDpcSubmissionError> {
+    const DMEM: u32 = fn64_runtime::RSP_MEMORY_BANK_SIZE as u32;
+    let mut offset = start % DMEM;
+    let mut rest = payload;
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        let (segment, later) = rest.split_at(rest.len().min((DMEM - offset) as usize));
+        let end = offset + segment.len() as u32;
+        segments.push(fn64_render::RawDpcXbusSegment::try_new(
+            offset,
+            end,
+            segment.to_vec(),
+        )?);
+        offset = 0;
+        rest = later;
+    }
+    fn64_render::OwnedRawDpcSubmission::from_ring_wrapped_xbus(segments)
 }
 
 /// Take the command that `words` ends inside off its end, or return `None`
@@ -422,14 +448,13 @@ unsafe fn dispatch_whole_dpc_submission(
                     })
             }
             fn64_runtime::DpcSubmissionSource::Dmem => {
-                let payload = words.iter().flat_map(|word| word.to_be_bytes()).collect();
-                fn64_render::OwnedRawDpcSubmission::from_xbus_payload(start, end, payload)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
+                let payload: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+                xbus_submission(start, &payload).unwrap_or_else(|error| {
+                    panic!(
+                        "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
                              T4 capture: {error:?}"
-                        )
-                    })
+                    )
+                })
             }
         };
         let (transaction, ack) = LiveDpcTransaction::new(submission);
@@ -439,6 +464,7 @@ unsafe fn dispatch_whole_dpc_submission(
             rdram,
             SessionRawDpcSource {
                 submission: owned_submission,
+                range: start..end,
             },
             transaction,
             ack,
@@ -517,8 +543,8 @@ pub(crate) unsafe fn dispatch_raw_rdp(rdram: *mut u8, start: u32, end: u32) {
     }
 }
 
-/// Submit a synthetic XBUS range after the fabric validates both endpoints.
-/// The exclusive end can equal the DMEM bank size.
+/// Submit a synthetic XBUS range after the fabric validates both endpoints. A
+/// range past the end of DMEM goes on at its start.
 /// The renderer seam accepts an RDRAM image, so the command span is staged
 /// after the real allocation in a synthetic image. Only the original RDRAM
 /// prefix is copied back after rendering, but RDP commands can still address
@@ -542,9 +568,12 @@ pub(crate) unsafe fn dispatch_raw_rdp_xbus(
         return;
     };
     let (mut transaction, ack) = LiveDpcTransaction::new(submission);
-    let words = dmem[start as usize..end as usize]
-        .chunks_exact(4)
-        .map(|word| u32::from_be_bytes(word.try_into().expect("four DMEM bytes")))
+    let words = (start as usize..end as usize)
+        .step_by(4)
+        .map(|at| {
+            let at = at % dmem.len();
+            u32::from_be_bytes(dmem[at..at + 4].try_into().expect("four DMEM bytes"))
+        })
         .collect::<Vec<_>>();
     let (full_sync, observation) = unsafe {
         dispatch_captured_raw_rdp(rdram, &words, start, end, true, true, &mut transaction, ack)

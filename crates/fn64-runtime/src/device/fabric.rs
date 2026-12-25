@@ -838,11 +838,18 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         start: u32,
         end: u32,
     ) -> Result<(), DeviceFault> {
-        let upper_bound = match source {
+        // XBUS wraps inside DMEM. One that wraps onto itself is not modelled
+        // (docs/HARDWARE-AMBIGUITY.md, 8).
+        let longest = match source {
             DpcSubmissionSource::Rdram => 0x0100_0000,
             DpcSubmissionSource::Dmem => RSP_MEMORY_BANK_SIZE as u32,
         };
-        if !start.is_multiple_of(8) || !end.is_multiple_of(8) || start >= end || end > upper_bound {
+        if !start.is_multiple_of(8)
+            || !end.is_multiple_of(8)
+            || start >= end
+            || end > 0x0100_0000
+            || end - start > longest
+        {
             return Err(DeviceFault::InvalidDpcRange {
                 submission_source: source,
                 start,

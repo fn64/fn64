@@ -582,9 +582,16 @@ that path.
   CURRENT. Each such write counts as the unmodeled census id
   `write.xbus_dpc_end_past_dmem_fetches_nothing`. The `c9` arm of
   `RspMachine::write_cp0` in `crates/fn64-audio/src/rsp/recomp/runtime/mod.rs`
-  holds the rule. Two shapes still trap, because no ROM exercises them: an
-  offset above CURRENT on such a range, and any shorter range that crosses
-  0x1000. This is an open differential.
+  holds the rule. Its other shape, an offset above CURRENT, traps, because no
+  ROM exercises it. This is an open differential.
+- **A range of at most 4 KiB that crosses 0x1000** goes on at the start of
+  DMEM. CURRENT and END keep the address past it. The CPU's END writes do this
+  (`xbus_submission` in
+  `crates/fn64-abi/src/task_dispatch/rsp_commit/scheduled.rs`). An RSP's still
+  trap, and so does a CPU range longer than 4 KiB. MIT nemu64-test 3.0.0
+  ("RDP STATUS: Run from DMEM (xbus) (overflowing dmem)", in
+  [rdp/mod.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rdp/mod.rs))
+  draws from such a range and reads CURRENT back.
 - **Alternatives:** wrap the 24-bit CURRENT through DMEM modulo 4 KiB until
   it reaches END (ares' behavior); drop the transfer and move CURRENT to END.
 - **Sources:** n64brew "Reality Display Processor/Interface" documents the

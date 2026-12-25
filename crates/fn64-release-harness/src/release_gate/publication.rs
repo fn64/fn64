@@ -970,7 +970,9 @@ pub(super) fn validate_rsp_rdp_observations(
                 end,
                 command_sha256,
             } => {
-                validate_dpc_observation_range(*start, *end, 0x1000, "XBUS")?;
+                // XBUS wraps inside DMEM, so START alone says which end is legal.
+                let limit = start.saturating_add(0x1000).min(0x0100_0000);
+                validate_dpc_observation_range(*start, *end, limit, "XBUS")?;
                 decode_sha256(command_sha256).ok_or(GateError::InvalidReportSha256(
                     "rsp_rdp.ordered[].observation.command_sha256",
                 ))?;

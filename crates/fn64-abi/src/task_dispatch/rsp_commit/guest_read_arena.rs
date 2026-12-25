@@ -16,6 +16,9 @@ use super::*;
 /// both producers; no separate DMEM byte source is needed or correct here.
 pub(super) struct SessionRawDpcSource {
     pub(super) submission: fn64_render::OwnedRawDpcSubmission,
+    /// START and END as the registers have them. The submission's own ends are
+    /// offsets in DMEM where an XBUS range wraps.
+    pub(super) range: core::ops::Range<u32>,
 }
 
 pub(super) fn build_owned_raw_dpc_capture_with_segment_syncs(

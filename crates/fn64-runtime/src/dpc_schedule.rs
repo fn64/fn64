@@ -43,7 +43,7 @@ pub struct DpcCursor {
 
 impl DpcCursor {
     pub fn new(source: DpcSubmissionSource, address: u32) -> Result<Self, DpcScheduleError> {
-        let limit = source_limit(source);
+        let limit = 0x0100_0000;
         if !address.is_multiple_of(8) || address > limit {
             return Err(DpcScheduleError::InvalidCursor {
                 source,
@@ -996,13 +996,6 @@ impl DpcTwoStageExecution {
     }
 }
 
-const fn source_limit(source: DpcSubmissionSource) -> u32 {
-    match source {
-        DpcSubmissionSource::Rdram => 0x0100_0000,
-        DpcSubmissionSource::Dmem => crate::RSP_MEMORY_BANK_SIZE as u32,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,7 +1107,7 @@ mod tests {
             Err(DpcScheduleError::NonContiguousQuantum { .. })
         ));
         assert!(matches!(
-            DpcCursor::new(DpcSubmissionSource::Dmem, 0x1008),
+            DpcCursor::new(DpcSubmissionSource::Dmem, 0x0100_0008),
             Err(DpcScheduleError::InvalidCursor { .. })
         ));
         assert!(matches!(

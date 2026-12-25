@@ -777,7 +777,10 @@ impl ClosedDpStream {
 
 /// Count decoded `SYNC_FULL` (`0x29`) commands per physical segment using the
 /// exact command-start attribution rule `fn64-render-ir::locate_offset` uses.
-fn count_full_sync_sites_per_segment(words: &[u32], segment_byte_lens: &[usize]) -> Vec<usize> {
+pub(super) fn count_full_sync_sites_per_segment(
+    words: &[u32],
+    segment_byte_lens: &[usize],
+) -> Vec<usize> {
     const RDP_SYNC_FULL: u8 = 0x29;
     let total_bytes = words.len() * size_of::<u32>();
     assert!(

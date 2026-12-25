@@ -1879,13 +1879,33 @@ fn assert_xbus_range_rejected(start: u32, end: u32) {
 }
 
 #[test]
-fn xbus_dispatch_rejects_a_command_stream_crossing_the_dmem_limit() {
-    assert_xbus_range_rejected(0xff8, 0x1008);
+fn xbus_dispatch_rejects_a_range_longer_than_dmem() {
+    assert_xbus_range_rejected(0xff8, 0x2000);
 }
 
 #[test]
-fn xbus_dispatch_rejects_a_start_at_the_dmem_limit_without_wrapping() {
-    assert_xbus_range_rejected(0x1000, 0x1008);
+fn xbus_dispatch_goes_on_at_the_start_of_dmem() {
+    for (start, words) in [
+        (0xff8, vec![0xe700_0000, 0, 0xe900_0000, 0]),
+        (0x1000, vec![0xe900_0000, 0]),
+    ] {
+        let (mut rdram, calls) = xbus_counting_backend();
+        let mut dmem = [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE];
+        dmem[..8].copy_from_slice(&0xe900_0000_0000_0000u64.to_be_bytes());
+        dmem[0xff8..].copy_from_slice(&0xe700_0000_0000_0000u64.to_be_bytes());
+
+        unsafe { dispatch_raw_rdp_xbus(rdram.as_mut_ptr(), &dmem, start, 0x1008) };
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            copy_rsp_rdp_observations().last().unwrap().kind,
+            RspRdpObservationKind::XbusDpcCommitted {
+                start,
+                end: 0x1008,
+                command_sha256: canonical_rdp_words_sha256(&words),
+            }
+        );
+    }
 }
 
 #[test]

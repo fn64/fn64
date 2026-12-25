@@ -1626,10 +1626,11 @@ use super::*;
 
 
     #[test]
-    fn dpc_source_domains_reject_wrapped_or_out_of_range_command_bytes() {
+    fn dpc_source_domains_reject_reversed_or_overlong_command_ranges() {
         let mut fabric = fabric();
         for (source, start, end) in [
-            (DpcSubmissionSource::Dmem, 0x0ff8, 0x1008),
+            (DpcSubmissionSource::Dmem, 0x0ff8, 0x2000),
+            (DpcSubmissionSource::Dmem, 0x00ff_fff8, 0x0100_0008),
             (DpcSubmissionSource::Dmem, 0x0800, 0x0400),
             (DpcSubmissionSource::Rdram, 0x00ff_fff8, 0x0100_0008),
             (DpcSubmissionSource::Rdram, 0x0100, 0x0104),
