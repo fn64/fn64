@@ -499,6 +499,10 @@ Protocol 20 adds MI repeat stores, changes the RDRAM configuration readback
 and exposes the DPC command buffer, clock and pipeline flags (#1157). Protocol 21
 implements User-mode Reverse Endian (`Status.RE`) and applies block-clock
 `MTC0 Count` at the write rather than the start of the slice (#1159).
+Protocol 22 checks the operand of every CACHE operation, lets CACHE work on the
+instruction-cache tags, finds a line by its virtual address, shows HALT of an RSP
+task that waited when it ends, and stops the RSP in a wait that counts its polls
+until the CPU's clock reaches it (#1160).
 
 ### Bridge
 

@@ -247,7 +247,7 @@ A script is a field replay (`docs/FAST-LOOP.md`): a JSON array with one
     {"schema": "fn64.field-scripts.v2", "scripts": {
       "<sha256 of the normalized ROM>": {
         "field_clock": "stage-d", "path": "/abs/path/rows.json", "sha256": "<sha256 of that file>", "fields": 10800,
-        "timing_stamp": {"protocol": 21, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
+        "timing_stamp": {"protocol": 22, "timing_revision": "block", "policy_digest": "<64 digits>", "raw_file_key": "<12 digits>"},
         "start": {"save_type": "neutral", "save": "blank", "accessory": "none"}
     }}}
 
