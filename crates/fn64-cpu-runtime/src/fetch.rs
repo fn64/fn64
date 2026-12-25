@@ -1218,14 +1218,8 @@ impl DynamicMappedUnitCatalogV1 {
                 }
                 clock.static_stalls[last.min(clock.static_stalls.len() - 1)] + clock.extra
             } else {
-                let fetched = last as u32 + 1;
-                let fetch = if crate::cpi::fetch_is_uncached(attempted_entry.pc.get()) {
-                    fetched * crate::cpi::UNCACHED_FETCH_EXTRA_CYCLES
-                } else {
-                    let lines = &block.icache_lines[..usize::from(block.lines_spanned[last])];
-                    crate::cpi::fetch_block(attempted_entry.pc.get(), fetched, lines)
-                };
-                block.static_stalls[last] + fetch
+                let fetched = block.turn(attempted_entry.pc).through(last as u32);
+                block.static_stalls[last] + crate::cpi::fetch_block(fetched)
             };
             crate::charge_cpu_stall_cycles(stalls);
         }

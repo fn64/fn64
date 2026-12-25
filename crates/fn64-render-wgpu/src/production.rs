@@ -127,6 +127,8 @@ use state::{
     PlannedTaskCpuReason, PlannedTaskExecution, RawDpcCarryIn, RdpDrawState,
     COLOR_TARGET_REGISTRY_CAPACITY,
 };
+#[doc(hidden)]
+pub use state::renderer_state_shape;
 pub use state::{ComputeRasterProbeReceipt, WgpuBackend, WgpuBackendConstructionError};
 
 use convert::{

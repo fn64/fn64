@@ -77,7 +77,7 @@
     allow(dead_code)
 )]
 
-use crate::cpi::TurnFetch;
+use crate::cpi::TurnStart;
 use crate::decoder::{decode, Instruction};
 use crate::execution::{
     BankId, BlockExit, BlockRun, CodeCatalog, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
@@ -498,7 +498,7 @@ pub fn run_jump_chain(
         instructions: &instructions,
         bank: entry.bank,
         turn: (!crate::cpi::issue_timing()).then(|| {
-            TurnFetch::generated(entry.pc.get().wrapping_sub(4 * executed), 0)
+            TurnStart::generated(entry.pc.get().wrapping_sub(4 * executed))
         }),
     };
     let [instr, slot] = words.map(decode);
@@ -928,9 +928,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     let interp = Interp {
         instructions: &instructions,
         bank,
-        turn: (!ISSUE).then(|| {
-            TurnFetch::block(entry.get(), block.icache_lines, block.lines_spanned)
-        }),
+        turn: (!ISSUE).then(|| block.turn(entry)),
     };
     let straight_count = match terminator {
         crate::dynamic_store::BlockTerminatorKind::StraightOnly => instrs.len(),
@@ -1232,7 +1230,7 @@ struct Interp<'a> {
     instructions: &'a dyn InstructionSource,
     bank: BankId,
     /// The turn these words are part of, if its lines are fetched when it ends.
-    turn: Option<TurnFetch<'a>>,
+    turn: Option<TurnStart<'a>>,
 }
 
 #[cold]

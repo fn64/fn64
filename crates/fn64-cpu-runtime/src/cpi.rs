@@ -21,6 +21,7 @@
 //! are data-dependent and not modeled here.
 
 use std::cell::Cell;
+use std::num::NonZeroU32;
 
 use crate::runtime::{DataAccessError, DataAccessKind, RecompContext, TranslatedDataAddress};
 
@@ -232,15 +233,24 @@ impl Ahead {
     }
 }
 
-/// A turn of the block clock, up to a `CACHE` in it.
+/// The first words of a turn of the block clock, as far as they were fetched.
 ///
 /// Such a turn fetches its lines when it ends. `CACHE` sees and changes the tags,
 /// so the lines up to its own come in first, as on hardware. A line that it
 /// invalidates is then fetched again for the words behind it.
+///
+/// Only a [`TurnStart`] makes one for a dynamic block. The number of words and
+/// the lines they span therefore always come from the same place.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnFetch<'a> {
+    start: TurnStart<'a>,
+    words: NonZeroU32,
+}
+
+/// Where a turn enters its code, before any word of it is fetched.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurnStart<'a> {
     va: u32,
-    words: u32,
     lines: TurnLines<'a>,
 }
 
@@ -257,45 +267,66 @@ enum TurnLines<'a> {
     Block(&'a [ICacheLine], &'a [u8]),
 }
 
-impl<'a> TurnFetch<'a> {
-    /// `words` words of a generated bank, which is KSEG0 or KSEG1 code.
-    pub fn generated(entry_pc: u32, words: u32) -> Self {
-        Self {
-            va: entry_pc,
-            words,
-            lines: TurnLines::Row { pa: entry_pc & 0x1FFF_FFFF },
-        }
+impl<'a> TurnStart<'a> {
+    /// A turn of a generated bank, which is KSEG0 or KSEG1 code.
+    pub(crate) fn generated(entry_pc: u32) -> Self {
+        Self { va: entry_pc, lines: TurnLines::Row { pa: entry_pc & 0x1FFF_FFFF } }
     }
 
-    /// No word yet of the dynamic block entered at `va`.
+    /// A dynamic block entered at `va`.
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     pub(crate) fn block(va: u32, lines: &'a [ICacheLine], spanned: &'a [u8]) -> Self {
-        Self { va, words: 0, lines: TurnLines::Block(lines, spanned) }
+        Self { va, lines: TurnLines::Block(lines, spanned) }
+    }
+
+    /// Up to and including the word `index` words behind the first.
+    #[inline]
+    pub(crate) fn through(self, index: u32) -> TurnFetch<'a> {
+        let words = NonZeroU32::MIN.checked_add(index).expect("a turn is no longer than its bank");
+        TurnFetch { start: self, words }
     }
 
     /// Up to the word at `pc`, which follows from the first in a row.
-    pub(crate) fn up_to(self, pc: u32) -> Self {
-        Self { words: pc.wrapping_sub(self.va) / 4 + 1, ..self }
+    pub(crate) fn up_to(self, pc: u32) -> TurnFetch<'a> {
+        self.through(pc.wrapping_sub(self.va) / 4)
+    }
+}
+
+impl TurnFetch<'_> {
+    /// `words` words of a generated bank, for its `CACHE` at the last of them.
+    pub fn generated(entry_pc: u32, words: u32) -> Self {
+        let words = NonZeroU32::new(words).expect("CACHE is a word of its own turn");
+        TurnFetch { start: TurnStart::generated(entry_pc), words }
     }
 
     #[cold]
     pub(crate) fn fetch_ahead(self) {
+        let Self { start: TurnStart { va, lines }, words } = self;
         // An uncached word touches no tag.
-        if fetch_is_uncached(self.va) {
+        if fetch_is_uncached(va) {
             return;
         }
         with_clock(|clock| {
-            let stall = match self.lines {
-                TurnLines::Row { pa } => clock.fetch_at_exit(self.va, pa, self.words),
+            let stall = match lines {
+                TurnLines::Row { pa } => clock.fetch_at_exit(va, pa, words.get()),
                 TurnLines::Block(lines, spanned) => {
                     assert_eq!(clock.ahead.get().words, 0, "CACHE ends a dynamic block");
-                    let lines = &lines[..usize::from(spanned[self.words as usize - 1])];
-                    fetch_row(&clock.icache, self.va, lines)
+                    fetch_row(&clock.icache, va, spanned_lines(lines, spanned, words))
                 }
             };
-            clock.ahead.set(Ahead { words: self.words, stall });
+            clock.ahead.set(Ahead { words: words.get(), stall });
         });
     }
+}
+
+/// Those of a block's `lines` that its first `words` words span.
+#[inline]
+fn spanned_lines<'a>(
+    lines: &'a [ICacheLine],
+    spanned: &[u8],
+    words: NonZeroU32,
+) -> &'a [ICacheLine] {
+    &lines[..usize::from(spanned[words.get() as usize - 1])]
 }
 
 fn with_clock<R>(run: impl FnOnce(&ClockState) -> R) -> R {
@@ -423,17 +454,24 @@ fn fetch_row(tags: &[Cell<u32>; ICACHE_LINES], va: u32, lines: &[ICacheLine]) ->
     lines.iter().enumerate().map(fetch).sum()
 }
 
-/// The fetch cost of the first `words` words of a dynamic block at its exit.
-/// `lines` are the lines they span.
+/// The fetch cost at its exit of the words that `turn` ran.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-pub(crate) fn fetch_block(va: u32, words: u32, lines: &[ICacheLine]) -> u32 {
-    with_clock(|clock| {
-        let ahead = clock.ahead.take();
-        if ahead.words == 0 {
-            fetch_row(&clock.icache, va, lines)
-        } else {
-            assert_eq!(ahead.words, words, "CACHE ends a dynamic block");
-            ahead.stall
+#[inline]
+pub(crate) fn fetch_block(turn: TurnFetch<'_>) -> u32 {
+    let TurnFetch { start: TurnStart { va, lines }, words } = turn;
+    if fetch_is_uncached(va) {
+        return words.get() * UNCACHED_FETCH_EXTRA_CYCLES;
+    }
+    with_clock(|clock| match lines {
+        TurnLines::Row { pa } => clock.fetch_at_exit(va, pa, words.get()),
+        TurnLines::Block(lines, spanned) => {
+            let ahead = clock.ahead.take();
+            if ahead.words == 0 {
+                fetch_row(&clock.icache, va, spanned_lines(lines, spanned, words))
+            } else {
+                assert_eq!(ahead.words, words.get(), "CACHE ends a dynamic block");
+                ahead.stall
+            }
         }
     })
 }

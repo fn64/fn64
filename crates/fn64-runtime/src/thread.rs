@@ -101,6 +101,9 @@ impl crate::state_codec::StateCodec for SavedRcpInterruptMask {
             value: u64::from(bits),
         })
     }
+    fn shape(out: &mut String) {
+        out.push_str("SavedRcpInterruptMask{0:u8,}");
+    }
 }
 
 impl SavedRcpInterruptMask {

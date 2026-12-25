@@ -204,7 +204,12 @@ pub struct DynamicBasicBlockRef<'a> {
     pub lines_spanned: &'a [u8],
 }
 
-impl DynamicBasicBlockRef<'_> {
+impl<'a> DynamicBasicBlockRef<'a> {
+    /// The turn that enters the block at `entry`.
+    pub(crate) fn turn(&self, entry: GuestPc) -> crate::cpi::TurnStart<'a> {
+        crate::cpi::TurnStart::block(entry.get(), self.icache_lines, self.lines_spanned)
+    }
+
     /// How many instructions from `entry` on end within `room` cycles.
     /// `incoming` is the interlock of the first with the word before the block.
     pub(crate) fn fitting(&self, entry: u32, incoming: u32, room: u32) -> u32 {

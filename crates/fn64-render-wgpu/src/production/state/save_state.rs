@@ -20,6 +20,12 @@ struct SavedRenderer {
 }
 fn64_runtime::state_struct!(SavedRenderer { format, registers, tmem, memory });
 
+/// The whole encoding of the renderer's part, for the save format to pin.
+#[doc(hidden)]
+pub fn renderer_state_shape() -> String {
+    fn64_runtime::state_codec::state_shape::<SavedRenderer>()
+}
+
 fn refusal(reason: impl Into<String>) -> RenderError {
     RenderError::Backend { backend: "render-wgpu/save-state", reason: reason.into() }
 }

@@ -1729,6 +1729,9 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   another format or any damage is a typed error raised before the session
   changes. States do not cross format versions; raise
   `fn64_abi::save_state::FORMAT_VERSION` with any ABI encoding change.
+  Each saved type can write its encoding out as text (`StateCodec::shape`). A
+  test pins the whole text, renderer included, to the version number, so a new
+  field, variant or tag fails until the version goes up.
   Format 4 records the accessory in each controller port. A Controller Pak that
   is not in its controller is not in the state. Format 6 stores COP0 Context,
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to

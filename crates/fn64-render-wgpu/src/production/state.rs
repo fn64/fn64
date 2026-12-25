@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 mod committed_vi;
 mod save_state;
+pub use save_state::renderer_state_shape;
 use committed_vi::{CommittedVi, ScannedField, WgpuConcurrentViPresenter};
 
 /// The ten durable RDP draw registers the plan walk seeds from durable state

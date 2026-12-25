@@ -284,6 +284,9 @@ impl fn64_runtime::state_codec::StateCodec for ColorImageRows {
         rows.len = live.len();
         Ok(rows)
     }
+    fn shape(out: &mut String) {
+        Vec::<(u32, u32, u32)>::shape(out);
+    }
 }
 
 impl ColorImageRows {
@@ -2272,6 +2275,16 @@ impl fn64_runtime::state_codec::StateCodec for SavedRdpMemory {
                 .insert(address, DepthSurface { extent, cells: Arc::new(cells) });
         }
         Ok(Self { layout, hidden_coverage, depth_buffers: Arc::new(depth_buffers) })
+    }
+
+    fn shape(out: &mut String) {
+        out.push_str("SavedRdpMemory{");
+        out.push_str(crate::state::save_codec::LAYOUT_SHAPE);
+        RdramHiddenCoverage::pages_shape(out);
+        out.push_str(
+            "depth:list<address:u32,width:u32,height:u32,\
+             width*height u32 as z:18,dz:4,source(0=>Image,1=>DrawnPending,2=>DrawnSynced)>,}",
+        );
     }
 }
 

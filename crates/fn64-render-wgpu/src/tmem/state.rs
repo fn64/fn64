@@ -65,6 +65,15 @@ impl fn64_runtime::state_codec::StateCodec for TmemState {
             last_load: None,
         })
     }
+    fn shape(out: &mut String) {
+        use fn64_runtime::state_codec::field_shape;
+        out.push_str("TmemState{");
+        field_shape("texture_image", |tmem: &Self| Some(&tmem.texture_image), out);
+        field_shape("tiles", |tmem: &Self| Some(&tmem.tiles), out);
+        field_shape("next_load_epoch", |tmem: &Self| Some(&tmem.next_load_epoch), out);
+        field_shape("armed_load_sync", |tmem: &Self| Some(&tmem.armed_load_sync), out);
+        out.push('}');
+    }
 }
 
 impl TmemState {

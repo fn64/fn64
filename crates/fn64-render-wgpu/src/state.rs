@@ -999,6 +999,10 @@ pub(crate) mod save_codec {
                 }),
             }
         }
+
+        fn shape(out: &mut String) {
+            out.push_str("ImageFormat{0..=7 as on the wire}");
+        }
     }
     state_enum!(PixelSize { 0 => Bits4, 1 => Bits8, 2 => Bits16, 3 => Bits32 });
 
@@ -1093,6 +1097,9 @@ pub(crate) mod save_codec {
         }
     }
 
+    pub(crate) const LAYOUT_SHAPE: &str = "layout:u32,";
+    pub(crate) const ADDRESS_SHAPE: &str = "layout:u32,address:u32,";
+
     pub(crate) fn encode_layout(layout: PhysicalMemoryLayout, out: &mut Vec<u8>) {
         layout.bytes().encode(out);
     }
@@ -1139,6 +1146,12 @@ pub(crate) mod save_codec {
                 address: decode_address(input)?,
             })
         }
+        fn shape(out: &mut String) {
+            out.push_str("ColorImage{");
+            <(ImageFormat, PixelSize, u16)>::shape(out);
+            out.push_str(ADDRESS_SHAPE);
+            out.push('}');
+        }
     }
 
     impl StateCodec for ZImage {
@@ -1148,6 +1161,11 @@ pub(crate) mod save_codec {
         }
         fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
             decode_address(input).map(|address| Self { address })
+        }
+        fn shape(out: &mut String) {
+            out.push_str("ZImage{");
+            out.push_str(ADDRESS_SHAPE);
+            out.push('}');
         }
     }
 }

@@ -58,6 +58,42 @@ impl<'a> StateReader<'a> {
 pub trait StateCodec: Sized {
     fn encode(&self, out: &mut Vec<u8>);
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError>;
+    /// Append what `encode` writes, in order, with every nested type spelled
+    /// out. A save format pins this text, so a hand-written codec whose bytes
+    /// change must say something else here.
+    fn shape(out: &mut String);
+}
+
+/// The whole encoding of `T` as text. Two builds that agree on it agree on
+/// every byte position, tag and field name.
+pub fn state_shape<T: StateCodec>() -> String {
+    let mut out = String::new();
+    T::shape(&mut out);
+    out
+}
+
+/// The shape of a field that `find` reaches, for the macros, which know a
+/// field's name but not its type.
+#[doc(hidden)]
+pub fn field_shape<S, T: StateCodec>(
+    name: &str,
+    _find: impl Fn(&S) -> Option<&T>,
+    out: &mut String,
+) {
+    out.push_str(name);
+    out.push(':');
+    T::shape(out);
+    out.push(',');
+}
+
+/// Write `open`, each shape with commas between, and `close`.
+fn shape_list(out: &mut String, open: &str, shapes: &[fn(&mut String)], close: &str) {
+    out.push_str(open);
+    for shape in shapes {
+        shape(out);
+        out.push(',');
+    }
+    out.push_str(close);
 }
 
 pub fn encode_state(value: &impl StateCodec) -> Vec<u8> {
@@ -83,6 +119,9 @@ macro_rules! integer_codec {
                 let bytes = input.take(size_of::<Self>())?;
                 Ok(Self::from_le_bytes(bytes.try_into().expect("exact integer width")))
             }
+            fn shape(out: &mut String) {
+                out.push_str(stringify!($ty));
+            }
         }
     )*};
 }
@@ -95,6 +134,9 @@ impl StateCodec for usize {
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         let value = u64::decode(input)?;
         Self::try_from(value).map_err(|_| StateDecodeError::InvalidValue { what: "size", value })
+    }
+    fn shape(out: &mut String) {
+        out.push_str("size");
     }
 }
 
@@ -112,6 +154,9 @@ impl StateCodec for bool {
             }),
         }
     }
+    fn shape(out: &mut String) {
+        out.push_str("bool");
+    }
 }
 
 impl StateCodec for f32 {
@@ -120,6 +165,9 @@ impl StateCodec for f32 {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         u32::decode(input).map(Self::from_bits)
+    }
+    fn shape(out: &mut String) {
+        out.push_str("f32");
     }
 }
 
@@ -133,6 +181,9 @@ impl StateCodec for NonZeroU64 {
             value: 0,
         })
     }
+    fn shape(out: &mut String) {
+        out.push_str("nonzero u64");
+    }
 }
 
 impl<T: StateCodec> StateCodec for Option<T> {
@@ -144,6 +195,9 @@ impl<T: StateCodec> StateCodec for Option<T> {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         bool::decode(input)?.then(|| T::decode(input)).transpose()
+    }
+    fn shape(out: &mut String) {
+        shape_list(out, "option<", &[T::shape], ">");
     }
 }
 
@@ -159,6 +213,9 @@ impl<T: StateCodec, const N: usize> StateCodec for [T; N] {
             .try_into()
             .unwrap_or_else(|_| unreachable!("decoded exactly N values")))
     }
+    fn shape(out: &mut String) {
+        shape_list(out, "[", &[T::shape], &format!("{N}]"));
+    }
 }
 
 impl<T: StateCodec> StateCodec for Box<T> {
@@ -167,6 +224,9 @@ impl<T: StateCodec> StateCodec for Box<T> {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         T::decode(input).map(Self::new)
+    }
+    fn shape(out: &mut String) {
+        T::shape(out);
     }
 }
 
@@ -178,6 +238,9 @@ impl<T: StateCodec> StateCodec for Vec<T> {
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         let count = input.count()?;
         (0..count).map(|_| T::decode(input)).collect()
+    }
+    fn shape(out: &mut String) {
+        shape_list(out, "list<", &[T::shape], ">");
     }
 }
 
@@ -194,6 +257,9 @@ impl StateCodec for StateBytes {
         let len = input.count()?;
         input.take(len).map(|bytes| Self(bytes.to_vec()))
     }
+    fn shape(out: &mut String) {
+        Vec::<u8>::shape(out);
+    }
 }
 
 impl<T: StateCodec> StateCodec for VecDeque<T> {
@@ -203,6 +269,9 @@ impl<T: StateCodec> StateCodec for VecDeque<T> {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         Vec::decode(input).map(Self::from)
+    }
+    fn shape(out: &mut String) {
+        Vec::<T>::shape(out);
     }
 }
 
@@ -214,6 +283,9 @@ impl<A: StateCodec, B: StateCodec> StateCodec for (A, B) {
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         Ok((A::decode(input)?, B::decode(input)?))
     }
+    fn shape(out: &mut String) {
+        shape_list(out, "(", &[A::shape, B::shape], ")");
+    }
 }
 
 impl<A: StateCodec, B: StateCodec, C: StateCodec> StateCodec for (A, B, C) {
@@ -224,6 +296,9 @@ impl<A: StateCodec, B: StateCodec, C: StateCodec> StateCodec for (A, B, C) {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         Ok((A::decode(input)?, B::decode(input)?, C::decode(input)?))
+    }
+    fn shape(out: &mut String) {
+        shape_list(out, "(", &[A::shape, B::shape, C::shape], ")");
     }
 }
 
@@ -239,6 +314,9 @@ impl<K: StateCodec + Ord, V: StateCodec> StateCodec for BTreeMap<K, V> {
         let count = input.count()?;
         (0..count).map(|_| <(K, V)>::decode(input)).collect()
     }
+    fn shape(out: &mut String) {
+        shape_list(out, "map<", &[K::shape, V::shape], ">");
+    }
 }
 
 impl<K: StateCodec + Ord + Hash, V: StateCodec> StateCodec for HashMap<K, V> {
@@ -252,6 +330,9 @@ impl<K: StateCodec + Ord + Hash, V: StateCodec> StateCodec for HashMap<K, V> {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         BTreeMap::decode(input).map(|map| map.into_iter().collect())
+    }
+    fn shape(out: &mut String) {
+        BTreeMap::<K, V>::shape(out);
     }
 }
 
@@ -269,6 +350,15 @@ macro_rules! state_struct {
                 input: &mut $crate::state_codec::StateReader<'_>,
             ) -> Result<Self, $crate::state_codec::StateDecodeError> {
                 Ok(Self { $($field: $crate::state_codec::StateCodec::decode(input)?),* })
+            }
+            fn shape(out: &mut String) {
+                out.push_str(concat!(stringify!($ty), "{"));
+                $($crate::state_codec::field_shape(
+                    stringify!($field),
+                    |state: &Self| Some(&state.$field),
+                    out,
+                );)*
+                out.push('}');
             }
         }
     };
@@ -300,6 +390,23 @@ macro_rules! state_enum {
                         value: u64::from(value),
                     }),
                 }
+            }
+            fn shape(out: &mut String) {
+                out.push_str(concat!(stringify!($ty), "{"));
+                $(
+                    out.push_str(concat!($tag, "=>", stringify!($variant), "{"));
+                    $($($crate::state_codec::field_shape(
+                        stringify!($field),
+                        #[allow(unreachable_patterns)]
+                        |state: &Self| match state {
+                            Self::$variant { $field: found, .. } => Some(found),
+                            _ => None,
+                        },
+                        out,
+                    );)*)?
+                    out.push_str("},");
+                )*
+                out.push('}');
             }
         }
     };
@@ -362,6 +469,20 @@ mod tests {
         assert_eq!(
             encode_state(&HashMap::from([(3u32, 0u8), (1, 0)])),
             encode_state(&BTreeMap::from([(1u32, 0u8), (3, 0)])),
+        );
+    }
+
+    #[test]
+    fn a_shape_spells_out_every_tag_field_and_nested_type() {
+        struct Outer {
+            shapes: Vec<Shape>,
+            pair: [(u8, bool); 2],
+        }
+        state_struct!(Outer { shapes, pair });
+        assert_eq!(
+            state_shape::<Outer>(),
+            "Outer{shapes:list<Shape{0=>Unit{},1=>Tuple{0:u32,1:bool,},2=>Named{at:u64,},},>,\
+             pair:[(u8,bool,),2],}"
         );
     }
 

@@ -49,6 +49,9 @@ impl fn64_runtime::state_codec::StateCodec for TmemWordAddress {
             value: u64::from(raw),
         })
     }
+    fn shape(out: &mut String) {
+        out.push_str("TmemWordAddress{0:u16,}");
+    }
 }
 
 impl TmemWordAddress {
@@ -82,6 +85,9 @@ impl fn64_runtime::state_codec::StateCodec for TileCoordinate {
             what: "tile coordinate",
             value: u64::from(raw),
         })
+    }
+    fn shape(out: &mut String) {
+        out.push_str("TileCoordinate{0:u16,}");
     }
 }
 
@@ -162,6 +168,14 @@ impl fn64_runtime::state_codec::StateCodec for TextureImage {
             address: crate::state::save_codec::decode_address(input)?,
             packet_layout: crate::state::save_codec::decode_layout(input)?,
         })
+    }
+    fn shape(out: &mut String) {
+        use crate::state::save_codec::{ADDRESS_SHAPE, LAYOUT_SHAPE};
+        out.push_str("TextureImage{");
+        <(ImageFormat, PixelSize, u16)>::shape(out);
+        out.push_str(ADDRESS_SHAPE);
+        out.push_str(LAYOUT_SHAPE);
+        out.push('}');
     }
 }
 

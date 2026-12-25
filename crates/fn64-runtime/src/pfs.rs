@@ -153,6 +153,9 @@ impl crate::state_codec::StateCodec for ControllerPakState {
         let raw = input.take(usize::from(banks) * PFS_BANK_CAPACITY)?.into();
         Ok(Self { raw, bank_count, active_bank })
     }
+    fn shape(out: &mut String) {
+        out.push_str("ControllerPak{banks:u8,active_bank:u8,banks*32768 bytes}");
+    }
 }
 
 impl Default for ControllerPak {

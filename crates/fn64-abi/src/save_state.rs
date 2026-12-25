@@ -21,7 +21,7 @@ use fn64_cpu_runtime::{
 };
 use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 use fn64_runtime::state_codec::{
-    decode_state, encode_state, StateBytes, StateCodec, StateDecodeError, StateReader,
+    decode_state, encode_state, field_shape, StateBytes, StateCodec, StateDecodeError, StateReader,
 };
 use fn64_render::RdpWorkWalker;
 use fn64_runtime::device::DeviceFabricState;
@@ -30,7 +30,8 @@ use fn64_runtime::executor::ExecutorState;
 use fn64_runtime::{state_struct, MmioSpace};
 use std::collections::HashMap;
 
-/// Raise when the encoding of any saved owner changes.
+/// Raise when the encoding of any saved owner changes. The test
+/// `the_format_version_names_one_encoding` fails until you do.
 /// Version 2 stores FR=0 pairs in the two halves of the even physical FPR.
 /// Version 3 adds reserved RDP image format tags 5–7.
 /// Version 4 records the accessory in each port.
@@ -176,6 +177,15 @@ impl StateCodec for SavedTlb {
         }
         Ok(Self(entries))
     }
+    fn shape(out: &mut String) {
+        let TlbEntryRaw { page_mask, entry_hi, entry_lo0, entry_lo1 } = TlbEntryRaw::default();
+        out.push_str("SavedTlb 32*");
+        shape_of(&((page_mask, entry_hi), (entry_lo0, entry_lo1)), out);
+    }
+}
+
+fn shape_of<T: StateCodec>(_: &T, out: &mut String) {
+    T::shape(out);
 }
 
 struct SavedCpu(RecompContextEvidenceSnapshotV1);
@@ -192,6 +202,12 @@ macro_rules! cpu_codec {
                     tlb_entries: SavedTlb::decode(input)?.0,
                     $($field: StateCodec::decode(input)?,)*
                 }))
+            }
+            fn shape(out: &mut String) {
+                out.push_str("SavedCpu{");
+                SavedTlb::shape(out);
+                $(field_shape(stringify!($field), |cpu: &Self| Some(&cpu.0.$field), out);)*
+                out.push('}');
             }
         }
     };
@@ -409,6 +425,11 @@ impl StateCodec for SavedDrawing {
     }
     fn decode(input: &mut StateReader<'_>) -> Result<Self, StateDecodeError> {
         StateCodec::decode(input).map(|registers| Self(RdpWorkWalker::from_registers(registers)))
+    }
+    fn shape(out: &mut String) {
+        out.push_str("SavedDrawing{");
+        shape_of(&RdpWorkWalker::default().registers(), out);
+        out.push('}');
     }
 }
 
@@ -765,4 +786,34 @@ unsafe fn live_rdram<'a>() -> &'a mut [u8] {
     assert_eq!(len, DEFAULT_RDRAM_SIZE);
     // SAFETY: the registered allocation lives until session teardown.
     unsafe { std::slice::from_raw_parts_mut(rdram, len) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_runtime::state_codec::state_shape;
+    use sha2::{Digest, Sha256};
+
+    /// The versions since shapes are pinned, with the first bytes of the SHA-256
+    /// of each. Append to it: an entry that changes is a version with two
+    /// encodings.
+    const SHAPES: [(u32, &str); 1] = [(13, "04eefa8e3c4d748e80fd36ef2a25b448")];
+
+    #[test]
+    fn the_format_version_names_one_encoding() {
+        assert!(SHAPES.windows(2).all(|pair| pair[0].0 < pair[1].0), "a version is listed once");
+        let shape = format!(
+            "{}\nrenderer:{}",
+            state_shape::<SessionState>(),
+            fn64_render_wgpu::renderer_state_shape(),
+        );
+        let digest: String =
+            Sha256::digest(&shape).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            SHAPES.last(),
+            Some(&(FORMAT_VERSION, digest.as_str())),
+            "the encoding of a saved type changed. Raise FORMAT_VERSION and append the new pair. \
+             The encoding is now:\n{shape}"
+        );
+    }
 }

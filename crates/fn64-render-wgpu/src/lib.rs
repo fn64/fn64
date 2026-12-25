@@ -302,6 +302,8 @@ pub use post_process::{
     PresentationFrameShape, PresentationHdrMode, PresentationSurfaceConfig, PresentationViewport,
     HDR_OVERLAY_TARGET_FORMAT,
 };
+#[doc(hidden)]
+pub use production::renderer_state_shape;
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
     PresentationGeometryControl, PresentationGeometryScale, PresentationMsaa,

@@ -549,6 +549,13 @@ impl RdramHiddenCoverage {
         }
     }
 
+    pub(super) fn pages_shape(out: &mut String) {
+        use fn64_runtime::state_codec::StateCodec;
+        out.push_str("coverage:");
+        Vec::<(usize, [u32; Self::PAGE_SLOTS])>::shape(out);
+        out.push(',');
+    }
+
     pub(super) fn decode_pages(
         layout: PhysicalMemoryLayout,
         input: &mut fn64_runtime::state_codec::StateReader<'_>,
