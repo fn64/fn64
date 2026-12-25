@@ -45,22 +45,17 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
         return Err("ROM exceeds the cold discovery limit".into());
     }
     let (rom, cold) = if args.cold_preparation {
-        let detailed = run_discovery_auto_detailed(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
-        let strategy = detailed.discovery.selected;
-        let cold = match super::prepare_rom_recompile(
-            &detailed.discovery.rom,
-            detailed.discovery.facts,
-            strategy,
-            detailed.overlay_recovery.as_ref(),
-            None,
-        ) {
+        let detailed =
+            run_discovery_auto_detailed(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
+        let strategy = detailed.selected();
+        let cold = match super::prepare_rom_recompile(&detailed.rom, detailed.outcome, None) {
             Ok(prepared) => ColdPreparation::Prepared {
                 strategy,
                 blocking_unsupported: prepared.blocking_unsupported,
             },
             Err(_) => ColdPreparation::Refused { strategy },
         };
-        (detailed.discovery.rom, Some(cold))
+        (detailed.rom, Some(cold))
     } else {
         (normalize(&bytes).map_err(|e| format!("ROM rejected: {e:?}"))?, None)
     };

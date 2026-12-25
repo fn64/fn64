@@ -1133,14 +1133,127 @@ pub struct AutoDiscoveryTimings {
     pub total_secs: f64,
 }
 
+/// Selected discovery strategy paired with its strategy-specific artifact.
+///
+/// Carrying `recovery` inside [`DiscoveryOutcome::RecoveredOverlays`] makes it
+/// unrepresentable to pair `RecoveredOverlays` without an [`OverlayRecovery`]
+/// or attach one to any other strategy.
+#[derive(Debug, Clone)]
+pub enum DiscoveryOutcome {
+    BootBankOpen {
+        facts: FactDb,
+    },
+    BootBankOnly {
+        facts: FactDb,
+    },
+    RecoveredVrom {
+        facts: FactDb,
+    },
+    RecoveredOverlays {
+        facts: FactDb,
+        recovery: Box<overlay_regions::OverlayRecovery>,
+    },
+    BootPiDma {
+        facts: FactDb,
+    },
+    BootTlbAlias {
+        facts: FactDb,
+    },
+    UntabledDeltaVote {
+        facts: FactDb,
+    },
+}
+
+impl DiscoveryOutcome {
+    pub fn strategy(&self) -> DiscoveryStrategy {
+        match self {
+            Self::BootBankOpen { .. } => DiscoveryStrategy::BootBankOpen,
+            Self::BootBankOnly { .. } => DiscoveryStrategy::BootBankOnly,
+            Self::RecoveredVrom { .. } => DiscoveryStrategy::RecoveredVrom,
+            Self::RecoveredOverlays { .. } => DiscoveryStrategy::RecoveredOverlays,
+            Self::BootPiDma { .. } => DiscoveryStrategy::BootPiDma,
+            Self::BootTlbAlias { .. } => DiscoveryStrategy::BootTlbAlias,
+            Self::UntabledDeltaVote { .. } => DiscoveryStrategy::UntabledDeltaVote,
+        }
+    }
+
+    pub fn facts(&self) -> &FactDb {
+        match self {
+            Self::BootBankOpen { facts }
+            | Self::BootBankOnly { facts }
+            | Self::RecoveredVrom { facts }
+            | Self::RecoveredOverlays { facts, .. }
+            | Self::BootPiDma { facts }
+            | Self::BootTlbAlias { facts }
+            | Self::UntabledDeltaVote { facts } => facts,
+        }
+    }
+
+    pub fn facts_mut(&mut self) -> &mut FactDb {
+        match self {
+            Self::BootBankOpen { facts }
+            | Self::BootBankOnly { facts }
+            | Self::RecoveredVrom { facts }
+            | Self::RecoveredOverlays { facts, .. }
+            | Self::BootPiDma { facts }
+            | Self::BootTlbAlias { facts }
+            | Self::UntabledDeltaVote { facts } => facts,
+        }
+    }
+
+    pub fn into_facts(self) -> FactDb {
+        match self {
+            Self::BootBankOpen { facts }
+            | Self::BootBankOnly { facts }
+            | Self::RecoveredVrom { facts }
+            | Self::RecoveredOverlays { facts, .. }
+            | Self::BootPiDma { facts }
+            | Self::BootTlbAlias { facts }
+            | Self::UntabledDeltaVote { facts } => facts,
+        }
+    }
+
+    pub fn overlay_recovery(&self) -> Option<&overlay_regions::OverlayRecovery> {
+        match self {
+            Self::RecoveredOverlays { recovery, .. } => Some(recovery.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 /// Full automatic discovery result paired with its phase timing breakdown and
-/// any winning recovered-overlay artifact needed by downstream composition.
+/// typed [`DiscoveryOutcome`].
 #[derive(Debug, Clone)]
 pub struct AutoDiscoveryDetailed {
-    pub discovery: AutoDiscovery,
-    /// Present if and only if `discovery.selected == DiscoveryStrategy::RecoveredOverlays`.
-    pub overlay_recovery: Option<overlay_regions::OverlayRecovery>,
+    pub rom: NormalizedRom,
+    pub outcome: DiscoveryOutcome,
+    /// Every strategy attempted, in evaluation order.
+    pub outcomes: Vec<StrategyOutcome>,
     pub timings: AutoDiscoveryTimings,
+}
+
+impl AutoDiscoveryDetailed {
+    pub fn selected(&self) -> DiscoveryStrategy {
+        self.outcome.strategy()
+    }
+
+    pub fn facts(&self) -> &FactDb {
+        self.outcome.facts()
+    }
+
+    pub fn overlay_recovery(&self) -> Option<&overlay_regions::OverlayRecovery> {
+        self.outcome.overlay_recovery()
+    }
+
+    pub fn into_discovery(self) -> AutoDiscovery {
+        let selected = self.outcome.strategy();
+        AutoDiscovery {
+            rom: self.rom,
+            facts: self.outcome.into_facts(),
+            selected,
+            outcomes: self.outcomes,
+        }
+    }
 }
 
 /// Transient resource limits applied by automatic discovery.
@@ -1268,7 +1381,8 @@ pub fn run_discovery_auto_with_limits(
     rom_bytes: &[u8],
     limits: AutoDiscoveryLimits,
 ) -> Result<AutoDiscovery, RomRejectReason> {
-    run_discovery_auto_with_limits_detailed(rom_bytes, limits).map(|detailed| detailed.discovery)
+    run_discovery_auto_with_limits_detailed(rom_bytes, limits)
+        .map(AutoDiscoveryDetailed::into_discovery)
 }
 
 /// [`run_discovery_auto_with_limits`] returning phase timings and any winning
@@ -1400,20 +1514,14 @@ pub fn run_discovery_auto_with_options_detailed(
         wrapper_shape_rejections: WrapperRejectionCounts::default(),
         thread_global_trust_wrappers: 0,
     }];
-    // (strategy, facts, proven mappings, admitted tables, overlay recovery).
+    // (outcome, proven mappings, admitted tables).
     // Proven mappings rank first; admitted tables break a tie. A strategy that
     // admitted a descriptor table carries strictly better evidence than one
     // that inferred regions with no table at all, even when both prove the same
     // mapping count -- measured on five corpus ROMs where `recovered_overlays`
     // admitted real tables (Ogre Battle 64: 2 tables, 17 intervals) and lost a
     // 1-vs-1 mappings tie to a tableless strategy.
-    let mut best: Option<(
-        DiscoveryStrategy,
-        FactDb,
-        usize,
-        usize,
-        Option<overlay_regions::OverlayRecovery>,
-    )> = None;
+    let mut best: Option<(DiscoveryOutcome, usize, usize)> = None;
 
     let vrom_mappings = vrom_db.proven_rom_mappings().len();
     outcomes.push(StrategyOutcome {
@@ -1446,11 +1554,9 @@ pub fn run_discovery_auto_with_options_detailed(
         .count();
     if vrom_mappings > baseline_mappings {
         best = Some((
-            DiscoveryStrategy::RecoveredVrom,
-            vrom_db,
+            DiscoveryOutcome::RecoveredVrom { facts: vrom_db },
             vrom_mappings,
             vrom_admitted,
-            None,
         ));
     }
 
@@ -1488,16 +1594,17 @@ pub fn run_discovery_auto_with_options_detailed(
     if (overlay_mappings > baseline_mappings || overlay_admitted > 0)
         && best
             .as_ref()
-            .is_none_or(|(_, _, best_mappings, best_admitted, _)| {
+            .is_none_or(|(_, best_mappings, best_admitted)| {
                 (overlay_mappings, overlay_admitted) > (*best_mappings, *best_admitted)
             })
     {
         best = Some((
-            DiscoveryStrategy::RecoveredOverlays,
-            overlay_db,
+            DiscoveryOutcome::RecoveredOverlays {
+                facts: overlay_db,
+                recovery: Box::new(overlay_recovery),
+            },
             overlay_mappings,
             overlay_admitted,
-            Some(overlay_recovery),
         ));
     }
 
@@ -1528,11 +1635,11 @@ pub fn run_discovery_auto_with_options_detailed(
         });
         if boot_pi_dma_mappings > baseline_mappings {
             best = Some((
-                DiscoveryStrategy::BootPiDma,
-                boot_pi_dma_db,
+                DiscoveryOutcome::BootPiDma {
+                    facts: boot_pi_dma_db,
+                },
                 boot_pi_dma_mappings,
                 0,
-                None,
             ));
         }
     }
@@ -1563,11 +1670,11 @@ pub fn run_discovery_auto_with_options_detailed(
         });
         if boot_tlb_mappings > baseline_mappings {
             best = Some((
-                DiscoveryStrategy::BootTlbAlias,
-                boot_tlb_db,
+                DiscoveryOutcome::BootTlbAlias {
+                    facts: boot_tlb_db,
+                },
                 boot_tlb_mappings,
                 0,
-                None,
             ));
         }
     }
@@ -1771,21 +1878,22 @@ pub fn run_discovery_auto_with_options_detailed(
             wrapper_shape_rejections: WrapperRejectionCounts::default(),
             thread_global_trust_wrappers: 0,
         });
-        let selected = if regions.is_empty() {
-            baseline_strategy
+        let outcome = if regions.is_empty() {
+            match baseline_strategy {
+                DiscoveryStrategy::BootBankOnly => {
+                    DiscoveryOutcome::BootBankOnly { facts: untabled_db }
+                }
+                _ => DiscoveryOutcome::BootBankOpen { facts: untabled_db },
+            }
         } else {
-            DiscoveryStrategy::UntabledDeltaVote
+            DiscoveryOutcome::UntabledDeltaVote { facts: untabled_db }
         };
         let selection_and_fallback_secs =
             (selection_start.elapsed().as_secs_f64() - harvest_secs).max(0.0);
         return Ok(AutoDiscoveryDetailed {
-            discovery: AutoDiscovery {
-                rom,
-                facts: untabled_db,
-                selected,
-                outcomes,
-            },
-            overlay_recovery: None,
+            rom,
+            outcome,
+            outcomes,
             timings: AutoDiscoveryTimings {
                 normalize_secs,
                 baseline_candidate_secs,
@@ -1800,24 +1908,19 @@ pub fn run_discovery_auto_with_options_detailed(
     }
 
     let selection_and_fallback_secs = selection_start.elapsed().as_secs_f64();
-    let (selected, mut facts, _, _, overlay_recovery) =
-        best.expect("a corroborated table strategy was recorded");
+    let (mut outcome, _, _) = best.expect("a corroborated table strategy was recorded");
     let harvest_start = std::time::Instant::now();
     harvest_for_auto(
         &rom,
-        &mut facts,
+        outcome.facts_mut(),
         "Phase 2 produced a malformed recovered mapping",
         limits.vrom_materialization.max_decoded_file_bytes,
     );
     let harvest_secs = harvest_start.elapsed().as_secs_f64();
     Ok(AutoDiscoveryDetailed {
-        discovery: AutoDiscovery {
-            rom,
-            facts,
-            selected,
-            outcomes,
-        },
-        overlay_recovery,
+        rom,
+        outcome,
+        outcomes,
         timings: AutoDiscoveryTimings {
             normalize_secs,
             baseline_candidate_secs,
@@ -2248,20 +2351,20 @@ mod tests {
                 },
                 "concurrency={concurrency} must normalize and harvest exactly once on calling thread"
             );
-            assert_eq!(seq.discovery.rom.sha256, run.discovery.rom.sha256);
-            assert_eq!(seq.discovery.rom.bytes, run.discovery.rom.bytes);
-            assert_eq!(seq.discovery.rom.source_byte_order, run.discovery.rom.source_byte_order);
-            assert_eq!(seq.discovery.selected, run.discovery.selected);
-            assert_eq!(seq.discovery.outcomes, run.discovery.outcomes);
+            assert_eq!(seq.rom.sha256, run.rom.sha256);
+            assert_eq!(seq.rom.bytes, run.rom.bytes);
+            assert_eq!(seq.rom.source_byte_order, run.rom.source_byte_order);
+            assert_eq!(seq.selected(), run.selected());
+            assert_eq!(seq.outcomes, run.outcomes);
             assert_eq!(
-                serde_json::to_vec(&seq.discovery.facts).unwrap(),
-                serde_json::to_vec(&run.discovery.facts).unwrap(),
+                serde_json::to_vec(seq.facts()).unwrap(),
+                serde_json::to_vec(run.facts()).unwrap(),
                 "facts must be bit-for-bit identical for concurrency={concurrency}"
             );
-            assert_eq!(seq.overlay_recovery, run.overlay_recovery);
+            assert_eq!(seq.overlay_recovery(), run.overlay_recovery());
             assert_eq!(
-                run.overlay_recovery.is_some(),
-                run.discovery.selected == DiscoveryStrategy::RecoveredOverlays
+                run.overlay_recovery().is_some(),
+                run.selected() == DiscoveryStrategy::RecoveredOverlays
             );
         }
         seq
@@ -2362,11 +2465,12 @@ mod tests {
         for (label, z64, expected_strategy) in cases {
             let base = assert_seq_and_par_identical(&z64, AutoDiscoveryLimits::default());
             assert_eq!(
-                base.discovery.selected, expected_strategy,
+                base.selected(),
+                expected_strategy,
                 "{label}: unexpected selected strategy"
             );
             let outcome_strategies: Vec<DiscoveryStrategy> =
-                base.discovery.outcomes.iter().map(|o| o.strategy).collect();
+                base.outcomes.iter().map(|o| o.strategy).collect();
             match expected_strategy {
                 DiscoveryStrategy::RecoveredVrom | DiscoveryStrategy::RecoveredOverlays => {
                     assert_eq!(
@@ -2395,29 +2499,31 @@ mod tests {
                 }
                 _ => {}
             }
-            let base_facts = serde_json::to_vec(&base.discovery.facts).unwrap();
+            let base_facts = serde_json::to_vec(base.facts()).unwrap();
 
             for (order_label, encoded) in [("v64", encode_v64(&z64)), ("n64", encode_n64(&z64))] {
                 let other = assert_seq_and_par_identical(&encoded, AutoDiscoveryLimits::default());
                 assert_eq!(
-                    base.discovery.rom.sha256, other.discovery.rom.sha256,
+                    base.rom.sha256, other.rom.sha256,
                     "{label}/{order_label}: normalized ROM sha256 mismatch"
                 );
                 assert_eq!(
-                    base.discovery.selected, other.discovery.selected,
+                    base.selected(),
+                    other.selected(),
                     "{label}/{order_label}: selected strategy mismatch"
                 );
                 assert_eq!(
-                    base.discovery.outcomes, other.discovery.outcomes,
+                    base.outcomes, other.outcomes,
                     "{label}/{order_label}: ordered outcomes mismatch"
                 );
                 assert_eq!(
                     base_facts,
-                    serde_json::to_vec(&other.discovery.facts).unwrap(),
+                    serde_json::to_vec(other.facts()).unwrap(),
                     "{label}/{order_label}: facts mismatch"
                 );
                 assert_eq!(
-                    base.overlay_recovery, other.overlay_recovery,
+                    base.overlay_recovery(),
+                    other.overlay_recovery(),
                     "{label}/{order_label}: overlay recovery mismatch"
                 );
             }
@@ -2446,13 +2552,11 @@ mod tests {
 
         let tie_result = assert_seq_and_par_identical(&tie_rom, AutoDiscoveryLimits::default());
         let vrom_outcome = tie_result
-            .discovery
             .outcomes
             .iter()
             .find(|o| o.strategy == DiscoveryStrategy::RecoveredVrom)
             .expect("VROM outcome recorded");
         let overlay_outcome = tie_result
-            .discovery
             .outcomes
             .iter()
             .find(|o| o.strategy == DiscoveryStrategy::RecoveredOverlays)
@@ -2462,12 +2566,12 @@ mod tests {
         assert_eq!(overlay_outcome.proven_mappings, 2);
         assert_eq!(overlay_outcome.admitted_tables, 1);
         assert_eq!(
-            tie_result.discovery.selected,
+            tie_result.selected(),
             DiscoveryStrategy::RecoveredVrom,
             "exact VROM vs Overlay tie on (proven_mappings, admitted_tables) must stay VROM"
         );
         assert!(
-            tie_result.overlay_recovery.is_none(),
+            tie_result.overlay_recovery().is_none(),
             "non-winning overlay recovery must not be retained when VROM wins"
         );
 
@@ -2483,10 +2587,10 @@ mod tests {
         let overlay_result =
             assert_seq_and_par_identical(&overlay_wins_rom, AutoDiscoveryLimits::default());
         assert_eq!(
-            overlay_result.discovery.selected,
+            overlay_result.selected(),
             DiscoveryStrategy::RecoveredOverlays
         );
-        assert!(overlay_result.overlay_recovery.is_some());
+        assert!(overlay_result.overlay_recovery().is_some());
     }
 
     #[test]
@@ -2540,12 +2644,11 @@ mod tests {
         };
         let detailed = assert_seq_and_par_identical(&bounded, limits);
         let vrom = detailed
-            .discovery
             .outcomes
             .iter()
             .find(|o| o.strategy == DiscoveryStrategy::RecoveredVrom)
             .expect("VROM outcome recorded");
         assert_eq!(vrom.decoded_file_limit_hits, 1);
-        assert_eq!(detailed.discovery.selected, DiscoveryStrategy::RecoveredVrom);
+        assert_eq!(detailed.selected(), DiscoveryStrategy::RecoveredVrom);
     }
 }

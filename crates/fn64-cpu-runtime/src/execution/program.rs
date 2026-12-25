@@ -954,7 +954,7 @@ pub enum ProgramError {
     },
 }
 
-type RunnerBinding = (GeneratedBankFn, Option<ProgramArtifactIdentity>);
+type RunnerBinding = (GeneratedBankFn, Option<ProgramArtifactIdentity>, crate::CodeOrigin);
 
 #[derive(Clone, Copy)]
 struct Link {
@@ -1028,6 +1028,8 @@ impl Successors {
 pub struct BlockProgram {
     pub(super) code: CodeCatalog,
     pub(super) runners: BTreeMap<BankId, RunnerBinding>,
+    resident_gap_bank: Option<BankId>,
+    resident_gaps: Vec<std::ops::Range<u32>>,
     links: Successors,
     pub(super) physical_code: PhysicalCodeCatalog,
     pub(super) mapped_aot: BTreeMap<ExecutionKey, MappedAotBlock>,
@@ -1063,8 +1065,31 @@ impl BlockProgram {
             .register(code)
             .expect("duplicate program bank was checked before catalog registration");
         self.runners
-            .insert(code_bank, (runner.run, runner.artifact_identity));
+            .insert(code_bank, (runner.run, runner.artifact_identity, runner.origin));
         Ok(())
+    }
+
+    /// Mark sorted virtual ranges inside `bank` as [`crate::CodeOrigin::ResidentGap`]
+    /// so runtime accounting separates unproven gap turns from proven resident code.
+    pub fn set_resident_gaps(&mut self, bank: BankId, mut gaps: Vec<std::ops::Range<u32>>) {
+        gaps.sort_by_key(|gap| (gap.start, gap.end));
+        self.resident_gap_bank = Some(bank);
+        self.resident_gaps = gaps;
+    }
+
+    #[inline]
+    fn origin_for(&self, entry: ExecutionKey, runner_origin: crate::CodeOrigin) -> crate::CodeOrigin {
+        if runner_origin == crate::CodeOrigin::ProvenResident
+            && self.resident_gap_bank == Some(entry.bank)
+            && !self.resident_gaps.is_empty()
+        {
+            let pc = entry.pc.get();
+            let after = self.resident_gaps.partition_point(|gap| gap.start <= pc);
+            if after > 0 && pc < self.resident_gaps[after - 1].end {
+                return crate::CodeOrigin::ResidentGap;
+            }
+        }
+        runner_origin
     }
 
     /// Admit one immutable physical code generation for canonical 32-bit
@@ -1176,7 +1201,7 @@ impl BlockProgram {
                 let runner_artifact_identity = self
                     .runners
                     .get(&bank.id)
-                    .and_then(|(_, identity)| *identity)
+                    .and_then(|(_, identity, _)| *identity)
                     .unwrap_or_else(|| {
                         panic!(
                             "block-program release evidence requires a stable artifact identity for generated runner {}",
@@ -1457,12 +1482,16 @@ impl BlockProgram {
         budget: InstructionBudget,
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
-        (run, runner_artifact_identity): RunnerBinding,
+        (run, runner_artifact_identity, runner_origin): RunnerBinding,
     ) -> BlockRun {
-        let result =
-            crate::run_evidence::generated(ctx, entry, runner_artifact_identity.is_some(), |ctx| {
-                run(entry, budget, ctx, mem)
-            });
+        let origin = self.origin_for(entry, runner_origin);
+        let result = crate::run_evidence::generated_with_origin(
+            ctx,
+            entry,
+            runner_artifact_identity.is_some(),
+            origin,
+            |ctx| run(entry, budget, ctx, mem),
+        );
         if !matches!(result.exit, BlockExit::ImageChanged { .. }) {
             self.observe_execution_destination(ExecutionDestinationObservation {
                 destination: entry,

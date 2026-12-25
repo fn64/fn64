@@ -99,10 +99,9 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
     let bytes = super::boot_capture::read_rom_bounded(&args.rom)?;
     let detailed = fn64_discover::run_discovery_auto_detailed(&bytes)
         .map_err(|e| format!("automatic discovery rejected the ROM: {e:?}"))?;
-    let discovery = &detailed.discovery;
     drop(bytes);
     let selection = select(
-        |cfg| run_deterministic_boot_capture(&discovery.rom, cfg).map_err(|e| e.to_string()),
+        |cfg| run_deterministic_boot_capture(&detailed.rom, cfg).map_err(|e| e.to_string()),
         |receipt| capture_unsupported_count(&detailed, receipt),
     );
     let publication = publish(&args.output, &selection);
@@ -113,7 +112,7 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
     println!(
         "{}",
         serde_json::json!({
-            "normalized_rom_sha256": discovery.rom.sha256,
+            "normalized_rom_sha256": detailed.rom.sha256,
             "attempts": selection.attempts,
             "selected_index": selected_index,
         })

@@ -16,7 +16,7 @@
 
 use super::*;
 use fn64_cpu_runtime::{
-    BackedExecutableSpanV1, CodeBank, GeneratedBankFn, PhysicalInvalidationRangeV1,
+    CodeBank, CodeOrigin, DirectMappedSpan, GeneratedBankFn, PhysicalInvalidationRangeV1,
     PrecompiledGeneration, PrecompiledGenerationBackingV1, PrecompiledShard,
 };
 use std::ops::Range;
@@ -27,6 +27,7 @@ pub struct GeneratedBankV1 {
     pub code: CodeBank,
     pub runner: GeneratedBankFn,
     pub artifact: ProgramArtifactIdentity,
+    pub origin: CodeOrigin,
 }
 
 /// The overlay images linked beside one resident bank.
@@ -317,6 +318,7 @@ pub(super) fn adopt_staged(
     }
     let entry = resolver.entry();
 
+    let staged_image_count = staged.images.len() as u64;
     let generations = generation_catalog(&staged.images)?;
     let mut program = BlockProgram::new();
     // The staged program cannot see the replaced program's history setting.
@@ -327,10 +329,13 @@ pub(super) fn adopt_staged(
         program
             .register(
                 bank.code,
-                GeneratedBankRunner::new_with_artifact_identity(id, bank.runner, bank.artifact),
+                GeneratedBankRunner::new_with_artifact_identity(id, bank.runner, bank.artifact)
+                    .with_origin(bank.origin),
             )
             .unwrap_or_else(|error| panic!("registering generated bank {id}: {error}"));
     }
+    program.set_resident_gaps(entry.bank, staged.resident_gaps.clone());
+    fn64_cpu_runtime::record_staged_images(staged_image_count);
     let budget = resolver.program.budget();
     let program = CatalogBlockProgramV1::new(program, entry, budget)
         .unwrap_or_else(|error| panic!("closing the generated overlay program: {error}"));
@@ -356,21 +361,24 @@ fn generation_catalog(
             digest.update(word.to_be_bytes());
         }
         let id = GenerationId::new(bank.get());
+        let span = DirectMappedSpan::new(start, end.get() - start.get()).unwrap_or_else(|error| {
+            panic!("generated overlay {bank} at {start}..{end} is not direct-mapped: {error}")
+        });
         // Nothing outside the digested image can change which code this is, so
         // the generation owns no wider arena.
-        catalog.register(PrecompiledGeneration::new(
-            id,
-            start,
-            end,
-            start,
-            end,
-            digest.finalize().into(),
-            vec![PrecompiledShard::new(bank, start, end)?],
-        )?)?;
-        let physical = direct_rdram_physical_address(start.get())
-            .unwrap_or_else(|| panic!("generated overlay {bank} at {start} is not direct-mapped"));
-        let backing = BackedExecutableSpanV1::new(start, physical, end.get() - start.get())
-            .and_then(|span| PrecompiledGenerationBackingV1::new(id, vec![span]))
+        catalog.register(
+            PrecompiledGeneration::new(
+                id,
+                start,
+                end,
+                start,
+                end,
+                digest.finalize().into(),
+                vec![PrecompiledShard::new(bank, start, end)?],
+            )?
+            .with_origin(image.origin),
+        )?;
+        let backing = PrecompiledGenerationBackingV1::new(id, vec![span.to_backed_executable_span()])
             .unwrap_or_else(|error| panic!("backing generated overlay {bank}: {error}"));
         backings.push(backing);
     }

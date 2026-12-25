@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TRACE_KEYS = ("pump", "field", "vi", "sim", "pi", "si", "ai", "sp", "gfx", "aud", "presents", "present_hash", "rdram")
 # --cpu-trace. See tools/k10-probe/src/cpu_trace.rs.
 CPU_KEYS = tuple(f"cpu_{name}" for name in ("flow", "gpr", "fpu", "exc", "sys", "random", "irq", "icache"))
+CODE_ORIGINS = ("proven_resident", "proven_overlay", "resident_gap", "boot_capture", "play_observed")
 MODES = ("dynamic", "aot")
 WIRE = ROOT / "crates/fn64-runtime/src/multiplayer/wire.rs"
 
@@ -168,6 +169,64 @@ def current(record: dict) -> bool:
     )
 
 
+def valid_native_by_origin(record: dict) -> bool:
+    by_origin = record.get("native_by_origin")
+    charged = record.get("generated_instructions")
+    if not isinstance(by_origin, dict) or type(charged) is not int:
+        return False
+    if set(by_origin) != set(CODE_ORIGINS):
+        return False
+    total = 0
+    for origin in CODE_ORIGINS:
+        entry = by_origin.get(origin)
+        if not isinstance(entry, dict):
+            return False
+        instructions = entry.get("instructions")
+        staged_words = entry.get("staged_words", 0)
+        if (type(instructions) is not int or instructions < 0
+                or type(staged_words) is not int or staged_words < 0):
+            return False
+        total += instructions
+    return total == charged
+
+
+def inconclusive_origins(record: dict, build_record: dict | None = None) -> list[str]:
+    """Origins with staged words compiled into the build but zero retired instructions."""
+    if not valid_native_by_origin(record):
+        return []
+    by_origin = record["native_by_origin"]
+    build_staged: dict[str, int] = {}
+    if isinstance(build_record, dict):
+        overlays = build_record.get("overlays")
+        if isinstance(overlays, dict):
+            if type(overlays.get("staged_words")) is int:
+                build_staged["proven_overlay"] = overlays["staged_words"]
+            if type(overlays.get("staged_gap_words")) is int:
+                build_staged["resident_gap"] = overlays["staged_gap_words"]
+        capture = build_record.get("capture")
+        if isinstance(capture, dict) and type(capture.get("staged_words")) is int:
+            build_staged["boot_capture"] = capture["staged_words"]
+    unused = []
+    for origin in CODE_ORIGINS:
+        entry = by_origin[origin]
+        staged = max(entry.get("staged_words", 0), build_staged.get(origin, 0))
+        if staged > 0 and entry["instructions"] == 0:
+            unused.append(origin)
+    return unused
+
+
+def unused_native_images(record: dict) -> dict | None:
+    images = record.get("native_images")
+    if not isinstance(images, list):
+        return None
+    unused = [img for img in images if isinstance(img, dict) and img.get("instructions") == 0]
+    return {
+        "count": len(unused),
+        "total": len(images),
+        "words": sum(img.get("words", 0) for img in unused if type(img.get("words")) is int),
+    }
+
+
 def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> bool:
     requested = record.get("requested")
     charged = record.get("generated_instructions")
@@ -193,6 +252,7 @@ def complete(record: dict, rows: list[dict] | None, mode: str, fields: int) -> b
         and type(fps) in (int, float) and math.isfinite(fps) and fps > 0
         and math.isclose(fps * elapsed, fields)
         and type(charged) is int and (charged > 0 if mode == "aot" else charged == 0)
+        and (valid_native_by_origin(record) if mode == "aot" else True)
         and (isinstance(profile, str) and bool(profile) if mode == "aot" else profile is None)
         and "trace_error" not in record
         and (rows is None or (
@@ -237,10 +297,18 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
         for rows, record in ((left, dynamic), (right, aot)):
             for row, frame in zip(rows, record["frame_hashes"], strict=True):
                 row["delivered_hash"] = frame
+    build_record = None
+    build_record_path = getattr(args, "build_record", None)
+    if build_record_path is not None:
+        build_record = json.loads(Path(build_record_path).read_bytes())
+    inconclusive = inconclusive_origins(aot, build_record) if completed["aot"] else []
     summary = {
         "timing_stamps": {mode: run.get("timing_stamp") for mode, run in (("dynamic", dynamic), ("aot", aot))},
         "complete": completed, "same_inputs": comparable,
         "fn64_sha": aot.get("fn64_sha"), "profile": aot.get("profile"),
+        "native_by_origin": aot.get("native_by_origin"),
+        "inconclusive_origins": inconclusive,
+        "unused_native_images": unused_native_images(aot),
         "first_vi_or_frame_difference": first_difference(
             left, right, ("field", "vi", "presents", "present_hash") + delivery
         ),
@@ -257,6 +325,7 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
             if "dynamic_vs_aot" in (difference := first_difference(left, right, (key,)) or {})
         }
     if not comparable or not all(completed.values()):
+        summary["verdict"] = "fail"
         return 2, summary
     if args.measure:
         rates = {}
@@ -267,8 +336,16 @@ def compare(args: argparse.Namespace) -> tuple[int, dict]:
             rates[mode] = record["fields_per_second"] if valid else None
         summary["untraced_fields_per_second"] = rates
         if None in rates.values():
+            summary["verdict"] = "fail"
             return 2, summary
-    return int(summary["first_trace_difference"] is not None or bool(summary.get("first_cpu_differences"))), summary
+    if summary["first_trace_difference"] is not None or bool(summary.get("first_cpu_differences")):
+        summary["verdict"] = "mismatch"
+        return 1, summary
+    if inconclusive:
+        summary["verdict"] = "inconclusive"
+        return 3, summary
+    summary["verdict"] = "pass"
+    return 0, summary
 
 
 def main() -> int:
@@ -285,6 +362,7 @@ def main() -> int:
     parser.add_argument("--timeout-secs", type=int, default=300)
     parser.add_argument("--measure", action="store_true", help="repeat complete pairs without trace hashing")
     parser.add_argument("--cpu-trace", action="store_true", help="also compare the CPU state of every field")
+    parser.add_argument("--build-record", type=Path, help="optional build-aot-probe JSON record for staged origin checks")
     args = parser.parse_args()
     if min(args.fields, args.timeout_secs) < 1 or args.out.resolve().is_relative_to(ROOT):
         parser.error("use positive limits and a new private output directory outside the workspace")

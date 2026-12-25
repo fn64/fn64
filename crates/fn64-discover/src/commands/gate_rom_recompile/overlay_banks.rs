@@ -11,7 +11,9 @@
 
 use super::called_functions::{CallTally, CalledFunctions, follow_calls};
 use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
-use fn64_cpu_runtime::{BankId, MAX_DYNAMIC_BLOCK_INSTRUCTIONS};
+use fn64_cpu_runtime::{
+    BankId, CodeOrigin, DirectMappedSpan, GuestPc, MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+};
 use fn64_cpu_runtime_codegen::{TurnBank, TurnBlock};
 use fn64_discover::NormalizedRom;
 use fn64_discover::block_pack::{MaterializedPackedBank, MaterializedPackedBlock};
@@ -25,7 +27,6 @@ const MAX_OVERLAY_WORDS: usize = 512 * 1024;
 /// Bounds generated code on a boot image whose calls lead further than any seen
 /// so far: 256 KiB of guest text, a quarter of what IPL3 copies.
 const MAX_CALLED_WORDS: usize = 64 * 1024;
-const RDRAM_BYTES: u32 = 8 * 1024 * 1024;
 
 /// Shards grow until the first safe cut past this many words. LLVM time rises
 /// faster than linearly in the arms of one function.
@@ -154,6 +155,20 @@ impl OverlayPlan {
     pub(super) fn image_words(&self) -> StagedWords {
         self.images.iter().map(OverlayImage::block).collect()
     }
+
+    pub(super) fn image_origins(&self) -> Vec<CodeOrigin> {
+        self.images.iter().map(|image| image.origin).collect()
+    }
+
+    pub(super) fn staged_words_by_origin(&self) -> [u64; CodeOrigin::COUNT] {
+        let mut counts = [0u64; CodeOrigin::COUNT];
+        counts[CodeOrigin::ProvenResident.index()] = words(&self.resident) as u64;
+        counts[CodeOrigin::ResidentGap.index()] = self.gap_words().staged as u64;
+        for image in &self.images {
+            counts[image.origin.index()] += words(&image.bank) as u64;
+        }
+        counts
+    }
 }
 
 /// How much of the code that a build stages it also runs natively. A word whose
@@ -181,12 +196,13 @@ pub(super) struct ResidentGap {
     code_follows: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct OverlayImage {
     /// Holds one block.
     pub(super) bank: MaterializedPackedBank,
     /// Resident code starts behind it.
-    code_follows: bool,
+    pub(super) code_follows: bool,
+    pub(super) origin: CodeOrigin,
 }
 
 impl ResidentGap {
@@ -551,11 +567,11 @@ fn image_extent(
 }
 
 fn exclusion(rom: &NormalizedRom, extent: &Range<u32>) -> Option<OverlayExclusion> {
-    let physical = extent.start & 0x1fff_ffff..extent.end & 0x1fff_ffff;
-    if !(0x8000_0000..0xa000_0000).contains(&extent.start) || physical.end > RDRAM_BYTES {
+    let byte_len = extent.end.checked_sub(extent.start)?;
+    let Ok(span) = DirectMappedSpan::new(GuestPc::new(extent.start), byte_len) else {
         return Some(OverlayExclusion::NotDirectMapped);
-    }
-    fn64_discover::boot_capture::ipl3_rsp_writeback_overlaps(&rom.bytes, physical)
+    };
+    fn64_discover::boot_capture::ipl3_rsp_writeback_overlaps(&rom.bytes, span.physical_range())
         .then_some(OverlayExclusion::Ipl3Writeback)
 }
 
@@ -630,6 +646,7 @@ fn code_images(
         words.truncate(covered);
         images.push(OverlayImage {
             code_follows: code_follows && open == 0,
+            origin: CodeOrigin::ProvenOverlay,
             bank: MaterializedPackedBank {
                 bank: mapping.bank.clone(),
                 bank_id: dense_aot_artifact_bank_id(

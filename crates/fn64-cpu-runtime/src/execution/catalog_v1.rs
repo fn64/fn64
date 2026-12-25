@@ -93,7 +93,7 @@ impl CatalogBlockProgramV1 {
         generated_runner_source_attestation: Option<GeneratedRunnerSourceAttestationV2>,
     ) -> Result<Self, CatalogBlockProgramErrorV1> {
         Self::validate_entry(&program, entry)?;
-        for (&bank, (_, artifact_identity)) in &program.runners {
+        for (&bank, (_, artifact_identity, _)) in &program.runners {
             if artifact_identity.is_none() {
                 return Err(CatalogBlockProgramErrorV1::MissingRunnerArtifactIdentity { bank });
             }
@@ -169,7 +169,7 @@ impl CatalogBlockProgramV1 {
                 );
             }
         }
-        for (&bank, (_, artifact_identity)) in &program.runners {
+        for (&bank, (_, artifact_identity, _)) in &program.runners {
             let binding = bindings
                 .binary_search_by_key(&bank, |binding| binding.bank)
                 .ok()

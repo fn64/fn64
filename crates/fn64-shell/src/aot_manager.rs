@@ -122,6 +122,60 @@ fn legacy_timing() -> String {
     "block".to_owned()
 }
 
+/// Whether and how the builder compiles startup-capture images.
+/// Defaults to `None` so existing receipts remain compatible with no-capture builds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CapturePolicy {
+    #[default]
+    None,
+    Receipt {
+        word_limit: usize,
+    },
+    LadderV1 {
+        word_limit: usize,
+    },
+}
+
+impl CapturePolicy {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn parse_builder_stamp(raw: &str) -> Self {
+        if raw.is_empty() || raw == "none" {
+            return Self::None;
+        }
+        if let Some(words) = raw.strip_prefix("receipt:") {
+            if let Ok(word_limit) = words.parse::<usize>() {
+                return Self::Receipt { word_limit };
+            }
+        }
+        if let Some(words) = raw.strip_prefix("ladder-v1:") {
+            if let Ok(word_limit) = words.parse::<usize>() {
+                return Self::LadderV1 { word_limit };
+            }
+        }
+        // An unrecognized non-empty capture stamp must never match `None`.
+        Self::Receipt { word_limit: 0 }
+    }
+}
+
+/// Optional digest of an observed execution plan bound into a native build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ObservedPlanDigest(Option<String>);
+
+impl ObservedPlanDigest {
+    fn none() -> Self {
+        Self(None)
+    }
+
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// What a build is a build by. The builder reports it, receipts and failures
 /// record it, and only an equal one counts for this process. Records from
 /// before profile and overlays were kept are another engine's.
@@ -134,7 +188,13 @@ struct Identity {
     profile: String,
     #[serde(default)]
     overlays: String,
+    #[serde(default, skip_serializing_if = "CapturePolicy::is_none")]
+    capture_policy: CapturePolicy,
+    #[serde(default, skip_serializing_if = "ObservedPlanDigest::is_none")]
+    observed_plan_digest: ObservedPlanDigest,
 }
+
+type CacheIdentity = Identity;
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
@@ -176,6 +236,8 @@ struct Cache {
     root: PathBuf,
     revision: String,
     overlays: &'static str,
+    capture_policy: CapturePolicy,
+    observed_plan_digest: ObservedPlanDigest,
 }
 
 impl Cache {
@@ -184,6 +246,8 @@ impl Cache {
             root,
             revision: revision.to_owned(),
             overlays: OVERLAYS,
+            capture_policy: CapturePolicy::None,
+            observed_plan_digest: ObservedPlanDigest::none(),
         }
     }
 
@@ -221,12 +285,14 @@ impl Cache {
         !self.revision.is_empty() && exists(&self.root).unwrap_or(false)
     }
 
-    fn identity(&self) -> Identity {
-        Identity {
+    fn identity(&self) -> CacheIdentity {
+        CacheIdentity {
             timing_revision: fn64_boot_harness::field_replay::TIMING_REVISION.to_owned(),
             engine_revision: self.revision.clone(),
             profile: PROFILE.to_owned(),
             overlays: self.overlays.to_owned(),
+            capture_policy: self.capture_policy,
+            observed_plan_digest: self.observed_plan_digest.clone(),
         }
     }
 
@@ -1808,7 +1874,7 @@ impl BuildLine {
             "fn64.aot-probe.build.v1" => Some(Self::Finished(match value["status"].as_str()? {
                 "built" => BuildRecord::Built {
                     rom_sha256: text("rom_sha256"),
-                    identity: Identity {
+                    identity: CacheIdentity {
                         timing_revision: if value.get("timing_revision").is_none() {
                             legacy_timing()
                         } else {
@@ -1817,6 +1883,18 @@ impl BuildLine {
                         engine_revision: text("fn64_sha"),
                         profile: text("profile"),
                         overlays: text("overlay_policy"),
+                        capture_policy: value
+                            .get("capture")
+                            .and_then(|v| v.as_str())
+                            .map(CapturePolicy::parse_builder_stamp)
+                            .unwrap_or_default(),
+                        observed_plan_digest: ObservedPlanDigest(
+                            value
+                                .get("observed_plan_digest")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        ),
                     },
                     dirty: text("dirty"),
                     build_secs: value["build_secs"].as_f64()?,
@@ -2735,6 +2813,52 @@ pub(crate) mod tests {
             assert!(matches!(made.standing(&sha), Standing::Failed(_)));
             assert_eq!(wanted.standing(&sha), Standing::Current);
         }
+    }
+
+    #[test]
+    fn cache_identity_misses_when_capture_policy_or_observed_plan_changes() {
+        let bench = Bench::new(&format!("game plain\n{BUILT}"));
+        let rom = bench.rom("a.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let plain = bench.cache(REVISION);
+        let manager = manager_with(
+            bench.dir.path(),
+            plain.clone(),
+            BesideGame::Hold,
+            Play::Nothing,
+            || {},
+        );
+        manager.shelve(shelf(&[(&rom, Source::Played)]));
+        until("ready", || manager.phase(&rom) == Some(Phase::Ready));
+
+        // Existing receipts without capture/observed fields stay valid for default policy.
+        let mut receipt: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(plain.receipt(&sha)).unwrap()).unwrap();
+        receipt.as_object_mut().unwrap().remove("capture_policy");
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_plan_digest");
+        std::fs::write(plain.receipt(&sha), receipt.to_string()).unwrap();
+        assert_eq!(plain.standing(&sha), Standing::Current);
+        assert!(plain.lookup(&sha).is_some());
+
+        // Changing capture_policy or observed_plan_digest produces a clean cache miss.
+        let with_capture = Cache {
+            capture_policy: CapturePolicy::LadderV1 {
+                word_limit: 32 * 1024,
+            },
+            ..plain.clone()
+        };
+        assert_eq!(with_capture.standing(&sha), Standing::Stale);
+        assert!(with_capture.lookup(&sha).is_none());
+
+        let with_observed = Cache {
+            observed_plan_digest: ObservedPlanDigest(Some("a".repeat(64))),
+            ..plain.clone()
+        };
+        assert_eq!(with_observed.standing(&sha), Standing::Stale);
+        assert!(with_observed.lookup(&sha).is_none());
     }
 
     /// Apps before #1041 built with `--overlays dynamic`.

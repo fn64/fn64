@@ -1202,12 +1202,21 @@
             assert_eq!(fetch(GuestPc::new(VA.get() + 4), &b, 0x40), Ok(12));
             assert_eq!(fetch(VA, &a, 0x40), Ok(11));
         });
+        let mut expected_native = crate::NativeCounts::default();
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenOverlay)
+            .activations = 4;
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenOverlay)
+            .retirements = 3;
+        expected_native.adopted_images = 2;
         assert_eq!(
             receipt.counts(),
             &crate::CpuRunCounts {
                 generation_misses: 2,
                 generation_misses_after_dma: 1,
                 code_replacements: 2,
+                native: expected_native,
                 ..Default::default()
             }
         );
@@ -1300,11 +1309,23 @@
                 1
             );
         });
+        let mut expected_native = crate::NativeCounts::default();
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenResident)
+            .entries = 1;
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenResident)
+            .instructions = 1;
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenOverlay)
+            .activations = 1;
+        expected_native.adopted_images = 1;
         assert_eq!(
             receipt.counts(),
             &crate::CpuRunCounts {
                 verified_aot_entries: 1,
                 verified_indirect_transfers: 1,
+                native: expected_native,
                 ..Default::default()
             }
         );

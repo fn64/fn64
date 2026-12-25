@@ -66,6 +66,7 @@ use fn64_discover::closure::{
     classified_destinations, scoreboard, unbacked_target_stubs, unsupported_destination_audit_v1,
     ClosureScoreboard, DestinationClass, UnbackedTargetStubs,
 };
+#[cfg(test)]
 use fn64_discover::delta_vote::DeltaVoteConfig;
 use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
 use fn64_discover::facts::{FunctionEntryEvidence, ProofState};
@@ -80,13 +81,17 @@ use fn64_discover::overlay_recipe::{
     admitted_overlay_load_recipes_v1, OverlayLoadRecipeV1, OverlayRecipeError,
     OVERLAY_RECIPE_SCHEMA_V1,
 };
-use fn64_discover::overlay_regions::{recover_overlay_regions, OverlayRecovery, SearchConfig};
+use fn64_discover::overlay_regions::OverlayRecovery;
+#[cfg(test)]
+use fn64_discover::overlay_regions::{recover_overlay_regions, SearchConfig};
 use fn64_discover::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
 use fn64_discover::snapshot::{
     compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
     MultiBankCompositionLimits, ValidatedComposedSnapshotsV2,
 };
-use fn64_discover::{required_env_path, DiscoveryStrategy, Fact, FactDb, RomAddressSpace};
+use fn64_discover::{required_env_path, Fact, FactDb, RomAddressSpace};
+#[cfg(test)]
+use fn64_discover::DiscoveryStrategy;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,8 +228,7 @@ fn run_impl() -> Result<(), String> {
     let detailed =
         fn64_discover::run_discovery_auto_with_options_detailed(&rom_bytes, discovery_options)
             .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
-    let rom = detailed.discovery.rom;
-    let facts = detailed.discovery.facts;
+    let rom = detailed.rom;
     let boot_capture_receipt = match std::env::var("FN64_BOOT_CAPTURE_RECEIPT") {
         Ok(raw_path) => Some(load_validated_boot_capture_receipt(&raw_path, &rom)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -233,13 +237,7 @@ fn run_impl() -> Result<(), String> {
         }
     };
 
-    let prepared = prepare_rom_recompile(
-        &rom,
-        facts,
-        detailed.discovery.selected,
-        detailed.overlay_recovery.as_ref(),
-        boot_capture_receipt.as_ref(),
-    )?;
+    let prepared = prepare_rom_recompile(&rom, detailed.outcome, boot_capture_receipt.as_ref())?;
     let pack_json = prepared.pack_json_bytes()?;
     let PreparedRomRecompile {
         resident,
@@ -580,23 +578,21 @@ pub(super) fn capture_unsupported_count(
     detailed: &fn64_discover::AutoDiscoveryDetailed,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<u64, String> {
-    prepare_rom_recompile(
-        &detailed.discovery.rom,
-        detailed.discovery.facts.clone(),
-        detailed.discovery.selected,
-        detailed.overlay_recovery.as_ref(),
-        Some(receipt),
-    )
-    .map(|prepared| prepared.blocking_unsupported)
+    prepare_rom_recompile(&detailed.rom, detailed.outcome.clone(), Some(receipt))
+        .map(|prepared| prepared.blocking_unsupported)
 }
 
 fn prepare_rom_recompile(
     rom: &fn64_discover::NormalizedRom,
-    mut facts: FactDb,
-    selected_strategy: DiscoveryStrategy,
-    overlay_recovery: Option<&OverlayRecovery>,
+    outcome: fn64_discover::DiscoveryOutcome,
     boot_capture_receipt: Option<&BootCaptureReceiptV1>,
 ) -> Result<PreparedRomRecompile, String> {
+    let (mut facts, overlay_recovery) = match outcome {
+        fn64_discover::DiscoveryOutcome::RecoveredOverlays { facts, recovery } => {
+            (facts, Some(recovery))
+        }
+        other => (other.into_facts(), None),
+    };
     if let Some(receipt) = boot_capture_receipt {
         validate_boot_capture_receipt(receipt, rom)
             .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
@@ -690,7 +686,7 @@ fn prepare_rom_recompile(
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
     let compose_start = std::time::Instant::now();
     let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
-        if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks {
+        if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
             let captured_banks =
                 boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
             compose_catalog_bound_overlay_snapshots(
@@ -698,7 +694,7 @@ fn prepare_rom_recompile(
                 &facts,
                 &physical,
                 &inputs,
-                overlay_recovery,
+                recovery,
                 captured_banks,
             )?
         } else {
@@ -778,49 +774,25 @@ fn print_scoreboard(label: &str, board: &ClosureScoreboard) {
     println!("  total_destinations={}", board.total_destinations);
 }
 
-#[cfg(test)]
-thread_local! {
-    static OVERLAY_RECOVERY_REDERIVE_CALLS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-}
-
-/// Compose an AKI-family overlay ROM (`DiscoveryStrategy::RecoveredOverlays`)
+/// Compose an AKI-family overlay ROM (`DiscoveryOutcome::RecoveredOverlays`)
 /// through the catalog-bound direct-transfer fixed point, so cross-bank
 /// authority (a proven call from the boot bank landing at an overlay's load
 /// address) can reach each overlay's blocks. See the call site in `run()` for
 /// why the single-pass composer cannot do this at all.
 ///
-/// Reuses the winning `OverlayRecovery` already produced by
-/// `run_discovery_auto_detailed` when supplied, avoiding a duplicate ROM scan,
-/// re-normalization, and duplicate Phase 3 harvest. Only direct callers that
-/// do not supply the precomputed recovery (e.g. synthetic unit tests) fall back
-/// to running `recover_overlay_regions` over normalized `&rom.bytes` directly.
+/// Consumes the winning [`OverlayRecovery`] carried directly inside
+/// [`fn64_discover::DiscoveryOutcome::RecoveredOverlays`], eliminating duplicate
+/// ROM scans, re-normalization, and strategy/recovery mismatches by type.
 fn compose_catalog_bound_overlay_snapshots(
     rom: &fn64_discover::NormalizedRom,
     facts: &FactDb,
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
-    precomputed_recovery: Option<&OverlayRecovery>,
+    recovery: &OverlayRecovery,
     captured_banks: &[BootCaptureBankV1],
 ) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
-    let owned_recovery;
-    let (recovery, overlay_recovery_secs, overlay_recovery_reused) =
-        if let Some(recovery) = precomputed_recovery {
-            (recovery, 0.0, true)
-        } else {
-            #[cfg(test)]
-            OVERLAY_RECOVERY_REDERIVE_CALLS.with(|count| count.set(count.get() + 1));
-            let search = SearchConfig::aki_family();
-            let delta_vote = DeltaVoteConfig::default();
-            // Always feed normalized big-endian `.z64` bytes (`&rom.bytes`) to
-            // both recovery and every descriptor reader so `.v64`/`.n64` inputs
-            // behave identically to `.z64`.
-            let overlay_recovery_start = std::time::Instant::now();
-            owned_recovery =
-                recover_overlay_regions(&rom.bytes, &search, &delta_vote, search.min_records);
-            let overlay_recovery_secs = overlay_recovery_start.elapsed().as_secs_f64();
-            (&owned_recovery, overlay_recovery_secs, false)
-        };
+    let overlay_recovery_secs = 0.0;
+    let overlay_recovery_reused = true;
     let overlay_banks: Vec<&PhysicalBank> = physical
         .iter()
         .filter(|bank| bank.bank != BOOT_BANK)
@@ -3710,7 +3682,7 @@ mod tests {
             auto.facts.proven_bank_images().is_empty(),
             "synthetic zero-IPL3 fixture has no statically proven overlay mapping"
         );
-        let selected_strategy = auto.selected;
+        let _selected_strategy = auto.selected;
         let rom = auto.rom;
 
         let make_boot_facts = || {
@@ -3749,8 +3721,14 @@ mod tests {
             facts
         };
 
-        let baseline =
-            prepare_rom_recompile(&rom, make_boot_facts(), selected_strategy, None, None).unwrap();
+        let baseline = prepare_rom_recompile(
+            &rom,
+            fn64_discover::DiscoveryOutcome::BootBankOnly {
+                facts: make_boot_facts(),
+            },
+            None,
+        )
+        .unwrap();
         assert_eq!(baseline.board.unsupported, 1);
         assert_eq!(
             baseline
@@ -3835,9 +3813,9 @@ mod tests {
         //     succeeds with `0` unsupported destinations!
         let prepared = prepare_rom_recompile(
             &rom,
-            make_boot_facts(),
-            selected_strategy,
-            None,
+            fn64_discover::DiscoveryOutcome::BootBankOnly {
+                facts: make_boot_facts(),
+            },
             Some(&loaded),
         )
         .unwrap();
@@ -3867,17 +3845,25 @@ mod tests {
         assert!(driver_rust.contains("0x80000400"));
         assert!(driver_rust.contains("0x80200000"));
 
-        // (e) `DiscoveryStrategy::RecoveredOverlays` with only `boot` proven
+        // (e) `DiscoveryOutcome::RecoveredOverlays` with only `boot` proven
         //     (`has_overlay_banks == false`) admits a boot-capture receipt
         //     via the single-pass composition path. With a proven overlay
         //     bank the receipt is no longer refused outright: it reaches the
         //     catalog-bound overlay path, which this fixture cannot satisfy
         //     (no descriptor table), so it must still fail closed there.
+        let search = SearchConfig::aki_family();
+        let empty_recovery = recover_overlay_regions(
+            &rom.bytes,
+            &search,
+            &DeltaVoteConfig::default(),
+            search.min_records,
+        );
         let boot_only_overlay_strategy = prepare_rom_recompile(
             &rom,
-            make_boot_facts(),
-            DiscoveryStrategy::RecoveredOverlays,
-            None,
+            fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+                facts: make_boot_facts(),
+                recovery: Box::new(empty_recovery.clone()),
+            },
             Some(&loaded),
         )
         .expect("RecoveredOverlays without proven overlay banks must admit boot-capture receipt");
@@ -3903,9 +3889,10 @@ mod tests {
             .unwrap();
         let err = prepare_rom_recompile(
             &rom,
-            facts_with_overlay,
-            DiscoveryStrategy::RecoveredOverlays,
-            None,
+            fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+                facts: facts_with_overlay,
+                recovery: Box::new(empty_recovery),
+            },
             Some(&loaded),
         )
         .err()
@@ -4022,7 +4009,7 @@ mod tests {
                 .unwrap();
         };
 
-        let snapshot_pipeline = |bytes: &[u8], concurrency: usize, reuse_recovery: bool| {
+        let snapshot_pipeline = |bytes: &[u8], concurrency: usize, fresh_recovery: bool| {
             let detailed = run_discovery_auto_with_options_detailed(
                 bytes,
                 AutoDiscoveryOptions {
@@ -4031,33 +4018,28 @@ mod tests {
                 },
             )
             .expect("synthetic overlay ROM discovers");
-            assert_eq!(
-                detailed.discovery.selected,
-                DiscoveryStrategy::RecoveredOverlays
-            );
-            assert!(detailed.overlay_recovery.is_some());
-
-            let mut facts = detailed.discovery.facts.clone();
-            seed_boot_bank(&mut facts);
-
-            OVERLAY_RECOVERY_REDERIVE_CALLS.with(|c| c.set(0));
-            let recovery_arg = reuse_recovery
-                .then_some(detailed.overlay_recovery.as_ref())
-                .flatten();
-            let prepared = prepare_rom_recompile(
-                &detailed.discovery.rom,
-                facts,
-                detailed.discovery.selected,
-                recovery_arg,
-                None,
-            )
-            .expect("synthetic overlay ROM prepares");
-            let rederive_calls = OVERLAY_RECOVERY_REDERIVE_CALLS.with(std::cell::Cell::get);
-            assert_eq!(rederive_calls, usize::from(!reuse_recovery));
-            assert_eq!(prepared.timings.overlay_recovery_reused, reuse_recovery);
-            if reuse_recovery {
-                assert_eq!(prepared.timings.overlay_recovery_secs, 0.0);
+            assert_eq!(detailed.selected(), DiscoveryStrategy::RecoveredOverlays);
+            let mut outcome = detailed.outcome.clone();
+            seed_boot_bank(outcome.facts_mut());
+            if fresh_recovery {
+                let search = SearchConfig::aki_family();
+                let delta_vote = DeltaVoteConfig::default();
+                let recomputed = recover_overlay_regions(
+                    &detailed.rom.bytes,
+                    &search,
+                    &delta_vote,
+                    search.min_records,
+                );
+                outcome = fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+                    facts: outcome.into_facts(),
+                    recovery: Box::new(recomputed),
+                };
             }
+
+            let prepared = prepare_rom_recompile(&detailed.rom, outcome, None)
+                .expect("synthetic overlay ROM prepares");
+            assert!(prepared.timings.overlay_recovery_reused);
+            assert_eq!(prepared.timings.overlay_recovery_secs, 0.0);
             assert!(!prepared.overlay_text.is_empty());
 
             let resident = prepared
@@ -4066,7 +4048,7 @@ mod tests {
                 .find(|bank| bank.bank == prepared.resident)
                 .expect("resident bank materialized");
             let plan = overlay_banks::plan(&overlay_banks::OverlayPlanInput {
-                rom: &detailed.discovery.rom,
+                rom: &detailed.rom,
                 physical: &prepared.physical,
                 resident,
                 materialized: &prepared.materialized,
@@ -4084,10 +4066,12 @@ mod tests {
             let unit_boundaries: Vec<Vec<usize>> =
                 units.iter().map(|u| u.shard_indices.clone()).collect();
             let pack_json = prepared.pack_json_bytes().unwrap();
+            let selected = detailed.selected();
+            let facts_bytes = serde_json::to_vec(detailed.facts()).unwrap();
             (
-                detailed.discovery.selected,
-                detailed.discovery.outcomes,
-                serde_json::to_vec(&detailed.discovery.facts).unwrap(),
+                selected,
+                detailed.outcomes,
+                facts_bytes,
                 prepared.overlay_text,
                 prepared.board,
                 pack_json,
@@ -4108,11 +4092,11 @@ mod tests {
             word.reverse();
         }
 
-        let seq_rederived = snapshot_pipeline(&z64, 1, false);
-        let seq_reused = snapshot_pipeline(&z64, 1, true);
-        let par_reused_z64 = snapshot_pipeline(&z64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
-        let par_reused_v64 = snapshot_pipeline(&v64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
-        let par_reused_n64 = snapshot_pipeline(&n64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, true);
+        let seq_rederived = snapshot_pipeline(&z64, 1, true);
+        let seq_reused = snapshot_pipeline(&z64, 1, false);
+        let par_reused_z64 = snapshot_pipeline(&z64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, false);
+        let par_reused_v64 = snapshot_pipeline(&v64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, false);
+        let par_reused_n64 = snapshot_pipeline(&n64, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY, false);
 
         assert_eq!(seq_rederived, seq_reused);
         assert_eq!(seq_rederived, par_reused_z64);

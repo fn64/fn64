@@ -2,11 +2,13 @@
 //! Source: docs/UNIVERSAL-RUNTIME-PLAN.md, CPU dispatch and generation admission.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    BankId, BlockExit, BlockRun, CpuFault, CpuFaultKind, ExecutionKey, GuestPc, RecompContext,
+    BankId, BlockExit, BlockRun, CodeOrigin, CpuFault, CpuFaultKind, ExecutionKey, GuestPc,
+    NativeCounts, RecompContext,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -22,6 +24,7 @@ pub struct CpuRunCounts {
     pub dev_interpreter_entries: u64,
     pub dynamic_mapped_entries: u64,
     pub unidentified_runner_entries: u64,
+    pub native: NativeCounts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -55,6 +58,7 @@ pub(crate) struct RunState {
     pub counts: CpuRunCounts,
     pub dma_words: Vec<bool>,
     pub images: Vec<(Range<u32>, crate::GenerationId)>,
+    pub adopted_generations: BTreeSet<crate::GenerationId>,
 }
 
 thread_local! {
@@ -242,12 +246,33 @@ pub(crate) fn issued(target: u32) -> Option<PendingTransfer> {
     pending
 }
 
+/// Record how many guarded overlay/capture images were staged for the active
+/// run measurement. No-op outside [`measure_cpu_run`].
+pub fn record_staged_images(count: u64) {
+    observe(|state| {
+        state.counts.native.staged_images += count;
+    });
+}
+
 /// Take provenance before calling the runner. The target can itself end
 /// with another indirect transfer, including a jump back to the same PC.
 pub(crate) fn generated(
     ctx: &mut RecompContext,
     entry: ExecutionKey,
     identified: bool,
+    run: impl FnOnce(&mut RecompContext) -> BlockRun,
+) -> BlockRun {
+    generated_with_origin(ctx, entry, identified, CodeOrigin::ProvenResident, run)
+}
+
+/// [`generated`] with explicit [`CodeOrigin`] accounting so proven resident
+/// code, resident gaps, proven overlays, and boot-captured images are never
+/// conflated in [`CpuRunCounts::native`].
+pub(crate) fn generated_with_origin(
+    ctx: &mut RecompContext,
+    entry: ExecutionKey,
+    identified: bool,
+    origin: CodeOrigin,
     run: impl FnOnce(&mut RecompContext) -> BlockRun,
 ) -> BlockRun {
     ctx.provenance.failed_fetch = None;
@@ -263,6 +288,9 @@ pub(crate) fn generated(
         ctx.provenance.indirect = pending;
         observe(|state| state.counts.declined_turns += 1);
         return result;
+    }
+    if matches!(result.exit, BlockExit::ImageChanged { .. }) {
+        observe(|state| state.counts.native.image_changed_exits += 1);
     }
     if let BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) = result.exit {
         unsupported(ctx, fault);
@@ -280,6 +308,9 @@ pub(crate) fn generated(
         return result;
     }
     observe(|state| {
+        let origin_counts = state.counts.native.origin_mut(origin);
+        origin_counts.instructions += u64::from(result.instructions);
+        origin_counts.entries += 1;
         if identified {
             state.counts.verified_aot_entries += 1;
             if pending.is_some_and(|pending| pending.run == state.id) {
@@ -295,7 +326,14 @@ pub(crate) fn generated(
 impl RunState {
     // Keep the last verified owner across invalidation. A successful retry
     // can enter the replacement at a different PC within the same image.
-    pub fn activate_image(&mut self, image: Range<u32>, id: crate::GenerationId) {
+    pub fn activate_image(
+        &mut self,
+        image: Range<u32>,
+        id: crate::GenerationId,
+        origin: CodeOrigin,
+        newly_activated: bool,
+        retired_origins: &[CodeOrigin],
+    ) {
         let mut replaced = false;
         let mut suffix = None;
         self.images.retain_mut(|(old, owner)| {
@@ -316,6 +354,19 @@ impl RunState {
         self.images.extend(suffix);
         self.images.push((image, id));
         self.counts.code_replacements += u64::from(replaced);
+        if newly_activated {
+            self.counts.native.origin_mut(origin).activations += 1;
+        }
+        if self.adopted_generations.insert(id) {
+            self.counts.native.adopted_images += 1;
+        }
+        self.retire_images(retired_origins);
+    }
+
+    pub fn retire_images(&mut self, retired_origins: &[CodeOrigin]) {
+        for &origin in retired_origins {
+            self.counts.native.origin_mut(origin).retirements += 1;
+        }
     }
 }
 
@@ -368,12 +419,18 @@ mod tests {
                 BlockRun::new(BlockExit::Yield(entry), 1)
             });
         });
+        let mut expected_native = NativeCounts::default();
+        expected_native.origin_mut(CodeOrigin::ProvenResident).entries = 1;
+        expected_native
+            .origin_mut(CodeOrigin::ProvenResident)
+            .instructions = 1;
         assert_eq!(
             receipt.counts(),
             &CpuRunCounts {
                 verified_aot_entries: 1,
                 verified_indirect_transfers: 1,
                 declined_turns: 1,
+                native: expected_native,
                 ..Default::default()
             }
         );
@@ -453,12 +510,18 @@ mod tests {
             assert!(matches!(dispatch(0x8000_0048, 2), BlockExit::Checkpoint(_)));
             assert!(matches!(dispatch(0x8000_004c, 3), BlockExit::Fault(_)));
         });
+        let mut expected_native = NativeCounts::default();
+        expected_native.origin_mut(CodeOrigin::ProvenResident).entries = 142;
+        expected_native
+            .origin_mut(CodeOrigin::ProvenResident)
+            .instructions = 214;
         assert_eq!(
             receipt.counts(),
             &CpuRunCounts {
                 verified_aot_entries: 142,
                 verified_indirect_transfers: 70,
                 unsupported_destinations: 1,
+                native: expected_native,
                 ..Default::default()
             }
         );
@@ -613,11 +676,17 @@ mod tests {
                 (TARGET, 2)
             ]
         );
+        let mut expected_native = NativeCounts::default();
+        expected_native.origin_mut(CodeOrigin::ProvenResident).entries = 4;
+        expected_native
+            .origin_mut(CodeOrigin::ProvenResident)
+            .instructions = 7;
         assert_eq!(
             receipt.counts(),
             &CpuRunCounts {
                 verified_aot_entries: 4,
                 verified_indirect_transfers: 1,
+                native: expected_native,
                 ..Default::default()
             }
         );
@@ -764,5 +833,57 @@ mod tests {
         );
         println!("{}", serde_json::to_string(&receipt).unwrap());
         assert_eq!(measure_cpu_run(|| ()).1.counts(), &CpuRunCounts::default());
+    }
+
+    #[test]
+    fn a_gap_turn_is_not_proven_resident() {
+        const PROVEN_PC: GuestPc = GuestPc::new(0x8000_1000);
+        const GAP_PC: GuestPc = GuestPc::new(0x8000_1010);
+        let bank = BankId::new(1);
+        let mut program = BlockProgram::new();
+        program
+            .register(
+                CodeBank::from_spans(
+                    bank,
+                    vec![
+                        crate::CodeSpan::new(bank, PROVEN_PC, vec![0x2402_0001]).unwrap(),
+                        crate::CodeSpan::new(bank, GAP_PC, vec![0x2402_0002, 0x2402_0003]).unwrap(),
+                    ],
+                )
+                .unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    |entry, _, _, _| {
+                        let count = if entry.pc == GAP_PC { 2 } else { 1 };
+                        BlockRun::new(BlockExit::Yield(entry), count)
+                    },
+                    ProgramArtifactIdentity::new([9; 32]),
+                ),
+            )
+            .unwrap();
+        program.set_resident_gaps(bank, vec![GAP_PC.get()..GAP_PC.get() + 8]);
+
+        let mut ctx = RecompContext::new();
+        let mut mem = Rdram::new(&mut []);
+        let budget = InstructionBudget::new(4).unwrap();
+        let (_, receipt) = measure_cpu_run(|| {
+            program.run(ExecutionKey::new(bank, GAP_PC), budget, &mut ctx, &mut mem);
+        });
+        let native = &receipt.counts().native;
+        assert_eq!(native.origin(CodeOrigin::ProvenResident).instructions, 0);
+        assert_eq!(native.origin(CodeOrigin::ProvenResident).entries, 0);
+        assert_eq!(native.origin(CodeOrigin::ResidentGap).instructions, 2);
+        assert_eq!(native.origin(CodeOrigin::ResidentGap).entries, 1);
+        assert_eq!(native.proven_instructions(), 0);
+        assert_eq!(native.guarded_instructions(), 2);
+
+        let (_, both) = measure_cpu_run(|| {
+            program.run(ExecutionKey::new(bank, PROVEN_PC), budget, &mut ctx, &mut mem);
+            program.run(ExecutionKey::new(bank, GAP_PC), budget, &mut ctx, &mut mem);
+        });
+        let native = &both.counts().native;
+        assert_eq!(native.origin(CodeOrigin::ProvenResident).instructions, 1);
+        assert_eq!(native.origin(CodeOrigin::ResidentGap).instructions, 2);
+        assert_eq!(native.total_instructions(), 3);
     }
 }

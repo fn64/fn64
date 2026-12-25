@@ -68,6 +68,7 @@ impl PrecompiledShard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecompiledGeneration {
     id: GenerationId,
+    origin: crate::CodeOrigin,
     image_start: GuestPc,
     image_end: GuestPc,
     invalidation_start: GuestPc,
@@ -154,6 +155,7 @@ impl PrecompiledGeneration {
         }
         Ok(Self {
             id,
+            origin: crate::CodeOrigin::ProvenOverlay,
             image_start,
             image_end,
             invalidation_start,
@@ -161,6 +163,15 @@ impl PrecompiledGeneration {
             expected_sha256,
             shards,
         })
+    }
+
+    pub const fn with_origin(mut self, origin: crate::CodeOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub const fn origin(&self) -> crate::CodeOrigin {
+        self.origin
     }
 
     pub const fn id(&self) -> GenerationId {
@@ -943,10 +954,23 @@ impl PrecompiledGenerationCatalog {
         self.active = replacement;
         retired.sort_unstable();
         retired.dedup();
+        let retired_origins: Vec<crate::CodeOrigin> = retired
+            .iter()
+            .filter(|&&id| id != selected_generation.id)
+            .filter_map(|&id| {
+                self.generations
+                    .iter()
+                    .find(|generation| generation.id == id)
+                    .map(|generation| generation.origin)
+            })
+            .collect();
         crate::run_evidence::observe(|state| {
             state.activate_image(
                 selected_generation.image_start.get()..selected_generation.image_end.get(),
                 selected_generation.id,
+                selected_generation.origin,
+                !already_active,
+                &retired_origins,
             );
         });
         Ok(GenerationResolution {
@@ -1459,10 +1483,22 @@ impl BackedPrecompiledGenerationCatalogV1 {
         if !invalidated.is_empty() {
             self.revision += 1;
             let generations = &self.catalog.generations;
+            let invalidated_origins: Vec<crate::CodeOrigin> = invalidated
+                .iter()
+                .filter_map(|&id| {
+                    generations
+                        .iter()
+                        .find(|generation| generation.id == id)
+                        .map(|generation| generation.origin)
+                })
+                .collect();
             self.catalog.active.retain(|active| {
                 invalidated
                     .binary_search(&generations[active.generation].id)
                     .is_err()
+            });
+            crate::run_evidence::observe(|state| {
+                state.retire_images(&invalidated_origins);
             });
         }
         Ok(invalidated)

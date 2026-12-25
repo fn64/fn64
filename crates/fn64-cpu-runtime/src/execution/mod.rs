@@ -1248,6 +1248,7 @@ pub struct GeneratedBankRunner {
     bank: BankId,
     run: GeneratedBankFn,
     artifact_identity: Option<ProgramArtifactIdentity>,
+    origin: crate::CodeOrigin,
 }
 
 impl GeneratedBankRunner {
@@ -1261,6 +1262,7 @@ impl GeneratedBankRunner {
             bank,
             run,
             artifact_identity: None,
+            origin: crate::CodeOrigin::ProvenResident,
         }
     }
 
@@ -1276,7 +1278,17 @@ impl GeneratedBankRunner {
             bank,
             run,
             artifact_identity: Some(artifact_identity),
+            origin: crate::CodeOrigin::ProvenResident,
         }
+    }
+
+    pub const fn with_origin(mut self, origin: crate::CodeOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub const fn origin(self) -> crate::CodeOrigin {
+        self.origin
     }
 
     pub const fn bank(self) -> BankId {

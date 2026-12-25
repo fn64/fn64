@@ -286,11 +286,16 @@ their words, the refused ones, and in `over_limit` those met but left out at
 The build also says the last on stderr. `staged_words` and `staged_gap_words` are all words of
 the images and the gaps, including those only the dynamic lane runs.
 `native_words` and `native_gap_words` are the ones that a native turn runs. None of
-them says how much a game runs. For that, the probe prints
-`[aot-overlays] gap_instructions=N overlay_instructions=N images=[…]` after the
-run, with one count for each image in plan order. `generated_instructions` holds
-both and the proven resident code. If the install can't use the images, it says so
-on stderr with the reason, and they run in the dynamic runtime.
+them says how much a game runs. For that, the probe writes machine-readable
+`native_by_origin` (every `CodeOrigin`: `proven_resident`, `proven_overlay`,
+`resident_gap`, `boot_capture`, `play_observed`, with `instructions` and
+`staged_words`, whose instructions sum to `generated_instructions`) and
+`native_images` (one row per staged image in plan order) into its K10 JSON
+record, and still prints `[aot-overlays] gap_instructions=N overlay_instructions=N images=[…]`.
+`scripts/compare-aot-fields.py` fails a row missing any origin count and marks a
+matching run `inconclusive` (exit 3) when a compiled origin staged words but
+retired zero instructions. If the install can't use the images, it says so on
+stderr with the reason, and they run in the dynamic runtime.
 
 A native build turns off execution-destination history, because the adopted
 program replaces the one `--sample-wait-pc` configured.

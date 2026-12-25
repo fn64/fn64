@@ -136,6 +136,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ("src/idle_spin.rs", include_bytes!("idle_spin.rs")),
     ("src/interp.rs", include_bytes!("interp.rs")),
     ("src/lib.rs", include_bytes!("lib.rs")),
+    ("src/origin.rs", include_bytes!("origin.rs")),
     ("src/rom_image.rs", include_bytes!("rom_image.rs")),
     ("src/run_evidence.rs", include_bytes!("run_evidence.rs")),
     ("src/runtime/cop0.rs", include_bytes!("runtime/cop0.rs")),
@@ -354,9 +355,16 @@ pub mod idle_spin;
 pub mod interp;
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]
 mod interp;
+pub mod origin;
+pub use origin::{
+    AddressSpan, CodeOrigin, DirectMappedSpan, DirectMappedSpanError, NativeCounts,
+    NativeOriginCounts, OriginCounts, TlbMappedSpan, TlbMappedSpanError,
+};
 pub mod rom_image;
 mod run_evidence;
-pub use run_evidence::{measure_cpu_run, CpuRunCounts, CpuRunMode, CpuRunReceipt};
+pub use run_evidence::{
+    measure_cpu_run, record_staged_images, CpuRunCounts, CpuRunMode, CpuRunReceipt,
+};
 pub mod runtime;
 mod semantic;
 pub mod span;

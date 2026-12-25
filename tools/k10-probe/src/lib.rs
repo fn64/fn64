@@ -339,12 +339,23 @@ fn host_audio() -> Option<Box<dyn fn64_audio::AudioBackend>> {
     }
 }
 
+/// Per-image native execution counter supplied by a generated AOT probe driver.
+pub struct NativeImageCounter {
+    pub origin: fn64_cpu_runtime::CodeOrigin,
+    pub start: u32,
+    pub end: u32,
+    pub instructions: &'static std::sync::atomic::AtomicU64,
+}
+
 pub struct GeneratedProbe {
     pub program: GeneratedProgram,
     pub profile: &'static str,
     pub fn64_sha: &'static str,
     pub dirty: &'static str,
     pub charged: &'static std::sync::atomic::AtomicU64,
+    pub gap_charged: Option<&'static std::sync::atomic::AtomicU64>,
+    pub staged_words_by_origin: [u64; fn64_cpu_runtime::CodeOrigin::COUNT],
+    pub native_images: &'static [NativeImageCounter],
 }
 
 pub fn run() {
@@ -556,6 +567,11 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
         .as_ref()
         .map(|probe| probe.program.artifact.bytes());
     let charged = generated.as_ref().map(|probe| probe.charged);
+    let gap_charged = generated.as_ref().and_then(|probe| probe.gap_charged);
+    let staged_words_by_origin = generated
+        .as_ref()
+        .map(|probe| probe.staged_words_by_origin);
+    let native_images = generated.as_ref().map(|probe| probe.native_images);
     let profile = generated.as_ref().map(|probe| probe.profile);
     let execution_path = if generated.is_some() {
         "aot"
@@ -1124,6 +1140,41 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
             }
             if let Some(counts) = readmissions {
                 record["dynamic_readmissions"] = serde_json::json!(counts);
+            }
+            if let Some(staged_words) = staged_words_by_origin {
+                use fn64_cpu_runtime::CodeOrigin;
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut by_origin_instructions = [0u64; CodeOrigin::COUNT];
+                let gap_instructions = gap_charged.map_or(0, |count| count.load(Relaxed));
+                by_origin_instructions[CodeOrigin::ResidentGap.index()] = gap_instructions;
+                let mut image_rows = Vec::new();
+                let mut image_total = 0u64;
+                for image in native_images.unwrap_or(&[]) {
+                    let instructions = image.instructions.load(Relaxed);
+                    by_origin_instructions[image.origin.index()] += instructions;
+                    image_total += instructions;
+                    image_rows.push(serde_json::json!({
+                        "origin": image.origin.as_str(),
+                        "start": format!("{:#010x}", image.start),
+                        "end": format!("{:#010x}", image.end),
+                        "words": (image.end.saturating_sub(image.start)) / 4,
+                        "instructions": instructions,
+                    }));
+                }
+                by_origin_instructions[CodeOrigin::ProvenResident.index()] =
+                    generated_instructions.saturating_sub(gap_instructions + image_total);
+                let mut native_by_origin = serde_json::Map::new();
+                for origin in CodeOrigin::ALL {
+                    native_by_origin.insert(
+                        origin.as_str().to_owned(),
+                        serde_json::json!({
+                            "instructions": by_origin_instructions[origin.index()],
+                            "staged_words": staged_words[origin.index()],
+                        }),
+                    );
+                }
+                record["native_by_origin"] = serde_json::Value::Object(native_by_origin);
+                record["native_images"] = serde_json::Value::Array(image_rows);
             }
             write_record(file, &record);
         }

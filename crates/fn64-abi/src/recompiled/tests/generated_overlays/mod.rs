@@ -225,18 +225,21 @@ fn overlays() -> GeneratedOverlaysV1 {
             code: resident_code(true),
             runner: run_resident,
             artifact: RESIDENT_ARTIFACT,
+            origin: fn64_cpu_runtime::CodeOrigin::ProvenResident,
         },
         images: vec![
             GeneratedBankV1 {
                 code: CodeBank::new(IMAGE_BANK, IMAGE_PC, IMAGE_WORDS.to_vec()).unwrap(),
                 runner: run_image,
                 artifact: RESIDENT_ARTIFACT,
+                origin: fn64_cpu_runtime::CodeOrigin::ProvenOverlay,
             },
             GeneratedBankV1 {
                 code: CodeBank::new(OTHER_IMAGE_BANK, IMAGE_PC, OTHER_IMAGE_WORDS.to_vec())
                     .unwrap(),
                 runner: run_other_image,
                 artifact: RESIDENT_ARTIFACT,
+                origin: fn64_cpu_runtime::CodeOrigin::ProvenOverlay,
             },
         ],
         resident_gaps: vec![
@@ -1274,6 +1277,7 @@ fn an_empty_stage_boots_without_the_dynamic_runtime() {
                 code: resident_code(false),
                 runner: run_resident,
                 artifact: RESIDENT_ARTIFACT,
+                origin: fn64_cpu_runtime::CodeOrigin::ProvenResident,
             },
             images: Vec::new(),
             resident_gaps: Vec::new(),
@@ -1289,4 +1293,97 @@ fn an_empty_stage_boots_without_the_dynamic_runtime() {
         boot_with(false).err(),
         Some(BootstrapImportErrorV1::OverlaysNeedDynamicRuntime)
     );
+}
+
+#[test]
+fn three_origins_are_counted_apart_and_sum_to_the_total() {
+    use fn64_cpu_runtime::{measure_cpu_run, CodeOrigin};
+    let _reset = PublicSiRuntimeStateTestReset;
+    let dynamic = {
+        let mut booted = boot(Build::Dynamic);
+        booted.load_image();
+        [
+            booted.call(IMAGE_PC),
+            booted.call(GAP_PC),
+            booted.call(PROVEN_PC),
+        ]
+    };
+    let (native_calls, receipt) = measure_cpu_run(|| {
+        let mut booted = boot(Build::Native);
+        booted.load_image();
+        [
+            booted.call(IMAGE_PC),
+            booted.call(GAP_PC),
+            booted.call(PROVEN_PC),
+        ]
+    });
+    assert_eq!(native_calls, dynamic);
+    let native = &receipt.counts().native;
+    assert_eq!(native.staged_images, 2);
+    assert_eq!(native.adopted_images, 1);
+    assert!(native.origin(CodeOrigin::ProvenResident).instructions > 0);
+    assert!(native.origin(CodeOrigin::ResidentGap).instructions > 0);
+    assert!(native.origin(CodeOrigin::ProvenOverlay).instructions > 0);
+    assert_eq!(native.origin(CodeOrigin::ProvenOverlay).activations, 1);
+    assert_eq!(native.origin(CodeOrigin::BootCapture).instructions, 0);
+    assert_eq!(native.origin(CodeOrigin::PlayObserved).instructions, 0);
+    assert_eq!(
+        native.proven_instructions() + native.guarded_instructions(),
+        native.total_instructions()
+    );
+    assert_eq!(
+        native.total_instructions(),
+        native.origin(CodeOrigin::ProvenResident).instructions
+            + native.origin(CodeOrigin::ResidentGap).instructions
+            + native.origin(CodeOrigin::ProvenOverlay).instructions
+    );
+}
+
+#[test]
+fn a_staged_image_that_never_loads_counts_nothing() {
+    use fn64_cpu_runtime::{measure_cpu_run, CodeOrigin};
+    let _reset = PublicSiRuntimeStateTestReset;
+    let dynamic_result = {
+        let mut booted = boot(Build::Dynamic);
+        booted.call(PROVEN_PC)
+    };
+    let (native_result, receipt) = measure_cpu_run(|| {
+        let mut staged = overlays();
+        staged.images.truncate(1);
+        staged.images[0].origin = CodeOrigin::BootCapture;
+        stage_generated_overlays_v1(staged);
+        let mut booted = boot_with(true).unwrap();
+        booted.call(PROVEN_PC)
+    });
+    assert_eq!(native_result, dynamic_result);
+    let native = &receipt.counts().native;
+    assert_eq!(native.staged_images, 1);
+    assert_eq!(native.adopted_images, 0);
+    assert_eq!(native.origin(CodeOrigin::BootCapture).instructions, 0);
+    assert_eq!(native.origin(CodeOrigin::BootCapture).entries, 0);
+    assert_eq!(native.origin(CodeOrigin::BootCapture).activations, 0);
+    assert!(native.origin(CodeOrigin::ProvenResident).instructions > 0);
+}
+
+#[test]
+fn a_turn_that_leaves_on_a_changed_image_counts_its_prefix() {
+    use fn64_cpu_runtime::{measure_cpu_run, CodeOrigin};
+    let _reset = PublicSiRuntimeStateTestReset;
+    let dynamic = {
+        let mut booted = boot(Build::Dynamic);
+        booted.store(DATA_PC, ADDIU_V0_9);
+        booted.call_with(CALLED_THAT_STORES_PC, DATA_PC, CALLED_THAT_STORES_PC.get() + 12)
+    };
+    let (native_call, receipt) = measure_cpu_run(|| {
+        let mut booted = boot(Build::Native);
+        booted.store(DATA_PC, ADDIU_V0_9);
+        booted.call_with(CALLED_THAT_STORES_PC, DATA_PC, CALLED_THAT_STORES_PC.get() + 12)
+    });
+    assert_eq!(native_call, dynamic);
+    assert_eq!(native_call.v0, 9);
+    let native = &receipt.counts().native;
+    assert_eq!(native.image_changed_exits, 1);
+    assert!(native.origin(CodeOrigin::ResidentGap).instructions >= 2);
+    // Only the 1-instruction `INSTALL_PC` return trampoline runs as proven resident.
+    assert_eq!(native.origin(CodeOrigin::ProvenResident).instructions, 1);
 }

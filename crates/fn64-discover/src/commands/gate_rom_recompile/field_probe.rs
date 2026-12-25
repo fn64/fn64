@@ -183,16 +183,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
                 format!("automatic discovery rejected the ROM: {e:?}"),
             )
         })?;
-    let discovery = detailed.discovery;
+    let selected_strategy = detailed.selected();
+    let rom = detailed.rom;
     let discovery_timings = detailed.timings;
-    let prepared = prepare_rom_recompile(
-        &discovery.rom,
-        discovery.facts,
-        discovery.selected,
-        detailed.overlay_recovery.as_ref(),
-        None,
-    )
-    .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
+    let prepared = prepare_rom_recompile(&rom, detailed.outcome, None)
+        .map_err(|e| BuildError::Refused(Refusal::PreparationRejected, e))?;
     let prepare_timings = prepared.timings;
     if args.overlays == OverlayPolicy::Refuse && prepared.board.unsupported != 0 {
         return Err(Refusal::UnsupportedDestinations {
@@ -209,7 +204,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let overlay_plan_start = Instant::now();
     let plan = match args.overlays {
         OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
-            rom: &discovery.rom,
+            rom: &rom,
             physical: &prepared.physical,
             resident: bank,
             materialized: &prepared.materialized,
@@ -234,7 +229,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         let shard_sources_sha256 = format!("{:x}", shard_hasher.finalize());
         let prep_report = json!({
             "schema": "fn64.aot-probe.prep-timings.v1",
-            "selected_strategy": discovery.selected,
+            "selected_strategy": selected_strategy,
             "units": units.len(),
             "shards": shards.len(),
             "shard_sources_sha256": shard_sources_sha256,
@@ -278,7 +273,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             .map_err(|e| format!("measuring shard archive: {e}"))?
             .len();
     }
-    let rom_digest: [u8; 32] = Sha256::digest(&discovery.rom.bytes).into();
+    let rom_digest: [u8; 32] = Sha256::digest(&rom.bytes).into();
     let mut source = render_field_driver(
         &units, &shards, &banks, &plan, rom_digest, args, revision, dirty,
     );
@@ -290,7 +285,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         let inputs = || {
             driver_cache::Inputs::new(
                 revision,
-                &discovery.rom.bytes,
+                &rom.bytes,
                 &source,
                 args.profile,
                 &link.driver,
@@ -507,6 +502,7 @@ static CHARGED: AtomicU64 = AtomicU64::new(0);
         let measured = if native { MEASURED_WITH_GAPS } else { MEASURED };
         let call = bank_call(0, args.turn_check);
         source.push_str(&measured.replace(&bank_call(0, false), &call));
+        let image_origins = plan.image_origins();
         if native {
             let gaps = gap_ranges(plan);
             writeln!(
@@ -516,6 +512,25 @@ static CHARGED: AtomicU64 = AtomicU64::new(0);
                 overlays.len()
             )
             .expect("writing overlay counters");
+            source.push_str("static NATIVE_IMAGES: &[fn64_k10_probe::NativeImageCounter] = &[\n");
+            for (slot, index) in overlays.clone().enumerate() {
+                let origin = image_origins
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(fn64_cpu_runtime::CodeOrigin::ProvenOverlay);
+                let bank = &banks[index];
+                let start = bank.blocks.first().map_or(0, |b| b.start_va);
+                let end = bank
+                    .blocks
+                    .last()
+                    .map_or(0, |b| overlay_banks::block_extent(b).end);
+                writeln!(
+                    source,
+                    "    fn64_k10_probe::NativeImageCounter {{ origin: fn64_cpu_runtime::CodeOrigin::{origin:?}, start: {start:#010X}, end: {end:#010X}, instructions: &OVERLAY_CHARGED[{slot}] }},",
+                )
+                .expect("writing native image counter");
+            }
+            source.push_str("];\n");
         }
         for index in overlays.clone() {
             let call = bank_call(index, args.turn_check);
@@ -569,6 +584,9 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     } else {
         String::new()
     };
+    let staged_words_by_origin = plan.staged_words_by_origin();
+    let gap_charged_expr = if native { "Some(&GAP_CHARGED)" } else { "None" };
+    let native_images_expr = if native { "NATIVE_IMAGES" } else { "&[]" };
     match args.host {
         Host::Probe => writeln!(
             source,
@@ -587,6 +605,9 @@ fn main() {{
         fn64_sha: {revision:?},
         dirty: {dirty:?},
         charged: &CHARGED,
+        gap_charged: {gap_charged_expr},
+        staged_words_by_origin: {staged_words_by_origin:?},
+        native_images: {native_images_expr},
     }});
     {report}
 }}"#
@@ -656,22 +677,31 @@ fn render_overlay_stage(
     overlay_runner: &str,
     artifact: [u8; 32],
 ) {
-    let bank = |index: usize, runner: String| {
+    let image_origins = plan.image_origins();
+    let bank = |index: usize, runner: String, origin: fn64_cpu_runtime::CodeOrigin| {
         format!(
-            "fn64_abi::recompiled::GeneratedBankV1 {{ code: code_bank_{index}(), runner: {runner}, artifact: ARTIFACT }}"
+            "fn64_abi::recompiled::GeneratedBankV1 {{ code: code_bank_{index}(), runner: {runner}, artifact: ARTIFACT, origin: fn64_cpu_runtime::CodeOrigin::{origin:?} }}"
         )
     };
     writeln!(
         source,
         "\nfn stage_overlays() {{\n    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new({artifact:?});\n    fn64_abi::recompiled::stage_generated_overlays_v1(fn64_abi::recompiled::GeneratedOverlaysV1 {{\n        resident: {},\n        images: vec![",
-        bank(0, resident_runner.to_owned())
+        bank(
+            0,
+            resident_runner.to_owned(),
+            fn64_cpu_runtime::CodeOrigin::ProvenResident
+        )
     )
     .expect("writing overlay stage");
-    for index in overlays {
+    for (slot, index) in overlays.enumerate() {
+        let origin = image_origins
+            .get(slot)
+            .copied()
+            .unwrap_or(fn64_cpu_runtime::CodeOrigin::ProvenOverlay);
         writeln!(
             source,
             "            {},",
-            bank(index, format!("{overlay_runner}{index}"))
+            bank(index, format!("{overlay_runner}{index}"), origin)
         )
         .expect("writing overlay stage");
     }
@@ -1172,5 +1202,54 @@ mod tests {
         let killed = super::super::refuse_killed_compiler(status("kill -9 $$")).unwrap_err();
         let (record, _) = failure_record(BuildProfile::PlayNative, killed.into());
         assert_eq!(record["status"], "interrupted");
+    }
+
+    #[test]
+    fn a_probe_record_lists_native_work_by_origin() {
+        use clap::Parser;
+        let resident = MaterializedPackedBank {
+            bank: "boot".into(),
+            bank_id: 1,
+            blocks: vec![fn64_discover::block_pack::MaterializedPackedBlock {
+                start_va: 0x8000_0400,
+                words: vec![0x03e0_0008, 0],
+            }],
+        };
+        let overlay = MaterializedPackedBank {
+            bank: "overlay".into(),
+            bank_id: 2,
+            blocks: vec![fn64_discover::block_pack::MaterializedPackedBlock {
+                start_va: 0x8010_0000,
+                words: vec![0x03e0_0008, 0, 0, 0],
+            }],
+        };
+        let mut plan = OverlayPlan::resident_only(&resident);
+        plan.images.push(overlay_banks::OverlayImage {
+            bank: overlay.clone(),
+            code_follows: false,
+            origin: fn64_cpu_runtime::CodeOrigin::BootCapture,
+        });
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--host=probe",
+            "--overlays=native",
+        ]);
+        let driver = render_field_driver(
+            &[],
+            &[],
+            &plan.banks(),
+            &plan,
+            [7; 32],
+            &args,
+            "0123abcd",
+            "false",
+        );
+        assert!(driver.contains("origin: fn64_cpu_runtime::CodeOrigin::BootCapture, start: 0x80100000, end: 0x80100010, instructions: &OVERLAY_CHARGED[0]"));
+        assert!(driver.contains("gap_charged: Some(&GAP_CHARGED),"));
+        assert!(driver.contains("staged_words_by_origin: [2, 0, 0, 4, 0],"));
+        assert!(driver.contains("native_images: NATIVE_IMAGES,"));
     }
 }

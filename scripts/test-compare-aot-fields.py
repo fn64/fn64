@@ -25,11 +25,19 @@ class ComparisonTests(unittest.TestCase):
         ]
         self.stamp = dict(protocol=fields.PROTOCOL, timing_revision=fields.PLAY_CLOCK, policy_digest="e"*64, raw_file_key="1"*12)
         self.other, = CLOCKS - {fields.PLAY_CLOCK}
+        self.native_by_origin = {
+            "proven_resident": {"instructions": 10, "staged_words": 4},
+            "proven_overlay": {"instructions": 0, "staged_words": 0},
+            "resident_gap": {"instructions": 0, "staged_words": 0},
+            "boot_capture": {"instructions": 0, "staged_words": 0},
+            "play_observed": {"instructions": 0, "staged_words": 0},
+        }
         self.record = dict(timing_stamp=self.stamp, paired_policy="e"*64, input_provenance="built-in",
                            rc=0, schema="fn64.k10-probe.run.v1", path="aot", profile="gate", timed_out=False,
                            first_nonuniform_field=1, blank=True,
                            file_sha256="1" * 64, outcome="completed", unsupported_presents=0,
                            requested={"fields": 2}, pumps=2, vi_fields=2, vi_irqs=2, generated_instructions=10,
+                           native_by_origin=self.native_by_origin,
                            fields_per_second=25.0, fn64_sha="e" * 40, dirty="true", rom_sha256="f" * 64,
                            observed_vi=2, pump_elapsed_secs=0.08, frame_hashes=["a" * 16] * 2)
 
@@ -171,6 +179,7 @@ class ComparisonTests(unittest.TestCase):
                     record["frame_hashes"][1] = None
                 if mode == "dynamic":
                     record["profile"] = None
+                    record.pop("native_by_origin", None)
                     if stalled_control:
                         record.update(vi_irqs=0, observed_vi=0, fields_per_second=0.0)
                 elif swapped and not traced:
@@ -296,6 +305,54 @@ class ComparisonTests(unittest.TestCase):
         rc, summary = self.paired(timed_fail=True)
         self.assertEqual(rc, 2)
         self.assertIsNone(summary["untraced_fields_per_second"]["aot"])
+
+    def test_a_row_that_compiled_an_origin_and_ran_none_is_inconclusive(self):
+        def unused_capture(mode, data):
+            if mode == "aot":
+                data["native_by_origin"] = {
+                    **self.native_by_origin,
+                    "boot_capture": {"instructions": 0, "staged_words": 64},
+                }
+
+        rc, summary = self.paired(record=unused_capture)
+        self.assertEqual(rc, 3)
+        self.assertEqual(summary["verdict"], "inconclusive")
+        self.assertEqual(summary["inconclusive_origins"], ["boot_capture"])
+
+        # Same when staged words come from an external build record.
+        build_record = {"capture": {"staged_words": 128}}
+        self.assertEqual(
+            fields.inconclusive_origins(self.record, build_record),
+            ["boot_capture"],
+        )
+
+    def test_a_row_missing_a_count_is_a_failure(self):
+        missing_table = dict(self.record)
+        del missing_table["native_by_origin"]
+        self.assertFalse(fields.complete(missing_table, self.rows, "aot", 2))
+
+        missing_origin = dict(self.native_by_origin)
+        del missing_origin["boot_capture"]
+        self.assertFalse(
+            fields.complete(self.record | {"native_by_origin": missing_origin}, self.rows, "aot", 2)
+        )
+
+        mismatched_sum = {
+            **self.native_by_origin,
+            "proven_resident": {"instructions": 9, "staged_words": 4},
+        }
+        self.assertFalse(
+            fields.complete(self.record | {"native_by_origin": mismatched_sum}, self.rows, "aot", 2)
+        )
+
+        def drop_origin(mode, data):
+            if mode == "aot":
+                data["native_by_origin"] = missing_origin
+
+        rc, summary = self.paired(record=drop_origin)
+        self.assertEqual(rc, 2)
+        self.assertEqual(summary["verdict"], "fail")
+        self.assertFalse(summary["complete"]["aot"])
 
 
 if __name__ == "__main__":

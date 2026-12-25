@@ -671,10 +671,18 @@ use crate::{measure_cpu_run, CpuRunCounts};
         assert_eq!(refused, BlockRun::new(BlockExit::Checkpoint(compiled), 0));
         let (run, receipt) = measure_cpu_run(|| program.run(compiled, budget, &mut ctx, &mut mem));
         assert_eq!(run, BlockRun::new(BlockExit::Yield(compiled), 1));
+        let mut expected_native = crate::NativeCounts::default();
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenResident)
+            .entries = 1;
+        expected_native
+            .origin_mut(crate::CodeOrigin::ProvenResident)
+            .instructions = 1;
         assert_eq!(
             receipt.counts(),
             &CpuRunCounts {
                 verified_aot_entries: 1,
+                native: expected_native,
                 ..Default::default()
             }
         );
