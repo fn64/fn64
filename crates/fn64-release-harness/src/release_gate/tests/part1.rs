@@ -471,7 +471,7 @@ fn operational_thread_publication_digests_have_stable_golden_wire() {
     assert_eq!(digests.returned_count, 1);
     assert_eq!(
         publication_digest_hex(digests.cpu_sha256),
-        "c73038499cc70ece7de7c98ff89f6f10fbc966045eb120a6a3f557d42735f5ae"
+        "de124320996851651e56ad950faf5cc38526a2870ba35884e98811a82c80cd36"
     );
     assert_eq!(
         publication_digest_hex(digests.continuation_sha256),
