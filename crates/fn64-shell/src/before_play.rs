@@ -105,9 +105,14 @@ impl Waiting {
         (self.since, self.stopped, self.painted) = (Instant::now(), None, None);
     }
 
-    /// The player does not want to play it now. Its build ends too.
-    pub fn cancel(self, native: &AotManager) {
-        native.stop(&self.rom.path);
+    /// The player does not want to play it now. Its build ends too, but one
+    /// that is already over keeps its reason, and another window's is not ours.
+    pub fn cancel(mut self, native: &AotManager) {
+        // The build can fail after the last look and before this click.
+        self.follow(native);
+        if self.stopped.is_none() {
+            native.stop(&self.rom.path);
+        }
     }
 
     fn elapsed(&self, now: Instant) -> Duration {
@@ -329,6 +334,33 @@ mod tests {
         assert!(stage(&waiting, &native).starts_with("building: "));
         until("ready", || waiting.follow(&native));
         assert_eq!(bench.count("runs"), 2);
+    }
+
+    #[test]
+    fn dismissing_a_failed_build_keeps_its_reason_and_leaves_other_windows_alone() {
+        for noticed in [true, false] {
+            let bench = Bench::new(&format!(
+                "[ -e $B/fixed ] || exit 3\n{WAIT}game native\n{BUILT}"
+            ));
+            let rom = vetted(bench.rom("a.z64", 1));
+            let [native, other] = [(); 2].map(|()| bench.without_a_game());
+            let failed = || matches!(native.phase(&rom.path), Some(Phase::Failed(_)));
+            let mut waiting = begin(&native, &rom);
+            until("failure", failed);
+            if noticed {
+                assert!(!waiting.follow(&native));
+                assert!(stage(&waiting, &native).starts_with("stopped: "));
+            }
+            bench.touch("fixed");
+            other.launch(rom.path.clone(), true);
+            until("started", || bench.count("started") == 2);
+
+            waiting.cancel(&native);
+            assert!(failed(), "{:?}", native.phase(&rom.path));
+            assert!(!bench.told_to_stop(&native, &rom.path));
+            bench.touch("go");
+            until("ready", || other.phase(&rom.path) == Some(Phase::Ready));
+        }
     }
 
     #[test]

@@ -1120,7 +1120,8 @@ and `--rom`.
   beside it under the system's background policy and is tried after the game. A
   restart of that game keeps the flag, another game does not.
 - **No build.** A build that fails, is refused or is stopped from another window
-  leaves the reason and three buttons: Try Again, Play on Dynamic, Back. A
+  leaves the reason and three buttons: Try Again, Play on Dynamic, Back. Back
+  stops nothing, here or in another window, and the shelf keeps the reason. A
   recorded failure is shown again on the next start, not built again.
 - **Dynamic at once, and said.** Three starts do not wait: the engine is not
   installed or fn64 is an ordinary `cargo` build, the native version crashed

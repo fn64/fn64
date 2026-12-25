@@ -2408,6 +2408,14 @@ pub(crate) mod tests {
         pub(crate) fn count(&self, file: &str) -> usize {
             self.lines(file).len()
         }
+
+        /// Whether a build of `rom` was asked to stop, once `manager` has sent
+        /// all it had to send.
+        pub(crate) fn told_to_stop(&self, manager: &AotManager, rom: &Path) -> bool {
+            until("told", || manager.shared.state().stops == 0);
+            let dir = self.cache(REVISION).dir(&rom_sha256(rom).unwrap());
+            std::fs::read_to_string(dir.join(BUILD_LOCK)).unwrap() == "stop"
+        }
     }
 
     const PICTURE: Progress = Progress {
