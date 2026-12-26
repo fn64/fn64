@@ -378,6 +378,95 @@ class Verdicts(unittest.TestCase):
         self.assertIn("polling_stopped", v["d2_failed"])
         self.assertIn("static_screen", v["d2_failed"])
 
+    def test_input_dependent_audio_silence_note_does_not_change_verdict(self):
+        def cumulative_audio(total_secs, audible_secs):
+            total = 0
+            out = []
+            for s in range(total_secs):
+                if s in audible_secs:
+                    total += 100
+                out.append(total)
+            return out
+
+        probe_lo = CRIT["probe_at_s"] + stage_d.PROBE_AUDIO_SETTLE_S
+        probe_hi = CRIT["probe_at_s"] + CRIT["probe_len_s"]
+        late_lo_s = (N - CRIT["late_window_s"] * FPS) // FPS
+
+        # Driven silent in late window, muted probe audible in seconds 102..119:
+        # note is set, audio_silent still fails.
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = cumulative_audio(N // FPS, set(range(late_lo_s)))
+        v = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v["d2"])
+        self.assertEqual(v["blocker"], "audio_silent")
+        self.assertEqual(v["d2_failed"], ["audio_silent"])
+        self.assertEqual(v["audio_silence"], "input_dependent")
+
+        # Driven silent, muted probe silent in 102..119 (even if audible through 101): no note.
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = [0] * (N // FPS)
+        probe["trace"]["audio_nonzero"] = cumulative_audio(probe_hi, set(range(probe_lo)))
+        v_silent = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertFalse(v_silent["d2"])
+        self.assertEqual(v_silent["blocker"], "audio_silent")
+        self.assertNotIn("audio_silence", v_silent)
+
+        # Driven audible, muted probe audible: no note, verdict unchanged.
+        driven, control, probe = self.full_play()
+        v_audible = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertTrue(v_audible["d2"])
+        self.assertNotIn("audio_silence", v_audible)
+
+        # Driven silent, muted probe missing, short, or crashed: no note, existing blocker unchanged.
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = [0] * (N // FPS)
+        v_missing = stage_d.verdict(driven, control, None, CRIT)
+        self.assertEqual(v_missing["blocker"], "probe_missing")
+        self.assertNotIn("audio_silence", v_missing)
+
+        p = CRIT["probe_at_s"] * FPS
+        short_frames = probe["trace"]["frame"][: p + 300]
+        probe_short = run(short_frames, holds=driven["trace"]["holds"], mute=p)
+        v_short = stage_d.verdict(driven, control, probe_short, CRIT)
+        self.assertEqual(v_short["blocker"], "probe_timeout")
+        self.assertNotIn("audio_silence", v_short)
+
+        probe_crash = run(
+            short_frames,
+            holds=driven["trace"]["holds"],
+            mute=p,
+            crash={"location": "/abs/fn64/crates/fn64-abi/src/x.rs:42:1", "message": "boom", "field": len(short_frames)},
+        )
+        v_crash = stage_d.verdict(driven, control, probe_crash, CRIT)
+        self.assertEqual(v_crash["blocker"], "probe_crash:crates/fn64-abi/src/x.rs:42")
+        self.assertNotIn("audio_silence", v_crash)
+
+        # Threshold edge: 16/18 (88.9%) -> no note; 17/18 (94.4%) -> note set.
+        driven, control, probe = self.full_play()
+        driven["trace"]["audio_nonzero"] = [0] * (N // FPS)
+        probe["trace"]["audio_nonzero"] = cumulative_audio(probe_hi, set(range(probe_lo, probe_lo + 16)))
+        v_edge_low = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertEqual(v_edge_low["blocker"], "audio_silent")
+        self.assertNotIn("audio_silence", v_edge_low)
+
+        probe["trace"]["audio_nonzero"] = cumulative_audio(probe_hi, set(range(probe_lo, probe_lo + 17)))
+        v_edge_high = stage_d.verdict(driven, control, probe, CRIT)
+        self.assertEqual(v_edge_high["blocker"], "audio_silent")
+        self.assertEqual(v_edge_high["audio_silence"], "input_dependent")
+
+        # Exact 89% vs 90% boundary on a 100-second settled probe window.
+        wide_crit = CRIT | {"driven_s": 210, "probe_len_s": 102}
+        wide_n = wide_crit["driven_s"] * FPS
+        driven, control, probe = self.full_play(n=wide_n)
+        wide_end = (wide_crit["probe_at_s"] + wide_crit["probe_len_s"]) * FPS
+        first_after = min(h["from"] for h in driven["trace"]["holds"] if h["from"] >= p)
+        probe = run(animated(first_after) + ["frozen"] * (wide_end - first_after), holds=driven["trace"]["holds"], mute=p)
+        driven["trace"]["audio_nonzero"] = [0] * (wide_n // FPS)
+        probe["trace"]["audio_nonzero"] = cumulative_audio(wide_end // FPS, set(range(probe_lo, probe_lo + 89)))
+        self.assertNotIn("audio_silence", stage_d.verdict(driven, control, probe, wide_crit))
+        probe["trace"]["audio_nonzero"] = cumulative_audio(wide_end // FPS, set(range(probe_lo, probe_lo + 90)))
+        self.assertEqual(stage_d.verdict(driven, control, probe, wide_crit)["audio_silence"], "input_dependent")
+
 
 class Sites(unittest.TestCase):
     def test_normalize(self):

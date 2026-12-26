@@ -187,6 +187,22 @@ def per_second_fraction(cumulative: list[int], lo_s: int, hi_s: int) -> float:
     return sum(cumulative[s] > cumulative[s - 1] for s in secs) / len(secs)
 
 
+PROBE_AUDIO_SETTLE_S = 2
+PROBE_AUDIO_ALIVE_FRACTION = 0.9
+
+
+def probe_audio_alive(probe: dict, p: dict, crit: dict) -> bool:
+    """Did the clean late probe stay audible after muting input settled?"""
+    if p["verdict"] in ("muted_run_failed", "nondeterministic"):
+        return False
+    audio = (probe.get("trace") or {}).get("audio_nonzero")
+    lo_s = crit["probe_at_s"] + PROBE_AUDIO_SETTLE_S
+    hi_s = crit["probe_at_s"] + crit["probe_len_s"]
+    if not isinstance(audio, list) or len(audio) < hi_s or lo_s >= hi_s:
+        return False
+    return per_second_fraction(audio, lo_s, hi_s) >= PROBE_AUDIO_ALIVE_FRACTION
+
+
 def late_metrics(run: dict, crit: dict) -> dict:
     t = run["trace"]
     lo, hi = late_window(run, crit)
@@ -452,12 +468,15 @@ def verdict(driven: dict | None, control: dict | None, probe: dict | None, crit:
             )
         )
     )
+    audio_ok = late["audio_fraction"] >= crit["audio_fraction"]
     checks = [
         ("late_input_ignored", late_input_ok),
         ("polling_stopped", late["poll_fraction"] >= crit["poll_fraction"]),
         ("static_screen", screen_live),
-        ("audio_silent", late["audio_fraction"] >= crit["audio_fraction"]),
+        ("audio_silent", audio_ok),
     ]
+    if not audio_ok and probe_audio_alive(probe, p, crit):
+        out["audio_silence"] = "input_dependent"
     if p["verdict"] == "nondeterministic":
         checks[0] = ("nondeterministic", False)
     elif p["verdict"] == "muted_run_failed":
