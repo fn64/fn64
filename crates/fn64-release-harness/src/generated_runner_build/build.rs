@@ -1108,6 +1108,7 @@ pub(super) fn emitter_source_sha256(workspace: &Path) -> Result<String, Generate
     let root = workspace.join("crates/fn64-cpu-runtime-codegen");
     let mut digest = Sha256::new();
     digest.update(b"fn64:generated-runner-emitter-source:v2:");
+    digest.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
     // This order is part of GeneratedRunnerEmitterSourceReceiptV2's wire.
     // The generic source-tree helper sorts labels and therefore cannot measure
     // this receipt independently without changing its digest.

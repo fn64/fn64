@@ -882,6 +882,12 @@ native archives, `framebuffer`, `audio`, `memory`, `unsupported_instrumentation`
 all 13 `closure` counts, `execution_destinations`, and all RSP/RDP payload
 digests remained byte-for-byte identical.
 
+On 2026-12-26 (#1134), `program_vi_mode_timing` started the stopped beam
+by setting `VI_CTRL` to type 2. In all ten synthetic v37 captures, changing
+only byte 8,528 (zero-based) from 0x02 back to 0x00 in the 10,213-byte
+DeviceState image reproduced the previous digest. Only that digest,
+`artifact_root_sha256` and `report_sha256` changed in the fingerprint.
+
 On 2026-12-25 (#1157), ten synthetic captures per build gave one changed
 byte in the 10,213-byte DeviceState image relative to `e0df34c78`. At
 zero-based offset 10,058 the RSP's saved `dp_status` changed from 0x01 to
