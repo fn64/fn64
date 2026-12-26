@@ -512,17 +512,27 @@ mod tests {
     #[test]
     fn a_hung_runner_that_ignores_probes_is_ended_at_the_silence_limit() {
         let (mut port, mut lockstep, _hung_runner, start) = established_pair(Instant::now());
-        for secs in 1..10 {
-            assert!(
-                port.pump(&mut lockstep, start + Duration::from_secs(secs))
-                    .is_none(),
-                "ended early at {secs}s"
-            );
+        // The runner's last handshake reply may still be in flight, so count
+        // from whenever the port last heard it.
+        let mut now = start;
+        loop {
+            let State::Playing(playing) = &port.state else {
+                panic!("expected Playing state");
+            };
+            let heard = playing.last_heard;
+            now += Duration::from_secs(1);
+            assert!(now <= start + SILENCE_LIMIT * 2, "never ended");
+            let ended = port.pump(&mut lockstep, now);
+            if now - heard < SILENCE_LIMIT {
+                assert!(ended.is_none(), "ended early at {:?}", now - heard);
+            } else if ended.is_some() {
+                assert!(matches!(
+                    ended,
+                    Some(RunnerEvent::Ended(RunnerExit::Crashed))
+                ));
+                assert_eq!(now - heard, SILENCE_LIMIT);
+                return;
+            }
         }
-        let ended = port.pump(&mut lockstep, start + SILENCE_LIMIT);
-        assert!(matches!(
-            ended,
-            Some(RunnerEvent::Ended(RunnerExit::Crashed))
-        ));
     }
 }
