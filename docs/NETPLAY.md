@@ -503,7 +503,8 @@ implements User-mode Reverse Endian (`Status.RE`) and applies block-clock
 Protocol 22 checks the operand of every CACHE operation, lets CACHE work on the
 instruction-cache tags, finds a line by its virtual address, shows HALT of an RSP
 task that waited when it ends, and stops the RSP in a wait that counts its polls
-until the CPU's clock reaches it (#1160).
+until the CPU's clock reaches it (#1160). Protocol 23 ends a raw RSP task that ran
+whole soon after the CPU asks it to yield (#1089).
 
 ### Bridge
 
