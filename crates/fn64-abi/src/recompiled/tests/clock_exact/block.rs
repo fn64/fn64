@@ -117,3 +117,92 @@ fn a_slice_ends_at_a_pending_device_deadline() {
         assert_eq!(u64::from(guest.taken().unwrap().t1), passes, "due at {due}");
     }
 }
+
+/// Runs `tail` from cycle 4,096 on, where the budget of the first slice ends,
+/// against a transfer due at 4,096, 4,097 and 4,098 that clears 0x8000_5000.
+/// Tells when each one was raised and what the tail stored at 0x5010 and 0x5014.
+fn across_the_second_slice(tail: &[u32]) -> [(u64, u32, u32); 3] {
+    // The stub runs on cycle 0. Three words and 1,023 passes of four fill 4,095
+    // more, and the program is short enough to miss no instruction-cache line.
+    let count = [0x240a_03ff, 0, 0, ADDIU_T1, 0xafa9_ff00, 0x152a_fffd, 0];
+    let words = [&count, tail, &[0x1000_ffff, 0]].concat();
+    let program = Program { words: words.leak(), at: PC, native: [None; 3] };
+    [4_096, 4_097, 4_098].map(|due| {
+        let setup = Setup {
+            status: 0,
+            pi_latency: due,
+            clock: TimingRevision::Block,
+            ..Setup::default()
+        };
+        let guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+        for (address, word) in [(0x8000_5000, OLD), (0x8000_5010, UNSET), (0x8000_5014, UNSET)] {
+            guest.put(address, word);
+        }
+        guest.arm_pi();
+        while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
+            assert!(crate::run_one_step());
+        }
+        let raised = crate::sim_time();
+        guest.run_to(4_110);
+        (raised, guest.get(0x8000_5010), guest.get(0x8000_5014))
+    })
+}
+
+const OLD: u32 = 0xffff_ffff;
+const UNSET: u32 = 0x5a5a_5a5a;
+const LW_T0: u32 = 0x8fa8_1000; // lw t0,0x1000(sp)
+const LW_T2: u32 = 0x8faa_1000; // lw t2,0x1000(sp)
+const SW_T0: u32 = 0xafa8_1010; // sw t0,0x1010(sp)
+const SW_T2: u32 = 0xafaa_1014; // sw t2,0x1014(sp)
+
+/// With one cycle left an ordinary word runs alone, so a load that issues on the
+/// deadline finds the new bytes. One that issues before it finds the old ones.
+#[test]
+fn an_ordinary_word_does_not_carry_the_next_one_past_a_deadline() {
+    let seen = across_the_second_slice(&[ADDIU_T1, LW_T0, SW_T0]);
+    assert_eq!(seen, [(4_096, 0, UNSET), (4_097, 0, UNSET), (4_098, OLD, UNSET)]);
+}
+
+/// A branch takes its slot along when the deadline falls between them. That is
+/// the only slice that ends a cycle late, and the word behind the slot waits.
+#[test]
+fn a_branch_carries_only_its_slot_past_a_deadline() {
+    // The branch goes to the word behind its slot.
+    let seen = across_the_second_slice(&[0x1000_0001, LW_T0, LW_T2, SW_T0, SW_T2]);
+    assert_eq!(seen, [(4_096, 0, 0), (4_098, OLD, 0), (4_098, OLD, 0)]);
+}
+
+/// Every lane ends its slice on each deadline, one cycle late only inside a
+/// branch and its slot. Native code refuses the pair in its own way.
+#[test]
+fn every_lane_ends_a_slice_at_the_deadline() {
+    let programs = [
+        program!(XLINE, xline, xline_sparse, xline_fixed),
+        program!(XBRANCH, xbranch, xbranch_sparse, xbranch_fixed),
+        program!(XJAL, xjal, xjal_sparse, xjal_fixed),
+    ];
+    let mut late = 0;
+    for program in &programs {
+        for due in 1..=24 {
+            // The word that runs on the deadline, if every word takes one cycle.
+            let split = walk(program, 0).iter().any(|word| word.run == due && word.taken.slot);
+            let raised = [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed].map(|lane| {
+                let setup = Setup {
+                    status: 0,
+                    pi_latency: due,
+                    clock: TimingRevision::Block,
+                    ..Setup::default()
+                };
+                let guest = Guest::boot(lane, program, &setup).unwrap();
+                guest.arm_pi();
+                while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
+                    assert!(crate::run_one_step());
+                }
+                crate::sim_time()
+            });
+            late += u32::from(split);
+            assert_eq!(raised, [due + u64::from(split); 4], "due at {due}");
+        }
+    }
+    assert!(late > 0, "no deadline fell inside a pair");
+}

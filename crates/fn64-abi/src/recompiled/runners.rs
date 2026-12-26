@@ -1672,6 +1672,22 @@ pub fn dispatch_census_turns() -> Option<u64> {
         .then(|| dispatch_census::CENSUS.with(|census| census.borrow().total_blocks))
 }
 
+/// Whether a slice of one instruction ran nothing, which only a branch does: it
+/// does not start without its slot. A dynamic block reports an error and a
+/// static one a checkpoint. Neither has changed or charged anything.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn refused_pair(slice: &Result<fn64_cpu_runtime::DispatchRun, RunnersDispatchError>) -> bool {
+    matches!(
+        slice,
+        Err(RunnersDispatchError::IndivisibleUnitExceedsBudget(_))
+            | Ok(fn64_cpu_runtime::DispatchRun {
+                exit: BlockExit::Checkpoint(_),
+                instructions: 0,
+                ..
+            })
+    )
+}
+
 /// One slice of blocks on the block clock from `target`, or from the vector of
 /// an interrupt that is due there, charged and checkpointed.
 #[cfg(feature = "dynamic-mapped-runtime")]
@@ -1696,23 +1712,32 @@ fn run_block_slice(
     clean_handoff::clear_proven_clean_for_next_reconcile();
     // After interrupt sampling, which can suspend this coroutine.
     let tlb_at_start = load_shared_tlb(ctx);
-    // Device state, interrupts and IP7 change between slices only. Leave room
-    // for an indivisible branch and delay slot without widening the canonical
-    // work limit. The executor cannot name an event while its compatibility
-    // retrace ticker is armed, but Compare still ends the slice then.
-    let budget = live.next_dispatch_budget();
+    // Device state, interrupts and IP7 change between slices only. The executor
+    // cannot name an event while its compatibility retrace ticker is armed, but
+    // Compare still ends the slice then.
+    let limit = live.next_dispatch_budget();
     let next_event = crate::host::event_horizon().unwrap_or_else(|| {
         with_executor(|executor| executor.cp0_compare_match_instant().get())
     });
     let horizon = u32::try_from(next_event.saturating_sub(crate::sim_time()))
         .unwrap_or(u32::MAX)
-        .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
-    let budget = InstructionBudget::new(budget.get().min(horizon))
+        .max(InstructionBudget::MIN);
+    let mut budget = InstructionBudget::new(limit.get().min(horizon))
         .expect("both dispatch limits are positive");
     let mut dispatched = match *target {
         UnifiedCatalogTargetV1::Wide(entry) => run_wide_slice(live, entry.bank, ctx, mem),
-        _ => dispatch_unified_catalog_slice(live, *target, budget, ctx, mem)
-            .unwrap_or_else(|error| recompiled_gap_panic(error.to_string())),
+        _ => {
+            let mut slice = dispatch_unified_catalog_slice(live, *target, budget, ctx, mem);
+            let pair = InstructionBudget::new(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+                .expect("a pair is a valid budget");
+            // One cycle before the event an ordinary word runs alone. A branch
+            // takes its slot along, unless the canonical work limit forbids it.
+            if budget.get() == InstructionBudget::MIN && limit >= pair && refused_pair(&slice) {
+                budget = pair;
+                slice = dispatch_unified_catalog_slice(live, *target, budget, ctx, mem);
+            }
+            slice.unwrap_or_else(|error| recompiled_gap_panic(error.to_string()))
+        }
     };
     // Every slice, not only one whose final TLB differs: a slice can map
     // the global, install it, and restore the entry before it ends.
