@@ -1737,7 +1737,7 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
   COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
   that is no sign-extended 32-bit one. Format 16 adds a pending RSP task's answer to a
-  yield request.
+  yield request and its FullSync.
 - **A state belongs to one cache model.** Formats 14 and 15 have the lines of the
   exact data and instruction caches, and play saves without them. Each kind of
   session refuses the other's states.

@@ -1639,6 +1639,7 @@ pub struct DeviceEvidenceSnapshot {
     pub pending_vi_token: Option<u64>,
     pub pending_sp_token: Option<u64>,
     pub sp_yield_response: SpYieldResponse,
+    pub sp_full_sync_token: Option<u64>,
     pub pending_dp_token: Option<u64>,
     pub scheduled_events: Vec<ScheduledDeviceEventSnapshot>,
     pub next_event_sequence: u64,

@@ -49,7 +49,7 @@ use std::collections::HashMap;
 /// Version 13 adds the counted wait of an RSP phase.
 /// Version 14 adds the lines of an exact data cache, which play does not have.
 /// Version 15 adds the words of an exact instruction cache.
-/// Version 16 adds a pending RSP task's answer to a yield request.
+/// Version 16 adds a pending RSP task's answer to a yield request and its FullSync.
 pub const FORMAT_VERSION: u32 = 16;
 
 #[derive(Debug, thiserror::Error)]
@@ -854,7 +854,7 @@ mod tests {
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
-        (16, "47226b55d00ea9b4b2ea1822da3faf96"),
+        (16, "706fe8b75cebfc1bc35953d63569a66b"),
     ];
 
     #[test]

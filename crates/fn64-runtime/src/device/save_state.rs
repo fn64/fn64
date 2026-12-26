@@ -99,6 +99,7 @@ state_owner! {
             pending_vi: Option<u64>,
             pending_sp: Option<u64>,
             sp_yield_response: SpYieldResponse,
+            sp_full_sync: Option<u64>,
             pending_dp: Option<u64>,
             events: BTreeMap<(EmulatedInstant, u64), DeviceEvent>,
             next_event_sequence: u64,

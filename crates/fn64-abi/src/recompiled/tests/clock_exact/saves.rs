@@ -284,7 +284,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "07953434b8b32f39903caa18917ef12a333e0018bf1eb304338f8159606a3d6b"
+            "1dca4a5649cc3ea930a79e03789642ecb9afdff359f73c93f7e276a354e09950"
         );
     });
 }

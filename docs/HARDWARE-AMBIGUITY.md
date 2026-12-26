@@ -142,8 +142,9 @@ next lane doesn't argue it again and a capture can settle it later.
   type is `SpYieldResponse::FinishEarly`, and `DeviceFabric::answer_sp_yield_request`
   moves its events. Signals it has not set by then come out at that cycle, in order
   and before the SP interrupt. YIELDED stays clear: the task is done, not suspended.
-  The RDP's retirement keeps its deadline. A FullSync without a batch keeps following the
-  SP by one cycle, because it holds the only DP slot. Paced audio, a run that suspended
+  The RDP's retirement keeps its deadline. The task's own FullSync without a batch keeps
+  following the SP by one cycle, because it holds the only DP slot. One that a halted task
+  or the CPU's DPC range left there stays. Paced audio, a run that suspended
   in a wait, high-level tasks and a run that never read SP_STATUS keep their end.
 - **Evidence** — The public RSP Programmer's Guide, “Task Yielding”: the request is
   SIG0, the microcode looks at it between commands, and a task may finish before it sees

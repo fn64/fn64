@@ -470,6 +470,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 .checked_add(1)
                 .ok_or(DeviceFault::DeadlineOverflow)?;
             self.pending_dp = Some(dp_token);
+            self.sp_full_sync = Some(dp_token);
             self.events
                 .insert((dp_deadline, dp_token), DeviceEvent::Dp { token: dp_token });
         }
@@ -1662,8 +1663,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     if self.pending_sp != Some(token) {
                         continue;
                     }
-                    self.pending_sp = None;
-                    self.sp_yield_response = SpYieldResponse::RunsToCompletion;
+                    self.end_sp_task();
                     self.sp_status |= SP_STATUS_HALT | SP_STATUS_BROKE;
                     if crate::rcp_trace::active() {
                         crate::rcp_trace::record(crate::rcp_trace::Event::Sp {

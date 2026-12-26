@@ -184,7 +184,8 @@ and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
 the tags of the instruction cache on the block clock too, where `CACHE` can now read
-them (#1160). Version 4 binds a pending RSP task's answer to a yield request (#1089).
+them (#1160). Version 4 binds a pending RSP task's answer to a yield request, and which
+FullSync is its own (#1089).
 A digest never equals one of another version.
 
 The digest covers the eight MiB of physical RDRAM in logical guest-byte order,

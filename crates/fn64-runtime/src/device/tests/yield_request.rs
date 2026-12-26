@@ -47,6 +47,18 @@ fn events(fabric: &Fabric) -> Vec<(u64, ScheduledDeviceEventKind)> {
     fabric.scheduled_events().map(|event| (event.at.get(), event.kind)).collect()
 }
 
+fn reload(saved: &mut Fabric) -> Fabric {
+    let mut bytes = Vec::new();
+    saved.save_state().encode(&mut bytes);
+    let mut reader = StateReader::new(&bytes);
+    let state = StateCodec::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let mut loaded = fabric();
+    loaded.load_state(state);
+    assert_eq!(loaded.evidence_snapshot(), saved.evidence_snapshot());
+    loaded
+}
+
 const SP_DONE: DeviceNotification = DeviceNotification::RcpTaskComplete(RcpTaskCompletion::Sp);
 const DP_DONE: DeviceNotification = DeviceNotification::RcpTaskComplete(RcpTaskCompletion::Dp);
 
@@ -129,6 +141,7 @@ fn yield_request_keeps_the_dp_one_cycle_behind_the_sp() {
         RcpTaskCompletionPlan::SpThenDpFullSync.by_self_halt(),
     ] {
         let mut fabric = start(plan, &[], FINISH_EARLY);
+        fabric = reload(&mut fabric);
         request_at(&mut fabric, REQUEST);
         advance(&mut fabric, EARLY);
         assert_eq!(fabric.sp_halt_wait(), SpHaltWait::Halted);
@@ -136,6 +149,84 @@ fn yield_request_keeps_the_dp_one_cycle_behind_the_sp() {
         assert_eq!(advance(&mut fabric, EARLY + 1), [DP_DONE]);
         assert_eq!(events(&fabric), []);
         fabric.start_rcp_task(RcpTaskCompletionPlan::SpThenDpFullSync).unwrap();
+    }
+}
+
+/// A task owns the FullSync of its own plan, from its start to its completion or halt.
+#[test]
+fn a_full_sync_is_owned_while_its_task_is_pending() {
+    let owned = |fabric: &mut Fabric| fabric.evidence_snapshot().sp_full_sync_token;
+    let plan = RcpTaskCompletionPlan::SpThenDpFullSync;
+    for halted in [false, true] {
+        for plan in [plan, plan.by_self_halt()] {
+            let mut fabric = start(plan, &[], FINISH_EARLY);
+            let dp = fabric.evidence_snapshot().pending_dp_token;
+            assert!(dp.is_some());
+            assert_eq!(owned(&mut fabric), dp);
+            if halted {
+                write_status(&mut fabric, SP_SET_HALT);
+            } else {
+                advance(&mut fabric, LONG);
+            }
+            assert_eq!(owned(&mut fabric), None);
+            assert_eq!(fabric.evidence_snapshot().pending_dp_token, dp);
+        }
+    }
+    let mut fabric = long_task(FINISH_EARLY);
+    fabric.start_dp_full_sync(Cycles::new(LONG + 1)).unwrap();
+    assert_eq!(owned(&mut fabric), None);
+}
+
+/// SET_HALT cancels a task but not the FullSync it left at the RDP. The task that
+/// replaces it may end one cycle before that FullSync, which is still not its own.
+#[test]
+fn yield_request_leaves_the_full_sync_of_a_replaced_task() {
+    const DP: u64 = 50_001;
+    for saved in [false, true] {
+        let mut fabric = fabric();
+        fabric.sp_status = 0;
+        let plan = RcpTaskCompletionPlan::SpThenDpFullSync;
+        fabric.start_whole_run_rcp_task(plan, Cycles::new(DP - 1), &[], FINISH_EARLY).unwrap();
+        advance(&mut fabric, 1_000);
+        fabric.write_mmio(SP_STATUS_REG, SP_SET_HALT).unwrap();
+        fabric.write_mmio(SP_STATUS_REG, SP_CLR_HALT).unwrap();
+        let plan = RcpTaskCompletionPlan::SpOnly;
+        fabric.start_whole_run_rcp_task(plan, Cycles::new(DP - 1_001), &[], FINISH_EARLY).unwrap();
+        if saved {
+            fabric = reload(&mut fabric);
+        }
+        request_at(&mut fabric, 2_000);
+        assert_eq!(advance(&mut fabric, 2_000 + DELAY), [SP_DONE]);
+        assert!(advance(&mut fabric, DP - 1).is_empty());
+        assert!(!fabric.interrupt_pending(InterruptSource::Dp));
+        assert_eq!(fabric.preflight_dp_full_sync(Cycles::new(1)), Err(DeviceFault::DpBusy));
+        assert_eq!(advance(&mut fabric, DP), [DP_DONE]);
+    }
+}
+
+/// Nor is a FullSync of the CPU's own DPC range, whichever of the two came first.
+#[test]
+fn yield_request_leaves_a_full_sync_without_a_task() {
+    for dp_first in [true, false] {
+        let mut fabric = fabric();
+        fabric.sp_status = 0;
+        let full_sync = |fabric: &mut Fabric| {
+            fabric.start_dp_full_sync(Cycles::new(LONG + 1)).unwrap();
+        };
+        if dp_first {
+            full_sync(&mut fabric);
+        }
+        let plan = RcpTaskCompletionPlan::SpOnly;
+        fabric.start_whole_run_rcp_task(plan, Cycles::new(LONG), &[], FINISH_EARLY).unwrap();
+        if !dp_first {
+            full_sync(&mut fabric);
+        }
+        request_at(&mut fabric, REQUEST);
+        assert_eq!(
+            events(&fabric),
+            [(EARLY, ScheduledDeviceEventKind::Sp), (LONG + 1, ScheduledDeviceEventKind::Dp)],
+            "FullSync first: {dp_first}"
+        );
     }
 }
 
@@ -249,17 +340,6 @@ fn yield_then_halt_cancels_cleanly() {
 
 #[test]
 fn early_completion_round_trips_snapshot() {
-    let reload = |saved: &mut Fabric| {
-        let mut bytes = Vec::new();
-        saved.save_state().encode(&mut bytes);
-        let mut reader = StateReader::new(&bytes);
-        let state = StateCodec::decode(&mut reader).unwrap();
-        reader.finish().unwrap();
-        let mut loaded = fabric();
-        loaded.load_state(state);
-        assert_eq!(loaded.evidence_snapshot(), saved.evidence_snapshot());
-        loaded
-    };
     let writes = [write(LONG / 2, SET_SIG2)];
     let run = |save_before: bool, save_after: bool| {
         let mut fabric = start(RcpTaskCompletionPlan::SpOnly, &writes, FINISH_EARLY);

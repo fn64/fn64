@@ -1654,8 +1654,8 @@ fn try_encode_device_component(
     }
     push_u64(&mut out, snapshot.vi_epoch.get());
     // Like the AI carry latch above, a pending task's answer to a yield request
-    // is bound in live `fn64_abi::host` simulation digests only.
-    let _ = snapshot.sp_yield_response;
+    // and its FullSync are bound in live `fn64_abi::host` simulation digests only.
+    let _ = (snapshot.sp_yield_response, snapshot.sp_full_sync_token);
     for token in [
         snapshot.pending_vi_token,
         snapshot.pending_sp_token,

@@ -2784,6 +2784,7 @@ mod simulation_digest {
         pending_vi_token,
         pending_sp_token,
         sp_yield_response,
+        sp_full_sync_token,
         pending_dp_token,
         scheduled_events,
         next_event_sequence,
