@@ -51,7 +51,7 @@ impl State {
                 )
             }),
             last_word: cpi::predecessor(),
-            tags: fnv(cpi::icache_tags()),
+            tags: fnv(cpi::icache_tags().into_iter().chain(cpi::dcache_tags())),
             memory: fnv(code.chain(data).map(|pc| guest.get(pc))),
             rcp: (
                 crate::pi::cpu_interrupt_pending(),
@@ -464,6 +464,7 @@ fn mi_repeat_in_a_generated_span_matches_the_stepper() {
     };
     let run = |lane| {
         let guest = Guest::boot(lane, &program, &setup).unwrap();
+        warm_dcache(DATA);
         assert!(crate::pi::write_raw_mmio_word(MI, 0x10f));
         guest.run_to(8);
         let words = [0, 4, 8, 12, 16].map(|offset| guest.get(DATA + 0x100 + offset));

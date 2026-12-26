@@ -1936,11 +1936,15 @@ impl RecompContext {
     /// KSEG0 in Config.K0 and a mapped page in EntryLo.C. Of the eight values
     /// only 2 means uncached on this processor. With Status.ERL the low 2 GiB
     /// are uncached.
+    #[inline]
     pub(crate) fn cached_data_address(
         &self,
         vaddr: u64,
         access: DataAccessKind,
     ) -> Result<Option<u32>, DataAccessError> {
+        if self.maps_kseg_directly(vaddr) {
+            return self.cached_route(vaddr, AddressRoute::DirectVirtual(vaddr), access);
+        }
         let route = self
             .classify_data_address(vaddr)
             .map_err(|()| DataAccessError::AddressError { vaddr, access })?;
@@ -1961,6 +1965,7 @@ impl RecompContext {
         cached.expect("the fetch has been translated")
     }
 
+    #[inline]
     fn cached_route(
         &self,
         vaddr: u64,

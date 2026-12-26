@@ -1029,6 +1029,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             }
             addr if (VI_STATUS_REG.get()..=VI_Y_SCALE_REG.get()).contains(&addr.get()) => {
                 let index = ((addr.get() - VI_STATUS_REG.get()) / 4) as usize;
+                let beam_changed = addr == VI_STATUS_REG
+                    && (self.vi_control() & 3 == 0) != (value & 3 == 0);
                 self.vi_registers[index] = match addr {
                     VI_STATUS_REG => value & 0x1ffff,
                     VI_ORIGIN_REG => value & 0x00ff_ffff,
@@ -1041,7 +1043,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         retrace: false,
                     });
                 }
-                if matches!(addr, VI_V_SYNC_REG | VI_H_SYNC_REG) {
+                if beam_changed || matches!(addr, VI_V_SYNC_REG | VI_H_SYNC_REG) {
                     if self.tv_type.is_some() {
                         self.refresh_vi_interval_from_standard()?;
                     } else if addr == VI_V_SYNC_REG {

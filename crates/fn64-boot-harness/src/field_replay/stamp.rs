@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_of_the_first_issue_clock_is_refused() {
+    fn recordings_of_the_first_issue_and_block_clocks_are_refused() {
         use fn64_runtime::TimingRevision::{Block, Issue};
         let stored = |name: &str| -> TimingStamp {
             serde_json::from_str(&format!(
@@ -162,7 +162,8 @@ mod tests {
         assert!(current(Issue).verify(&stored("issue")).is_err());
         assert!(current(Issue).verify(&stored("block")).is_err());
         current(Issue).verify(&stored(Issue.name())).unwrap();
-        current(Block).verify(&stored("block")).unwrap();
+        assert!(current(Block).verify(&stored("block")).is_err());
+        current(Block).verify(&stored(Block.name())).unwrap();
     }
 
     #[test]

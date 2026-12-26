@@ -11,16 +11,15 @@ impl TimingRevision {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Block => "block",
+            Self::Block => "block-v2",
             Self::Issue => "issue-v2",
         }
     }
 
-    /// The original keys had no timing component. Raise the issue version, here
-    /// and in `name`, whenever its cycle or event rules change after play uses it.
+    /// Raise the version here and in `name` when the play clock changes.
     pub const fn cache_suffix(self) -> &'static [u8] {
         match self {
-            Self::Block => b"",
+            Self::Block => b"\0fn64-clock-block-v2",
             Self::Issue => b"\0fn64-clock-issue-v2",
         }
     }
@@ -37,7 +36,9 @@ mod tests {
     }
 
     #[test]
-    fn block_artifacts_keep_their_names_and_keys() {
-        assert_eq!((Block.name(), Block.cache_suffix()), ("block", &b""[..]));
+    fn block_artifacts_before_data_miss_timing_are_incompatible() {
+        assert_ne!(Block.name(), "block");
+        assert!(!Block.cache_suffix().is_empty());
+        assert_ne!(Block.cache_suffix(), Issue.cache_suffix());
     }
 }

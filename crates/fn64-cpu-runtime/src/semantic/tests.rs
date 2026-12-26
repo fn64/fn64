@@ -2530,6 +2530,8 @@
         };
         let (jal, j) = (decode(0x0c00_0040), decode(0x0800_0040));
         let (on_ra, on_sp, or_ra) = (item(0x8fe8_0000), item(0x8fa8_0000), item(0x03e0_4025));
+        assert!(!is_plain_pair(j, &on_ra, &ctx, &mem), "a cold slot must step");
+        mem.try_load_w_translated(&ctx, ctx.r(31)).unwrap();
         assert!(!is_plain_pair(jal, &on_ra, &ctx, &mem));
         assert!(is_plain_pair(j, &on_ra, &ctx, &mem));
         assert!(is_plain_pair(jal, &on_sp, &ctx, &mem));

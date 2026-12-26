@@ -168,7 +168,7 @@ fn cold_vi_current(lane: Lane, report: &mut Report) {
         return;
     };
     let (h_sync, v_sync) = (11, 524);
-    for (register, value) in [(0x0c, 0x3ff), (0x18, v_sync), (0x1c, h_sync)] {
+    for (register, value) in [(0, 2), (0x0c, 0x3ff), (0x18, v_sync), (0x1c, h_sync)] {
         assert!(crate::pi::write_raw_mmio_word(VI + register, value));
     }
     let field = fn64_runtime::TvType::Ntsc
@@ -299,7 +299,7 @@ fn cold_vi_current_of_a_later_field(lane: Lane, report: &mut Report) {
         let guest = Guest::boot(lane, &program, &setup).unwrap();
         guest.run_to(epoch);
         assert_eq!(crate::sim_time(), epoch, "every word ends a step");
-        for (register, value) in [(0x0c, 0x3ff), (0x18, v_sync), (0x1c, h_sync)] {
+        for (register, value) in [(0, 2), (0x0c, 0x3ff), (0x18, v_sync), (0x1c, h_sync)] {
             assert!(crate::pi::write_raw_mmio_word(VI + register, value));
         }
         let elapsed = 9 + REFILL - epoch;

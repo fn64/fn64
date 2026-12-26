@@ -412,7 +412,7 @@ impl Booted {
         let mut ctx = RsContext::new();
         ctx.set_r(29, direct(sp));
         ctx.set_r(4, direct(a0));
-        fn64_cpu_runtime::cpi::reset_icache();
+        fn64_cpu_runtime::cpi::reset_caches();
         fn64_cpu_runtime::take_mmio_stall_cycles();
         let run = self.slice(pc, 4096, &mut ctx, &mut mem);
         assert_eq!(run.exit, BlockExit::ThreadReturn);
@@ -484,6 +484,7 @@ fn in_both_builds(native: [u32; 3], scenario: impl Fn(&mut Booted) -> Vec<Call>)
 }
 
 const LINE_MISS: u32 = fn64_cpu_runtime::cpi::ICACHE_MISS_CYCLES;
+const DATA_MISS: u32 = fn64_cpu_runtime::cpi::DCACHE_MISS_CYCLES;
 
 #[test]
 fn perf_native_overlay_selection_and_revalidation_are_measured() {
@@ -525,14 +526,14 @@ fn an_overlay_loaded_by_pi_dma_runs_native_until_a_run_word_changes() {
         v0: 7,
         t1: 42,
         instructions: 6,
-        stall: LINE_MISS + 1,
+        stall: LINE_MISS + DATA_MISS + 1,
     };
     assert_eq!(calls[0], whole);
     assert_eq!(
         calls[1],
         Call {
             t1: 5,
-            stall: LINE_MISS,
+            stall: LINE_MISS + DATA_MISS,
             ..whole
         }
     );
@@ -747,8 +748,8 @@ fn a_called_function_behind_the_proven_code_takes_the_dynamic_builds_turns() {
     assert_eq!((calls[1].v0, calls[1].t1, calls[1].instructions), (9, 42, 6));
     // The first function's first use is in its load's turn. The other two uses
     // are not, so neither books an interlock.
-    assert_eq!(calls[0].stall, 2 * LINE_MISS + 1);
-    assert_eq!(calls[1].stall, 2 * LINE_MISS);
+    assert_eq!(calls[0].stall, 2 * LINE_MISS + DATA_MISS + 1);
+    assert_eq!(calls[1].stall, 2 * LINE_MISS + DATA_MISS);
 }
 
 #[test]
@@ -836,8 +837,8 @@ fn writing_data_beside_proven_code_leaves_it_native() {
         vec![before, booted.call(PROVEN_PC)]
     });
     assert_eq!(calls[0], calls[1]);
-    // The refill of one line is 49 cycles, and the load-use interlock is one.
-    assert_eq!(calls[0].stall, 50);
+    // Two cold lines and one load-use interlock.
+    assert_eq!(calls[0].stall, LINE_MISS + DATA_MISS + 1);
 }
 
 /// Writes that reach the image without a declaration for its bytes.

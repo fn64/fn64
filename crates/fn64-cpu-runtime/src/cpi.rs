@@ -1,7 +1,7 @@
 //! Guest CPU cycle model (#357): documented VR4300 stalls beyond one PCycle
 //! per instruction.
 //!
-//! The model has two parts. Each lane charges both when a block exits, into
+//! Each lane charges static stalls and fetches when a block exits, into
 //! the same per-thread stall account as device accesses
 //! (`charge_mmio_stall_cycles`), so the slice budget and the executor
 //! checkpoint see them. The issue clock also exposes static prefix costs
@@ -16,8 +16,11 @@
 //!   clock ([`FetchUnit`]). The guest reads and writes the tags with `CACHE`
 //!   ([`cache_instruction`]).
 //!
+//! - **Data-cache transfers** booked at the access, like MMIO. A Count write
+//!   must not absorb transfers made later in its turn.
+//!
 //! Sources: NEC VR4300 User's Manual U10504EJ7V0UM00 ("UM") and the n64brew
-//! VR4300 page. Data-cache misses, uncached data accesses and FPU early-out
+//! VR4300 page. Uncached data accesses and FPU early-out
 //! are data-dependent and not modeled here. [`crate::primary_cache`] keeps the
 //! bytes of the lines for a run that asked for them.
 
@@ -36,6 +39,11 @@ pub const ICACHE_REFILL_FIXED_CYCLES: u32 = 19;
 /// measurement exists; n64brew's SysAD page gives "about 10-20+ clock wait
 /// time" in MasterClocks. This takes the 20-MasterClock end: 30 PCycles.
 pub const RDRAM_ACCESS_CYCLES: u32 = 30;
+
+/// Estimated 16-byte transfer: the single-read fixed cost and M used below,
+/// plus four SysAD words at 1.5 PCycles. HARDWARE-AMBIGUITY 58.
+pub const DCACHE_MISS_CYCLES: u32 = 9 + RDRAM_ACCESS_CYCLES + 6;
+pub const DCACHE_WRITE_BACK_CYCLES: u32 = DCACHE_MISS_CYCLES;
 
 /// An exception stalls the pipeline two PCycles before its vector (UM 4.7,
 /// p.114).
@@ -126,6 +134,7 @@ pub(crate) struct ClockState {
     /// See [`TurnFetch`].
     ahead: Cell<Ahead>,
     icache: [Cell<u32>; ICACHE_LINES],
+    pub(crate) dcache: [Cell<u32>; crate::primary_cache::DATA_LINES],
 }
 
 impl ClockState {
@@ -137,6 +146,7 @@ impl ClockState {
             sampled_lines: Cell::new(0),
             ahead: Cell::new(Ahead { words: 0, stall: 0 }),
             icache: [const { Cell::new(0) }; ICACHE_LINES],
+            dcache: [const { Cell::new(0) }; crate::primary_cache::DATA_LINES],
         }
     }
 
@@ -562,9 +572,8 @@ pub(crate) const TAG_LO_VALID: u32 = 1 << 7;
 pub(crate) const TAG_LO_PFN_SHIFT: u32 = 8;
 
 /// Run `CACHE op, vaddr`. A fault changes nothing. RDRAM holds what every cache
-/// line would, so only the tags of the instruction cache change; the data cache
-/// has none here. [`crate::primary_cache`] has the bytes of both for a run that
-/// asked for them. `turn` is the running turn of the block clock up to this
+/// line would, so only the tags change. [`crate::primary_cache`] has the bytes
+/// of both for a run that asked for them. `turn` is the block clock turn up to this
 /// instruction; on the issue clock its line is in already.
 ///
 /// UM p.405: bits [1:0] select the cache (0 = primary instruction), bits [4:2]
@@ -577,13 +586,18 @@ pub fn cache_instruction(
     turn: Option<TurnFetch<'_>>,
 ) -> Result<(), DataAccessError> {
     let pa = cache_operand(ctx, vaddr)?;
-    if op & 3 != 0 {
-        return Ok(());
+    match op & 3 {
+        0 => {
+            if let Some(turn) = turn {
+                turn.fetch_ahead();
+            }
+            instruction_line_operation(ctx, op, vaddr, pa);
+        }
+        1 => with_clock(|clock| {
+            crate::primary_cache::data_operation(&clock.dcache, ctx, op, vaddr, pa)
+        }),
+        _ => {}
     }
-    if let Some(turn) = turn {
-        turn.fetch_ahead();
-    }
-    instruction_line_operation(ctx, op, vaddr, pa);
     Ok(())
 }
 
@@ -636,6 +650,41 @@ pub(crate) fn instruction_line_operation(
         }
         LineTransfer::None
     })
+}
+
+/// A successful translated data transfer, before any subsequent Count read.
+#[inline]
+pub(crate) fn data_access(ctx: &RecompContext, va: u64, access: DataAccessKind) {
+    if let Ok(Some(pa)) = ctx.cached_data_address(va, access) {
+        if pa < crate::RDRAM_LEN as u32 {
+            with_clock(|clock| crate::primary_cache::access(&clock.dcache, va, pa, access));
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn span_data_access(ctx: &RecompContext, va: u64, access: DataAccessKind) -> bool {
+    match ctx.cached_data_address(va, access) {
+        Ok(None) => true,
+        Ok(Some(pa)) => with_clock(|clock| {
+            crate::primary_cache::unchanged(&clock.dcache, va, pa, access)
+        }),
+        Err(_) => false,
+    }
+}
+
+pub fn dcache_tags() -> [u32; crate::primary_cache::DATA_LINES] {
+    with_clock(|clock| clock.dcache.each_ref().map(Cell::get))
+}
+
+pub fn restore_dcache_tags(saved: &[u32; crate::primary_cache::DATA_LINES]) {
+    with_clock(|clock| clock.dcache.iter().zip(saved).for_each(|(slot, &tag)| slot.set(tag)));
+}
+
+/// Start a run with both timing caches cold.
+pub fn reset_caches() {
+    reset_icache();
+    restore_dcache_tags(&[0; crate::primary_cache::DATA_LINES]);
 }
 
 /// Start a new run with a cold instruction cache.

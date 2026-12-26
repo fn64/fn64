@@ -4,6 +4,7 @@ typedef struct {
     uint64_t *regs;
     uint8_t *ram;
     uint32_t *tags;
+    const uint32_t *data_tags;
     uint64_t *epoch, *pages;
     uint32_t (*publish)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     fn64_effect exit;
@@ -38,6 +39,11 @@ static inline __attribute__((always_inline)) int access_kseg0(fn64_hot *h, uint3
     // len is rounded down to complete words. Lane XOR stays in that word.
     if (offset >= h->len || (offset & (op & 3))) return COLD;
     uint32_t p = (uint32_t)offset;
+    // Only execute a tag-preserving hit here. Rust handles refills, dirty
+    // transitions and uncached accesses. See primary_cache::unchanged.
+    uint32_t tag = h->data_tags[(p >> 4) & 511];
+    if ((tag & ~0x40000000u) != (0x80000000u | (p >> 12))) return COLD;
+    if (op >= 40 && op != 55 && !(tag & 0x40000000u)) return COLD;
     uint64_t x;
     uint16_t half;
     uint32_t value;

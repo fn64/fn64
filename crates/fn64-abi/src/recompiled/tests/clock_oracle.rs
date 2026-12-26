@@ -61,7 +61,7 @@ impl Machine {
             *e = fn64_runtime::Executor::new();
             e.restore_cp0_clock(0, 0x1000, false);
         });
-        cpi::reset_icache();
+        cpi::reset_caches();
         take_mmio_stall_cycles();
         let entry = ExecutionKey::new(INSTALL_BANK, GuestPc::new(PC));
         let program = if lane == Lane::Dynamic {
@@ -95,6 +95,7 @@ impl Machine {
         }
         let mut cpu = RsContext::new();
         cpu.set_r(29, 0xffff_ffff_8000_4000);
+        warm_dcache(0x8000_4000);
         Self {
             _clock: clock,
             lane,
@@ -913,6 +914,7 @@ fn verified_entry_and_replaced_suffix_do_not_fetch_rejected_words() {
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
         m.cpu.set_r32(4, PC as i32);
         put_physical_word(&mut m.ram, 0x4000, 0x2402_000b);
+        warm_dcache(PC + 32);
         if refused {
             put_physical_word(&mut m.ram, 0x2020, 1);
         }

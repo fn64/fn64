@@ -2880,9 +2880,10 @@ load-use stalls, Count offsets and budget cuts independent of cache history
 across aliases, eviction, save load and undo.
 
 The CPU timing revision in `fn64-runtime` selects the clock contract.
-Play still uses `block`. Its native program, shard and driver hashes keep
-their original inputs. App receipts without a timing field imply `block`
-only. The `issue` revision reserves separate keys. No save layout changes.
+Play uses `block-v2`. Its native program, shard and driver hashes include
+the timing suffix. App receipts without a timing field imply the original
+`block` and require a rebuild. The `issue-v2` revision has separate keys.
+Save format 18 records the data tags and dirty bits.
 
 The target clock invariant for #1096 is that an extra slice end with
 nothing due changes no guest-visible state. The ABI clock oracle compares
@@ -3641,7 +3642,7 @@ and is charged at the runner's next checkpoint.
 
 Guest CPU time follows `fn64_cpu_runtime::cpi` (#357), charged into the same
 stall account. The base cost is one PCycle per instruction. On top of that,
-each block pays two kinds of stall:
+each block pays three kinds of stall.
 
 - Static stalls, from the VR4300 User's Manual, a pure function of the
   instruction words:
@@ -3654,6 +3655,13 @@ each block pays two kinds of stall:
   plus the RDRAM access time M. M has no public measurement, so the model uses
   30 PCycles, the upper end of n64brew's "10-20+" MasterClocks. KSEG1 fetches
   pay an uncached word read per instruction instead.
+- Data-cache transfers (#1121). Play keeps 512 tags for 16-byte lines. A
+  successful cached RDRAM load or store pays 45 PCycles on a miss and 45 more
+  for a dirty victim. The charge enters the bus account at the access. A
+  writeback requested by `CACHE` also pays for a dirty line. These estimates
+  and the tag transitions are in [entry 58](HARDWARE-AMBIGUITY.md#58-contents-of-the-caches).
+  KSEG1 and other uncached routes bypass the tags. DMA and host reads of the
+  backing storage leave them alone.
 
 `CACHE` runs on those tags in every bank lane (`cpi::cache_instruction`): the
 invalidates, Index Load and Store Tag with TagLo, and Fill. The index comes from
@@ -3661,7 +3669,7 @@ the virtual address and the tag from the physical one. The operand of any `CACHE
 one for the data cache included, is translated like that of a load word. It can
 raise Address Error or a TLB exception, and then nothing has changed
 ([entry 57](HARDWARE-AMBIGUITY.md#57-tags-and-operands-of-cache)). The bytes of
-the lines, the data cache, uncached data accesses and FPU early-out are not
+the lines, uncached data latency and FPU early-out are not
 modeled in play.
 
 **Exact caches are for checks only.** A session started with `CacheModel::Exact`
@@ -3673,14 +3681,14 @@ semantic kernel is generic over what a load or store reaches (`DataBus`). Play
 instantiates it with `Rdram`, so it has no test for the mode on an access.
 
 The dynamic lane and the AOT bank runners (dense and sparse) charge the model
-identically, when a block exits, for what it retired; `tests/cpi_parity.rs`
+identically for the same block. `tests/cpi_parity.rs`
 runs one block through all three and requires the same Count. The dynamic
 lane precomputes each admitted block's stall prefix. An AOT runner turn runs
 straight from its entry to its first control transfer, so its arms add the
 same constants and its exit charges the I-cache lines of
 `[entry, entry + 4 * executed)`; it takes the physical address as
 `entry & 0x1FFF_FFFF`, which is exact for KSEG0 code. An interior Count read
-sees only what earlier blocks charged, in both lanes. Both count an
+sees earlier blocks and the bus charges so far in its own block. Both count an
 instruction that faults, as the dynamic lane's attempted count does. The
 lanes still differ by a few cycles where only one of them splits a straight
 run: the dynamic lane at 64 instructions or a 4 KiB page, AOT at a shard or
@@ -3950,7 +3958,9 @@ instruction it lands on, in both lanes (#1087). Recordings, build receipts,
 artifact keys and online peers carry the version, so nothing made under
 the first one is accepted. Until the switch, the version names an unfinished
 clock: builds of two revisions can differ, so keep no issue artifact or
-recording across revisions. The block clock's names and keys stay as they were.
+recording across revisions. The play clock remains Block. Its `block-v2`
+name and key separate the data-cache and VI timing changes from the original
+block clock.
 
 The exact issue clock runs an uncertain boundary through a stepper (#1087):
 one word at a time, in `fn64-abi/src/recompiled/runners/stepper.rs`
@@ -3986,6 +3996,9 @@ together or not at all.
 
 Not plain (`fn64-cpu-runtime/src/span.rs`) are
 - a data access that is misaligned or does not land in RDRAM,
+- a data miss or a store that would mark a clean line dirty. The stepper
+  commits the access and visits events during its bus stall. Span checks are
+  read-only, including for a slot the branch may annul,
 - MTC0 to any register but EPC and Status, a write to Status that changes more
   than IE and IM or admits a line (below), and any MTC0 in a delay slot,
 - DMTC0, TLBR, TLBWI, TLBWR, ERET and CTC1,
@@ -4898,6 +4911,9 @@ batch counting loops.
   while `VI_STATUS.SERRATE` alternates even/odd fields and the sampled low bit.
   Equality with `VI_INTR` raises the common MI source, and any `VI_CURRENT`
   write acknowledges it without replacing the sampled line.
+  With a configured TV standard, type zero stops the beam, cancels its next
+  edge and leaves an asserted interrupt pending. Enabling scanout restarts
+  at line zero (#1134). An explicit `arm_vi` interval remains an override.
   `osViSetMode` decodes the public `OSViMode` structure into that same image,
   retaining both five-word field register sets. Each interrupt selects the
   set matching live field parity, and its origin is added to the queued
@@ -5033,7 +5049,8 @@ batch counting loops.
   retains the public television-standard clock but does not manufacture edges
   while the mode registers remain at reset. `VI_INTR` resets to the public
   0x3ff default;
-  once H_SYNC and V_SYNC are nonzero, their public terminal-counted
+  once H_SYNC, V_SYNC and the two-bit VI control type are nonzero, the
+  public terminal-counted
   line/half-line units derive the next
   guest-cycle field interval from that standard's video clock after expanding
   each stored total by one. Hosts query the live interval at
@@ -5132,7 +5149,7 @@ batch counting loops.
   SP DMEM/IMEM repeat every 8 KiB through physical `0x0404_0000` per ISC ares
   `n64/rsp/io.cpp`, so KSEG0/KSEG1 mirrors resolve to the canonical
   `0xA400_0000..0xA400_2000` word; a cached KSEG0 access reaches SP memory
-  with read-merge-write subword stores, since fn64 models no data cache, while
+  with read-merge-write subword stores outside the RDRAM cache model, while
   cached RCP registers stay unbacked):
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
   discarded; an SP DMA, started by the RSP or the CPU, whose 24-bit DRAM address runs past the backing

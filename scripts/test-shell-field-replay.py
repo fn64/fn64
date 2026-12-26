@@ -82,7 +82,7 @@ def check(binary: Path, root: Path, env: dict[str, str]) -> None:
         raise RuntimeError("synthetic cold-shell field record mismatch")
     # The recorder has its own pump. The probe runs the one play uses, which on
     # the block clock needs VI running before its first field. Neither guest does that.
-    if PLAY_CLOCK == "block":
+    if PLAY_CLOCK == "block-v2":
         return
     probe = subprocess.run([*command[:command.index("--field-replay")], "--input-probe", "KeyX"],
                            cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)

@@ -179,13 +179,14 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v4` domain. Fixed-width encodings, explicit enum tags,
+`fn64-sim-state-digest-v5` domain. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
 the tags of the instruction cache on the block clock too, where `CACHE` can now read
 them (#1160). Version 4 binds a pending RSP task's answer to a yield request, and which
-FullSync is its own (#1089).
+FullSync is its own (#1089). Version 5 binds the data-cache tags and dirty bits
+that determine the cost of later accesses (#1121).
 A digest never equals one of another version.
 
 The digest covers the eight MiB of physical RDRAM in logical guest-byte order,
@@ -463,7 +464,7 @@ Native peers must also agree on the generated program. The shell builder
 hashes the preset name, generated bank dispatchers (including bank IDs,
 guest words, spans and routing), then the ordered shard sources. Each input
 is prefixed by its byte length as a little-endian u64. SHA-256 also covers
-the timing suffix, empty for `block`. Generation uses the planned bank
+the timing suffix, now nonempty for `block-v2`. Generation uses the planned bank
 geometry before parallel compilation. User, paths, worker count, compiler
 outputs and the later driver entry point stay out of the program digest.
 The handshake checks the normalized ROM separately.

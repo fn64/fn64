@@ -1549,7 +1549,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     /// Select the IPL television standard used to interpret VI and AI timing.
-    /// This does not manufacture a running VI before H_SYNC/V_SYNC exist: TV
+    /// The beam needs a nonzero control type and H_SYNC/V_SYNC. TV
     /// type is boot metadata, while those registers are the hardware mode.
     pub fn configure_tv_type(&mut self, tv_type: TvType) -> Result<Option<Cycles>, DeviceFault> {
         self.tv_type = Some(tv_type);
@@ -1562,9 +1562,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let Some(tv_type) = self.tv_type else {
             return self.reschedule_vi_interrupt();
         };
-        let Some(interval) =
-            tv_type.programmed_field_cycles(self.vi_registers[7], self.vi_registers[6])
-        else {
+        let interval = tv_type.programmed_field_cycles(self.vi_registers[7], self.vi_registers[6]);
+        // IPL can program sync well before the guest enables scanout (#1134).
+        // A stopped beam has neither a field phase nor a future interrupt.
+        let Some(interval) = interval.filter(|_| self.vi_control() & 3 != 0) else {
             self.vi_field_interval = None;
             if let Some(stale_token) = self.pending_vi.take() {
                 self.events.retain(

@@ -229,7 +229,7 @@ fn fixed_endings_match_cold_dispatch() {
         for _ in 0..2 {
             let mut ctx = RsContext::new();
             ctx.set_r(29, 0xffff_ffff_8000_4000);
-            cpi::reset_icache();
+            cpi::reset_caches();
             take_mmio_stall_cycles();
             let run = dispatch(&live, &mut ctx, &mut mem, pc, count + 1);
             assert_eq!(
@@ -240,6 +240,7 @@ fn fixed_endings_match_cold_dispatch() {
             assert_eq!(
                 take_mmio_stall_cycles(),
                 lines * cpi::ICACHE_MISS_CYCLES + interlock
+                    + u32::from(code.contains(&LW)) * cpi::DCACHE_MISS_CYCLES
             );
         }
     }

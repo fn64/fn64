@@ -194,9 +194,9 @@ functions = {funcs}
 """ for i, (offset, size, funcs) in enumerate(sections)))
 
 
-# Program VI_V_SYNC and VI_H_SYNC as in fn64-runtime device_b, with no scanout.
+# Start the type-2 beam as in fn64-runtime device_b, with no active window.
 VI_FIELDS = [lui(8, 0xA440), addiu(9, 0, 525), sw(9, 0x18, 8),
-             addiu(9, 0, 3093), sw(9, 0x1C, 8)]
+             addiu(9, 0, 3093), sw(9, 0x1C, 8), addiu(9, 0, 2), sw(9, 0, 8)]
 
 
 def fixture(root: Path, variant: str = "control") -> None:

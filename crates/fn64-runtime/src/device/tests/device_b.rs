@@ -1697,6 +1697,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         assert_eq!(fabric.read_mmio(VI_INTR_REG).unwrap(), 0x3ff);
         assert_eq!(fabric.next_vi_deadline(), None);
 
+        fabric.write_mmio(VI_STATUS_REG, 2).unwrap();
         fabric.write_mmio(VI_V_SYNC_REG, 525).unwrap();
         assert_eq!(fabric.vi_field_interval(), None);
         assert_eq!(fabric.next_vi_deadline(), None);
@@ -1721,6 +1722,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0);
         fabric.configure_tv_type(TvType::Ntsc).unwrap();
+        fabric.write_mmio(VI_STATUS_REG, 2).unwrap();
         fabric.write_mmio(VI_V_SYNC_REG, 525).unwrap();
         fabric.write_mmio(VI_H_SYNC_REG, 3_093).unwrap();
         fabric.write_mmio(VI_INTR_REG, 2).unwrap();
@@ -2029,3 +2031,56 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             );
         }
     }
+
+#[test]
+fn vi_beam_stays_stopped_while_vi_ctrl_type_is_zero() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0);
+    fabric.configure_tv_type(TvType::Ntsc).unwrap();
+    fabric.write_mmio(VI_STATUS_REG, 0x40).unwrap();
+    fabric.write_mmio(VI_V_SYNC_REG, 525).unwrap();
+    fabric.write_mmio(VI_H_SYNC_REG, 3_093).unwrap();
+    fabric.write_mmio(VI_INTR_REG, 2).unwrap();
+    fabric.advance_to(at(5_000_000), &mut rdram).unwrap();
+    assert_eq!(fabric.read_mmio(VI_CURRENT_REG).unwrap(), 0);
+    assert_eq!(fabric.next_vi_deadline(), None);
+    assert!(!fabric.interrupt_pending(InterruptSource::Vi));
+
+    fabric.write_mmio(VI_STATUS_REG, 2).unwrap();
+    assert_eq!(fabric.vi_current(), 0);
+    let first = fabric.next_vi_deadline().unwrap();
+    fabric.advance_to(first, &mut rdram).unwrap();
+    assert!(fabric.interrupt_pending(InterruptSource::Vi));
+    let running = (fabric.vi_current(), fabric.next_vi_deadline());
+    fabric.write_mmio(VI_STATUS_REG, 3).unwrap();
+    assert_eq!((fabric.vi_current(), fabric.next_vi_deadline()), running);
+    fabric.write_mmio(VI_STATUS_REG, 0).unwrap();
+    assert_eq!(fabric.vi_current(), 0);
+    assert_eq!(fabric.next_vi_deadline(), None);
+    assert!(fabric.interrupt_pending(InterruptSource::Vi));
+    fabric.write_mmio(VI_CURRENT_REG, 0).unwrap();
+    fabric.advance_to(at(9_000_000), &mut rdram).unwrap();
+    assert!(!fabric.interrupt_pending(InterruptSource::Vi));
+    fabric.write_mmio(VI_STATUS_REG, 3).unwrap();
+    assert_eq!(fabric.vi_current(), 0);
+    assert_eq!(fabric.next_vi_deadline().unwrap().get(), first.get() + 4_000_000);
+}
+
+#[test]
+fn boot_vi_registration_before_queue_creation_window() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0);
+    fabric.configure_tv_type(TvType::Ntsc).unwrap();
+    fabric.write_mmio(VI_V_SYNC_REG, 525).unwrap();
+    fabric.write_mmio(VI_H_SYNC_REG, 3_093).unwrap();
+    // The handler is registered before its queue exists. Half-line 2 would
+    // fire inside the 18k-cycle gap if sync writes started the beam.
+    fabric.write_mmio(VI_INTR_REG, 2).unwrap();
+    fabric.advance_to(at(18_000), &mut rdram).unwrap();
+    assert!(!fabric.interrupt_pending(InterruptSource::Vi));
+    fabric.write_mmio(VI_STATUS_REG, 2).unwrap();
+    let first = fabric.next_vi_deadline().unwrap();
+    assert!(first.get() > 18_000 && first.get() < 36_000);
+    fabric.advance_to(first, &mut rdram).unwrap();
+    assert!(fabric.interrupt_pending(InterruptSource::Vi));
+}

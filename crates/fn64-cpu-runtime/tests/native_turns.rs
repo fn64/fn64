@@ -53,6 +53,7 @@ const J_LIMIT: u32 = 0x0800_0800; // j 0x80002000
 const LDC2: u32 = 0xD828_4800;
 const LWC2: u32 = 0xC808_3800;
 const LINE_MISS: u32 = 19 + 30;
+const DATA_MISS: u32 = 9 + 30 + 6;
 const CU1: u32 = 0x2000_0000;
 const CU2: u32 = 0x4000_0000;
 const FR: u32 = 0x0400_0000;
@@ -422,7 +423,7 @@ fn scenarios() -> (Vec<Program>, String) {
             image.va(2),
             3,
             &[],
-            (LINE_MISS + 1, 14, 0),
+            (LINE_MISS + DATA_MISS + 1, 14, 0),
         ),
         case(
             1,
@@ -430,7 +431,7 @@ fn scenarios() -> (Vec<Program>, String) {
             gap.va(0),
             3,
             &[],
-            (LINE_MISS, old_t1, 1),
+            (LINE_MISS + DATA_MISS, old_t1, 1),
         ),
         case(
             1,
@@ -438,7 +439,7 @@ fn scenarios() -> (Vec<Program>, String) {
             gap.va(0),
             3,
             &[(gap.va(1), ADDU_T1)],
-            (LINE_MISS + 1, 14, 0),
+            (LINE_MISS + DATA_MISS + 1, 14, 0),
         ),
         case(
             1,
@@ -446,7 +447,7 @@ fn scenarios() -> (Vec<Program>, String) {
             gap.va(0),
             3,
             &[(gap.va(2), ADDIU_T1)],
-            (LINE_MISS, old_t1 + 5, 0),
+            (LINE_MISS + DATA_MISS, old_t1 + 5, 0),
         ),
         case(
             2,
@@ -454,7 +455,7 @@ fn scenarios() -> (Vec<Program>, String) {
             pair.va(0),
             4,
             &[],
-            (LINE_MISS + 1, 14, 1),
+            (LINE_MISS + DATA_MISS + 1, 14, 1),
         ),
         case(
             2,
@@ -462,7 +463,7 @@ fn scenarios() -> (Vec<Program>, String) {
             pair.va(0),
             4,
             &[(pair.va(3), ADDIU_T1)],
-            (LINE_MISS + 1, 19, 0),
+            (LINE_MISS + DATA_MISS + 1, 19, 0),
         ),
         case(
             2,
@@ -470,7 +471,7 @@ fn scenarios() -> (Vec<Program>, String) {
             pair.va(0),
             4,
             &[(pair.va(1), LW_T0_AGAIN)],
-            (LINE_MISS + 1, old_t1, 0),
+            (LINE_MISS + DATA_MISS + 1, old_t1, 0),
         ),
         case(
             2,
@@ -478,7 +479,7 @@ fn scenarios() -> (Vec<Program>, String) {
             pair.va(0),
             4,
             &[(pair.va(4), ADDIU_T1)],
-            (LINE_MISS + 1, 14, 1),
+            (LINE_MISS + DATA_MISS + 1, 14, 1),
         ),
         // 1.0 + 1.375 + 11.0. Two latencies of 2, the second add waits for the
         // first, and the load for the store.
@@ -488,7 +489,7 @@ fn scenarios() -> (Vec<Program>, String) {
             fr0.va(0),
             7,
             &[],
-            (LINE_MISS + 6, 13.375f32.to_bits(), 1),
+            (LINE_MISS + 2 * DATA_MISS + 6, 13.375f32.to_bits(), 1),
         ),
         case(
             4,
@@ -505,7 +506,7 @@ fn scenarios() -> (Vec<Program>, String) {
             spin.va(0),
             7,
             &[],
-            (LINE_MISS, old_t1 + 5 * 3, 3),
+            (LINE_MISS + DATA_MISS, old_t1 + 5 * 3, 3),
         ),
         case(
             6,
@@ -513,7 +514,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             66,
             &[(0x8000_20fc, ADDU_T1)],
-            (9 * LINE_MISS + 1, 14, 1),
+            (9 * LINE_MISS + DATA_MISS + 1, 14, 1),
         ),
         // Restoring the consumer discards the first pass's 63-word cut.
         // The load and its use now share a turn and incur one interlock.
@@ -525,7 +526,7 @@ fn scenarios() -> (Vec<Program>, String) {
             &[(0x8000_20fc, J_LIMIT)],
             &[(2, 0x8000_20fc, ADDU_T1)],
             CU1,
-            (9 * LINE_MISS + 1, 14, 2),
+            (9 * LINE_MISS + DATA_MISS + 1, 14, 2),
         ),
         // Word 64 flipped both ways. In the passes where it is not the compiled
         // word the first turn is dynamic, from the second time on a cached one.
@@ -535,7 +536,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             130,
             &[],
-            (9 * LINE_MISS, old_t1, 4),
+            (9 * LINE_MISS + DATA_MISS, old_t1, 4),
         ),
         case(
             13,
@@ -543,7 +544,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             67,
             &[(0x8000_20fc, ADDU_T1)],
-            (9 * LINE_MISS + 1, 14, 1),
+            (9 * LINE_MISS + DATA_MISS + 1, 14, 1),
         ),
         full(
             13,
@@ -558,7 +559,7 @@ fn scenarios() -> (Vec<Program>, String) {
                 (8, 0x8000_20fc, J_LIMIT),
             ],
             CU1,
-            (9 * LINE_MISS + 2, 14, 8),
+            (9 * LINE_MISS + DATA_MISS + 2, 14, 8),
         ),
         case(
             14,
@@ -566,7 +567,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             134,
             &[],
-            (9 * LINE_MISS + 2, 14, 4),
+            (9 * LINE_MISS + DATA_MISS + 2, 14, 4),
         ),
         case(
             14,
@@ -574,7 +575,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             65,
             &[(0x8000_20fc, J_LIMIT)],
-            (9 * LINE_MISS, old_t1, 0),
+            (9 * LINE_MISS + DATA_MISS, old_t1, 0),
         ),
         full(
             14,
@@ -589,7 +590,7 @@ fn scenarios() -> (Vec<Program>, String) {
                 (8, 0x8000_20fc, ADDU_T1),
             ],
             CU1,
-            (9 * LINE_MISS + 3, 14, 6),
+            (9 * LINE_MISS + DATA_MISS + 3, 14, 6),
         ),
         case(
             15,
@@ -597,7 +598,7 @@ fn scenarios() -> (Vec<Program>, String) {
             0x8000_2000,
             67,
             &[],
-            (9 * LINE_MISS, old_t1 + 5, 1),
+            (9 * LINE_MISS + DATA_MISS, old_t1 + 5, 1),
         ),
         // The page ends the block first, so the word behind it is not checked.
         case(
@@ -671,7 +672,7 @@ fn scenarios() -> (Vec<Program>, String) {
             &[],
             &[],
             CU1 | 2 << 3 | 2,
-            (LINE_MISS + 1, 14, 1),
+            (LINE_MISS + DATA_MISS + 1, 14, 1),
         ),
         case(
             9,
@@ -2083,7 +2084,7 @@ fn raw_exits(resident: bool) {
                         _ => {}
                     }
                     let mut bytes = memory(p, &script);
-                    cpi::reset_icache();
+                    cpi::reset_caches();
                     take_mmio_stall_cycles();
                     fn64_cpu_runtime::discard_executable_write_boundary();
                     let result = runner(ExecutionKey::new(bank, GuestPc::new(pc)),

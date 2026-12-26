@@ -212,3 +212,34 @@ fn start_si_dma_rejects_controller_manager_requests() {
         dram_addr: RdramAddr::from_offset(0),
     });
 }
+
+#[test]
+fn si_64us_window_survives_cold_code_and_dcache_latency() {
+    use fn64_cpu_runtime::{cpi, take_mmio_stall_cycles, RecompContext};
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0x200);
+    rdram.dma_write_bytes(0x40, &pad_read_frame(1));
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    assert_eq!(fabric.next_deadline(), Some(at(6_000)));
+
+    // One cold LW per distinct data line before the next request.
+    let mut bytes = [0; 2048];
+    let mem = fn64_cpu_runtime::Rdram::new(&mut bytes);
+    let ctx = RecompContext::new();
+    cpi::reset_caches();
+    take_mmio_stall_cycles();
+    let code = 128 + cpi::block_fetch_cost(0x8000_1000, 0x1000, 128);
+    for i in 0..128 {
+        mem.try_load_w_translated(&ctx, 0xffff_ffff_8000_0000 + 16 * i).unwrap();
+    }
+    fabric.advance_to(at(u64::from(code)), &mut rdram).unwrap();
+    assert_eq!(fabric.si_status() & 1, 1);
+    let elapsed = code + take_mmio_stall_cycles();
+    fabric.advance_to(at(u64::from(elapsed)), &mut rdram).unwrap();
+    assert_eq!(fabric.si_status() & 1, 0);
+    assert!(fabric.interrupt_pending(InterruptSource::Si));
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+    assert_eq!(fabric.si_status() & 9, 1);
+}

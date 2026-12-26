@@ -4042,10 +4042,13 @@ mod dynamic_mapped_tests {
             assert!(run.instructions > 0);
             crate::take_mmio_stall_cycles()
         };
-        crate::cpi::reset_icache();
+        crate::cpi::reset_caches();
         // Load-use interlock 1, MULT 4 extra (UM p.110, Table 3-12).
         let static_stall = 1 + 4;
-        assert_eq!(run_at(0x8000_2000), crate::cpi::ICACHE_MISS_CYCLES + static_stall);
+        assert_eq!(
+            run_at(0x8000_2000),
+            crate::cpi::ICACHE_MISS_CYCLES + crate::cpi::DCACHE_MISS_CYCLES + static_stall
+        );
         assert_eq!(run_at(0x8000_2000), static_stall);
         // osInvalICache's Hit_Invalidate makes the next fetch of the line miss.
         assert_eq!(run_at(0x8000_3000), crate::cpi::ICACHE_MISS_CYCLES);
@@ -4083,7 +4086,7 @@ mod dynamic_mapped_tests {
             },
         );
         ctx.set_r(29, 0xffff_ffff_8000_0100);
-        crate::cpi::reset_icache();
+        crate::cpi::reset_caches();
         crate::take_mmio_stall_cycles();
         let state = |ctx: &RecompContext| {
             (
@@ -4103,7 +4106,7 @@ mod dynamic_mapped_tests {
         assert!(state(&ctx) == before, "a translation is no guest event");
 
         let static_stall = 1 + 4;
-        for miss in [crate::cpi::ICACHE_MISS_CYCLES, 0] {
+        for miss in [crate::cpi::ICACHE_MISS_CYCLES + crate::cpi::DCACHE_MISS_CYCLES, 0] {
             let block = catalog
                 .activate_and_run_basic_block_view(
                     ExecutionKey::new(BankId::new(1), GuestPc::new(PC)),

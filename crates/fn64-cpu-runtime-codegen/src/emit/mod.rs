@@ -1755,7 +1755,7 @@ fn span_address(word: u32) -> Option<String> {
         word as u16 as i16,
     );
     Some(format!(
-        "mem.span_address(ctx, Rdram::eff_addr(ctx.r({base}), {offset}), DataAccessKind::{access:?}, {width}, {any_alignment})"
+        "mem.timed_span_address(ctx, Rdram::eff_addr(ctx.r({base}), {offset}), DataAccessKind::{access:?}, {width}, {any_alignment})"
     ))
 }
 

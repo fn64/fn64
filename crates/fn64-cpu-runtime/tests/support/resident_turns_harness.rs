@@ -23,6 +23,7 @@ struct Machine {
     ctx: RecompContext,
     storage: Vec<u8>,
     icache: Vec<u32>,
+    dcache: Vec<u32>,
     count_phase: u8,
     /// Stalls that the machine still owes from earlier turns.
     open: u32,
@@ -38,8 +39,8 @@ struct Left {
     machine: Machine,
     retired: u32,
     stall: u32,
-    /// The part of `stall` that devices charged.
-    device_stall: u32,
+    /// Transfers charged at the access, including data-cache refills.
+    bus_stall: u32,
     blocks: u32,
     /// What the first dynamic block retired, if others follow it.
     first_block: Option<u32>,
@@ -143,7 +144,7 @@ thread_local! {
     static REPLAY: std::cell::RefCell<Option<std::collections::VecDeque<Access>>> =
         const { std::cell::RefCell::new(None) };
     /// What the accesses of this lane cost so far.
-    static DEVICE_STALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static BUS_STALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The next access of the log. Any other access gets no device, and is missing in
@@ -171,9 +172,17 @@ fn replayed(write: bool, address: u64, value: Option<u32>) -> Option<Access> {
     })
 }
 
+// Unlike fetch and pipeline costs, bus charges are already visible to
+// Count inside the turn, including across a dynamic block boundary.
+fn drain_stalls() -> u32 {
+    let cpu = fn64_cpu_runtime::runtime::cpu_stall_cycles();
+    let all = take_mmio_stall_cycles();
+    BUS_STALL.set(BUS_STALL.get() + (all - cpu));
+    all
+}
+
 fn note_access(access: Access) {
     fn64_cpu_runtime::charge_mmio_stall_cycles(access.stall);
-    DEVICE_STALL.set(DEVICE_STALL.get() + access.stall);
     ACCESSES.with_borrow_mut(|log| log.push(access));
 }
 
@@ -257,12 +266,13 @@ impl Machine {
         turn: impl FnOnce(&mut RecompContext, &mut Rdram) -> (BlockExit, u32, u32, u32),
     ) -> Left {
         cpi::restore_icache_tags(&self.icache.as_slice().try_into().unwrap());
+        cpi::restore_dcache_tags(&self.dcache.as_slice().try_into().unwrap());
         take_mmio_stall_cycles();
         fn64_cpu_runtime::discard_executable_write_boundary();
         fn64_cpu_runtime::take_interrupt_window_boundary();
         fn64_cpu_runtime::take_native_image_lookup();
         DEVICES.with_borrow_mut(Vec::clear);
-        DEVICE_STALL.set(0);
+        BUS_STALL.set(0);
         ACCESSES.with_borrow_mut(Vec::clear);
         let log = self.log.clone();
         LEVELS.set(log.iter().flat_map(|log| log.levels.clone()).collect());
@@ -282,8 +292,9 @@ impl Machine {
             fn64_cpu_runtime::take_native_image_lookup(),
             false,
         ];
-        let owed = take_mmio_stall_cycles();
+        let owed = drain_stalls();
         self.icache = cpi::icache_tags().to_vec();
+        self.dcache = cpi::dcache_tags().to_vec();
         let (raw, retired, stall, blocks) = match ran {
             Ok((exit, retired, stall, blocks)) => (Ok(exit), retired, stall + owed, blocks),
             Err(payload) => {
@@ -296,7 +307,7 @@ impl Machine {
         Left {
             retired,
             stall,
-            device_stall: DEVICE_STALL.get(),
+            bus_stall: BUS_STALL.get(),
             blocks,
             first_block: None,
             exit: (raw.as_ref()).map_or_else(|panic| format!("panic: {panic}"), left_through),
@@ -375,7 +386,7 @@ impl Start<'_> {
             let budget = InstructionBudget::new(self.budget).unwrap();
             fn64_cpu_runtime::charge_cpu_stall_cycles(self.machine.open);
             let run = (shard.run)(self.key(self.pc), budget, ctx, mem);
-            (run.exit, run.instructions, take_mmio_stall_cycles(), 1)
+            (run.exit, run.instructions, drain_stalls(), 1)
         });
         self.served(self.unopened(left), self.budget)
     }
@@ -415,7 +426,7 @@ impl Start<'_> {
         let mut left = self.machine.clone().lane(|ctx, mem| {
             let (mut pc, mut done, mut stall, mut blocks) = (self.pc, 0, 0, 0);
             loop {
-                passed.set(self.machine.open + DEVICE_STALL.get() + done);
+                passed.set(self.machine.open + BUS_STALL.get() + done);
                 fn64_cpu_runtime::charge_cpu_stall_cycles(passed.get());
                 let block = catalog.activate_and_run_basic_block_view(
                     self.key(pc),
@@ -434,7 +445,7 @@ impl Start<'_> {
                     Err(error) => panic!("the dynamic lane admits the block: {error:?}"),
                 };
                 done += run.instructions;
-                stall += take_mmio_stall_cycles() - passed.take();
+                stall += drain_stalls() - passed.take();
                 // Not a block: a pair that does not fit.
                 let stayed = run.instructions == 0 && matches!(run.exit, BlockExit::Checkpoint(_));
                 blocks += u32::from(!stayed);
@@ -486,7 +497,7 @@ impl Start<'_> {
                 let before = self.retired_before(op.at.pc.get());
                 BlockRun::new(BlockExit::Fault(op.into_cpu_fault()), before)
             });
-            (run.exit, run.instructions, take_mmio_stall_cycles(), 1)
+            (run.exit, run.instructions, drain_stalls(), 1)
         });
         self.served(self.unopened(left), limit)
     }
@@ -832,7 +843,7 @@ fn known_instruction(
         let ctx = &before.machine.ctx;
         // Both values follow from the state in front of the pair.
         let count = |retired: u32| {
-            let open = start.machine.open + before.device_stall;
+            let open = start.machine.open + before.bus_stall;
             let elapsed = u32::from(before.half_count) + open + retired;
             let count = ctx.cop0_count.wrapping_add(elapsed / 2);
             if slot >> 21 & 1 == 1 {
@@ -1031,6 +1042,9 @@ fn compare_turn(native: &Left, dynamic: &Left, untimed: bool) -> TurnDifference 
         differ("interrupt window", native != dynamic);
     }
     if !untimed {
+        if native.machine.dcache != dynamic.machine.dcache || native.bus_stall != dynamic.bus_stall {
+            found.time.insert("dcache or bus".to_owned());
+        }
         found.compare_time(native, dynamic);
     }
     found
@@ -1100,13 +1114,13 @@ fn compare_native(
         Ok(_) => start.timed(native),
         Err(_) => start.untouched(),
     };
-    timed.stall += native.device_stall;
+    timed.stall += native.bus_stall;
     if !start.ends_in_chain(native) && !cache_op {
         own.compare_time(native, &timed);
     }
     for left in [native, &dynamic] {
         if left.raw.is_err() || (native.raw.is_err() && left.retired == 0) {
-            if left.stall != left.device_stall {
+            if left.stall != left.bus_stall {
                 own.time.insert("stall".to_owned());
             }
             // Blocks in front of a panic have fetched.
@@ -1169,6 +1183,7 @@ fn compare_resident(
         ctx: context(program, script),
         storage: memory(program, script),
         icache: cpi::icache_tags().to_vec(),
+        dcache: cpi::dcache_tags().to_vec(),
         count_phase,
         open: 0,
         log: None,
@@ -1262,7 +1277,7 @@ fn compare_resident(
 }
 
 fn cold_catalog() -> DynamicMappedUnitCatalogV1 {
-    cpi::reset_icache();
+    cpi::reset_caches();
     fn64_cpu_runtime::set_mmio_hooks(Some(device_read), Some(device_write));
     fn64_cpu_runtime::set_write_observer(Some(note_write));
     DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap()
@@ -1286,6 +1301,7 @@ fn run_thread_returns(program: usize) {
             ctx: ctx.clone(),
             storage: storage.clone(),
             icache: cpi::icache_tags().to_vec(),
+            dcache: cpi::dcache_tags().to_vec(),
             count_phase: 0,
             open: 0,
             log: None,
@@ -1330,6 +1346,7 @@ fn run_raised_line(program: usize) {
         ctx,
         storage,
         icache: cpi::icache_tags().to_vec(),
+        dcache: cpi::dcache_tags().to_vec(),
         count_phase: 0,
         open: 0,
         log: None,

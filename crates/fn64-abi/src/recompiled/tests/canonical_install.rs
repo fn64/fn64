@@ -2480,6 +2480,7 @@ fn canonical_unified_delay_store_refetches_dynamic_target() {
     ctx.set_r(8, u64::from(replacement_jump));
     // The target's delay slot sits on the next cache line.
     warm_icache(&[branch_pc, target_pc, GuestPc::new(target_pc.get() + 4)]);
+    warm_dcache(target_pc.get());
 
     let run = dispatch_unified_catalog_slice(
         &live,

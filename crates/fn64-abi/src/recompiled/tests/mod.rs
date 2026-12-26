@@ -79,6 +79,16 @@ fn exact_withhold_normal_budget_runner(
     }
 }
 
+/// Start a KSEG0 data line resident and dirty, so a test of a short
+/// instruction window can load or store without a refill or a span exit.
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn warm_dcache(va: u32) {
+    use fn64_cpu_runtime::cpi;
+    let mut tags = cpi::dcache_tags();
+    tags[(va as usize >> 4) % tags.len()] = 0xc000_0000 | ((va & 0x1fff_ffff) >> 12);
+    cpi::restore_dcache_tags(&tags);
+}
+
 /// Pre-fill the modeled I-cache for the lines at `pcs` (KSEG0), so a test of
 /// slice-budget arithmetic is not spent by cold-fetch stalls.
 #[cfg(feature = "dynamic-mapped-runtime")]

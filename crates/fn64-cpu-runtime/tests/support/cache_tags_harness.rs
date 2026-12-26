@@ -14,6 +14,7 @@ const BANK: BankId = BankId::new(1);
 
 #[derive(Clone, Copy, Debug)]
 enum Lane {
+    Interpreter,
     Dynamic,
     Generated(AotRunner),
     Fixed(AotRunner, bool),
@@ -27,6 +28,7 @@ struct Outcome {
     fault: Fault,
     /// A chain of jumps books an instruction as a stall cycle.
     cycles: u32,
+    count: Option<u32>,
     random: u32,
     tags: Vec<u32>,
 }
@@ -74,6 +76,10 @@ fn run(lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome {
 }
 
 fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome {
+    execute(entry, lane, words, operands, None)
+}
+
+fn execute(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4], mut cuts: Option<u32>) -> Outcome {
     let mut storage = vec![0u8; 0x8000];
     for (k, word) in words.iter().enumerate() {
         let at = (PC & 0x1FFF_FFFF) as usize + 4 * k;
@@ -83,15 +89,28 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
     let mut ctx = context(operands);
     let mut catalog = DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap();
     cpi::set_issue_timing(matches!(lane, Lane::Stepper).then_some(cpi::TransferPolicy::Clear));
-    cpi::reset_icache();
+    cpi::reset_caches();
     fn64_cpu_runtime::take_mmio_stall_cycles();
+    let mut code = fn64_cpu_runtime::CodeCatalog::new();
+    if cuts.is_some() {
+        // run_bank has no fetch model. Hold the code hot in every lane so
+        // the only stalls in these independent loads are data transfers.
+        cpi::block_fetch_cost(PC, PC & 0x1fff_ffff, words.len() as u32);
+        code.register(CodeBank::new(BANK, GuestPc::new(PC), words.to_vec()).unwrap()).unwrap();
+    }
     let (mut pc, mut instructions, mut stall, mut fault) = (entry, 0, 0, None);
     let mut fixed_native_turns = 0u32;
     let mut slot = None;
     while pc != RETURN {
         let entry = ExecutionKey::new(BANK, GuestPc::new(pc));
-        let budget = InstructionBudget::new(128).unwrap();
+        let budget = InstructionBudget::new(cuts.as_mut().map_or(128, |seed| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            2 + (*seed >> 16) % 5
+        })).unwrap();
         let run = match lane {
+            Lane::Interpreter => fn64_cpu_runtime::run_bank(
+                &code, BANK, entry, budget, &mut ctx, &mut mem,
+            ).unwrap(),
             Lane::Dynamic => {
                 catalog
                     .activate_and_run_basic_block_view(
@@ -166,11 +185,13 @@ fn run_at(entry: u32, lane: Lane, words: &[u32], operands: [u64; 4]) -> Outcome 
             assert!(fixed_native_turns > 0, "fixed-turn shard did not execute natively");
         }
     }
+    let count = cuts.map(|_| ctx.read_cop0_count_interior(instructions));
     stall += fn64_cpu_runtime::take_mmio_stall_cycles();
     Outcome {
         result: [ctx.r_u32(8), ctx.r_u32(9), ctx.cop0_tag_lo],
         fault,
         cycles: instructions + stall,
+        count,
         random: ctx.cop0_random(),
         tags: cpi::icache_tags().to_vec(),
     }
@@ -211,4 +232,20 @@ fn check_uncached(words: &[u32], operands: [u64; 4]) {
     let stepper = run_at(at, Lane::Stepper, words, operands);
     assert!(stepper.fault.is_some());
     assert_eq!(run_at(at, Lane::Dynamic, words, operands), stepper, "{words:x?}");
+}
+
+fn check_data(words: &[u32], misses: u32, dense: AotRunner, sparse: AotRunner, fixed: AotRunner) {
+    let operands = [0xffff_ffff_8000_0200, 0xffff_ffff_a000_0200, 0, 0];
+    let expected = words.len() as u32 + misses * 45;
+    for seed in 0..32 {
+        for lane in [
+            Lane::Interpreter, Lane::Dynamic, Lane::Generated(dense),
+            Lane::Generated(sparse), Lane::Fixed(fixed, true),
+        ] {
+            let outcome = execute(PC, lane, words, operands, Some(seed));
+            assert_eq!(outcome.fault, None);
+            assert_eq!(outcome.count, Some(expected / 2), "{lane:?} seed {seed}: {words:x?}");
+            assert_eq!(outcome.cycles, expected, "{lane:?} seed {seed}: {words:x?}");
+        }
+    }
 }

@@ -695,6 +695,7 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
                     runner.map(|run| (INSTALL_BANK, GuestPc::new(PC), code::STORE.to_vec(), run)),
                 );
                 super::super::execution::select_clock(revision);
+                warm_dcache(PC);
                 warm_icache(&[GuestPc::new(PC)]);
                 // The completed store replaces itself. Request a boundary
                 // on its executable page without changing the allowance.
@@ -740,6 +741,7 @@ fn clock_oracle_load_interlock_survives_a_real_resume() {
         );
         guest.put(0x8000_4000, 3);
         super::super::execution::select_clock(revision);
+        warm_dcache(0x8000_4000);
         warm_icache(&[GuestPc::new(LOOP_PC)]);
         assert_eq!(guest.step_to(2).at, 2);
         let next = guest.step();
@@ -763,6 +765,7 @@ fn clock_oracle_actual_thread_switch_drops_the_load() {
         1,
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+    warm_dcache(0x8000_4000);
     warm_icache(&[GuestPc::new(LOOP_PC - 8), GuestPc::new(LOOP_PC)]);
     assert_eq!(guest.step_to(4).at, 4);
     assert_eq!(cpi::predecessor(), Some(0x8d09_0000));
@@ -804,6 +807,7 @@ fn clock_oracle_syscall_discards_a_pending_load_before_the_handler_reads_it() {
         );
         guest.put(0x8000_4000, 41);
         super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
+        warm_dcache(0x8000_4000);
         warm_icache(&[pc, vector].map(GuestPc::new));
         assert_eq!(guest.step_to(2).at, 2); // Entry stub and load.
         assert_eq!(cpi::predecessor(), Some(code::TRAP[0]));
@@ -844,6 +848,7 @@ fn clock_oracle_timer_interrupt_discards_a_load_before_the_handler_reads_it() {
     );
     super::super::execution::select_clock(fn64_runtime::TimingRevision::Issue);
     with_executor(|e| e.restore_cp0_clock(0, 2, false));
+    warm_dcache(0x8000_4000);
     warm_icache(&[LOOP_PC - 8, LOOP_PC, vector].map(GuestPc::new));
     assert_eq!(guest.step_to(4).at, 4);
     assert!(with_executor(|e| e.cp0_timer_pending()));

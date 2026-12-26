@@ -758,7 +758,7 @@ fn describe_claimants(claimants: &[(usize, &'static str, RecompFunc)]) -> String
 /// The hooks are thread-local like host lookup because guest execution is
 /// single-threaded; ordinary RDRAM accesses remain direct checked slice I/O.
 /// Installing or clearing them starts a new run, so it also discards any
-/// stall an earlier run left uncharged and starts with a cold I-cache.
+/// stall an earlier run left uncharged and starts with cold timing caches.
 pub fn set_mmio_hooks(
     read: Option<MmioRead>,
     write: Option<MmioWrite>,
@@ -768,7 +768,7 @@ pub fn set_mmio_hooks(
         execution.stall_cycles.set(0);
         execution.cpu_stall_cycles.set(0);
     });
-    crate::cpi::reset_icache();
+    crate::cpi::reset_caches();
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
     (previous_read, previous_write)
@@ -858,7 +858,7 @@ pub fn charge_cpu_stall_cycles(cycles: u32) {
 
 /// CPU pipeline and instruction-fetch stall cycles booked in the open slice.
 #[inline]
-pub(crate) fn cpu_stall_cycles() -> u32 {
+pub fn cpu_stall_cycles() -> u32 {
     EXECUTION.with(|execution| execution.cpu_stall_cycles.get())
 }
 
@@ -2592,6 +2592,21 @@ impl<'a> Rdram<'a> {
         crate::cpi::issue_timing() || self.reaches_storage(ctx, vaddr, access, width)
     }
 
+    /// Misses and clean-to-dirty transitions run in the stepper, which can
+    /// visit an event during a transfer. A span may be abandoned after a peek.
+    #[inline]
+    pub fn timed_span_address(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        access: DataAccessKind,
+        width: u64,
+        any_alignment: bool,
+    ) -> Option<u64> {
+        let at = self.span_address(ctx, vaddr, access, width, any_alignment)?;
+        crate::cpi::span_data_access(ctx, vaddr, access).then_some(at)
+    }
+
     /// A span can access backed RDRAM without further translation. Loads use
     /// KSEG0. Stores must keep the translated alias because an uncached store
     /// can consume MI repeat. `None` ends the span.
@@ -2695,6 +2710,7 @@ impl<'a> Rdram<'a> {
     ) -> Result<i32, DataAccessError> {
         if ctx.maps_kseg_directly(vaddr) {
             if let Some(word) = self.try_load_physical_w(vaddr as u32 & 0x1fff_ffff) {
+                crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
                 Self::notify_translated_rdram_read(vaddr, 4);
                 return Ok(word as i32);
             }
@@ -2703,6 +2719,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_w(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 4);
         Ok(value)
     }
@@ -2730,6 +2747,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_h(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 2);
         Ok(value)
     }
@@ -2749,6 +2767,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_hu(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 2);
         Ok(value)
     }
@@ -2775,6 +2794,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_b(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 1);
         Ok(value)
     }
@@ -2801,6 +2821,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_bu(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 1);
         Ok(value)
     }
@@ -2827,6 +2848,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_wl(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated & !0x3, 4);
         Ok(value)
     }
@@ -2853,6 +2875,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_wr(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated & !0x3, 4);
         Ok(value)
     }
@@ -2876,6 +2899,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_d(translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated, 8);
         Ok(value)
     }
@@ -2902,6 +2926,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_dl(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated & !0x7, 8);
         Ok(value)
     }
@@ -2928,6 +2953,7 @@ impl<'a> Rdram<'a> {
         let value = self
             .try_load_dr(initial, translated)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
         Self::notify_translated_rdram_read(translated & !0x7, 8);
         Ok(value)
     }
@@ -2955,7 +2981,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(4);
         self.try_store_w(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SH.
@@ -2981,7 +3009,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(6);
         self.try_store_h(translated, rt)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SB.
@@ -3006,7 +3036,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_b(translated, rt)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SWL (reads and writes the aligned word it straddles).
@@ -3028,7 +3060,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_wl(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SWR.
@@ -3050,7 +3084,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_wr(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SD/SCD (aligned doubleword).
@@ -3074,7 +3110,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)?;
         self.try_store_d(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SDL.
@@ -3096,7 +3134,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_dl(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 
     /// Checked SDR.
@@ -3118,7 +3158,9 @@ impl<'a> Rdram<'a> {
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_dr(translated, val)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })
+            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
+        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
+        Ok(())
     }
 }
 

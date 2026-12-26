@@ -13,7 +13,7 @@ from pathlib import Path
 SPEC = importlib.util.spec_from_file_location("fields", Path(__file__).with_name("compare-aot-fields.py"))
 fields = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fields)
-CLOCKS = {"block", "issue-v2"}
+CLOCKS = {"block-v2", "issue-v2"}
 
 
 class ComparisonTests(unittest.TestCase):
@@ -77,9 +77,9 @@ class ComparisonTests(unittest.TestCase):
 
     def test_only_the_clock_play_uses_makes_a_complete_record(self):
         timing = (fields.ROOT / "crates/fn64-runtime/src/timing.rs").read_text()
-        declared = f"PLAY: Self = Self::{'Block' if fields.PLAY_CLOCK == 'block' else 'Issue'};"
+        declared = f"PLAY: Self = Self::{'Block' if fields.PLAY_CLOCK == 'block-v2' else 'Issue'};"
         self.assertIn(declared, timing)
-        for variant, clock in (("Block", "block"), ("Issue", "issue-v2")):
+        for variant, clock in (("Block", "block-v2"), ("Issue", "issue-v2")):
             source = timing.replace(declared, f"PLAY: Self = Self::{variant};")
             with patch.object(fields, "PLAY_CLOCK", fields.play_clock(source)):
                 for stamped in CLOCKS:

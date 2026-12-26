@@ -51,7 +51,8 @@ use std::collections::HashMap;
 /// Version 15 adds the words of an exact instruction cache.
 /// Version 16 adds a pending RSP task's answer to a yield request and its FullSync.
 /// Version 17 adds how far a PI transfer has got that lands block by block.
-pub const FORMAT_VERSION: u32 = 17;
+/// Version 18 adds the data tags used to time cached loads and stores in play.
+pub const FORMAT_VERSION: u32 = 18;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -238,6 +239,7 @@ struct SavedRunner {
     /// of the same clock refuses it too.
     clock: StateBytes,
     icache_tags: Vec<u32>,
+    dcache_tags: Vec<u32>,
     /// The next word can stall on it.
     predecessor: Option<u32>,
     /// Only a session with exact caches has them.
@@ -249,6 +251,7 @@ state_struct!(SavedRunner {
     shared_tlb,
     clock,
     icache_tags,
+    dcache_tags,
     predecessor,
     exact_caches,
 });
@@ -712,6 +715,7 @@ fn read_session() -> Result<SessionState, SaveStateError> {
             shared_tlb: shared_tlb().map(SavedTlb),
             clock: live_clock(),
             icache_tags: fn64_cpu_runtime::cpi::icache_tags().to_vec(),
+            dcache_tags: fn64_cpu_runtime::cpi::dcache_tags().to_vec(),
             predecessor: fn64_cpu_runtime::cpi::predecessor(),
             exact_caches: primary_cache::snapshot().map(Into::into),
         }
@@ -753,6 +757,9 @@ fn check_state(state: &SessionState) -> Result<(), SaveStateError> {
     }
     if runner.icache_tags.len() != fn64_cpu_runtime::cpi::icache_tags().len() {
         return refuse("the instruction cache has another size");
+    }
+    if !primary_cache::valid_data_tags(&runner.dcache_tags) {
+        return refuse("the data cache tags are impossible");
     }
     if !RecompContext::accepts_evidence_snapshot_v1(&runner.cpu.0) {
         return refuse("the CPU registers are impossible");
@@ -814,6 +821,9 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
     ai::MMIO.set(mmio);
     set_shared_tlb(runner.shared_tlb.map(|tlb| tlb.0));
     fn64_cpu_runtime::cpi::restore_icache_tags(&icache_tags);
+    fn64_cpu_runtime::cpi::restore_dcache_tags(
+        runner.dcache_tags.as_slice().try_into().expect("counted by check_state"),
+    );
     fn64_cpu_runtime::cpi::restore_predecessor(runner.predecessor);
     primary_cache::restore(runner.exact_caches.as_ref().map(Into::into).as_ref());
     fn64_cpu_runtime::discard_executable_write_boundary();
@@ -851,12 +861,13 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 5] = [
+    const SHAPES: [(u32, &str); 6] = [
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
         (16, "706fe8b75cebfc1bc35953d63569a66b"),
         (17, "bc5b055c0820277f940e101448ba416d"),
+        (18, "a0b84566cf5c9eb86e4c24054e11c4d8"),
     ];
 
     #[test]

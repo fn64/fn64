@@ -888,7 +888,7 @@ fn is_plain(
     if let Some((access, width)) = data_access(item.instr) {
         let address = encoded_address(item.word, ctx);
         // A misaligned one still raises, but that is up to the word.
-        let place = mem.span_address(ctx, address, access, width, true);
+        let place = mem.timed_span_address(ctx, address, access, width, true);
         return place.is_some();
     }
     if let Some(rt) = crate::span::written_to_status(item.instr) {

@@ -26,6 +26,7 @@ fn save_at_every_cut(lane: Lane, report: &mut Report) {
             let Some(guest) = Guest::boot(lane, &program, &setup) else {
                 return;
             };
+            warm_dcache(0x8000_4000);
             guest.arm_pi();
             assert!(crate::run_one_step());
             if !matches!(save, Save::None) {
@@ -98,17 +99,21 @@ fn s2_a_load_replaces_the_cache_tags_and_the_last_word() {
     let load = 0x8fa8_0000;
     let set = |last: Option<u32>, tag: u32| {
         cpi::restore_icache_tags(&std::array::from_fn(|line| tag + line as u32));
+        cpi::restore_dcache_tags(&std::array::from_fn(|line| 0xc000_0000 | (tag + line as u32)));
         cpi::restore_predecessor(last);
     };
     for (saved, live) in [(None, Some(load)), (Some(load), None)] {
         set(saved, 0x20);
         let tags = cpi::icache_tags();
+        let data = cpi::dcache_tags();
         let state = LoadableState::decode(&capture().unwrap()).unwrap();
         set(live, 0x40);
         assert_ne!(cpi::icache_tags(), tags);
+        assert_ne!(cpi::dcache_tags(), data);
         state.restore().unwrap();
         assert_eq!(cpi::predecessor(), saved);
         assert_eq!(cpi::icache_tags(), tags);
+        assert_eq!(cpi::dcache_tags(), data);
     }
 }
 
@@ -183,6 +188,7 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
         ..Setup::default()
     };
     let _guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+    warm_dcache(0x8000_4000);
     // The entry stub, then words that leave a last one behind.
     assert!(crate::run_one_step());
     assert!(crate::run_one_step());
@@ -190,7 +196,9 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     let name = state.windows(8).position(|at| at == b"issue-v2").unwrap();
     let tags = name + 8;
     assert_eq!(state[tags..tags + 8], 512u64.to_le_bytes());
-    let last_word = tags + 8 + 4 * 512;
+    let data = tags + 8 + 4 * 512;
+    assert_eq!(state[data..data + 8], 512u64.to_le_bytes());
+    let last_word = data + 8 + 4 * 512;
     assert_eq!(state[last_word], 1);
 
     let caches = last_word + 5;
@@ -209,7 +217,9 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     older_revision[tags - 1] = b'1';
     let mut short_cache = state.clone();
     short_cache[tags..tags + 8].copy_from_slice(&511u64.to_le_bytes());
-    short_cache.drain(last_word - 4..last_word);
+    short_cache.drain(data - 4..data);
+    let mut bad_tag = state.clone();
+    bad_tag[data + 8 + 3] |= 0x20;
     let mut late_phase = state.clone();
     late_phase[phase] = 2;
     // Exact caches with no lines.
@@ -218,6 +228,7 @@ fn s2_an_impossible_save_is_refused_before_anything_changes() {
     for (altered, reason) in [
         (older_revision, "another CPU clock"),
         (short_cache, "instruction cache"),
+        (bad_tag, "data cache tags"),
         (late_phase, "CPU clock is impossible"),
         (empty_caches.clone(), "another model of the CPU caches"),
     ] {
@@ -272,7 +283,7 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. This is the one of version 4 (#1089).
+/// with the digest's domain. This is the one of version 5 (#1121).
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -284,7 +295,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "1dca4a5649cc3ea930a79e03789642ecb9afdff359f73c93f7e276a354e09950"
+            "a31c8e5bcc7d0f0468152d469eb20220e6bb62567ac6f3da3bf4064300e1080a"
         );
     });
 }
@@ -304,6 +315,9 @@ fn s2_peers_compare_the_last_word_and_the_cache_tags() {
 
         // `CACHE` Index Load Tag reads a tag on either clock.
         select_clock(TimingRevision::Block);
+        let prior = digest();
+        warm_dcache(PC + 0x30);
+        assert_ne!(prior, digest());
         let cold = digest();
         warm_icache(&[GuestPc::new(PC + 0x8000)]);
         assert_ne!(cold, digest());

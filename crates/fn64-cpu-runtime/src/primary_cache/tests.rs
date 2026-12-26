@@ -483,3 +483,62 @@ fn random_accesses_match_a_model_made_of_bytes() {
         }
     }
 }
+
+#[test]
+fn dcache_dirty_victims_and_explicit_writebacks_cost_one_transfer_each() {
+    use crate::take_mmio_stall_cycles as drain;
+    let mut ctx = RecompContext::new();
+    let mut bytes = vec![0; 0x8000];
+    let mut mem = Rdram::new(&mut bytes);
+    let at = CACHED + AT;
+    cpi::reset_caches();
+    drain();
+    mem.try_store_b_translated(&ctx, at, 7).unwrap();
+    assert_eq!(drain(), 45);
+    assert_eq!(mem.try_load_b_translated(&ctx, UNCACHED + AT), Ok(7));
+    assert_eq!(drain(), 0, "play keeps the bytes in RDRAM");
+    let dirty = cpi::dcache_tags();
+    mem.try_load_d_translated(&ctx, at + SAME_LINE).unwrap();
+    assert_eq!(drain(), 90, "dirty victim plus refill");
+    cpi::restore_dcache_tags(&dirty);
+    cpi::cache_instruction(&mut ctx, HIT_WRITE_BACK, at, None).unwrap();
+    assert_eq!(drain(), 45);
+    cpi::cache_instruction(&mut ctx, HIT_WRITE_BACK, at, None).unwrap();
+    mem.try_load_w_translated(&ctx, at).unwrap();
+    assert_eq!(drain(), 0, "the written line is clean and valid");
+    mem.try_load_w_translated(&ctx, at + SAME_LINE).unwrap();
+    assert_eq!(drain(), 45, "a clean victim costs no writeback");
+}
+
+#[test]
+fn dcache_timing_uses_virtual_index_physical_page_and_guest_cacheability() {
+    use crate::take_mmio_stall_cycles as drain;
+    let mut ctx = RecompContext::new();
+    ctx.initialize_invalid_tlb_entries();
+    let mut bytes = vec![0; 0x8000];
+    let mem = Rdram::new(&mut bytes);
+    cpi::reset_caches();
+    drain();
+    let lo = |coherency: u32| 4 << 6 | coherency << 3 | 7;
+    ctx.tlb_entries.write(0, TlbEntryRaw {
+        page_mask: 0,
+        entry_hi: 0,
+        entry_lo0: lo(2),
+        entry_lo1: lo(3),
+    });
+    mem.try_load_w_translated(&ctx, 0x120).unwrap();
+    assert_eq!(drain(), 0, "C=2 bypasses the cache");
+    mem.try_load_w_translated(&ctx, 0x1120).unwrap();
+    mem.try_load_w_translated(&ctx, CACHED + AT).unwrap();
+    assert_eq!(drain(), 90, "different virtual indices for the same physical line");
+    cpi::cache_instruction(&mut ctx, INDEX_LOAD_TAG, 0x1120, None).unwrap();
+    assert_eq!(ctx.cop0_tag_lo, 4 << 8 | 0xc0);
+    let before = cpi::dcache_tags();
+    assert!(mem.try_load_w_translated(&ctx, CACHED + 0x8120).is_err());
+    assert!(cpi::cache_instruction(&mut ctx, HIT_INVALIDATE, 0x1122, None).is_err());
+    let config = ctx.read_cop0(16);
+    ctx.write_cop0(16, config & !7 | 2);
+    mem.try_load_w_translated(&ctx, CACHED + AT + SAME_LINE).unwrap();
+    assert_eq!(drain(), 0);
+    assert_eq!(cpi::dcache_tags(), before, "faults and K0=2 leave tags untouched");
+}

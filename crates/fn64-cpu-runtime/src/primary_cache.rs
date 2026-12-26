@@ -13,8 +13,8 @@
 //! `docs/HARDWARE-AMBIGUITY.md`, entry 58, has the source of what each operation
 //! leaves in a line.
 //!
-//! Cached accesses to anything but RDRAM go to the device, as in play. No miss
-//! costs time here; see [`crate::cpi`].
+//! Cached accesses to anything but RDRAM go to the device. Play and exact caches
+//! share the data-tag transitions and stall charges.
 
 #![cfg_attr(
     not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")),
@@ -29,7 +29,7 @@ use crate::cpi::{
 use crate::data_bus::DataBus;
 use crate::runtime::{trap_unsupported, DataAccessError, DataAccessKind, Rdram, RecompContext};
 
-const DATA_LINES: usize = 512;
+pub(crate) const DATA_LINES: usize = 512;
 const DATA_LINE_SHIFT: u32 = 4;
 const DATA_LINE_WORDS: usize = 4;
 const CODE_LINE_WORDS: usize = 8;
@@ -39,34 +39,134 @@ const PFN_MASK: u32 = 0xF_FFFF;
 /// What Index Load Tag reads as PState for a valid data line, clean or dirty.
 const TAG_LO_DATA_VALID: u32 = 0b11 << 6;
 
-/// One line of the data cache. An invalid one keeps its page, its bytes and
-/// whether it was dirty: Index Store Tag can bring all of them back.
+/// An invalid line keeps its page and dirty bit. Index Store Tag can revive it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DataLine {
+struct DataTag {
     /// PA[31:12].
     page: u32,
     valid: bool,
     dirty: bool,
-    words: [u32; DATA_LINE_WORDS],
 }
 
-impl DataLine {
-    fn holds(&self, pa: u32) -> bool {
+impl DataTag {
+    fn holds(self, pa: u32) -> bool {
         self.valid && self.page == pa >> 12
     }
 
-    /// Store the line, the one at `index`, if a store made it differ from RDRAM.
-    ///
-    /// The index has VA[12], which is no part of the address: the tag has
-    /// PA[12].
-    fn write_back(&mut self, index: usize, rdram: &mut Rdram<'_>) {
-        if !(self.valid && self.dirty) {
-            return;
+    fn write_back(&mut self, write: impl FnOnce(u32)) {
+        if self.valid && self.dirty {
+            write(self.page);
+            crate::charge_mmio_stall_cycles(cpi::DCACHE_WRITE_BACK_CYCLES);
+            self.dirty = false;
         }
-        let offset = (index as u32) << DATA_LINE_SHIFT & (PAGE_BYTES - 1);
-        rdram.write_line(self.page << 12 | offset, &self.words);
-        self.dirty = false;
     }
+
+    fn refill(&mut self, pa: u32, write: impl FnOnce(u32)) {
+        self.write_back(write);
+        crate::charge_mmio_stall_cycles(cpi::DCACHE_MISS_CYCLES);
+        *self = Self { page: pa >> 12, valid: true, dirty: false };
+    }
+
+    fn packed(self) -> u32 {
+        self.page | u32::from(self.valid) << 31 | u32::from(self.dirty) << 30
+    }
+
+    fn unpack(tag: u32) -> Self {
+        Self {
+            page: tag & PFN_MASK,
+            valid: tag & SAVED_VALID != 0,
+            dirty: tag & SAVED_DIRTY != 0,
+        }
+    }
+
+    /// Run the data cache's operation `op >> 2`, whose operand is at `pa`.
+    fn data_operation(
+        &mut self,
+        ctx: &mut RecompContext,
+        op: u8,
+        pa: u32,
+        write: impl FnOnce(u32),
+    ) {
+        let line = self;
+        match op >> 2 {
+            // Index Write Back Invalidate. A valid line also takes the page of
+            // the operand.
+            0 if line.valid => {
+                let dirty = line.dirty;
+                line.write_back(write);
+                *line = DataTag { page: pa >> 12, valid: false, dirty };
+            }
+            // Index Load Tag. Dirty does not show.
+            1 => {
+                let state = if line.valid { TAG_LO_DATA_VALID } else { 0 };
+                ctx.cop0_tag_lo = line.page << TAG_LO_PFN_SHIFT | state;
+            }
+            // Index Store Tag. Whether the line is dirty stays as it was.
+            2 => {
+                line.page = ctx.cop0_tag_lo >> TAG_LO_PFN_SHIFT & PFN_MASK;
+                line.valid = ctx.cop0_tag_lo & TAG_LO_VALID != 0;
+            }
+            // Create Dirty Exclusive makes room for the operand's line and does
+            // not read it. In spite of its name the line is clean until a store.
+            3 if !line.holds(pa) => {
+                line.write_back(write);
+                *line = DataTag { page: pa >> 12, valid: true, dirty: false };
+            }
+            // Hit Invalidate drops what a store put there.
+            4 if line.holds(pa) => line.valid = false,
+            // Hit Write Back Invalidate.
+            5 if line.holds(pa) => {
+                let dirty = line.dirty;
+                line.write_back(write);
+                *line = DataTag { valid: false, dirty, ..*line };
+            }
+            // Hit Write Back.
+            6 if line.holds(pa) => line.write_back(write),
+            // 7 names no operation.
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DataLine {
+    tag: DataTag,
+    words: [u32; DATA_LINE_WORDS],
+}
+
+// The index includes VA[12], but this bit of the write address comes from PA.
+fn line_address(index: usize, page: u32) -> u32 {
+    page << 12 | ((index as u32) << DATA_LINE_SHIFT & (PAGE_BYTES - 1))
+}
+
+type Tags = [std::cell::Cell<u32>; DATA_LINES];
+
+pub(crate) fn data_operation(tags: &Tags, ctx: &mut RecompContext, op: u8, va: u64, pa: u32) {
+    let slot = &tags[data_index(va)];
+    let mut tag = DataTag::unpack(slot.get());
+    tag.data_operation(ctx, op, pa, |_| {});
+    slot.set(tag.packed());
+}
+
+/// A span may only use a tag that the instruction would leave unchanged.
+/// In particular a peek at an annulled store must never dirty its line.
+#[inline]
+pub(crate) fn unchanged(tags: &Tags, va: u64, pa: u32, access: DataAccessKind) -> bool {
+    let tag = DataTag::unpack(tags[data_index(va)].get());
+    tag.holds(pa) && (access == DataAccessKind::Load || tag.dirty)
+}
+
+#[inline]
+pub(crate) fn access(tags: &Tags, va: u64, pa: u32, access: DataAccessKind) {
+    let slot = &tags[data_index(va)];
+    let mut tag = DataTag::unpack(slot.get());
+    if !tag.holds(pa) {
+        tag.refill(pa, |_| {});
+    } else if access == DataAccessKind::Load || tag.dirty {
+        return;
+    }
+    tag.dirty = access == DataAccessKind::Store;
+    slot.set(tag.packed());
 }
 
 fn data_index(vaddr: u64) -> usize {
@@ -111,56 +211,6 @@ impl PrimaryCaches {
     ) -> CachedBus<'c, 'm, 'r> {
         CachedBus { caches: self, rdram }
     }
-
-    /// Run the data cache's operation `op >> 2`, whose operand is at `pa`.
-    fn data_operation(
-        &mut self,
-        ctx: &mut RecompContext,
-        op: u8,
-        vaddr: u64,
-        pa: u32,
-        rdram: &mut Rdram<'_>,
-    ) {
-        let index = data_index(vaddr);
-        let line = &mut self.data[index];
-        match op >> 2 {
-            // Index Write Back Invalidate. A valid line also takes the page of
-            // the operand.
-            0 if line.valid => {
-                let dirty = line.dirty;
-                line.write_back(index, rdram);
-                *line = DataLine { page: pa >> 12, valid: false, dirty, ..*line };
-            }
-            // Index Load Tag. Dirty does not show.
-            1 => {
-                let state = if line.valid { TAG_LO_DATA_VALID } else { 0 };
-                ctx.cop0_tag_lo = line.page << TAG_LO_PFN_SHIFT | state;
-            }
-            // Index Store Tag. Whether the line is dirty stays as it was.
-            2 => {
-                line.page = ctx.cop0_tag_lo >> TAG_LO_PFN_SHIFT & PFN_MASK;
-                line.valid = ctx.cop0_tag_lo & TAG_LO_VALID != 0;
-            }
-            // Create Dirty Exclusive makes room for the operand's line and does
-            // not read it. In spite of its name the line is clean until a store.
-            3 if !line.holds(pa) => {
-                line.write_back(index, rdram);
-                *line = DataLine { page: pa >> 12, valid: true, dirty: false, ..*line };
-            }
-            // Hit Invalidate drops what a store put there.
-            4 if line.holds(pa) => line.valid = false,
-            // Hit Write Back Invalidate.
-            5 if line.holds(pa) => {
-                let dirty = line.dirty;
-                line.write_back(index, rdram);
-                *line = DataLine { valid: false, dirty, ..*line };
-            }
-            // Hit Write Back.
-            6 if line.holds(pa) => line.write_back(index, rdram),
-            // 7 names no operation.
-            _ => {}
-        }
-    }
 }
 
 /// Guest memory as the CPU sees it through its data cache.
@@ -183,12 +233,12 @@ impl CachedBus<'_, '_, '_> {
         };
         let index = data_index(vaddr);
         let line = &mut self.caches.data[index];
-        if !line.holds(pa) {
+        if !line.tag.holds(pa) {
             let Some(words) = self.rdram.read_line(pa) else {
                 return Ok(None);
             };
-            line.write_back(index, self.rdram);
-            *line = DataLine { page: pa >> 12, valid: true, dirty: false, words };
+            line.tag.refill(pa, |page| self.rdram.write_line(line_address(index, page), &line.words));
+            line.words = words;
         }
         Ok(Some(line))
     }
@@ -217,7 +267,7 @@ impl CachedBus<'_, '_, '_> {
             let mask = (mask >> shift) as u32;
             *word = *word & !mask | (value >> shift) as u32 & mask;
         }
-        line.dirty = true;
+        line.tag.dirty = true;
         Ok(true)
     }
 }
@@ -335,7 +385,13 @@ impl DataBus for CachedBus<'_, '_, '_> {
                     self.rdram.write_line(pa, &self.caches.code[cpi::line_index(va)]);
                 }
             },
-            1 => self.caches.data_operation(ctx, op, vaddr, pa, self.rdram),
+            1 => {
+                let index = data_index(vaddr);
+                let line = &mut self.caches.data[index];
+                line.tag.data_operation(ctx, op, pa, |page| {
+                    self.rdram.write_line(line_address(index, page), &line.words);
+                });
+            }
             // The secondary caches, which the VR4300 lacks.
             _ => {}
         }
@@ -372,14 +428,18 @@ pub struct PrimaryCacheSnapshot {
 const SAVED_VALID: u32 = 1 << 31;
 const SAVED_DIRTY: u32 = 1 << 30;
 
+pub fn valid_data_tags(tags: &[u32]) -> bool {
+    tags.len() == DATA_LINES
+        && tags.iter().all(|tag| tag & !(SAVED_VALID | SAVED_DIRTY | PFN_MASK) == 0)
+}
+
 impl PrimaryCacheSnapshot {
     /// Whether the caches of this build could hold it.
     pub fn is_possible(&self) -> bool {
         let Self { data_tags, data_words, code_words } = self;
-        data_tags.len() == DATA_LINES
+        valid_data_tags(data_tags)
             && data_words.len() == DATA_LINES * DATA_LINE_WORDS
             && code_words.len() == ICACHE_LINES * CODE_LINE_WORDS
-            && data_tags.iter().all(|tag| tag & !(SAVED_VALID | SAVED_DIRTY | PFN_MASK) == 0)
     }
 }
 
@@ -387,12 +447,8 @@ impl PrimaryCacheSnapshot {
 pub fn snapshot() -> Option<PrimaryCacheSnapshot> {
     EXACT.with_borrow(|caches| {
         let caches = caches.as_ref()?;
-        let flag = |set, bit| if set { bit } else { 0 };
-        let tag = |line: &DataLine| {
-            line.page | flag(line.valid, SAVED_VALID) | flag(line.dirty, SAVED_DIRTY)
-        };
         Some(PrimaryCacheSnapshot {
-            data_tags: caches.data.iter().map(tag).collect(),
+            data_tags: caches.data.iter().map(|line| line.tag.packed()).collect(),
             data_words: caches.data.iter().flat_map(|line| line.words).collect(),
             code_words: caches.code.as_flattened().to_vec(),
         })
@@ -408,9 +464,7 @@ pub fn restore(saved: Option<&PrimaryCacheSnapshot>) {
         let words = saved.data_words.chunks_exact(DATA_LINE_WORDS);
         for ((line, tag), words) in caches.data.iter_mut().zip(&saved.data_tags).zip(words) {
             *line = DataLine {
-                page: tag & PFN_MASK,
-                valid: tag & SAVED_VALID != 0,
-                dirty: tag & SAVED_DIRTY != 0,
+                tag: DataTag::unpack(*tag),
                 words: words.try_into().expect("a line of words"),
             };
         }

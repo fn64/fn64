@@ -280,7 +280,7 @@ impl Guest {
             };
         });
         with_host(|host| *host = crate::HostState::default());
-        cpi::reset_icache();
+        cpi::reset_caches();
         fn64_cpu_runtime::take_mmio_stall_cycles();
         crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], setup.pi_latency);
         // Before boot: the thread resumes with the mask it was created under.
@@ -508,6 +508,10 @@ fn walk(program: &Program, entry: u32) -> Vec<Word> {
             match (op, word) {
                 (_, 0 | 0x18) => {}
                 (35, _) => {
+                    // XLOAD and XMIXED each contain a single cold LW. Its
+                    // transfer holds the CPU until the consumer can issue.
+                    assert_eq!(word, 0x8fa8_0000);
+                    next_run += 45;
                     t0 = LOADED;
                     loaded = Some(rt);
                 }

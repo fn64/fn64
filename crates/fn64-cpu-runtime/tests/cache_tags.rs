@@ -280,59 +280,64 @@ fn cases() -> Vec<Case> {
     cases
 }
 
+fn emit(emitted: &mut String, index: usize, words: &[u32]) -> bool {
+    emitted.push_str(&emit_bank_runner(
+        &BankInput {
+            name: &format!("dense_{index}"),
+            bank: BankId::new(1),
+            vram: PC,
+            words,
+        },
+        LinkCallLowering::RuntimeResolved,
+    ));
+    emitted.push_str(&emit_sparse_bank_runner(
+        &SparseBankInput {
+            name: &format!("sparse_{index}"),
+            bank: BankId::new(1),
+            blocks: &[BankBlockInput {
+                vram: PC,
+                words,
+            }],
+            verify_live_words: false,
+        },
+        LinkCallLowering::RuntimeResolved,
+    ));
+    let end = PC + words.len() as u32 * 4;
+    let fixed_shards = TurnBlock {
+        start_va: PC,
+        words,
+        next_word: None,
+        code_follows: false,
+    }
+    .emit(
+        &TurnBank {
+            bank: BankId::new(1),
+            extent: PC..end,
+            calls: LinkCallLowering::RuntimeResolved,
+        },
+        128,
+        |_| format!("fixed_{index}"),
+    )
+    .unwrap();
+    assert_eq!(fixed_shards.len(), 1);
+    emitted.push_str(&fixed_shards[0].source);
+    let fixed_starts_natively = TurnBlock {
+        start_va: PC,
+        words,
+        next_word: None,
+        code_follows: false,
+    }
+    .layout()
+    .turns()[0]
+        != 0;
+    fixed_starts_natively
+}
+
 #[test]
 fn every_lane_agrees_on_the_instruction_cache_tags() {
     let (mut emitted, mut checks) = (String::new(), String::new());
     for (index, case) in cases().iter().enumerate() {
-        emitted.push_str(&emit_bank_runner(
-            &BankInput {
-                name: &format!("dense_{index}"),
-                bank: BankId::new(1),
-                vram: PC,
-                words: &case.words,
-            },
-            LinkCallLowering::RuntimeResolved,
-        ));
-        emitted.push_str(&emit_sparse_bank_runner(
-            &SparseBankInput {
-                name: &format!("sparse_{index}"),
-                bank: BankId::new(1),
-                blocks: &[BankBlockInput {
-                    vram: PC,
-                    words: &case.words,
-                }],
-                verify_live_words: false,
-            },
-            LinkCallLowering::RuntimeResolved,
-        ));
-        let end = PC + case.words.len() as u32 * 4;
-        let fixed_shards = TurnBlock {
-            start_va: PC,
-            words: &case.words,
-            next_word: None,
-            code_follows: false,
-        }
-        .emit(
-            &TurnBank {
-                bank: BankId::new(1),
-                extent: PC..end,
-                calls: LinkCallLowering::RuntimeResolved,
-            },
-            128,
-            |_| format!("fixed_{index}"),
-        )
-        .unwrap();
-        assert_eq!(fixed_shards.len(), 1);
-        emitted.push_str(&fixed_shards[0].source);
-        let fixed_starts_natively = TurnBlock {
-            start_va: PC,
-            words: &case.words,
-            next_word: None,
-            code_follows: false,
-        }
-        .layout()
-        .turns()[0]
-            != 0;
+        let fixed_starts_natively = emit(&mut emitted, index, &case.words);
         let Case { name, words, operands, result, fault, misses } = case;
         let fault = fault.map(|(exception, address, epc, delay)| {
             (exception, address, epc, delay)
@@ -353,14 +358,39 @@ fn every_lane_agrees_on_the_instruction_cache_tags() {
             [KSEG0 | 0x1000, KSEG0 | 0x2002, 0, 0]
         ));
     }
+    run_harness("fn64_cache_tags", &emitted, &checks);
+}
+
+#[test]
+fn dcache_cold_warm_kseg1_and_invalidate_count_match_in_every_lane() {
+    let (mut emitted, mut checks) = (String::new(), String::new());
+    let load = 0x8C88_0000; // lw t0, 0(a0)
+    let bypass = 0x8CA9_0000; // lw t1, 0(a1)
+    let invalidate = cache(DATA_HIT_INVALIDATE, A0, 0);
+    for (index, (body, misses)) in [
+        (&[load, 0x8C89_000C][..], 1), // Last word of the same line.
+        (&[bypass, 0x8CA8_0004], 0),
+        (&[bypass, load, bypass, load], 1),
+        (&[load, invalidate, load], 2),
+    ].into_iter().enumerate() {
+        let words = [body, &[JR_RA, NOP]].concat();
+        assert!(emit(&mut emitted, index, &words));
+        checks.push_str(&format!(
+            "    check_data(&{words:?}, {misses}, dense_{index}, sparse_{index}, fixed_{index});\n"
+        ));
+    }
+    run_harness("fn64_dcache_timing", &emitted, &checks);
+}
+
+fn run_harness(name: &str, emitted: &str, checks: &str) {
     let harness = include_str!("support/cache_tags_harness.rs");
     let source = format!(
         "#![allow(unused_imports)]\nconst PC: u32 = {PC:#X};\nconst MISS: u32 = {MISS};\n{harness}\n{emitted}\nfn main() {{\n{checks}    println!(\"cache tags ok\");\n}}\n"
     );
 
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let source_path = out_dir.join("fn64_cache_tags.rs");
-    let binary_path = out_dir.join("fn64_cache_tags");
+    let source_path = out_dir.join(format!("{name}.rs"));
+    let binary_path = out_dir.join(name);
     std::fs::write(&source_path, source).expect("write the harness source");
     let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
     compile.arg("--edition=2021").arg(&source_path);

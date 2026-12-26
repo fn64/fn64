@@ -2,8 +2,8 @@
 //! covers every step of the runs below: guest time, device time, the device
 //! trace, what the handler saw and how the RSP ended.
 //!
-//! The digests were taken when a slice began to end at the next device event
-//! (simulation protocol 24). A change to the block clock on purpose needs new
+//! The block-v2 digests include device deadlines and D-cache transfers
+//! (simulation protocol 25). A change to the block clock on purpose needs new
 //! digests and a new `SIMULATION_PROTOCOL_VERSION`, which stamps recordings and
 //! peers. `TimingRevision` names the clock a native artifact was built for, and
 //! changes only when the artifact does.
@@ -85,7 +85,7 @@ fn digest(lane: Lane) -> String {
 #[test]
 fn control_the_block_clock_keeps_its_traces() {
     let seen = [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed].map(digest);
-    assert_eq!(seen, ["138772f32e43985e"; 4]);
+    assert_eq!(seen, ["c25223cea41d3085"; 4]);
 }
 
 /// `addiu t1,t1,1 / sw t1,-0x100(sp) / b -3 / nop`: four cycles a pass, and the
@@ -102,6 +102,7 @@ fn a_slice_ends_at_a_pending_device_deadline() {
     for due in (500..3_500).step_by(37) {
         let setup = Setup { pi_latency: due, clock: TimingRevision::Block, ..Setup::default() };
         let guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+        warm_dcache(0x8000_3f00); // Keep the loop store at one cycle.
         guest.put(0x8000_5000, 0xffff_ffff);
         guest.arm_pi();
         let raised = || with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi));
@@ -135,6 +136,11 @@ fn across_the_second_slice(tail: &[u32]) -> [(u64, u32, u32); 3] {
             ..Setup::default()
         };
         let guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+        // Isolate the one-cycle issue boundary from data refills in the
+        // counting loop, the DMA target and the tail's result stores.
+        for address in [0x8000_3f00, 0x8000_5000, 0x8000_5010] {
+            warm_dcache(address);
+        }
         for (address, word) in [(0x8000_5000, OLD), (0x8000_5010, UNSET), (0x8000_5014, UNSET)] {
             guest.put(address, word);
         }

@@ -99,6 +99,7 @@ struct Turn {
     /// overwrite what a lane did to EPC and Cause.
     registers: RecompContextEvidenceSnapshotV1,
     icache: Vec<u32>,
+    dcache: Vec<u32>,
 }
 
 struct Outcome {
@@ -106,18 +107,20 @@ struct Outcome {
     storage: Vec<u8>,
 }
 
-/// What one lane keeps from run to run: its dynamic blocks and the I-cache.
+/// What one lane keeps from run to run: its dynamic blocks and both caches.
 struct Lane {
     catalog: DynamicMappedUnitCatalogV1,
     icache: Vec<u32>,
+    dcache: Vec<u32>,
 }
 
 impl Lane {
     fn cold() -> Self {
-        cpi::reset_icache();
+        cpi::reset_caches();
         Self {
             catalog: DynamicMappedUnitCatalogV1::new([0x5A; 32]).unwrap(),
             icache: cpi::icache_tags().to_vec(),
+            dcache: cpi::dcache_tags().to_vec(),
         }
     }
 }
@@ -330,6 +333,7 @@ fn run(
     let mut mem = Rdram::new(&mut storage);
     let mut ctx = context(program, script);
     cpi::restore_icache_tags(&lane.icache.as_slice().try_into().unwrap());
+    cpi::restore_dcache_tags(&lane.dcache.as_slice().try_into().unwrap());
     take_mmio_stall_cycles();
     fn64_cpu_runtime::discard_executable_write_boundary();
     let mut budgets = script.budgets.map(Rng);
@@ -434,6 +438,7 @@ fn run(
             exit: exit_name(&run, budget),
             registers,
             icache: cpi::icache_tags().to_vec(),
+            dcache: cpi::dcache_tags().to_vec(),
         });
         // A live runner charges Count between slices.
         ctx.cop0_count = ctx.cop0_count.wrapping_add(run.instructions);
@@ -444,6 +449,7 @@ fn run(
     }
     drop(mem);
     lane.icache = cpi::icache_tags().to_vec();
+    lane.dcache = cpi::dcache_tags().to_vec();
     (Outcome { turns, storage }, native_turns)
 }
 
@@ -603,7 +609,7 @@ impl Chained {
         let mut storage = memory(program, script);
         let mut mem = Rdram::new(&mut storage);
         let mut ctx = context(program, script);
-        cpi::reset_icache();
+        cpi::reset_caches();
         take_mmio_stall_cycles();
         fn64_cpu_runtime::discard_executable_write_boundary();
         fn64_cpu_runtime::take_native_image_lookup();

@@ -2018,9 +2018,9 @@ that path.
 - **Not settled.** Operations 3 and 7 on the instruction cache have no name in the
   manual; here they check the operand and do nothing else.
 - **Not modelled in play.** The bytes of a line, so stale instructions never run.
-  The data cache: its operations check the operand and leave TagLo alone. The next
-  entry has a mode for checks that keeps both. No mode has the time a Fill or a
-  write back takes on the bus. In the whole-function lanes `CACHE` does nothing.
+  Entry 58 covers the data tags and the mode that keeps the bytes of both
+  caches. Instruction Fill and instruction writeback have no bus charge.
+  In the whole-function lanes `CACHE` does nothing.
 - **Affected ROMs.** None known. The corpus was not searched for operands that
   are misaligned or unmapped.
 - **Capture.** Run operations 3 and 7 on a line with a known tag and load the tag
@@ -2078,9 +2078,17 @@ that path.
 - **Not settled.** Cached accesses outside RDRAM go to the device, as in play; on
   hardware they would transfer a line. A write back to a page outside RDRAM, which
   needs Index Store Tag, stops the run, and so does an instruction Fill from there.
-- **Not modelled.** The time of a miss or a write back in the data cache.
-- **Affected ROMs.** None in play, which has none of this. The corpus was not run
-  with exact caches.
+- **Timing (#1121).** Play keeps the data tags and dirty bits without the
+  bytes. The exact model uses the same transitions with bytes. Both charge
+  45 PCycles per refill or dirty writeback, including explicit writebacks.
+  This estimate uses the existing `cpi.rs` single-read fixed cost of 9 PCycles
+  (UM Table 11-1), its 30-PCycle RDRAM wait and four SysAD words at 1.5
+  PCycles each. No measurement establishes a symmetric write cost or how
+  much of it the store buffer hides. The old zero charge and overlapped
+  writes are alternatives.
+- **Affected ROMs.** The timing audit identifies a 64 µs SI window in
+  `e323fa5e4822` and a boot VI window in `4721c09d2f5e`. The checks here
+  are synthetic. Neither input was replayed.
 - **Capture.** Time a data miss with and without a dirty victim. Read a device
   register through KSEG0. Write a line back to a device page.
 
@@ -2148,3 +2156,20 @@ that path.
 - **Capture.** Start a long transfer into a cleared buffer, poll the last word of
   each block uncached, and record Count for each. Repeat for unaligned cartridge
   pages, for SRAM, and with a reset after the first block.
+
+## 61. VI control type zero and the beam
+
+- **Decision (#1134).** With a TV standard configured, `DeviceFabric` holds
+  `VI_CURRENT` at zero and cancels the scheduled VI interrupt while
+  `VI_CTRL[1:0]` is zero. The next nonzero type with valid sync starts a
+  fresh field. Rewriting a running mode preserves phase. Only a write to
+  `VI_CURRENT` acknowledges an interrupt already raised.
+- **Sources and alternative.** The VI register definitions and N64 Timing
+  Reference section 5.1.1 cited in DESIGN describe sync and blank output.
+  They leave open whether a blank VI continues counting. Running from the
+  sync writes alone permits an edge before scanout is enabled.
+- **Affected ROMs.** The boot window in `4721c09d2f5e` motivated the test.
+  No corpus outcome was measured.
+- **Capture.** On hardware program sync and a low interrupt target with
+  type zero. Sample the current line and MI pending bits over two fields,
+  then enable scanout partway through a field and time the first edge.

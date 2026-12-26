@@ -2404,6 +2404,8 @@ mod simulation_digest {
         // The next fetch can stall on a tag, and `CACHE` Index Load Tag reads it.
         #[cfg(feature = "recomp-rs")]
         state.field(&fn64_cpu_runtime::cpi::icache_tags());
+        #[cfg(feature = "recomp-rs")]
+        state.field(&fn64_cpu_runtime::cpi::dcache_tags());
         // Under issue timing the next word can stall on the last one, too. The
         // fields exist only there.
         #[cfg(feature = "recomp-rs")]
@@ -2435,7 +2437,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v4");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v5");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {

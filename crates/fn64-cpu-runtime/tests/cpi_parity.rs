@@ -149,7 +149,7 @@ fn main() {{
     ];
     for (name, base, runner) in lanes {{
         let cached = base == 0x8000_0000;
-        fn64_cpu_runtime::cpi::reset_icache();
+        fn64_cpu_runtime::cpi::reset_caches();
         let run = |catalog: &mut DynamicMappedUnitCatalogV1| match runner {{
             None => dynamic(base, catalog),
             Some(runner) => aot(base, runner),
@@ -158,7 +158,8 @@ fn main() {{
         let warm = run(&mut catalog);
         let fetch = |hot: bool| if !cached {{ 10 * {UNCACHED_WORD} }} else if hot {{ 0 }} else {{ 2 * {LINE_MISS} }};
         for (label, outcome, hot) in [("cold", cold, false), ("warm", warm, true)] {{
-            let stall = {STATIC_STALL} + fetch(hot);
+            let data = if hot {{ 0 }} else {{ fn64_cpu_runtime::cpi::DCACHE_MISS_CYCLES }};
+            let stall = {STATIC_STALL} + fetch(hot) + data;
             let target = base | (OFFSET + 8 * 4 + 4 + 0x40);
             assert_eq!(outcome, (target, 10, stall, (10 + stall) / 2), "{{name}} {{label}}");
         }}
@@ -232,7 +233,7 @@ fn early_exits_book_the_same_guest_time_in_every_cpu_lane() {
             LinkCallLowering::RuntimeResolved,
         ));
         checks.push_str(&format!(
-            "    check(\"{name}\", {offset:#X}, &{words:?}, {budget}, ({retired}, {stall} + {LINE_MISS}), dense_{name}, sparse_{name});\n"
+            "    check(\"{name}\", {offset:#X}, &{words:?}, {budget}, ({retired}, {stall} + {LINE_MISS} + fn64_cpu_runtime::cpi::DCACHE_MISS_CYCLES), dense_{name}, sparse_{name});\n"
         ));
     }
     let source = format!(
@@ -267,7 +268,7 @@ fn lane(offset: u32, words: &[u32], budget: u32, aot: Option<AotRunner>) -> (u32
     ctx.set_r(11, 0x0040_0000);
     let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_0000 | offset));
     let budget = InstructionBudget::new(budget).unwrap();
-    fn64_cpu_runtime::cpi::reset_icache();
+    fn64_cpu_runtime::cpi::reset_caches();
     let run = match aot {{
         Some(runner) => runner(entry, budget, &mut ctx, &mut mem),
         None => DynamicMappedUnitCatalogV1::new([0x5A; 32])
