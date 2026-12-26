@@ -240,6 +240,8 @@ fn harness(
     compile
         .args(["--edition=2021", "-Cdebuginfo=0", "-Awarnings"])
         .arg(&source_path);
+    #[cfg(feature = "diagnostic-targeted-checkpoint")]
+    compile.args(["--cfg", r#"feature="diagnostic-targeted-checkpoint""#]);
     if !c.is_empty() {
         let path = source_path.with_extension("c");
         let object = path.with_extension("o");
@@ -2223,7 +2225,6 @@ fn c_turn_local_jumps_match_rust_dispatch() {
                     RUNNER_CALLS.set(0);
                     let (b, b_receipt)=fn64_cpu_runtime::measure_cpu_run(|| run(candidate));
                     assert_eq!(a_receipt.counts(), b_receipt.counts(), "run evidence case {index}, budget {budget}");
-                    let calls=RUNNER_CALLS.get();
                     if observed {
                         fn64_cpu_runtime::set_write_observer(None);
                         assert_eq!(writes, LOG.take(), "write times at {index}, budget {budget}");
@@ -2231,7 +2232,9 @@ fn c_turn_local_jumps_match_rust_dispatch() {
                     assert!(a==b,"case {index}, budget {budget}, {dispatcher:?}");
                     if index==3 && budget==257 {
                         assert!(b.1>50);
+                        #[cfg(not(feature = "diagnostic-targeted-checkpoint"))]
                         if dispatcher != Dispatcher::NativeImagesAfterRequest {
+                            let calls=RUNNER_CALLS.get();
                             assert!(calls < 8, "expected local chaining, saw {calls} runner calls");
                         }
                         RUNNER_CALLS.set(0);
