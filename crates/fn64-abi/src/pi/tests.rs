@@ -3362,6 +3362,47 @@ fn raw_pi_completion_posts_os_event_pi_under_host_kernel() {
     );
 }
 
+/// A guest whose one-slot reply queue still holds an old reply does not wait for
+/// its read, and looks at the first word at once. By then the first block has
+/// landed on hardware, so the guest must find it there and not read again
+/// (`f6070df42b54`).
+#[test]
+fn a_guest_that_took_a_stale_reply_finds_the_first_block_of_a_raw_read() {
+    let replies = RdramAddr::from_offset(0x300);
+    let mut rdram = crate::test_support::process_lifetime_rdram_with_len(0x2000);
+    host_kernel_with_pi_event(replies, &mut rdram);
+    with_executor(|exec| {
+        exec.create_mesg_queue(replies, 1);
+        exec.inject_event(fn64_runtime::ExternalEvent::OsEvent(OS_EVENT_PI));
+    });
+    // The bus timing of a retail header: LAT, PWD, PGS, RLS of Domain 1.
+    for (register, value) in [(0x14, 0x40), (0x18, 0x12), (0x1c, 7), (0x20, 3)] {
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_0000 + register, value));
+    }
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 399));
+    let started = sim_time();
+    let receive = || with_executor(|exec| exec.recv_mesg(999, replies, false));
+    let first_word = |rdram: &[u8]| u32::from_ne_bytes(rdram[0x400..0x404].try_into().unwrap());
+    assert_eq!(receive(), fn64_runtime::RecvMesgOutcome::Delivered(0xBEEF), "the stale one");
+
+    crate::advance_virtual_time(started + 2_368);
+    assert_eq!(first_word(&rdram), 0);
+    crate::advance_virtual_time(started + 4_000);
+    assert_eq!(first_word(&rdram), 0x1122_3344);
+    assert!(!with_host(|host| host
+        .device_fabric
+        .interrupt_pending(fn64_runtime::InterruptSource::Pi)));
+
+    crate::advance_virtual_time(started + 7_618);
+    assert_eq!(with_executor(|exec| exec.queue_valid_count(replies)), Some(0));
+    crate::advance_virtual_time(started + 7_619);
+    assert_eq!(receive(), fn64_runtime::RecvMesgOutcome::Delivered(0xBEEF));
+    crate::advance_virtual_time(started + 100_000);
+    assert_eq!(with_executor(|exec| exec.queue_valid_count(replies)), Some(0));
+}
+
 /// A managed osEPiStartDma completion stands in for the whole PI manager: it
 /// posts to the request's retQueue and never to OS_EVENT_PI, whose stale
 /// message would otherwise complete the guest manager's next raw transfer

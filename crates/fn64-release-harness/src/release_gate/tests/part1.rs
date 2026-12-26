@@ -28,6 +28,7 @@ fn device_state_v16_distinguishes_equal_rom_and_sram_offsets() {
                 device,
                 len: 4,
             },
+            blocks: None,
         });
         try_encode_device_component_v16(state).unwrap()
     };

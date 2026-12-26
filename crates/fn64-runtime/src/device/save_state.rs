@@ -15,7 +15,8 @@ state_struct!(PiDomainTiming { latency, pulse_width, page_size, release });
 state_struct!(PiCartWrite { word, expires_at });
 state_struct!(InterruptOccurrence { source, at, event_sequence });
 state_struct!(StalledDpc { source, command_start, exposed_end, bytes_required, retained_words });
-state_struct!(PendingPi { token, request, committed });
+state_struct!(PendingPi { token, request, bytes });
+state_struct!(PiBlockProgress { started_at, completes_at, timing, landed });
 state_struct!(PendingAi { id, token, request, started_at, deadline });
 state_struct!(QueuedAi { id, request });
 state_struct!(PendingSpDma { token, request });
@@ -26,6 +27,11 @@ state_struct!(PifDmaLatch { joybus_frame_configured });
 
 state_enum!(DpcSubmissionSource { 0 => Rdram, 1 => Dmem });
 state_enum!(DpcRetirementCompletion { 0 => FullSync, 1 => NoInterrupt });
+state_enum!(PiBytes {
+    0 => AtCompletion,
+    1 => Moved,
+    2 => Blocks { 0 progress },
+});
 state_enum!(PifControlCommand { 0 => TerminateBoot });
 state_enum!(SpYieldResponse {
     0 => RunsToCompletion,

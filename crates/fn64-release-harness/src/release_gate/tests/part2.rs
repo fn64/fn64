@@ -199,6 +199,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
                 device: PiDeviceAddress::RomOffset(8),
                 len: 12,
             },
+            blocks: None,
         })
     });
     changed!("current AI", |value: &mut DeviceEvidenceSnapshot| {

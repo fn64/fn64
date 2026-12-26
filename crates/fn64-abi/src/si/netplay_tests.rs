@@ -1963,6 +1963,42 @@ mod lockstep {
         reset();
     }
 
+    /// A cartridge of zeroes hides from memory which blocks have landed, and the
+    /// second block of one transfer is due when the first of a later one is.
+    #[test]
+    fn simulation_state_digest_binds_how_far_a_pi_transfer_has_got() {
+        let mut rdram = physical_rdram();
+        let sample = |rdram: &mut [u8], started_at: u64| {
+            reset();
+            rdram.fill(0);
+            register_rdram(rdram);
+            crate::load_rom(vec![0; 0x1000]);
+            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+            for (register, value) in [(0x14, 0x40), (0x18, 0x12), (0x1c, 7), (0x20, 3)] {
+                mmio_write(0xA460_0000 + register, value);
+            }
+            crate::advance_virtual_time(started_at);
+            mmio_write(0xA460_0000, 0x5c0);
+            mmio_write(0xA460_0004, 0x1000_0040);
+            mmio_write(0xA460_000C, 399);
+            crate::advance_virtual_time(3_000);
+            let (_ingress, gate) = install_digest_gate(0);
+            let device = with_host(|host| host.device_fabric.evidence_snapshot());
+            let digest = simulation_state_digest().unwrap();
+            drop(gate);
+            (device, digest)
+        };
+        let (early, early_digest) = sample(&mut rdram, 0);
+        let (mut late, late_digest) = sample(&mut rdram, 4_919 - 2_369);
+        let blocks = |device: &fn64_runtime::DeviceEvidenceSnapshot| device.pending_pi.unwrap().blocks;
+        assert_eq!(blocks(&early).unwrap().landed, 128);
+        assert_eq!(blocks(&late).unwrap().landed, 0);
+        late.pending_pi.as_mut().unwrap().blocks = blocks(&early);
+        assert_eq!(early, late, "nothing else tells the two apart");
+        assert_ne!(early_digest, late_digest);
+        reset();
+    }
+
     #[test]
     fn simulation_state_digest_binds_poll_ordinal_but_excludes_live_input_and_host_addresses() {
         let mut first = physical_rdram();

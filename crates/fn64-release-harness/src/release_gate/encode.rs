@@ -1532,6 +1532,9 @@ fn try_encode_device_component(
             out.push(1);
             push_u64(&mut out, pending.token);
             encode_pi_request(&mut out, pending.request);
+            // Like the AI carry latch below, how far the transfer has got is
+            // bound in live `fn64_abi::host` simulation digests only.
+            let _ = pending.blocks;
         }
         None => out.push(0),
     }

@@ -709,6 +709,11 @@ pub enum PiDomain {
 }
 
 impl PiDmaRequest {
+    pub(crate) const fn completion(self) -> DmaCompletion {
+        let Self { direction, dram_addr, device, len } = self;
+        DmaCompletion { direction, dram_addr, device, len }
+    }
+
     pub const fn domain(self) -> PiDomain {
         match self.device {
             PiDeviceAddress::RomOffset(_) | PiDeviceAddress::Dom1Addr3Offset(_) => {
@@ -1001,6 +1006,8 @@ impl DeviceTraceSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceTraceKind {
     PiDmaStarted(PiDmaRequest),
+    /// Every byte of the transfer is in memory. Recorded once a transfer: with
+    /// the last block of one that lands block by block, never for a reset one.
     PiBytesCommitted(PiDmaRequest),
     PiBusyCleared,
     AiDmaStarted(AiDmaRequest),
@@ -1220,12 +1227,39 @@ pub enum DeviceFault {
 pub(crate) struct PendingPi {
     token: u64,
     request: PiDmaRequest,
-    /// Bytes already moved at admission time (hardware streams a PI transfer's
-    /// bytes during the transfer window, not at the completion interrupt).
-    /// When set, the deadline event reuses this evidence instead of copying
-    /// again -- a guest write landing between admission and deadline must win,
-    /// exactly as it would against real hardware's already-landed bytes.
-    committed: Option<DmaCompletion>,
+    bytes: PiBytes,
+}
+
+/// When the bytes of the PI transfer in hand reach memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PiBytes {
+    /// All of them, when it completes.
+    AtCompletion,
+    /// All of them, before the PI started it: the libultra shims copy when the
+    /// guest asks. Completion must not copy again, because a guest write since
+    /// then wins.
+    Moved,
+    /// Block by block.
+    Blocks(PiBlockProgress),
+}
+
+/// How far a device-to-RDRAM transfer has got. Its one scheduled event stands
+/// at the time the next block lands, and at `completes_at` for the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PiBlockProgress {
+    pub started_at: crate::EmulatedInstant,
+    pub completes_at: crate::EmulatedInstant,
+    /// The bus timing when it started. The guest can program the next one.
+    pub timing: PiDomainTiming,
+    /// Bytes fetched for the blocks that are in RDRAM.
+    pub landed: u32,
+}
+
+/// Blocks that land together: up to `end` fetched bytes.
+pub(crate) struct PiBlockLanding {
+    lands_at: crate::EmulatedInstant,
+    end: u32,
+    last: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1507,6 +1541,8 @@ pub struct ScheduledDeviceEventSnapshot {
 pub struct PendingPiSnapshot {
     pub token: u64,
     pub request: PiDmaRequest,
+    /// `None` when the transfer does not land block by block.
+    pub blocks: Option<PiBlockProgress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

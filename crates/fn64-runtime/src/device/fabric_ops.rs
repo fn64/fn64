@@ -1367,14 +1367,25 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         continue;
                     }
                     let request = pending.request;
-                    // Bytes may already be in memory: an admission-time
-                    // commit_admitted_pi_dma_bytes stored its evidence, and
-                    // copying again here would clobber any guest write that
-                    // legitimately landed after the (already-completed) real
-                    // transfer.
-                    let completion = match pending.committed {
-                        Some(completion) => completion,
-                        None => {
+                    let completion = match pending.bytes {
+                        PiBytes::Moved => request.completion(),
+                        PiBytes::Blocks(progress) => {
+                            let landing = self.next_pi_block(request, progress);
+                            self.pi_dma.land_blocks(rdram, request, progress.landed..landing.end);
+                            if !landing.last {
+                                let progress = PiBlockProgress { landed: landing.end, ..progress };
+                                let next = self.next_pi_block(request, progress).lands_at;
+                                self.pending_pi =
+                                    Some(PendingPi { bytes: PiBytes::Blocks(progress), ..pending });
+                                // The same token keeps the transfer's place
+                                // among the events of one cycle.
+                                self.events.insert((next, token), event);
+                                continue;
+                            }
+                            self.record(DeviceTraceKind::PiBytesCommitted(request));
+                            request.completion()
+                        }
+                        PiBytes::AtCompletion => {
                             let completion = self
                                 .pi_dma
                                 .try_start_dma_with_dom2_handler(

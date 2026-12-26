@@ -31,6 +31,9 @@ pub struct PiBlocks {
     runs: Vec<PiRun>,
     fetched: u32,
     dram_end: u32,
+    /// Bytes fetched by the end of each block up to the first that ends on
+    /// eight bytes with a full buffer behind it. The rest follow a fixed rule.
+    head_ends: Vec<u32>,
 }
 
 impl PiBlocks {
@@ -42,6 +45,7 @@ impl PiBlocks {
             runs: Vec::with_capacity(3),
             fetched: 0,
             dram_end: dram,
+            head_ends: Vec::with_capacity(2),
         };
         let mut buffer = BUFFER;
         let mut first = true;
@@ -61,6 +65,7 @@ impl PiBlocks {
             let bytewise = first && block < BUFFER - 1 - misaligned;
             let kept = if bytewise { block } else { halfwords };
             plan.push(halfwords, kept.saturating_sub(misaligned));
+            plan.head_ends.push(plan.fetched);
             buffer = if page_left < 8 {
                 BUFFER - misaligned
             } else {
@@ -92,9 +97,33 @@ impl PiBlocks {
 
     /// Copy `fetched`, the bytes the device put on the bus, to RDRAM.
     pub fn write<M: DmaMemory + ?Sized>(&self, rdram: &mut M, fetched: &[u8]) {
+        self.write_from(rdram, 0, fetched);
+    }
+
+    /// Bytes fetched by the end of the block that starts after `fetched` bytes,
+    /// which must be zero or the end of another block.
+    pub fn block_end(&self, fetched: u32) -> u32 {
+        if let Some(&end) = self.head_ends.iter().find(|&&end| end > fetched) {
+            return end;
+        }
+        // Behind the head every byte fetched is written, so the last of them
+        // is at `dram_end` less its padding to eight bytes.
+        let last = self.runs.last().map_or(self.dram_end, |run| run.dram + run.len);
+        let dram = last - (self.fetched - fetched);
+        let page_left = RDRAM_PAGE - (dram & (RDRAM_PAGE - 1));
+        self.fetched.min(fetched + BUFFER.min(page_left))
+    }
+
+    /// Copy the part of the transfer that was fetched from `start` on.
+    pub fn write_from<M: DmaMemory + ?Sized>(&self, rdram: &mut M, start: u32, fetched: &[u8]) {
+        let end = start + fetched.len() as u32;
         for run in &self.runs {
-            let bytes = &fetched[run.fetched as usize..][..run.len as usize];
-            rdram.dma_write_bytes(DmaWriterChannel::Pi, run.dram as usize, bytes);
+            let (from, to) = (run.fetched.max(start), (run.fetched + run.len).min(end));
+            if from < to {
+                let bytes = &fetched[(from - start) as usize..(to - start) as usize];
+                let dram = run.dram + (from - run.fetched);
+                rdram.dma_write_bytes(DmaWriterChannel::Pi, dram as usize, bytes);
+            }
         }
     }
 
@@ -260,6 +289,27 @@ mod tests {
                     .collect();
                 check(0x800 - page_left, len, &expected);
             }
+        }
+    }
+
+    /// The block rule, step by step, against the runs that skip over it.
+    #[test]
+    fn blocks_end_at_the_buffer_and_at_the_rdram_page() {
+        for (dram, len, ends) in [
+            (0x5c0, 400, &[128, 256, 384, 400][..]),
+            (0x5c0, 127, &[128]),
+            (0x5c6, 300, &[122, 250, 300]),
+            // The first block after a page end is short by the misalignment.
+            (0x7fe, 300, &[2, 124, 252, 300]),
+            // A later block ends with the page too.
+            (0x740, 300, &[128, 192, 300]),
+        ] {
+            let plan = PiBlocks::new(dram, len);
+            let mut seen = Vec::new();
+            while seen.last() != Some(&plan.fetched()) {
+                seen.push(plan.block_end(seen.last().copied().unwrap_or(0)));
+            }
+            assert_eq!(seen, ends, "{len} bytes to {dram:#x}");
         }
     }
 }

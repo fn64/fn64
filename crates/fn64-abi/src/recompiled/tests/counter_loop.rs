@@ -937,13 +937,14 @@ fn quit_during_input_wait(revision: fn64_runtime::TimingRevision) {
     assert!(write_raw_mmio_word(0xa480_0000, 0x4000));
     assert!(write_raw_mmio_word(0xa480_0004, 0x1fc0_07c0));
     let poll = crate::next_device_deadline().unwrap();
-    // The issue clock takes the stub, two NOPs and then the write, whose cycle ends
-    // at the missing poll. The four-cycle checkpoint of the block clock straddles it.
-    let (turns, lead) = match revision {
-        TimingRevision::Issue => (3, 4),
-        TimingRevision::Block => (1, 2),
+    // The stub, two NOPs and then the write, whose cycle ends at the missing poll.
+    // The issue clock takes them in turns, the block clock in one checkpoint, which
+    // the poll ends too.
+    let turns = match revision {
+        TimingRevision::Issue => 3,
+        TimingRevision::Block => 1,
     };
-    crate::advance_virtual_time(poll - lead);
+    crate::advance_virtual_time(poll - 4);
     with_executor(|exec| exec.restore_cp0_clock(0, 77, false));
 
     // The time target has passed to the ABI, but the executor still owes the write.
@@ -953,23 +954,24 @@ fn quit_during_input_wait(revision: fn64_runtime::TimingRevision) {
     }
     let wait = ControllerInputWait { ordinal };
     assert_eq!(crate::controller_input_wait(), Some(wait));
-    let (stopped, target) = match revision {
-        TimingRevision::Issue => (poll - 1, poll),
-        TimingRevision::Block => (poll - 2, poll + 2),
+    let stopped = match revision {
+        TimingRevision::Issue => poll - 1,
+        TimingRevision::Block => poll - 4,
     };
-    assert_eq!(crate::si::held_controller_time_target(), Some(target));
+    assert_eq!(crate::si::held_controller_time_target(), Some(poll));
     assert_eq!(crate::sim_time(), stopped);
     with_executor(|exec| {
-        // The block clock has the new Compare already, and its place.
-        let compare = match revision {
-            TimingRevision::Issue => 77,
-            TimingRevision::Block => 4,
+        // The block clock has the new Compare already, and its place two cycles
+        // into the checkpoint.
+        let (compare, owed) = match revision {
+            TimingRevision::Issue => (77, poll),
+            TimingRevision::Block => (4, stopped + 2),
         };
         assert_eq!(exec.cp0_compare(), compare);
         assert_eq!(
             exec.validate_control_evidence_invariants(),
             Err(ExecutorControlInvariantError::UncommittedTimeTarget(
-                EmulatedInstant::new(poll)
+                EmulatedInstant::new(owed)
             ))
         );
     });

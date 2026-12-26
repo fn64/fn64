@@ -457,6 +457,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pending_pi: self.pending_pi.map(|pending| PendingPiSnapshot {
                 token: pending.token,
                 request: pending.request,
+                blocks: match pending.bytes {
+                    PiBytes::Blocks(progress) => Some(progress),
+                    PiBytes::AtCompletion | PiBytes::Moved => None,
+                },
             }),
             current_ai: self.current_ai.map(|pending| PendingAiSnapshot {
                 id: pending.id,
@@ -1737,7 +1741,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     pub fn start_pi_dma(&mut self, request: PiDmaRequest) -> Result<(), DeviceFault> {
         let (physical, deadline) = self.preflight_pi_dma(request)?;
         self.pi_cart_addr = physical & !1;
-        self.admit_pi_dma(request, deadline);
+        self.admit_pi_dma(request, deadline, PiBytes::AtCompletion);
         Ok(())
     }
 
@@ -1770,8 +1774,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let pending = self
             .pending_pi
             .expect("commit_admitted_pi_dma_bytes: no admitted PI transfer");
-        assert!(
-            pending.committed.is_none(),
+        assert_eq!(
+            pending.bytes,
+            PiBytes::AtCompletion,
             "commit_admitted_pi_dma_bytes: bytes already committed"
         );
         let request = pending.request;
@@ -1793,7 +1798,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.pending_pi
             .as_mut()
             .expect("admitted PI transfer vanished during byte commit")
-            .committed = Some(completion);
+            .bytes = PiBytes::Moved;
         Ok(())
     }
 
@@ -1850,28 +1855,73 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .pending_pi
             .as_mut()
             .expect("mark_admitted_pi_dma_bytes_precommitted: no admitted PI transfer");
-        assert!(
-            pending.committed.is_none(),
+        assert_eq!(
+            pending.bytes,
+            PiBytes::AtCompletion,
             "mark_admitted_pi_dma_bytes_precommitted: bytes already committed"
         );
         let request = pending.request;
-        pending.committed = Some(DmaCompletion {
-            direction: request.direction,
-            dram_addr: request.dram_addr,
-            device: request.device,
-            len: request.len,
-        });
+        pending.bytes = PiBytes::Moved;
         crate::device_history::note_start_after_early_pi_copy(&request);
         self.record(DeviceTraceKind::PiBytesCommitted(request));
     }
 
+    /// Start the transfer a length-register write asks for. A read from the
+    /// cartridge bus lands block by block. The save domain stays whole: its
+    /// devices (`PiDom2DmaHandler`) and the save journal see one access.
     pub(crate) fn start_latched_pi_dma(
         &mut self,
         request: PiDmaRequest,
     ) -> Result<(), DeviceFault> {
-        let (_, deadline) = self.preflight_pi_dma(request)?;
-        self.admit_pi_dma(request, deadline);
+        let (_, completes_at) = self.preflight_pi_dma(request)?;
+        let by_block = request.direction == DmaDirection::ToRdram
+            && request.domain() == PiDomain::Domain1;
+        if !by_block {
+            self.admit_pi_dma(request, completes_at, PiBytes::AtCompletion);
+            return Ok(());
+        }
+        let progress = PiBlockProgress {
+            started_at: self.now,
+            completes_at,
+            timing: self.pi_domain_timing(request.domain()),
+            landed: 0,
+        };
+        let first = self.next_pi_block(request, progress).lands_at;
+        self.admit_pi_dma(request, first, PiBytes::Blocks(progress));
         Ok(())
+    }
+
+    /// The next stretch of blocks to land. No source gives the time of one
+    /// block, so it lands when a transfer that ends with it would complete
+    /// (docs/HARDWARE-AMBIGUITY.md, 60). That equation is not monotonic in the
+    /// length, so a block never lands after the transfer completes, and one
+    /// that would land before its predecessor lands with it.
+    pub(crate) fn next_pi_block(
+        &self,
+        request: PiDmaRequest,
+        progress: PiBlockProgress,
+    ) -> PiBlockLanding {
+        let blocks = crate::pi_blocks::PiBlocks::new(request.dram_addr.offset(), request.len);
+        let lands_at = |end: u32| {
+            if end == blocks.fetched() {
+                return progress.completes_at;
+            }
+            let prefix = PiDmaRequest { len: end, ..request };
+            let latency = self.pi_timing.completion_latency(prefix, progress.timing);
+            progress
+                .started_at
+                .checked_add(latency)
+                .map_or(progress.completes_at, |at| at.min(progress.completes_at))
+        };
+        let mut end = blocks.block_end(progress.landed);
+        let at = lands_at(end);
+        if at == progress.completes_at {
+            return PiBlockLanding { lands_at: at, end: blocks.fetched(), last: true };
+        }
+        while lands_at(blocks.block_end(end)) <= at {
+            end = blocks.block_end(end);
+        }
+        PiBlockLanding { lands_at: at, end, last: false }
     }
 
     pub(crate) fn preflight_pi_dma(
@@ -1896,7 +1946,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok((physical, deadline))
     }
 
-    pub(crate) fn admit_pi_dma(&mut self, request: PiDmaRequest, deadline: crate::EmulatedInstant) {
+    pub(crate) fn admit_pi_dma(
+        &mut self,
+        request: PiDmaRequest,
+        event_at: crate::EmulatedInstant,
+        bytes: PiBytes,
+    ) {
         let token = self.next_event_sequence;
         self.next_event_sequence = self
             .next_event_sequence
@@ -1907,10 +1962,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.pending_pi = Some(PendingPi {
             token,
             request,
-            committed: None,
+            bytes,
         });
         self.events
-            .insert((deadline, token), DeviceEvent::Pi { token });
+            .insert((event_at, token), DeviceEvent::Pi { token });
         self.record(DeviceTraceKind::PiDmaStarted(request));
     }
 

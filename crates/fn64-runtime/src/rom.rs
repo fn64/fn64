@@ -761,6 +761,29 @@ impl<R: RomStorage> PiDma<R> {
         )
     }
 
+    /// Land the blocks of a cartridge-bus read that cover the bytes `fetched`.
+    pub(crate) fn land_blocks<M: DmaMemory + ?Sized>(
+        &mut self,
+        rdram: &mut M,
+        request: crate::device::PiDmaRequest,
+        fetched: std::ops::Range<u32>,
+    ) {
+        let mut buf = vec![0u8; fetched.len()];
+        match request.device {
+            PiDeviceAddress::RomOffset(offset) => {
+                self.read_rom_dma_bytes(offset + fetched.start, &mut buf);
+            }
+            PiDeviceAddress::Dom1Addr3Offset(offset) => {
+                let bus = PI_DOM1_ADDR3_BASE.wrapping_add(offset);
+                fill_open_bus_dma(bus.wrapping_add(fetched.start), &mut buf);
+            }
+            PiDeviceAddress::SramOffset(_) => {
+                unreachable!("a save-domain transfer lands whole")
+            }
+        }
+        PiBlocks::new(request.dram_addr.offset(), request.len).write_from(rdram, fetched.start, &buf);
+    }
+
     /// Typed PI DMA transfer that consults `dom2_handler` for Domain-2
     /// Address-2 (`0x0800_0000`) transfers at the exact commit timestamp `at`,
     /// so mode-aware devices (such as FlashRAM) share one transfer authority

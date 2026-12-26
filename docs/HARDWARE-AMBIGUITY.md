@@ -1774,7 +1774,8 @@ that path.
   n64brew and ares agree. A formula in the test rounds up there too, but none of
   its values reaches the case. No source covers 2.
 - **Alternatives.** Move both registers after RDRAM-to-device as well. Move them
-  per block, as hardware does, which needs a time for each block.
+  per block, as hardware does. Entry 60 now gives a time for each block, but the
+  registers were left alone: no ROM is known to read them during a transfer.
 - **Affected ROMs.** None known; the corpus was not searched. A guest that writes
   both addresses before every transfer cannot tell.
 - **Capture.** Read both registers in a loop during a long transfer, after a
@@ -2107,3 +2108,43 @@ that path.
   rerun here).
 - **Capture.** Dump both SP banks at the entry point for each unmeasured IPL3
   build.
+
+## 60. When the blocks of a PI DMA reach RDRAM
+
+- **Decision** (`DeviceFabric::next_pi_block` in
+  `crates/fn64-runtime/src/device/fabric.rs`, block ends from
+  `PiBlocks::block_end`).
+  1. A cartridge-to-RDRAM transfer that the guest starts with `PI_WR_LEN` lands
+     block by block. A block lands when a transfer that ends with it would
+     complete, by the same `PiTimingModel` equation and the bus timing at the
+     start. With the retail header's timing the first 128 bytes of a transfer
+     inside one cartridge page land after 2,369 CPU cycles.
+  2. A block never lands after the transfer completes. One that the equation puts
+     before its predecessor lands with it, since a partial cartridge page costs
+     more there than a full one.
+  3. `PI_STATUS` stays busy and the interrupt stays low until the last block.
+     A reset keeps the blocks that landed and drops the rest.
+  4. Transfers from Domain 2 Address 2 (SRAM, FlashRAM) still land whole, at
+     completion. So do all RDRAM-to-device transfers. The libultra shims still
+     copy at the call.
+- **Sources.** n64brew
+  ([Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface), "Internal
+  process") says that the PI fetches a block of at most 128 bytes and then writes
+  it to RDRAM. It gives no time for one. The equation is that of ISC ares
+  (`n64/pi/dma.cpp`), which has only the end of a whole transfer and copies
+  everything then. No source covers what a reset leaves of the block in flight.
+- **Alternatives.** Land everything at completion, as before: a guest that looks
+  at the start of a buffer early finds old bytes. Land everything at the length
+  write: a reset could then stop nothing. Spread the completion time evenly over
+  the bytes, which puts the first block of a 400-byte transfer at 2,438 cycles.
+- **Not modelled.** The time from the last fetch of a block to its RDRAM write,
+  and other RDRAM traffic. The CPU sees device state between slices, so on the
+  block clock a transfer that starts inside a slice shows nothing before that
+  slice ends, up to 4,096 instructions later. A slice that begins with the
+  transfer in flight ends at the next block.
+- **Affected ROMs.** `f6070df42b54` takes a stale reply for a 400-byte read and
+  looks at its first word more than 4,096 cycles after the start. It found zeroes, read
+  again 121 times in a second and then followed a damaged free list.
+- **Capture.** Start a long transfer into a cleared buffer, poll the last word of
+  each block uncached, and record Count for each. Repeat for unaligned cartridge
+  pages, for SRAM, and with a reset after the first block.

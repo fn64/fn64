@@ -1696,12 +1696,15 @@ fn run_block_slice(
     clean_handoff::clear_proven_clean_for_next_reconcile();
     // After interrupt sampling, which can suspend this coroutine.
     let tlb_at_start = load_shared_tlb(ctx);
-    // IP7 is sampled between slices. Leave room for an indivisible
-    // branch and delay slot without widening the canonical work limit.
+    // Device state, interrupts and IP7 change between slices only. Leave room
+    // for an indivisible branch and delay slot without widening the canonical
+    // work limit. The executor cannot name an event while its compatibility
+    // retrace ticker is armed, but Compare still ends the slice then.
     let budget = live.next_dispatch_budget();
-    let until_compare =
-        with_executor(|executor| executor.cp0_compare_match_instant().get() - executor.sim_time());
-    let horizon = u32::try_from(until_compare)
+    let next_event = crate::host::event_horizon().unwrap_or_else(|| {
+        with_executor(|executor| executor.cp0_compare_match_instant().get())
+    });
+    let horizon = u32::try_from(next_event.saturating_sub(crate::sim_time()))
         .unwrap_or(u32::MAX)
         .max(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS);
     let budget = InstructionBudget::new(budget.get().min(horizon))

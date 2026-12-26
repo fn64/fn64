@@ -505,7 +505,9 @@ Protocol 22 checks the operand of every CACHE operation, lets CACHE work on the
 instruction-cache tags, finds a line by its virtual address, shows HALT of an RSP
 task that waited when it ends, and stops the RSP in a wait that counts its polls
 until the CPU's clock reaches it (#1160). Protocol 23 ends a raw RSP task that ran
-whole soon after the CPU asks it to yield (#1089).
+whole soon after the CPU asks it to yield (#1089). Protocol 24 lands a raw
+cartridge read in blocks of 128 bytes and ends a block-clock slice at the next
+device event, not only at Compare.
 
 ### Bridge
 

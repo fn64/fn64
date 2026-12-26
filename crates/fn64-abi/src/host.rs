@@ -2801,7 +2801,18 @@ mod simulation_digest {
     });
     use fn64_runtime::device::PiCartWrite;
     structure!(PiCartWrite { word, expires_at });
-    structure!(PendingPiSnapshot { token, request });
+    structure!(PendingPiSnapshot {
+        token,
+        request,
+        blocks
+    });
+    use fn64_runtime::device::PiBlockProgress;
+    structure!(PiBlockProgress {
+        started_at,
+        completes_at,
+        timing,
+        landed
+    });
     structure!(PiDmaRequest {
         direction,
         dram_addr,

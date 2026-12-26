@@ -1737,7 +1737,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
   COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
   that is no sign-extended 32-bit one. Format 16 adds a pending RSP task's answer to a
-  yield request and its FullSync.
+  yield request and its FullSync. Format 17 adds how far a pending PI read has
+  got: its start, its end, its bus timing and the bytes landed.
 - **A state belongs to one cache model.** Formats 14 and 15 have the lines of the
   exact data and instruction caches, and play saves without them. Each kind of
   session refuses the other's states.
@@ -3919,7 +3920,10 @@ Only an empty run queue lets a host jump to the next device event. The
 offline flight-video replay ends its fields at the same edge. The block clock
 keeps both the rounding and the skip described above.
 
-Play uses the block clock. At direct native turn exit, the runner passes the
+Play uses the block clock. A slice ends at the next event the host can name when
+it begins (`host::event_horizon`), or one cycle behind if that falls between a
+branch and its slot. An event that the slice itself schedules does not shorten
+it, and MMIO stalls still come on top. At direct native turn exit, the runner passes the
 virtual entry PC to `cpi::charge_turn` for stalls and fetches.
 It assumes a contiguous physical span starting at the entry PC masked
 with `0x1fff_ffff`. Interlocks count only inside the turn. Matching the
@@ -4233,7 +4237,11 @@ batch counting loops.
   the length the guest asked for. `PiDmaRequest::rdram_end` bounds what it can
   touch, which can pass `dram_addr + len` by up to six bytes. At completion
   `PI_CART_ADDR` moves by the bytes fetched and `PI_DRAM_ADDR` to the next
-  eight-byte boundary, so a length write alone continues the transfer. Sources:
+  eight-byte boundary, so a length write alone continues the transfer. A raw
+  cartridge read lands block by block while `PI_STATUS` is busy (`PiBytes`). Its one
+  scheduled event moves from block to block, so slices and waits end there too,
+  and the last block completes the transfer. `PiBytesCommitted` is recorded once,
+  with that block. Entry 60 of `docs/HARDWARE-AMBIGUITY.md` has the times. Sources:
   n64brew [Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface),
   "DMA Transfers"; ISC ares `n64/pi/dma.cpp`; MIT n64-systemtest
   `src/tests/cart_memory/dma.rs`. Entry 46 of `docs/HARDWARE-AMBIGUITY.md` has
