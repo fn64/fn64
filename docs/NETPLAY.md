@@ -508,7 +508,8 @@ task that waited when it ends, and stops the RSP in a wait that counts its polls
 until the CPU's clock reaches it (#1160). Protocol 23 ends a raw RSP task that ran
 whole soon after the CPU asks it to yield (#1089). Protocol 24 lands a raw
 cartridge read in blocks of 128 bytes and ends a block-clock slice at the next
-device event, not only at Compare.
+device event, not only at Compare. Protocol 25 charges for data-cache
+transfers (#1121) and stops the VI beam while the control type is zero (#1134).
 
 ### Bridge
 
