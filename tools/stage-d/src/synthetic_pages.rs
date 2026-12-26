@@ -276,7 +276,7 @@ fn a_pump_that_runs_past_the_end_of_a_press_or_a_look_is_a_harness_failure_not_a
 
 #[test]
 fn a_reader_needs_a_new_folder_that_is_only_its_owners() {
-    let lab = Lab::with("twice", cartridge(None, Seed::Pages));
+    let lab = Lab::with("reader-twice", cartridge(None, Seed::Pages));
     let ((code, _, stderr), looks) = run_with(&lab, "once", 120, &[], |_| pad(0, 0, 200));
     assert_eq!((code, looks.len()), (0, 1), "{stderr}");
     let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(lab.at("once")).unwrap().permissions());

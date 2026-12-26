@@ -97,6 +97,9 @@ mod tests {
     #[test]
     fn a_start_without_a_rumble_pak_is_stamped_as_before_there_was_one() {
         let elevens = ["17"; 32].join(",");
+        let rdp_retirement = fn64_abi::rdp_retirement_policy()
+            .stamp()
+            .map_or_else(String::new, |name| format!(r#","rdp_retirement":"{name}""#));
         let starts = [
             (Held::None, "false", "null".to_owned()),
             (Held::Blank, "true", "null".to_owned()),
@@ -108,7 +111,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&start.policy(false, None)).unwrap(),
                 format!(
-                    r#"{{"save_type":"SramBanked","host_kernel":false,"controller_pak":{pak},"diag_entry_count":null,"diag_ipl3_stage2":false,"initial_save_digest":null,"initial_pak_digest":{pak_digest},"native_artifact":null}}"#
+                    r#"{{"save_type":"SramBanked","host_kernel":false,"controller_pak":{pak},"diag_entry_count":null,"diag_ipl3_stage2":false,"initial_save_digest":null,"initial_pak_digest":{pak_digest},"native_artifact":null{rdp_retirement}}}"#
                 )
             );
         }

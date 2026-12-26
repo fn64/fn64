@@ -358,7 +358,7 @@ pub fn rows(fields: usize, presses: &[(usize, Row)]) -> Vec<Row> {
 
 #[test]
 fn one_script_played_twice_gives_the_same_fields_and_final_state() {
-    let lab = Lab::new("twice");
+    let lab = Lab::new("script-twice");
     let mut script = rows(240, &[(61, (0x1000, 0, 0)), (150, (0x8000, -128, 127))]);
     for (field, row) in script.iter_mut().enumerate().skip(90).take(30) {
         *row = (0x0100, field as i8, 0);

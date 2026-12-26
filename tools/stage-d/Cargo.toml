@@ -35,6 +35,13 @@ libc = "0.2"
 [patch.crates-io]
 wgpu-hal = { path = "../../vendor/wgpu-hal-30.0.0" }
 
+[profile.dev]
+# Match the root workspace so synthetic MIPS emulation tests run in seconds
+# instead of minutes at opt-level = 0.
+opt-level = 1
+debug = 1
+split-debuginfo = "unpacked"
+
 [profile.release]
 debug = false
 

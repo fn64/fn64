@@ -77,6 +77,9 @@ jobs:
       # the levers are the cache above and the job-wide profile vars.
       # --workspace includes fn64-rt64-characterization in the test gate.
       - run: cargo nextest run --workspace
+      # Standalone stage-d probe workspace tests (not a workspace member, so
+      # --workspace skips them and check-tool-workspaces.sh only runs cargo check).
+      - run: cargo nextest run --locked --manifest-path tools/stage-d/Cargo.toml
       # The hardware test ROM against its committed baseline. The ROM is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio (docs/CI.md).
       - run: python3 scripts/hardware-suite.py --package fn64-boot-harness --package fn64-session
@@ -297,6 +300,9 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p 'test_runtime_*.py' -q
       # local-gate: light
       - run: python3 -m unittest discover -s tools/corpus-reel -q
+      # Stage D scorer, paired harness, save manifest, and field-script tests.
+      # local-gate: light
+      - run: python3 -m unittest discover -s tools/stage-d -p 'test_*.py' -q
       # The train's generated-docs map against the tree (cheap; two lanes can break it together).
       # local-gate: light
       - run: python3 scripts/land-train.py --check-map
