@@ -348,7 +348,9 @@ struct CrashRecord {
     reason: String,
 }
 
-/// The trials of one executable. One that is refused is a [`FailureRecord`].
+/// The trials of one executable. A refusal is also recorded here beside the
+/// executable digest so a later observed-plan failure in `failed.json` can
+/// never revive a trial-refused build back into `Standing::Untried` (Opus R2-1).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct TrialRecord {
     schema: String,
@@ -356,6 +358,8 @@ struct TrialRecord {
     /// Those that were not interrupted.
     attempts: u32,
     passed: Option<Passed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -559,7 +563,9 @@ impl Cache {
             }
             let executable = &build.executable_sha256;
             let trials = self.trials(sha, executable);
-            return if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
+            return if let Some(reason) = trials.refused {
+                Standing::Failed(reason)
+            } else if trials.passed.is_none() && trials.attempts >= aot_trial::ATTEMPTS {
                 // Nobody recorded a failure if fn64 itself ended every time.
                 Standing::Failed(format!("{} tests of it did not finish", trials.attempts))
             } else if trials.passed.is_none() {
@@ -580,12 +586,13 @@ impl Cache {
         // - N2: if it already passed its trial, keep it active while compiling
         //   and trialing the upgrade in `refresh/` (`RefreshObserved` / `RefreshUntried`).
         if let Some(active) = self.intact_for_engine(sha, expected) {
+            let trials = self.trials(sha, &active.executable_sha256);
             let ruled_out = self.active_crash_reason(sha, &active).is_some()
+                || trials.refused.is_some()
                 || failure_record
                     .as_ref()
                     .is_some_and(|failure| failure.identity == active.identity);
             if !ruled_out {
-                let trials = self.trials(sha, &active.executable_sha256);
                 if trials.passed.is_none() {
                     if trials.attempts < aot_trial::ATTEMPTS {
                         return Standing::Untried;
@@ -643,6 +650,7 @@ impl Cache {
                 executable_sha256: executable.to_owned(),
                 attempts: 0,
                 passed: None,
+                refused: None,
             })
     }
 
@@ -854,10 +862,8 @@ impl Cache {
         {
             return None;
         }
-        self.trials(sha, &receipt.executable_sha256)
-            .passed
-            .is_some()
-            .then_some(receipt)
+        let trials = self.trials(sha, &receipt.executable_sha256);
+        (trials.refused.is_none() && trials.passed.is_some()).then_some(receipt)
     }
 
     /// An intact staged observed-plan upgrade candidate for `expected` waiting
@@ -2194,6 +2200,9 @@ impl Shared {
             Ok(Verdict::Refused(reason)) => {
                 if is_refresh {
                     let _ = self.cache.clear_refresh(sha);
+                } else {
+                    record.refused = Some(reason.clone());
+                    save_trial(&record).map_err(io(WHAT))?;
                 }
                 Err(Stop::Rejected {
                     reason,
@@ -2201,11 +2210,15 @@ impl Shared {
                 })
             }
             Ok(Verdict::Undecided(reason)) if record.attempts >= aot_trial::ATTEMPTS => {
+                let reason = format!("{reason}, {} times in a row", record.attempts);
                 if is_refresh {
                     let _ = self.cache.clear_refresh(sha);
+                } else {
+                    record.refused = Some(reason.clone());
+                    save_trial(&record).map_err(io(WHAT))?;
                 }
                 Err(Stop::Rejected {
-                    reason: format!("{reason}, {} times in a row", record.attempts),
+                    reason,
                     identity: built_identity,
                 })
             }
@@ -5679,6 +5692,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
                 fields: aot_trial::FIELDS,
                 flat: false,
             }),
+            refused: None,
         };
         cache.record_trial(&sha, &passed("0".repeat(64))).unwrap();
         assert!(cache.launch(&rom, None, Some(bench.dir.path())).is_none());
@@ -6162,5 +6176,73 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
                 assert_eq!(cache.standing(&sha), Standing::Current);
             }
         }
+    }
+
+    fn r2_refused_v0(bench: &Bench, rom: &Path) -> (Cache, String) {
+        let sha = bench.untried(rom);
+        // The native run reports no compiled code: a definite refusal.
+        bench.plays("echo x >> $B/tries\nNATIVE=no");
+        assert!(matches!(try_once(bench, rom), Phase::Failed(_)));
+        let cache = bench.cache(REVISION);
+        assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+        write_test_observed_plan(&cache.observed_dir(&sha), &sha, 0x8020_0000, &"1".repeat(64));
+        (cache, sha)
+    }
+
+    /// Opus R2-1 probe 1: one refused trial and one refused plan must each be final.
+    #[test]
+    fn r2_probe_refused_trial_and_refused_plan_are_each_final() {
+        let bench = Bench::new("echo x >> $B/runs\nexit 3");
+        let rom = bench.rom("a.z64", 1);
+        let (cache, sha) = r2_refused_v0(&bench, &rom);
+        let first = bench.count("tries");
+        for _ in 0..4 {
+            bench.automatic(REVISION).finish(rom.clone());
+            assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+        }
+        assert_eq!((bench.count("runs"), bench.count("tries")), (1, first));
+    }
+
+    /// Opus R2-1 probe 2: a build refused by its trial must not become launchable
+    /// because a later observed-plan build failed and overwrote `failed.json`.
+    #[test]
+    fn r2_probe_refused_trial_is_not_revived_by_a_refused_plan() {
+        let bench = Bench::new("echo x >> $B/runs\nrm -f $B/plays\nexit 3");
+        let rom = bench.rom("a.z64", 1);
+        let (cache, sha) = r2_refused_v0(&bench, &rom);
+        bench.automatic(REVISION).finish(rom.clone());
+        assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+        let start = bench.start(&rom);
+        let native = matches!(start, Start::Become(_));
+        if let Start::Become(launch) = start {
+            launch.give_up();
+        }
+        assert!(!native, "REVIVED: a build its trial refused is launched");
+    }
+
+    /// Opus R2 B1 verification through the real `hold_for_launch` crash-marker path.
+    #[test]
+    fn r2_probe_two_real_early_crashes_survive_a_refused_plan() {
+        let bench = Bench::new("echo x >> $B/runs\nexit 3");
+        let rom = bench.rom("a.z64", 1);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        for _ in 0..8 {
+            match bench.start(&rom) {
+                Start::Become(launch) => {
+                    drop(launch); // its marker stays, held by nobody: a crash
+                }
+                Start::Dynamic(_) => {}
+                Start::AsIs => panic!("as is"),
+            }
+        }
+        assert!(matches!(cache.standing(&sha), Standing::Failed(_)));
+        write_test_observed_plan(&cache.observed_dir(&sha), &sha, 0x8020_0000, &"1".repeat(64));
+        for _ in 0..3 {
+            bench.automatic(REVISION).finish(rom.clone());
+            assert!(matches!(bench.start(&rom), Start::Dynamic(_)));
+        }
+        assert_eq!(bench.count("runs"), 1);
     }
 }
