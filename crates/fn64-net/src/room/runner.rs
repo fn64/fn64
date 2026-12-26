@@ -23,9 +23,15 @@ use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
-/// A live runner answers within its retry budget even while its game waits, so
-/// this much silence means it hung.
+/// Probe an established runner after this much silence so one waiting on
+/// remote peers proves it is still alive.
+const PROBE_AFTER: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+/// A live runner answers a probe even while its game waits, so this much
+/// silence (including at least [`PROBE_GRACE`] after the first probe) means
+/// it hung.
 const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+const PROBE_GRACE: Duration = Duration::from_secs(2);
 const BOOT_LIMIT: Duration = Duration::from_secs(120);
 
 /// Everything a runner process needs to join one match.
@@ -109,6 +115,10 @@ enum State {
 
 struct Playing {
     transport: LoopbackUdpTransport,
+    /// Connected clone of the transport socket for active keepalive probes
+    /// (the transport's own retry policy is unlimited, so its built-in
+    /// silence probe would not fire before [`SILENCE_LIMIT`]).
+    probe_socket: UdpSocket,
     /// Complete polls, drained only to keep the transport's mailbox empty.
     merged: BrokeredInputSource,
     config: HandshakeConfig,
@@ -116,6 +126,8 @@ struct Playing {
     next_from_runner: u64,
     next_tick: Instant,
     last_heard: Instant,
+    probed_since: Option<Instant>,
+    next_probe: Instant,
 }
 
 pub(super) struct RunnerPort {
@@ -153,6 +165,7 @@ impl RunnerPort {
         // A dead runner is noticed by its process or by SILENCE_LIMIT; ticks
         // follow traffic here, so counting them would measure nothing.
         let unlimited = NonZeroU16::MAX;
+        let probe_socket = socket.try_clone()?;
         let (transport, merged) = LoopbackUdpTransport::connect_with_retry_policy(
             socket,
             runner,
@@ -162,12 +175,15 @@ impl RunnerPort {
         )?;
         self.state = State::Playing(Box::new(Playing {
             transport,
+            probe_socket,
             merged,
             config,
             next_merged: 0,
             next_from_runner: 0,
             next_tick: now,
             last_heard: now,
+            probed_since: None,
+            next_probe: now,
         }));
         Ok(())
     }
@@ -269,6 +285,7 @@ impl Playing {
                 | UdpTransportEvent::Discarded(_) => {}
             }
             self.last_heard = now;
+            self.probed_since = None;
         }
         while let Some(bundle) = self
             .transport
@@ -323,9 +340,26 @@ impl Playing {
             self.transport.tick()?;
             self.next_tick = now + RETRY_INTERVAL;
         }
-        if diverged.is_none() && now.saturating_duration_since(self.last_heard) >= SILENCE_LIMIT {
-            eprintln!("[fn64-net] the runner stopped responding");
-            return Ok(Some(RunnerEvent::Ended(RunnerExit::Crashed)));
+        let silent = now.saturating_duration_since(self.last_heard);
+        if diverged.is_none() && silent >= PROBE_AFTER {
+            if self.probed_since.is_none() || now >= self.next_probe {
+                if self.transport.is_established() {
+                    let probe = WireDatagram::HandshakeOffer {
+                        peer: NetplayPeer::Guest,
+                        config: self.config,
+                    };
+                    let _ = self.probe_socket.send(&probe.encode());
+                }
+                self.probed_since.get_or_insert(now);
+                self.next_probe = now + PROBE_INTERVAL;
+            }
+            let probed = self
+                .probed_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+            if silent >= SILENCE_LIMIT && probed >= PROBE_GRACE {
+                eprintln!("[fn64-net] the runner stopped responding");
+                return Ok(Some(RunnerEvent::Ended(RunnerExit::Crashed)));
+            }
         }
         Ok(diverged)
     }
@@ -343,5 +377,152 @@ impl Playing {
             }
             self.next_merged += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::message::{Hex, MatchPlayer, Seat};
+    use super::*;
+    use fn64_runtime::multiplayer::wire::{
+        NETPLAY_PROTOCOL_VERSION, PortOwnership, SimulationPolicyDigest,
+    };
+    use fn64_runtime::{ControllerPort, InputDelay, TvType};
+
+    fn established_pair(now: Instant) -> (RunnerPort, Lockstep, LoopbackUdpTransport, Instant) {
+        let plan = MatchPlan {
+            id: Hex([0x42; 16]),
+            rom_sha256: Hex([0x5A; 32]),
+            players: vec![
+                MatchPlayer {
+                    id: MemberId(0),
+                    seat: Some(Seat::ALL[0]),
+                },
+                MatchPlayer {
+                    id: MemberId(1),
+                    seat: Some(Seat::ALL[1]),
+                },
+            ],
+            delay: 4,
+            saves: vec![],
+        };
+        let mut port = RunnerPort::bind(&plan).unwrap();
+        let mut lockstep = Lockstep::new(&plan, MemberId(0));
+        let config = HandshakeConfig {
+            session: NetplaySessionId::from_bytes(plan.id.0),
+            protocol_version: NETPLAY_PROTOCOL_VERSION,
+            rom_sha256: plan.rom_sha256.0,
+            runtime_build: [0x11; 32],
+            tv_type: TvType::Ntsc,
+            ports: ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]),
+            ownership: PortOwnership {
+                host: ControllerPortSet::from_ports([ControllerPort::PORT_1]),
+                guest: ControllerPortSet::from_ports([ControllerPort::PORT_2]),
+            },
+            input_delay: InputDelay::new(u64::from(plan.delay)),
+            capacity: NonZeroU16::new(plan.capacity()).unwrap(),
+            simulation_policy: SimulationPolicyDigest::from_bytes([0x22; 32]),
+        };
+        let attempts = NonZeroU16::new(5000).unwrap();
+        let (mut runner, _source) = LoopbackUdpTransport::connect_with_retry_policy(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            port.local_addr().unwrap(),
+            NetplayPeer::Host,
+            config,
+            UdpRetryPolicy::new(attempts, attempts),
+        )
+        .unwrap();
+
+        runner.tick().unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if matches!(port.pump(&mut lockstep, now), Some(RunnerEvent::Ready(_))) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ready, "port did not receive runner offer");
+        port.start(now).unwrap();
+
+        let mut t = now;
+        for _ in 0..50 {
+            assert!(port.pump(&mut lockstep, t).is_none());
+            while runner.receive().unwrap() != UdpTransportEvent::Idle {}
+            if !runner.is_established() {
+                runner.tick().unwrap();
+            }
+            let established =
+                matches!(&port.state, State::Playing(p) if p.transport.is_established());
+            if established && runner.is_established() {
+                return (port, lockstep, runner, t);
+            }
+            t += RETRY_INTERVAL;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("runner and port did not finish handshake");
+    }
+
+    #[test]
+    fn a_waiting_runner_answers_keepalive_probes_past_the_silence_limit() {
+        let (mut port, mut lockstep, mut runner, start) = established_pair(Instant::now());
+        let mut now = start;
+        let end = start + SILENCE_LIMIT * 3;
+        while now <= end {
+            assert!(
+                port.pump(&mut lockstep, now).is_none(),
+                "live waiting runner timed out at {:?}",
+                now - start
+            );
+            while runner.receive().unwrap() != UdpTransportEvent::Idle {}
+            now += Duration::from_millis(250);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_scheduling_pause_past_the_silence_limit_probes_before_ending_a_live_runner() {
+        let (mut port, mut lockstep, mut runner, start) = established_pair(Instant::now());
+        let resumed = start + SILENCE_LIMIT + Duration::from_secs(5);
+        // First pump after a long scheduling pause sends a probe instead of immediately failing.
+        assert!(port.pump(&mut lockstep, resumed).is_none());
+        let mut answered = false;
+        for _ in 0..50 {
+            if runner.receive().unwrap() != UdpTransportEvent::Idle {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(answered, "runner did not receive keepalive probe");
+        let after_reply = resumed + Duration::from_millis(10);
+        for _ in 0..50 {
+            assert!(port.pump(&mut lockstep, after_reply).is_none());
+            let State::Playing(playing) = &port.state else {
+                panic!("expected Playing state");
+            };
+            if playing.probed_since.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("port did not receive keepalive reply");
+    }
+
+    #[test]
+    fn a_hung_runner_that_ignores_probes_is_ended_at_the_silence_limit() {
+        let (mut port, mut lockstep, _hung_runner, start) = established_pair(Instant::now());
+        for secs in 1..10 {
+            assert!(
+                port.pump(&mut lockstep, start + Duration::from_secs(secs))
+                    .is_none(),
+                "ended early at {secs}s"
+            );
+        }
+        let ended = port.pump(&mut lockstep, start + SILENCE_LIMIT);
+        assert!(matches!(
+            ended,
+            Some(RunnerEvent::Ended(RunnerExit::Crashed))
+        ));
     }
 }
