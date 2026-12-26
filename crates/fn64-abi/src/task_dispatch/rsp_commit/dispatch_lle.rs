@@ -490,6 +490,16 @@ unsafe fn run_segment(
     } else {
         Vec::new()
     };
+    // The microcode ran past any later request, so it cannot answer one itself.
+    // A paced slice and what follows a wait still see live status when they resume.
+    let sampled_sp_status = machine.take_sampled_sp_status();
+    let yield_response = if raw_kick && first_slice && !paced && sampled_sp_status {
+        fn64_runtime::SpYieldResponse::FinishEarly {
+            delay_cycles: fn64_runtime::Cycles::new(rsp_cycles_to_master(PACED_SLICE_STEPS)),
+        }
+    } else {
+        fn64_runtime::SpYieldResponse::RunsToCompletion
+    };
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
     let dp_start_written = machine.take_dp_start_written();
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
@@ -788,6 +798,7 @@ unsafe fn run_segment(
         steps: total_steps.max(1),
         rsp_cycles: total_rsp_cycles.max(1),
         signal_writes,
+        yield_response,
         stop,
         dp_full_sync,
         pending_raw_dpc_task_batch,

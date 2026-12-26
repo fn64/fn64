@@ -150,6 +150,7 @@ fn unknown_task_lle_resolves_rspboot_style_imem_overlay_and_resumes() {
         result,
         LleTaskResult {
             signal_writes: Vec::new(),
+            yield_response: fn64_runtime::SpYieldResponse::RunsToCompletion,
             steps: 9,
             rsp_cycles: 12,
             stop: RspStop::Break,

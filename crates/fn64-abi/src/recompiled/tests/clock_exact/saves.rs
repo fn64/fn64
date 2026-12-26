@@ -272,7 +272,7 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. This is the one of version 3 (#1160).
+/// with the digest's domain. This is the one of version 4 (#1089).
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -284,7 +284,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "5d03771b06bbb8acbdaf5241e8c0ac05094bceea9c7f9d9e8667299a74d92292"
+            "07953434b8b32f39903caa18917ef12a333e0018bf1eb304338f8159606a3d6b"
         );
     });
 }

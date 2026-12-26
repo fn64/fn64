@@ -84,3 +84,4 @@ mod dpc_counters;
 mod dpc_retirement;
 mod si_interrupt;
 mod si_timing;
+mod yield_request;

@@ -93,6 +93,8 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) vi_epoch: crate::EmulatedInstant,
     pub(crate) pending_vi: Option<u64>,
     pub(crate) pending_sp: Option<u64>,
+    /// [`SpYieldResponse::RunsToCompletion`] whenever `pending_sp` is empty.
+    pub(crate) sp_yield_response: SpYieldResponse,
     pub(crate) pending_dp: Option<u64>,
     pub(crate) events: BTreeMap<(crate::EmulatedInstant, u64), DeviceEvent>,
     pub(crate) next_event_sequence: u64,
@@ -175,6 +177,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             vi_epoch: crate::EmulatedInstant::ZERO,
             pending_vi: None,
             pending_sp: None,
+            sp_yield_response: SpYieldResponse::RunsToCompletion,
             pending_dp: None,
             events: BTreeMap::new(),
             next_event_sequence: 0,
@@ -497,6 +500,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             vi_epoch: self.vi_epoch,
             pending_vi_token: self.pending_vi,
             pending_sp_token: self.pending_sp,
+            sp_yield_response: self.sp_yield_response,
             pending_dp_token: self.pending_dp,
             scheduled_events,
             next_event_sequence: self.next_event_sequence,
@@ -2259,7 +2263,60 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     /// Apply the SP status command register's documented clear/set pairs.
+    /// A CPU write to `SP_STATUS`.
     pub fn write_sp_status(&mut self, command: u32) {
+        self.apply_sp_status_command(command);
+        if decode_exclusive_clear_set(command, SP_CLR_YIELD, SP_SET_YIELD)
+            == Some(ExclusiveClearSetCommand::Set)
+        {
+            self.answer_sp_yield_request();
+        }
+    }
+
+    /// End a whole-run task early now that the CPU asks it to yield. Its results
+    /// are already in memory, so it reports that it finished. The status commands
+    /// it has not issued yet keep their order in front of its completion, and a DP
+    /// completion that follows it by one cycle still does. A `DpcRetire` stays: the
+    /// RDP's work takes as long as before.
+    fn answer_sp_yield_request(&mut self) {
+        let SpYieldResponse::FinishEarly { delay_cycles } = self.sp_yield_response else {
+            return;
+        };
+        let token = self.pending_sp.expect("a yield response belongs to a pending SP task");
+        let SpHaltWait::CompletesAt(stop) = self.sp_halt_wait() else {
+            unreachable!("a whole-run SP task has its completion scheduled");
+        };
+        let one = Cycles::new(1);
+        let Some(early) = self.now.checked_add(delay_cycles).filter(|early| *early < stop) else {
+            return;
+        };
+        let follows = |at| stop.checked_add(one) == Some(at);
+        let moved: Vec<_> = self
+            .events
+            .iter()
+            .filter_map(|(&(at, sequence), &event)| {
+                let to = match event {
+                    DeviceEvent::Dp { token } if self.pending_dp == Some(token) && follows(at) => {
+                        early.checked_add(one)?
+                    }
+                    event if at > early && event.belongs_to_sp_task(token) => early,
+                    _ => return None,
+                };
+                Some(((at, sequence), (to, sequence), event))
+            })
+            .collect();
+        for (from, to, event) in moved {
+            self.events.remove(&from);
+            self.events.insert(to, event);
+        }
+        crate::rcp_trace::record(crate::rcp_trace::Event::Deadline {
+            token,
+            at: early.get(),
+        });
+    }
+
+    /// Apply an `SP_STATUS` command of the CPU or of the RSP itself.
+    pub(crate) fn apply_sp_status_command(&mut self, command: u32) {
         self.observe_sp(crate::rcp_trace::SpEdge::BeforeWrite, Some(command));
         match decode_exclusive_clear_set(command, SP_CLR_HALT, SP_SET_HALT) {
             Some(ExclusiveClearSetCommand::Clear) => {
@@ -2271,16 +2328,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 // deferred completion and signal writes cannot fire while halted
                 // or collide with a subsequent clear-halt start.
                 if let Some(token) = self.pending_sp.take() {
-                    self.events.retain(|_, event| {
-                        !matches!(
-                            event,
-                            DeviceEvent::Sp { token: event_token }
-                                | DeviceEvent::SpSignal {
-                                    token: event_token,
-                                    ..
-                                } if *event_token == token
-                        )
-                    });
+                    self.sp_yield_response = SpYieldResponse::RunsToCompletion;
+                    self.events.retain(|_, event| !event.belongs_to_sp_task(token));
                 }
             }
             None => {}

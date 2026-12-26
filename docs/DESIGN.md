@@ -1736,7 +1736,8 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   is not in its controller is not in the state. Format 6 stores COP0 Context,
   EPC and ErrorEPC in 64 bits, and adds LLAddr, PErr and the last value moved to
   COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
-  that is no sign-extended 32-bit one.
+  that is no sign-extended 32-bit one. Format 16 adds a pending RSP task's answer to a
+  yield request.
 - **A state belongs to one cache model.** Formats 14 and 15 have the lines of the
   exact data and instruction caches, and play saves without them. Each kind of
   session refuses the other's states.
@@ -4533,7 +4534,11 @@ batch counting loops.
   other registers. DeviceFabric queues the commands in issue order ahead
   of the same task’s SP completion, including ties. Each event applies its
   clear/set pairs to the then-current bits, so an intervening CPU command
-  can affect even a repeated write. BREAK alone sets no signal. A reload
+  can affect even a repeated write. BREAK alone sets no signal. When the CPU
+  sets SIG0 during such a run and the program had read SP_STATUS, the rest of the
+  queue and the completion come forward to one paced slice after the request
+  (`SpYieldResponse`; see
+  [yield requests](HARDWARE-AMBIGUITY.md#yield-requests-to-a-whole-rsp-run)). A reload
   discards the token and its events. The simulation digest and DeviceState
   v23 both bind the ordered pending commands. See
   [raw signal timing](HARDWARE-AMBIGUITY.md#raw-rsp-signal-publication).

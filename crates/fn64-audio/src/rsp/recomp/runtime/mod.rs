@@ -940,6 +940,9 @@ pub struct RspMachine<'a> {
     /// Whether the program wrote DPC_START since the last drain. Excluded
     /// from the architectural state: it records an access, not a register.
     dp_start_written: bool,
+    /// Whether the program read `SP_STATUS` since the last drain. Excluded from
+    /// the architectural state for the same reason.
+    sampled_sp_status: bool,
     sp_interrupt_effect: Option<RspSpInterruptEffect>,
     /// The 4 KiB data memory the compute ops read/write.
     pub dmem: Dmem,
@@ -993,6 +996,7 @@ impl<'a> RspMachine<'a> {
             signal_writes: None,
             pending_signal: None,
             dp_start_written: false,
+            sampled_sp_status: false,
             sp_interrupt_effect: None,
             dmem: Dmem::new(),
             rdram,
@@ -1354,7 +1358,10 @@ impl<'a> RspMachine<'a> {
             0 => self.ctx.dma_current_mem_address,
             1 => self.ctx.dma_current_dram_address,
             2 | 3 => self.ctx.dma_current_length,
-            4 => self.sp_status,
+            4 => {
+                self.sampled_sp_status = true;
+                self.sp_status
+            }
             5 | 6 => 0, // synchronous DMA: FULL and BUSY are clear at boundaries
             7 => {
                 let previous = u32::from(self.sp_semaphore);
@@ -1541,6 +1548,12 @@ impl<'a> RspMachine<'a> {
     /// call. The device drops a half command parked from the old stream.
     pub fn take_dp_start_written(&mut self) -> bool {
         std::mem::take(&mut self.dp_start_written)
+    }
+
+    /// Whether the program read `SP_STATUS` since the last call. One that never
+    /// does cannot see a yield request.
+    pub fn take_sampled_sp_status(&mut self) -> bool {
+        std::mem::take(&mut self.sampled_sp_status)
     }
 
     /// Per-kick publication log, excluded from retained architectural state.

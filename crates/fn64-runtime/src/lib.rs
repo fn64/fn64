@@ -67,7 +67,7 @@ pub use device::{
     PifControlCommand, PreparedHostInterruptService, QueuedAiSnapshot,
     RcpPiTiming, RcpTaskCompletion, RcpTaskCompletionPlan, RspExecutionState,
     ScheduledDeviceEventKind, ScheduledDeviceEventSnapshot, ServicedHostInterrupt, SiDmaKind,
-    SiDmaRequest, SpDmaDirection, SpDmaReadback, SpDmaRequest, SpHaltWait, AI_DMA_CARRY_PAGE_BYTES,
+    SiDmaRequest, SpDmaDirection, SpDmaReadback, SpDmaRequest, SpHaltWait, SpYieldResponse, AI_DMA_CARRY_PAGE_BYTES,
     AI_DMA_CARRY_PAGE_MASK, AI_DRAM_ADDR_MASK, AI_LEN_MASK,
     DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND,
     DPC_STATUS_CLEAR_CMD_COUNTER_COMMAND, DPC_STATUS_CLEAR_PIPE_COUNTER_COMMAND,

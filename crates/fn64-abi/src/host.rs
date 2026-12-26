@@ -2435,7 +2435,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v3");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v4");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {
@@ -2783,6 +2783,7 @@ mod simulation_digest {
         vi_epoch,
         pending_vi_token,
         pending_sp_token,
+        sp_yield_response,
         pending_dp_token,
         scheduled_events,
         next_event_sequence,
@@ -2864,6 +2865,7 @@ mod simulation_digest {
         dram_addr,
         encoded_len
     });
+    variants!(SpYieldResponse { 0 => RunsToCompletion, 1 => FinishEarly { delay_cycles } });
     variants!(SpDmaDirection { 0 => RdramToRsp, 1 => RspToRdram });
     structure!(ScheduledDeviceEventSnapshot {
         at,

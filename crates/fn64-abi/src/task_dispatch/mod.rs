@@ -18,7 +18,8 @@
 //!    the estimate is the cost under [`rdp_retirement_policy`]
 //!    (compatibility policy, not silicon timing), and returns a move-only
 //!    `DpcRetirementTicket`. [`rdp_cost_shadow`] can record the work-based
-//!    cost beside the live one; it never sets a deadline.
+//!    cost beside the live one; it never sets a deadline. A yield request can
+//!    end the SP task sooner (`SpYieldResponse`). The retirement stays.
 //! 2. The batch is joined (blocking) and its ticket redeemed only when
 //!    that deadline is the next scheduler boundary (`RdpDeadline`), or when a
 //!    later graphics task starts (`LaterGraphics`, which first pulls the

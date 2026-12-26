@@ -690,6 +690,18 @@ pub enum SpHaltWait {
     NoTaskInFlight { status: u32 },
 }
 
+/// How an SP task whose work is already done answers a CPU that sets SIG0, the
+/// public yield request, before the task's completion is due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpYieldResponse {
+    /// The completion keeps its deadline.
+    #[default]
+    RunsToCompletion,
+    /// The task ends `delay_cycles` after the request, unless it ends sooner.
+    /// It reports that it finished, never that it yielded.
+    FinishEarly { delay_cycles: Cycles },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiDomain {
     Domain1,
@@ -1379,6 +1391,12 @@ pub(crate) enum DeviceEvent {
 }
 
 impl DeviceEvent {
+    /// Whether this event is the RSP task `task` acting: its completion, or a
+    /// status command it issued.
+    pub(crate) const fn belongs_to_sp_task(&self, task: u64) -> bool {
+        matches!(*self, Self::Sp { token } | Self::SpSignal { token, .. } if token == task)
+    }
+
     /// Whether this event halts the RSP task `task`: by BREAK, or by the
     /// SET_HALT the microcode wrote itself.
     pub(crate) const fn stops_sp_task(&self, task: u64) -> bool {
@@ -1620,6 +1638,7 @@ pub struct DeviceEvidenceSnapshot {
     pub vi_epoch: crate::EmulatedInstant,
     pub pending_vi_token: Option<u64>,
     pub pending_sp_token: Option<u64>,
+    pub sp_yield_response: SpYieldResponse,
     pub pending_dp_token: Option<u64>,
     pub scheduled_events: Vec<ScheduledDeviceEventSnapshot>,
     pub next_event_sequence: u64,

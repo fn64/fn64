@@ -253,6 +253,7 @@ fn snapshot(cycle: u64) -> DeviceEvidenceSnapshot {
         vi_epoch: fn64_runtime::EmulatedInstant::ZERO,
         pending_vi_token: None,
         pending_sp_token: None,
+        sp_yield_response: fn64_runtime::SpYieldResponse::RunsToCompletion,
         pending_dp_token: None,
         scheduled_events: Vec::new(),
         next_event_sequence: 0,

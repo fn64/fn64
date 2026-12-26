@@ -1579,3 +1579,20 @@ impl RspMachine<'_> {
         self.ctx.rsp.flags.vcc
     }
 }
+
+/// A program that never looks at SP_STATUS cannot see a yield request (#1089).
+#[test]
+fn only_a_status_read_counts_as_a_sample() {
+    let mut rdram = vec![0u8; 0x100];
+    let mut m = RspMachine::new(&mut rdram);
+    for register in (0..16).filter(|register| *register != 4) {
+        m.read_cp0(register);
+    }
+    m.write_cp0(4, 1 << 12);
+    assert!(!m.take_sampled_sp_status());
+    m.read_cp0(4);
+    let state = m.snapshot_state();
+    m.restore_state(state);
+    assert!(m.take_sampled_sp_status());
+    assert!(!m.take_sampled_sp_status(), "a drain starts over");
+}

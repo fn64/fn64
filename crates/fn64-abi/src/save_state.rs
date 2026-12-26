@@ -49,7 +49,8 @@ use std::collections::HashMap;
 /// Version 13 adds the counted wait of an RSP phase.
 /// Version 14 adds the lines of an exact data cache, which play does not have.
 /// Version 15 adds the words of an exact instruction cache.
-pub const FORMAT_VERSION: u32 = 15;
+/// Version 16 adds a pending RSP task's answer to a yield request.
+pub const FORMAT_VERSION: u32 = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -849,10 +850,11 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 3] = [
+    const SHAPES: [(u32, &str); 4] = [
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
+        (16, "47226b55d00ea9b4b2ea1822da3faf96"),
     ];
 
     #[test]

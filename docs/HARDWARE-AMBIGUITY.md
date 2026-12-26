@@ -131,6 +131,40 @@ next lane doesn't argue it again and a capture can settle it later.
   during that run. The model does not interleave every instruction. To
   settle timing, vary CPU clear delays around a hardware RSP signal write,
   including a delay slot, and record status samples and MI-SP assertion.
+  A yield request during such a run has [its own rule](#yield-requests-to-a-whole-rsp-run).
+
+## Yield requests to a whole RSP run
+
+- **Decision** (#1089, #982) — The CPU sets SIG0 to ask a task to yield. A raw kick
+  that ran whole cannot see that, because it ended inside the kick. If it read
+  SP_STATUS at least once, it now finishes 4,096 RSP cycles after the request (6,144
+  master cycles, the length of `PACED_SLICE_STEPS`) unless it ends sooner. Its
+  type is `SpYieldResponse::FinishEarly`, and `DeviceFabric::answer_sp_yield_request`
+  moves its events. Signals it has not set by then come out at that cycle, in order
+  and before the SP interrupt. YIELDED stays clear: the task is done, not suspended.
+  The RDP's retirement keeps its deadline. A FullSync without a batch keeps following the
+  SP by one cycle, because it holds the only DP slot. Paced audio, a run that suspended
+  in a wait, high-level tasks and a run that never read SP_STATUS keep their end.
+- **Evidence** — The public RSP Programmer's Guide, “Task Yielding”: the request is
+  SIG0, the microcode looks at it between commands, and a task may finish before it sees
+  it, which the CPU tells from SIG1. In `ddafa01182ae`, fields 8,078–8,097, seven graphics
+  tasks took 34 to 60 ms of RSP time each. They did real work: 5,020 to 8,088 DMAs and 4,578
+  to 6,747 DPC_END writes each, and never more than 0.3% of a task without one. They read
+  SP_STATUS 5,661 to 8,824 times, at most 5,167 RSP cycles apart, and it never changed for them.
+  Six of the seven got the request 24,606 to 28,968 master cycles after their kick. Audio got one
+  buffer per task, its queue never filled, and the thread that reads the controller stopped.
+  `12cd9cde3c40` stopped the same way at the start of a match. With this rule both go on.
+- **Limits** — A console would usually report YIELDED and take the rest of the task's RSP
+  time later. Here that time is gone, so a game that does not wait for the RDP can
+  start its next graphics task sooner than on a console. A later graphics task also pulls in the
+  retirement of the one before. The usual boot microcode reads SP_STATUS once, so a
+  raw task that never looks again still counts as one that can yield. Memory written by the
+  rest of the run is visible from the kick, as before.
+- **Alternatives and capture** — Running graphics in paced slices lets the microcode
+  save itself and yield, which is what a console does. A trial of it (#982) stopped the
+  controller in `5e2901b55a23`. The rest of a task could also be charged to the next
+  one. To settle the delay, record on hardware the time from a SIG0 write to the
+  SP interrupt, and SIG1, over many points of one long display list.
 
 ## RSP progress against PI transfers
 

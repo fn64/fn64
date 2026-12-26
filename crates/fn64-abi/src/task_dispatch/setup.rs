@@ -718,6 +718,7 @@ pub(crate) struct LleTaskResult {
     /// RCP cycles the executed microcode takes (`fn64_audio::rsp::pipeline`).
     pub(crate) rsp_cycles: u64,
     pub(crate) signal_writes: Vec<fn64_runtime::device::SpSignalWrite>,
+    pub(crate) yield_response: fn64_runtime::SpYieldResponse,
     pub(crate) stop: RspStop,
     pub(crate) dp_full_sync: fn64_render::DpFullSyncStatus,
     pub(crate) pending_raw_dpc_task_batch: Option<PendingRawDpcTaskBatch>,
@@ -756,6 +757,7 @@ impl core::fmt::Debug for LleTaskResult {
             .field("steps", &self.steps)
             .field("rsp_cycles", &self.rsp_cycles)
             .field("signal_writes", &self.signal_writes)
+            .field("yield_response", &self.yield_response)
             .field("stop", &self.stop)
             .field("dp_full_sync", &self.dp_full_sync)
             .field(
@@ -771,6 +773,7 @@ impl PartialEq for LleTaskResult {
         self.steps == other.steps
             && self.rsp_cycles == other.rsp_cycles
             && self.signal_writes == other.signal_writes
+            && self.yield_response == other.yield_response
             && self.stop == other.stop
             && self.dp_full_sync == other.dp_full_sync
             && self.pending_raw_dpc_task_batch.is_none()

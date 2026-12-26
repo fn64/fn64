@@ -1793,6 +1793,7 @@ fn unknown_task_lle_executes_persistent_imem_through_break() {
         result,
         LleTaskResult {
             signal_writes: Vec::new(),
+            yield_response: fn64_runtime::SpYieldResponse::RunsToCompletion,
             steps: 3,
             rsp_cycles: 3,
             stop: RspStop::Break,

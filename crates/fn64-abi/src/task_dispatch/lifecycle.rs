@@ -4399,7 +4399,7 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
     let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(lle.rsp_cycles));
     with_host(|host| {
         host.device_fabric
-            .start_rcp_task_with_signals(plan, latency, &lle.signal_writes)
+            .start_whole_run_rcp_task(plan, latency, &lle.signal_writes, lle.yield_response)
     })
     .unwrap_or_else(|error| {
         panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} completion: {error}")

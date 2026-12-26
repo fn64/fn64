@@ -27,6 +27,10 @@ state_struct!(PifDmaLatch { joybus_frame_configured });
 state_enum!(DpcSubmissionSource { 0 => Rdram, 1 => Dmem });
 state_enum!(DpcRetirementCompletion { 0 => FullSync, 1 => NoInterrupt });
 state_enum!(PifControlCommand { 0 => TerminateBoot });
+state_enum!(SpYieldResponse {
+    0 => RunsToCompletion,
+    1 => FinishEarly { delay_cycles delay_cycles },
+});
 state_enum!(SpDmaDirection { 0 => RdramToRsp, 1 => RspToRdram });
 state_enum!(SiDmaKind { 0 => DramToPif, 1 => PifToDram, 2 => ControllerQuery, 3 => ControllerRead });
 state_enum!(InterruptSource { 0 => Sp, 1 => Si, 2 => Ai, 3 => Vi, 4 => Pi, 5 => Dp });
@@ -94,6 +98,7 @@ state_owner! {
             vi_epoch: EmulatedInstant,
             pending_vi: Option<u64>,
             pending_sp: Option<u64>,
+            sp_yield_response: SpYieldResponse,
             pending_dp: Option<u64>,
             events: BTreeMap<(EmulatedInstant, u64), DeviceEvent>,
             next_event_sequence: u64,

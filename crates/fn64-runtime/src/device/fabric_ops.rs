@@ -336,6 +336,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
+    /// [`Self::start_rcp_task_with_signals`] for a raw kick that has already run
+    /// to its end, with its answer to a yield request that comes before then.
+    pub fn start_whole_run_rcp_task(
+        &mut self,
+        plan: RcpTaskCompletionPlan,
+        latency: Cycles,
+        writes: &[SpSignalWrite],
+        yield_response: SpYieldResponse,
+    ) -> Result<(), DeviceFault> {
+        self.start_rcp_task_with_signals(plan, latency, writes)?;
+        self.sp_yield_response = yield_response;
+        Ok(())
+    }
+
     fn validate_sp_signals(within: Cycles, writes: &[SpSignalWrite]) -> Result<(), DeviceFault> {
         let mut previous = Cycles::ZERO;
         for (index, write) in writes.iter().enumerate() {
@@ -1641,7 +1655,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     if self.pending_sp == Some(token) {
                         // Replay even redundant commands against live state. A CPU
                         // clear may have intervened since the last RSP set.
-                        self.write_sp_status(command);
+                        self.apply_sp_status_command(command);
                     }
                 }
                 DeviceEvent::Sp { token } => {
@@ -1649,6 +1663,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         continue;
                     }
                     self.pending_sp = None;
+                    self.sp_yield_response = SpYieldResponse::RunsToCompletion;
                     self.sp_status |= SP_STATUS_HALT | SP_STATUS_BROKE;
                     if crate::rcp_trace::active() {
                         crate::rcp_trace::record(crate::rcp_trace::Event::Sp {

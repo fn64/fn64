@@ -179,12 +179,13 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v3` domain. Fixed-width encodings, explicit enum tags,
+`fn64-sim-state-digest-v4` domain. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
 the tags of the instruction cache on the block clock too, where `CACHE` can now read
-them (#1160). A digest never equals one of another version.
+them (#1160). Version 4 binds a pending RSP task's answer to a yield request (#1089).
+A digest never equals one of another version.
 
 The digest covers the eight MiB of physical RDRAM in logical guest-byte order,
 the virtual clock and CP0 timer state, the guest-visible `FPC_CSR` register,
