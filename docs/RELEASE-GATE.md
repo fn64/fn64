@@ -743,11 +743,12 @@ The fixed boundary is `REPOSITORY_SYNTHETIC_RELEASE_CYCLE` = **1,567,042**,
 the *programmed* NTSC field `programmed_field_cycles(3093, 525)`. It was
 1,562,500 — `TvType::nominal_field_cycles`, the idealized 60 Hz constant —
 until "start VI from the programmed mode" made TV-type selection pure boot
-metadata that schedules no edge before H_SYNC/V_SYNC exist. The example has no
-IPL and never calls `osViSetMode`, so it now writes the mode registers an IPL
+metadata. VI also needs programmed sync and a nonzero control type. The
+example has no IPL and never calls `osViSetMode`, so it writes the registers an IPL
 would have left (`fn64_abi::program_vi_mode_timing(3093, 525)`) and lets the
-television standard derive the field. It writes VI_INTR = 0 with them: the
-reset image's 0x3ff clamps to `v_sync - 1` and lands the interrupt a hair
+television standard derive the field. The helper sets VI_INTR to zero,
+programs V_SYNC and H_SYNC, then enables type 2 if the beam was stopped.
+The reset image's 0x3ff clamps to `v_sync - 1` and lands the interrupt a hair
 inside the field (1,564,058), while zero is `vi_interrupt_offset`'s documented
 "whole interval" input. `arm_vi_retrace` is not usable here — it clears the
 typed TV standard, and the AI DAC rate traps without one.

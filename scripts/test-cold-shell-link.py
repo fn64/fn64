@@ -239,6 +239,7 @@ def child7_fixture(
     detached_setter: bool = False,
     duplicate: str | None = None,
     idle: bool = False,
+    blank: bool = False,
 ) -> None:
     """`idle` makes the child a priority-0 idle loop and starts VI fields."""
     child_vram = BASE + CHILD_OFFSET
@@ -290,6 +291,13 @@ def child7_fixture(
         JR_RA,
         addiu(29, 29, 0x18),
     ]
+
+    if blank:
+        assert idle
+        # A linked self-branch yields before its delay slot. Stop VI in the
+        # first turn and store type 2 on the next resume.
+        child_words = [lui(8, 0xA440), sw(0, 0, 8), addiu(9, 0, 2),
+                       beq(0, 0, -1), sw(9, 0, 8)]
 
     rom = bytearray(0x101000)
     struct.pack_into(">III", rom, 0, 0x80371240, 0, BASE)

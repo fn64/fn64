@@ -2129,6 +2129,10 @@ fn execute_boot_capture_run_isolated(
          phase: &mut u8,
          step_instructions: u32,
          count_written: bool| {
+            // Capture uses retired instructions for Count, VI and its budget.
+            // An interior Count read includes the open unit's stalls, so none
+            // may leak into the next unit, even across an MTC0 Count.
+            fn64_cpu_runtime::take_mmio_stall_cycles();
             let prev_retired = *retired;
             *retired = prev_retired.saturating_add(step_instructions);
             // Match `fn64-abi/src/recompiled/runners.rs` (`set_cp0_count` then

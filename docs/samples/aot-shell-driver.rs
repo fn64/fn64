@@ -90,7 +90,7 @@ pub fn register_run_rom_bank_1(program: &mut BlockProgram, code: CodeBank) -> Re
 
 
 fn stage_overlays() {
-    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new([49, 4, 149, 59, 241, 117, 248, 216, 10, 101, 60, 157, 120, 157, 179, 57, 107, 185, 111, 152, 243, 249, 57, 6, 37, 89, 57, 27, 247, 42, 4, 146]);
+    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new([14, 16, 112, 108, 192, 57, 37, 12, 49, 86, 229, 203, 119, 161, 51, 18, 36, 55, 91, 166, 193, 87, 120, 11, 170, 237, 43, 92, 212, 58, 73, 46]);
     fn64_abi::recompiled::stage_generated_overlays_v1(fn64_abi::recompiled::GeneratedOverlaysV1 {
         resident: fn64_abi::recompiled::GeneratedBankV1 { code: code_bank_0(), runner: run_rom_bank_0, artifact: ARTIFACT, origin: fn64_cpu_runtime::CodeOrigin::ProvenResident },
         images: vec![
@@ -109,7 +109,7 @@ fn program() -> fn64_shell_play::GeneratedProgram {
         rom_digest: [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
         code: code_bank_0(),
         runner: run_rom_bank_0,
-        artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new([49, 4, 149, 59, 241, 117, 248, 216, 10, 101, 60, 157, 120, 157, 179, 57, 107, 185, 111, 152, 243, 249, 57, 6, 37, 89, 57, 27, 247, 42, 4, 146]),
+        artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new([14, 16, 112, 108, 192, 57, 37, 12, 49, 86, 229, 203, 119, 161, 51, 18, 36, 55, 91, 166, 193, 87, 120, 11, 170, 237, 43, 92, 212, 58, 73, 46]),
     }
 }
 

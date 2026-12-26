@@ -1016,8 +1016,12 @@ own kernel is a single host thread whose idle loop never yields, so a field
 steps the guest until its clock crosses a VI interrupt (`pump_to_vi_edge`)
 instead of jumping to the edge and draining (`pump_edge_then_drain`). A linked
 game drains on the block clock and ends at the edge on the issue clock, where
-its idle thread keeps the CPU (`field_ends_at_vi_edge`). With
-no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
+its idle thread keeps the CPU (`field_ends_at_vi_edge`). If the guest stops
+VI during the drain, the pump ends without a following deadline. As at
+boot, the shell runs guest work and device events until VI restarts. The
+first new edge gets a fresh wall-clock epoch.
+
+With no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
 view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
 `roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
 Windows x64), and drag and drop. A game's title there, in an online room and
@@ -3886,8 +3890,10 @@ write is, and the executor leaves out a match up to there. The place is the one
 that an interior Count read has. It leaves out the slice's earlier turns, so a deadline ahead of the Count the guest read is never taken for a
 past one. A Compare a little behind a Count read in an earlier turn of the same
 slice still matches at once. A Count write takes effect at the start of its
-slice. The boot capture tool has its own clock, and there a Compare behind Count
-still matches at once.
+slice. Boot capture uses retired instructions for its budget, VI and
+half-rate Count. It discards play-clock stalls at each instruction boundary
+so they cannot accumulate across Count reads or writes. A Compare behind
+Count still matches at once there.
 
 The cap leaves room for a branch and its delay slot within the existing
 instruction limit. With one cycle per instruction this puts the checkpoint

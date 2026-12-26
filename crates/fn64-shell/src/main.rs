@@ -946,6 +946,8 @@ mod game {
     struct InFlightFieldPump {
         drain: RetraceDrain,
         start_vi_interrupts: u64,
+        /// The budget survives a netplay wait even if the guest stopped VI.
+        start_interval: Option<u64>,
         /// The edge [`Shell::pump_edge_then_drain`] has yet to reach before it drains.
         #[cfg(fn64_game_linked)]
         retrace: Option<u64>,
@@ -2569,6 +2571,20 @@ mod game {
         }
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
+            // Headless linked play has no window loop to service a stopped
+            // beam. Run the same pre-VI steps until an edge exists again.
+            #[cfg(fn64_game_linked)]
+            if !field_ends_at_vi_edge() {
+                for _ in 0..STEPS_PER_PUMP {
+                    if fn64_abi::next_vi_deadline().is_some()
+                        || (fn64_abi::next_runnable_priority().is_none()
+                            && fn64_abi::next_device_deadline().is_none())
+                    {
+                        break;
+                    }
+                    self.boot_step().expect("headless boot has no netplay session");
+                }
+            }
             self.pump_field()
                 .expect("headless field pump has no netplay session")
                 .expect("headless field pump cannot stall on netplay")
@@ -2666,6 +2682,7 @@ mod game {
                 }
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
+                    start_interval: fn64_abi::vi_field_interval(),
                     start_vi_interrupts: vi_interrupts(),
                     #[cfg(fn64_game_linked)]
                     retrace: None,
@@ -2711,8 +2728,10 @@ mod game {
                             fn64_abi::run_one_step()
                         };
                     if !stepped {
-                        let deadline = fn64_abi::next_device_deadline()
-                            .expect("typed television standard must keep VI armed");
+                        let Some(deadline) = fn64_abi::next_device_deadline() else {
+                            // The guest can stop the beam before going idle.
+                            break;
+                        };
                         field.held_advance =
                             Some(HeldAdvance::Idle(deadline.max(fn64_abi::sim_time())));
                         continue;
@@ -2773,22 +2792,14 @@ mod game {
                 }
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
+                    start_interval: fn64_abi::vi_field_interval(),
                     start_vi_interrupts: fn64_abi::device_trace_summary().vi_interrupts,
-                    retrace: Some(
-                        fn64_abi::next_vi_deadline()
-                            .expect("typed television standard must keep VI armed"),
-                    ),
+                    retrace: fn64_abi::next_vi_deadline(),
                     held_advance: None,
                 }
             });
 
             loop {
-                let subfield = || {
-                    let current = fn64_abi::sim_time();
-                    let next_vi = fn64_abi::next_vi_deadline()
-                        .expect("typed television standard must keep VI armed");
-                    subfield_device_deadline(current, fn64_abi::next_device_deadline(), next_vi)
-                };
                 if let Some(HeldAdvance::Idle(target) | HeldAdvance::HostKernel(target)) =
                     field.held_advance
                 {
@@ -2814,6 +2825,11 @@ mod game {
                     continue;
                 }
 
+                // A guest woken by this edge may have disabled VI. Finish
+                // the drain and let boot_step service the unpaced interval.
+                let Some(next_vi) = fn64_abi::next_vi_deadline() else {
+                    break;
+                };
                 let next_priority = fn64_abi::next_runnable_priority();
                 let guest_thread_started = fn64_abi::has_started_guest_thread();
                 if field
@@ -2823,7 +2839,11 @@ mod game {
                 {
                     // Work awakened by VI can in turn schedule a sub-field
                     // device completion. Keep the next VI edge wall-paced.
-                    if let Some(target) = subfield() {
+                    if let Some(target) = subfield_device_deadline(
+                        fn64_abi::sim_time(),
+                        fn64_abi::next_device_deadline(),
+                        next_vi,
+                    ) {
                         if self.advance_field_target(&mut field, target)?
                             == AdvanceDisposition::Stalled
                         {
@@ -4175,11 +4195,9 @@ mod game {
                 return Ok(disposition);
             }
             let current = fn64_abi::sim_time();
-            let next = fn64_abi::next_device_deadline().unwrap_or_else(|| {
-                panic!(
-                    "guest and devices quiesced at cycle {current} before VI H_SYNC/V_SYNC were programmed"
-                )
-            });
+            let Some(next) = fn64_abi::next_device_deadline() else {
+                return Ok(AdvanceDisposition::Ready);
+            };
             assert!(
                 next >= current,
                 "pre-VI device deadline regressed from {current} to {next}"
@@ -4243,10 +4261,12 @@ mod game {
                 }
             }
 
-            if fn64_abi::vi_field_interval().is_none()
-                || self.boot_held_advance.is_some()
-                || (self.in_flight_field.is_none() && fn64_abi::controller_input_wait().is_some())
-            {
+            let interval = fn64_abi::vi_field_interval()
+                .or_else(|| self.in_flight_field.as_ref()?.start_interval);
+            let Some(interval) = interval.filter(|_| {
+                self.boot_held_advance.is_none()
+                    && (self.in_flight_field.is_some() || fn64_abi::controller_input_wait().is_none())
+            }) else {
                 return match self.boot_step() {
                     Ok(AdvanceDisposition::Ready) => {
                         self.resume_netplay_clock(now_t);
@@ -4258,15 +4278,13 @@ mod game {
                     }
                     Err(error) => self.exit_netplay(error),
                 };
-            }
+            };
 
             let wall_clock = self.emulated_wall_clock.get_or_insert_with(|| {
                 crate::timing::EmulatedWallClock::new(fn64_abi::emulated_now(), now_t)
             });
-            let scheduled_deadline = wall_clock.deadline(
-                fn64_abi::next_vi_instant()
-                    .expect("programmed VI interval must own a pending edge"),
-            );
+            let scheduled_deadline = fn64_abi::next_vi_instant()
+                .map_or(now_t, |edge| wall_clock.deadline(edge));
             if self.in_flight_field.is_none() && now_t < scheduled_deadline {
                 return Flow::Continue;
             }
@@ -4305,19 +4323,16 @@ mod game {
             self.drain_vi_scanout_trace();
             self.drain_audio_underrun_trace();
             let pump_wall = now_t.elapsed();
-            let following_field = vi_field_wall_duration(
-                fn64_abi::vi_field_interval()
-                    .expect("typed television standard must keep VI armed"),
-            );
-            let following_edge = fn64_abi::next_vi_instant()
-                .expect("completed VI pump must schedule its following edge");
-            let following_deadline = wall_clock.deadline(following_edge);
-            self.perf.complete(
-                perf_start,
-                pump_wall,
-                following_field,
-                Some((following_deadline, following_edge)),
-            );
+            // A stopped beam has no next deadline. Budget the completed
+            // pump at its old rate and re-anchor wall time on restart.
+            let following_field =
+                vi_field_wall_duration(fn64_abi::vi_field_interval().unwrap_or(interval));
+            let following = fn64_abi::next_vi_instant().map(|edge| (wall_clock.deadline(edge), edge));
+            if following.is_none() {
+                self.emulated_wall_clock = None;
+                self.last_pump_started = None;
+            }
+            self.perf.complete(perf_start, pump_wall, following_field, following);
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.play_completed();
             // Outside `pump_wall`, so the diagnostic byte traversal is not
@@ -4333,16 +4348,16 @@ mod game {
                 self.hud_timing.record(interval, pump_wall);
             }
             #[cfg(feature = "field-costs")]
-            self.pump_census
-                .costs
-                .deadline(following_edge.get(), following_field);
+            if let Some((_, edge)) = following {
+                self.pump_census.costs.deadline(edge.get(), following_field);
+            }
             if self.pump_census.after_pump(
                 pump_wall,
                 outcome.steps,
                 outcome.swapped,
                 now_t,
                 scheduled_deadline,
-                following_deadline,
+                following.map_or(now_t + pump_wall, |(deadline, _)| deadline),
                 reanchored,
                 present_dependency,
             ) {
@@ -4708,15 +4723,19 @@ mod game {
                     return Schedule::At(netplay.next_poll_deadline(now));
                 }
             }
-            if fn64_abi::vi_field_interval().is_none()
-                || self.in_flight_field.is_some()
-                || self.boot_held_advance.is_some()
-            {
+            if self.in_flight_field.is_some() || self.boot_held_advance.is_some() {
                 return Schedule::Now;
             }
+            let Some(next_vi) = fn64_abi::next_vi_instant() else {
+                if fn64_abi::next_runnable_priority().is_none()
+                    && fn64_abi::next_device_deadline().is_none()
+                    && fn64_abi::controller_input_wait().is_none()
+                {
+                    return network_deadline.map_or(Schedule::Idle, Schedule::At);
+                }
+                return Schedule::Now;
+            };
             let current = fn64_abi::emulated_now();
-            let next_vi = fn64_abi::next_vi_instant()
-                .expect("programmed VI interval must own a pending edge");
             let wall_clock = *self
                 .emulated_wall_clock
                 .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, now));
@@ -5594,9 +5613,15 @@ mod game {
         );
         // Step a few frames with the input held to show the game runs with it
         // applied (not a hang), then stop.
+        let before = fn64_abi::device_trace_summary().vi_interrupts;
         for _ in 0..3 {
             let _ = shell.pump_one_frame();
+            if fn64_abi::next_vi_deadline().is_none() {
+                println!("[fn64-shell] INPUT PROBE: beam stopped");
+            }
         }
+        let edges = fn64_abi::device_trace_summary().vi_interrupts - before;
+        println!("[fn64-shell] INPUT PROBE: {edges} VI interrupts");
         println!(
             "[fn64-shell] INPUT PROBE OK: keyboard->controller reached fn64_abi and the game \
              stepped {} VI swaps with input held.",

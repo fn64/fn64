@@ -26,6 +26,10 @@ def idle_guest(root: Path) -> None:
     COLD["child7_fixture"](root, idle=True)
 
 
+def blank_guest(root: Path) -> None:
+    COLD["child7_fixture"](root, idle=True, blank=True)
+
+
 def build(root: Path, env: dict[str, str], fixture: Callable[[Path], None]) -> Path:
     for name in ("Cargo.toml", "Cargo.lock", "build.rs", "cold.rs"):
         shutil.copyfile(SHELL / "rs" / name, root / name)
@@ -46,7 +50,7 @@ def build(root: Path, env: dict[str, str], fixture: Callable[[Path], None]) -> P
     return binary
 
 
-def check(binary: Path, root: Path, env: dict[str, str]) -> None:
+def check(binary: Path, root: Path, env: dict[str, str], blank: bool) -> None:
     pads = root / "pads.json"
     pads.write_bytes(b"[[0,0,0],[32768,20,-10],[0,0,0]]")
     output = root / "record.json"
@@ -80,14 +84,13 @@ def check(binary: Path, root: Path, env: dict[str, str]) -> None:
             or not all(type(ns) is int and ns >= 0 for ns in record["field_cpu_ns"])
             or sum(record["field_cpu_ns"]) <= 0):
         raise RuntimeError("synthetic cold-shell field record mismatch")
-    # The recorder has its own pump. The probe runs the one play uses, which on
-    # the block clock needs VI running before its first field. Neither guest does that.
-    if PLAY_CLOCK == "block-v2":
-        return
+    # Exercise the play pump as well as the recorder's independent pump.
     probe = subprocess.run([*command[:command.index("--field-replay")], "--input-probe", "KeyX"],
                            cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
-    if probe.returncode or "INPUT PROBE OK" not in probe.stdout:
-        raise RuntimeError(f"linked shell did not pump three fields of play: {probe.returncode}")
+    if (probe.returncode or "INPUT PROBE OK" not in probe.stdout
+            or "INPUT PROBE: 3 VI interrupts" not in probe.stdout
+            or probe.stdout.count("INPUT PROBE: beam stopped") != int(blank)):
+        raise RuntimeError(f"linked shell did not pump three fields of play: {probe.returncode} {probe.stdout}")
 
 
 if __name__ == "__main__":
@@ -95,8 +98,8 @@ if __name__ == "__main__":
            if not k.startswith(("FN64_", "RECOMP_", "OOT_")) and k not in ("ROM", "RECOMPILED_DIR")}
     # Keep explicit slot settings on non-Studio hosts.
     env.update({k: v for k, v in os.environ.items() if k.startswith(("FN64_BUILD_", "FN64_RUN_"))})
-    for guest in (returning_guest, idle_guest):
+    for guest in (returning_guest, idle_guest, blank_guest):
         with tempfile.TemporaryDirectory(dir=SHELL, prefix=".cold-fields-") as directory:
             work = Path(directory)
-            check(build(work, env, guest), work, env)
+            check(build(work, env, guest), work, env, guest is blank_guest)
         print(f"{guest.__name__}: three VI fields, three CPU samples, three blank deliveries under {PLAY_CLOCK!r}")

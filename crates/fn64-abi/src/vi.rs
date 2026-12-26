@@ -458,7 +458,9 @@ pub fn arm_vi_retrace(interval: u64) {
 /// television clock. Embedders with no IPL that still need a running VI *and*
 /// a live TV type program the mode instead of overriding the duration --
 /// `configure_tv_type` is boot metadata and deliberately schedules no edge
-/// before these registers exist.
+/// before these registers exist. After programming sync, start a stopped
+/// beam with the 16-bit type. Preserve the other control bits and any
+/// running mode.
 ///
 /// VI_INTR is written first and set to zero deliberately. The reset image
 /// leaves it at 0x3ff, which `vi_interrupt_offset` clamps to `v_sync - 1` and
@@ -478,6 +480,13 @@ pub fn program_vi_mode_timing(h_sync: u32, v_sync: u32) {
         crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_001C, h_sync),
         "program_vi_mode_timing: VI_H_SYNC register is unmapped"
     );
+    let control = vi_status();
+    if control & 3 == 0 {
+        assert!(
+            crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_0000, control | 2),
+            "program_vi_mode_timing: VI_CTRL register is unmapped"
+        );
+    }
 }
 
 // ---- retrace cadence probe (ROADMAP R5 probe 3) -------------------------
@@ -1106,6 +1115,17 @@ mod tests {
                 0x10_0000
             );
         });
+    }
+
+    #[test]
+    fn programmed_timing_enables_a_stopped_beam_and_preserves_a_running_mode() {
+        crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+        for (control, expected) in [(0x40, 0x42), (0x43, 0x43)] {
+            assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_0000, control));
+            program_vi_mode_timing(3093, 525);
+            assert_eq!(vi_status(), expected);
+            assert_eq!(crate::next_vi_deadline(), Some(1_567_042));
+        }
     }
 
     #[test]
