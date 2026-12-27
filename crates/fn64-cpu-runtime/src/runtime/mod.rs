@@ -149,7 +149,14 @@ struct MappedAddress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AddressRoute {
     DirectVirtual(u64),
-    DirectPhysical(u32),
+    DirectPhysical {
+        physical: u32,
+        /// Architectural uncached flag settled at classification time:
+        /// always `true` for `ERL=1` unmapped low 2 GiB (even under `KX=0`
+        /// when ignored upper bits match `0b10`), and `VA[61:59] == 2` for
+        /// 64-bit Kernel XKPHYS (`KX=1`).
+        uncached: bool,
+    },
     /// A TLB entry has to match the region and VPN2 of `address`. `extended`
     /// picks the refill vector.
     Mapped {
@@ -1643,7 +1650,10 @@ impl RecompContext {
             return self.classify_32_bit_address(mode, vaddr);
         }
         if mode == CpuMode::Kernel && self.cop0_status & STATUS_ERL != 0 && vaddr <= 0x7fff_ffff {
-            return Ok(AddressRoute::DirectPhysical(vaddr as u32));
+            return Ok(AddressRoute::DirectPhysical {
+                physical: vaddr as u32,
+                uncached: true,
+            });
         }
 
         let mapped = AddressRoute::Mapped {
@@ -1674,7 +1684,10 @@ impl RecompContext {
                 }
                 if vaddr >> 62 == 0b10 {
                     return if vaddr & 0x07ff_ffff_0000_0000 == 0 {
-                        Ok(AddressRoute::DirectPhysical(vaddr as u32))
+                        Ok(AddressRoute::DirectPhysical {
+                            physical: vaddr as u32,
+                            uncached: ((vaddr >> 59) as u32 & 0b111) == 2,
+                        })
                     } else {
                         Err(())
                     };
@@ -1710,7 +1723,10 @@ impl RecompContext {
             return match mode {
                 CpuMode::User => mapped(low.into()),
                 CpuMode::Kernel if self.cop0_status & STATUS_ERL != 0 => {
-                    Ok(AddressRoute::DirectPhysical(low))
+                    Ok(AddressRoute::DirectPhysical {
+                        physical: low,
+                        uncached: true,
+                    })
                 }
                 CpuMode::Kernel | CpuMode::Supervisor => mapped(vaddr),
             };
@@ -1781,9 +1797,7 @@ impl RecompContext {
                     || (self.cop0_config.raw() & 0b111) == UNCACHED_COHERENCY;
                 Ok((TranslatedDataAddress::Direct(address), uncached))
             }
-            AddressRoute::DirectPhysical(physical) => {
-                let uncached = vaddr >> 62 != 0b10
-                    || ((vaddr >> 59) as u32 & 0b111) == UNCACHED_COHERENCY;
+            AddressRoute::DirectPhysical { physical, uncached } => {
                 Ok((TranslatedDataAddress::DirectPhysical(physical), uncached))
             }
             AddressRoute::Mapped { address, extended } => {
@@ -1874,7 +1888,7 @@ impl RecompContext {
         })?;
         match route {
             AddressRoute::DirectVirtual(address) => Ok(TranslatedDataAddress::Direct(address)),
-            AddressRoute::DirectPhysical(physical) => {
+            AddressRoute::DirectPhysical { physical, .. } => {
                 Ok(TranslatedDataAddress::DirectPhysical(physical))
             }
             AddressRoute::Mapped { address, extended } => {
@@ -2053,8 +2067,11 @@ impl RecompContext {
             AddressRoute::DirectVirtual(address) => {
                 (address as u32 & 0x1fff_ffff, self.cop0_config.raw() & 0b111)
             }
-            AddressRoute::DirectPhysical(_) if vaddr >> 62 != 0b10 => return Ok(None),
-            AddressRoute::DirectPhysical(physical) => (physical, (vaddr >> 59) as u32 & 0b111),
+            AddressRoute::DirectPhysical { uncached: true, .. } => return Ok(None),
+            AddressRoute::DirectPhysical {
+                physical,
+                uncached: false,
+            } => return Ok(Some(physical)),
             AddressRoute::Mapped { address, extended } => {
                 let page = trap_undefined_translation(self.scan_tlb(vaddr, address, access, extended))?;
                 (page.physical, page.coherency)
@@ -2113,7 +2130,7 @@ impl RecompContext {
     ) -> Result<TranslatedInstructionAddress, DataAccessError> {
         let physical = match self.wide_fetch_route(vaddr)? {
             AddressRoute::DirectVirtual(address) => address as u32 & 0x1fff_ffff,
-            AddressRoute::DirectPhysical(physical) => physical,
+            AddressRoute::DirectPhysical { physical, .. } => physical,
             AddressRoute::Mapped { address, extended } => {
                 let scan = self.scan_tlb(vaddr, address, DataAccessKind::Load, extended);
                 trap_undefined_translation(scan)?.physical

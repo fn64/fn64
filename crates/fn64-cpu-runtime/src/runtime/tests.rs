@@ -2681,3 +2681,73 @@ fn cached_tlb_merge_stores_do_not_consume_mi_repeat_while_uncached_tlb_stores_do
     super::set_mi_repeat_hook(|| None);
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }
+
+#[test]
+fn erl_32bit_store_with_xkphys_upper_bits_stays_uncached_and_consumes_mi_repeat() {
+    thread_local! {
+        static NEXT_REPEAT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+    fn take_repeat() -> Option<u8> {
+        NEXT_REPEAT.with(|slot| slot.take())
+    }
+    fn passthrough_mmio(_: u64, _: u32) -> bool {
+        false
+    }
+
+    let previous_mmio = super::set_mmio_hooks(None, Some(passthrough_mmio));
+    super::set_mi_repeat_hook(take_repeat);
+
+    let mut storage = [0u8; 64];
+    let mut mem = Rdram::new(&mut storage);
+    let init_words = |mem: &mut Rdram<'_>| {
+        for i in 0..8u64 {
+            mem.store_w(crate::RDRAM_VBASE + i * 4, 0x1112_1314);
+        }
+    };
+
+    let va = 0x9800_0000_0000_0001u64;
+    let mut ctx = RecompContext::new();
+
+    // ERL=1, KX=0: 32-bit kernel mode ignores upper bits and maps low 2 GiB
+    // unmapped + uncached (KSEG1), so SWL must consume MI Repeat.
+    ctx.cop0_status = 1 << 2; // ERL=1, KX=0
+    assert_eq!(
+        mem.span_address(&ctx, va, DataAccessKind::Store, 1, true),
+        Some(0xffff_ffff_a000_0001),
+        "ERL=1, KX=0 must resolve to uncached KSEG1 regardless of upper bits"
+    );
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(5)));
+    mem.try_store_wl_translated(&ctx, va, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(
+        NEXT_REPEAT.with(|slot| slot.get()),
+        None,
+        "ERL=1, KX=0 SWL must consume MI Repeat"
+    );
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x1155_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x4412_1314);
+
+    // ERL=1, KX=1: 64-bit kernel mode decodes VA[63:62]==10 as XKPHYS with
+    // VA[61:59]==3 (cached), so KSEG0 is used and MI Repeat is NOT consumed.
+    ctx.cop0_status = (1 << 7) | (1 << 2); // KX=1, ERL=1
+    assert_eq!(
+        mem.span_address(&ctx, va, DataAccessKind::Store, 1, true),
+        Some(0xffff_ffff_8000_0001),
+        "KX=1 cached XKPHYS (VA[61:59]=3) must resolve to KSEG0"
+    );
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(5)));
+    mem.try_store_wl_translated(&ctx, va, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(
+        NEXT_REPEAT.with(|slot| slot.get()),
+        Some(5),
+        "KX=1 cached XKPHYS SWL must not consume MI Repeat"
+    );
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x1155_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x1112_1314);
+
+    super::set_mi_repeat_hook(|| None);
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+}

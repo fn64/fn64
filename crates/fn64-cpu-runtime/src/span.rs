@@ -827,18 +827,25 @@ mod tests {
                     ]
                 }) {
                     let below = addr & (width - 1);
-                    let translated = match ctx.translate_data_address_uncached(addr - below, kind) {
-                        Ok((Direct(address), uncached)) => {
-                            let physical = address & 0x1fff_ffff;
-                            let store_addr = if uncached {
-                                0xffff_ffff_a000_0000 | physical
-                            } else {
-                                address
-                            };
-                            Some((physical, store_addr))
-                        }
-                        Ok((DirectPhysical(physical) | Mapped(physical), uncached)) => {
+                    let aligned = addr - below;
+                    let translated = match ctx.translate_data_address(aligned, kind) {
+                        Ok(Direct(address)) => Some((address & 0x1fff_ffff, address)),
+                        Ok(DirectPhysical(physical)) => {
                             let physical = u64::from(physical);
+                            let kx_xkphys = (status & (1 << 7)) != 0 && (aligned >> 62) == 0b10;
+                            let uncached =
+                                !kx_xkphys || (((aligned >> 59) as u32) & 0b111) == 2;
+                            let base = if uncached {
+                                0xffff_ffff_a000_0000
+                            } else {
+                                kseg0
+                            };
+                            Some((physical, base | physical))
+                        }
+                        Ok(Mapped(physical)) => {
+                            let physical = u64::from(physical);
+                            let vpn = ((aligned - 0x0040_0000) >> 12) as usize;
+                            let uncached = ((pages[vpn] >> 3) & 0b111) == 2;
                             let base = if uncached {
                                 0xffff_ffff_a000_0000
                             } else {
