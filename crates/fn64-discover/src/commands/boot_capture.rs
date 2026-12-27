@@ -1,17 +1,18 @@
 //! Recompile-time deterministic two-run early-boot capture CLI (`#765`).
 //!
 //! Usage:
-//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1]`
+//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1] [--vi-cadence legacy33600|realistic250k]`
 //!   `fn64-discover boot-capture --rom <path> --output <receipt.json> --ladder`
 //!
 //! `--ladder` tries `BOOT_CAPTURE_LADDER_V2` (all V1 neutral rungs first, then
-//! `TitleAdvanceV1` rungs at the tail) in order and keeps the first receipt;
-//! `--rsp-tasks model` enables the capture-only RSP task model.
+//! the `TitleAdvanceV1` rungs, then the `Realistic250k` rungs at the tail) in
+//! order and keeps the first receipt; `--rsp-tasks model` enables the
+//! capture-only RSP task model.
 
 use fn64_discover::boot_capture::{
     run_boot_capture_ladder, run_deterministic_boot_capture, BootCaptureConfigV1,
-    BootCaptureReceiptV1, BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V2,
-    DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
+    BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
+    BOOT_CAPTURE_LADDER_V2, DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
 };
 use fn64_discover::normalize;
 use std::ffi::OsString;
@@ -19,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
 const USAGE: &str = "usage: fn64-discover boot-capture --rom <path> --output <receipt.json> \
-     ([--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1] | --ladder)";
+     ([--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1] \
+     [--vi-cadence legacy33600|realistic250k] | --ladder)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureAttempts {
@@ -103,6 +105,7 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
     let mut max_instructions: Option<u32> = None;
     let mut rsp_tasks: Option<RspLaunchPolicyV1> = None;
     let mut input_schedule: Option<BootInputScheduleV1> = None;
+    let mut vi_cadence: Option<BootCaptureViCadenceV2> = None;
     let mut ladder = false;
 
     while let Some(arg) = iter.next() {
@@ -184,6 +187,23 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                     }
                 });
             }
+            "--vi-cadence" => {
+                if vi_cadence.is_some() {
+                    return Err(format!("duplicate --vi-cadence flag ({USAGE})"));
+                }
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for --vi-cadence ({USAGE})"))?;
+                vi_cadence = Some(match raw_val.to_str() {
+                    Some("legacy33600") => BootCaptureViCadenceV2::Legacy33600,
+                    Some("realistic250k") => BootCaptureViCadenceV2::Realistic250k,
+                    _ => {
+                        return Err(format!(
+                            "--vi-cadence must be legacy33600 or realistic250k ({USAGE})"
+                        ));
+                    }
+                });
+            }
             "--ladder" => {
                 if ladder {
                     return Err(format!("duplicate --ladder flag ({USAGE})"));
@@ -199,9 +219,13 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
     let rom = rom.ok_or_else(|| format!("missing required --rom <path> ({USAGE})"))?;
     let output = output.ok_or_else(|| format!("missing required --output <receipt.json> ({USAGE})"))?;
     let attempts = if ladder {
-        if max_instructions.is_some() || rsp_tasks.is_some() || input_schedule.is_some() {
+        if max_instructions.is_some()
+            || rsp_tasks.is_some()
+            || input_schedule.is_some()
+            || vi_cadence.is_some()
+        {
             return Err(format!(
-                "--ladder fixes its own budgets, RSP policy, and input schedule; drop --max-instructions/--rsp-tasks/--input-schedule ({USAGE})"
+                "--ladder fixes its own budgets, RSP policy, input schedule, and VI cadence; drop --max-instructions/--rsp-tasks/--input-schedule/--vi-cadence ({USAGE})"
             ));
         }
         CaptureAttempts::Ladder
@@ -210,6 +234,7 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
             instruction_budget: max_instructions.unwrap_or(DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET),
             rsp_launch_policy: rsp_tasks.unwrap_or_default(),
             input_schedule: input_schedule.unwrap_or_default(),
+            vi_cadence: vi_cadence.unwrap_or_default(),
         })
     };
     Ok(BootCaptureCliArgs {
@@ -240,11 +265,15 @@ fn format_summary(receipt: &BootCaptureReceiptV1) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let schedule_suffix = if receipt.input_schedule.is_neutral() {
+    let mut schedule_suffix = if receipt.input_schedule.is_neutral() {
         String::new()
     } else {
         format!(" input_schedule={:?}", receipt.input_schedule)
     };
+    if !receipt.vi_cadence.is_legacy() {
+        write!(schedule_suffix, " vi_cadence={:?}", receipt.vi_cadence)
+            .expect("formatting cadence suffix");
+    }
     writeln!(
         out,
         "boot-capture: schema={} deterministic_runs={} instruction_budget={} rsp_launch_policy={:?} rsp_modeled_tasks={}{} retired_instructions={} captured_banks={}",
@@ -397,6 +426,39 @@ mod tests {
                 .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1)
             )
         );
+        let cadenced = parse_args(os_args(&[
+            "--rom",
+            "in.z64",
+            "--output",
+            "out.json",
+            "--rsp-tasks",
+            "model",
+            "--vi-cadence",
+            "realistic250k",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cadenced.attempts,
+            CaptureAttempts::Single(
+                BootCaptureConfigV1::complete_modeled_tasks(
+                    DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET
+                )
+                .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k)
+            )
+        );
+        let explicit_legacy = parse_args(os_args(&[
+            "--rom",
+            "in.z64",
+            "--output",
+            "out.json",
+            "--vi-cadence",
+            "legacy33600",
+        ]))
+        .unwrap();
+        assert_eq!(
+            explicit_legacy.attempts,
+            CaptureAttempts::Single(BootCaptureConfigV1::default())
+        );
         let ladder =
             parse_args(os_args(&["--rom", "in.z64", "--output", "out.json", "--ladder"])).unwrap();
         assert_eq!(ladder.attempts, CaptureAttempts::Ladder);
@@ -406,6 +468,9 @@ mod tests {
             &["--ladder", "--max-instructions", "4096"][..],
             &["--ladder", "--rsp-tasks", "stop"][..],
             &["--ladder", "--input-schedule", "title_advance_v1"][..],
+            &["--vi-cadence", "250000"][..],
+            &["--vi-cadence", "realistic250k", "--vi-cadence", "realistic250k"][..],
+            &["--ladder", "--vi-cadence", "realistic250k"][..],
             &["--ladder", "--ladder"][..],
         ] {
             let mut args = vec!["--rom", "in.z64", "--output", "out.json"];

@@ -2492,3 +2492,47 @@ that path.
   starts, register readback, PIF replies, Pak bus traffic and Flash status
   around each probe on a known board revision.
 - **Affected ROMs.** Synthetic counterexamples only. No corpus run.
+
+## 69. How many instructions the boot capture retires per VI field
+
+- **Decision** (`BootCaptureViCadenceV2` in
+  `crates/fn64-discover-core/src/boot_capture.rs`). The deterministic boot
+  capture has no cycle clock. It counts retired instructions and raises
+  `MI_INTR_VI` every fixed number of them. `VI_CURRENT` sweeps its 525
+  half-lines once per field, and the AI FIFO drains at 60 fields' worth of
+  instructions per second against the NTSC `AI_DACRATE` clock. Two closed
+  cadences exist:
+  1. `Legacy33600`, the default: 33,600 instructions per field (2,016,000 per
+     second), the only rate V1 receipts have ever used.
+  2. `Realistic250k`: 250,000 instructions per field (15,000,000 per second).
+     It needs a V2 receipt, which names it, and the selector reaches it only on
+     its last two rungs after every legacy rung.
+  Neither number is a measurement, and neither is used outside capture.
+- **Sources.** `TvType::nominal_field_cycles` gives 1,562,500 CPU cycles per
+  NTSC field at 93.75 MHz. A field of 33,600 instructions therefore assumes
+  about 46 cycles per instruction and one of 250,000 about 6. No allowed source
+  gives an average cost per retired instruction for a boot, which mixes cache
+  misses, device stalls and idle loops, so neither figure can be derived.
+- **Alternatives.** Run capture on the runtime's cycle model, which would make
+  every receipt depend on timing coefficients that are themselves assumptions
+  (entries 29 and 60). Replace the legacy rate, which would change every
+  existing V1 receipt. Make the rate a free parameter, which a receipt could
+  then tune per ROM.
+- **Limit.** A capture is the code one deterministic run loaded, not a claim
+  about when hardware would have loaded it. A boot whose per-field or
+  per-buffer interrupt work costs more instructions than a field or buffer
+  lasts never returns to its main thread at that cadence, and the capture ends
+  with nothing or with less code. That is a refusal or a smaller receipt, never
+  a wrong one: admission replays the run at the receipt's cadence, and a
+  receipt replayed at the other one fails with `RederivationMismatch`.
+- **Affected ROMs.** Of 12 inputs run through the eight-rung selector with this
+  change, `49c4494ce6ac` and `062d9d741a32` reach zero unsupported destinations
+  only on the neutral `Realistic250k` rung, and `e1bc1ce2fe40` goes from 26 to
+  1 there. `ddafa01182ae` captures no bank at either cadence, and
+  `12cd9cde3c40` captures only words inside resident `boot`, which admission
+  refuses at both. Three other inputs keep a legacy-rung receipt, their
+  realistic rungs scoring no better or never being reached, and four controls
+  that passed on legacy rungs keep byte-identical receipts.
+- **Capture.** Count retired instructions between consecutive VI interrupts on
+  hardware across a boot and its title screen, with and without a software
+  audio mixer running, and report the distribution, not one mean.

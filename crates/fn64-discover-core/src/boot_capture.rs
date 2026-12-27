@@ -127,6 +127,49 @@ const fn title_advance_v1_port0_response(vi_field: u32) -> [u8; 4] {
     [bhi, blo, 0, 0]
 }
 
+/// Closed capture clock: how many retired guest instructions make one VI field.
+/// The same rate times the AI FIFO, so VI and audio interrupts keep one ratio.
+/// Neither value is a hardware claim (docs/HARDWARE-AMBIGUITY.md, 69).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BootCaptureViCadenceV2 {
+    /// V1 default: 33,600 instructions per VI field (2,016,000 per second).
+    /// Omitted in JSON.
+    #[default]
+    Legacy33600,
+    /// 250,000 instructions per VI field (15,000,000 per second), bound by V2
+    /// receipts only.
+    Realistic250k,
+}
+
+impl BootCaptureViCadenceV2 {
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy33600)
+    }
+
+    pub const fn instructions_per_vi_field(self) -> u32 {
+        match self {
+            Self::Legacy33600 => 33_600,
+            Self::Realistic250k => 250_000,
+        }
+    }
+
+    pub const fn insts_per_sec(self) -> u64 {
+        self.instructions_per_vi_field() as u64 * 60
+    }
+
+    /// `VI_CURRENT` (even half-line of 525) after `retired` instructions: one
+    /// sweep per VI field at every cadence.
+    const fn vi_current_line(self, retired: u32) -> u32 {
+        const HALF_LINES_PER_FIELD: u64 = 525;
+        let per_field = self.instructions_per_vi_field();
+        let phase = (retired % per_field) as u64;
+        ((phase * HALF_LINES_PER_FIELD / per_field as u64) as u32) & !1
+    }
+}
+
 const BOOT_CAPTURE_SENTINEL_RETURN_PC: u32 = 0xffff_fffc;
 const BOOT_CAPTURE_INITIAL_SP: u64 = 0xffff_ffff_807f_f000;
 const BOOT_CAPTURE_INITIAL_COP0_STATUS: u32 = 0x3400_0000;
@@ -138,8 +181,6 @@ const MI_INTR_AI: u32 = 1 << 2;
 const MI_INTR_VI: u32 = 1 << 3;
 const MI_INTR_PI: u32 = 1 << 4;
 const MI_INTR_DP: u32 = 1 << 5;
-const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
-const CAPTURE_INSTS_PER_SEC: u64 = (INSTRUCTIONS_PER_VI_FIELD as u64) * 60;
 const AI_DACRATE_MASK: u32 = 0x0000_3fff;
 const AI_BITRATE_MASK: u32 = 0x0000_000f;
 /// `DPC_STATUS` command-buffer-ready bit, matching live `fn64-runtime`'s
@@ -153,6 +194,7 @@ pub struct BootCaptureConfigV1 {
     pub instruction_budget: u32,
     pub rsp_launch_policy: RspLaunchPolicyV1,
     pub input_schedule: BootInputScheduleV1,
+    pub vi_cadence: BootCaptureViCadenceV2,
 }
 
 impl BootCaptureConfigV1 {
@@ -161,6 +203,7 @@ impl BootCaptureConfigV1 {
             instruction_budget,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
         }
     }
 
@@ -169,12 +212,37 @@ impl BootCaptureConfigV1 {
             instruction_budget,
             rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
         }
     }
 
     pub const fn with_input_schedule(mut self, input_schedule: BootInputScheduleV1) -> Self {
         self.input_schedule = input_schedule;
         self
+    }
+
+    pub const fn with_vi_cadence(mut self, vi_cadence: BootCaptureViCadenceV2) -> Self {
+        self.vi_cadence = vi_cadence;
+        self
+    }
+
+    /// Whether a receipt of this capture must use
+    /// [`BOOT_CAPTURE_RECEIPT_SCHEMA_V2`].
+    pub const fn requires_v2_receipt(&self) -> bool {
+        !self.input_schedule.is_neutral() || !self.vi_cadence.is_legacy()
+    }
+
+    /// ` /TitleAdvanceV1/Realistic250k`-style suffix naming every non-default
+    /// V2 parameter; empty for a V1 configuration.
+    fn v2_parameter_suffix(&self) -> String {
+        let mut suffix = String::new();
+        if !self.input_schedule.is_neutral() {
+            suffix.push_str(&format!("/{:?}", self.input_schedule));
+        }
+        if !self.vi_cadence.is_legacy() {
+            suffix.push_str(&format!("/{:?}", self.vi_cadence));
+        }
+        suffix
     }
 }
 
@@ -223,15 +291,28 @@ pub const BOOT_CAPTURE_SCRIPTED_LADDER_V2: [BootCaptureConfigV1; 2] = [
         .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
 ];
 
+/// `Realistic250k` rungs tried strictly after the V1 and scripted rungs fail or
+/// leave unresolved `OutsideAllMappings` targets. `Neutral` comes first because
+/// a held button can itself skip a load.
+pub const BOOT_CAPTURE_CADENCE_LADDER_V2: [BootCaptureConfigV1; 2] = [
+    BootCaptureConfigV1::complete_modeled_tasks(200_000_000)
+        .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
+    BootCaptureConfigV1::complete_modeled_tasks(200_000_000)
+        .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1)
+        .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
+];
+
 /// Full V2 capture ladder: all four V1 `Neutral` rungs first, then the
-/// `TitleAdvanceV1` rungs at the tail.
-pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 6] = [
+/// `TitleAdvanceV1` rungs, then the `Realistic250k` rungs at the tail.
+pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 8] = [
     BOOT_CAPTURE_LADDER_V1[0],
     BOOT_CAPTURE_LADDER_V1[1],
     BOOT_CAPTURE_LADDER_V1[2],
     BOOT_CAPTURE_LADDER_V1[3],
     BOOT_CAPTURE_SCRIPTED_LADDER_V2[0],
     BOOT_CAPTURE_SCRIPTED_LADDER_V2[1],
+    BOOT_CAPTURE_CADENCE_LADDER_V2[0],
+    BOOT_CAPTURE_CADENCE_LADDER_V2[1],
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +346,9 @@ pub struct BootCaptureRunSnapshotV1 {
     /// Deterministic port-0 input schedule (omitted for V1 `Neutral`).
     #[serde(default, skip_serializing_if = "BootInputScheduleV1::is_neutral")]
     pub input_schedule: BootInputScheduleV1,
+    /// Capture clock (omitted for V1 `Legacy33600`).
+    #[serde(default, skip_serializing_if = "BootCaptureViCadenceV2::is_legacy")]
+    pub vi_cadence: BootCaptureViCadenceV2,
     /// Captured banks whose executed bytes were overwritten before the run ended.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub superseded_banks: u32,
@@ -292,6 +376,10 @@ pub struct BootCaptureReceiptV1 {
     /// and required in V2 scripted-input receipts.
     #[serde(default, skip_serializing_if = "BootInputScheduleV1::is_neutral")]
     pub input_schedule: BootInputScheduleV1,
+    /// Capture clock; omitted in `Legacy33600` receipts, and V2 whenever it is
+    /// anything else.
+    #[serde(default, skip_serializing_if = "BootCaptureViCadenceV2::is_legacy")]
+    pub vi_cadence: BootCaptureViCadenceV2,
     /// Captured banks whose executed bytes were overwritten before the run ended.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub superseded_banks: u32,
@@ -307,14 +395,25 @@ impl BootCaptureReceiptV1 {
         self.superseded_banks != 0 || self.banks.iter().any(|bank| bank.generation != 0)
     }
 
+    /// The capture configuration this receipt claims and admission replays.
+    pub const fn config(&self) -> BootCaptureConfigV1 {
+        BootCaptureConfigV1 {
+            instruction_budget: self.instruction_budget,
+            rsp_launch_policy: self.rsp_launch_policy,
+            input_schedule: self.input_schedule,
+            vi_cadence: self.vi_cadence,
+        }
+    }
+
     /// True when captured banks MUST enter the guarded generation catalog
     /// (`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`) rather
-    /// than flat resident-bank admission: either because boot capture observed
-    /// generational replacement (`is_generational()`) or because a non-neutral
-    /// input schedule was used (so captured banks may only load after live user
-    /// input).
+    /// than flat resident-bank admission: because boot capture observed
+    /// generational replacement (`is_generational()`), or because any V2
+    /// parameter was used. A non-neutral input schedule loads banks only after
+    /// live user input, and a non-legacy cadence reaches loads on a clock the
+    /// live runtime does not share.
     pub fn requires_guarded_catalog_admission(&self) -> bool {
-        self.is_generational() || !self.input_schedule.is_neutral()
+        self.is_generational() || self.config().requires_v2_receipt()
     }
 }
 
@@ -324,10 +423,11 @@ pub enum BootCaptureError {
     NonDeterministicCapture { reason: String },
     #[error("unsupported boot-capture receipt schema {actual:?}; expected {BOOT_CAPTURE_RECEIPT_SCHEMA_V1:?} or {BOOT_CAPTURE_RECEIPT_SCHEMA_V2:?}")]
     UnsupportedSchema { actual: String },
-    #[error("boot-capture receipt schema {schema:?} is inconsistent with input schedule {input_schedule:?}")]
+    #[error("boot-capture receipt schema {schema:?} is inconsistent with input schedule {input_schedule:?} and VI cadence {vi_cadence:?}")]
     InconsistentInputScheduleSchema {
         schema: String,
         input_schedule: BootInputScheduleV1,
+        vi_cadence: BootCaptureViCadenceV2,
     },
     #[error("boot-capture receipt requires deterministic_runs >= 2, got {actual}")]
     InsufficientDeterministicRuns { actual: u32 },
@@ -548,6 +648,14 @@ pub fn verify_two_run_boot_capture(
             ),
         });
     }
+    if run1.vi_cadence != run2.vi_cadence {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "vi_cadence differed ({:?} vs {:?})",
+                run1.vi_cadence, run2.vi_cadence
+            ),
+        });
+    }
     if run1.superseded_banks != run2.superseded_banks {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason: format!(
@@ -616,7 +724,7 @@ pub fn verify_two_run_boot_capture(
     validate_captured_banks(&run1.banks)?;
     validate_superseded_bank_count(run1.superseded_banks, run1.banks.len())?;
 
-    let schema = if run1.input_schedule.is_neutral() {
+    let schema = if run1.input_schedule.is_neutral() && run1.vi_cadence.is_legacy() {
         BOOT_CAPTURE_RECEIPT_SCHEMA_V1
     } else {
         BOOT_CAPTURE_RECEIPT_SCHEMA_V2
@@ -629,6 +737,7 @@ pub fn verify_two_run_boot_capture(
         rsp_launch_policy: run1.rsp_launch_policy,
         rsp_modeled_tasks: run1.rsp_modeled_tasks,
         input_schedule: run1.input_schedule,
+        vi_cadence: run1.vi_cadence,
         superseded_banks: run1.superseded_banks,
         deterministic_runs: 2,
         banks: run1.banks.clone(),
@@ -641,13 +750,13 @@ pub fn validate_boot_capture_receipt(
     receipt: &BootCaptureReceiptV1,
     rom: &NormalizedRom,
 ) -> Result<(), BootCaptureError> {
-    match (receipt.schema.as_str(), receipt.input_schedule) {
-        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1, BootInputScheduleV1::Neutral) => {}
-        (BOOT_CAPTURE_RECEIPT_SCHEMA_V2, schedule) if !schedule.is_neutral() => {}
-        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1 | BOOT_CAPTURE_RECEIPT_SCHEMA_V2, input_schedule) => {
+    match (receipt.schema.as_str(), receipt.config().requires_v2_receipt()) {
+        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1, false) | (BOOT_CAPTURE_RECEIPT_SCHEMA_V2, true) => {}
+        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1 | BOOT_CAPTURE_RECEIPT_SCHEMA_V2, _) => {
             return Err(BootCaptureError::InconsistentInputScheduleSchema {
                 schema: receipt.schema.clone(),
-                input_schedule,
+                input_schedule: receipt.input_schedule,
+                vi_cadence: receipt.vi_cadence,
             });
         }
         _ => {
@@ -979,14 +1088,11 @@ pub fn run_boot_capture_ladder(
         match two_run_boot_capture(rom, config) {
             Ok(receipt) => return Ok(receipt),
             Err(error) => {
-                let schedule_suffix = if config.input_schedule.is_neutral() {
-                    String::new()
-                } else {
-                    format!("/{:?}", config.input_schedule)
-                };
                 attempts.push(format!(
-                    "{:?}@{}{schedule_suffix}: {error}",
-                    config.rsp_launch_policy, config.instruction_budget
+                    "{:?}@{}{}: {error}",
+                    config.rsp_launch_policy,
+                    config.instruction_budget,
+                    config.v2_parameter_suffix()
                 ));
             }
         }
@@ -1063,14 +1169,7 @@ pub fn admit_boot_capture_receipt_reconciled(
 
     // Full two-run replay & canonical receipt equality check BEFORE any FactDb mutation.
     warn_if_ipl3_stores_unmeasured(rom);
-    let (replayed, replay_run) = two_run_boot_capture_with_trace(
-        rom,
-        BootCaptureConfigV1 {
-            instruction_budget: receipt.instruction_budget,
-            rsp_launch_policy: receipt.rsp_launch_policy,
-            input_schedule: receipt.input_schedule,
-        },
-    )?;
+    let (replayed, replay_run) = two_run_boot_capture_with_trace(rom, receipt.config())?;
     if replayed != *receipt {
         return Err(BootCaptureError::RederivationMismatch {
             bank: receipt.banks[0].bank.clone(),
@@ -1225,6 +1324,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         rsp_launch_policy: replayed.rsp_launch_policy,
         rsp_modeled_tasks: replayed.rsp_modeled_tasks,
         input_schedule: replayed.input_schedule,
+        vi_cadence: replayed.vi_cadence,
         superseded_banks: replayed.superseded_banks,
         banks: replayed.banks,
     });
@@ -1232,9 +1332,10 @@ pub fn admit_boot_capture_receipt_reconciled(
     // Stage all evaluated-image receipts before publishing any facts to `facts`.
     let mut staged: Vec<(BootCaptureBankV1, EvaluatedImageReceiptV1)> =
         Vec::with_capacity(plan.banks_to_publish.len());
+    let is_v2 = receipt.config().requires_v2_receipt();
     for bank in plan.banks_to_publish {
         let byte_len = bank.va_end - bank.va_start;
-        let evaluator = if receipt.input_schedule.is_neutral() {
+        let evaluator = if !is_v2 {
             MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
                 instruction_budget: receipt.instruction_budget,
                 rsp_launch_policy: receipt.rsp_launch_policy,
@@ -1247,6 +1348,7 @@ pub fn admit_boot_capture_receipt_reconciled(
                 instruction_budget: receipt.instruction_budget,
                 rsp_launch_policy: receipt.rsp_launch_policy,
                 input_schedule: receipt.input_schedule,
+                vi_cadence: receipt.vi_cadence,
                 physical_start: bank.physical_start,
                 byte_len,
                 generation: bank.generation,
@@ -1288,7 +1390,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         } else {
             format!(", gen {}", bank.generation)
         };
-        let (bank_rule, entry_rule, note) = if receipt.input_schedule.is_neutral() {
+        let (bank_rule, entry_rule, note) = if !is_v2 {
             (
                 "deterministic_boot_capture_v1",
                 "deterministic_boot_capture_entry_v1",
@@ -1308,8 +1410,9 @@ pub fn admit_boot_capture_receipt_reconciled(
                 "deterministic_boot_capture_v2",
                 "deterministic_boot_capture_entry_v2",
                 format!(
-                    "deterministic boot capture v2 (schedule {:?}, {} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
+                    "deterministic boot capture v2 (schedule {:?}, cadence {:?}, {} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
                     receipt.input_schedule,
+                    receipt.vi_cadence,
                     receipt.deterministic_runs,
                     receipt.instruction_budget,
                     bank.physical_start,
@@ -1973,8 +2076,9 @@ struct CaptureAiSlot {
     deadline: u64,
 }
 
-#[derive(Default)]
 struct CaptureAiState {
+    /// Capture instructions per second of AI playback, from the run's cadence.
+    insts_per_sec: u64,
     dram_addr: u32,
     control: u32,
     dacrate: u32,
@@ -1984,11 +2088,23 @@ struct CaptureAiState {
 }
 
 impl CaptureAiState {
-    fn duration_instructions(len: u32, dacrate: u32) -> u64 {
+    const fn new(vi_cadence: BootCaptureViCadenceV2) -> Self {
+        Self {
+            insts_per_sec: vi_cadence.insts_per_sec(),
+            dram_addr: 0,
+            control: 0,
+            dacrate: 0,
+            bitrate: 0,
+            current: None,
+            queued: None,
+        }
+    }
+
+    fn duration_instructions(&self, len: u32, dacrate: u32) -> u64 {
         const BYTES_PER_STEREO_FRAME: u128 = 4;
         let sample_ticks = (u128::from(len) / BYTES_PER_STEREO_FRAME).max(1);
         let duration = (sample_ticks
-            * u128::from(CAPTURE_INSTS_PER_SEC)
+            * u128::from(self.insts_per_sec)
             * u128::from(u64::from(dacrate) + 1))
         .div_ceil(u128::from(TvType::Ntsc.vi_clock_hz()));
         u64::try_from(duration.max(1)).expect("AI capture duration fits u64")
@@ -2022,7 +2138,7 @@ impl CaptureAiState {
             self.current = None;
             let promoted_queued = if let Some(next_len) = self.queued.take() {
                 if next_len == 0 || (self.control & 1) != 0 {
-                    let duration = Self::duration_instructions(next_len, self.dacrate);
+                    let duration = self.duration_instructions(next_len, self.dacrate);
                     self.current = Some(CaptureAiSlot {
                         len: next_len,
                         started_at: completed_at,
@@ -2075,7 +2191,7 @@ impl CaptureAiState {
             return false;
         }
         if len == 0 {
-            let duration = Self::duration_instructions(0, self.dacrate);
+            let duration = self.duration_instructions(0, self.dacrate);
             self.current = Some(CaptureAiSlot {
                 len: 0,
                 started_at: now,
@@ -2084,7 +2200,7 @@ impl CaptureAiState {
             return true;
         }
         if self.control & 1 != 0 {
-            let duration = Self::duration_instructions(len, self.dacrate);
+            let duration = self.duration_instructions(len, self.dacrate);
             self.current = Some(CaptureAiSlot {
                 len,
                 started_at: now,
@@ -2106,11 +2222,14 @@ impl CaptureAiState {
             return;
         }
         if requested == 1 {
-            if let Some(current) = &mut self.current {
+            if let Some(current) = self.current {
                 if current.deadline == current.started_at {
-                    let duration = Self::duration_instructions(current.len, self.dacrate);
-                    current.started_at = now;
-                    current.deadline = now.saturating_add(duration);
+                    let duration = self.duration_instructions(current.len, self.dacrate);
+                    self.current = Some(CaptureAiSlot {
+                        len: current.len,
+                        started_at: now,
+                        deadline: now.saturating_add(duration),
+                    });
                 }
             }
         } else if let Some(current) = self.current {
@@ -2133,7 +2252,7 @@ impl CaptureAiState {
         if let Some(current) = self.current {
             if current.deadline != current.started_at {
                 let remaining = self.remaining_len(now);
-                let duration = Self::duration_instructions(remaining, dacrate);
+                let duration = self.duration_instructions(remaining, dacrate);
                 self.current = Some(CaptureAiSlot {
                     len: remaining,
                     started_at: now,
@@ -3036,6 +3155,8 @@ fn execute_boot_capture_run_isolated(
     fills: RunFills,
 ) -> Result<IsolatedRun, BootCaptureError> {
     let instruction_budget = config.instruction_budget;
+    let vi_cadence = config.vi_cadence;
+    let instructions_per_vi_field = vi_cadence.instructions_per_vi_field();
     let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
     let boot_va_end = boot_va_start + boot_copy_len;
     let boot_phys_end = boot_phys_start + boot_copy_len;
@@ -3087,7 +3208,7 @@ fn execute_boot_capture_run_isolated(
         pending_pi_dma: None,
         si_dram_addr: 0,
         pending_si_dma: None,
-        ai: CaptureAiState::default(),
+        ai: CaptureAiState::new(config.vi_cadence),
         mi_intr: 0,
         mi_intr_mask: 0,
         vi_current: 0,
@@ -3190,9 +3311,9 @@ fn execute_boot_capture_run_isolated(
             {
                 ctx.cop0_cause |= CAUSE_IP7;
             }
-            let vi_line = ((*retired / 64) % 525) & !1;
-            let vi_field_crossed = (prev_retired / INSTRUCTIONS_PER_VI_FIELD)
-                != (*retired / INSTRUCTIONS_PER_VI_FIELD);
+            let vi_line = vi_cadence.vi_current_line(*retired);
+            let vi_field_crossed = (prev_retired / instructions_per_vi_field)
+                != (*retired / instructions_per_vi_field);
             ACTIVE_BOOT_CAPTURE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.vi_current = vi_line;
@@ -3504,7 +3625,7 @@ fn execute_boot_capture_run_isolated(
                         pc,
                         detail: e.to_string(),
                     };
-                    let vi_field = retired_instructions / INSTRUCTIONS_PER_VI_FIELD;
+                    let vi_field = retired_instructions / instructions_per_vi_field;
                     let port0 = config.input_schedule.port0_read_data_response(vi_field);
                     device
                         .as_mut()
@@ -3713,6 +3834,7 @@ fn execute_boot_capture_run_isolated(
         observed_boot_roots: &observed_boot_roots,
         final_translation: &final_translation,
         fences: &fences,
+        ledger: &ledger,
     })?;
     let (banks, superseded_banks, executed_vas_by_bank) =
         ledger.finish(live_banks, &executed_by_pa)?;
@@ -3753,6 +3875,7 @@ fn execute_boot_capture_run_isolated(
             rsp_launch_policy,
             rsp_modeled_tasks,
             input_schedule: config.input_schedule,
+            vi_cadence,
             superseded_banks,
             banks,
         },
@@ -4170,6 +4293,29 @@ fn promoted_target_has_nonzero_valid_code(
     saw_nonzero
 }
 
+/// Whether Step 2 may add `target_va` to the seed roots of the existing live
+/// `draft` that holds it. A word that ran in the draft is a root. A word that
+/// never ran there must decode as code, and must not have run only in code
+/// the draft has since replaced: a static transfer target proves what an
+/// address held when it ran, not what a later load put there.
+fn existing_draft_admits_promoted_root(
+    draft: &DraftCapturedBank,
+    target_va: u32,
+    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    ledger: &GenerationLedger,
+) -> bool {
+    let va_start = draft.geometry.virtual_span.start;
+    let target_pa = draft.geometry.physical.start + (target_va - va_start);
+    if executed_by_pa
+        .get(&target_pa)
+        .is_some_and(|obs| obs.virtual_pc == target_va)
+    {
+        return true;
+    }
+    promoted_target_has_nonzero_valid_code(va_start, &draft.bytes, target_va)
+        && !ledger.ran_only_in_replaced_code(draft, target_va)
+}
+
 fn grow_backed_mapped_span(
     anchor_pa: RdramPhysAddr,
     anchor_va: u32,
@@ -4293,6 +4439,7 @@ struct CapturedBankExtractionInput<'a> {
     observed_boot_roots: &'a BTreeSet<u32>,
     final_translation: &'a TranslationSnapshot,
     fences: &'a [Fence],
+    ledger: &'a GenerationLedger,
 }
 
 /// Step 1: Partition executed non-boot physical words (guest-written RDRAM,
@@ -4560,7 +4707,14 @@ fn extract_captured_banks(
                 .iter()
                 .position(|d| d.geometry.virtual_span.contains(target_va))
             {
-                drafts[existing_idx].seed_roots.insert(target_va);
+                if existing_draft_admits_promoted_root(
+                    &drafts[existing_idx],
+                    target_va,
+                    executed_by_pa,
+                    input.ledger,
+                ) {
+                    drafts[existing_idx].seed_roots.insert(target_va);
+                }
                 continue;
             }
 
@@ -5121,6 +5275,7 @@ mod tests {
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
             superseded_banks: 0,
             banks,
         };
@@ -8792,7 +8947,7 @@ mod tests {
     #[test]
     fn w3_ai_two_slot_fifo_and_interrupt_parity() {
         // Direct unit assertions on CaptureAiState:
-        let mut ai = CaptureAiState::default();
+        let mut ai = CaptureAiState::new(BootCaptureViCadenceV2::Legacy33600);
         ai.write_dacrate(1520, 0);
         ai.write_control(1, 0);
         assert_eq!(ai.status(), AI_STATUS_ENABLED);
@@ -9098,7 +9253,10 @@ mod tests {
         assert_eq!(receipt.banks.len(), 1);
         assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
         assert_eq!(receipt.banks[0].va_end, 0x8020_000c);
-        assert!(receipt.retired_instructions >= 90 * INSTRUCTIONS_PER_VI_FIELD);
+        assert!(
+            receipt.retired_instructions
+                >= 90 * BootCaptureViCadenceV2::Legacy33600.instructions_per_vi_field()
+        );
 
         // JSON wire contains explicit `input_schedule: "title_advance_v1"`.
         let wire: serde_json::Value = serde_json::to_value(&receipt).unwrap();
@@ -9147,6 +9305,7 @@ mod tests {
                 instruction_budget: budget,
                 rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
                 input_schedule: BootInputScheduleV1::TitleAdvanceV1,
+                vi_cadence: BootCaptureViCadenceV2::Legacy33600,
                 physical_start: 0x0020_0000,
                 byte_len: 12,
                 generation: 0,
@@ -9157,6 +9316,7 @@ mod tests {
             instruction_budget: budget,
             rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
             physical_start: 0x0020_0000,
             byte_len: 12,
             generation: 0,
@@ -9212,6 +9372,11 @@ mod tests {
         assert!(
             wire.get("input_schedule").is_none(),
             "V1 Neutral JSON must omit input_schedule for byte-identical compatibility"
+        );
+        assert_eq!(receipt.vi_cadence, BootCaptureViCadenceV2::Legacy33600);
+        assert!(
+            wire.get("vi_cadence").is_none(),
+            "V1 legacy-cadence JSON must omit vi_cadence for byte-identical compatibility"
         );
 
         let mut facts = FactDb::new();
@@ -9875,5 +10040,529 @@ mod tests {
             "expected conservative max boot_executed_max_pa >= 0x{HIGH_HELPER_PA:08x} (for 0x{HIGH_HELPER_VA:08x}), got {:?}",
             admission.boot_executed_max_pa
         );
+    }
+
+    const ERET: u32 = 0x4200_0018;
+    const MI_MASK_SET_AI: u32 = 0x0020;
+    const MI_MASK_SET_VI: u32 = 0x0080;
+    const REALISTIC: BootCaptureViCadenceV2 = BootCaptureViCadenceV2::Realistic250k;
+
+    /// Boot words that store `handler` at the general exception vector.
+    fn install_exception_handler(handler: &[u32]) -> Vec<u32> {
+        let mut words = vec![0x3c08_8000]; // lui $t0, 0x8000
+        for (i, &word) in handler.iter().enumerate() {
+            words.extend([
+                0x3c09_0000 | (word >> 16),      // lui $t1, hi
+                0x3529_0000 | (word & 0xffff),   // ori $t1, $t1, lo
+                0xad09_0180 + (i as u32) * 4,    // sw  $t1, 0x180 + 4i($t0)
+            ]);
+        }
+        words
+    }
+
+    /// Boot words that unmask one RCP interrupt and set `Status.IE | IM2`.
+    fn enable_rcp_interrupt(mi_mask_set: u32) -> Vec<u32> {
+        vec![
+            0x3c08_a430,               // lui  $t0, 0xa430
+            0x3409_0000 | mi_mask_set, // ori  $t1, $zero, set bit
+            0xad09_000c,               // sw   $t1, 0x0c($t0) (MI_INTR_MASK)
+            0x3c08_3400,               // lui  $t0, 0x3400
+            0x3508_0401,               // ori  $t0, $t0, 0x0401
+            0x4088_6000,               // mtc0 $t0, Status
+        ]
+    }
+
+    /// Handler tail: burn `2 * (iterations + 1)` instructions in `$k1`, return.
+    fn handler_work_then_eret(iterations: u32) -> [u32; 4] {
+        assert!(iterations <= 0xffff);
+        [
+            0x341b_0000 | iterations, // ori   $k1, $zero, iterations
+            0x1760_ffff,              // bne   $k1, $zero, -1
+            0x277b_ffff,              // addiu $k1, $k1, -1
+            ERET,
+        ]
+    }
+
+    /// Boot tail: load the 12-byte payload into the slot, call it, return.
+    fn load_slot_payload_and_return() -> Vec<u32> {
+        let mut words = vec![0x03e0_b825]; // or $s7, $ra, $zero
+        words.extend(pi_transfer(0x0020_0000, 0x1000_2000, 12, PI_WR_LEN));
+        words.extend([
+            0x0c08_0000, // jal 0x8020_0000
+            0x0000_0000,
+            0x02e0_f825, // or  $ra, $s7, $zero
+            0x03e0_0008, // jr  $ra
+            0x0000_0000,
+        ]);
+        words
+    }
+
+    const SLOT_PAYLOAD: [u32; 3] = [returns(42), 0x03e0_0008, 0x0000_0000];
+
+    /// A software mixer: every `MI_INTR_AI` queues the next 400-sample buffer
+    /// and mixes for 50,000 instructions, while the main thread needs 400,000
+    /// instructions of its own before it loads and calls a second bank.
+    fn ai_software_mixer_rom() -> NormalizedRom {
+        let mut mixer = vec![
+            0x3c1a_a450, // lui $k0, 0xa450
+            0xaf40_000c, // sw  $zero, 0x0c($k0) (ack MI_INTR_AI)
+            0x341b_0640, // ori $k1, $zero, 0x640
+            0xaf5b_0004, // sw  $k1, 4($k0) (AI_LEN: queue the next buffer)
+        ];
+        mixer.extend(handler_work_then_eret(25_000));
+
+        let mut boot = install_exception_handler(&mixer);
+        boot.extend([
+            0x3c10_a450, // lui   $s0, 0xa450
+            0x2408_05f0, // addiu $t0, $zero, 1520
+            0xae08_0010, // sw    $t0, 0x10($s0) (AI_DACRATE)
+            0x2408_0001, // addiu $t0, $zero, 1
+            0xae08_0008, // sw    $t0, 0x08($s0) (AI_CONTROL)
+        ]);
+        boot.extend(enable_rcp_interrupt(MI_MASK_SET_AI));
+        boot.extend([
+            0x3c08_0010, // lui   $t0, 0x0010
+            0xae08_0000, // sw    $t0, 0x00($s0) (AI_DRAM_ADDR)
+            0x2408_0640, // addiu $t0, $zero, 0x640
+            0xae08_0004, // sw    $t0, 0x04($s0) (AI_LEN)
+            0x3c0b_0003, // lui   $t3, 3
+            0x356b_0d40, // ori   $t3, $t3, 0x0d40 (200,000)
+            0x1560_ffff, // bne   $t3, $zero, -1
+            0x256b_ffff, // addiu $t3, $t3, -1
+        ]);
+        boot.extend(load_slot_payload_and_return());
+        rom_with_boot_and_payload(&boot, &SLOT_PAYLOAD)
+    }
+
+    /// The main thread busy-waits for three VI ticks counted by a handler that
+    /// works for `2 * (handler_iterations + 1)` instructions each tick, then
+    /// loads and calls a second bank.
+    fn vi_tick_wait_rom(handler_iterations: u32) -> NormalizedRom {
+        let mut handler = vec![
+            0x3c1a_a440, // lui   $k0, 0xa440
+            0xaf40_0010, // sw    $zero, 0x10($k0) (VI_CURRENT: ack MI_INTR_VI)
+            0x3c1a_8030, // lui   $k0, 0x8030
+            0x8f5b_0000, // lw    $k1, 0($k0)
+            0x277b_0001, // addiu $k1, $k1, 1
+            0xaf5b_0000, // sw    $k1, 0($k0)
+        ];
+        handler.extend(handler_work_then_eret(handler_iterations));
+
+        let mut boot = install_exception_handler(&handler);
+        boot.extend([
+            0x3c0c_8030, // lui   $t4, 0x8030
+            0xad80_0000, // sw    $zero, 0($t4) (tick counter)
+        ]);
+        boot.extend(enable_rcp_interrupt(MI_MASK_SET_VI));
+        boot.extend([
+            0x8d89_0000, // lw    $t1, 0($t4)
+            0x2d2a_0003, // sltiu $t2, $t1, 3
+            0x1540_fffd, // bne   $t2, $zero, -3
+            0x0000_0000,
+        ]);
+        boot.extend(load_slot_payload_and_return());
+        rom_with_boot_and_payload(&boot, &SLOT_PAYLOAD)
+    }
+
+    fn assert_realistic_neutral_slot_receipt(
+        rom: &NormalizedRom,
+        config: BootCaptureConfigV1,
+        receipt: &BootCaptureReceiptV1,
+    ) {
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(receipt.input_schedule, BootInputScheduleV1::Neutral);
+        assert_eq!(receipt.vi_cadence, REALISTIC);
+        assert_eq!(receipt.config(), config);
+        assert_eq!(receipt.deterministic_runs, 2);
+        assert!(receipt.requires_guarded_catalog_admission());
+        assert_eq!(
+            receipt
+                .banks
+                .iter()
+                .map(|bank| (bank.bank.as_str(), bank.va_start, bank.va_end))
+                .collect::<Vec<_>>(),
+            [("boot_capture_80200000", SLOT, SLOT + 12)]
+        );
+        validate_boot_capture_receipt(receipt, rom).unwrap();
+
+        let wire = serde_json::to_value(receipt).unwrap();
+        assert_eq!(wire["schema"], BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(wire["vi_cadence"], "realistic250k");
+        assert!(wire.get("input_schedule").is_none());
+        assert_eq!(
+            serde_json::from_value::<BootCaptureReceiptV1>(wire).unwrap(),
+            *receipt
+        );
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(rom, &mut facts, receipt).unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted[0].evaluator,
+            MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                instruction_budget: config.instruction_budget,
+                rsp_launch_policy: config.rsp_launch_policy,
+                input_schedule: BootInputScheduleV1::Neutral,
+                vi_cadence: REALISTIC,
+                physical_start: 0x0020_0000,
+                byte_len: 12,
+                generation: 0,
+            }
+        );
+        let limits = MaterializedImageLimitsV1::default();
+        let rederived = evaluate_materialized_image_with_cache_v1(
+            rom,
+            &facts,
+            &admitted[0].source,
+            &admitted[0].evaluator,
+            limits,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rederived.bytes(), receipt.banks[0].bytes.as_slice());
+        // A V2 evaluator naming neither a schedule nor a cadence is not one
+        // admission can have produced.
+        let stripped = MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget: config.instruction_budget,
+            rsp_launch_policy: config.rsp_launch_policy,
+            input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
+            physical_start: 0x0020_0000,
+            byte_len: 12,
+            generation: 0,
+        };
+        assert!(
+            evaluate_materialized_image_with_cache_v1(
+                rom,
+                &facts,
+                &admitted[0].source,
+                &stripped,
+                limits,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ai_starved_software_mixer_captures_only_at_realistic_cadence() {
+        let rom = ai_software_mixer_rom();
+        let legacy = BootCaptureConfigV1::complete_modeled_tasks(1_200_000);
+        // At 2,016,000 instructions/s a 400-sample buffer lasts 25,195
+        // instructions: it has already drained when the 50,000-instruction
+        // mixer returns, so the main thread never retires another instruction.
+        assert_eq!(
+            run_deterministic_boot_capture(&rom, legacy),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+
+        // At 15,000,000 instructions/s the buffer lasts 187,464.
+        let realistic = legacy.with_vi_cadence(REALISTIC);
+        assert!(realistic.requires_v2_receipt());
+        let receipt = run_deterministic_boot_capture(&rom, realistic).unwrap();
+        assert_eq!(receipt, run_deterministic_boot_capture(&rom, realistic).unwrap());
+        assert!(receipt.retired_instructions < 1_200_000);
+        assert_realistic_neutral_slot_receipt(&rom, realistic, &receipt);
+        assert_eq!(
+            rederive_boot_capture_physical_span_v1(&rom, realistic, 0x0020_0000, 12, 0).unwrap(),
+            receipt.banks[0].bytes
+        );
+        assert!(rederive_boot_capture_physical_span_v1(&rom, legacy, 0x0020_0000, 12, 0).is_err());
+    }
+
+    #[test]
+    fn vi_starved_busy_wait_finishes_only_at_realistic_cadence() {
+        // A 40,000-instruction tick handler outlasts a 33,600-instruction
+        // field, so legacy cadence re-enters it forever.
+        let rom = vi_tick_wait_rom(20_000);
+        let legacy = BootCaptureConfigV1::complete_modeled_tasks(1_500_000);
+        assert_eq!(
+            run_deterministic_boot_capture(&rom, legacy),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+
+        let realistic = legacy.with_vi_cadence(REALISTIC);
+        let receipt = run_deterministic_boot_capture(&rom, realistic).unwrap();
+        let per_field = REALISTIC.instructions_per_vi_field();
+        assert!((3 * per_field..4 * per_field).contains(&receipt.retired_instructions));
+        assert_realistic_neutral_slot_receipt(&rom, realistic, &receipt);
+    }
+
+    #[test]
+    fn cadence_tampering_fails_schema_validation_or_rederivation() {
+        // A light tick handler captures at either cadence, three fields in.
+        let rom = vi_tick_wait_rom(16);
+        let budget = 1_500_000;
+        let admit_err = |receipt: &BootCaptureReceiptV1| {
+            let mut facts = FactDb::new();
+            seed_synthetic_boot_bank_facts(&mut facts);
+            let seeded = facts.proven_bank_images().len();
+            let err = admit_boot_capture_receipt(&rom, &mut facts, receipt).unwrap_err();
+            assert_eq!(facts.proven_bank_images().len(), seeded);
+            err
+        };
+
+        // A V1 receipt may not carry a non-legacy cadence.
+        let v1 = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(budget),
+        )
+        .unwrap();
+        assert_eq!(v1.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V1);
+        assert!(!v1.requires_guarded_catalog_admission());
+        let legacy_per_field = BootCaptureViCadenceV2::Legacy33600.instructions_per_vi_field();
+        assert!((3 * legacy_per_field..4 * legacy_per_field).contains(&v1.retired_instructions));
+        let mut v1_claiming_realistic = v1.clone();
+        v1_claiming_realistic.vi_cadence = REALISTIC;
+        let mut v1_wire = serde_json::to_value(&v1).unwrap();
+        v1_wire["vi_cadence"] = "realistic250k".into();
+        assert_eq!(
+            serde_json::from_value::<BootCaptureReceiptV1>(v1_wire.clone()).unwrap(),
+            v1_claiming_realistic
+        );
+        for forged in [&v1_claiming_realistic] {
+            assert!(matches!(
+                validate_boot_capture_receipt(forged, &rom),
+                Err(BootCaptureError::InconsistentInputScheduleSchema {
+                    vi_cadence: REALISTIC,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                admit_err(forged),
+                BootCaptureError::InconsistentInputScheduleSchema { .. }
+            ));
+        }
+        v1_wire["vi_cadence"] = "realistic_250k".into();
+        assert!(serde_json::from_value::<BootCaptureReceiptV1>(v1_wire).is_err());
+
+        // A realistic neutral receipt needs both its V2 schema and its cadence.
+        let realistic = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(budget).with_vi_cadence(REALISTIC),
+        )
+        .unwrap();
+        assert_eq!(realistic.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_ne!(realistic.retired_instructions, v1.retired_instructions);
+        assert_eq!(realistic.banks, v1.banks);
+        let mut downgraded = realistic.clone();
+        downgraded.schema = BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned();
+        let mut stripped_wire = serde_json::to_value(&realistic).unwrap();
+        stripped_wire.as_object_mut().unwrap().remove("vi_cadence");
+        let stripped: BootCaptureReceiptV1 = serde_json::from_value(stripped_wire).unwrap();
+        for forged in [&downgraded, &stripped] {
+            assert!(matches!(
+                admit_err(forged),
+                BootCaptureError::InconsistentInputScheduleSchema { .. }
+            ));
+        }
+        // Relabelled as the V1 capture it is not, it is replayed and refused.
+        let mut relabelled = downgraded.clone();
+        relabelled.vi_cadence = BootCaptureViCadenceV2::Legacy33600;
+        assert!(matches!(
+            admit_err(&relabelled),
+            BootCaptureError::RederivationMismatch { .. }
+        ));
+
+        // A scripted V2 receipt stays schema-valid under either cadence, so
+        // only the replay can catch the wrong one.
+        for (captured, claimed) in [
+            (REALISTIC, BootCaptureViCadenceV2::Legacy33600),
+            (BootCaptureViCadenceV2::Legacy33600, REALISTIC),
+        ] {
+            let scripted = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::complete_modeled_tasks(budget)
+                    .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1)
+                    .with_vi_cadence(captured),
+            )
+            .unwrap();
+            assert_eq!(scripted.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+            let mut wrong_cadence = scripted.clone();
+            wrong_cadence.vi_cadence = claimed;
+            validate_boot_capture_receipt(&wrong_cadence, &rom).unwrap();
+            assert!(matches!(
+                admit_err(&wrong_cadence),
+                BootCaptureError::RederivationMismatch { .. }
+            ));
+            assert_eq!(admit(&rom, &scripted), Ok(1));
+        }
+    }
+
+    #[test]
+    fn legacy_vi_current_keeps_the_64_instruction_half_line_sweep() {
+        let legacy = BootCaptureViCadenceV2::Legacy33600;
+        assert!(legacy.is_legacy() && !REALISTIC.is_legacy());
+        assert_eq!(legacy, BootCaptureViCadenceV2::default());
+        for cadence in [legacy, REALISTIC] {
+            assert_eq!(
+                u64::from(cadence.instructions_per_vi_field()) * 60,
+                cadence.insts_per_sec()
+            );
+        }
+        for retired in (0..3 * 33_600).chain([u32::MAX - 1, u32::MAX]) {
+            assert_eq!(legacy.vi_current_line(retired), ((retired / 64) % 525) & !1);
+        }
+        let mut previous = 0;
+        for retired in 0..250_000 {
+            let line = REALISTIC.vi_current_line(retired);
+            assert!(line >= previous && line <= 524 && line.is_multiple_of(2));
+            previous = line;
+        }
+        assert_eq!(previous, 524);
+        assert_eq!(REALISTIC.vi_current_line(250_000), 0);
+    }
+
+    /// Slot images of 0x30 bytes at ROM `0x2000` and `0x2100`, each with
+    /// entries at `0x00`, `0x10` and `0x20` returning values only it holds.
+    fn three_entry_slot_rom(steps: &[Vec<u32>]) -> NormalizedRom {
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(steps.concat());
+        boot.extend_from_slice(&[0x0200_f825, 0x03e0_0008, 0x0000_0000]);
+        let mut payloads = vec![0; 0x80];
+        for image in 0..2 {
+            for entry in 0..3 {
+                payloads[image * 0x40 + entry * 4..][..3].copy_from_slice(&[
+                    returns((image * 3 + entry + 1) as u32),
+                    0x03e0_0008,
+                    0,
+                ]);
+            }
+        }
+        rom_with_boot_and_payload(&boot, &payloads)
+    }
+
+    fn load_three_entry_image(image: u32) -> Vec<u32> {
+        pi_transfer(0x0020_0000, 0x1000_2000 + image * 0x100, 0x30, PI_WR_LEN)
+    }
+
+    fn slot_roots(steps: &[Vec<u32>]) -> Vec<(String, u8, Vec<u32>)> {
+        let rom = three_entry_slot_rom(steps);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        validate_boot_capture_receipt(&receipt, &rom).unwrap();
+        assert_eq!(admit(&rom, &receipt), Ok(receipt.banks.len()));
+        receipt
+            .banks
+            .iter()
+            .map(|bank| {
+                assert_eq!((bank.va_start, bank.va_end), (SLOT, SLOT + 0x30));
+                let roots = bank.seed_roots.iter().map(|root| root - SLOT).collect();
+                (bank.bank.clone(), bank.bytes[3], roots)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn step2_does_not_root_a_later_generation_at_an_entry_only_its_predecessor_ran() {
+        let first = "boot_capture_80200000".to_owned();
+        let second = "boot_capture_80200000_g1".to_owned();
+
+        // Boot's `jal SLOT + 0x10` ran only while the first image was loaded.
+        // The second image holds other code there that nothing entered.
+        assert_eq!(
+            slot_roots(&[
+                load_three_entry_image(0),
+                call(0x10),
+                load_three_entry_image(1),
+                call(0x20),
+            ]),
+            [
+                (first.clone(), 1, vec![0x10]),
+                (second.clone(), 4, vec![0x20]),
+            ]
+        );
+
+        // An entry the later generation did run stays its root.
+        assert_eq!(
+            slot_roots(&[
+                load_three_entry_image(0),
+                call(0x10),
+                load_three_entry_image(1),
+                call(0x10),
+                call(0x20),
+            ]),
+            [
+                (first.clone(), 1, vec![0x10]),
+                (second.clone(), 4, vec![0x10, 0x20]),
+            ]
+        );
+
+        // Reloading the first image makes it live again: the entry an earlier
+        // load of that same image ran is still its root, and the entry only
+        // the other image ran is not.
+        assert_eq!(
+            slot_roots(&[
+                load_three_entry_image(0),
+                call(0x10),
+                load_three_entry_image(1),
+                call(0x20),
+                load_three_entry_image(0),
+                call(0x00),
+            ]),
+            [
+                (first.clone(), 1, vec![0x00, 0x10]),
+                (second.clone(), 4, vec![0x20]),
+            ]
+        );
+
+        // A static target no generation ran is still promoted into the live
+        // image when it decodes as code.
+        assert_eq!(
+            slot_roots(&[
+                load_three_entry_image(0),
+                call(0x00),
+                vec![
+                    0x2409_0000, // addiu $t1, $zero, 0
+                    0x1120_0003, // beq   $t1, $zero, +3
+                    0x0000_0000,
+                    0x0c08_0004, // jal   SLOT + 0x10
+                    0x0000_0000,
+                ],
+            ]),
+            [(first, 1, vec![0x00, 0x10])]
+        );
+    }
+
+    #[test]
+    fn step2_does_not_root_an_existing_bank_at_a_zero_word() {
+        // A 0x100-byte load whose code is 12 bytes; boot holds an untaken
+        // `jal` into the zero words behind it.
+        let capture = |payload: &[u32]| {
+            let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 0x100, PI_WR_LEN));
+            boot.extend(call(0));
+            boot.extend([
+                0x2409_0000, // addiu $t1, $zero, 0
+                0x1120_0003, // beq   $t1, $zero, +3
+                0x0000_0000,
+                0x0c08_0020, // jal   SLOT + 0x80
+                0x0000_0000,
+                0x0200_f825, // or    $ra, $s0, $zero
+                0x03e0_0008, // jr    $ra
+                0x0000_0000,
+            ]);
+            let rom = rom_with_boot_and_payload(&boot, payload);
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .unwrap();
+            assert_eq!(admit(&rom, &receipt), Ok(1));
+            let bank = &receipt.banks[0];
+            assert_eq!((bank.va_start, bank.va_end), (SLOT, SLOT + 0x100));
+            bank.seed_roots.clone()
+        };
+
+        let mut payload = vec![0u32; 0x40];
+        payload[..3].copy_from_slice(&[returns(1), 0x03e0_0008, 0]);
+        assert_eq!(capture(&payload), [SLOT]);
+
+        payload[0x20..0x23].copy_from_slice(&[returns(2), 0x03e0_0008, 0]);
+        assert_eq!(capture(&payload), [SLOT, SLOT + 0x80]);
     }
 }

@@ -2,8 +2,9 @@
 
 use super::gate_rom_recompile::{capture_preparation_score, CapturePreparationScore};
 use fn64_discover::boot_capture::{
-    run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1, BootInputScheduleV1,
-    RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_SCRIPTED_LADDER_V2,
+    run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1,
+    BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
+    BOOT_CAPTURE_CADENCE_LADDER_V2, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_SCRIPTED_LADDER_V2,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ struct Attempt {
     rsp_launch_policy: RspLaunchPolicyV1,
     #[serde(skip_serializing_if = "BootInputScheduleV1::is_neutral")]
     input_schedule: BootInputScheduleV1,
+    #[serde(skip_serializing_if = "BootCaptureViCadenceV2::is_legacy")]
+    vi_cadence: BootCaptureViCadenceV2,
     #[serde(flatten)]
     outcome: Outcome,
 }
@@ -88,6 +91,7 @@ fn select(
                 instruction_budget: config.instruction_budget,
                 rsp_launch_policy: config.rsp_launch_policy,
                 input_schedule: config.input_schedule,
+                vi_cadence: config.vi_cadence,
                 outcome,
             });
             if best.is_some_and(|score| score.unsupported_destinations == 0) {
@@ -97,15 +101,21 @@ fn select(
         false
     };
 
-    // Always try all V1 Neutral rungs first; scripted `TitleAdvanceV1` rungs
-    // sit strictly at the tail and are ONLY tried when every Neutral rung
-    // fails or leaves unresolved `OutsideAllMappings` targets.
+    // Always try all V1 Neutral rungs first. The scripted `TitleAdvanceV1`
+    // rungs and then the `Realistic250k` rungs sit strictly at the tail, and
+    // each tail is ONLY tried when every earlier rung fails or the best one
+    // leaves unresolved `OutsideAllMappings` targets.
     if run_rungs(&BOOT_CAPTURE_LADDER_V1, &mut best) {
         return Selection { attempts, selected };
     }
-    let should_try_scripted = best.is_none_or(|score| score.outside_all_mappings > 0);
-    if should_try_scripted {
-        let _ = run_rungs(&BOOT_CAPTURE_SCRIPTED_LADDER_V2, &mut best);
+    for tail in [
+        &BOOT_CAPTURE_SCRIPTED_LADDER_V2[..],
+        &BOOT_CAPTURE_CADENCE_LADDER_V2[..],
+    ] {
+        let should_try_tail = best.is_none_or(|score| score.outside_all_mappings > 0);
+        if !should_try_tail || run_rungs(tail, &mut best) {
+            break;
+        }
     }
     Selection { attempts, selected }
 }
@@ -165,10 +175,10 @@ mod tests {
     };
 
     fn receipt(config: BootCaptureConfigV1) -> Result<BootCaptureReceiptV1, String> {
-        let schema = if config.input_schedule.is_neutral() {
-            BOOT_CAPTURE_RECEIPT_SCHEMA_V1
-        } else {
+        let schema = if config.requires_v2_receipt() {
             BOOT_CAPTURE_RECEIPT_SCHEMA_V2
+        } else {
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V1
         };
         Ok(BootCaptureReceiptV1 {
             schema: schema.to_owned(),
@@ -178,6 +188,7 @@ mod tests {
             rsp_launch_policy: config.rsp_launch_policy,
             rsp_modeled_tasks: u32::from(!config.rsp_launch_policy.is_stop_at_first_launch()),
             input_schedule: config.input_schedule,
+            vi_cadence: config.vi_cadence,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
@@ -243,6 +254,79 @@ mod tests {
     }
 
     #[test]
+    fn cadence_rungs_run_only_after_neutral_and_scripted_leave_outside_all_mappings() {
+        // Rung 6 (`Neutral`, `Realistic250k`) wins and stops before rung 7.
+        let mut scores = [
+            score(4, 4),
+            score(2, 2),
+            score(2, 2),
+            score(3, 3),
+            score(2, 2),
+            score(1, 1),
+            score(0, 0),
+        ]
+        .into_iter();
+        let result = select(receipt, |_| Ok(scores.next().unwrap()));
+        assert_eq!(result.attempts.len(), 7);
+        assert_eq!(
+            result.selected,
+            Some((6, receipt(BOOT_CAPTURE_LADDER_V2[6]).unwrap()))
+        );
+        let winner = &result.attempts[6];
+        assert_eq!(
+            (winner.input_schedule, winner.vi_cadence, winner.instruction_budget),
+            (
+                BootInputScheduleV1::Neutral,
+                BootCaptureViCadenceV2::Realistic250k,
+                200_000_000
+            )
+        );
+        assert_eq!(
+            result.selected.as_ref().unwrap().1.schema,
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V2
+        );
+        let wire = serde_json::to_value(&result.attempts).unwrap();
+        assert!(wire[5].get("vi_cadence").is_none());
+        assert_eq!(wire[6]["vi_cadence"], "realistic250k");
+        assert!(wire[6].get("input_schedule").is_none());
+
+        // Every capture refused: all eight rungs run, in ladder order.
+        let mut seen = Vec::new();
+        let refused = select(
+            |cfg| {
+                seen.push(cfg);
+                Err("capture".into())
+            },
+            |_| unreachable!("a refused capture is never prepared"),
+        );
+        assert!(refused.selected.is_none());
+        assert_eq!(seen, BOOT_CAPTURE_LADDER_V2);
+        let last = &refused.attempts[7];
+        assert_eq!(
+            (last.input_schedule, last.vi_cadence),
+            (
+                BootInputScheduleV1::TitleAdvanceV1,
+                BootCaptureViCadenceV2::Realistic250k
+            )
+        );
+
+        // A scripted rung that clears every `OutsideAllMappings` target ends
+        // the search without a cadence rung, even with other blockers left.
+        let mut scores = [
+            score(4, 4),
+            score(4, 4),
+            score(4, 4),
+            score(4, 4),
+            score(3, 0),
+            score(5, 5),
+        ]
+        .into_iter();
+        let stopped = select(receipt, |_| Ok(scores.next().unwrap()));
+        assert_eq!(stopped.attempts.len(), 6);
+        assert_eq!(stopped.selected.unwrap().0, 4);
+    }
+
+    #[test]
     fn rejected_capture_and_preparation_cannot_replace_a_scored_receipt() {
         let result = select(
             |cfg| {
@@ -276,6 +360,8 @@ mod tests {
             score(3, 3),
             score(2, 2),
             score(5, 5),
+            score(2, 2),
+            score(6, 6),
         ]
         .into_iter();
         let result = select(receipt, |_| Ok(scores.next().unwrap()));

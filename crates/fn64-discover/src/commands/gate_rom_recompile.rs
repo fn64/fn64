@@ -62,7 +62,7 @@ use fn64_discover::block_pack::{
 };
 use fn64_discover::boot_capture::{
     admit_boot_capture_receipt_reconciled, validate_boot_capture_receipt, BootCaptureBankV1,
-    BootCaptureReceiptV1, BootInputScheduleV1,
+    BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1,
@@ -180,6 +180,12 @@ fn report_input_schedule(receipt: Option<&BootCaptureReceiptV1>) -> Option<BootI
         .map(|receipt| receipt.input_schedule)
 }
 
+fn report_vi_cadence(receipt: Option<&BootCaptureReceiptV1>) -> Option<BootCaptureViCadenceV2> {
+    receipt
+        .filter(|receipt| !receipt.vi_cadence.is_legacy())
+        .map(|receipt| receipt.vi_cadence)
+}
+
 /// Content-free certification receipt. No ROM bytes, no local paths.
 #[derive(Debug, Serialize)]
 struct RecompileReportV1 {
@@ -216,6 +222,10 @@ struct RecompileReportV1 {
     /// omitted for cold runs and V1 neutral captures so V1 JSON stays identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     boot_capture_input_schedule: Option<BootInputScheduleV1>,
+    /// Non-legacy capture clock used by V2 boot capture; omitted for cold runs
+    /// and legacy-cadence captures so their JSON stays identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_capture_vi_cadence: Option<BootCaptureViCadenceV2>,
     runner_sha256: String,
     rustc_compiles: bool,
     harness_runs: bool,
@@ -385,6 +395,7 @@ fn run_impl() -> Result<(), String> {
         let (gate_input, boot_capture_rsp_modeled_tasks) =
             report_input(boot_capture_receipt.as_ref());
         let boot_capture_input_schedule = report_input_schedule(boot_capture_receipt.as_ref());
+        let boot_capture_vi_cadence = report_vi_cadence(boot_capture_receipt.as_ref());
         let report = RecompileReportV1 {
             schema: "fn64.rom-recompile-report.v1",
             schema_version: 1,
@@ -407,6 +418,7 @@ fn run_impl() -> Result<(), String> {
             gate_input,
             boot_capture_rsp_modeled_tasks,
             boot_capture_input_schedule,
+            boot_capture_vi_cadence,
             runner_sha256,
             rustc_compiles: ran,
             harness_runs: ran,
@@ -839,8 +851,9 @@ fn prepare_rom_recompile(
     // generations, so on the overlay path they compose as resident banks beside
     // the topology, which first proves no generation can write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    // Route generational receipts, all non-neutral (V2 scripted-input) receipts
-    // even when `superseded_banks == 0`, swappable-overlay-overlapping captures
+    // Route generational receipts, all V2 (scripted-input or
+    // non-legacy-cadence) receipts even when `superseded_banks == 0`,
+    // swappable-overlay-overlapping captures
     // (`capture_requires_guarded_catalog`), AND any in-boot-shadow capture
     // (`capture_boot_trim_va_end.is_some()`) exclusively through guarded
     // catalog-bound admission (`GenerationTopologyV1` +
@@ -4320,6 +4333,7 @@ mod tests {
             rsp_launch_policy: receipt.rsp_launch_policy,
             rsp_modeled_tasks: receipt.rsp_modeled_tasks,
             input_schedule: receipt.input_schedule,
+            vi_cadence: receipt.vi_cadence,
             superseded_banks: receipt.superseded_banks,
             banks: receipt.banks.clone(),
         };
@@ -5061,6 +5075,63 @@ mod tests {
                 "expected AotMiss after mutation, got {err:?}"
             );
         }
+
+        // A `Realistic250k` receipt takes the same guarded route under a
+        // neutral schedule. With both pad waits removed, the boot loads the
+        // same bank untouched.
+        let mut pad_free = raw.clone();
+        for off in (0x1000..0x2000).step_by(4) {
+            if pad_free[off..off + 4] == 0x154b_fff8u32.to_be_bytes() {
+                put_u32(&mut pad_free, off, 0);
+            }
+        }
+        let pad_free_rom = fn64_discover::normalize(&pad_free).unwrap();
+        let legacy = run_deterministic_boot_capture(
+            &pad_free_rom,
+            BootCaptureConfigV1::complete_modeled_tasks(budget),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.schema,
+            fn64_discover::boot_capture::BOOT_CAPTURE_RECEIPT_SCHEMA_V1
+        );
+        assert!(!legacy.requires_guarded_catalog_admission());
+        let realistic = run_deterministic_boot_capture(
+            &pad_free_rom,
+            BootCaptureConfigV1::complete_modeled_tasks(budget)
+                .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
+        )
+        .unwrap();
+        assert_eq!(realistic.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(realistic.input_schedule, BootInputScheduleV1::Neutral);
+        assert_eq!(realistic.banks, legacy.banks);
+        assert!(!realistic.is_generational());
+        assert!(realistic.requires_guarded_catalog_admission());
+        assert_eq!(report_input_schedule(Some(&realistic)), None);
+        assert_eq!(
+            report_vi_cadence(Some(&realistic)),
+            Some(BootCaptureViCadenceV2::Realistic250k)
+        );
+        assert_eq!(report_vi_cadence(Some(&receipt)), None);
+        assert_eq!(report_vi_cadence(Some(&legacy)), None);
+        assert_eq!(report_vi_cadence(None), None);
+        let realistic_prepared =
+            prepare_rom_recompile(&pad_free_rom, make_boot_outcome(), Some(&realistic)).unwrap();
+        assert_eq!(realistic_prepared.blocking_unsupported, 0);
+        assert_eq!(realistic_prepared.whole_pack.schema_version, BLOCK_PACK_SCHEMA_V3);
+        assert_eq!(realistic_prepared.materialized.len(), 2);
+        let mut realistic_facts = make_boot_outcome().into_facts();
+        let realistic_admission =
+            admit_boot_capture_receipt_reconciled(&pad_free_rom, &mut realistic_facts, &realistic)
+                .unwrap();
+        assert!(matches!(
+            realistic_admission.admitted_banks[0].evaluated_receipt.evaluator,
+            MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                input_schedule: BootInputScheduleV1::Neutral,
+                vi_cadence: BootCaptureViCadenceV2::Realistic250k,
+                ..
+            }
+        ));
 
         // Discriminating routing proof through `prepare_rom_recompile` itself:
         // a non-generational (`superseded_banks == 0`, `generation == 0`) KUSEG

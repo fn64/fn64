@@ -220,6 +220,13 @@ class Results:
                 and report["boot_capture_input_schedule"] == "title_advance_v1"
             )
             expected_keys.add("boot_capture_input_schedule")
+        if "boot_capture_vi_cadence" in report:
+            check(
+                current
+                and report.get("gate_input") == "capture"
+                and report["boot_capture_vi_cadence"] == "realistic250k"
+            )
+            expected_keys.add("boot_capture_vi_cadence")
         cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)

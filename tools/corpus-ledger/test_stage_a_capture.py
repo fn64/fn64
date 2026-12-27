@@ -52,10 +52,12 @@ def write(path, data):
 
 
 def attempt(i, score):
-    policy, budget, schedule = pilot.LADDER[i]
+    policy, budget, schedule, cadence = pilot.LADDER[i]
     a = dict(rsp_launch_policy=policy, instruction_budget=budget)
     if schedule != pilot.NEUTRAL:
         a["input_schedule"] = schedule
+    if cadence != pilot.LEGACY33600:
+        a["vi_cadence"] = cadence
     if score is None:
         return a | dict(status="capture_refused", error="private")
     return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(policy == pilot.MODELED))
@@ -110,8 +112,9 @@ class PilotTests(unittest.TestCase):
         self.selection = dict(normalized_rom_sha256=self.raw, selected_index=winner, attempts=attempts)
         write(self.root / "selection", self.selection)
         if winner is not None:
-            policy, budget, schedule = pilot.LADDER[winner]
-            schema = "fn64.boot-capture-receipt.v1" if schedule == pilot.NEUTRAL else "fn64.boot-capture-receipt.v2"
+            policy, budget, schedule, cadence = pilot.LADDER[winner]
+            v1 = (schedule, cadence) == (pilot.NEUTRAL, pilot.LEGACY33600)
+            schema = "fn64.boot-capture-receipt.v1" if v1 else "fn64.boot-capture-receipt.v2"
             self.receipt = dict(schema=schema, normalized_rom_sha256=self.raw,
                                 deterministic_runs=2, instruction_budget=budget,
                                 retired_instructions=4, banks=[dict(bytes=list(range(4)), seed_roots=[4])])
@@ -119,6 +122,8 @@ class PilotTests(unittest.TestCase):
                 self.receipt.update(rsp_launch_policy=pilot.MODELED, rsp_modeled_tasks=1)
             if schedule != pilot.NEUTRAL:
                 self.receipt["input_schedule"] = schedule
+            if cadence != pilot.LEGACY33600:
+                self.receipt["vi_cadence"] = cadence
             write(self.root / "receipt", self.receipt)
 
     def run_pilot(self, code, out=None):
@@ -164,7 +169,8 @@ class PilotTests(unittest.TestCase):
         self.prepare([0], 0)
         write(self.root / "report", self.report | dict(boot_capture_rsp_modeled_tasks=0))
         self.assertEqual(pilot.stage_a.verdict(self.run_pilot(0), self.rev, "capture"), (True, False))
-        for tag, (scores, i) in enumerate([([None]*6, None), ([3, 2, 2, 4], 1), ([3, 2, 2, 4, 2, 5], 1)]):
+        for tag, (scores, i) in enumerate([([None]*8, None), ([3, 2, 2, 4], 1), ([3, 2, 2, 4, 2, 5], 1),
+                                           ([3, 2, 2, 4, 2, 5, 1, 1], 6), ([None]*7 + [3], 7)]):
             self.prepare(scores, i)
             out = self.root / f"diagnostic{tag}"
             row = self.run_pilot(1, out)
@@ -223,6 +229,85 @@ class PilotTests(unittest.TestCase):
         del self.selection["attempts"][4]["input_schedule"]
         with self.assertRaises(ValueError):
             pilot.selection(self.selection, self.raw, 0)
+
+    def test_cadence_v2_selection_and_mismatched_schema_cadence_rejection(self):
+        self.assertEqual(pilot.LADDER[6:], [
+            (pilot.MODELED, 200_000_000, pilot.NEUTRAL, pilot.REALISTIC250K),
+            (pilot.MODELED, 200_000_000, pilot.TITLE_ADVANCE_V1, pilot.REALISTIC250K)])
+        self.assertEqual(len(pilot.LADDER), 8)
+        self.assertTrue(pilot.PROFILE.startswith("v3-two-runs-first-zero-stop_at_first_launch@20000000-"))
+        self.assertIn("-complete_modeled_tasks@200000000/title_advance_v1"
+                      "-complete_modeled_tasks@200000000/realistic250k"
+                      "-complete_modeled_tasks@200000000/title_advance_v1/realistic250k-bytes", pilot.PROFILE)
+
+        # Rung 6 is a neutral schedule on a V2 receipt: only the cadence is named.
+        for winner, schedule in [(6, None), (7, pilot.TITLE_ADVANCE_V1)]:
+            self.prepare([None] * winner + [0], winner)
+            report = self.report | dict(boot_capture_vi_cadence=pilot.REALISTIC250K)
+            if schedule:
+                report["boot_capture_input_schedule"] = schedule
+            write(self.root / "report", report)
+            out = self.root / f"cadence{winner}"
+            row = self.run_pilot(0, out)
+            self.assertEqual((row["selected_index"], row["boot_capture_vi_cadence"]),
+                             (winner, pilot.REALISTIC250K))
+            self.assertEqual(row.get("boot_capture_input_schedule"), schedule)
+            self.assertEqual(row["attempts"][winner]["vi_cadence"], pilot.REALISTIC250K)
+            self.assertEqual(row["attempts"][winner].get("input_schedule"), schedule)
+            self.assertTrue(all("vi_cadence" not in a for a in row["attempts"][:6]))
+            self.assertEqual(self.receipt["schema"], "fn64.boot-capture-receipt.v2")
+            self.assertEqual(pilot.stage_a.verdict(row, self.rev, "capture"), (True, True))
+
+            # The gate report must name the cadence the receipt was captured at.
+            for bad in [{k: v for k, v in report.items() if k != "boot_capture_vi_cadence"},
+                        report | dict(boot_capture_vi_cadence=pilot.LEGACY33600),
+                        report | dict(boot_capture_input_schedule=pilot.NEUTRAL)]:
+                write(out / "gate.json", bad)
+                with self.assertRaises(ValueError):
+                    pilot.gate_evidence(out, self.raw, 1, 0, schedule or pilot.NEUTRAL, pilot.REALISTIC250K)
+
+        self.prepare([None] * 6 + [0], 6)
+        for label, bad_receipt in [
+            ("missing_cadence", {k: v for k, v in self.receipt.items() if k != "vi_cadence"}),
+            ("legacy_cadence", self.receipt | dict(vi_cadence=pilot.LEGACY33600)),
+            ("v1_with_cadence", self.receipt | dict(schema="fn64.boot-capture-receipt.v1")),
+            ("unexpected_schedule", self.receipt | dict(input_schedule=pilot.TITLE_ADVANCE_V1)),
+        ]:
+            write(self.root / "receipt", bad_receipt)
+            out = self.root / f"bad_{label}"
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                self.run_pilot(0, out)
+            self.assertFalse((out / "gate.stdout").exists())
+
+        # A legacy-cadence attempt may not carry a realistic receipt or report.
+        self.prepare([2, None, 0], 2)
+        with self.assertRaises(ValueError):
+            write(self.root / "receipt", self.receipt | dict(vi_cadence=pilot.REALISTIC250K))
+            pilot.check_receipt(self.root / "receipt", self.raw, self.selection["attempts"][2])
+        with self.assertRaises(ValueError):
+            pilot.check_report(self.report | dict(boot_capture_vi_cadence=pilot.REALISTIC250K), "capture", 1)
+
+        # Attempts name the cadence exactly on the cadence rungs.
+        self.prepare([0], 0)
+        self.selection["attempts"][0]["vi_cadence"] = pilot.LEGACY33600
+        with self.assertRaises(ValueError):
+            pilot.selection(self.selection, self.raw, 0)
+        self.prepare([None] * 6 + [0], 6)
+        del self.selection["attempts"][6]["vi_cadence"]
+        with self.assertRaises(ValueError):
+            pilot.selection(self.selection, self.raw, 0)
+
+        # The search ends on zero, before a tail, or after all eight rungs.
+        for scores, winner, ok in [([3, 2, 2, 4, 2], 1, False), ([3, 2, 2, 4, 2, 5, 1], 6, False),
+                                   ([None] * 6, None, False), ([None] * 4 + [3, 3], 4, True),
+                                   ([3, 2, 2, 4, 2, 5, 1, 0], 7, True), ([3, 2, 2, 4, 2, 5, 0, 0], 6, False)]:
+            self.prepare(scores, winner)
+            with self.subTest(scores=scores):
+                if ok:
+                    self.assertEqual(pilot.selection(self.selection, self.raw, 0)[0], winner)
+                else:
+                    with self.assertRaises(ValueError):
+                        pilot.selection(self.selection, self.raw, int(winner is None))
 
     def test_invalid_cold_and_mixed_reasons(self):
         for k, v in dict(fn64_sha="b"*40, sha256="b"*64, schema="bad", gate_input="capture",

@@ -215,10 +215,11 @@ pub enum MaterializationEvaluatorV1 {
         generation: u32,
     },
     /// Deterministic two-run guest-CPU boot capture with a non-neutral
-    /// [`crate::boot_capture::BootInputScheduleV1`], extracting
+    /// [`crate::boot_capture::BootInputScheduleV1`] or a non-legacy
+    /// [`crate::boot_capture::BootCaptureViCadenceV2`], extracting
     /// `[physical_start, physical_start + byte_len)` for `generation` from
-    /// RDRAM. Domain-separated from `DeterministicBootCaptureV1` so neutral
-    /// and scripted evaluators can never collide.
+    /// RDRAM. Domain-separated from `DeterministicBootCaptureV1` so V1 and V2
+    /// evaluators can never collide.
     DeterministicBootCaptureV2 {
         instruction_budget: u32,
         #[serde(
@@ -227,6 +228,11 @@ pub enum MaterializationEvaluatorV1 {
         )]
         rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1,
         input_schedule: crate::boot_capture::BootInputScheduleV1,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::boot_capture::BootCaptureViCadenceV2::is_legacy"
+        )]
+        vi_cadence: crate::boot_capture::BootCaptureViCadenceV2,
         physical_start: u32,
         byte_len: u32,
         #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -346,13 +352,20 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             instruction_budget,
             rsp_launch_policy,
             input_schedule,
+            vi_cadence,
             physical_start,
             byte_len,
             generation,
         } => {
-            // Distinct tag `7` ensures V2 scripted evaluators can never collide
-            // with V1 neutral evaluators (tags 3..=6).
-            hasher.update([7]);
+            // Tags `7` and `8` keep V2 evaluators apart from V1 (tags 3..=6).
+            // A legacy-cadence evaluator keeps its tag-`7` identity; any other
+            // cadence takes tag `8` and hashes which one.
+            match vi_cadence {
+                crate::boot_capture::BootCaptureViCadenceV2::Legacy33600 => hasher.update([7]),
+                crate::boot_capture::BootCaptureViCadenceV2::Realistic250k => {
+                    hasher.update([8, 1]);
+                }
+            }
             hasher.update([match rsp_launch_policy {
                 crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 0,
                 crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 1,

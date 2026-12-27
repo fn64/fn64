@@ -247,6 +247,22 @@ struct Superseded {
     ran: BTreeSet<u32>,
 }
 
+impl Superseded {
+    /// Whether `address` ran in this bank or entered it.
+    fn ran_at(&self, address: u32) -> bool {
+        let bank = &self.bank;
+        (bank.va_start..bank.va_end).contains(&address)
+            && (self.ran.contains(&(bank.physical_start + (address - bank.va_start)))
+                || bank.seed_roots.binary_search(&address).is_ok())
+    }
+
+    fn holds_image_of(&self, draft: &DraftCapturedBank) -> bool {
+        self.bank.va_start == draft.geometry.virtual_span.start
+            && self.bank.physical_start == draft.geometry.physical.start
+            && self.bank.bytes == draft.bytes
+    }
+}
+
 /// Each superseded bank bounds a neighbor mapped elsewhere while `image` still
 /// holds the code that ran in the bank, however the neighbor's own record of
 /// having run has since been dropped.
@@ -307,6 +323,22 @@ impl GenerationLedger {
 
     pub(super) fn fences(&self, image: &Rdram<'_>) -> Vec<Fence> {
         fences_in(&self.superseded, image)
+    }
+
+    /// Whether `address` ran in a superseded bank holding other code than the
+    /// live `draft`, and in none holding the draft's own image. Such a run
+    /// says nothing about what the address holds in the draft.
+    pub(super) fn ran_only_in_replaced_code(
+        &self,
+        draft: &DraftCapturedBank,
+        address: u32,
+    ) -> bool {
+        let mut ran = self
+            .superseded
+            .iter()
+            .filter(|kept| kept.ran_at(address))
+            .peekable();
+        ran.peek().is_some() && !ran.any(|kept| kept.holds_image_of(draft))
     }
 
     pub(super) fn word_changed(&self, physical: u32, rdram: &[u8]) -> bool {

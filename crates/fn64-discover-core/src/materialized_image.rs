@@ -168,6 +168,7 @@ pub struct MaterializedBackingSpanCacheV1 {
             u32,
             crate::boot_capture::RspLaunchPolicyV1,
             crate::boot_capture::BootInputScheduleV1,
+            crate::boot_capture::BootCaptureViCadenceV2,
         ),
         crate::boot_capture::BootCaptureRunSnapshotV1,
     >,
@@ -184,6 +185,7 @@ impl MaterializedBackingSpanCacheV1 {
                 snapshot.instruction_budget,
                 snapshot.rsp_launch_policy,
                 snapshot.input_schedule,
+                snapshot.vi_cadence,
             ),
             snapshot,
         );
@@ -342,19 +344,22 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             generation,
             ..
         } => {
-            let input_schedule = match evaluator {
-                MaterializationEvaluatorV1::DeterministicBootCaptureV1 { .. } => {
-                    crate::boot_capture::BootInputScheduleV1::Neutral
-                }
+            let (input_schedule, vi_cadence) = match evaluator {
+                MaterializationEvaluatorV1::DeterministicBootCaptureV1 { .. } => (
+                    crate::boot_capture::BootInputScheduleV1::Neutral,
+                    crate::boot_capture::BootCaptureViCadenceV2::Legacy33600,
+                ),
                 MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
-                    input_schedule, ..
+                    input_schedule,
+                    vi_cadence,
+                    ..
                 } => {
-                    if input_schedule.is_neutral() {
+                    if input_schedule.is_neutral() && vi_cadence.is_legacy() {
                         return Err(MaterializedImageErrorV1::BootCapture {
-                            reason: "deterministic boot-capture V2 evaluator requires a non-neutral input schedule".to_owned(),
+                            reason: "deterministic boot-capture V2 evaluator requires a non-neutral input schedule or a non-legacy VI cadence".to_owned(),
                         });
                     }
-                    *input_schedule
+                    (*input_schedule, *vi_cadence)
                 }
                 _ => unreachable!(),
             };
@@ -390,6 +395,7 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                 instruction_budget: *instruction_budget,
                 rsp_launch_policy: *rsp_launch_policy,
                 input_schedule,
+                vi_cadence,
             };
             let output = match cache {
                 Some(cache) => {
@@ -398,6 +404,7 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                         *instruction_budget,
                         *rsp_launch_policy,
                         input_schedule,
+                        vi_cadence,
                     );
                     if !cache.boot_captures.contains_key(&key) {
                         let snapshot =

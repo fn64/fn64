@@ -2874,6 +2874,7 @@ mod tests {
                 instruction_budget: 200_000_000,
                 rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks,
                 input_schedule: crate::boot_capture::BootInputScheduleV1::TitleAdvanceV1,
+                vi_cadence: Default::default(),
                 physical_start: phys_start,
                 byte_len: kuseg_len,
                 generation: 1,

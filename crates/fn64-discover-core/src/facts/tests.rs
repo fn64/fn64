@@ -1124,7 +1124,7 @@
 
     #[test]
     fn deterministic_boot_capture_v1_and_v2_evaluators_have_disjoint_identities() {
-        use crate::boot_capture::{BootInputScheduleV1, RspLaunchPolicyV1};
+        use crate::boot_capture::{BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1};
 
         let mut v1_receipt = evaluated_receipt();
         v1_receipt.evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
@@ -1139,6 +1139,7 @@
             instruction_budget: 20_000_000,
             rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
             input_schedule: BootInputScheduleV1::TitleAdvanceV1,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
             physical_start: 0x0020_0000,
             byte_len: 0x100,
             generation: 0,
@@ -1148,6 +1149,7 @@
             instruction_budget: 20_000_000,
             rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: BootCaptureViCadenceV2::Legacy33600,
             physical_start: 0x0020_0000,
             byte_len: 0x100,
             generation: 0,
@@ -1169,6 +1171,47 @@
         assert_eq!(
             serde_json::to_value(&v2_receipt).unwrap()["evaluator"]["input_schedule"],
             "title_advance_v1"
+        );
+
+        // The legacy-cadence identity is the one W6 shipped, and a legacy
+        // evaluator serializes without the field.
+        assert_eq!(
+            d_v2,
+            "4b8e7be7da02bab991c5e501f8bc251e868ec066a2e1b9edf8a1097884e83cca"
+        );
+        let legacy_wire = serde_json::to_value(&v2_receipt).unwrap();
+        assert!(legacy_wire["evaluator"].get("vi_cadence").is_none());
+        assert_eq!(
+            serde_json::from_value::<EvaluatedImageReceiptV1>(legacy_wire).unwrap(),
+            v2_receipt
+        );
+
+        let with_cadence = |base: &EvaluatedImageReceiptV1| {
+            let mut receipt = base.clone();
+            let MaterializationEvaluatorV1::DeterministicBootCaptureV2 { vi_cadence, .. } =
+                &mut receipt.evaluator
+            else {
+                unreachable!("fixture is a V2 evaluator");
+            };
+            *vi_cadence = BootCaptureViCadenceV2::Realistic250k;
+            receipt
+        };
+        let realistic = with_cadence(&v2_receipt);
+        let realistic_neutral = with_cadence(&v2_neutral);
+        let digests = [
+            d_v1,
+            d_v2,
+            d_v2_neutral,
+            evaluated_image_receipt_sha256_v1(&realistic),
+            evaluated_image_receipt_sha256_v1(&realistic_neutral),
+        ];
+        let distinct: std::collections::BTreeSet<_> = digests.iter().collect();
+        assert_eq!(distinct.len(), digests.len(), "cadence must bind identity");
+        let realistic_wire = serde_json::to_value(&realistic_neutral).unwrap();
+        assert_eq!(realistic_wire["evaluator"]["vi_cadence"], "realistic250k");
+        assert_eq!(
+            serde_json::from_value::<EvaluatedImageReceiptV1>(realistic_wire).unwrap(),
+            realistic_neutral
         );
     }
 

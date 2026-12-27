@@ -111,12 +111,22 @@ fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
     };
     hasher.update([policy_tag]);
     hasher.update(receipt.rsp_modeled_tasks.to_be_bytes());
-    if !receipt.input_schedule.is_neutral() {
-        let schedule_tag: u8 = match receipt.input_schedule {
-            fn64_discover::boot_capture::BootInputScheduleV1::Neutral => 0,
-            fn64_discover::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
-        };
-        hasher.update([schedule_tag]);
+    let schedule_tag: u8 = match receipt.input_schedule {
+        fn64_discover::boot_capture::BootInputScheduleV1::Neutral => 0,
+        fn64_discover::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
+    };
+    match receipt.vi_cadence {
+        // Legacy-cadence identities are unchanged: no byte for a neutral
+        // receipt, the schedule tag alone for a scripted one.
+        fn64_discover::boot_capture::BootCaptureViCadenceV2::Legacy33600 => {
+            if !receipt.input_schedule.is_neutral() {
+                hasher.update([schedule_tag]);
+            }
+        }
+        // The high bit keeps the cadence byte apart from every schedule tag.
+        fn64_discover::boot_capture::BootCaptureViCadenceV2::Realistic250k => {
+            hasher.update([0x81, schedule_tag]);
+        }
     }
     hasher.update((receipt.banks.len() as u64).to_be_bytes());
     for bank in &receipt.banks {
@@ -1633,6 +1643,7 @@ mod tests {
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: Default::default(),
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: vec![BootCaptureBankV1 {
@@ -1679,7 +1690,8 @@ mod tests {
     fn a_capture_build_names_its_capture_and_keeps_the_cold_counts() {
         use clap::Parser;
         use fn64_discover::boot_capture::{
-            BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+            BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
         };
         let resident = MaterializedPackedBank {
             bank: "boot".into(),
@@ -1695,6 +1707,7 @@ mod tests {
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: Default::default(),
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
@@ -1719,6 +1732,24 @@ mod tests {
             record["capture"],
             format!("receipt:16384:8:{expected_digest}")
         );
+        // Schedule and cadence each name a different capture.
+        let identities: std::collections::BTreeSet<String> = [
+            (BootInputScheduleV1::Neutral, Default::default()),
+            (BootInputScheduleV1::TitleAdvanceV1, Default::default()),
+            (BootInputScheduleV1::Neutral, BootCaptureViCadenceV2::Realistic250k),
+            (BootInputScheduleV1::TitleAdvanceV1, BootCaptureViCadenceV2::Realistic250k),
+        ]
+        .into_iter()
+        .map(|(input_schedule, vi_cadence)| {
+            receipt_digest_hex(&BootCaptureReceiptV1 {
+                input_schedule,
+                vi_cadence,
+                ..receipt.clone()
+            })
+        })
+        .collect();
+        assert_eq!(identities.len(), 4);
+        assert!(identities.contains(&expected_digest));
         assert_eq!(record["cold"], json!({"unsupported": 7, "composed_banks": 2}));
         assert_eq!(record["capture_report"]["receipt_sha256"], expected_digest);
         assert_eq!(record["capture_report"]["retired_instructions"], 1234);
@@ -1744,6 +1775,7 @@ mod tests {
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: Default::default(),
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),

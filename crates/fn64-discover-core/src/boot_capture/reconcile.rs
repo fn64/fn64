@@ -1594,6 +1594,7 @@ mod tests {
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
             input_schedule: BootInputScheduleV1::Neutral,
+            vi_cadence: Default::default(),
             superseded_banks: 1,
             banks: vec![
                 BootCaptureBankV1 {

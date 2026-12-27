@@ -50,6 +50,14 @@ fn select_boot_capture_reports_exhaustion_and_preserves_existing_output() {
                 serde_json::json!(cfg.input_schedule)
             );
         }
+        if cfg.vi_cadence.is_legacy() {
+            assert!(
+                attempt.get("vi_cadence").is_none(),
+                "legacy-cadence attempts must omit vi_cadence"
+            );
+        } else {
+            assert_eq!(attempt["vi_cadence"], serde_json::json!(cfg.vi_cadence));
+        }
         assert_eq!(attempt["status"], "capture_refused");
         assert!(!attempt["error"].as_str().unwrap().is_empty());
     }

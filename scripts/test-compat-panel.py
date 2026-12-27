@@ -168,16 +168,26 @@ class CompatPanelTests(unittest.TestCase):
                        {"gate_input": "capture", "boot_capture_input_schedule": "neutral"},
                        {"gate_input": "capture", "boot_capture_input_schedule": "bad"},
                        {"gate_input": "capture", "boot_capture_input_schedule": None},
+                       {"gate_input": "cold", "boot_capture_vi_cadence": "realistic250k"},
+                       {"gate_input": "capture", "boot_capture_vi_cadence": "legacy33600"},
+                       {"gate_input": "capture", "boot_capture_vi_cadence": "bad"},
+                       {"gate_input": "capture", "boot_capture_vi_cadence": None},
                        {"gate_input": "cold", **refused}):
             self.report("--gate", self.gate("alpha", **(current | change)), ok=False)
         self.report("--gate", self.gate("alpha", gate_input="capture"), ok=False)
         self.report("--gate", self.gate("alpha", boot_capture_input_schedule="title_advance_v1"), ok=False)
+        self.report("--gate", self.gate("alpha", boot_capture_vi_cadence="realistic250k"), ok=False)
         public = self.report("--gate", self.gate("alpha", **current, gate_input="cold"),
                              "--gate", self.gate("beta", **current, gate_input="capture"),
                              "--gate", self.gate("delta", **current, gate_input="capture",
                                                  boot_capture_input_schedule="title_advance_v1"),
+                             "--gate", self.gate("epsilon", **current, gate_input="capture",
+                                                 boot_capture_vi_cadence="realistic250k"),
+                             "--gate", self.gate("zeta", **current, gate_input="capture",
+                                                 boot_capture_input_schedule="title_advance_v1",
+                                                 boot_capture_vi_cadence="realistic250k"),
                              "--gate", self.gate("gamma", **current, **refused, gate_input="capture"))
-        self.assertEqual(public["stages"]["probe"]["pass"], 3)
+        self.assertEqual(public["stages"]["probe"]["pass"], 5)
         self.assertEqual(public["stages"]["probe"]["causes"], {"unsupported_destinations": 1})
 
     def test_capture_preflight_does_not_credit_an_unbuilt_runner(self):
