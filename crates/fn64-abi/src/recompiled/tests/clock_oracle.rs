@@ -375,21 +375,16 @@ fn m1_extra_slice_exposes_missing_interior_offset() {
             count: (1 + i) / 2,
         })
         .collect();
+    assert_eq!(expected[0].count, 1);
     for lane in LANES {
         for split in [true, false] {
-            let mut legacy = expected.clone();
-            if !split && lane != Lane::Resident {
-                // The EPC turn retired one word that the next block omits.
-                for (i, issue) in legacy.iter_mut().enumerate() {
-                    issue.count = (i as u32 + 1) / 2;
-                }
-                assert_eq!(legacy[0].count, 0);
-                assert_eq!(expected[0].count, 1);
-            }
+            // Protocol 31 includes earlier turns (`mmio_turn_base`) in interior
+            // Count reads on Block as well as Issue, so split and unsplit
+            // slices agree across every lane.
             use fn64_runtime::TimingRevision::{Block, Issue as IssueClock};
             assert_eq!(
                 observations(lane, split, Block),
-                legacy,
+                expected,
                 "{lane:?} split={split}"
             );
             assert_eq!(

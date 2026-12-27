@@ -632,12 +632,10 @@ fn clock_oracle_m1_same_issue_after_real_coroutine_resume() {
             4
         };
         assert_eq!((end.at, u64::from(end.count)), (at, at / 2));
-        // Known block-clock counterexample. Two cycles precede this
-        // instruction in either case, so the issue clock must read one.
-        assert_eq!(
-            end.cpu.gprs[T0],
-            u64::from(budget != 4 || revision == Issue)
-        );
+        // Two cycles (entry stub + EPC write) precede this instruction in
+        // every schedule; Protocol 31 includes mmio_turn_base() on Block so
+        // both clocks read 1 whether or not the budget splits between turns.
+        assert_eq!(end.cpu.gprs[T0], 1);
     }
 }
 
@@ -708,9 +706,9 @@ fn clock_oracle_requested_store_boundary_suspends_before_count() {
                 // There the stub does not use up the span's allowance.
                 let whole = 4 + u64::from(issue);
                 assert_eq!(first.at, if boundary { 2 } else { whole });
-                assert_eq!(first.cpu.gprs[9], u64::from(issue && !boundary));
+                assert_eq!(first.cpu.gprs[9], u64::from(!boundary));
                 let end = if boundary { guest.step() } else { first };
-                assert_eq!(end.cpu.gprs[9], u64::from(issue || boundary));
+                assert_eq!(end.cpu.gprs[9], 1);
                 assert_eq!(end.at, if boundary { 6 } else { whole });
                 assert_eq!(
                     copy_dynamic_mapped_execution_telemetry_v1()
@@ -966,11 +964,11 @@ fn quit_during_input_wait(revision: fn64_runtime::TimingRevision) {
     assert_eq!(crate::si::held_controller_time_target(), Some(poll));
     assert_eq!(crate::sim_time(), stopped);
     with_executor(|exec| {
-        // The block clock has the new Compare already, and its place two cycles
-        // into the checkpoint.
+        // The block clock has the new Compare already, and its place three
+        // cycles into the checkpoint (1-cycle entry stub + 2 NOPs).
         let (compare, owed) = match revision {
             TimingRevision::Issue => (77, poll),
-            TimingRevision::Block => (4, stopped + 2),
+            TimingRevision::Block => (4, stopped + 3),
         };
         assert_eq!(exec.cp0_compare(), compare);
         assert_eq!(
@@ -1102,7 +1100,7 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                     assert_eq!(end.at, 7);
                     let expected = match write {
                         Count(_) => ((43, 1, 77, false), 41),
-                        Compare(_) => ((3, 1, 3, true), 0),
+                        Compare(_) => ((3, 1, 3, true), 1),
                     };
                     assert_eq!((clock, end.cpu.gprs[9]), expected);
                     continue;

@@ -3890,10 +3890,11 @@ slice at the MTC0 and applies the write when the slice is charged. The block
 clock charges the slice after the write, so its Count still passes the values in
 front of it. The context therefore keeps how many cycles into the slice the
 write is, and the executor leaves out a match up to there. The place is the one
-that an interior Count read has. It leaves out the slice's earlier turns, so a deadline ahead of the Count the guest read is never taken for a
-past one. A Compare a little behind a Count read in an earlier turn of the same
-slice still matches at once. A Count write takes effect at the start of its
-slice. Boot capture uses retired instructions for its budget, VI and
+that an interior Count read has, including earlier turns in the same slice
+(Protocol 31), so Count and Compare share one monotonic slice-relative timeline
+across turns. A Count write takes effect after its MTC0 at the recorded
+slice-relative offset, resetting the half-rate phase to zero. Boot capture uses
+retired instructions for its budget, VI and
 half-rate Count. It discards play-clock stalls at each instruction boundary
 so they cannot accumulate across Count reads or writes. A Compare behind
 Count still matches at once there.
