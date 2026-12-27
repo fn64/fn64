@@ -11,7 +11,7 @@ use crate::closure::{
     scoreboard, unsupported_destination_audit_v1, ClosureScoreboard, DestinationClass,
     DynamicConcreteDestinationAuditV1, DynamicIndirectSiteAuditV1, UnsupportedDestinationAuditV1,
 };
-use crate::snapshot::{BankInputDigestV1, ProgramSnapshotV1};
+use crate::snapshot::{BankInputDigestV1, ProgramSnapshotV1, ProvenPhysicalRdramExtentV1};
 use crate::{Fact, NormalizedRom, RomAddressSpace};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -68,6 +68,7 @@ struct RetainedClosureAuditV3 {
     authorities_not_consulted: [&'static str; 4],
     composed_bank_inputs: Vec<BankInputDigestV1>,
     proven_mapping_geometry: Vec<RetainedRomMappingV1>,
+    proven_physical_rdram_extents: Vec<ProvenPhysicalRdramExtentV1>,
     scoreboard: ClosureScoreboard,
     dynamic_concrete: Vec<DynamicConcreteDestinationAuditV1>,
     dynamic_indirect: Vec<DynamicIndirectSiteAuditV1>,
@@ -177,6 +178,12 @@ fn retained_closure_audit_v3(
         .collect::<Vec<_>>();
     proven_mapping_geometry.sort_unstable();
     proven_mapping_geometry.dedup();
+    let mut proven_physical_rdram_extents = snapshots
+        .iter()
+        .flat_map(ProgramSnapshotV1::proven_physical_rdram_extents)
+        .collect::<Vec<_>>();
+    proven_physical_rdram_extents.sort_unstable();
+    proven_physical_rdram_extents.dedup();
 
     let dynamic_concrete = dynamic_concrete_destination_audit_v1(snapshots);
     let dynamic_indirect = dynamic_indirect_site_audit_v1(snapshots);
@@ -195,15 +202,16 @@ fn retained_closure_audit_v3(
         schema: CLOSURE_AUDIT_SCHEMA_V3,
         normalized_rom_sha256: rom.sha256.clone(),
         snapshot_schema_versions,
-        classification_authority: "union_of_proven_rom_mapping_va_intervals",
+        classification_authority: "union_of_proven_bank_va_and_direct_physical_rdram_extents",
         authorities_not_consulted: [
             "abi_issued_host_target_catalog",
             "modeled_exception_vector_image_catalog",
             "canonical_resident_or_overlay_generation_catalog",
-            "runtime_tlb_or_kseg_alias_resolution",
+            "runtime_tlb_translation_state",
         ],
         composed_bank_inputs,
         proven_mapping_geometry,
+        proven_physical_rdram_extents,
         scoreboard: board.clone(),
         dynamic_concrete,
         dynamic_indirect,
@@ -477,6 +485,19 @@ mod tests {
             "rom_affine"
         );
 
+        assert_eq!(
+            value["classification_authority"],
+            "union_of_proven_bank_va_and_direct_physical_rdram_extents"
+        );
+        assert_eq!(
+            value["authorities_not_consulted"][3],
+            "runtime_tlb_translation_state"
+        );
+        assert_eq!(
+            value["proven_physical_rdram_extents"][0]["bank"],
+            "bank"
+        );
+
         let text = std::str::from_utf8(&bytes).unwrap();
         let fields = [
             "\n  \"schema\"",
@@ -486,6 +507,7 @@ mod tests {
             "\n  \"authorities_not_consulted\"",
             "\n  \"composed_bank_inputs\"",
             "\n  \"proven_mapping_geometry\"",
+            "\n  \"proven_physical_rdram_extents\"",
             "\n  \"scoreboard\"",
             "\n  \"dynamic_concrete\"",
             "\n  \"dynamic_indirect\"",
@@ -628,5 +650,140 @@ mod tests {
             .to_string();
         assert!(error.contains("creating closure audit directory"));
         assert_eq!(std::fs::read(blocked).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn retains_evaluated_image_physical_rdram_extents_for_mapped_physical_alias() {
+        use crate::facts::{
+            EvaluatedImageReceiptV1, MaterializationEvaluatorV1, MaterializedImageSourceV1,
+            MaterializedImageSuffixV1,
+        };
+
+        let stub_base = 0x8000_0400u32;
+        let jal_alias = 0x0c00_0000 | ((0x8000_0418u32 >> 2) & 0x03ff_ffff);
+        let bytes = asm(&[jal_alias, 0, 0x03e0_0008, 0]);
+        let mut rom_bytes = vec![0u8; ROM_START as usize + bytes.len()];
+        rom_bytes[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom_bytes[8..12].copy_from_slice(&stub_base.to_be_bytes());
+        rom_bytes[ROM_START as usize..].copy_from_slice(&bytes);
+        let rom = normalize(&rom_bytes).unwrap();
+
+        let mut facts = FactDb::new();
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: "bank".into(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: ROM_START,
+            rom_end: ROM_START + bytes.len() as u32,
+            va_start: stub_base,
+            va_end: stub_base + bytes.len() as u32,
+        });
+        facts
+            .conclude("bank:bank", ProofState::Proven, vec![mapping], "test")
+            .unwrap();
+        let executable = facts.insert(Fact::ExecutableRange {
+            bank: "bank".into(),
+            va_start: stub_base,
+            va_end: stub_base + bytes.len() as u32,
+        });
+        facts
+            .conclude(
+                executable_range_subject("bank", stub_base, stub_base + bytes.len() as u32),
+                ProofState::Proven,
+                vec![executable],
+                "test",
+            )
+            .unwrap();
+        let target = BankAddr::new("bank", stub_base);
+        let claim = facts.insert(Fact::FunctionEntryClaim {
+            target: target.clone(),
+            detector: CandidateDetector::ProloguePattern,
+            evidence: FunctionEntryEvidence::Prologue {
+                stack_adjust: target.clone(),
+                frame_size: 16,
+                pattern: ProloguePattern::LeafWithMatchedRestore,
+                corroborating_site: BankAddr::new("bank", stub_base + 4),
+            },
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                function_entry_subject(&target),
+                ProofState::Proven,
+                vec![claim],
+                "test",
+            )
+            .unwrap();
+        let mut snapshot = compose_materialized_bank_v1(
+            &rom,
+            &facts,
+            MaterializedBankInput {
+                bank: "bank",
+                va_start: stub_base,
+                bytes: &bytes,
+                seed_roots: &[stub_base],
+            },
+        )
+        .unwrap();
+
+        let kuseg_start = 0x0010_0418u32;
+        let kuseg_len = 0x10u32;
+        let phys_start = 0x0000_0418u32;
+        let eval_fact = snapshot.facts.insert(Fact::EvaluatedImage {
+            bank: "boot_capture_00100418".into(),
+            va_start: kuseg_start,
+            va_end: kuseg_start + kuseg_len,
+            receipt: EvaluatedImageReceiptV1 {
+                evaluator: MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                    instruction_budget: 1_000,
+                    rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch,
+                    physical_start: phys_start,
+                    byte_len: kuseg_len,
+                    generation: 0,
+                },
+                source: MaterializedImageSourceV1 {
+                    rom_space: RomAddressSpace::Physical,
+                    rom_start: 0,
+                    rom_end: ROM_START + bytes.len() as u32,
+                    cursor: 0,
+                },
+                source_sha256: "11".repeat(32),
+                output_len: kuseg_len,
+                output_sha256: "22".repeat(32),
+                streams: Vec::new(),
+                trailing_suffix: MaterializedImageSuffixV1 {
+                    offset: 0,
+                    len: 0,
+                    sha256: "33".repeat(32),
+                },
+            },
+        });
+        snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_00100418",
+                ProofState::Proven,
+                vec![eval_fact],
+                "test proven kuseg capture",
+            )
+            .unwrap();
+
+        let audit = retained_closure_audit_v3(&rom, std::slice::from_ref(&snapshot)).unwrap();
+        assert_eq!(audit.scoreboard.unsupported, 0);
+        assert_eq!(audit.dynamic_concrete.len(), 1);
+        assert_eq!(audit.dynamic_concrete[0].destination_va, 0x8000_0418);
+        assert_eq!(
+            audit.dynamic_concrete[0].reason,
+            crate::closure::DestinationReason::MappedPhysicalAlias
+        );
+        assert!(
+            audit.proven_physical_rdram_extents.contains(&ProvenPhysicalRdramExtentV1 {
+                bank: "boot_capture_00100418".into(),
+                va_start: kuseg_start,
+                phys_start,
+                byte_len: kuseg_len,
+            }),
+            "evaluated-image physical extent must be retained for audit re-derivability: {:?}",
+            audit.proven_physical_rdram_extents
+        );
     }
 }

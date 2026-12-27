@@ -2427,6 +2427,32 @@ their marginal impact remain open.
   report dynamic fallback entries and runtime counts separately rather than
   hiding them in a percentage.
 
+#### Direct KSEG0/KSEG1 transfers onto live RDRAM aliases
+
+Two unmapped direct KSEG0/KSEG1 destination classes route through
+`dynamic_mips` rather than fabricating a trap stub or refusing as
+`outside_all_mappings`:
+
+- `low_mem_exception_vector`: an unmapped KSEG0 (`0x8000_0000..0x8000_0200`) or
+  KSEG1 (`0xA000_0000..0xA000_0200`) destination in the VR4300 low-memory
+  exception-vector region (`pa < 0x200`: TLB Refill, XTLB Refill, Cache Error,
+  and General Exception vectors; excludes `0x300..0x400` OS boot globals data).
+  Addresses at `pa >= 0x200` and non-direct-mapped segments never match.
+- `mapped_physical_alias`: an unmapped KSEG0 or KSEG1 destination whose
+  physical RDRAM address (`pa < 0x0080_0000`) lies strictly inside an already
+  proven bank's physical RDRAM extent (for example a KSEG0 fallthrough onto a
+  physical word proven under a KUSEG TLB alias), provided no owning proven bank
+  classifies the aliased word as `ProvenData` or `Conflict` (which keeps the
+  hard `into_proven_data` blocker). Non-RDRAM addresses and unproven banks
+  never qualify.
+
+In both cases generated AOT code emits runtime transfer/call resolution
+(`ResolveTransfer` / `ResolveCall`) rather than a fabricated trap stub. Live
+RDRAM execution occurs only when built with `dynamic-mapped-runtime` or
+`dev-interpreter`; otherwise runtime dispatch fails loudly and accounts an
+unsupported destination, and `require_strict_production` rejects any non-zero
+dynamic-mapped or interpreter entries.
+
 #### Transfers into memory that holds no code
 
 The cold and boot-capture Stage A gates can compile a direct jump, call or

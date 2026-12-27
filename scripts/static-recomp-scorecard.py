@@ -43,6 +43,7 @@ CLOSURE_KEYS = {
     "authorities_not_consulted",
     "composed_bank_inputs",
     "proven_mapping_geometry",
+    "proven_physical_rdram_extents",
     "scoreboard",
     "dynamic_concrete",
     "dynamic_indirect",
@@ -240,6 +241,25 @@ def validate_closure(path: Path, label: str) -> dict[str, Any]:
         require_string(mapping["bank"], f"mapping[{index}] bank")
         for key in ("rom_start", "rom_end", "va_start", "va_end"):
             require_uint(mapping[key], f"mapping[{index}] {key}")
+    physical_extents = require_list(
+        receipt["proven_physical_rdram_extents"], "physical RDRAM extents"
+    )
+    validated_physical_extents: list[tuple[int, int]] = []
+    for index, extent in enumerate(physical_extents):
+        extent = exact_keys(
+            extent,
+            {"bank", "va_start", "phys_start", "byte_len"},
+            f"physical_rdram_extent[{index}]",
+        )
+        require_string(extent["bank"], f"physical_rdram_extent[{index}] bank")
+        va_start = require_uint(extent["va_start"], f"physical_rdram_extent[{index}] va_start")
+        phys_start = require_uint(
+            extent["phys_start"], f"physical_rdram_extent[{index}] phys_start"
+        )
+        byte_len = require_uint(extent["byte_len"], f"physical_rdram_extent[{index}] byte_len")
+        if byte_len == 0 or phys_start + byte_len > 0x00800000 or va_start + byte_len > 0x100000000:
+            fail(f"physical_rdram_extent[{index}]: invalid RDRAM extent geometry")
+        validated_physical_extents.append((phys_start, phys_start + byte_len))
 
     board = exact_keys(
         receipt["scoreboard"],
@@ -303,8 +323,28 @@ def validate_closure(path: Path, label: str) -> dict[str, Any]:
             fail("closure audit: duplicate dynamic concrete destination")
         dynamic_addresses.add(address)
         reason = item["reason"]
-        if reason not in ("mapped_not_proven_code", "proven_code_no_owner"):
+        if reason not in (
+            "mapped_not_proven_code",
+            "proven_code_no_owner",
+            "low_mem_exception_vector",
+            "mapped_physical_alias",
+        ):
             fail(f"dynamic_concrete[{index}]: invalid concrete dynamic reason")
+        if reason == "low_mem_exception_vector":
+            if not (0x80000000 <= address < 0xC0000000) or (address & 0x1FFFFFFF) >= 0x200:
+                fail(
+                    f"dynamic_concrete[{index}]: low_mem_exception_vector outside direct pa < 0x200"
+                )
+        if reason == "mapped_physical_alias":
+            if not (0x80000000 <= address < 0xC0000000):
+                fail(
+                    f"dynamic_concrete[{index}]: mapped_physical_alias requires direct KSEG0/KSEG1 VA"
+                )
+            pa = address & 0x1FFFFFFF
+            if not any(start <= pa < end for start, end in validated_physical_extents):
+                fail(
+                    f"dynamic_concrete[{index}]: mapped_physical_alias not backed by retained physical RDRAM extents"
+                )
         dynamic_reasons[reason] = dynamic_reasons.get(reason, 0) + 1
         validate_incoming(item["incoming"], f"dynamic_concrete[{index}]")
         block_proof = require_list(item["block_proof"], f"dynamic_concrete[{index}] block proof")

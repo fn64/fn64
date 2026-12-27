@@ -119,7 +119,7 @@ if mode=='wrong-digest': measurement['normalized_rom_sha256']='f'*64
 if mode=='nested': measurement['limits']={{}}
 if mode=='bad-bool': measurement['strategy_outcomes'][0]['request_dma_incomplete']=0
 if mode=='bad-ledger': measurement['ledger_total_bytes']=1
-if mode=='bad-closure': measurement['closure']={{'status':'measured','scoreboard':{{'total_destinations':1,'per_class':{{'exact_aot':{{'destinations':0,'bytes':0}},'block_aot':{{'destinations':0,'bytes':0}},'dynamic_mips':{{'destinations':0,'bytes':0}},'unsupported':{{'destinations':0,'bytes':0}}}},'per_reason':{{'in_exact_owner':0,'in_proven_block':0,'open_indirect_site':0,'bounded_indirect_site':0,'mapped_not_proven_code':0,'proven_code_no_owner':0,'into_proven_data':0,'outside_all_mappings':0}},'unsupported':0,'dynamic_mips':0}}}}
+if mode=='bad-closure': measurement['closure']={{'status':'measured','scoreboard':{{'total_destinations':1,'per_class':{{'exact_aot':{{'destinations':0,'bytes':0}},'block_aot':{{'destinations':0,'bytes':0}},'dynamic_mips':{{'destinations':0,'bytes':0}},'unsupported':{{'destinations':0,'bytes':0}}}},'per_reason':{{'in_exact_owner':0,'in_proven_block':0,'open_indirect_site':0,'bounded_indirect_site':0,'mapped_not_proven_code':0,'proven_code_no_owner':0,'low_mem_exception_vector':0,'mapped_physical_alias':0,'into_proven_data':0,'outside_all_mappings':0}},'unsupported':0,'dynamic_mips':0}}}}
 if mode=='nondeterministic':
  count=int(counter_path.read_text())+1 if counter_path.exists() else 1; counter_path.write_text(str(count)); measurement['fact_count']=count
 claimed=hashlib.sha256(json.dumps(measurement,separators=(',',':')).encode()).hexdigest()

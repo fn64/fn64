@@ -27,8 +27,8 @@ use crate::dense_aot_pack::DenseAotPackV1;
 use crate::facts::{
     function_entry_subject, BankAddr, BankBackingSpanResolutionV1, BankBackingSpanV1,
     CandidateDetector, Fact, FactDb, FactProjectionError, FactProjectionIndex,
-    FunctionEntryEvidence, IndirectTransferKind, IndirectTransferState, ProofState,
-    SemanticCallableContract,
+    FunctionEntryEvidence, IndirectTransferKind, IndirectTransferState, MaterializationEvaluatorV1,
+    ProofState, SemanticCallableContract,
 };
 use crate::generation_topology::{
     dense_aot_pack_sha256_v1, CatalogBoundExactTransferV1, ExactTransferKindV1,
@@ -63,6 +63,9 @@ pub const PROGRAM_SNAPSHOT_SCHEMA_V5: u32 = 5;
 /// V6 retains a tagged affine-ROM or evaluator-produced backing on every bank
 /// input, owner, and proven block.
 pub const PROGRAM_SNAPSHOT_SCHEMA_V6: u32 = 6;
+/// Maximum N64 physical RDRAM size (8 MiB with Expansion Pak; Programming
+/// Cautions (12), Capacity of the RDRAM).
+const MAX_PHYSICAL_RDRAM_BYTES: u32 = 0x0080_0000;
 const REPORT_PROJECTION_STATS_ENV: &str = "FN64_DISCOVER_REPORT_PROJECTION_STATS";
 
 /// Runtime image supplied to the one-bank V1 composer. The bank may be the
@@ -109,6 +112,150 @@ pub struct ProgramSnapshotV1 {
     /// multi-bank.
     pub banks: Vec<BankSnapshotV1>,
     pub coverage: CoverageReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenPhysicalRdramExtentV1 {
+    pub bank: String,
+    pub va_start: u32,
+    pub phys_start: u32,
+    pub byte_len: u32,
+}
+
+impl ProvenPhysicalRdramExtentV1 {
+    pub fn phys_end(&self) -> u32 {
+        self.phys_start + self.byte_len
+    }
+
+    /// Translate a physical RDRAM address covered by this extent back to the
+    /// owning bank's virtual address.
+    pub fn alias_va(&self, pa: u32) -> Option<u32> {
+        if pa >= self.phys_start && pa < self.phys_end() {
+            self.va_start.checked_add(pa - self.phys_start)
+        } else {
+            None
+        }
+    }
+}
+
+impl ProgramSnapshotV1 {
+    /// Physical RDRAM `[phys_start, phys_start + byte_len)` extents backed by
+    /// proven bank images in this snapshot, retaining each owning bank name and
+    /// `va_start` so alias callers can inspect the owning bank's word classes.
+    ///
+    /// Only genuine physical RDRAM spans (`byte_len > 0` and
+    /// `phys_start + byte_len <= 0x0080_0000`) are returned; non-RDRAM device
+    /// addresses, unbacked ranges, and unproven (`Candidate`/`Supported`) bank
+    /// facts are excluded.
+    pub(crate) fn proven_physical_rdram_extents(&self) -> Vec<ProvenPhysicalRdramExtentV1> {
+        let mut extents = Vec::new();
+        for (index, fact) in self.facts.facts().iter().enumerate() {
+            match fact {
+                Fact::RomMapping {
+                    bank,
+                    rom_start,
+                    rom_end,
+                    va_start,
+                    va_end,
+                    ..
+                } if *rom_start < *rom_end
+                    && (*rom_end - *rom_start) <= va_end.saturating_sub(*va_start)
+                    && self
+                        .facts
+                        .conclusion(&format!("bank:{bank}"))
+                        .is_some_and(|conclusion| {
+                            conclusion.state == ProofState::Proven
+                                && conclusion.justified_by.contains(&index)
+                        }) =>
+                {
+                    if let Some(span) =
+                        crate::hardware_address::direct_mapped_physical_span(*va_start, *va_end)
+                    {
+                        let byte_len = span.end - span.start;
+                        if span.end <= MAX_PHYSICAL_RDRAM_BYTES
+                            && va_start.checked_add(byte_len) == Some(*va_end)
+                        {
+                            extents.push(ProvenPhysicalRdramExtentV1 {
+                                bank: bank.clone(),
+                                va_start: *va_start,
+                                phys_start: span.start,
+                                byte_len,
+                            });
+                        }
+                    }
+                }
+                Fact::EvaluatedImage {
+                    bank,
+                    va_start,
+                    va_end,
+                    receipt,
+                } if self
+                    .facts
+                    .conclusion(&format!("bank:{bank}"))
+                    .is_some_and(|conclusion| {
+                        conclusion.state == ProofState::Proven
+                            && conclusion.justified_by.contains(&index)
+                    }) =>
+                {
+                    match receipt.evaluator {
+                        MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                            physical_start,
+                            byte_len,
+                            ..
+                        }
+                        | MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                            physical_start,
+                            byte_len,
+                            ..
+                        } => {
+                            if byte_len > 0
+                                && byte_len == receipt.output_len
+                                && va_end.checked_sub(*va_start) == Some(byte_len)
+                            {
+                                if let Some(phys_end) = physical_start.checked_add(byte_len) {
+                                    if phys_end <= MAX_PHYSICAL_RDRAM_BYTES {
+                                        extents.push(ProvenPhysicalRdramExtentV1 {
+                                            bank: bank.clone(),
+                                            va_start: *va_start,
+                                            phys_start: physical_start,
+                                            byte_len,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        MaterializationEvaluatorV1::HeaderedRawDeflateSequenceV1 { .. }
+                        | MaterializationEvaluatorV1::HeaderedRawDeflate1173SequenceV1 { .. } => {
+                            if receipt.output_len > 0 {
+                                if let Some(span) =
+                                    crate::hardware_address::direct_mapped_physical_span(
+                                        *va_start, *va_end,
+                                    )
+                                {
+                                    let byte_len = span.end - span.start;
+                                    if span.end <= MAX_PHYSICAL_RDRAM_BYTES
+                                        && va_start.checked_add(byte_len) == Some(*va_end)
+                                    {
+                                        extents.push(ProvenPhysicalRdramExtentV1 {
+                                            bank: bank.clone(),
+                                            va_start: *va_start,
+                                            phys_start: span.start,
+                                            byte_len,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        extents.sort_unstable();
+        extents.dedup();
+        extents
+    }
 }
 
 /// Move-only authority for snapshots produced by the byte-verifying V3

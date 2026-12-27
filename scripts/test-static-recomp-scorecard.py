@@ -25,10 +25,16 @@ def closure() -> dict:
         "schema": scorecard.CLOSURE_SCHEMA,
         "normalized_rom_sha256": SHA,
         "snapshot_schema_versions": [5],
-        "classification_authority": "union_of_proven_rom_mapping_va_intervals",
-        "authorities_not_consulted": ["host", "vector", "generation", "tlb"],
+        "classification_authority": "union_of_proven_bank_va_and_direct_physical_rdram_extents",
+        "authorities_not_consulted": [
+            "abi_issued_host_target_catalog",
+            "modeled_exception_vector_image_catalog",
+            "canonical_resident_or_overlay_generation_catalog",
+            "runtime_tlb_translation_state",
+        ],
         "composed_bank_inputs": [],
         "proven_mapping_geometry": [],
+        "proven_physical_rdram_extents": [],
         "scoreboard": {
             "total_destinations": 4,
             "per_class": {
@@ -564,7 +570,80 @@ def main() -> int:
         else:
             raise AssertionError("writer rows from different bundles were accepted")
 
-    print("static recomp scorecard selftest: 32/32")
+        # Valid low_mem_exception_vector + mapped_physical_alias backed by retained physical extent.
+        alias_closure = closure()
+        alias_closure["proven_physical_rdram_extents"] = [
+            {
+                "bank": "boot_capture_00100418",
+                "va_start": 0x00100418,
+                "phys_start": 0x00000418,
+                "byte_len": 0x10,
+            }
+        ]
+        alias_closure["scoreboard"]["total_destinations"] = 6
+        alias_closure["scoreboard"]["per_class"]["dynamic_mips"] = {"destinations": 3, "bytes": 8}
+        alias_closure["scoreboard"]["per_reason"]["low_mem_exception_vector"] = 1
+        alias_closure["scoreboard"]["per_reason"]["mapped_physical_alias"] = 1
+        alias_closure["scoreboard"]["dynamic_mips"] = 3
+        alias_closure["dynamic_concrete"] = [
+            {
+                "destination_va": 0x80000000,
+                "reason": "low_mem_exception_vector",
+                "incoming": [{
+                    "bank": "resident",
+                    "block_start_va": 0x80000400,
+                    "block_end_va": 0x80000408,
+                    "source_site_va": 0x80000400,
+                    "kind": "call",
+                }],
+                "block_proof": [],
+                "owner_proof": [],
+            },
+            {
+                "destination_va": 0x80000418,
+                "reason": "mapped_physical_alias",
+                "incoming": [{
+                    "bank": "resident",
+                    "block_start_va": 0x80000400,
+                    "block_end_va": 0x80000418,
+                    "source_site_va": 0x80000414,
+                    "kind": "ran_off_end_fallthrough",
+                }],
+                "block_proof": [],
+                "owner_proof": [],
+            },
+        ]
+        (root / "alias-closure.json").write_text(json.dumps(alias_closure))
+        assert (
+            scorecard.validate_closure(root / "alias-closure.json", "historical")[
+                "dynamic_mips_zero_required_for_pure_static"
+            ]
+            == 3
+        )
+
+        # Reject mapped_physical_alias without a covering retained physical extent.
+        unbacked_alias = json.loads(json.dumps(alias_closure))
+        unbacked_alias["proven_physical_rdram_extents"] = []
+        (root / "unbacked-alias-closure.json").write_text(json.dumps(unbacked_alias))
+        try:
+            scorecard.validate_closure(root / "unbacked-alias-closure.json", "historical")
+        except scorecard.InvalidReceipt as error:
+            assert "not backed by retained physical RDRAM extents" in str(error)
+        else:
+            raise AssertionError("unbacked mapped_physical_alias was accepted")
+
+        # Reject low_mem_exception_vector at pa >= 0x200.
+        bad_low_mem = json.loads(json.dumps(alias_closure))
+        bad_low_mem["dynamic_concrete"][0]["destination_va"] = 0x80000200
+        (root / "bad-low-mem-closure.json").write_text(json.dumps(bad_low_mem))
+        try:
+            scorecard.validate_closure(root / "bad-low-mem-closure.json", "historical")
+        except scorecard.InvalidReceipt as error:
+            assert "outside direct pa < 0x200" in str(error)
+        else:
+            raise AssertionError("low_mem_exception_vector at pa >= 0x200 was accepted")
+
+    print("static recomp scorecard selftest: 35/35")
     return 0
 
 

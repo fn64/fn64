@@ -32,7 +32,9 @@ use crate::cfg::{BasicBlock, BlockTerminator, WordClass};
 use crate::hardware_address::direct_mapped_physical_address;
 use crate::owner_proof::OwnerAssessment;
 use crate::resolve::{IndirectProofState, IndirectResolutionKind};
-use crate::snapshot::{BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1};
+use crate::snapshot::{
+    BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1, ProvenPhysicalRdramExtentV1,
+};
 use fn64_cpu_runtime::{CpuRunCounts, CpuRunMode, CpuRunReceipt, UnbackedFetchRegion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,8 +50,14 @@ pub enum DestinationClass {
     /// owner: still recompilable ahead-of-time at block granularity.
     BlockAot,
     /// A reachable computed/indirect transfer whose targets are not statically
-    /// admitted as code — an OPEN or merely BOUNDED indirect site, or a
-    /// concrete destination that is mapped but not proven executable.
+    /// admitted as code — an OPEN or merely BOUNDED indirect site — or a
+    /// concrete destination that lacks static code proof (mapped but unproven,
+    /// VR4300 low-memory exception vector `pa < 0x200`, or direct KSEG0/KSEG1
+    /// physical alias onto already-proven non-data RDRAM). Generated code emits
+    /// `ResolveTransfer` / `ResolveCall`; live execution requires a
+    /// `dynamic-mapped-runtime` or `dev-interpreter` build, otherwise runtime
+    /// dispatch accounts an unsupported destination, and strict production
+    /// rejects any dynamic entries.
     DynamicMips,
     /// A reachable transfer whose destination cannot be classified at all:
     /// it lands outside every known mapping or in proven data.
@@ -99,6 +107,17 @@ pub enum DestinationReason {
     ///
     /// This separates a block-admission refusal from an unknown word.
     ProvenCodeNoOwner,
+    /// A concrete unmapped direct KSEG0/KSEG1 destination in the VR4300
+    /// low-memory exception vector region (`pa < 0x200`: TLB/XTLB/Cache/General
+    /// vectors, excluding `0x300..0x400` OS boot globals). Routes through
+    /// runtime transfer resolution rather than a fabricated trap stub.
+    LowMemExceptionVector,
+    /// A concrete unmapped direct KSEG0/KSEG1 destination whose physical RDRAM
+    /// address is already backed by a proven bank under another virtual alias
+    /// (for example a KUSEG TLB mapping) and whose aliased word is not proven
+    /// data or conflict. Routes through runtime transfer resolution rather
+    /// than a fabricated trap stub.
+    MappedPhysicalAlias,
     /// A concrete destination VA that lands on proven data.
     IntoProvenData,
     /// A concrete destination VA outside every known bank mapping.
@@ -114,14 +133,22 @@ pub enum UnmappedHardwareDomain {
     RspImem,
 }
 
+/// Exclusive end of the VR4300 low-memory exception vector region
+/// (`[0x0000_0000, 0x0000_0200)`: `0x000` TLB Refill, `0x080` XTLB Refill,
+/// `0x100` Cache Error, `0x180` General Exception; excludes `0x300..0x400`
+/// OS boot globals data; VR4300 User's Manual ch. 6).
+const LOW_MEM_EXCEPTION_VECTOR_END: u32 = 0x200;
+
 impl DestinationReason {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::InExactOwner,
         Self::InProvenBlock,
         Self::OpenIndirectSite,
         Self::BoundedIndirectSite,
         Self::MappedNotProvenCode,
         Self::ProvenCodeNoOwner,
+        Self::LowMemExceptionVector,
+        Self::MappedPhysicalAlias,
         Self::IntoProvenData,
         Self::OutsideAllMappings,
     ];
@@ -134,6 +161,8 @@ impl DestinationReason {
             Self::BoundedIndirectSite => "bounded_indirect_site",
             Self::MappedNotProvenCode => "mapped_not_proven_code",
             Self::ProvenCodeNoOwner => "proven_code_no_owner",
+            Self::LowMemExceptionVector => "low_mem_exception_vector",
+            Self::MappedPhysicalAlias => "mapped_physical_alias",
             Self::IntoProvenData => "into_proven_data",
             Self::OutsideAllMappings => "outside_all_mappings",
         }
@@ -155,14 +184,16 @@ impl DestinationReason {
         }
     }
 
-    fn class(self) -> DestinationClass {
+    pub const fn class(self) -> DestinationClass {
         match self {
             DestinationReason::InExactOwner => DestinationClass::ExactAot,
             DestinationReason::InProvenBlock => DestinationClass::BlockAot,
             DestinationReason::OpenIndirectSite
             | DestinationReason::BoundedIndirectSite
             | DestinationReason::MappedNotProvenCode
-            | DestinationReason::ProvenCodeNoOwner => DestinationClass::DynamicMips,
+            | DestinationReason::ProvenCodeNoOwner
+            | DestinationReason::LowMemExceptionVector
+            | DestinationReason::MappedPhysicalAlias => DestinationClass::DynamicMips,
             DestinationReason::IntoProvenData | DestinationReason::OutsideAllMappings => {
                 DestinationClass::Unsupported
             }
@@ -433,9 +464,14 @@ struct ProgramGeometry {
     owners: Vec<OwnerExtent>,
     blocks: Vec<BlockExtent>,
     mapped: Vec<MappedVaRange>,
+    physical_rdram: Vec<ProvenPhysicalRdramExtentV1>,
     /// VA -> word classification, unioned across banks. Absent == never
     /// visited by any traversal (equivalent to `Unknown`).
     word_class: BTreeMap<u32, WordClass>,
+    /// Bank-scoped VA -> word classification, used when verifying that a
+    /// direct physical alias does not target `ProvenData` or `Conflict` inside
+    /// its owning proven bank.
+    bank_word_class: BTreeMap<String, BTreeMap<u32, WordClass>>,
 }
 
 impl ProgramGeometry {
@@ -443,7 +479,9 @@ impl ProgramGeometry {
         let mut owners = Vec::new();
         let mut blocks = Vec::new();
         let mut mapped = Vec::new();
+        let mut physical_rdram = Vec::new();
         let mut word_class: BTreeMap<u32, WordClass> = BTreeMap::new();
+        let mut bank_word_class: BTreeMap<String, BTreeMap<u32, WordClass>> = BTreeMap::new();
 
         for snapshot in snapshots {
             for image in snapshot.facts.proven_bank_images() {
@@ -452,6 +490,7 @@ impl ProgramGeometry {
                     end: image.va_end,
                 });
             }
+            physical_rdram.extend(snapshot.proven_physical_rdram_extents());
             for bank in &snapshot.banks {
                 for assessment in &bank.owner_proof.assessments {
                     if let OwnerAssessment::Proven { owner } = assessment {
@@ -469,20 +508,27 @@ impl ProgramGeometry {
                         });
                     }
                 }
+                let bank_classes = bank_word_class.entry(bank.input.bank.clone()).or_default();
                 for (&va, &class) in &bank.closure.cfg.word_class {
                     let entry = word_class.entry(va).or_insert(WordClass::Unknown);
                     *entry = entry.merge(class);
+                    let bank_entry = bank_classes.entry(va).or_insert(WordClass::Unknown);
+                    *bank_entry = bank_entry.merge(class);
                 }
             }
         }
         owners.sort_by_key(|extent| extent.start);
         blocks.sort_by_key(|extent| extent.start);
         mapped.sort_by_key(|range| range.start);
+        physical_rdram.sort_unstable();
+        physical_rdram.dedup();
         Self {
             owners,
             blocks,
             mapped,
+            physical_rdram,
             word_class,
+            bank_word_class,
         }
     }
 
@@ -504,6 +550,39 @@ impl ProgramGeometry {
             .any(|range| va >= range.start && va < range.end)
     }
 
+    fn aliased_word_class(
+        &self,
+        extent: &ProvenPhysicalRdramExtentV1,
+        alias_va: u32,
+    ) -> Option<WordClass> {
+        if let Some(bank_classes) = self.bank_word_class.get(&extent.bank) {
+            bank_classes.get(&alias_va).copied()
+        } else {
+            self.word_class.get(&alias_va).copied()
+        }
+    }
+
+    /// Classify a direct KSEG0/KSEG1 physical address against proven bank
+    /// physical RDRAM extents. Preserves the hard `IntoProvenData` blocker if
+    /// ANY matching owning bank classifies the aliased word as proven data or
+    /// conflict.
+    fn classify_physical_alias(&self, pa: u32) -> Option<DestinationReason> {
+        let mut matched = false;
+        for extent in &self.physical_rdram {
+            let Some(alias_va) = extent.alias_va(pa) else {
+                continue;
+            };
+            matched = true;
+            if matches!(
+                self.aliased_word_class(extent, alias_va),
+                Some(WordClass::ProvenData) | Some(WordClass::Conflict)
+            ) {
+                return Some(DestinationReason::IntoProvenData);
+            }
+        }
+        matched.then_some(DestinationReason::MappedPhysicalAlias)
+    }
+
     /// Classify one CONCRETE destination VA (a target with a known address).
     fn classify_concrete(&self, va: u32) -> DestinationReason {
         if self.in_owner(va) {
@@ -513,6 +592,14 @@ impl ProgramGeometry {
             return DestinationReason::InProvenBlock;
         }
         if !self.is_mapped(va) {
+            if let Some(pa) = direct_mapped_physical_address(va) {
+                if pa < LOW_MEM_EXCEPTION_VECTOR_END {
+                    return DestinationReason::LowMemExceptionVector;
+                }
+                if let Some(reason) = self.classify_physical_alias(pa) {
+                    return reason;
+                }
+            }
             return DestinationReason::OutsideAllMappings;
         }
         // Mapped, but not inside a proven owner or block. Consult the unioned
@@ -1268,9 +1355,13 @@ mod tests {
     }
 
     fn rom_with_bank(bank: &[u8]) -> NormalizedRom {
+        rom_with_bank_at(BASE, bank)
+    }
+
+    fn rom_with_bank_at(base: u32, bank: &[u8]) -> NormalizedRom {
         let mut bytes = vec![0u8; ROM_START as usize + bank.len()];
         bytes[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
-        bytes[8..12].copy_from_slice(&BASE.to_be_bytes());
+        bytes[8..12].copy_from_slice(&base.to_be_bytes());
         bytes[ROM_START as usize..].copy_from_slice(bank);
         normalize(&bytes).unwrap()
     }
@@ -1299,26 +1390,30 @@ mod tests {
     /// Facts with a proven physical mapping + executable range covering the
     /// whole bank, plus the listed authoritative function entries.
     fn facts_for(byte_len: u32, authoritative_entries: &[u32]) -> FactDb {
+        facts_for_at(BASE, byte_len, authoritative_entries)
+    }
+
+    fn facts_for_at(base: u32, byte_len: u32, authoritative_entries: &[u32]) -> FactDb {
         let mut facts = FactDb::new();
         let mapping = facts.insert(Fact::RomMapping {
             bank: "bank".into(),
             rom_space: RomAddressSpace::Physical,
             rom_start: ROM_START,
             rom_end: ROM_START + byte_len,
-            va_start: BASE,
-            va_end: BASE + byte_len,
+            va_start: base,
+            va_end: base + byte_len,
         });
         facts
             .conclude("bank:bank", ProofState::Proven, vec![mapping], "test")
             .unwrap();
         let executable = facts.insert(Fact::ExecutableRange {
             bank: "bank".into(),
-            va_start: BASE,
-            va_end: BASE + byte_len,
+            va_start: base,
+            va_end: base + byte_len,
         });
         facts
             .conclude(
-                executable_range_subject("bank", BASE, BASE + byte_len),
+                executable_range_subject("bank", base, base + byte_len),
                 ProofState::Proven,
                 vec![executable],
                 "test",
@@ -1355,12 +1450,22 @@ mod tests {
         bytes: &[u8],
         roots: &[u32],
     ) -> ProgramSnapshotV1 {
+        compose_at(rom, facts, BASE, bytes, roots)
+    }
+
+    fn compose_at(
+        rom: &NormalizedRom,
+        facts: &FactDb,
+        base: u32,
+        bytes: &[u8],
+        roots: &[u32],
+    ) -> ProgramSnapshotV1 {
         compose_materialized_bank_v1(
             rom,
             facts,
             MaterializedBankInput {
                 bank: "bank",
-                va_start: BASE,
+                va_start: base,
                 bytes,
                 seed_roots: roots,
             },
@@ -1481,6 +1586,7 @@ mod tests {
                 start: BASE,
                 end: BASE + 0x100,
             }],
+            physical_rdram: Vec::new(),
             word_class: BTreeMap::from([
                 (BASE, WordClass::ProvenCode),
                 (BASE + 4, WordClass::CandidateCode),
@@ -1488,6 +1594,7 @@ mod tests {
                 (BASE + 12, WordClass::ProvenData),
                 (BASE + 16, WordClass::Conflict),
             ]),
+            bank_word_class: BTreeMap::new(),
         };
 
         assert_eq!(
@@ -2137,16 +2244,17 @@ mod tests {
 
     #[test]
     fn plain_fallthrough_past_mapped_bank_end_is_retained_as_unsupported() {
+        let base = 0x8000_0400u32;
         let bytes = asm(&[NOP]);
-        let rom = rom_with_bank(&bytes);
-        let facts = facts_for(bytes.len() as u32, &[BASE]);
-        let mut snapshot = compose(&rom, &facts, &bytes, &[BASE]);
+        let rom = rom_with_bank_at(base, &bytes);
+        let facts = facts_for_at(base, bytes.len() as u32, &[base]);
+        let mut snapshot = compose_at(&rom, &facts, base, &bytes, &[base]);
         assert_eq!(
             snapshot.banks[0]
                 .authority_closure
                 .cfg
                 .word_class
-                .get(&BASE),
+                .get(&base),
             Some(&WordClass::ProvenCode)
         );
         assert!(matches!(
@@ -2158,7 +2266,7 @@ mod tests {
             .cfg
             .blocks
             .iter_mut()
-            .find(|block| block.start_va == BASE)
+            .find(|block| block.start_va == base)
             .expect("one-word root block");
         assert!(matches!(block.terminator, BlockTerminator::RanOffEnd));
         let board = scoreboard(std::slice::from_ref(&snapshot));
@@ -2166,7 +2274,7 @@ mod tests {
         assert_eq!(
             classified_destinations(std::slice::from_ref(&snapshot)),
             vec![ClassifiedDestination {
-                va: BASE + 4,
+                va: base + 4,
                 reason: DestinationReason::OutsideAllMappings,
             }]
         );
@@ -2174,13 +2282,13 @@ mod tests {
         assert_eq!(
             audit,
             vec![UnsupportedDestinationAuditV1 {
-                destination_va: BASE + 4,
+                destination_va: base + 4,
                 reason: DestinationReason::OutsideAllMappings,
                 incoming: vec![IncomingTransferV1 {
                     bank: "bank".to_string(),
-                    block_start_va: BASE,
-                    block_end_va: BASE + 4,
-                    source_site_va: BASE,
+                    block_start_va: base,
+                    block_end_va: base + 4,
+                    source_site_va: base,
                     kind: ConcreteTransferKind::RanOffEndFallthrough,
                 }],
             }]
@@ -2189,12 +2297,13 @@ mod tests {
 
     #[test]
     fn call_target_and_end_of_bank_continuation_are_both_retained() {
+        let base = 0x8000_0400u32;
         let far = 0x8090_0000u32;
         let jal_far = 0x0c00_0000 | (far >> 2) & 0x03ff_ffff;
         let bytes = asm(&[jal_far, NOP]);
-        let rom = rom_with_bank(&bytes);
-        let facts = facts_for(bytes.len() as u32, &[BASE]);
-        let snapshot = compose(&rom, &facts, &bytes, &[BASE]);
+        let rom = rom_with_bank_at(base, &bytes);
+        let facts = facts_for_at(base, bytes.len() as u32, &[base]);
+        let snapshot = compose_at(&rom, &facts, base, &bytes, &[base]);
 
         let board = scoreboard(std::slice::from_ref(&snapshot));
         assert_eq!(board.unsupported, 2, "{board:?}");
@@ -2204,7 +2313,7 @@ mod tests {
                 .iter()
                 .map(|destination| destination.destination_va)
                 .collect::<Vec<_>>(),
-            [BASE + 8, far]
+            [base + 8, far]
         );
         assert_eq!(
             audit[0].incoming[0].kind,
@@ -2391,6 +2500,470 @@ mod tests {
             let again =
                 serde_json::to_string(&scoreboard(std::slice::from_ref(&snapshot))).unwrap();
             assert_eq!(again, first);
+        }
+    }
+
+    #[test]
+    fn low_mem_exception_vector_direct_targets_classify_dynamic_mips_with_strict_bounds() {
+        // Bank sits at 0x8000_1000 so low-memory [0x8000_0000, 0x8000_0200)
+        // and its KSEG1 alias [0xA000_0000, 0xA000_0200) are unmapped.
+        let base = 0x8000_1000u32;
+        let jal_zero = 0x0c00_0000u32; // jal 0x8000_0000
+        let jal_gen_exc = 0x0c00_0000 | ((0x8000_0180u32 >> 2) & 0x03ff_ffff);
+        let bytes = asm(&[jal_zero, NOP, jal_gen_exc, NOP, JR_RA, NOP]);
+        let rom = rom_with_bank_at(base, &bytes);
+        let facts = facts_for_at(base, bytes.len() as u32, &[base]);
+        let snapshot = compose_at(&rom, &facts, base, &bytes, &[base]);
+
+        let board = scoreboard(std::slice::from_ref(&snapshot));
+        assert_eq!(board.unsupported, 0, "{board:?}");
+        assert_eq!(
+            board.reason_count(DestinationReason::LowMemExceptionVector),
+            2,
+            "{board:?}"
+        );
+        assert_eq!(board.dynamic_mips, 2, "{board:?}");
+        assert_eq!(
+            board.tally(DestinationClass::DynamicMips).bytes,
+            8,
+            "{board:?}"
+        );
+
+        let geometry = ProgramGeometry::from_snapshots(std::slice::from_ref(&snapshot));
+        for va in [0x8000_0000u32, 0x8000_0180, 0x8000_01fc, 0xa000_0000] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::LowMemExceptionVector,
+                "{va:#010x}"
+            );
+            assert_eq!(reason.class(), DestinationClass::DynamicMips);
+        }
+        // Negative controls: boundary pa == 0x200, OS boot globals 0x300,
+        // pa == 0x400, unaliased pa == 0x418, and KUSEG 0x0000_0000 must
+        // remain OutsideAllMappings (Unsupported).
+        for va in [
+            0x8000_0200u32,
+            0x8000_0300,
+            0x8000_0400,
+            0x8000_0418,
+            0xa000_0200,
+            0x0000_0000,
+        ] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::OutsideAllMappings,
+                "negative control {va:#010x} must stay unsupported"
+            );
+            assert_eq!(reason.class(), DestinationClass::Unsupported);
+        }
+    }
+
+    #[test]
+    fn mapped_physical_alias_classifies_kseg_alias_of_proven_kuseg_bank_as_dynamic_mips() {
+        // KSEG0 stub at [0x8000_0400, 0x8000_0418) falls off its end onto
+        // 0x8000_0418, whose physical address 0x0000_0418 is already proven
+        // under a KUSEG TLB alias bank [0x0010_0418, 0x0010_0428).
+        let stub_base = 0x8000_0400u32;
+        let stub_bytes = asm(&[NOP, NOP, NOP, NOP, NOP, NOP]);
+        assert_eq!(stub_bytes.len(), 0x18);
+        let rom = rom_with_bank_at(stub_base, &stub_bytes);
+        let facts = facts_for_at(stub_base, stub_bytes.len() as u32, &[stub_base]);
+        let mut snapshot = compose_at(&rom, &facts, stub_base, &stub_bytes, &[stub_base]);
+
+        // Attach a proven boot-capture EvaluatedImage mapping KUSEG
+        // [0x0010_0418, 0x0010_0428) to physical RDRAM [0x0000_0418, 0x0000_0428).
+        let kuseg_start = 0x0010_0418u32;
+        let kuseg_len = 0x10u32;
+        let kuseg_end = kuseg_start + kuseg_len;
+        let phys_start = 0x0000_0418u32;
+        let kuseg_receipt = EvaluatedImageReceiptV1 {
+            evaluator: MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: 1_000,
+                rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch,
+                physical_start: phys_start,
+                byte_len: kuseg_len,
+                generation: 0,
+            },
+            source: MaterializedImageSourceV1 {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0,
+                rom_end: ROM_START + stub_bytes.len() as u32,
+                cursor: 0,
+            },
+            source_sha256: "11".repeat(32),
+            output_len: kuseg_len,
+            output_sha256: "22".repeat(32),
+            streams: Vec::new(),
+            trailing_suffix: MaterializedImageSuffixV1 {
+                offset: 0,
+                len: 0,
+                sha256: "33".repeat(32),
+            },
+        };
+        let evaluated_fact = snapshot.facts.insert(Fact::EvaluatedImage {
+            bank: "boot_capture_00100418".into(),
+            va_start: kuseg_start,
+            va_end: kuseg_end,
+            receipt: kuseg_receipt,
+        });
+
+        // Before Proven conclusion, Supported image must NOT grant physical alias.
+        snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_00100418",
+                ProofState::Supported,
+                vec![evaluated_fact],
+                "candidate capture",
+            )
+            .unwrap();
+        assert_eq!(
+            ProgramGeometry::from_snapshots(std::slice::from_ref(&snapshot))
+                .classify_concrete(0x8000_0418),
+            DestinationReason::OutsideAllMappings
+        );
+
+        // Once Proven, KSEG0 0x8000_0418 falls inside PA [0x418, 0x428).
+        snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_00100418",
+                ProofState::Proven,
+                vec![evaluated_fact],
+                "test proven kuseg capture",
+            )
+            .unwrap();
+
+        let board = scoreboard(std::slice::from_ref(&snapshot));
+        assert_eq!(board.unsupported, 0, "{board:?}");
+        assert_eq!(
+            board.reason_count(DestinationReason::MappedPhysicalAlias),
+            1,
+            "{board:?}"
+        );
+        assert_eq!(board.dynamic_mips, 1, "{board:?}");
+        assert_eq!(
+            classified_destinations(std::slice::from_ref(&snapshot)),
+            vec![ClassifiedDestination {
+                va: 0x8000_0418,
+                reason: DestinationReason::MappedPhysicalAlias,
+            }]
+        );
+
+        let geometry = ProgramGeometry::from_snapshots(std::slice::from_ref(&snapshot));
+        for va in [0x8000_0418u32, 0x8000_0424, 0xa000_0418] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::MappedPhysicalAlias,
+                "{va:#010x}"
+            );
+            assert_eq!(reason.class(), DestinationClass::DynamicMips);
+        }
+        // Negative controls: exact end (0x8000_0428), 4 bytes past end
+        // (0x8000_042c), and unrelated KUSEG VA remain OutsideAllMappings.
+        for va in [0x8000_0428u32, 0x8000_042c, 0xa000_0428, 0x0020_0418] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::OutsideAllMappings,
+                "negative control {va:#010x} must stay unsupported"
+            );
+            assert_eq!(reason.class(), DestinationClass::Unsupported);
+        }
+
+        // Negative control: non-RDRAM physical ranges (>= 0x0080_0000) must
+        // never contribute to proven physical RDRAM extents or MappedPhysicalAlias.
+        let non_rdram_receipt = EvaluatedImageReceiptV1 {
+            evaluator: MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: 1_000,
+                rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch,
+                physical_start: 0x0080_0000,
+                byte_len: 0x10,
+                generation: 0,
+            },
+            source: MaterializedImageSourceV1 {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0,
+                rom_end: ROM_START + stub_bytes.len() as u32,
+                cursor: 0,
+            },
+            source_sha256: "11".repeat(32),
+            output_len: 0x10,
+            output_sha256: "22".repeat(32),
+            streams: Vec::new(),
+            trailing_suffix: MaterializedImageSuffixV1 {
+                offset: 0,
+                len: 0,
+                sha256: "33".repeat(32),
+            },
+        };
+        let non_rdram_fact = snapshot.facts.insert(Fact::EvaluatedImage {
+            bank: "non_rdram_bank".into(),
+            va_start: 0x0030_0000,
+            va_end: 0x0030_0010,
+            receipt: non_rdram_receipt,
+        });
+        snapshot
+            .facts
+            .conclude(
+                "bank:non_rdram_bank",
+                ProofState::Proven,
+                vec![non_rdram_fact],
+                "test non-rdram bound",
+            )
+            .unwrap();
+        let geometry = ProgramGeometry::from_snapshots(std::slice::from_ref(&snapshot));
+        assert_eq!(
+            geometry.classify_concrete(0x8080_0000),
+            DestinationReason::OutsideAllMappings
+        );
+    }
+
+    #[test]
+    fn mapped_physical_alias_never_bypasses_into_proven_data() {
+        // 1. KSEG0 -> KSEG1 alias onto a ProvenData / Conflict word inside a
+        //    proven KSEG0 bank must fail closed as IntoProvenData (Unsupported).
+        let base = 0x8000_0400u32;
+        let bytes = asm(&[JR_RA, NOP, NOP, NOP]);
+        let rom = rom_with_bank_at(base, &bytes);
+        let facts = facts_for_at(base, bytes.len() as u32, &[base]);
+        let mut kseg0_snapshot = compose_at(&rom, &facts, base, &bytes, &[base]);
+        kseg0_snapshot.banks[0]
+            .closure
+            .cfg
+            .word_class
+            .insert(base + 8, WordClass::ProvenData);
+        kseg0_snapshot.banks[0]
+            .closure
+            .cfg
+            .word_class
+            .insert(base + 12, WordClass::Conflict);
+
+        let geometry = ProgramGeometry::from_snapshots(std::slice::from_ref(&kseg0_snapshot));
+        assert_eq!(
+            geometry.classify_concrete(0xa000_0400),
+            DestinationReason::MappedPhysicalAlias
+        );
+        for va in [0xa000_0408u32, 0xa000_040c] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::IntoProvenData,
+                "KSEG1 alias {va:#010x} onto proven data/conflict must fail closed"
+            );
+            assert_eq!(reason.class(), DestinationClass::Unsupported);
+        }
+
+        // 2. KSEG0 -> KUSEG boot-capture alias onto a ProvenData / Conflict
+        //    word inside the owning proven KUSEG bank must fail closed as
+        //    IntoProvenData (Unsupported), never MappedPhysicalAlias.
+        let kuseg_start = 0x0010_0418u32;
+        let kuseg_len = 0x10u32;
+        let phys_start = 0x0000_0418u32;
+        let mut kuseg_snapshot = kseg0_snapshot.clone();
+        kuseg_snapshot.banks[0].input.bank = "boot_capture_00100418".into();
+        kuseg_snapshot.banks[0].input.va_start = kuseg_start;
+        kuseg_snapshot.banks[0].input.va_end = kuseg_start + kuseg_len;
+        kuseg_snapshot.banks[0].closure.cfg.word_class = BTreeMap::from([
+            (kuseg_start, WordClass::ProvenCode),
+            (kuseg_start + 4, WordClass::ProvenData),
+            (kuseg_start + 8, WordClass::Conflict),
+        ]);
+        let kuseg_receipt = EvaluatedImageReceiptV1 {
+            evaluator: MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: 1_000,
+                rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch,
+                physical_start: phys_start,
+                byte_len: kuseg_len,
+                generation: 0,
+            },
+            source: MaterializedImageSourceV1 {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0,
+                rom_end: ROM_START + bytes.len() as u32,
+                cursor: 0,
+            },
+            source_sha256: "11".repeat(32),
+            output_len: kuseg_len,
+            output_sha256: "22".repeat(32),
+            streams: Vec::new(),
+            trailing_suffix: MaterializedImageSuffixV1 {
+                offset: 0,
+                len: 0,
+                sha256: "33".repeat(32),
+            },
+        };
+        let evaluated_fact = kuseg_snapshot.facts.insert(Fact::EvaluatedImage {
+            bank: "boot_capture_00100418".into(),
+            va_start: kuseg_start,
+            va_end: kuseg_start + kuseg_len,
+            receipt: kuseg_receipt,
+        });
+        kuseg_snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_00100418",
+                ProofState::Proven,
+                vec![evaluated_fact],
+                "test proven kuseg capture with data words",
+            )
+            .unwrap();
+        // Also verify end-to-end scoreboard fails closed when an authoritative
+        // KSEG0 transfer targets the ProvenData physical alias.
+        let stub_base = 0x8000_0400u32;
+        let jal_data_alias = 0x0c00_0000 | ((0x8000_041cu32 >> 2) & 0x03ff_ffff);
+        let stub_bytes = asm(&[jal_data_alias, NOP, JR_RA, NOP]);
+        let stub_rom = rom_with_bank_at(stub_base, &stub_bytes);
+        let stub_facts = facts_for_at(stub_base, stub_bytes.len() as u32, &[stub_base]);
+        let stub_snapshot = compose_at(&stub_rom, &stub_facts, stub_base, &stub_bytes, &[stub_base]);
+
+        let snapshots = [stub_snapshot, kuseg_snapshot];
+        let geometry = ProgramGeometry::from_snapshots(&snapshots);
+        assert_eq!(
+            geometry.classify_concrete(0x8000_0418),
+            DestinationReason::MappedPhysicalAlias
+        );
+        for va in [0x8000_041cu32, 0x8000_0420, 0xa000_041c] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::IntoProvenData,
+                "KSEG alias {va:#010x} onto KUSEG proven data/conflict must fail closed"
+            );
+            assert_eq!(reason.class(), DestinationClass::Unsupported);
+        }
+        let board = scoreboard(&snapshots);
+        assert_eq!(board.unsupported, 1, "{board:?}");
+        assert_eq!(
+            board.reason_count(DestinationReason::IntoProvenData),
+            1,
+            "{board:?}"
+        );
+        assert_eq!(
+            board.reason_count(DestinationReason::MappedPhysicalAlias),
+            0,
+            "{board:?}"
+        );
+    }
+
+    #[test]
+    fn deterministic_boot_capture_v2_emits_physical_extent_and_matches_v1_alias_rules() {
+        let base = 0x8000_0400u32;
+        let bytes = asm(&[JR_RA, NOP, NOP, NOP]);
+        let rom = rom_with_bank_at(base, &bytes);
+        let facts = facts_for_at(base, bytes.len() as u32, &[base]);
+        let mut v2_snapshot = compose_at(&rom, &facts, base, &bytes, &[base]);
+
+        let kuseg_start = 0x0010_0418u32;
+        let kuseg_len = 0x10u32;
+        let phys_start = 0x0000_0418u32;
+        v2_snapshot.banks[0].input.bank = "boot_capture_v2_00100418".into();
+        v2_snapshot.banks[0].input.va_start = kuseg_start;
+        v2_snapshot.banks[0].input.va_end = kuseg_start + kuseg_len;
+        v2_snapshot.banks[0].closure.cfg.word_class = BTreeMap::from([
+            (kuseg_start, WordClass::ProvenCode),
+            (kuseg_start + 4, WordClass::ProvenData),
+            (kuseg_start + 8, WordClass::Conflict),
+        ]);
+
+        let v2_receipt = EvaluatedImageReceiptV1 {
+            evaluator: MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                instruction_budget: 200_000_000,
+                rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks,
+                input_schedule: crate::boot_capture::BootInputScheduleV1::TitleAdvanceV1,
+                physical_start: phys_start,
+                byte_len: kuseg_len,
+                generation: 1,
+            },
+            source: MaterializedImageSourceV1 {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0,
+                rom_end: ROM_START + bytes.len() as u32,
+                cursor: 0,
+            },
+            source_sha256: "11".repeat(32),
+            output_len: kuseg_len,
+            output_sha256: "22".repeat(32),
+            streams: Vec::new(),
+            trailing_suffix: MaterializedImageSuffixV1 {
+                offset: 0,
+                len: 0,
+                sha256: "33".repeat(32),
+            },
+        };
+        let evaluated_fact = v2_snapshot.facts.insert(Fact::EvaluatedImage {
+            bank: "boot_capture_v2_00100418".into(),
+            va_start: kuseg_start,
+            va_end: kuseg_start + kuseg_len,
+            receipt: v2_receipt,
+        });
+
+        // Supported V2 image must not emit a physical extent or grant alias.
+        v2_snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_v2_00100418",
+                ProofState::Supported,
+                vec![evaluated_fact],
+                "candidate v2 capture",
+            )
+            .unwrap();
+        assert!(!v2_snapshot
+            .proven_physical_rdram_extents()
+            .iter()
+            .any(|e| e.bank == "boot_capture_v2_00100418"));
+        assert_eq!(
+            ProgramGeometry::from_snapshots(std::slice::from_ref(&v2_snapshot))
+                .classify_concrete(0x8000_0418),
+            DestinationReason::OutsideAllMappings
+        );
+
+        // Once Proven, V2 emits its exact ProvenPhysicalRdramExtentV1 and
+        // participates in MappedPhysicalAlias / IntoProvenData identically to V1.
+        v2_snapshot
+            .facts
+            .conclude(
+                "bank:boot_capture_v2_00100418",
+                ProofState::Proven,
+                vec![evaluated_fact],
+                "proven v2 capture",
+            )
+            .unwrap();
+        assert!(v2_snapshot.proven_physical_rdram_extents().contains(
+            &ProvenPhysicalRdramExtentV1 {
+                bank: "boot_capture_v2_00100418".into(),
+                va_start: kuseg_start,
+                phys_start,
+                byte_len: kuseg_len,
+            }
+        ));
+
+        let geometry = ProgramGeometry::from_snapshots(std::slice::from_ref(&v2_snapshot));
+        for va in [0x8000_0418u32, 0xa000_0418, 0x8000_0424] {
+            assert_eq!(
+                geometry.classify_concrete(va),
+                DestinationReason::MappedPhysicalAlias,
+                "V2 alias {va:#010x} must classify as MappedPhysicalAlias"
+            );
+        }
+        for va in [0x8000_041cu32, 0x8000_0420, 0xa000_041c] {
+            let reason = geometry.classify_concrete(va);
+            assert_eq!(
+                reason,
+                DestinationReason::IntoProvenData,
+                "V2 alias {va:#010x} onto ProvenData/Conflict must fail closed"
+            );
+            assert_eq!(reason.class(), DestinationClass::Unsupported);
+        }
+        for va in [0x8000_0428u32, 0x8080_0000] {
+            assert_eq!(
+                geometry.classify_concrete(va),
+                DestinationReason::OutsideAllMappings,
+                "V2 out-of-extent {va:#010x} must stay OutsideAllMappings"
+            );
         }
     }
 }

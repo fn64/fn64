@@ -430,29 +430,23 @@ impl ColdRomReceiptV2 {
                 ),
                 (
                     DestinationClass::DynamicMips,
-                    [
-                        DestinationReason::OpenIndirectSite,
-                        DestinationReason::BoundedIndirectSite,
-                        DestinationReason::MappedNotProvenCode,
-                        DestinationReason::ProvenCodeNoOwner,
-                    ]
-                    .into_iter()
-                    .try_fold(0u64, |total, reason| {
-                        total.checked_add(scoreboard.reason_count(reason))
-                    })
-                    .ok_or(ColdReceiptVerifyError::DynamicMipsReasonTotalOverflow)?,
+                    DestinationReason::ALL
+                        .into_iter()
+                        .filter(|reason| reason.class() == DestinationClass::DynamicMips)
+                        .try_fold(0u64, |total, reason| {
+                            total.checked_add(scoreboard.reason_count(reason))
+                        })
+                        .ok_or(ColdReceiptVerifyError::DynamicMipsReasonTotalOverflow)?,
                 ),
                 (
                     DestinationClass::Unsupported,
-                    [
-                        DestinationReason::IntoProvenData,
-                        DestinationReason::OutsideAllMappings,
-                    ]
-                    .into_iter()
-                    .try_fold(0u64, |total, reason| {
-                        total.checked_add(scoreboard.reason_count(reason))
-                    })
-                    .ok_or(ColdReceiptVerifyError::UnsupportedReasonTotalOverflow)?,
+                    DestinationReason::ALL
+                        .into_iter()
+                        .filter(|reason| reason.class() == DestinationClass::Unsupported)
+                        .try_fold(0u64, |total, reason| {
+                            total.checked_add(scoreboard.reason_count(reason))
+                        })
+                        .ok_or(ColdReceiptVerifyError::UnsupportedReasonTotalOverflow)?,
                 ),
             ];
             if reason_tier_destinations

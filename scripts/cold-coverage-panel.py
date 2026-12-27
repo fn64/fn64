@@ -119,6 +119,8 @@ DESTINATION_REASONS = {
     "bounded_indirect_site",
     "mapped_not_proven_code",
     "proven_code_no_owner",
+    "low_mem_exception_vector",
+    "mapped_physical_alias",
     "into_proven_data",
     "outside_all_mappings",
 }
@@ -600,6 +602,8 @@ def validate_closure(value: Any) -> None:
                 "bounded_indirect_site",
                 "mapped_not_proven_code",
                 "proven_code_no_owner",
+                "low_mem_exception_vector",
+                "mapped_physical_alias",
             )
         ),
         "unsupported": reasons["into_proven_data"] + reasons["outside_all_mappings"],
