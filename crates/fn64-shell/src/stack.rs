@@ -210,10 +210,59 @@ fn hud_renderer_flag(active_renderer: &str) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudSample {
     pub fps: f64,
+    pub interval_p50_ms: f64,
     pub pump_p50_ms: f64,
     pub pump_p95_ms: f64,
     pub pump_max_ms: f64,
     pub samples: usize,
+}
+
+/// Why a frame is currently presenting at native 1× when a higher presentation
+/// resolution scale (2× / 4×) was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleFallbackReason {
+    NonWgpuRenderer,
+    DiagnosticMode,
+    Priming,
+    WarmingUp,
+    Resyncing,
+    Unavailable(fn64_render::PresentationGeometryUnavailable),
+}
+
+impl ScaleFallbackReason {
+    pub const fn label(self) -> &'static str {
+        use fn64_render::PresentationGeometryUnavailable;
+        match self {
+            Self::NonWgpuRenderer => "non-wgpu",
+            Self::DiagnosticMode => "diagnostic",
+            Self::Priming => "priming",
+            Self::WarmingUp => "warming up",
+            Self::Resyncing => "resyncing",
+            Self::Unavailable(PresentationGeometryUnavailable::NotRequested) => "not requested",
+            Self::Unavailable(PresentationGeometryUnavailable::AwaitingPublishedTarget) => {
+                "awaiting target"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::UnsupportedTask) => {
+                "unsupported scene"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::UnsupportedScanout) => {
+                "unsupported scanout"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::GuestFramebufferChanged) => {
+                "CPU fb write"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::GpuRenderFailed) => {
+                "GPU render failed"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::SettingChanged) => "setting changed",
+            Self::Unavailable(PresentationGeometryUnavailable::Pending) => "pending",
+            Self::Unavailable(PresentationGeometryUnavailable::Superseded) => "superseded",
+            Self::Unavailable(PresentationGeometryUnavailable::WorkerUnavailable) => {
+                "worker unavailable"
+            }
+            Self::Unavailable(PresentationGeometryUnavailable::TimedOut) => "timed out",
+        }
+    }
 }
 
 impl HudSample {
@@ -316,6 +365,7 @@ impl HudTiming {
             } else {
                 0.0
             },
+            interval_p50_ms: interval_p50,
             pump_p50_ms: nearest_rank(&pumps, 50),
             pump_p95_ms: nearest_rank(&pumps, 95),
             pump_max_ms: *pumps.last().expect("filled >= MINIMUM > 0"),
@@ -480,6 +530,7 @@ mod tests {
     fn the_live_line_labels_pump_cost_and_shows_a_distribution() {
         let line = HudSample {
             fps: 59.9,
+            interval_p50_ms: 16.7,
             pump_p50_ms: 4.4,
             pump_p95_ms: 9.1,
             pump_max_ms: 21.0,
@@ -535,6 +586,7 @@ mod tests {
             "20 ms intervals are 50 fps, got {}",
             sample.fps
         );
+        assert_eq!(sample.interval_p50_ms, 20.0);
         assert_eq!(sample.pump_p50_ms, 5.0);
         assert_eq!(sample.pump_max_ms, 5.0);
         assert_eq!(sample.samples, 40);
@@ -608,5 +660,21 @@ mod tests {
             .sample(start + HUD_REFRESH)
             .expect("still has samples");
         assert_ne!(refreshed, first, "the refresh must actually recompute");
+    }
+
+    #[test]
+    fn scale_fallback_reason_labels_cover_renderer_and_diagnostic_modes() {
+        assert_eq!(ScaleFallbackReason::NonWgpuRenderer.label(), "non-wgpu");
+        assert_eq!(ScaleFallbackReason::DiagnosticMode.label(), "diagnostic");
+        assert_eq!(ScaleFallbackReason::Priming.label(), "priming");
+        assert_eq!(ScaleFallbackReason::WarmingUp.label(), "warming up");
+        assert_eq!(ScaleFallbackReason::Resyncing.label(), "resyncing");
+        assert_eq!(
+            ScaleFallbackReason::Unavailable(
+                fn64_render::PresentationGeometryUnavailable::UnsupportedScanout
+            )
+            .label(),
+            "unsupported scanout"
+        );
     }
 }

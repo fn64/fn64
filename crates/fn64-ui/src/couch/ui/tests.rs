@@ -1,7 +1,7 @@
 use super::*;
 use crate::couch::{
     ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LaunchCard, LaunchStage, LinkQuality,
-    MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
+    LiveStats, MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
     SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
 };
 
@@ -998,4 +998,89 @@ fn joining_takes_a_code_or_a_whole_room_link() {
         home_frame(&mut ui, &home()).commands,
         [CouchCommand::JoinRoom { code: link }]
     );
+}
+
+#[test]
+fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() {
+    let mut ui = CouchUi::new();
+    let active_snapshot = GameSnapshot {
+        engine: EngineMode::LocalNativeAot,
+        save_chip: Some("EEPROM 4K"),
+        live_stats: Some(LiveStats {
+            present_fps: Some(60.0),
+            vi_fps: Some(59.9),
+            frame_time_ms: Some(16.7),
+            requested_scale: 4,
+            actual_scale: 4,
+            scale_fallback_reason: None,
+        }),
+        ..game()
+    };
+
+    // Visible on every drawer tab, strictly inside the right-hand side panel.
+    for tab in [
+        DrawerTab::Couch,
+        DrawerTab::Saves,
+        DrawerTab::VisualsAndMods,
+        DrawerTab::Export,
+    ] {
+        ui.select_drawer_tab(tab);
+        let frame = game_frame(&mut ui, &active_snapshot);
+        for clipped in &frame.full_output.shapes {
+            let painted = clipped
+                .shape
+                .visual_bounding_rect()
+                .intersect(clipped.clip_rect);
+            assert!(
+                !painted.is_positive() || painted.left() >= 1200.0 - 1.0,
+                "tab {tab:?}: shape at {painted:?} overlaps the game viewport"
+            );
+        }
+        for expected in [
+            "LIVE STATS · EEPROM 4K",
+            "60 fps · 59.9 VI/s · 16.7 ms",
+            "Static AOT",
+            "4x -> 4x",
+        ] {
+            assert!(
+                label(&frame, expected).is_some(),
+                "tab {tab:?}: missing live stat {expected:?}"
+            );
+        }
+    }
+
+    // Fallback state shows requested -> actual with reason, and Dynamic mode.
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    let fallback_snapshot = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        save_chip: Some("SRAM"),
+        live_stats: Some(LiveStats {
+            present_fps: Some(58.0),
+            vi_fps: Some(60.0),
+            frame_time_ms: Some(16.7),
+            requested_scale: 4,
+            actual_scale: 1,
+            scale_fallback_reason: Some("unsupported scene"),
+        }),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &fallback_snapshot);
+    for expected in [
+        "LIVE STATS · SRAM",
+        "58 fps · 60.0 VI/s · 16.7 ms",
+        "Dynamic",
+        "4x -> 1x (fallback: unsupported scene)",
+    ] {
+        assert!(
+            label(&frame, expected).is_some(),
+            "missing fallback stat {expected:?}"
+        );
+    }
+
+    // Collapsing the drawer removes all live stats (never overlaid on game).
+    ui.toggle_drawer();
+    let collapsed = game_frame(&mut ui, &fallback_snapshot);
+    assert!(label(&collapsed, "LIVE STATS · SRAM").is_none());
+    assert!(label(&collapsed, "Dynamic").is_none());
+    assert!(label(&collapsed, "4x -> 1x (fallback: unsupported scene)").is_none());
 }

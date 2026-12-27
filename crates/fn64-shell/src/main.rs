@@ -1053,6 +1053,7 @@ mod game {
         /// latched, so the full framebuffer line is presented (not cropped).
         fb_width: usize,
         staged_render_scale: u32,
+        staged_scale_fallback: Option<crate::stack::ScaleFallbackReason>,
         geometry_playback: crate::geometry_playback::GeometryPlayback,
         field_history: crate::present::field::FieldHistory,
         geometry_submitted: [u64; 3],
@@ -2521,6 +2522,7 @@ mod game {
                 present_cache_mode,
                 fb_width: FB_WIDTH,
                 staged_render_scale: 1,
+                staged_scale_fallback: None,
                 geometry_playback: Default::default(),
                 field_history: Default::default(),
                 geometry_submitted: [0; 3],
@@ -3608,6 +3610,26 @@ mod game {
                     fn64_abi::vi_field_interval().unwrap_or(0),
                 ))
             };
+            let resolve_fallback = |playback: &crate::geometry_playback::GeometryPlayback,
+                                    requested: u32,
+                                    actual: u32,
+                                    has_geometry_control: bool,
+                                    native_diagnostic: bool| {
+                use crate::stack::ScaleFallbackReason;
+                if requested <= 1 || actual >= requested {
+                    None
+                } else if !has_geometry_control {
+                    Some(ScaleFallbackReason::NonWgpuRenderer)
+                } else if native_diagnostic {
+                    Some(ScaleFallbackReason::DiagnosticMode)
+                } else {
+                    playback
+                        .current_fallback()
+                        .or_else(|| playback.last_native_reason.map(ScaleFallbackReason::Unavailable))
+                        .or(Some(ScaleFallbackReason::Priming))
+                }
+            };
+            let has_geometry_control = self.video.geometry_control.is_some();
             let stage = match selection {
                 FrameChoice::Buffered(field) => {
                     if let Ok(image) = field.presentation_geometry() {
@@ -3621,9 +3643,17 @@ mod game {
                             );
                         }
                         self.staged_render_scale = requested;
+                        self.staged_scale_fallback = None;
                         self.staged_geometry_field = Some(field.share_native_field());
                     } else {
                         self.staged_render_scale = 1;
+                        self.staged_scale_fallback = resolve_fallback(
+                            &self.geometry_playback,
+                            requested,
+                            1,
+                            has_geometry_control,
+                            native_diagnostic,
+                        );
                         self.staged_geometry_field = None;
                     }
                     post_vi(field)
@@ -3633,6 +3663,13 @@ mod game {
                         && (!reuse_resident_post_vi || self.staged_render_scale != 1) =>
                 {
                     self.staged_render_scale = 1;
+                    self.staged_scale_fallback = resolve_fallback(
+                        &self.geometry_playback,
+                        requested,
+                        1,
+                        has_geometry_control,
+                        native_diagnostic,
+                    );
                     self.staged_geometry_field = None;
                     post_vi(current_field.take().expect("checked is_some above"))
                 }
@@ -3641,6 +3678,13 @@ mod game {
                         && (!reuse_owned_rgba || self.staged_render_scale != 1) =>
                 {
                     self.staged_render_scale = 1;
+                    self.staged_scale_fallback = resolve_fallback(
+                        &self.geometry_playback,
+                        requested,
+                        1,
+                        has_geometry_control,
+                        native_diagnostic,
+                    );
                     self.staged_geometry_field = None;
                     #[cfg(feature = "field-costs")]
                     let _cost = fn64_runtime::field_costs::picture(
@@ -3653,7 +3697,17 @@ mod game {
                         height: self.fb_height as u32,
                     }
                 }
-                FrameChoice::Hold | FrameChoice::Current => Stage::Keep,
+                FrameChoice::Hold => Stage::Keep,
+                FrameChoice::Current => {
+                    self.staged_scale_fallback = resolve_fallback(
+                        &self.geometry_playback,
+                        requested,
+                        self.staged_render_scale,
+                        has_geometry_control,
+                        native_diagnostic,
+                    );
+                    Stage::Keep
+                }
             };
             // The identity consumers of a successful submission, decided now:
             // the window reports success later, and only this thread holds
@@ -3676,11 +3730,12 @@ mod game {
             drop(rgba_hash);
             self.frame_seq += 1;
             let seq = self.frame_seq;
-            let hud_line = self.video.hud_visible().then(|| {
-                self.hud_timing
-                    .sample(std::time::Instant::now())
-                    .map(|sample| sample.line())
-            });
+            let timing_sample = self.hud_timing.sample(std::time::Instant::now());
+            let hud_line = self
+                .video
+                .hud_visible()
+                .then(|| timing_sample.map(|sample| sample.line()))
+                .flatten();
             let picture_at = if matches!(stage, Stage::Keep) {
                 self.last_presented.as_ref().and_then(|r| r.picture_at)
             } else {
@@ -3728,7 +3783,9 @@ mod game {
                 stage,
                 field_camera: self.video.field_camera,
                 staged_render_scale: self.staged_render_scale,
-                hud_line: hud_line.flatten(),
+                scale_fallback: self.staged_scale_fallback,
+                timing_sample,
+                hud_line,
                 heartbeat_due,
                 record,
                 debug_telemetry,

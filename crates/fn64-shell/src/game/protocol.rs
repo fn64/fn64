@@ -63,6 +63,13 @@ pub(super) struct FramePayload {
     pub stage: Stage,
     pub field_camera: CameraAspect,
     pub staged_render_scale: u32,
+    /// Why this field dropped back to native 1× when a higher presentation
+    /// scale was requested; `None` when native was requested or the requested
+    /// scale is active.
+    pub scale_fallback: Option<crate::stack::ScaleFallbackReason>,
+    /// Throttled (4 Hz) VI-field timing sample computed on `fn64-emu` for the
+    /// side-panel live stats readout.
+    pub timing_sample: Option<crate::stack::HudSample>,
     /// The F3 HUD's live timing line, sampled on `fn64-emu`.
     pub hud_line: Option<String>,
     /// This field carries the next presentation heartbeat; the window reads

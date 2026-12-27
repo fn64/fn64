@@ -1,4 +1,5 @@
 //! Bounded playout for optional GPU fields. The producer and the window advance independently.
+use crate::stack::ScaleFallbackReason;
 use crate::video_config::CameraAspect;
 use fn64_render::{PresentationGeometryUnavailable, PresentedPostViField};
 use fn64_render_wgpu::{GeometryTraceSelect, PresentationGeometryControl};
@@ -71,6 +72,7 @@ pub struct GeometryPlayback {
     shown: u64,
     pub eligible: u64,
     pub last_native_reason: Option<PresentationGeometryUnavailable>,
+    current_fallback: Option<ScaleFallbackReason>,
     pub enhanced: u64,
     pub native: u64,
     pub held: u64,
@@ -88,6 +90,11 @@ impl GeometryPlayback {
         self.displayed_tick = None;
         self.mode = None;
         self.recovery = Recovery::default();
+        self.current_fallback = None;
+    }
+
+    pub fn current_fallback(&self) -> Option<ScaleFallbackReason> {
+        self.current_fallback
     }
 
     pub fn due(&self) -> Option<&PresentedPostViField> {
@@ -211,6 +218,7 @@ impl GeometryPlayback {
         }) = self.pending.replace(next)
         else {
             self.displayed_tick = Some(tick(current));
+            self.current_fallback = Some(ScaleFallbackReason::Priming);
             return FrameChoice::Current;
         };
 
@@ -222,6 +230,7 @@ impl GeometryPlayback {
         {
             self.recovery.miss();
             self.displayed_tick = Some(tick(current));
+            self.current_fallback = Some(ScaleFallbackReason::Resyncing);
             return FrameChoice::Current;
         }
 
@@ -231,6 +240,7 @@ impl GeometryPlayback {
         if let Some(reason) = refusal {
             self.unavailable += 1;
             self.last_native_reason = Some(reason);
+            self.current_fallback = Some(ScaleFallbackReason::Unavailable(reason));
             self.recovery.miss();
         } else if let Some(field) = completed.filter(|field| field.same_native_field(&due)) {
             match field.presentation_geometry() {
@@ -239,9 +249,11 @@ impl GeometryPlayback {
                         *completion = 1;
                         self.displayed_tick = Some(tick(&due));
                         self.enhanced += 1;
+                        self.current_fallback = None;
                         return FrameChoice::Buffered(field);
                     }
                     self.warming += 1;
+                    self.current_fallback = Some(ScaleFallbackReason::WarmingUp);
                     *completion = 8;
                 }
                 other => {
@@ -253,12 +265,14 @@ impl GeometryPlayback {
                     *completion = code;
                     self.rejected += 1;
                     self.last_native_reason = Some(reason);
+                    self.current_fallback = Some(ScaleFallbackReason::Unavailable(reason));
                     self.recovery.miss();
                 }
             }
         } else {
             self.late += 1;
             self.last_native_reason = Some(Reason::TimedOut);
+            self.current_fallback = Some(ScaleFallbackReason::Unavailable(Reason::TimedOut));
             self.recovery.miss();
         }
 
@@ -561,5 +575,63 @@ pub(crate) mod tests {
         .unwrap()));
         select(&mut buffer, 4, Some(wrong_scale), &mut code);
         assert_eq!(code, 4);
+    }
+
+    #[test]
+    fn current_fallback_tracks_priming_warming_active_and_refusals() {
+        use PresentationGeometryUnavailable::{TimedOut, UnsupportedTask};
+
+        let mut buffer = GeometryPlayback::default();
+        let mut previous = field(0);
+
+        // Initial field primes the 1-field pipeline.
+        let _ = choose(&mut buffer, &previous, None);
+        assert_eq!(buffer.current_fallback(), Some(ScaleFallbackReason::Priming));
+
+        // Warming up until PRIME consecutive on-time results arrive.
+        for i in 1..u64::from(PRIME) {
+            let current = field(i * 10);
+            let _ = choose(&mut buffer, &current, Some(complete(&previous)));
+            assert_eq!(
+                buffer.current_fallback(),
+                Some(ScaleFallbackReason::WarmingUp),
+                "field {i} should report warming up"
+            );
+            previous = current;
+        }
+
+        // At PRIME, enhanced scale is active -> fallback clears to None.
+        let active = field(u64::from(PRIME) * 10);
+        let choice = choose(&mut buffer, &active, Some(complete(&previous)));
+        assert!(enhanced(&choice));
+        assert_eq!(buffer.current_fallback(), None);
+
+        // Held redraw preserves the active state.
+        let hold = buffer.select(None, None, 2, 1, CameraAspect::Original, 10);
+        assert!(matches!(hold, FrameChoice::Hold));
+        assert_eq!(buffer.current_fallback(), None);
+
+        // Missing completion reports TimedOut.
+        let late_tick = field((u64::from(PRIME) + 1) * 10);
+        let _ = choose(&mut buffer, &late_tick, None);
+        assert_eq!(
+            buffer.current_fallback(),
+            Some(ScaleFallbackReason::Unavailable(TimedOut))
+        );
+
+        // UnsupportedTask queued on the previous field reports UnsupportedTask.
+        let mut unsupported = field((u64::from(PRIME) + 2) * 10);
+        unsupported.set_presentation_geometry(Err(UnsupportedTask));
+        let _ = choose(&mut buffer, &unsupported, Some(complete(&late_tick)));
+        let after_unsupported = field((u64::from(PRIME) + 3) * 10);
+        let _ = choose(&mut buffer, &after_unsupported, None);
+        assert_eq!(
+            buffer.current_fallback(),
+            Some(ScaleFallbackReason::Unavailable(UnsupportedTask))
+        );
+        assert_eq!(
+            buffer.current_fallback().map(ScaleFallbackReason::label),
+            Some("unsupported scene")
+        );
     }
 }

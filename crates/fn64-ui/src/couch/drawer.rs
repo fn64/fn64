@@ -4,17 +4,20 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, PortOccupant, RoomPhase, ViewFilter,
+    InternalResolution, LiveStats, PortOccupant, RoomPhase, ViewFilter,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_saves_tab, SaveCardsState};
-use super::theme::{ALERT, CANVAS, EMERALD, HAIRLINE, TEXT_MUTED};
+use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
     automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
     segmented, tab, COMPILE_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
+/// Fixed height reserved at the bottom of the side panel for the live stats
+/// card so fallback reasons never cause vertical layout jumps.
+const LIVE_STATS_HEIGHT: f32 = 112.0;
 
 #[derive(Debug, Default)]
 pub(super) struct DrawerState {
@@ -60,10 +63,25 @@ pub(super) fn draw_drawer(
     hline(ui, rect, ui.cursor().top());
     ui.add_space(6.0);
 
-    match state.tab {
-        DrawerTab::Couch => draw_couch_tab(ui, snapshot, state, commands),
+    let (body_rect, stats_rect) = if snapshot.live_stats.is_some() {
+        let available = ui.available_rect_before_wrap();
+        let split = (available.bottom() - LIVE_STATS_HEIGHT).max(available.top());
+        (
+            Rect::from_min_max(available.min, egui::pos2(available.right(), split)),
+            Some(Rect::from_min_max(
+                egui::pos2(available.left(), split),
+                available.max,
+            )),
+        )
+    } else {
+        (ui.available_rect_before_wrap(), None)
+    };
+
+    let mut body_ui = child_at(ui, body_rect);
+    let ptt_held = match state.tab {
+        DrawerTab::Couch => draw_couch_tab(&mut body_ui, snapshot, state, commands),
         DrawerTab::Saves => {
-            scroll(ui, "fn64-drawer-saves", |ui| {
+            scroll(&mut body_ui, "fn64-drawer-saves", |ui| {
                 draw_saves_tab(
                     ui,
                     snapshot.save_states.as_ref(),
@@ -74,18 +92,24 @@ pub(super) fn draw_drawer(
             false
         }
         DrawerTab::VisualsAndMods => {
-            scroll(ui, "fn64-drawer-visuals", |ui| {
+            scroll(&mut body_ui, "fn64-drawer-visuals", |ui| {
                 draw_visuals_tab(ui, snapshot, hovering_file, commands);
             });
             false
         }
         DrawerTab::Export => {
-            scroll(ui, "fn64-drawer-export", |ui| {
+            scroll(&mut body_ui, "fn64-drawer-export", |ui| {
                 draw_export_tab(ui, snapshot, commands);
             });
             false
         }
+    };
+
+    if let (Some(stats_rect), Some(stats)) = (stats_rect, snapshot.live_stats) {
+        draw_live_stats_panel(ui, rect, stats_rect, snapshot, stats);
     }
+
+    ptt_held
 }
 
 fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
@@ -101,8 +125,13 @@ fn draw_couch_tab(
     state: &mut DrawerState,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
-    // Composer and telemetry stay pinned; players and chat share the rest.
-    let footer_height = 84.0;
+    // Composer stays pinned; players and chat share the rest. When `live_stats`
+    // is pinned at the bottom of the whole drawer, the legacy pill is omitted.
+    let footer_height = if snapshot.live_stats.is_some() {
+        44.0
+    } else {
+        84.0
+    };
     let available = ui.available_rect_before_wrap();
     let split = (available.bottom() - footer_height).max(available.top());
     let upper = Rect::from_min_max(available.min, egui::pos2(available.right(), split));
@@ -209,8 +238,117 @@ fn draw_couch_tab(
     ui.add_space(6.0);
     let in_room = snapshot.room.is_some();
     chat_composer(ui, in_room, &mut state.chat_input, commands);
-    telemetry_pill(ui, snapshot);
+    if snapshot.live_stats.is_none() {
+        telemetry_pill(ui, snapshot);
+    }
     ptt_held
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaleTone {
+    Normal,
+    Active,
+    Fallback,
+}
+
+fn format_rate_line(stats: &LiveStats<'_>) -> String {
+    let fps = stats
+        .present_fps
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "-- fps".to_owned(), |v| format!("{v:.0} fps"));
+    let vi = stats
+        .vi_fps
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "-- VI/s".to_owned(), |v| format!("{v:.1} VI/s"));
+    let ms = stats
+        .frame_time_ms
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "-- ms".to_owned(), |v| format!("{v:.1} ms"));
+    format!("{fps} · {vi} · {ms}")
+}
+
+fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
+    let req = stats.requested_scale.max(1);
+    let act = stats.actual_scale.max(1);
+    if req <= 1 {
+        ("1x (native)".to_owned(), ScaleTone::Normal)
+    } else if act >= req {
+        (format!("{req}x -> {act}x"), ScaleTone::Active)
+    } else if let Some(reason) = stats.scale_fallback_reason {
+        (
+            format!("{req}x -> {act}x (fallback: {reason})"),
+            ScaleTone::Fallback,
+        )
+    } else {
+        (format!("{req}x -> {act}x (fallback)"), ScaleTone::Fallback)
+    }
+}
+
+fn draw_live_stats_panel(
+    ui: &mut Ui,
+    drawer_rect: Rect,
+    stats_rect: Rect,
+    snapshot: &GameSnapshot<'_>,
+    stats: LiveStats<'_>,
+) {
+    hline(ui, drawer_rect, stats_rect.top());
+    let inner = Rect::from_min_max(
+        egui::pos2(stats_rect.left(), stats_rect.top() + 6.0),
+        stats_rect.max,
+    );
+    let mut panel = child_at(ui, inner);
+    let ui = &mut panel;
+    let header = match snapshot.save_chip {
+        Some(chip) if !chip.is_empty() => format!("LIVE STATS · {chip}"),
+        _ => "LIVE STATS".to_owned(),
+    };
+    let rate_text = format_rate_line(&stats);
+    let rate_measured = stats.present_fps.is_some()
+        || stats.vi_fps.is_some()
+        || stats.frame_time_ms.is_some();
+    let (scale_text, scale_tone) = format_scale_line(&stats);
+    let scale_color = match scale_tone {
+        ScaleTone::Normal => TEXT,
+        ScaleTone::Active => EMERALD,
+        ScaleTone::Fallback => AMBER,
+    };
+
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(RichText::new(header).small().strong().color(TEXT_MUTED));
+            ui.label(
+                RichText::new(rate_text)
+                    .monospace()
+                    .small()
+                    .color(if rate_measured { TEXT } else { TEXT_MUTED }),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Engine").small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(snapshot.engine.stats_label())
+                        .monospace()
+                        .small()
+                        .color(TEXT),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Scale").small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(scale_text)
+                        .monospace()
+                        .small()
+                        .color(scale_color),
+                );
+            });
+        });
 }
 
 fn telemetry_pill(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {

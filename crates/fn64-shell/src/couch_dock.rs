@@ -9,9 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
-    GameAspect, GameSnapshot, InternalResolution, NativeStatus, PortOccupant, SaveStates,
-    SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter, ViewportRect,
-    VisualsState,
+    GameAspect, GameSnapshot, InternalResolution, LiveStats, NativeStatus, PortOccupant,
+    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
+    ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -19,13 +19,17 @@ use crate::leave::Warnings;
 use crate::room_ui::{room_command, RoomScreen};
 use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
 use crate::save_states::{age, BoardAvailability, BoardSnapshot, Notice, SaveStateBoard};
+use crate::stack::{HudSample, ScaleFallbackReason};
 use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
 
 const NOTE_HISTORY: usize = 20;
 const TOAST_TIME: Duration = Duration::from_secs(2);
 /// Failures say why, so they stay long enough to read.
 const FAILED_TOAST_TIME: Duration = Duration::from_secs(5);
-const FPS_WINDOW: Duration = Duration::from_secs(1);
+/// Rolling window for presented host FPS (2 Hz cadence, smooth against single-frame jitter).
+const FPS_WINDOW: Duration = Duration::from_millis(500);
+/// Side-panel live stats refresh interval (4 Hz: readable and zero-jank).
+const STATS_REFRESH: Duration = Duration::from_millis(250);
 
 /// Host facts the drawer shows that the dock does not own.
 pub struct DockHost<'a> {
@@ -38,6 +42,78 @@ pub struct DockHost<'a> {
     pub in_match: bool,
     pub save_states: &'a SaveStateBoard,
     pub state_slot: StateSlot,
+    pub timing_sample: Option<HudSample>,
+    pub actual_scale: u32,
+    pub scale_fallback: Option<ScaleFallbackReason>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct PublishedLiveStats {
+    present_fps: Option<f32>,
+    vi_fps: Option<f32>,
+    frame_time_ms: Option<f32>,
+    requested_scale: u32,
+    actual_scale: u32,
+    scale_fallback: Option<ScaleFallbackReason>,
+}
+
+impl PublishedLiveStats {
+    fn as_ui(self) -> LiveStats<'static> {
+        LiveStats {
+            present_fps: self.present_fps,
+            vi_fps: self.vi_fps,
+            frame_time_ms: self.frame_time_ms,
+            requested_scale: self.requested_scale,
+            actual_scale: self.actual_scale,
+            scale_fallback_reason: self.scale_fallback.map(ScaleFallbackReason::label),
+        }
+    }
+}
+
+/// Throttles side-panel stats publication to [`STATS_REFRESH`] (4 Hz) so
+/// live telemetry never churns UI strings at 60 Hz or hurts frame pacing.
+#[derive(Debug, Default)]
+struct LiveStatsThrottle {
+    last_published: Option<Instant>,
+    published: PublishedLiveStats,
+    publishes: u64,
+}
+
+impl LiveStatsThrottle {
+    fn sample(
+        &mut self,
+        visible: bool,
+        now: Instant,
+        present_fps: Option<f32>,
+        timing: Option<HudSample>,
+        requested_scale: u32,
+        actual_scale: u32,
+        scale_fallback: Option<ScaleFallbackReason>,
+    ) -> LiveStats<'static> {
+        if !visible {
+            return self.published.as_ui();
+        }
+        let requested_changed =
+            self.last_published.is_some() && self.published.requested_scale != requested_scale;
+        let due = self
+            .last_published
+            .is_none_or(|last| now.duration_since(last) >= STATS_REFRESH);
+        if due || requested_changed {
+            self.last_published = Some(now);
+            self.published = PublishedLiveStats {
+                present_fps,
+                vi_fps: timing.map(|s| s.fps as f32),
+                frame_time_ms: timing.map(|s| s.interval_p50_ms as f32),
+                requested_scale,
+                actual_scale,
+                scale_fallback: (requested_scale > 1 && actual_scale < requested_scale)
+                    .then_some(scale_fallback)
+                    .flatten(),
+            };
+            self.publishes += 1;
+        }
+        self.published.as_ui()
+    }
 }
 
 
@@ -87,6 +163,7 @@ pub struct CouchDock {
     frames: u32,
     frames_since: Instant,
     fps: Option<f32>,
+    stats: LiveStatsThrottle,
     toasts: Toasts,
     /// What the prepared frame says. Nothing while suspended.
     warnings: Warnings,
@@ -107,6 +184,7 @@ impl CouchDock {
             frames: 0,
             frames_since: Instant::now(),
             fps: None,
+            stats: LiveStatsThrottle::default(),
             toasts: Toasts::default(),
             warnings: Warnings::new(),
             preview: PreviewSampler::default(),
@@ -226,12 +304,16 @@ impl CouchDock {
 
     /// Count one freshly presented guest frame.
     pub fn count_frame(&mut self) {
+        self.count_frame_at(Instant::now());
+    }
+
+    fn count_frame_at(&mut self, now: Instant) {
         self.frames += 1;
-        let elapsed = self.frames_since.elapsed();
+        let elapsed = now.saturating_duration_since(self.frames_since);
         if elapsed >= FPS_WINDOW {
             self.fps = Some(self.frames as f32 / elapsed.as_secs_f32());
             self.frames = 0;
-            self.frames_since = Instant::now();
+            self.frames_since = now;
         }
     }
 
@@ -323,6 +405,15 @@ impl CouchDock {
             busy: b.busy,
         });
         let warning = standing_warning(&board);
+        let live_stats = self.stats.sample(
+            self.visible(),
+            Instant::now(),
+            self.fps,
+            host.timing_sample,
+            host.video.game_resolution().factor(),
+            host.actual_scale.max(1),
+            host.scale_fallback,
+        );
         let snapshot = GameSnapshot {
             save_states: Some(SaveStates {
                 availability,
@@ -352,6 +443,7 @@ impl CouchDock {
             frame_rate: Some(crate::overlay::frame_rate_to_ui(
                 host.video.effective_frame_rate(),
             )),
+            live_stats: Some(live_stats),
             ..GameSnapshot::default()
         };
         let frame = self.ui.run_game(size, scale, &snapshot);
@@ -637,6 +729,92 @@ mod tests {
         assert_eq!(capture_calls, 3);
     }
 
+    #[test]
+    fn live_stats_throttle_caps_at_4_hz_skips_hidden_drawer_and_tracks_scale_fallback() {
+        let mut throttle = LiveStatsThrottle::default();
+        let t0 = Instant::now();
+        let sample60 = HudSample {
+            fps: 60.0,
+            interval_p50_ms: 16.7,
+            pump_p50_ms: 4.1,
+            pump_p95_ms: 6.2,
+            pump_max_ms: 9.0,
+            samples: 60,
+        };
+        let sample30 = HudSample {
+            fps: 30.0,
+            interval_p50_ms: 33.3,
+            pump_p50_ms: 12.0,
+            pump_p95_ms: 15.0,
+            pump_max_ms: 20.0,
+            samples: 60,
+        };
+
+        // Hidden drawer does zero publication work.
+        let _ = throttle.sample(false, t0, Some(60.0), Some(sample60), 4, 4, None);
+        assert_eq!(throttle.publishes, 0);
+
+        // First visible frame publishes immediately.
+        let first = throttle.sample(true, t0, Some(60.0), Some(sample60), 4, 4, None);
+        assert_eq!(throttle.publishes, 1);
+        assert_eq!(first.present_fps, Some(60.0));
+        assert_eq!(first.vi_fps, Some(60.0));
+        assert_eq!(first.frame_time_ms, Some(16.7));
+        assert_eq!(first.requested_scale, 4);
+        assert_eq!(first.actual_scale, 4);
+        assert_eq!(first.scale_fallback_reason, None);
+
+        // Mid-interval frames (< 250 ms) keep the latched readout (zero churn).
+        let mid = throttle.sample(
+            true,
+            t0 + Duration::from_millis(120),
+            Some(30.0),
+            Some(sample30),
+            4,
+            1,
+            Some(ScaleFallbackReason::Unavailable(
+                fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
+            )),
+        );
+        assert_eq!(throttle.publishes, 1);
+        assert_eq!(mid, first);
+
+        // At 250 ms (4 Hz), the fallback reason and updated timing publish.
+        let refreshed = throttle.sample(
+            true,
+            t0 + STATS_REFRESH,
+            Some(30.0),
+            Some(sample30),
+            4,
+            1,
+            Some(ScaleFallbackReason::Unavailable(
+                fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
+            )),
+        );
+        assert_eq!(throttle.publishes, 2);
+        assert_eq!(refreshed.present_fps, Some(30.0));
+        assert_eq!(refreshed.vi_fps, Some(30.0));
+        assert_eq!(refreshed.frame_time_ms, Some(33.3));
+        assert_eq!(refreshed.requested_scale, 4);
+        assert_eq!(refreshed.actual_scale, 1);
+        assert_eq!(refreshed.scale_fallback_reason, Some("unsupported scene"));
+
+        // Changing requested scale reflects immediately without waiting 250 ms.
+        let rescaled = throttle.sample(
+            true,
+            t0 + STATS_REFRESH + Duration::from_millis(16),
+            Some(30.0),
+            Some(sample30),
+            1,
+            1,
+            Some(ScaleFallbackReason::Priming),
+        );
+        assert_eq!(throttle.publishes, 3);
+        assert_eq!(rescaled.requested_scale, 1);
+        assert_eq!(rescaled.actual_scale, 1);
+        assert_eq!(rescaled.scale_fallback_reason, None);
+    }
+
     fn synthetic_scene_thumb(hue: u8) -> Thumbnail {
         let mut rgba = vec![0u8; crate::save_preview::THUMBNAIL_RGBA_LEN];
         for y in 0..crate::save_preview::THUMBNAIL_HEIGHT {
@@ -711,6 +889,9 @@ mod tests {
             in_match: false,
             save_states: &board,
             state_slot: StateSlot::One,
+            timing_sample: None,
+            actual_scale: 1,
+            scale_fallback: None,
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.

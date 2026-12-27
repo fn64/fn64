@@ -252,6 +252,33 @@ impl EngineMode {
             Self::LocalNativeAot => "Local Native AOT",
         }
     }
+
+    /// Short mode label shown in the compact side-panel live stats readout.
+    pub const fn stats_label(self) -> &'static str {
+        match self {
+            Self::InstantPlay => "Dynamic",
+            Self::LocalNativeAot => "Static AOT",
+        }
+    }
+}
+
+/// Live performance and presentation-scale readout rendered in the side panel
+/// (never overlaid on the game viewport).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LiveStats<'a> {
+    /// Presented host frames per second, if measured.
+    pub present_fps: Option<f32>,
+    /// Emulated VI fields per second (median-interval rate), if measured.
+    pub vi_fps: Option<f32>,
+    /// Median VI field frame time in milliseconds, if measured.
+    pub frame_time_ms: Option<f32>,
+    /// Requested presentation resolution scale factor (`1`, `2`, `4`).
+    pub requested_scale: u32,
+    /// Active presented resolution scale factor (`1`, `2`, `4`).
+    pub actual_scale: u32,
+    /// Short reason when `requested_scale > actual_scale` (for example
+    /// `"unsupported scene"`, `"timed out"`, `"warming up"`).
+    pub scale_fallback_reason: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +383,9 @@ pub struct GameSnapshot<'a> {
     /// Stays over the game, above any toast, for as long as the host sets it.
     pub warning: Option<&'a str>,
     pub toast: Option<Toast<'a>>,
+    /// Live performance & presentation-scale telemetry pinned in the side panel.
+    /// When `None`, the Couch tab renders the legacy single-line telemetry pill.
+    pub live_stats: Option<LiveStats<'a>>,
 }
 
 /// Typed user actions from either Couch view.

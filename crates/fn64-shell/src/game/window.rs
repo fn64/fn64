@@ -76,6 +76,8 @@ pub(super) struct WindowApp {
     display_pacer: crate::timing::HostDisplayPacer,
     staged_seq: Option<u64>,
     staged_render_scale: u32,
+    staged_scale_fallback: Option<crate::stack::ScaleFallbackReason>,
+    staged_timing_sample: Option<crate::stack::HudSample>,
     staged_heartbeat_due: bool,
     staged_visualizer_state: Option<ControllerVisualizerState>,
     save_chip: String,
@@ -269,6 +271,8 @@ impl WindowApp {
             display_pacer,
             staged_seq: None,
             staged_render_scale: 1,
+            staged_scale_fallback: None,
+            staged_timing_sample: None,
             staged_heartbeat_due: false,
             staged_visualizer_state: None,
             save_chip: ready.save_chip,
@@ -729,6 +733,8 @@ impl WindowApp {
             self.video.field_camera = frame.field_camera;
             self.video.staged_render_scale = frame.staged_render_scale;
             self.staged_render_scale = frame.staged_render_scale;
+            self.staged_scale_fallback = frame.scale_fallback;
+            self.staged_timing_sample = frame.timing_sample;
             self.staged_heartbeat_due = frame.heartbeat_due;
             self.staged_visualizer_state = frame.visualizer_state;
             self.hud_line = frame.hud_line;
@@ -970,6 +976,7 @@ impl WindowApp {
         let (engine, phase) = match &self.native {
             Some(native) if native.running => (EngineMode::LocalNativeAot, None),
             Some(native) => (EngineMode::InstantPlay, native.builds.phase(&native.rom)),
+            None if crate::native_program::running() => (EngineMode::LocalNativeAot, None),
             None => (EngineMode::InstantPlay, None),
         };
         #[cfg(not(fn64_game_linked))]
@@ -977,7 +984,7 @@ impl WindowApp {
             .as_ref()
             .map_or(NativeStatus::Unavailable, |phase| phase.to_ui());
         #[cfg(fn64_game_linked)]
-        let (engine, native) = (EngineMode::InstantPlay, NativeStatus::Unavailable);
+        let (engine, native) = (EngineMode::LocalNativeAot, NativeStatus::Unavailable);
         #[cfg(not(fn64_game_linked))]
         let automatic_native = self
             .native
@@ -1002,6 +1009,9 @@ impl WindowApp {
                 save_chip: Some(&self.save_chip),
                 save_states: &self.save_states,
                 state_slot: self.state_slot,
+                timing_sample: self.staged_timing_sample,
+                actual_scale: self.staged_render_scale,
+                scale_fallback: self.staged_scale_fallback,
             },
         );
         if repaint {
