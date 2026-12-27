@@ -95,7 +95,7 @@ pub enum Seed {
     Pages,
 }
 
-/// `burst_at` shrinks each field to a few hundred cycles once that many have passed, so that one
+/// `burst_at` shrinks each field to 85 cycles once that many have passed, so that one
 /// slice of guest instructions, and so one pump, covers several.
 fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     let mut code = Vec::new();
@@ -170,8 +170,10 @@ fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     ]);
     if let Some(at) = burst_at {
         let mut shrink = Vec::new();
-        store(&mut shrink, 0xa440_0018, 1);
-        store(&mut shrink, 0xa440_001c, 0x40);
+        // Keep half-line 2 reachable in the shortest odd field that includes it.
+        store(&mut shrink, 0xa440_0018, 3);
+        // (3 + 1) * (21 + 1) VI ticks per two fields keeps a pump spanning several.
+        store(&mut shrink, 0xa440_001c, 21);
         code.extend([lw(T1, 0, S0), addiu(T1, T1, -at), bne(T1, ZERO, shrink.len() as i32 + 1), NOP]);
         code.extend(shrink);
     }

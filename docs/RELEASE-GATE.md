@@ -746,11 +746,11 @@ until "start VI from the programmed mode" made TV-type selection pure boot
 metadata. VI also needs programmed sync and a nonzero control type. The
 example has no IPL and never calls `osViSetMode`, so it writes the registers an IPL
 would have left (`fn64_abi::program_vi_mode_timing(3093, 525)`) and lets the
-television standard derive the field. The helper sets VI_INTR to zero,
+television standard derive the field. The helper sets VI_INTR to 1,
 programs V_SYNC and H_SYNC, then enables type 2 if the beam was stopped.
-The reset image's 0x3ff clamps to `v_sync - 1` and lands the interrupt a hair
-inside the field (1,564,058), while zero is `vi_interrupt_offset`'s documented
-"whole interval" input. `arm_vi_retrace` is not usable here — it clears the
+With an odd total of 525, targets 0 and 1 both match line zero at the field
+boundary. The reset target 0x3ff is unreachable and would leave the guest
+without VI interrupts. `arm_vi_retrace` is not usable here — it clears the
 typed TV standard, and the AI DAC rate traps without one.
 The automated trusted-runner form is:
 
