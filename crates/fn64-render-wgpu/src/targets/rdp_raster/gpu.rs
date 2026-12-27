@@ -66,6 +66,7 @@ pub(super) const TEXRECT_FLAG_IMAGE_READ_EN: u32 = 1 << 9;
 pub(super) const TEXRECT_FLAG_FORCE_BLEND: u32 = 1 << 10;
 pub(super) const TEXRECT_FLAG_AA_EN: u32 = 1 << 11;
 pub(super) const TEXRECT_FLAG_COLOR_ON_CVG: u32 = 1 << 12;
+pub(super) const FLAG_RGB_DITHER_SHIFT: u32 = 22;
 
 pub(super) const TRI_FLAG_LEFT_MAJOR: u32 = 1 << 0;
 pub(super) const TRI_FLAG_BILERP: u32 = 1 << 1;
@@ -591,6 +592,19 @@ impl GpuRdpRasterBackend {
                 "ordered AlphaDither is not yet admitted on GPU compute".into(),
             ));
         }
+        if cycle_type != CycleType::Copy
+            && other_mode.clear_on_coverage()
+            && blend_state.cycle_count() > 0
+            && !matches!(
+                blend_state.cycle(blend_state.cycle_count() - 1).m,
+                crate::blend::BlendColorInput::Framebuffer
+                    | crate::blend::BlendColorInput::Combined
+            )
+        {
+            return Err(RdpRasterError::GpuUnsupported(
+                "CLR_ON_CVG with Blend/Fog M is not yet admitted on GPU compute".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -750,9 +764,20 @@ impl GpuRdpRasterBackend {
         if op.other_mode().antialias_enabled() {
             flags |= TEXRECT_FLAG_AA_EN;
         }
-        if op.other_mode().clear_on_coverage() {
+        let blend_state = op.blend_registers().mode_state(op.other_mode());
+        let clr_on_cvg_keeps_fb = op.other_mode().clear_on_coverage()
+            && blend_state.cycle_count() > 0
+            && blend_state.cycle(blend_state.cycle_count() - 1).m
+                == crate::blend::BlendColorInput::Framebuffer;
+        if clr_on_cvg_keeps_fb {
             flags |= TEXRECT_FLAG_COLOR_ON_CVG;
         }
+        let rgb_dither_code = match op.other_mode().rgb_dither() {
+            crate::state::RgbDither::Disabled | crate::state::RgbDither::Noise => 0u32,
+            crate::state::RgbDither::MagicSquare => 1u32,
+            crate::state::RgbDither::Bayer => 2u32,
+        };
+        flags |= (rgb_dither_code & 3) << FLAG_RGB_DITHER_SHIFT;
 
         let blend_alpha_threshold = u32::from(op.blend_registers().blend_color.rgba8()[3]);
         let combine = op.combiner().params();
@@ -862,9 +887,20 @@ impl GpuRdpRasterBackend {
         if op.other_mode().antialias_enabled() {
             flags |= TRI_FLAG_AA_EN;
         }
-        if op.other_mode().clear_on_coverage() {
+        let blend_state = op.blend_registers().mode_state(op.other_mode());
+        let clr_on_cvg_keeps_fb = op.other_mode().clear_on_coverage()
+            && blend_state.cycle_count() > 0
+            && blend_state.cycle(blend_state.cycle_count() - 1).m
+                == crate::blend::BlendColorInput::Framebuffer;
+        if clr_on_cvg_keeps_fb {
             flags |= TRI_FLAG_COLOR_ON_CVG;
         }
+        let rgb_dither_code = match op.other_mode().rgb_dither() {
+            crate::state::RgbDither::Disabled | crate::state::RgbDither::Noise => 0u32,
+            crate::state::RgbDither::MagicSquare => 1u32,
+            crate::state::RgbDither::Bayer => 2u32,
+        };
+        flags |= (rgb_dither_code & 3) << FLAG_RGB_DITHER_SHIFT;
         if tri.shade().is_some() {
             flags |= TRI_FLAG_HAS_SHADE;
         }

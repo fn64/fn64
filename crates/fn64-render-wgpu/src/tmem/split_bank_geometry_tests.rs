@@ -113,6 +113,7 @@ fn fn64_scatter(
     for word in 0..transfer_words {
         let geometry = project_tmem_transfer_word(
             descriptor,
+            PixelSize::Bits32,
             kind,
             TmemTransferLayout::SplitBanks64,
             TmemTransferWordCount::new(u32::from(transfer_words)),
@@ -367,6 +368,7 @@ fn rgba32_block_source_words_pack_four_bytes_per_half() {
         split(
             project_tmem_transfer_word(
                 descriptor,
+                PixelSize::Bits32,
                 kind,
                 TmemTransferLayout::SplitBanks64,
                 TmemTransferWordCount::new(512),
@@ -554,6 +556,7 @@ fn fn64_mirrored_scatter(
     for word in 0..transfer_words {
         let geometry = project_tmem_transfer_word(
             descriptor,
+            PixelSize::Bits32,
             kind,
             TmemTransferLayout::MirroredLinear64,
             TmemTransferWordCount::new(u32::from(transfer_words)),

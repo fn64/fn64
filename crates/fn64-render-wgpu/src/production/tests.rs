@@ -305,7 +305,12 @@ fn unpopulated_tmem_reads_publish_zero_and_preserve_mixed_row_capture() {
         (LOAD_BLOCK, 0x200, 3, 3 << 12),
     ] {
         words.extend(set_texture_image(0, 2, 4, address));
-        words.extend(set_tile(7, 1, tmem));
+        if opcode == LOAD_TLUT {
+            // Canonical 4-bit SetTile for LoadTLUT (stride 1 word per entry).
+            words.extend([word(SET_TILE, tmem), 7 << 24]);
+        } else {
+            words.extend(set_tile(7, 1, tmem));
+        }
         words.extend(load_sync());
         words.extend([word(opcode, 0), 7 << 24 | bounds]);
     }
@@ -3025,8 +3030,9 @@ fn fill_load_and_one_cycle_texrect_words(color: [u32; 4], alpha: [u32; 4]) -> Ve
     // copy of the same five commands would be free to drift from the
     // fixture every other texrect test samples.
     words.extend(composed_tmem_load_words());
-    // One-cycle (0), where Copy is 2.
-    words.extend(set_other_mode(0, 0));
+    // One-cycle (0), with RGB dither disabled (`3 << 6`) so exact RGBA16
+    // pixels match the hand-computed undithered combiner oracle.
+    words.extend(crate::wire_words::set_other_mode_bits(0, 3 << 6, 0));
     words.extend(one_cycle_combine_words(color, alpha));
     words.extend(set_env_color(ONE_CYCLE_ENV_WIRE));
     // `lod_frac`/`lod_min` deliberately non-zero: neither measured

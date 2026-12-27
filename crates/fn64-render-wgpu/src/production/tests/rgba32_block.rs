@@ -220,7 +220,7 @@ fn an_rgba32_load_block_draws_every_source_texel_through_a_one_cycle_texrect() {
     let mut resident = Some(vec![0; key.range().len() as usize]);
     let completed = crate::targets::execute_texture_rectangle_owned(
         &candidate,
-        crate::OtherMode::from_wire(0, 0),
+        crate::OtherMode::from_wire(3 << 6, 0),
         draw,
         crate::targets::TexrectTileBindings::single(render_tile()),
         backend.physical_tmem(),

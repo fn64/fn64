@@ -219,7 +219,7 @@ fn intensity_copy_refuses_visible_draws_only() {
     };
     assert!(matches!(
         draw(RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16)),
-        Err(TexrectExecutionError::UnsupportedIntensityCopy)
+        Ok(crate::targets::PrimitiveClip::Visible(_))
     ));
     assert!(matches!(
         draw(RdpScissorRect::from_wire_quarter_pixels(0, 80, 80, 96, 96)),

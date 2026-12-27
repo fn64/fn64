@@ -74,6 +74,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + ?Sized>(
     candidate: &CandidateColorTarget,
@@ -88,6 +89,39 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     resident_bytes: &mut Option<Vec<u8>>,
     coverage: &mut Option<crate::targets::ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
+) -> Result<crate::targets::PrimitiveClip<CompletedColorTargetWrite>, TexrectExecutionError> {
+    execute_texture_rectangle_with_depth(
+        candidate,
+        other_mode,
+        draw,
+        tiles,
+        tmem,
+        lut_mode,
+        shading,
+        blend_registers,
+        scissor,
+        resident_bytes,
+        coverage,
+        already_initialized,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sync + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    draw: TexrectDraw,
+    tiles: TexrectTileBindings,
+    tmem: &S,
+    lut_mode: TextureLutMode,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    scissor: Option<RdpScissorRect>,
+    resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<crate::targets::ColorCoverageState>,
+    already_initialized: Option<TargetRectangle>,
+    mut depth: Option<crate::targets::RectangleDepth<'_>>,
 ) -> Result<crate::targets::PrimitiveClip<CompletedColorTargetWrite>, TexrectExecutionError> {
     let timing = texrect_timing_census::StartedDraw::if_enabled(
         shading.combine(),
@@ -156,7 +190,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     let stages = TexrectFragmentStages::try_new_with_dither(
         other_mode,
         blend_registers.blend_color,
-        Some(DitherSample::new(draw_noise, draw.left(), draw.top())),
+        Some(DitherSample::new(draw_noise, 0, 0)),
     )?;
 
     let key = candidate.key();
@@ -264,9 +298,8 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         // untouched so the caller retains ownership without cloning.
         return Ok(crate::targets::PrimitiveClip::Empty);
     };
-    if key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none() {
-        return Err(TexrectExecutionError::UnsupportedIntensityCopy);
-    }
+    let copy_index8 =
+        key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
     validate_visible_rectangle_blend(blend_state)?;
     let mut bytes = resident_bytes.take().ok_or_else(|| {
         if candidate.predecessor().is_some() {
@@ -340,9 +373,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
 
     const MIN_PARALLEL_TEXRECT_PIXELS: u64 = 1_536;
     const MIN_PARALLEL_TEXRECT_ROWS: usize = 8;
-    let use_parallel = crate::targets::raw_triangle::parallel_raster_enabled()
+    let use_parallel = depth.is_none()
+        && crate::targets::raw_triangle::parallel_raster_enabled()
         && drawn_pixels >= MIN_PARALLEL_TEXRECT_PIXELS
         && row_count >= MIN_PARALLEL_TEXRECT_ROWS;
+    let aa_en = other_mode.antialias_enabled();
+    let im_rd = other_mode.image_read_enabled();
 
     if use_parallel {
         let workers = crate::targets::raw_triangle::band_pool::BAND_THREADS + 1;
@@ -369,6 +405,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                     raster_texrect_rows(
                         band_bytes,
                         Some(band_cov),
+                        None,
                         row_pixels,
                         row_bytes,
                         band_first_row,
@@ -381,9 +418,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         prepared_sampler1,
                         tmem,
                         prepared_combiner,
+                        copy_index8,
                         noise,
                         prepared_terminal,
                         texel_convert,
+                        aa_en,
+                        im_rd,
                     )
                 },
             )?;
@@ -403,6 +443,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                     raster_texrect_rows(
                         band_bytes,
                         None,
+                        None,
                         row_pixels,
                         row_bytes,
                         band_first_row,
@@ -415,9 +456,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         prepared_sampler1,
                         tmem,
                         prepared_combiner,
+                        copy_index8,
                         noise,
                         prepared_terminal,
                         texel_convert,
+                        aa_en,
+                        im_rd,
                     )
                 },
             )?;
@@ -426,6 +470,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         raster_texrect_rows(
             screen_slice,
             screen_coverage.as_deref_mut(),
+            depth.as_mut(),
             row_pixels,
             row_bytes,
             clipped.first_row,
@@ -438,9 +483,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             prepared_sampler1,
             tmem,
             prepared_combiner,
+            copy_index8,
             noise,
             prepared_terminal,
             texel_convert,
+            aa_en,
+            im_rd,
         )?;
     }
 
@@ -484,6 +532,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
 fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     band_bytes: &mut [u8],
     mut band_coverage: Option<&mut [u8]>,
+    mut depth: Option<&mut crate::targets::RectangleDepth<'_>>,
     row_pixels: usize,
     row_bytes: usize,
     first_row: u32,
@@ -496,9 +545,12 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: &S,
     prepared_combiner: Option<PreparedCombiner>,
+    copy_index8: bool,
     noise: Option<crate::targets::fragment::FragmentNoise>,
     prepared_terminal: PreparedFragmentTerminal,
     texel_convert: [Option<crate::state::CombinerConstantRegisters>; 2],
+    aa_en: bool,
+    im_rd: bool,
 ) -> Result<(), TexrectExecutionError> {
     let mut bound_sampler =
         prepared_sampler.map(|(sampler, parity)| (sampler.bind(tmem), parity));
@@ -516,6 +568,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
         let mut row_cov = band_coverage
             .as_deref_mut()
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
+        let screen_y = draw.top() + row;
         for column in clipped.first_column..clipped.column_limit {
             let (sampled_rgba, sampled_rgba1) = if samples_any_tile {
                 let (s, t) = draw.coordinates_at(column, row);
@@ -525,6 +578,13 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                 );
                 let sampled_rgba = match (rank_one, bound_sampler.as_mut()) {
                     (Some(specialized), _) => specialized.sample(tmem, s, t),
+                    (None, Some((sampler, parity))) if copy_index8 => sampler
+                        .sample_copy_index8(PointSampleRequest::new(coordinates, *parity))
+                        .map_err(|source| TexrectExecutionError::Sample {
+                            column,
+                            row,
+                            source,
+                        })?,
                     (None, Some((sampler, parity))) => sampler
                         .sample(PointSampleRequest::new(coordinates, *parity))
                         .map_err(|source| TexrectExecutionError::Sample {
@@ -553,36 +613,67 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             } else {
                 ([0; 4], [0; 4])
             };
+            let screen_x = draw.left() + column;
             let rgba = match prepared_combiner {
                 None => sampled_rgba,
                 Some(combiner) => combiner.combine_rgba8_pair_with_noise(
                     sampled_rgba,
                     sampled_rgba1,
                     [0.0; 4],
-                    noise.map_or(0.0, |noise| {
-                        noise.unit(draw.left() + column, draw.top() + row)
-                    }),
+                    noise.map_or(0.0, |noise| noise.unit(screen_x, screen_y)),
                 ),
             };
-            let pixel_x = (draw.left() + column) as usize;
+            let pixel_x = screen_x as usize;
             let offset = pixel_x * bytes_per_pixel;
+            let global_pixel = screen_y as usize * row_pixels + pixel_x;
             if let Some(cov_row) = row_cov.as_deref_mut() {
-                let outcome = prepared_terminal.execute_exact_coverage_outcome(
+                let mem_cov = Coverage::new(cov_row[pixel_x]);
+                let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
+                if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                    continue;
+                }
+                if let Some(d) = depth.as_deref() {
+                    if !d.passes(global_pixel, eff_cov, mem_cov, im_rd) {
+                        continue;
+                    }
+                }
+                let outcome = prepared_terminal.execute_with_pixel_coverage(
                     &mut row_slice[offset..offset + bytes_per_pixel],
                     rgba,
-                    column,
-                    row,
-                    Coverage::FULL,
-                    Coverage::new(cov_row[pixel_x]),
+                    screen_x,
+                    screen_y,
+                    eff_cov,
+                    mem_cov,
+                    0,
                 )?;
                 cov_row[pixel_x] = outcome.destination.count();
+                if outcome.commit_depth {
+                    if let Some(d) = depth.as_deref_mut() {
+                        d.commit(global_pixel);
+                    }
+                }
             } else {
-                prepared_terminal.execute_without_coverage(
+                let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
+                if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                    continue;
+                }
+                if let Some(d) = depth.as_deref() {
+                    if !d.passes(global_pixel, eff_cov, Coverage::FULL, im_rd) {
+                        continue;
+                    }
+                }
+                let committed = prepared_terminal.execute_without_coverage_with_shade_alpha(
                     &mut row_slice[offset..offset + bytes_per_pixel],
                     rgba,
-                    column,
-                    row,
+                    screen_x,
+                    screen_y,
+                    0,
                 )?;
+                if committed {
+                    if let Some(d) = depth.as_deref_mut() {
+                        d.commit(global_pixel);
+                    }
+                }
             }
         }
     }

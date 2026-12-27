@@ -288,6 +288,8 @@ pub(super) struct SourceOverProgram {
     pub(super) combiner: ClosedCombiner,
     alpha_dither: AlphaDither,
     rgb_dither: RgbDither,
+    two_cycle: bool,
+    aa_en: bool,
 }
 
 impl SourceOverProgram {
@@ -303,6 +305,10 @@ impl SourceOverProgram {
         let mode_matches = format == ColorTargetFormat::Rgba16
             && textured
             && cycle_type_matches(evaluation, other_mode.cycle_type())
+            && matches!(
+                other_mode.rgb_dither(),
+                RgbDither::Disabled | RgbDither::Noise
+            )
             && other_mode.alpha_compare() == AlphaCompare::None
             && !other_mode.coverage_times_alpha()
             && !other_mode.alpha_coverage_select()
@@ -322,6 +328,8 @@ impl SourceOverProgram {
             combiner,
             alpha_dither: other_mode.alpha_dither(),
             rgb_dither: other_mode.rgb_dither(),
+            two_cycle: evaluation == TexrectCombinerEvaluation::TwoCycle,
+            aa_en: other_mode.antialias_enabled(),
         })
     }
 
@@ -337,7 +345,11 @@ impl SourceOverProgram {
             row as i32,
             NOISE_DITHER_THRESHOLD,
         );
-        write_source_over_weighted_rgba16(dest, combined, weight, 1);
+        if self.two_cycle {
+            super::write_two_cycle_source_over_weighted_rgba16(dest, combined, weight, 1);
+        } else {
+            write_source_over_weighted_rgba16(dest, combined, weight, 1);
+        }
     }
 
     /// [`Self::write`] for a fragment with exact primitive coverage. A
@@ -352,7 +364,7 @@ impl SourceOverProgram {
         primitive: Coverage,
         memory: Coverage,
     ) -> Coverage {
-        if primitive.count() == 0 {
+        if self.aa_en && primitive.count() == 0 {
             return memory;
         }
         self.write(dest, combined, column, row);
@@ -362,7 +374,9 @@ impl SourceOverProgram {
 
 /// The shade-only combiner whose blender passes the combined color through.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ShadePassthroughProgram;
+pub(super) struct ShadePassthroughProgram {
+    aa_en: bool,
+}
 
 impl ShadePassthroughProgram {
     pub(super) const COMBINER: ClosedCombiner = ClosedCombiner::ShadeEnvLerp;
@@ -378,6 +392,10 @@ impl ShadePassthroughProgram {
         (format == ColorTargetFormat::Rgba16
             && shaded
             && cycle_type_matches(evaluation, other_mode.cycle_type())
+            && matches!(
+                other_mode.rgb_dither(),
+                RgbDither::Disabled | RgbDither::Noise
+            )
             && Self::COMBINER.admits(shading.combine(), evaluation)
             && other_mode.alpha_compare() == AlphaCompare::None
             && !other_mode.coverage_times_alpha()
@@ -387,7 +405,9 @@ impl ShadePassthroughProgram {
             && !other_mode.clear_on_coverage()
             && other_mode.coverage_destination() == CoverageDestination::Clamp
             && every_blend_cycle_is(blend_state, PASSTHROUGH_CYCLE))
-        .then_some(Self)
+        .then_some(Self {
+            aa_en: other_mode.antialias_enabled(),
+        })
     }
 
     #[inline(always)]
@@ -416,7 +436,7 @@ impl ShadePassthroughProgram {
         primitive: Coverage,
         memory: Coverage,
     ) -> Coverage {
-        if primitive.count() == 0 {
+        if self.aa_en && primitive.count() == 0 {
             return memory;
         }
         Self::pack(dest, combined, Coverage::FULL);

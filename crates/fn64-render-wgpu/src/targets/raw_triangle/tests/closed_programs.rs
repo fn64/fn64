@@ -261,8 +261,10 @@ fn closed_combiners_equal_the_generic_combiner() {
 
 /// Exhaustive-sweep witness that distinguishes `(shade * texel) * prim` from
 /// either reassociation in `TexelEnvLerp` alpha: shade=142, texel=142,
-/// prim=208 yields alpha 64 in cycle order vs 65 if reassociated, changing
-/// packed red5 from 17 to 16 when source red is 0 and resident red5 is 22.
+/// prim=208 yields alpha 64 in cycle order vs 65 if reassociated. Under
+/// two-cycle `0x0050_4240` (`G_RM_XLU_SURF; G_RM_XLU_SURF2`), both blender
+/// cycles mix against memory (`c5 << 3`), landing on packed red5 = 20 for
+/// source red 0 and resident red5 = 22.
 #[test]
 fn texel_env_lerp_alpha_order_witness_matches_generic_combiner_and_packed_pixel() {
     let key = &KEYS[0]; // TexelEnvLerp (0xfcff_c2a3 / 0xf00c_fe3f)
@@ -317,7 +319,7 @@ fn texel_env_lerp_alpha_order_witness_matches_generic_combiner_and_packed_pixel(
     let resident_word = (22u16 << 11) | 1;
     let mut fast = resident_word.to_be_bytes();
     let mut reference = resident_word.to_be_bytes();
-    write_source_over_weighted_rgba16(&mut fast, closed, closed[3], 1);
+    write_two_cycle_source_over_weighted_rgba16(&mut fast, closed, closed[3], 1);
     blend_and_write_pixel(
         ColorTargetFormat::Rgba16,
         &mut reference,
@@ -329,7 +331,7 @@ fn texel_env_lerp_alpha_order_witness_matches_generic_combiner_and_packed_pixel(
     )
     .unwrap();
     assert_eq!(fast, reference);
-    assert_eq!(u16::from_be_bytes(fast) >> 11, 17);
+    assert_eq!(u16::from_be_bytes(fast) >> 11, 20);
 }
 
 /// The integer source-over equals the generic blender's `f32` composite for

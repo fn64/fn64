@@ -59,12 +59,13 @@ use std::time::{Duration, Instant};
 use crate::knobs::ProbePolicy;
 use crate::raw_dpc::push_planning_decoded_raw_dpc;
 use crate::targets::{
-    admitted_triangle_fixture, execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned,
-    CandidateColorTarget, ColorCoverageState, ColorTargetExecutionBatch, CompletedColorTargetWrite,
-    CompletedTaskColorSegment, ComputeCoverageTriangle, ComputeHotColorBatch,
-    ComputeHotColorDispatch, ComputeRasterAdmissionRefusal, ComputeRasterBatch,
-    ComputeRasterBatchBuilder, ComputeRasterDrawAdmission, ComputeRasterProgramKey,
-    OrderedCpuCandidateReservation, OrderedCpuColorContinuity, ResolvedFragmentBlendParams,
+    admitted_triangle_fixture, execute_combined_fill_rectangle_with_depth,
+    execute_fill_rectangle_owned, CandidateColorTarget, ColorCoverageState,
+    ColorTargetExecutionBatch, CompletedColorTargetWrite, CompletedTaskColorSegment,
+    ComputeCoverageTriangle, ComputeHotColorBatch, ComputeHotColorDispatch,
+    ComputeRasterAdmissionRefusal, ComputeRasterBatch, ComputeRasterBatchBuilder,
+    ComputeRasterDrawAdmission, ComputeRasterProgramKey, OrderedCpuCandidateReservation,
+    OrderedCpuColorContinuity, RectangleDepth, ResolvedFragmentBlendParams,
     SparseInitializedColorCheckpoint, TargetRectangle, TaskColorInput,
 };
 use crate::tmem::{

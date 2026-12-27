@@ -2263,7 +2263,7 @@ mod tests {
     fn load_tlut_differential_matches_the_decoded_command() {
         let mut words = Vec::new();
         words.extend(set_texture_image(0, 2, 1, 0x300));
-        words.extend(set_tile(7, 0, 256));
+        words.extend([word(SET_TILE, 256), 7 << 24]); // canonical 4-bit SetTile for LoadTLUT
         words.extend(load_sync());
         words.extend([word(LOAD_TLUT, 0), 7 << 24 | 255 << 14]);
         let (decoded, capture, journal) = decode_admitted_capture(words, (0x300, 0x500));

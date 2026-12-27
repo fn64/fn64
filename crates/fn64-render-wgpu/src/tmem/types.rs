@@ -822,8 +822,23 @@ pub(crate) fn landed_block_words(
     Ok(requested)
 }
 
+/// Source RDRAM byte stride between consecutive LoadTLUT transfer words.
+///
+/// paraLLEl-RDP `rdp_renderer.cpp` + `shaders/tmem_update.comp` (`update_tmem_lut`):
+/// 16-bit `SetTextureImage` steps one 2-byte texel per iteration, whereas 8-bit
+/// (8 texels/burst) and 32-bit (2 texels/burst) step one 8-byte RDRAM burst per
+/// iteration and replicate the first 16-bit halfword of each burst.
+pub(crate) const fn tlut_source_stride(image_size: PixelSize) -> u32 {
+    match image_size {
+        PixelSize::Bits16 => 2,
+        PixelSize::Bits8 | PixelSize::Bits32 => 8,
+        PixelSize::Bits4 => 0,
+    }
+}
+
 pub(crate) fn project_tmem_transfer_word(
     descriptor: TileDescriptor,
+    image_size: PixelSize,
     kind: TmemLoadKind,
     layout: TmemTransferLayout,
     transfer_words: TmemTransferWordCount,
@@ -883,26 +898,57 @@ pub(crate) fn project_tmem_transfer_word(
             }
         }
         TmemLoadKind::Tlut { .. } => {
-            // SGI RDP Command Summary Table 10 / libultra `gbi.h`
-            // `gDPLoadTLUTCmd`: LoadTLUT's destination is `entries`
-            // consecutive TMEM word slots starting at the tile descriptor's
-            // `tmem` word, one 8-byte word per palette entry (the entry's
-            // 16-bit value is quadricated within that word; see
-            // `destination_ranges`/`transfer_shape` below and this
-            // repository's own already-shipped `write_tlut`
-            // (`fn64-render-reference/src/gbi/state.rs`), whose
-            // `base_word + index` addressing and regression fixture
-            // `ci4_samples_quadricated_tlut_at_palette_bank_address`
-            // establish this exact stride as fn64's own cited behavioral
-            // spec. There is no row/DXT accumulation, so word advance is a
-            // direct index and there is no odd-row bank exchange. The
-            // destination projects through `project_tlut_full_domain_word`,
-            // which wraps across the full 512-word TMEM domain -- see that
-            // function's doc comment for why (RT64/`write_tlut` reference
-            // parity, not a proven silicon fact).
-            let destination_word = project_tlut_full_domain_word(descriptor.tmem().get(), word);
+            // Hardware LoadTLUT TMEM addressing (paraLLEl-RDP `shaders/tmem_update.comp`
+            // `update_tmem_lut` + real-silicon `LoadTLUT_*` tests):
+            // - Linear tiles (`4b`/`8b`/`16b`): word advance is `2^(t - v + 2)` words per
+            //   iteration (or `word >> 1` mirrored writes for `(32b image, 4b tile)` where
+            //   `t - v + 2 == -1`), wrapping across the full 512-word TMEM domain (`& 0x1ff`).
+            //   The canonical `gDPLoadTLUT_*` macro uses `(16b image, 4b tile)` (`diff = 0`),
+            //   which yields consecutive 1-word stride `base + word`.
+            // - Split-bank 32-bit tiles (`Bits32`): same word stride as `Bits16`
+            //   (`2^(4 - v)` words per iteration), writing the replicated 32-bit slot
+            //   `[hi, lo, hi, lo]` into bytes `0..4` of `((base + offset) & 0xff)` in both
+            //   low and high TMEM halves.
+            let v: i32 = match image_size {
+                PixelSize::Bits8 => 1,
+                PixelSize::Bits16 => 2,
+                PixelSize::Bits32 => 3,
+                PixelSize::Bits4 => return Err("direct 4-bit SetTextureImage is unsupported for LoadTLUT"),
+            };
+            let t: i32 = match descriptor.size() {
+                PixelSize::Bits4 => 0,
+                PixelSize::Bits8 => 1,
+                PixelSize::Bits16 => 2,
+                PixelSize::Bits32 => 3,
+            };
             let row_advance =
                 u16::try_from(word).map_err(|_| "TMEM transfer row advance exceeds u16")?;
+            if t == 3 {
+                let shift = (4 - v) as u32;
+                let word_offset = word << shift;
+                let low_word = ((u64::from(descriptor.tmem().get()) + word_offset) & 0x00ff) as u16;
+                let low_start = u32::from(low_word) * 8;
+                let high_start = low_start + SplitBankSlot::HIGH_HALF_BASE;
+                return Ok(TmemTransferGeometry {
+                    destination_word: low_word,
+                    row_advance,
+                    odd_row_exchange: false,
+                    physical: TmemTransferPhysicalWord::SplitBanks {
+                        low: TmemRange::try_new(low_start, low_start + 4)
+                            .map_err(|_| "low split-bank LoadTLUT fragment is outside TMEM")?,
+                        high: TmemRange::try_new(high_start, high_start + 4)
+                            .map_err(|_| "high split-bank LoadTLUT fragment is outside TMEM")?,
+                    },
+                });
+            }
+            let diff = t - v + 2;
+            let word_offset = if diff < 0 {
+                word >> ((-diff) as u32)
+            } else {
+                word << (diff as u32)
+            };
+            let destination_word =
+                project_tlut_full_domain_word(descriptor.tmem().get(), word_offset);
             return Ok(TmemTransferGeometry {
                 destination_word,
                 row_advance,
@@ -1062,6 +1108,7 @@ impl TmemTransferPlan {
     pub(crate) fn geometry_for_word(self, word: TmemTransferWordIndex) -> Result<TmemTransferGeometry, &'static str> {
         project_tmem_transfer_word(
             self.tile_descriptor,
+            self.source_image.size(),
             self.kind,
             self.layout,
             self.transfer_words,
@@ -1088,10 +1135,9 @@ impl TmemTransferPlan {
                     .and_then(|offset| offset.checked_add(within * 8))
                     .ok_or("TMEM LoadTile logical source offset overflows")
             }
-            // One TLUT entry is two source bytes, addressed sequentially
-            // (word index == entry index); there is no 8-bytes-per-word
-            // source stride here, unlike Block/Tile.
-            TmemLoadKind::Tlut { .. } => Ok(word.get() * 2),
+            // 16-bit TLUT sources step 2 bytes/entry; 8-bit and 32-bit sources
+            // step one 8-byte RDRAM burst per entry and read its first 2 bytes.
+            TmemLoadKind::Tlut { .. } => Ok(word.get() * tlut_source_stride(self.source_image.size())),
         }
     }
 

@@ -373,6 +373,72 @@ impl From<TexrectExecutionError> for FillExecutionError {
     }
 }
 
+/// Depth attachment and mode state for combined-cycle `FillRectangle` and
+/// `TextureRectangle` draws (`Z_SOURCE_SEL` / `Z_COMPARE_EN` / `Z_UPDATE_EN`).
+pub(crate) struct RectangleDepth<'a> {
+    pub cells: super::DepthCells<'a>,
+    pub compare: bool,
+    pub mode: crate::state::DepthMode,
+    pub source_is_primitive: bool,
+    pub prim_depth: Option<crate::PrimDepth>,
+}
+
+impl RectangleDepth<'_> {
+    #[inline(always)]
+    pub(crate) fn fragment_z_dz(&self) -> (u32, u16) {
+        if self.source_is_primitive {
+            match self.prim_depth {
+                Some(prim) => (u32::from(prim.z() & 0x7fff) << 3, prim.dz()),
+                None => (0, 0),
+            }
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn passes(
+        &self,
+        pixel_index: usize,
+        effective_coverage: crate::Coverage,
+        memory_coverage: crate::Coverage,
+        image_read_enabled: bool,
+    ) -> bool {
+        if !self.compare {
+            return true;
+        }
+        let (frag_z, frag_dz) = self.fragment_z_dz();
+        let super::DepthCell {
+            z: mem_z,
+            dz: mem_delta,
+            ..
+        } = self.cells[pixel_index];
+        let relations = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_delta);
+        let im_rd_wraps = if image_read_enabled {
+            effective_coverage.count() + memory_coverage.count() > crate::Coverage::FULL.count()
+        } else {
+            true
+        };
+        match crate::depth_mode::depth_mode_decision(self.mode, relations, im_rd_wraps) {
+            crate::depth_mode::DepthModeDecision::Pass => true,
+            crate::depth_mode::DepthModeDecision::Reject => false,
+            crate::depth_mode::DepthModeDecision::PassWithoutInterpenetrationAdjustment => {
+                super::raw_triangle::count_unadjusted_interpenetration();
+                true
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn commit(&mut self, pixel_index: usize) {
+        let (frag_z, frag_dz) = self.fragment_z_dz();
+        if let super::DepthCells::ReadWrite(cells) = &mut self.cells {
+            cells[pixel_index] = super::DepthCell::drawn(frag_z, frag_dz);
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_combined_fill_rectangle_owned(
     candidate: &CandidateColorTarget,
@@ -388,6 +454,39 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     resident_bytes: &mut Option<Vec<u8>>,
     coverage: &mut Option<super::ColorCoverageState>,
 ) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
+    execute_combined_fill_rectangle_with_depth(
+        candidate,
+        other_mode,
+        combine,
+        env_color,
+        prim_color,
+        blend_color,
+        fog_color,
+        rectangle,
+        scissor,
+        draw_ordinal,
+        resident_bytes,
+        coverage,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_combined_fill_rectangle_with_depth(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    combine: crate::CombineParams,
+    env_color: crate::Color4,
+    prim_color: crate::PrimColor,
+    blend_color: crate::Color4,
+    fog_color: crate::Color4,
+    rectangle: crate::FillRectangle,
+    scissor: RdpScissorRect,
+    draw_ordinal: u64,
+    resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<super::ColorCoverageState>,
+    mut depth: Option<RectangleDepth<'_>>,
+) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
     let evaluation = match other_mode.cycle_type() {
         CycleType::OneCycle | CycleType::TwoCycle => {
             admitted_cycle_evaluation(other_mode.cycle_type())?
@@ -397,15 +496,15 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let cycles = evaluation
         .validated_cycles()
         .expect("one- and two-cycle modes always evaluate a combiner program");
-    // Both texel inputs read the zero texel: a FillRectangle carries no
-    // texture coordinates, so tile 0 and tile 1 contribute the same nothing.
+    // Both texel inputs read the zero texel and LOD_FRACTION evaluates to 0:
+    // a FillRectangle carries no texture coordinates or per-pixel LOD stage.
     let shading = TexrectShading::new(combine, env_color, prim_color)
         .validate_combiner_program_for_tiles(
             CombinerPrimitive::FillRectangle,
             cycles,
             true,
             true,
-            LodFractionSource::Unavailable,
+            LodFractionSource::Zero,
         )?
         .with_noise_draw(draw_ordinal)
         .with_noise_target_generation(candidate.generation().get());
@@ -482,6 +581,8 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     // entire rectangle; only `NOISE` varies per pixel.
     let constant_rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+    let aa_en = other_mode.antialias_enabled();
+    let im_rd = other_mode.image_read_enabled();
     for row in plan.rows().step_by(clipped.row_step() as usize) {
         let y = row.first_pixel() / extent.width();
         let x0 = row.first_pixel() % extent.width();
@@ -503,22 +604,53 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
             let offset = pixel_index * bytes_per_pixel;
             if let Some(cov) = coverage_state.as_mut() {
                 let cells = cov.cells_mut();
-                let outcome = prepared_terminal.execute_exact_coverage_outcome(
+                let mem_cov = crate::Coverage::new(cells[pixel_index]);
+                let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
+                if aa_en && eff_cov.count() == 0 {
+                    continue;
+                }
+                if let Some(d) = depth.as_ref() {
+                    if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
+                        continue;
+                    }
+                }
+                let outcome = prepared_terminal.execute_with_pixel_coverage(
                     &mut bytes[offset..offset + bytes_per_pixel],
                     rgba,
                     x,
                     y,
-                    crate::Coverage::FULL,
-                    crate::Coverage::new(cells[pixel_index]),
+                    eff_cov,
+                    mem_cov,
+                    0,
                 )?;
                 cells[pixel_index] = outcome.destination.count();
+                if outcome.commit_depth {
+                    if let Some(d) = depth.as_mut() {
+                        d.commit(pixel_index);
+                    }
+                }
             } else {
-                prepared_terminal.execute_without_coverage(
+                let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
+                if aa_en && eff_cov.count() == 0 {
+                    continue;
+                }
+                if let Some(d) = depth.as_ref() {
+                    if !d.passes(pixel_index, eff_cov, crate::Coverage::FULL, im_rd) {
+                        continue;
+                    }
+                }
+                let committed = prepared_terminal.execute_without_coverage_with_shade_alpha(
                     &mut bytes[offset..offset + bytes_per_pixel],
                     rgba,
                     x,
                     y,
+                    0,
                 )?;
+                if committed {
+                    if let Some(d) = depth.as_mut() {
+                        d.commit(pixel_index);
+                    }
+                }
             }
         }
     }

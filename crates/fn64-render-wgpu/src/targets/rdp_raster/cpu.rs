@@ -170,9 +170,8 @@ impl CpuRdpRasterBackend {
         ) else {
             return Ok(());
         };
-        if format == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none() {
-            return Err(TexrectExecutionError::UnsupportedIntensityCopy.into());
-        }
+        let copy_index8 =
+            format == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
         crate::targets::fragment::validate_visible_rectangle_blend(
             op.blend_registers().mode_state(op.other_mode()),
         )?;
@@ -271,6 +270,13 @@ impl CpuRdpRasterBackend {
                         TextureCoordinateS10_5::from_raw(t_raw),
                     );
                     let tex0 = match &mut bound0 {
+                        Some((b0, p0)) if copy_index8 => b0
+                            .sample_copy_index8(PointSampleRequest::new(coords, *p0))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: src_col,
+                                row: src_row,
+                                source,
+                            })?,
                         Some((b0, p0)) => b0
                             .sample(PointSampleRequest::new(coords, *p0))
                             .map_err(|source| TexrectExecutionError::Sample {
@@ -304,8 +310,8 @@ impl CpuRdpRasterBackend {
                 let outcome = terminal.execute_exact_coverage_outcome(
                     &mut surface.bytes[offset..offset + bpp],
                     rgba,
-                    src_col,
-                    src_row,
+                    dst_x,
+                    dst_y,
                     Coverage::FULL,
                     Coverage::new(cells[pixel_index]),
                 )?;
@@ -537,7 +543,7 @@ impl CpuRdpRasterBackend {
                 )?;
                 cells[pixel_index] = outcome.destination.count();
 
-                if outcome.wrote_color && depth_mode.update() == DepthToggle::Enabled {
+                if outcome.commit_depth && depth_mode.update() == DepthToggle::Enabled {
                     let (frag_z, frag_dz) = frag_depth.expect("depth active implies frag_depth");
                     let cells_mut = depth_cells
                         .as_deref_mut()

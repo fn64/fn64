@@ -2684,7 +2684,7 @@ fn fog_noise_exact_coverage_terminal_matches_generic_domain() {
                     ((resident_word & !1) | u16::from((memory.stored() >> 2) & 1)).to_be_bytes();
                 let mut specialized = resident;
                 let specialized_coverage =
-                    write_source_over_full_coverage_rgba16(&mut specialized, combined);
+                    FogNoiseRgba16Program.write_rgba16_with_coverage(&mut specialized, combined);
                 let (generic, generic_coverage) = generic_exact_coverage_terminal(
                     other_mode, combined, resident, primitive, memory,
                 );
@@ -2719,7 +2719,7 @@ fn full_coverage_exact_terminal_matches_generic_domain() {
                     ((resident_word & !1) | u16::from((memory.stored() >> 2) & 1)).to_be_bytes();
                 let mut specialized = resident;
                 let specialized_coverage =
-                    FogNoiseRgba16Program.write_rgba16_with_coverage(&mut specialized, combined);
+                    write_source_over_full_coverage_rgba16(&mut specialized, combined);
                 let (generic, generic_coverage) = generic_exact_coverage_terminal(
                     other_mode, combined, resident, primitive, memory,
                 );
@@ -3763,10 +3763,10 @@ fn texture_plane_raster_microbench() {
 #[test]
 fn textured_triangle_selects_the_programmed_filter_lane_for_ten_runs() {
     // Non-perspective conversion divides the Q16.16 planes by 2^16, so an
-    // origin of raw S10.5 value 8 places every first sample one quarter into
-    // its texture cell. Point and filtered modes therefore cannot agree by
-    // landing accidentally on texel centres.
-    let triangle = bench_textured_triangle_with_origin(20.0, 16, 8);
+    // origin of raw S10.5 value 16 places every first sample at exact `(0.5, 0.5)`
+    // in its texture cell, exercising real-silicon `MID_TEXEL` 4-corner averaging
+    // versus 3-point bilinear and point sampling.
+    let triangle = bench_textured_triangle_with_origin(20.0, 16, 16);
     let key = key_at(32, 24);
     let declared = declared_accesses(key, &triangle, None);
     let resident = vec![0u8; (32 * 24 * 2) as usize];
@@ -3853,8 +3853,9 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
 
     let tmem = BenchTmem::new();
     let tile = bench_tile_binding();
-    // Perspective ON, matching the microbench (WM2000's hot path).
-    let other_mode = OtherMode::from_wire(1 << 19, 0);
+    // Perspective ON, RGB dither disabled so the hand-decoded RGBA16 texel
+    // round-trips without 4x4 MagicSquare perturbation.
+    let other_mode = OtherMode::from_wire((1 << 19) | (3 << 6), 0);
 
     let (clow, chigh) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_TEXEL0);
     let shading = TexrectShading::new(

@@ -747,7 +747,9 @@ fn transfer_record(
                 .iter()
                 .all(|access| access.region().declared_bytes() == expected_row_bytes));
     let word_stream_stride: u32 = match plan.kind() {
-        crate::TmemLoadKind::Tlut { .. } => 2,
+        crate::TmemLoadKind::Tlut { .. } => {
+            crate::tmem::tlut_source_stride(plan.source_image().size())
+        }
         crate::TmemLoadKind::Block { .. } | crate::TmemLoadKind::Tile { .. } => 8,
     };
     let mut seg_idx: usize = 0;

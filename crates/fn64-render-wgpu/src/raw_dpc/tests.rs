@@ -3231,7 +3231,7 @@ fn four_bit_yuv_and_tlut_destination_claims_stay_loudly_out_of_scope() {
 
     let mut tlut = Vec::new();
     tlut.extend(set_texture_image(0, 0, 2, 1, 0x300));
-    tlut.extend(set_tile(0, 7, 0, 256));
+    tlut.extend([word(0, SET_TILE, 256), 7 << 24]); // canonical 4-bit SetTile for LoadTLUT
     tlut.extend(load_sync(0));
     tlut.extend([word(0, LOAD_TLUT, 0), 7 << 24 | 15 << 14]);
     let decoded = decode_raw_dpc(
@@ -3571,12 +3571,11 @@ fn load_tlut_accepts_the_canonical_macro_four_bit_destination_descriptor() {
         assert_eq!(load.source_plan().total_bytes(), 32, "siz={siz}");
     }
 
-    // The sibling SOURCE check remains, and is the one the macro
-    // actually constrains: a non-16-bit `SetTextureImage` is refused
-    // even with the canonical 4-bit destination descriptor.
-    for source_siz in [0, 1, 3] {
+    // Direct 4-bit SetTextureImage remains refused, while 8/16/32-bit
+    // SetTextureImage sources all decode cleanly with real-silicon strides.
+    {
         let mut words = Vec::new();
-        words.extend(set_texture_image(0, 0, source_siz, 1, 0x300));
+        words.extend(set_texture_image(0, 0, 0, 1, 0x300));
         words.extend(set_tile_siz(0));
         words.extend(load_sync(0));
         words.extend([word(0, LOAD_TLUT, 0), 7 << 24 | 15 << 14]);
@@ -3586,10 +3585,31 @@ fn load_tlut_accepts_the_canonical_macro_four_bit_destination_descriptor() {
             matches!(
                 error,
                 RawDpcDecodeError::InvalidCommand { reason: ref actual, .. }
-                    if actual.contains("16-bit SetTextureImage source")
+                    if actual.contains("four-bit")
             ),
-            "source siz={source_siz}: {error}"
+            "source siz=0: {error}"
         );
+    }
+    for (source_siz, expected_words, expected_bytes) in [(1u32, 2u32, 16u32), (2, 16, 32), (3, 8, 64)] {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0, 0, source_siz, 1, 0x300));
+        words.extend(set_tile_siz(0));
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, 0), 7 << 24 | 15 << 14]);
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(
+                7,
+                words,
+                &[(0x300, 0x300 + expected_bytes)],
+            )),
+            &RdpState::default(),
+        )
+        .unwrap_or_else(|error| panic!("source siz={source_siz} must decode: {error}"));
+        let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
+            panic!("source siz={source_siz}: expected LoadTLUT");
+        };
+        assert_eq!(load.transfer_plan().transfer_words().get(), expected_words);
+        assert_eq!(load.source_plan().total_bytes(), expected_bytes);
     }
 }
 
@@ -3597,16 +3617,11 @@ fn load_tlut_accepts_the_canonical_macro_four_bit_destination_descriptor() {
 fn load_tlut_rejects_reversed_s_fractional_fields_and_different_rows() {
     for (name, w0_payload, w1_payload, reason) in [
         ("reversed S", 4 << 12, 0, "reversed S"),
-        ("reversed T", 4, 0, "single source row"),
         ("multiple rows", 0, 4, "single source row"),
-        ("SL fraction", 1 << 12, 0, "fractional"),
-        ("TL fraction", 1, 0, "fractional"),
-        ("count fraction", 0, 1 << 12, "fractional"),
-        ("TH fraction", 0, 1, "fractional"),
     ] {
         let mut words = Vec::new();
         words.extend(set_texture_image(0, 0, 2, 1, 0x300));
-        words.extend(set_tile(0, 7, 0, 256));
+        words.extend([word(0, SET_TILE, 256), 7 << 24]);
         words.extend(load_sync(0));
         words.extend([word(0, LOAD_TLUT, w0_payload), 7 << 24 | w1_payload]);
         let error =
@@ -3615,6 +3630,42 @@ fn load_tlut_rejects_reversed_s_fractional_fields_and_different_rows() {
             matches!(error, RawDpcDecodeError::InvalidCommand { reason: actual, .. } if actual.contains(reason)),
             "{name}: {error}"
         );
+    }
+    // Reversed T (`high_t < low_t`) is a valid hardware no-op, matching LoadTile.
+    {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0, 0, 2, 1, 0x300));
+        words.extend([word(0, SET_TILE, 256), 7 << 24]);
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, 4), 7 << 24]);
+        let decoded = decode_raw_dpc(submit(packet(7, words, &[])), &RdpState::default())
+            .expect("reversed T LoadTLUT must decode as a no-op");
+        assert!(matches!(
+            decoded.commands()[3].kind(),
+            RawDpcCommandKind::TmemLoadNoOp(_)
+        ));
+    }
+    // Real silicon shift-truncates the low two fractional bits of SL/SH/TL/TH.
+    for (name, w0_payload, w1_payload) in [
+        ("SL fraction", 1 << 12, 0),
+        ("TL fraction", 1, 0),
+        ("SH fraction", 0, 1 << 12),
+        ("TH fraction", 0, 1),
+    ] {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0, 0, 2, 1, 0x300));
+        words.extend([word(0, SET_TILE, 256), 7 << 24]);
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_TLUT, w0_payload), 7 << 24 | w1_payload]);
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(7, words, &[(0x300, 0x302)])),
+            &RdpState::default(),
+        )
+        .unwrap_or_else(|error| panic!("{name} must shift-truncate cleanly: {error}"));
+        assert!(matches!(
+            decoded.commands()[3].kind(),
+            RawDpcCommandKind::LoadTlut(_)
+        ));
     }
 }
 

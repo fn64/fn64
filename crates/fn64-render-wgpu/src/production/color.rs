@@ -420,7 +420,7 @@ pub(super) fn stage_color_commands(
                         (*command_index, ColorCommandKind::Fill(index))
                     })
                     .chain(plan.texrect_commands.iter().enumerate().map(
-                        |(index, (_, _, _, command_index, _, _, _))| {
+                        |(index, (_, _, _, command_index, _, _, _, _))| {
                             (*command_index, ColorCommandKind::Texrect(index))
                         },
                     ))
@@ -625,8 +625,14 @@ pub(super) fn stage_color_commands(
     }
 
     let wants_depth = collector.plan.triangles.iter().any(|planned| {
-        planned.draw.other_mode.depth_compare_enabled()
-            || planned.draw.other_mode.depth_update_enabled()
+        matches!(
+            planned.draw.other_mode.cycle_type(),
+            CycleType::OneCycle | CycleType::TwoCycle
+        ) && (planned.draw.other_mode.depth_compare_enabled()
+            || planned.draw.other_mode.depth_update_enabled())
+    }) || collector.plan.fills.iter().any(|(_, _, mode, ..)| {
+        matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+            && (mode.depth_compare_enabled() || mode.depth_update_enabled())
     });
     // Track exact 3-bit coverage across every CPU color command (Fill, Texrect,
     // and depth-free or depth-enabled RawTriangle) so `RdramHiddenCoverage`
@@ -1094,7 +1100,34 @@ pub(super) fn stage_color_commands(
                             cloned_cov = ordered_coverage.clone();
                             (&mut cloned, &mut cloned_cov)
                         };
-                        execute_scheduled_fill(collector, &candidate, index, input, cov_input)?
+                        let mode = collector.plan.fills[index].2;
+                        let z_addr = collector.plan.fills[index].9;
+                        let registry = collector
+                            .color_targets
+                            .as_ref()
+                            .expect("color_target_key populates the registry");
+                        let depth_cells = depth_workspace.bind_for_mode(
+                            mode,
+                            z_addr,
+                            index,
+                            key,
+                            DepthSources {
+                                registry,
+                                prior: PriorTargetRuns {
+                                    targets: &prior_targets,
+                                    write_counts: &prior_target_write_counts,
+                                    writes: &prior_guest_writes,
+                                },
+                            },
+                        )?;
+                        execute_scheduled_fill(
+                            collector,
+                            &candidate,
+                            index,
+                            input,
+                            cov_input,
+                            depth_cells,
+                        )?
                     }
                     ColorCommandKind::Texrect(index) => {
                         let mut cloned;
@@ -1114,7 +1147,27 @@ pub(super) fn stage_color_commands(
                             cloned_cov = ordered_coverage.clone();
                             (&mut cloned, &mut cloned_cov)
                         };
-                        let command_index = collector.plan.texrect_commands[index].3;
+                        let (_, triangle_index, _, command_index, _, _, _, z_addr) =
+                            collector.plan.texrect_commands[index];
+                        let mode = collector.plan.triangles[triangle_index].draw.other_mode;
+                        let registry = collector
+                            .color_targets
+                            .as_ref()
+                            .expect("color_target_key populates the registry");
+                        let depth_cells = depth_workspace.bind_for_mode(
+                            mode,
+                            z_addr,
+                            triangle_index,
+                            key,
+                            DepthSources {
+                                registry,
+                                prior: PriorTargetRuns {
+                                    targets: &prior_targets,
+                                    write_counts: &prior_target_write_counts,
+                                    writes: &prior_guest_writes,
+                                },
+                            },
+                        )?;
                         match tmem {
                             TexrectTmemSource::Pending { pending, prefixes } => {
                                 match prefix_before(prefixes, command_index) {
@@ -1127,6 +1180,7 @@ pub(super) fn stage_color_commands(
                                         input,
                                         cov_input,
                                         claimed,
+                                        depth_cells,
                                     )?,
                                     None => execute_scheduled_texrect(
                                         collector,
@@ -1137,12 +1191,13 @@ pub(super) fn stage_color_commands(
                                         input,
                                         cov_input,
                                         claimed,
+                                        depth_cells,
                                     )?,
                                 }
                             }
                             TexrectTmemSource::Committed(state) => execute_scheduled_texrect(
                                 collector, &candidate, state, false, index, input, cov_input,
-                                claimed,
+                                claimed, depth_cells,
                             )?,
                         }
                     }
@@ -2065,6 +2120,32 @@ impl PacketDepthWorkspace {
         &mut entry.cells[..extent.pixels() as usize]
     }
 
+    /// The depth memory for any combined-cycle draw (`Fill`, `Texrect`, or
+    /// `RawTriangle`), or `None` when it neither compares nor updates depth.
+    fn bind_for_mode(
+        &mut self,
+        mode: OtherMode,
+        z_image_address: Option<u32>,
+        triangle_index: usize,
+        key: ColorTargetKey,
+        sources: DepthSources<'_>,
+    ) -> Result<Option<crate::targets::DepthCells<'_>>, WgpuRawDpcExecutionError> {
+        if !matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+            || !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+        {
+            return Ok(None);
+        }
+        let z_addr = z_image_address
+            .ok_or(WgpuRawDpcExecutionError::DepthDrawWithoutZImage { triangle_index })?;
+        let extent = crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
+            .ok_or(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index })?;
+        Ok(Some(if mode.depth_update_enabled() {
+            crate::targets::DepthCells::ReadWrite(self.update(z_addr, extent, sources))
+        } else {
+            crate::targets::DepthCells::ReadOnly(self.view(z_addr, extent, sources))
+        }))
+    }
+
     /// The depth memory `scheduled` may reach, or `None` when it neither
     /// compares nor updates depth.
     fn bind(
@@ -2075,20 +2156,13 @@ impl PacketDepthWorkspace {
         sources: DepthSources<'_>,
     ) -> Result<Option<crate::targets::DepthCells<'_>>, WgpuRawDpcExecutionError> {
         let mode = plan.triangles[scheduled.triangle_index].draw.other_mode;
-        if !(mode.depth_compare_enabled() || mode.depth_update_enabled()) {
-            return Ok(None);
-        }
-        let triangle_index = scheduled.triangle_index.get();
-        let z_addr = scheduled
-            .z_image_address
-            .ok_or(WgpuRawDpcExecutionError::DepthDrawWithoutZImage { triangle_index })?;
-        let extent = crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
-            .ok_or(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index })?;
-        Ok(Some(if mode.depth_update_enabled() {
-            crate::targets::DepthCells::ReadWrite(self.update(z_addr, extent, sources))
-        } else {
-            crate::targets::DepthCells::ReadOnly(self.view(z_addr, extent, sources))
-        }))
+        self.bind_for_mode(
+            mode,
+            scheduled.z_image_address,
+            scheduled.triangle_index.get(),
+            key,
+            sources,
+        )
     }
 
     fn sync_color_write(
@@ -2199,19 +2273,33 @@ fn materialize_cpu_depth_sources(
     }
     let mut previous = None;
     for &(_, kind) in schedule {
-        let ColorCommandKind::RawTriangle(index) = kind else {
-            continue;
+        let (mode, z_addr) = match kind {
+            ColorCommandKind::RawTriangle(index) => {
+                let scheduled = &collector.plan.raw_triangle_commands[CommandIndex::new(index)];
+                (
+                    collector.plan.triangles[scheduled.triangle_index]
+                        .draw
+                        .other_mode,
+                    scheduled.z_image_address,
+                )
+            }
+            ColorCommandKind::Fill(index) => (
+                collector.plan.fills[index].2,
+                collector.plan.fills[index].9,
+            ),
+            ColorCommandKind::Texrect(index) => {
+                let (_, tri_idx, _, _, _, _, _, z_addr) = collector.plan.texrect_commands[index];
+                (collector.plan.triangles[tri_idx].draw.other_mode, z_addr)
+            }
         };
-        let scheduled = &collector.plan.raw_triangle_commands[CommandIndex::new(index)];
-        let mode = collector.plan.triangles[scheduled.triangle_index]
-            .draw
-            .other_mode;
-        if !(mode.depth_compare_enabled() || mode.depth_update_enabled()) {
+        if !matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+            || !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+        {
             continue;
         }
         // Only representable attachments can be resident. The CPU draw
         // itself still validates the binding in command order.
-        let Some(addr) = scheduled.z_image_address else {
+        let Some(addr) = z_addr else {
             continue;
         };
         if previous == Some(addr) {
@@ -2306,18 +2394,61 @@ fn stage_prior_target_run(
 
     for (schedule_index, (_, kind)) in schedule.iter().enumerate() {
         let outcome = match *kind {
-            ColorCommandKind::Fill(index) => execute_scheduled_fill(
-                collector,
-                &candidate,
-                index,
-                &mut accumulated,
-                &mut ordered_coverage,
-            )?,
+            ColorCommandKind::Fill(index) => {
+                let mode = collector.plan.fills[index].2;
+                let z_addr = collector.plan.fills[index].9;
+                let registry = collector
+                    .color_targets
+                    .as_ref()
+                    .expect("color_target_key populates the registry");
+                let depth_cells = depth_workspace.bind_for_mode(
+                    mode,
+                    z_addr,
+                    index,
+                    key,
+                    DepthSources {
+                        registry,
+                        prior: PriorTargetRuns {
+                            targets: prior_targets,
+                            write_counts: prior_target_write_counts,
+                            writes: prior_guest_writes,
+                        },
+                    },
+                )?;
+                execute_scheduled_fill(
+                    collector,
+                    &candidate,
+                    index,
+                    &mut accumulated,
+                    &mut ordered_coverage,
+                    depth_cells,
+                )?
+            }
             ColorCommandKind::Texrect(index) => {
                 if accumulated.is_none() {
                     return Err(missing_target_bytes_error(&candidate).into());
                 }
-                let command_index = collector.plan.texrect_commands[index].3;
+                let (_, triangle_index, _, command_index, _, _, _, z_addr) =
+                    collector.plan.texrect_commands[index];
+                let mode = collector.plan.triangles[triangle_index].draw.other_mode;
+                let registry = collector
+                    .color_targets
+                    .as_ref()
+                    .expect("color_target_key populates the registry");
+                let depth_cells = depth_workspace.bind_for_mode(
+                    mode,
+                    z_addr,
+                    triangle_index,
+                    key,
+                    DepthSources {
+                        registry,
+                        prior: PriorTargetRuns {
+                            targets: prior_targets,
+                            write_counts: prior_target_write_counts,
+                            writes: prior_guest_writes,
+                        },
+                    },
+                )?;
                 match tmem {
                     TexrectTmemSource::Pending { pending, prefixes } => {
                         match prefix_before(prefixes, command_index) {
@@ -2330,6 +2461,7 @@ fn stage_prior_target_run(
                                 &mut accumulated,
                                 &mut ordered_coverage,
                                 claimed,
+                                depth_cells,
                             )?,
                             None => execute_scheduled_texrect(
                                 collector,
@@ -2340,6 +2472,7 @@ fn stage_prior_target_run(
                                 &mut accumulated,
                                 &mut ordered_coverage,
                                 claimed,
+                                depth_cells,
                             )?,
                         }
                     }
@@ -2352,6 +2485,7 @@ fn stage_prior_target_run(
                         &mut accumulated,
                         &mut ordered_coverage,
                         claimed,
+                        depth_cells,
                     )?,
                 }
             }
@@ -2685,6 +2819,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                     flipped_axes,
                     _,
                     raw_rect,
+                    _,
                 ) = collector.plan.texrect_commands[index];
                 let Some(span) = span else {
                     return GpuScheduleLowering::Ineligible(

@@ -48,7 +48,9 @@ pub(crate) use texrect::ClippedPixelBounds;
 pub(crate) use fill::decode_fill_cycle_pixel;
 #[cfg(test)]
 pub(crate) use fill::execute_fill_rectangle;
-pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
+pub(crate) use fill::{
+    execute_combined_fill_rectangle_with_depth, execute_fill_rectangle_owned, RectangleDepth,
+};
 #[cfg(test)]
 pub(crate) use fragment::POWER_ON_NEUTRAL_TILE;
 pub use fragment::{
@@ -69,8 +71,10 @@ pub(crate) use raw_triangle::{
 };
 pub use raw_triangle::{DepthCell, DepthCellSource, DepthCells, RawTriangleDepth};
 pub(crate) use texrect::{
-    clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_owned,
+    clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_with_depth,
 };
+#[cfg(test)]
+pub(crate) use texrect::execute_texture_rectangle_owned;
 pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,

@@ -1224,8 +1224,8 @@ fn wgpu_backend_hle_texrect_tmem_load_and_combiner_bit_exact() {
     let combine_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
     let combine_w1: u32 =
         (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (1u32 << 6) | 1u32;
-    // OtherMode: 1-cycle opaque (alpha_dither=Disable, cvg_dst=Full, point filter)
-    let other_mode_1cyc_w0: u32 = (0xefu32 << 24) | (3u32 << 4);
+    // OtherMode: 1-cycle opaque (rgb_dither=Disable, alpha_dither=Disable, cvg_dst=Full, point filter)
+    let other_mode_1cyc_w0: u32 = (0xefu32 << 24) | (3u32 << 6) | (3u32 << 4);
     let other_mode_1cyc_w1: u32 = 2u32 << 8;
 
     write_dl_words(
@@ -1603,7 +1603,7 @@ fn wgpu_backend_hle_s2dex_and_s2dex2_bg_copy_and_obj_rectangle_bit_exact() {
             cmd_setcimg_rgba16(16, fb_addr),
             cmd_setscissor(0, 0, 16, 8),
             (combine_decal_w0, combine_decal_w1),
-            ((0xefu32 << 24) | (3u32 << 4), 2u32 << 8), // 1-cycle opaque point
+            ((0xefu32 << 24) | (3u32 << 6) | (3u32 << 4), 2u32 << 8), // 1-cycle opaque point, RGB/alpha dither off
             (0x0700_002f, ldtx_addr), // S2DEX2 G_OBJ_LDTX_RECT (exact 24-bit payload = 47)
             cmd_fullsync(),
             cmd_enddl(true), // S2DEX2 G_ENDDL = 0xdf
@@ -1992,13 +1992,13 @@ fn wgpu_backend_hle_gbi_declines_lighting_at_vtx_missing_viewport_rtt_and_bad_tl
         }
     );
 
-    // Case 4: LoadTlut into low TMEM (tmem = 0 < 256) -> declines cleanly matching raw-DPC!
+    // Case 4: LoadTlut with unsupported 4-bit SetTextureImage -> declines cleanly matching raw-DPC!
     write_dl_words(
         &mut rdram,
         0x2600,
         &[
-            ((0xfdu32 << 24) | (2u32 << 19), 0x20000),
-            ((0xf5u32 << 24) | (2u32 << 19), 7u32 << 24), // tmem = 0 (< 256!)
+            (0xfdu32 << 24, 0x20000), // siz = 0 (Bits4)
+            (0xf5u32 << 24, 7u32 << 24),
             (0xe600_0000, 0),
             (0xf000_0000, (7u32 << 24) | (15u32 << 14)),
             cmd_enddl(true),

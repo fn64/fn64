@@ -346,9 +346,14 @@ pub fn resolve_indexed_texel(
         PixelSize::Bits4 => (palette.value() << 4) | raw_index.value() as u8,
         PixelSize::Bits8 => raw_index.value() as u8,
         // Under an enabled TLUT the size selects only which byte becomes the
-        // index; the 16-bit texel indexes through its high (unincremented,
-        // big-endian first) byte. The TLUT-disabled CI16 alias returned above.
+        // index; 16-bit and 32-bit texels index through their high (first
+        // big-endian low-TMEM) byte (paraLLEl-RDP `shaders/texture.h`
+        // `sample_texel_ci32_tlut`: `(word >> 6) & ~3`). The TLUT-disabled
+        // CI16 alias returned above; disabled CI32 stays refused.
         PixelSize::Bits16 if lut_mode != TextureLutMode::Disabled => (raw_index.value() >> 8) as u8,
+        PixelSize::Bits32 if lut_mode != TextureLutMode::Disabled => {
+            (raw_index.value() >> 24) as u8
+        }
         size => return Err(IndexedTexelResolveError::UnsupportedIndexSize { size }),
     };
     match lut_mode {
@@ -1177,15 +1182,12 @@ mod tests {
                     let result = resolve_indexed_texel(format, raw(size, 0), palette(0), mode);
                     let enabled = mode != TextureLutMode::Disabled;
                     match (enabled, format, size) {
-                        // Enabled TLUT: the tile format is ignored entirely.
-                        // 4/8/16-bit all index a palette; only 32-bit refuses.
-                        (true, _, PixelSize::Bits4 | PixelSize::Bits8 | PixelSize::Bits16) => {
+                        // Enabled TLUT: the tile format is ignored entirely,
+                        // and all four pixel sizes (4/8/16/32-bit) resolve to
+                        // a palette lookup (paraLLEl-RDP `shaders/texture.h`).
+                        (true, _, _) => {
                             assert!(result.is_ok(), "{format:?}/{size:?}/{mode:?}: {result:?}");
                         }
-                        (true, _, PixelSize::Bits32) => assert_eq!(
-                            result,
-                            Err(IndexedTexelResolveError::UnsupportedIndexSize { size })
-                        ),
                         // Disabled TLUT: only the CI4/CI8 -> I8 and CI16 ->
                         // IAIA aliases exist, and they are format-specific.
                         (
@@ -1302,21 +1304,25 @@ mod tests {
         }
     }
 
-    /// The 32-bit index byte would have to be re-derived against the RGBA32
-    /// low/high bank split, and no title in this corpus reaches it. The
-    /// refusal stays loud rather than being widened on the 16-bit
-    /// precedent, matching `fn64-render-reference`'s own 32-bit refusal.
+    /// Under an enabled TLUT, 32-bit texels index the palette with their high
+    /// byte (`raw >> 24`, paraLLEl-RDP `sample_texel_ci32_tlut`), ignoring tile
+    /// format and the lower 24 bits.
     #[test]
-    fn enabled_tlut_still_refuses_thirty_two_bit_texels() {
+    fn enabled_tlut_resolves_thirty_two_bit_texels_via_high_byte() {
         for format in ALL_FORMATS {
             for mode in [TextureLutMode::Rgba16, TextureLutMode::Ia16] {
-                assert_eq!(
-                    resolve_indexed_texel(format, raw(PixelSize::Bits32, 0), palette(0), mode),
-                    Err(IndexedTexelResolveError::UnsupportedIndexSize {
-                        size: PixelSize::Bits32
-                    }),
-                    "{format:?}/{mode:?}"
-                );
+                let resolved = resolve_indexed_texel(
+                    format,
+                    raw(PixelSize::Bits32, 0x5a12_3456),
+                    palette(0),
+                    mode,
+                )
+                .expect("enabled TLUT admits 32-bit texels");
+                let ResolvedIndexedTexel::Tlut(lookup) = resolved else {
+                    panic!("{format:?}/{mode:?} must yield a TLUT lookup");
+                };
+                assert_eq!(lookup.index(), 0x5a, "{format:?}/{mode:?}");
+                assert_eq!(lookup.byte_address(), 0x0800 + 0x5a * 8);
             }
         }
     }

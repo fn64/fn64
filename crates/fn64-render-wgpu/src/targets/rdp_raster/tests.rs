@@ -62,16 +62,18 @@ fn fill_other_mode() -> OtherMode {
 
 #[cfg(feature = "host-gpu-tests")]
 fn one_cycle_point_other_mode() -> OtherMode {
-    // CycleType::OneCycle = 0, TextureFilter::Point = 0, AlphaDither::Disabled (high bits 4..5 = 3),
+    // CycleType::OneCycle = 0, TextureFilter::Point = 0,
+    // RgbDither::Disabled (high bits 6..7 = 3), AlphaDither::Disabled (high bits 4..5 = 3),
     // CVG_DST_FULL (low bits 8..9 = 2).
-    OtherMode::from_wire(3 << 4, 2 << 8)
+    OtherMode::from_wire((3 << 6) | (3 << 4), 2 << 8)
 }
 
 #[cfg(feature = "host-gpu-tests")]
 fn one_cycle_bilerp_other_mode() -> OtherMode {
     // CycleType::OneCycle = 0, TextureFilter::Bilinear = 2 (high bits 12..13 = 2),
-    // AlphaDither::Disabled (high bits 4..5 = 3), CVG_DST_FULL.
-    OtherMode::from_wire((2 << 12) | (3 << 4), 2 << 8)
+    // RgbDither::Disabled (high bits 6..7 = 3), AlphaDither::Disabled (high bits 4..5 = 3),
+    // CVG_DST_FULL.
+    OtherMode::from_wire((2 << 12) | (3 << 6) | (3 << 4), 2 << 8)
 }
 
 fn full_scissor(width: u32, height: u32) -> RdpScissorRect {

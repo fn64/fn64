@@ -615,6 +615,7 @@ impl HlePhysicalTmemShadow {
         for word_idx in word_count.indices() {
             let geometry = super::types::project_tmem_transfer_word(
                 load.descriptor,
+                load.image_size,
                 load.kind,
                 load.layout,
                 load.transfer_words,
@@ -641,7 +642,9 @@ impl HlePhysicalTmemShadow {
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
                     base.start()
                         .get()
-                        .checked_add(word_idx.get() * 2)
+                        .checked_add(
+                            word_idx.get() * super::types::tlut_source_stride(load.image_size),
+                        )
                         .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
                 }
                 super::TmemLoadKind::Tile { .. } => {

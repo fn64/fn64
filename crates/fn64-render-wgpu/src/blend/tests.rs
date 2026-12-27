@@ -231,6 +231,28 @@ fn expected_one_cycle(
         return composite(color_of(selected), 1.0, memory);
     }
 
+    if b_sel == BlendBInput::FramebufferAlpha {
+        let p_val = color_of(p);
+        let m_val = color_of(m);
+        let a0 = u32::from((a_value >> 3) & 0x3c);
+        let mem_cov = u32::from(memory.coverage_count.min(8));
+        let a1_plus_1 = if mem_cov == 0 { 4 } else { mem_cov * 4 };
+        let mut blended = [0.0f32; 3];
+        for c in 0..3 {
+            let pc = p_val[c].round().clamp(0.0, 255.0) as u32;
+            let mc = m_val[c].round().clamp(0.0, 255.0) as u32;
+            let num = pc * a0 + mc * a1_plus_1;
+            let val = if force_blend {
+                (num >> 5) & 0xff
+            } else {
+                let sum = (a0 >> 2) + (a1_plus_1 >> 2);
+                ((num >> 2) / sum).min(255)
+            };
+            blended[c] = val as f32;
+        }
+        return composite(blended, 1.0, memory);
+    }
+
     if p == BlendColorInput::Framebuffer {
         return composite(color_of(m), 1.0 - a, memory);
     }
@@ -742,15 +764,32 @@ fn framebuffer_alpha_without_image_read_reads_full_coverage() {
         )
     };
     let src = [10, 90, 250, 0x80];
-    let memory_alpha = blend_fragment(
+    let memory_alpha_disabled = blend_fragment(
         src,
         supplied(disabled),
         0,
         mode(BlendBInput::FramebufferAlpha),
         true,
-    );
-    let one = blend_fragment(src, unread(), 0, mode(BlendBInput::One), true);
-    assert_eq!(memory_alpha, one);
+    )
+    .unwrap();
+    let memory_alpha_full = blend_fragment(
+        src,
+        supplied(fb_sample([50, 60, 70, 80], 8)),
+        0,
+        mode(BlendBInput::FramebufferAlpha),
+        true,
+    )
+    .unwrap();
+    let memory_alpha_partial = blend_fragment(
+        src,
+        supplied(enabled),
+        0,
+        mode(BlendBInput::FramebufferAlpha),
+        true,
+    )
+    .unwrap();
+    assert_eq!(memory_alpha_disabled, memory_alpha_full);
+    assert_ne!(memory_alpha_disabled, memory_alpha_partial);
 }
 
 #[test]

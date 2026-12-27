@@ -251,7 +251,9 @@ mod rank_one;
 
 #[cfg(test)]
 pub(crate) use execute::execute_texture_rectangle;
+#[cfg(test)]
 pub(crate) use execute::execute_texture_rectangle_owned;
+pub(crate) use execute::execute_texture_rectangle_with_depth;
 pub(crate) use geometry::clip_texrect_extent_for_cycle;
 #[cfg(test)]
 pub(crate) use geometry::clip_texrect_pixel_bounds;

@@ -42,6 +42,7 @@ const TRI_FLAG_Z_CMP: u32 = 1u << 16u;
 const TRI_FLAG_Z_UPD: u32 = 1u << 17u;
 const TRI_FLAG_Z_SRC_PRIM: u32 = 1u << 18u;
 const TRI_FLAG_Z_MODE_SHIFT: u32 = 19u;
+const FLAG_RGB_DITHER_SHIFT: u32 = 22u;
 
 const RDP_STATUS_UNSUPPORTED_INTER_CVG_ADJUST: u32 = 0x100u;
 
@@ -290,6 +291,33 @@ fn float_to_u8_rdp(v: f32) -> u32 {
     return u32(clamp(round(v * 255.0), 0.0, 255.0));
 }
 
+fn rgb_dither_threshold(mode: u32, x: u32, y: u32) -> u32 {
+    let cell = ((y & 3u) << 2u) | (x & 3u);
+    if mode == 1u {
+        let table = array<u32, 16>(
+            0u, 6u, 1u, 7u,
+            4u, 2u, 5u, 3u,
+            3u, 5u, 2u, 4u,
+            7u, 1u, 6u, 0u,
+        );
+        return table[cell];
+    }
+    let table = array<u32, 16>(
+        0u, 4u, 1u, 5u,
+        4u, 0u, 5u, 1u,
+        3u, 7u, 2u, 6u,
+        7u, 3u, 6u, 2u,
+    );
+    return table[cell];
+}
+
+fn dither_rgb_channel(channel: u32, threshold: u32) -> u32 {
+    if (channel & 7u) > threshold {
+        return min((channel & 0xf8u) + 8u, 255u);
+    }
+    return channel;
+}
+
 fn pack_rgba16_from_u8(r: u32, g: u32, b: u32, cov_count: u32) -> u32 {
     let r5 = (r >> 3u) & 0x1fu;
     let g5 = (g >> 3u) & 0x1fu;
@@ -304,22 +332,25 @@ fn pack_rgba32_word(r: u32, g: u32, b: u32, a: u32) -> u32 {
     return ((r & 0xffu) << 24u) | ((g & 0xffu) << 16u) | ((b & 0xffu) << 8u) | (a & 0xffu);
 }
 
-// The fragment's coverage after `CVG_X_ALPHA`, or 0 when that coverage is
-// zero or the alpha compare rejects it; hardware discards both before the
-// depth test (paraLLEl-RDP `shading.h:338-350`).
+// The fragment's coverage after `CVG_X_ALPHA` (`0..=8`), or `0xffffffffu` when
+// discarded by `AA_EN` zero-coverage kill or alpha compare (paraLLEl-RDP
+// `memory_interfacing.h:526`, `shading.h:338-350`).
+const FRAG_DISCARDED: u32 = 0xffffffffu;
+
 fn surviving_fragment_coverage(
     prim_cov: u32,
     a: u32,
     flags: u32,
     blend_alpha_threshold: u32,
 ) -> u32 {
+    let aa_en = (flags & TEXRECT_FLAG_AA_EN) != 0u;
     var frag_cov = prim_cov;
     if (flags & TEXRECT_FLAG_CVG_X_ALPHA) != 0u {
         // Matches `Coverage::times_alpha`: `(count * alpha + 127) / 255`.
         frag_cov = min((frag_cov * a + 127u) / 255u, 8u);
-        if frag_cov == 0u {
-            return 0u;
-        }
+    }
+    if aa_en && frag_cov == 0u {
+        return FRAG_DISCARDED;
     }
     var compare_alpha = a;
     if (flags & TEXRECT_FLAG_ALPHA_CVG_SEL) != 0u {
@@ -327,27 +358,29 @@ fn surviving_fragment_coverage(
         compare_alpha = (frag_cov * 255u + 4u) / 8u;
     }
     if (flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u && compare_alpha < blend_alpha_threshold {
-        return 0u;
+        return FRAG_DISCARDED;
     }
     return frag_cov;
 }
 
 // Shared post-combiner fragment terminal for OneCycle/TwoCycle pass-through ops.
-// Returns true iff color was written (used by Z_UPD).
+// Returns true iff color/depth should commit (used by Z_UPD).
 fn write_one_or_two_cycle_fragment(
     idx: u32,
+    x: u32,
+    y: u32,
     target_format: u32,
     target_pixels: u32,
-    r: u32,
-    g: u32,
-    b: u32,
+    r_in: u32,
+    g_in: u32,
+    b_in: u32,
     a_in: u32,
     prim_cov: u32,
     flags: u32,
     blend_alpha_threshold: u32,
 ) -> bool {
     let frag_cov = surviving_fragment_coverage(prim_cov, a_in, flags, blend_alpha_threshold);
-    if frag_cov == 0u {
+    if frag_cov == FRAG_DISCARDED {
         return false;
     }
 
@@ -371,9 +404,11 @@ fn write_one_or_two_cycle_fragment(
     let blend_en = force_blend || (aa_en && !coverage_carry);
     var out_cov = 8u;
     if cvg_dst == 0u {
-        out_cov = select(frag_cov, min(sum, 8u), blend_en);
+        let clamped = select(frag_cov, min(sum, 8u), blend_en);
+        out_cov = select(clamped, 8u, clamped == 0u);
     } else if cvg_dst == 1u {
-        out_cov = select(sum, sum - 8u, coverage_carry);
+        let wrapped = select(sum, sum - 8u, coverage_carry);
+        out_cov = select(wrapped, 8u, wrapped == 0u);
     } else if cvg_dst == 2u {
         out_cov = 8u;
     } else {
@@ -389,13 +424,23 @@ fn write_one_or_two_cycle_fragment(
             rdp_color_cov[idx] = (existing & 0xffffff1fu) | (stored_cov << 5u);
             rdp_color_cov[target_pixels + idx] = out_cov;
         }
-        return false;
+        return true;
     }
 
+    var r = r_in;
+    var g = g_in;
+    var b = b_in;
     // Admitted OneCycle/TwoCycle GPU blender plans are PassSrcOpaque (alpha
     // 255). RGBA32 alpha keeps five bits beside the stored coverage
     // (fn64-render-reference `framebuffer_io.rs:301`).
     if target_format == 0u {
+        let rgb_dither = (flags >> FLAG_RGB_DITHER_SHIFT) & 3u;
+        if rgb_dither != 0u {
+            let threshold = rgb_dither_threshold(rgb_dither, x, y);
+            r = dither_rgb_channel(r, threshold);
+            g = dither_rgb_channel(g, threshold);
+            b = dither_rgb_channel(b, threshold);
+        }
         rdp_color_cov[idx] = pack_rgba16_from_u8(r, g, b, out_cov);
     } else {
         rdp_color_cov[idx] = pack_rgba32_word(r, g, b, (((out_cov - 1u) & 7u) << 5u) | (255u >> 3u));
@@ -482,6 +527,8 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let _wrote = write_one_or_two_cycle_fragment(
         idx,
+        x,
+        y,
         op.target_format,
         op.target_pixels,
         r,
@@ -912,7 +959,7 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         let adjusted = surviving_fragment_coverage(
             covered.count, a, op.flags, op.blend_alpha_threshold,
         );
-        if adjusted == 0u {
+        if adjusted == FRAG_DISCARDED || adjusted == 0u {
             return;
         }
         // IM_RD clear: memory coverage is 8, so a surviving fragment wraps.
@@ -922,6 +969,8 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let wrote_color = write_one_or_two_cycle_fragment(
         idx,
+        x,
+        y,
         op.target_format,
         op.target_pixels,
         r,

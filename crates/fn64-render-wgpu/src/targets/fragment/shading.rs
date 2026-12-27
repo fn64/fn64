@@ -24,6 +24,9 @@ impl core::fmt::Display for CombinerPrimitive {
 pub enum LodFractionSource {
     /// No LOD stage runs for this primitive, so the selector is refused.
     Unavailable,
+    /// Non-textured primitive (`FillRectangle`) with no per-pixel LOD stage:
+    /// hardware evaluates `LOD_FRACTION` as `0.0`.
+    Zero,
     /// The raw-triangle LOD stage supplies a per-pixel value.
     PerPixelLodStage,
 }
@@ -537,7 +540,10 @@ impl CombinerProgramSlice {
             return constants_tracked;
         }
         if matches!(input, ColorInput::LodFraction) {
-            return lod_fraction == LodFractionSource::PerPixelLodStage;
+            return matches!(
+                lod_fraction,
+                LodFractionSource::PerPixelLodStage | LodFractionSource::Zero
+            );
         }
         if matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha) {
             return self.resolves_the_combined_selector();
@@ -575,7 +581,10 @@ impl CombinerProgramSlice {
         lod_fraction: LodFractionSource,
     ) -> bool {
         if matches!(input, AlphaInput::LodFraction) {
-            return lod_fraction == LodFractionSource::PerPixelLodStage;
+            return matches!(
+                lod_fraction,
+                LodFractionSource::PerPixelLodStage | LodFractionSource::Zero
+            );
         }
         if matches!(input, AlphaInput::Combined) {
             return self.resolves_the_combined_selector();

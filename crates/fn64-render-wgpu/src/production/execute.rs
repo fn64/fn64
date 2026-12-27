@@ -1097,7 +1097,9 @@ pub(super) fn word_source_bytes_buf<'a>(
     let stream_offset = prefix_bytes.checked_add(u64::from(word.source_access_byte_offset()))?;
     let expected_stream_offset =
         u64::from(word.index().get()).checked_mul(u64::try_from(defined).ok()?)?;
-    if stream_offset != expected_stream_offset {
+    if stream_offset != expected_stream_offset
+        && !(defined == 2 && stream_offset == u64::from(word.logical_source_offset()))
+    {
         return None;
     }
     const EXPANDED_RDRAM_BYTES: u32 = 8 * 1024 * 1024;
@@ -2423,7 +2425,7 @@ pub(super) fn stage_and_report(
         .plan
         .texrect_commands
         .iter()
-        .any(|(span, _, _, _, _, image, _)| span.is_some() || (zero_height && image.is_some()));
+        .any(|(span, _, _, _, _, image, _, _)| span.is_some() || (zero_height && image.is_some()));
     // **A flat raw triangle that declared a write is a colour-target
     // command, and routes exactly like a texrect that declared one.**
     //

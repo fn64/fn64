@@ -469,13 +469,52 @@ pub(crate) fn round_clamp_u8(value: f32) -> u8 {
 }
 
 #[inline(always)]
-fn blend_a_fast(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> f32 {
-    let value = match input {
+fn blend_a_byte(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> u8 {
+    match input {
         BlendAlphaInput::Combined => combined,
         BlendAlphaInput::Fog => fog,
         BlendAlphaInput::Shade => shade,
         BlendAlphaInput::Zero => 0,
-    };
+    }
+}
+
+/// Real-silicon RDP blender evaluation when `B = FramebufferAlpha` (`B_M2B_0_1`),
+/// matching paraLLEl-RDP `shaders/blender.h:112-138` (MIT):
+/// - `a0 = (a_byte >> 3) & 0x3c` (5-bit alpha masked to top 3 bits)
+/// - `a1 = ((stored_mem_cov << 2) | 3)` so `a1 + 1 = mem_cov * 4`
+/// - `blended = P * a0 + M * (a1 + 1)`
+/// - On cycle 0 or with `FORCE_BL`: `(blended >> 5) & 0xff` (wrapping overflow).
+/// - On final cycle without `FORCE_BL`: `(blended >> 2) / ((a0 >> 2) + (a1 >> 2) + 1)`.
+#[inline(always)]
+fn blend_memory_alpha_channels(
+    p_rgb: [f32; 3],
+    m_rgb: [f32; 3],
+    a_byte: u8,
+    memory_coverage: u8,
+    use_shift_wrap: bool,
+) -> [f32; 3] {
+    let a0 = u32::from((a_byte >> 3) & 0x3c);
+    let mem_cov = u32::from(memory_coverage.min(8));
+    let a1_plus_1 = if mem_cov == 0 { 4 } else { mem_cov * 4 };
+    let mut out = [0.0f32; 3];
+    for ch in 0..3 {
+        let p = p_rgb[ch].round().clamp(0.0, 255.0) as u32;
+        let m = m_rgb[ch].round().clamp(0.0, 255.0) as u32;
+        let blended = p * a0 + m * a1_plus_1;
+        let val = if use_shift_wrap {
+            (blended >> 5) & 0xff
+        } else {
+            let blend_sum = (a0 >> 2) + (a1_plus_1 >> 2);
+            ((blended >> 2) / blend_sum).min(255)
+        };
+        out[ch] = val as f32;
+    }
+    out
+}
+
+#[inline(always)]
+fn blend_a_fast(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> f32 {
+    let value = blend_a_byte(input, combined, shade, fog);
     crate::combiner::combiner_u8_norm_f32(value)
 }
 
@@ -493,6 +532,12 @@ pub(crate) enum CompiledCycleStep {
     },
     Passthrough {
         selected: BlendColorInput,
+    },
+    MemoryAlpha {
+        p: BlendColorInput,
+        m: BlendColorInput,
+        a: BlendAlphaInput,
+        use_shift_wrap: bool,
     },
     DualSource {
         fg: BlendColorInput,
@@ -520,6 +565,13 @@ pub(crate) enum PreparedBlendPlan {
     PassSrcOpaque,
     PassConstantOpaque([u8; 3]),
     KeepFramebuffer,
+    MemoryAlphaSingle {
+        p: SingleColorSource,
+        m: SingleColorSource,
+        a: BlendAlphaInput,
+        fog_alpha: u8,
+        use_shift_wrap: bool,
+    },
     DualSourceSingle {
         fg: SingleColorSource,
         alpha: BlendAlphaInput,
@@ -571,6 +623,7 @@ impl PreparedBlendPlan {
         passthrough_enabled: bool,
         passthrough_input: BlendColorInput,
         blend_enabled: bool,
+        force_blend: bool,
         blend_rgb_u8: [u8; 3],
         blend_rgb_f32: [f32; 3],
         fog_rgb_u8: [u8; 3],
@@ -623,6 +676,28 @@ impl PreparedBlendPlan {
                 SingleColorSource::Src => Self::PassSrcOpaque,
                 SingleColorSource::Constant(rgb, _) => Self::PassConstantOpaque(rgb),
                 SingleColorSource::Framebuffer => Self::KeepFramebuffer,
+            };
+        }
+
+        if matches!(cycle.b, BlendBInput::FramebufferAlpha) {
+            return Self::MemoryAlphaSingle {
+                p: Self::static_color(
+                    p_input,
+                    blend_rgb_u8,
+                    blend_rgb_f32,
+                    fog_rgb_u8,
+                    fog_rgb_f32,
+                ),
+                m: Self::static_color(
+                    m_input,
+                    blend_rgb_u8,
+                    blend_rgb_f32,
+                    fog_rgb_u8,
+                    fog_rgb_f32,
+                ),
+                a: cycle.a,
+                fog_alpha,
+                use_shift_wrap: force_blend,
             };
         }
 
@@ -686,6 +761,7 @@ impl PreparedBlendPlan {
         cycle: ResolvedBlendCycle,
         is_last: bool,
         blend_enabled: bool,
+        force_blend: bool,
     ) -> CompiledCycleStep {
         if is_last && !blend_enabled {
             return CompiledCycleStep::Bypass { p: cycle.p };
@@ -700,6 +776,14 @@ impl PreparedBlendPlan {
                 cycle.p
             };
             return CompiledCycleStep::Passthrough { selected };
+        }
+        if matches!(cycle.b, BlendBInput::FramebufferAlpha) {
+            return CompiledCycleStep::MemoryAlpha {
+                p: cycle.p,
+                m: cycle.m,
+                a: cycle.a,
+                use_shift_wrap: !is_last || force_blend,
+            };
         }
         if framebuffer_color {
             let (fg, invert_alpha) = if matches!(cycle.p, BlendColorInput::Framebuffer) {
@@ -727,6 +811,7 @@ impl PreparedBlendPlan {
         if cycle_count == 0 {
             return Self::CopySrc;
         }
+        let force_blend = state.other_mode.force_blend();
         let blend_rgb_u8 = [
             state.blend_color_register[0],
             state.blend_color_register[1],
@@ -752,6 +837,7 @@ impl PreparedBlendPlan {
                 false,
                 BlendColorInput::Combined,
                 blend_enabled,
+                force_blend,
                 blend_rgb_u8,
                 blend_rgb_f32,
                 fog_rgb_u8,
@@ -772,6 +858,7 @@ impl PreparedBlendPlan {
                 true,
                 selected,
                 blend_enabled,
+                force_blend,
                 blend_rgb_u8,
                 blend_rgb_f32,
                 fog_rgb_u8,
@@ -780,8 +867,8 @@ impl PreparedBlendPlan {
             );
         }
 
-        let step0 = Self::compile_non_passthrough_step(cycle0, false, true);
-        let step1 = Self::compile_non_passthrough_step(cycle1, true, blend_enabled);
+        let step0 = Self::compile_non_passthrough_step(cycle0, false, true, force_blend);
+        let step1 = Self::compile_non_passthrough_step(cycle1, true, blend_enabled, force_blend);
         Self::TwoCycle {
             step0,
             step1,
@@ -893,13 +980,43 @@ impl PreparedBlendPlan {
                     *final_alpha = 1.0;
                 }
             }
+            CompiledCycleStep::MemoryAlpha {
+                p,
+                m,
+                a,
+                use_shift_wrap,
+            } => {
+                let a_byte = blend_a_byte(a, src_alpha, shade_alpha, fog_alpha);
+                let mem_cov = memory.get()?.coverage_count;
+                let p_rgb = Self::resolve_step_color(
+                    p,
+                    src_rgb,
+                    *blender_rgb,
+                    is_first_cycle,
+                    memory,
+                    blend_rgb,
+                    fog_rgb,
+                )?;
+                let m_rgb = Self::resolve_step_color(
+                    m,
+                    src_rgb,
+                    *blender_rgb,
+                    is_first_cycle,
+                    memory,
+                    blend_rgb,
+                    fog_rgb,
+                )?;
+                *blender_rgb =
+                    blend_memory_alpha_channels(p_rgb, m_rgb, a_byte, mem_cov, use_shift_wrap);
+                *final_alpha = 1.0;
+            }
             CompiledCycleStep::DualSource {
                 fg,
                 a,
                 invert_alpha,
             } => {
                 let a_val = blend_a_fast(a, src_alpha, shade_alpha, fog_alpha);
-                *blender_rgb = Self::resolve_step_color(
+                let fg_rgb = Self::resolve_step_color(
                     fg,
                     src_rgb,
                     *blender_rgb,
@@ -908,7 +1025,26 @@ impl PreparedBlendPlan {
                     blend_rgb,
                     fog_rgb,
                 )?;
-                *final_alpha = if invert_alpha { 1.0 - a_val } else { a_val };
+                let weight = if invert_alpha { 1.0 - a_val } else { a_val };
+                if is_first_cycle {
+                    // Cycle 0 feeds its composited RGB into Cycle 1's `Combined`
+                    // input (paraLLEl-RDP `memory_interfacing.h:528-540`).
+                    if weight == 1.0 {
+                        *blender_rgb = fg_rgb;
+                    } else {
+                        let sample = memory.get()?;
+                        let inv = 1.0 - weight;
+                        *blender_rgb = [
+                            fg_rgb[0] * weight + sample.rgba[0] as f32 * inv,
+                            fg_rgb[1] * weight + sample.rgba[1] as f32 * inv,
+                            fg_rgb[2] * weight + sample.rgba[2] as f32 * inv,
+                        ];
+                    }
+                    *final_alpha = 1.0;
+                } else {
+                    *blender_rgb = fg_rgb;
+                    *final_alpha = weight;
+                }
             }
             CompiledCycleStep::General {
                 p,
@@ -981,6 +1117,28 @@ impl PreparedBlendPlan {
             Self::KeepFramebuffer => Ok(BlendedFragment {
                 rgba: memory.get()?.rgba,
             }),
+            Self::MemoryAlphaSingle {
+                p,
+                m,
+                a,
+                fog_alpha,
+                use_shift_wrap,
+            } => {
+                let a_byte = blend_a_byte(a, src[3], shade_alpha, fog_alpha);
+                let mem_cov = memory.get()?.coverage_count;
+                let p_rgb = Self::resolve_single_rgb(p, src, &mut memory)?;
+                let m_rgb = Self::resolve_single_rgb(m, src, &mut memory)?;
+                let out =
+                    blend_memory_alpha_channels(p_rgb, m_rgb, a_byte, mem_cov, use_shift_wrap);
+                Ok(BlendedFragment {
+                    rgba: [
+                        round_clamp_u8(out[0]),
+                        round_clamp_u8(out[1]),
+                        round_clamp_u8(out[2]),
+                        255,
+                    ],
+                })
+            }
             Self::DualSourceSingle {
                 fg,
                 alpha,
@@ -1267,30 +1425,67 @@ where
                 )?;
                 final_alpha = 1.0;
             }
+        } else if cycle.b == BlendBInput::FramebufferAlpha {
+            let a_byte = blend_a_byte(cycle.a, src[3], shade_alpha, state.fog_color[3]);
+            let mem_cov = memory.get()?.coverage_count;
+            let p = blend_color(
+                p_input,
+                src_rgb,
+                &mut memory,
+                state.blend_color_register,
+                state.fog_color,
+                !replace_combined_with_blender,
+                blender_rgb,
+            )?;
+            let m = blend_color(
+                m_input,
+                src_rgb,
+                &mut memory,
+                state.blend_color_register,
+                state.fog_color,
+                !replace_combined_with_blender,
+                blender_rgb,
+            )?;
+            blender_rgb = blend_memory_alpha_channels(
+                p,
+                m,
+                a_byte,
+                mem_cov,
+                !is_last || state.other_mode.force_blend(),
+            );
+            final_alpha = 1.0;
         } else if framebuffer_color {
             let a = blend_a(cycle.a, src[3], shade_alpha, state.fog_color[3]);
-            if p_input == BlendColorInput::Framebuffer {
-                blender_rgb = blend_color(
-                    m_input,
-                    src_rgb,
-                    &mut memory,
-                    state.blend_color_register,
-                    state.fog_color,
-                    !replace_combined_with_blender,
-                    blender_rgb,
-                )?;
-                final_alpha = 1.0 - a;
-            } else if m_input == BlendColorInput::Framebuffer {
-                blender_rgb = blend_color(
-                    p_input,
-                    src_rgb,
-                    &mut memory,
-                    state.blend_color_register,
-                    state.fog_color,
-                    !replace_combined_with_blender,
-                    blender_rgb,
-                )?;
-                final_alpha = a;
+            let (fg_input, weight) = if p_input == BlendColorInput::Framebuffer {
+                (m_input, 1.0 - a)
+            } else {
+                (p_input, a)
+            };
+            let fg_rgb = blend_color(
+                fg_input,
+                src_rgb,
+                &mut memory,
+                state.blend_color_register,
+                state.fog_color,
+                !replace_combined_with_blender,
+                blender_rgb,
+            )?;
+            if !is_last {
+                if weight == 1.0 {
+                    blender_rgb = fg_rgb;
+                } else {
+                    let sample = memory.get()?;
+                    let inv = 1.0 - weight;
+                    blender_rgb = [
+                        fg_rgb[0] * weight + sample.rgba[0] as f32 * inv,
+                        fg_rgb[1] * weight + sample.rgba[1] as f32 * inv,
+                        fg_rgb[2] * weight + sample.rgba[2] as f32 * inv,
+                    ];
+                }
+                final_alpha = 1.0;
+            } else {
+                blender_rgb = fg_rgb;
+                final_alpha = weight;
             }
         } else {
             let a = blend_a(cycle.a, src[3], shade_alpha, state.fog_color[3]);
@@ -1636,6 +1831,70 @@ mod prepared_blender_differential_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hw3b_two_cycle_cycle0_framebuffer_blend_survives_cycle1_passthrough() {
+        // Matches CombinerOverflow.N64: Cycle 0 blends P=Combined, A=Combined,
+        // M=Framebuffer, B=OneMinusA; Cycle 1 is P=Combined, A=Combined,
+        // M=Combined, B=OneMinusA (passthrough) with FORCE_BL + IM_RD.
+        let low = pack_cycle1(0, 0, 1, 0) | pack_cycle2(0, 0, 0, 0) | 0x4000 | 0x0040;
+        let state = BlendModeState {
+            other_mode: OtherMode::from_wire(1 << 20, low),
+            blend_color_register: [0; 4],
+            fog_color: [0; 4],
+        };
+        let memory = BlendFramebufferSample {
+            rgba: [200, 100, 40, 255],
+            coverage_count: 8,
+        };
+        let src = [40, 200, 240, 128];
+        let result = blend_fragment(src, || Ok::<_, ()>(memory), 0, state, true).unwrap();
+        // Cycle 0 composites at ~50% alpha and Cycle 1 passes that composite
+        // through; previously Cycle 1 overwrote final_alpha to 1.0 and returned src.
+        assert_ne!(result.rgba[..3], src[..3]);
+        assert!((result.rgba[0] as i16 - 120).abs() <= 1);
+        assert!((result.rgba[1] as i16 - 150).abs() <= 1);
+        assert!((result.rgba[2] as i16 - 140).abs() <= 1);
+        assert_plan_matches_oracle(state, true, src, memory, 0);
+    }
+
+    #[test]
+    fn hw3b_framebuffer_alpha_force_blend_uses_shift_by_five_wrap() {
+        // Cycle 0: P=Combined, A=Combined, M=Framebuffer, B=FramebufferAlpha (1)
+        // with FORCE_BL + IM_RD. Per paraLLEl-RDP `shaders/blender.h:112-138`,
+        // FORCE_BL wraps `((P * a0 + M * (a1 + 1)) >> 5) & 0xff`.
+        let low = pack_cycle1(0, 0, 1, 1) | 0x4000 | 0x0040;
+        let state = BlendModeState {
+            other_mode: OtherMode::from_wire(0, low),
+            blend_color_register: [0; 4],
+            fog_color: [0; 4],
+        };
+        // a0 = (255 >> 3) & 0x3c = 28; mem_cov = 8 -> mem_a = 0xe0 -> a1 = (0xe0>>3)|3 = 31 -> a1+1 = 32.
+        // P=255, M=32: (255*28 + 32*32) >> 5 = (7140 + 1024) >> 5 = 8164 >> 5 = 255 (no wrap).
+        // P=255, M=40: (255*28 + 40*32) >> 5 = (7140 + 1280) >> 5 = 8420 >> 5 = 263 -> 263 & 0xff = 7 (wraps!).
+        let memory = BlendFramebufferSample {
+            rgba: [32, 40, 0, 0xe0],
+            coverage_count: 8,
+        };
+        let src = [255, 255, 128, 255];
+        let result = blend_fragment(src, || Ok::<_, ()>(memory), 0, state, true).unwrap();
+        assert_eq!(result.rgba[0], 255);
+        assert_eq!(result.rgba[1], 7);
+        assert_eq!(result.rgba[2], ((128u16 * 28) >> 5) as u8);
+        assert_plan_matches_oracle(state, true, src, memory, 0);
+
+        // Without FORCE_BL (e.g. AA_EN with blend_enabled=true), hardware uses
+        // the weighted divider `(P*a0 + M*(a1+1)) / (a0 + a1 + 1)` without wrapping.
+        let aa_low = pack_cycle1(0, 0, 1, 1) | 0x0008 | 0x0040;
+        let aa_state = BlendModeState {
+            other_mode: OtherMode::from_wire(0, aa_low),
+            blend_color_register: [0; 4],
+            fog_color: [0; 4],
+        };
+        let aa_result = blend_fragment(src, || Ok::<_, ()>(memory), 0, aa_state, true).unwrap();
+        assert!(aa_result.rgba[1] > 100, "non-FORCE_BL must divide, not wrap");
+        assert_plan_matches_oracle(aa_state, true, src, memory, 0);
     }
 }
 

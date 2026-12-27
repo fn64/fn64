@@ -1537,6 +1537,7 @@ fn two_triangles_straddling_a_load_sample_the_texture_each_one_saw() {
     };
     let frame = Rdp::new(16, 8)
         .cycle(CycleType::One)
+        .dither_disabled()
         .combine_texel_passthrough()
         // Load #1, then the triangle on rows 0..2, then load #2 into the SAME
         // tile, then the triangle on rows 4..6. Same tile deliberately: a
@@ -1596,6 +1597,7 @@ fn a_textured_triangle_samples_the_tile_its_own_wire_word_names() {
     let (value, dx, de, dy) = non_perspective_texture_planes();
     let frame = Rdp::new(16, 8)
         .cycle(CycleType::One)
+        .dither_disabled()
         .combine_texel_passthrough()
         .texture(0, 4, 1, TEXELS.to_vec())
         .texture_at(5, 4, 1, SECOND_TEXELS.to_vec(), 0x100)
@@ -4206,9 +4208,13 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             let mut words = Vec::new();
             words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
             // Clear CBUF to a distinct non-black slate color so source-over alpha blending is observable.
+            // Use 5-bit channels <= 3 (`0x18C7` = RGB5 `(3, 3, 3)`) so `WgpuBackend`'s hardware
+            // zero-extended RGBA16 memory read (`c5 << 3`, paraLLEl-RDP `memory_interfacing.h:382`)
+            // and `ReferenceBackend`'s `(c5 << 3) | (c5 >> 2)` working surface decode the exact same
+            // `[24, 24, 24]` background while this test pins `Texel1`/`Texel1Alpha` parity.
             words.extend([0x2f30_0000, 0]);
             words.extend(set_color_image_words(CBUF_ADDR, W));
-            words.extend(set_fill_color_words(0x318D_318D));
+            words.extend(set_fill_color_words(0x18C7_18C7));
             words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
 
             // Load tile 2: 4x4 RGBA16 at TMEM word 0, mirror+wrap (cm=1, mask=2).
@@ -4258,9 +4264,9 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
                 &words,
                 &[(TEX0_ADDR, &tex0_bytes), (TEX1_ADDR, &tex1_ia8)],
             );
-            // Verify non-trivial draw: drawn region differs from clear color 0x318D.
+            // Verify non-trivial draw: drawn region differs from clear color 0x18C7.
             assert!(
-                out.chunks_exact(2).any(|px| px != 0x318Du16.to_be_bytes()),
+                out.chunks_exact(2).any(|px| px != 0x18C7u16.to_be_bytes()),
                 "[{filter_name}] texrect must modify pixels from background"
             );
         }
@@ -4305,9 +4311,9 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             words.extend(set_fill_color_words(0x0001_0001));
             words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
 
-            // Load 32-entry RGBA16 TLUT into high TMEM word 256 via tile 6.
+            // Load 32-entry RGBA16 TLUT into high TMEM word 256 via tile 6 (canonical 4-bit SetTile).
             words.extend(set_texture_image_words(0, 2, 1, TLUT_ADDR));
-            words.extend(set_tile_words(0, 2, 0, 256, 6, 0, 0, 0, 0, 0, 0, 0));
+            words.extend(set_tile_words(0, 0, 0, 256, 6, 0, 0, 0, 0, 0, 0, 0));
             words.extend(load_sync_words());
             words.extend(load_tlut_words(6, 32));
 
@@ -6677,4 +6683,293 @@ fn cross_backend_differential_inverted_tmem_loads_are_hardware_no_ops() {
     run_both("load-block-strided-from-511-steps-over-word-0", &strided(4, 1, 511, 16), wide_blobs);
     run_both("rgba32-load-block-strided-lands-171-words", &strided(0, 3, 0, 1026), wide_blobs);
     run_both("rgba16-load-block-strided-lands-256-words", &strided(0, 2, 0, 1200), wide_blobs);
+}
+
+fn run_raw_dpc_wgpu(
+    width: u32,
+    height: u32,
+    cbuf_addr: u32,
+    cbuf_bytes: usize,
+    words: &[u32],
+    blobs: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+    wb.disable_gpu_triangle_draw_for_test();
+    configure_extent(&mut wb, width, height);
+    let mut rdram = vec![0u8; LAYOUT_BYTES as usize];
+    for &(addr, data) in blobs {
+        let start = addr as usize;
+        rdram[start..start + data.len()].copy_from_slice(data);
+    }
+    let planned = wb
+        .plan_raw_dpc(sess.plan_request(capture(words.to_vec())))
+        .expect("plan_raw_dpc");
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let s = read.range().start().get() as usize;
+                let l = read.range().len() as usize;
+                CapturedGuestRead::try_new(*read, rdram[s..s + l].to_vec()).unwrap()
+            })
+            .collect(),
+    );
+    let bound = sess.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wb.execute_raw_dpc(bound).expect("execute_raw_dpc");
+    let staged = wb.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|write| {
+            let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                panic!("expected RDRAM staged write");
+            };
+            range
+        })
+        .collect();
+    let _committed = sess
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let copyback = wb.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+        let s = range.start().get() as usize;
+        let l = range.len() as usize;
+        rdram[s..s + l].copy_from_slice(bytes);
+    }
+    rdram[cbuf_addr as usize..cbuf_addr as usize + cbuf_bytes].to_vec()
+}
+
+#[test]
+fn hw3b_raw_dpc_index8_copy_texrect_with_and_without_tlut() {
+    const W: u32 = 16;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    const TEX: u32 = 0x0400;
+    const TLUT: u32 = 0x0600;
+
+    // 8 CI8 texels: indices 0..8
+    let tex_bytes: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    // 8 RGBA16 TLUT entries; entry 2 has high byte 0x80 and bit 0 = 0 (proves
+    // 8BPP Copy ALPHA_COMPARE_EN compares byte value against blend_alpha, not bit 0!).
+    let tlut_words: [u16; 8] = [
+        0x1001, 0x2000, 0x8000, 0x9001, 0xa000, 0xb001, 0xc000, 0xd001,
+    ];
+    let tlut_bytes: Vec<u8> = tlut_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+
+    let build = |en_tlut: bool, alpha_compare: bool| {
+        let mut words = Vec::new();
+        words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+        words.extend([0x2f30_0000, 0]);
+        // SetColorImage: fmt=2 (CI), siz=1 (8BPP), width=W
+        words.extend([(0x3fu32 << 24) | (2 << 21) | (1 << 19) | (W - 1), CBUF]);
+        words.extend([0x37u32 << 24, 0x5555_5555]);
+        words.extend([
+            (0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4),
+            0,
+        ]);
+        // Load 8-entry TLUT into high TMEM word 256 (canonical 4-bit SetTile).
+        words.extend([(0x3du32 << 24) | (2 << 19), TLUT]);
+        words.extend([(0x35u32 << 24) | 256, 7 << 24]);
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x30u32 << 24, (7 << 24) | (7 << 14)]);
+        // Load 8 CI8 texels into TMEM word 0 via tile 0.
+        words.extend([(0x3du32 << 24) | (2 << 21) | (1 << 19) | 7, TEX]);
+        words.extend([(0x35u32 << 24) | (2 << 21) | (1 << 19) | (1 << 9), 0]);
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x34u32 << 24, (7 * 4) << 12]);
+        // SetBlendColor alpha = 0x80 for threshold compare.
+        words.extend([0x39u32 << 24, 0x0000_0080]);
+        // Copy mode (2 << 20), optional EN_TLUT (2 << 14), optional ALPHA_COMPARE_EN (1).
+        let high = (2 << 20) | if en_tlut { 2 << 14 } else { 0 } | (3 << 6) | (3 << 4);
+        let low = if alpha_compare { 1 } else { 0 };
+        words.extend([(0x2fu32 << 24) | high, low]);
+        // G_TEXRECT over x=0..8, y=0..1 (dsdx = 4 << 10 for Copy 4px/step).
+        words.extend([
+            (0x24u32 << 24) | ((7 * 4) << 12),
+            0,
+            0,
+            ((4u32 << 10) << 16) | (1 << 10),
+        ]);
+        words
+    };
+
+    let blobs: &[(u32, &[u8])] = &[(TEX, &tex_bytes), (TLUT, &tlut_bytes)];
+    let tlut_no_ac = run_raw_dpc_wgpu(W, H, CBUF, (W * H) as usize, &build(true, false), blobs);
+    assert_eq!(
+        &tlut_no_ac[..8],
+        &[0x10, 0x20, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0],
+        "8BPP Copy with EN_TLUT copies high byte of each TLUT entry"
+    );
+
+    let tlut_ac = run_raw_dpc_wgpu(W, H, CBUF, (W * H) as usize, &build(true, true), blobs);
+    assert_eq!(
+        &tlut_ac[..8],
+        &[0x55, 0x55, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0],
+        "8BPP Copy ALPHA_COMPARE_EN compares byte value >= 0x80 even when TLUT bit 0 == 0"
+    );
+
+    let raw_no_tlut = run_raw_dpc_wgpu(W, H, CBUF, (W * H) as usize, &build(false, false), blobs);
+    assert_eq!(
+        &raw_no_tlut[..8],
+        &tex_bytes,
+        "8BPP Copy without EN_TLUT copies raw TMEM bytes"
+    );
+}
+
+#[test]
+fn hw3b_raw_dpc_bits32_tile_under_en_tlut_reads_low_tmem_high_byte() {
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    const TEX: u32 = 0x0400;
+    const TLUT: u32 = 0x0600;
+
+    // 4-entry RGBA16 TLUT: entry 0 = black, entry 1 = red, entry 2 = green, entry 3 = blue.
+    let tlut_words: [u16; 4] = [0x0001, 0xf801, 0x07c1, 0x003f];
+    let tlut_bytes: Vec<u8> = tlut_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    // 2x1 RGBA32 texels whose high bytes (R in low TMEM) are 1 (red) and 3 (blue).
+    let tex_bytes: [u8; 8] = [0x01, 0xaa, 0xbb, 0xcc, 0x03, 0x11, 0x22, 0x33];
+
+    let mut words = Vec::new();
+    words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+    words.extend([0x2f30_0000, 0]);
+    words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+    words.extend([0x37u32 << 24, 0x0001_0001]);
+    words.extend([
+        (0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4),
+        0,
+    ]);
+    // Load 4-entry TLUT at high TMEM word 256.
+    words.extend([(0x3du32 << 24) | (2 << 19), TLUT]);
+    words.extend([(0x35u32 << 24) | 256, 7 << 24]);
+    words.extend([0x26u32 << 24, 0]);
+    words.extend([0x30u32 << 24, (7 << 24) | (3 << 14)]);
+    // Load 2x1 Bits32 texels into TMEM word 0 via tile 0.
+    words.extend([(0x3du32 << 24) | (3 << 19) | 1, TEX]);
+    words.extend([(0x35u32 << 24) | (3 << 19) | (1 << 9), 0]);
+    words.extend([0x26u32 << 24, 0]);
+    words.extend([0x34u32 << 24, (1 * 4) << 12]);
+    // Passthrough TEXEL0 combiner.
+    words.extend([
+        (0x3cu32 << 24) | (15 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 16,
+        (15 << 28) | (15 << 24) | (7 << 21) | (7 << 18) | (1 << 15) | (7 << 12) | (1 << 9) | (1 << 6) | (7 << 3) | 1,
+    ]);
+    // OneCycle + EN_TLUT (RGBA16) + G_CD_DISABLE + G_AD_DISABLE.
+    words.extend([(0x2fu32 << 24) | (2 << 14) | (3 << 6) | (3 << 4), 0]);
+    words.extend([
+        (0x24u32 << 24) | ((2 * 4) << 12) | (1 * 4),
+        0,
+        0,
+        (1024u32 << 16) | 1024,
+    ]);
+
+    let out = run_raw_dpc_wgpu(
+        W,
+        H,
+        CBUF,
+        (W * H * 2) as usize,
+        &words,
+        &[(TEX, &tex_bytes), (TLUT, &tlut_bytes)],
+    );
+    assert_eq!(u16::from_be_bytes([out[0], out[1]]), 0xf801);
+    assert_eq!(u16::from_be_bytes([out[2], out[3]]), 0x003f);
+}
+
+#[test]
+fn hw3b_raw_dpc_fill_rectangle_lod_fraction_zero_and_rectangle_depth() {
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    const ZBUF: u32 = 0x3000;
+
+    let mut words = Vec::new();
+    words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+    // Clear Z buffer to max depth (0xfffc).
+    words.extend([0x2f30_0000, 0]);
+    words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), ZBUF]);
+    words.extend([0x37u32 << 24, 0xfffc_fffc]);
+    words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+    // Clear Color buffer to black and bind Z image.
+    words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+    words.extend([0x3eu32 << 24, ZBUF]);
+    words.extend([0x37u32 << 24, 0x0001_0001]);
+    words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+
+    // Combiner: RGB = (PRIM - ENV) * LOD_FRACTION[13] + ENV -> since LOD_FRACTION == 0
+    // on FillRectangle, this must output ENV (pure red 0xf800), not PRIM (blue)!
+    // Color C slot = 13 is LodFraction; Alpha C slot = 0 is LodFraction.
+    words.extend([
+        (0x3cu32 << 24) | (3 << 20) | (13 << 15) | (7 << 12) | (0 << 9) | (3 << 5) | 13,
+        (5 << 28) | (5 << 24) | (7 << 21) | (0 << 18) | (5 << 15) | (7 << 12) | (5 << 9) | (5 << 6) | (7 << 3) | 5,
+    ]);
+    words.extend([0x3au32 << 24, 0x0000_f8ff]); // PRIM = blue
+    words.extend([0x3bu32 << 24, 0xf800_00ff]); // ENV = red
+
+    // Draw NEAR red FillRectangle at Z = 0x1000 with Z_SOURCE_SEL | Z_CMP | Z_UPD.
+    let z_low = (1 << 2) | (1 << 4) | (1 << 5) | 0x0f0a_0000;
+    words.extend([(0x2fu32 << 24) | (3 << 6) | (3 << 4), z_low]);
+    words.extend([0x2eu32 << 24, 0x1000_0000]); // SetPrimDepth z = 0x1000
+    words.extend([(0x36u32 << 24) | ((4 * 4) << 12) | (2 * 4), 0]);
+
+    // Draw FAR green FillRectangle at Z = 0x4000 covering x=0..8:
+    // x=0..4 must fail Z compare (stay red), x=4..8 must pass (become green).
+    words.extend([0x3bu32 << 24, 0x00f8_00ff]); // ENV = green
+    words.extend([0x2eu32 << 24, 0x4000_0000]); // SetPrimDepth z = 0x4000
+    words.extend([(0x36u32 << 24) | ((8 * 4) << 12) | (2 * 4), 0]);
+
+    let out = run_raw_dpc_wgpu(W, H, CBUF, (W * H * 2) as usize, &words, &[]);
+    // Near region x=0..4 kept red (and evaluated LOD_FRACTION as 0, not PRIM blue).
+    assert_eq!(u16::from_be_bytes([out[0], out[1]]), 0xf801);
+    assert_eq!(u16::from_be_bytes([out[6], out[7]]), 0xf801);
+    // Unoccluded region x=4..8 passed Z compare and drew green.
+    assert_eq!(u16::from_be_bytes([out[8], out[9]]), 0x07c1);
+}
+
+#[test]
+fn hw3b_raw_dpc_texrect_rgb_dither_is_screen_space_registered() {
+    const W: u32 = 8;
+    const H: u32 = 8;
+    const CBUF: u32 = TARGET_ADDRESS;
+
+    let mut words = Vec::new();
+    words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+    words.extend([0x2f30_0000, 0]);
+    words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+    words.extend([0x37u32 << 24, 0x0001_0001]);
+    words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+    // Solid PRIM color with low 3 bits = 4 on R (132 = 16*8+4).
+    words.extend([0x3au32 << 24, 0x8400_00ff]);
+    words.extend([
+        (0x3cu32 << 24) | (15 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 16,
+        (15 << 28) | (15 << 24) | (7 << 21) | (7 << 18) | (3 << 15) | (7 << 12) | (3 << 9) | (3 << 6) | (7 << 3) | 3,
+    ]);
+    // OneCycle + MagicSquare RGB dither (0 << 6) + G_AD_DISABLE (3 << 4).
+    words.extend([(0x2fu32 << 24) | (3 << 4), 0]);
+    // Draw TextureRectangle at non-zero screen offset (x=1..5, y=1..5).
+    words.extend([
+        (0x24u32 << 24) | ((5 * 4) << 12) | (5 * 4),
+        ((1 * 4) << 12) | (1 * 4),
+        0,
+        (1024u32 << 16) | 1024,
+    ]);
+
+    let out = run_raw_dpc_wgpu(W, H, CBUF, (W * H * 2) as usize, &words, &[]);
+    for y in 1..5u32 {
+        for x in 1..5u32 {
+            let idx = ((y * W + x) * 2) as usize;
+            let actual_r5 = u16::from_be_bytes([out[idx], out[idx + 1]]) >> 11;
+            let threshold = crate::rgb_dither::ordered_tile_value(
+                crate::RgbDither::MagicSquare,
+                x as i32,
+                y as i32,
+            );
+            let expected_r5 = 16u16 + u16::from(4 > threshold);
+            assert_eq!(
+                actual_r5, expected_r5,
+                "MagicSquare dither at screen ({x},{y}) must use screen-space coordinates"
+            );
+        }
+    }
 }

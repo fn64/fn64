@@ -15,8 +15,8 @@ use fn64_render_ir::{
 use crate::{ImageFormat, PixelSize};
 
 use super::types::{
-    landed_block_words, project_tmem_transfer_word, LoadBlockTexelCount, TmemLoadNoOp,
-    TmemLoadNoOpRule,
+    landed_block_words, project_tmem_transfer_word, tlut_source_stride, LoadBlockTexelCount,
+    TmemLoadNoOp, TmemLoadNoOpRule,
 };
 use super::{
     TextureImage, TileAddressMode, TileCoordinate, TileDescriptor, TileIndex, TileSize,
@@ -97,6 +97,7 @@ impl TmemWireError {
 pub(crate) struct HleTmemLoad {
     pub(crate) epoch: super::TmemLoadEpoch,
     pub(crate) descriptor: TileDescriptor,
+    pub(crate) image_size: PixelSize,
     pub(crate) kind: TmemLoadKind,
     pub(crate) layout: TmemTransferLayout,
     pub(crate) transfer_words: TmemTransferWordCount,
@@ -175,6 +176,7 @@ pub(crate) fn decode_tmem_command_for_hle(
             Ok(Some(HleTmemLoad {
                 epoch,
                 descriptor,
+                image_size: image.size(),
                 kind,
                 layout: shape.layout,
                 transfer_words: shape.transfer_words,
@@ -231,6 +233,7 @@ pub(crate) fn decode_tmem_command_for_hle(
             Ok(Some(HleTmemLoad {
                 epoch,
                 descriptor,
+                image_size: image.size(),
                 kind,
                 layout: shape.layout,
                 transfer_words: shape.transfer_words,
@@ -240,23 +243,16 @@ pub(crate) fn decode_tmem_command_for_hle(
         }
         LOAD_TLUT => {
             let tile = tile_index(w1)?;
+            let bounds = tile_size(w0, w1)?;
+            if bounds.high_t().integer() < bounds.low_t().integer() {
+                return Ok(None);
+            }
             let (epoch, image, descriptor) = state
                 .load_inputs(tile, layout)
                 .map_err(TmemWireError::new)?;
             if image.format() == ImageFormat::Yuv {
                 return Err(TmemWireError::new("YUV LoadTlut is deferred"));
             }
-            if image.size() != PixelSize::Bits16 {
-                return Err(TmemWireError::new(
-                    "LoadTlut requires a 16-bit SetTextureImage source",
-                ));
-            }
-            if descriptor.tmem().get() < 256 {
-                return Err(TmemWireError::new(
-                    "LoadTlut requires a high-TMEM destination (tmem >= 256)",
-                ));
-            }
-            let bounds = tile_size(w0, w1)?;
             let TlutSource { entries: count, start, end } = tlut_source(image, bounds)?;
             let byte_len = end - start;
             let range = layout
@@ -271,6 +267,7 @@ pub(crate) fn decode_tmem_command_for_hle(
             Ok(Some(HleTmemLoad {
                 epoch,
                 descriptor,
+                image_size: image.size(),
                 kind,
                 layout: shape.layout,
                 transfer_words: shape.transfer_words,
@@ -559,27 +556,34 @@ struct TlutSource {
     end: u32,
 }
 
-// MIT RT64 d9817c68, rt64_rdp.cpp:549-555. The public macro uses SL=0,
-// so its count-minus-one is just the inclusive high S in that special case.
+// paraLLEl-RDP `rdp_renderer.cpp` `load_tile_iteration` + `shaders/tmem_update.comp`
+// `update_tmem_lut`: hardware shifts coordinates right by 2 (ignoring fractional bits)
+// and advances RDRAM by `image.size()` (2 bytes/iter for 16-bit, 8 bytes/iter for 8/32-bit).
 fn tlut_source(image: TextureImage, bounds: TileSize) -> Result<TlutSource, TmemWireError> {
-    if (bounds.low_s().raw() | bounds.low_t().raw()
-        | bounds.high_s().raw() | bounds.high_t().raw()) & 3 != 0
-    {
-        return Err(TmemWireError::new("LoadTLUT requires zero fractional coordinate fields"));
-    }
-    if bounds.low_t() != bounds.high_t() {
+    if bounds.low_t().integer() != bounds.high_t().integer() {
         return Err(TmemWireError::new("LoadTLUT requires a single source row"));
     }
     let first = bounds.low_s().integer();
     let last = bounds.high_s().integer();
-    let span = last.checked_sub(first)
+    let span = last
+        .checked_sub(first)
         .ok_or(TmemWireError::new("LoadTLUT reversed S span"))?;
-    let entries = TlutEntryCount::try_new(span + 1).map_err(TmemWireError::new)?;
-    // 10-bit coordinates, a stride of at most 4096 and a 24-bit base fit
-    // u32. Keep the full sum so the caller can reject a bus-limit crossing.
+    let width = u32::from(span) + 1;
     let row = u32::from(bounds.low_t().integer()) * u32::from(image.width());
-    let start = image.address().get() + 2 * (row + u32::from(first));
-    let end = start + 2 * u32::from(entries.get());
+    let texel_offset = row + u32::from(first);
+    let (iterations, bytes_per_texel, stride) = match image.size() {
+        PixelSize::Bits4 => {
+            return Err(TmemWireError::new(
+                "direct four-bit TMEM loads are unsupported; load through a public 16-bit form",
+            ));
+        }
+        PixelSize::Bits8 => (width.div_ceil(8), 1u32, 8u32),
+        PixelSize::Bits16 => (width, 2u32, 2u32),
+        PixelSize::Bits32 => (width.div_ceil(2), 4u32, 8u32),
+    };
+    let entries = TlutEntryCount::try_new(iterations as u16).map_err(TmemWireError::new)?;
+    let start = image.address().get() + bytes_per_texel * texel_offset;
+    let end = start + stride * u32::from(entries.get());
     Ok(TlutSource { entries, start, end })
 }
 
@@ -593,40 +597,13 @@ fn decode_load_tlut(
     first_operation: OperationId,
 ) -> Result<(TmemCommand, Vec<ResourceAccess>), TmemWireError> {
     let tile = tile_index(w1)?;
+    let bounds = tile_size(w0, w1)?;
+    if bounds.high_t().integer() < bounds.low_t().integer() {
+        return Ok(load_no_op(tile, TmemLoadNoOpRule::LoadTileEmptyRows));
+    }
     let (epoch, image, descriptor) = state
         .load_inputs(tile, layout)
         .map_err(TmemWireError::new)?;
-    if descriptor.tmem().get() < 256 {
-        return Err(TmemWireError::new(
-            "LoadTLUT destination tile is outside high TMEM",
-        ));
-    }
-    // Public libultra `gbi.h`, the `gDPLoadTLUT_pal16` / `gDPLoadTLUT_pal256`
-    // / `gDPLoadTLUT` macro bodies: every one emits
-    // `gDPSetTextureImage(..., G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, dram)`, so the
-    // SOURCE image is 16-bit per palette entry and this module's
-    // transfer-shape (`entries.get() * 2` source bytes) is sized for exactly
-    // that. Reject any other `SetTextureImage` size explicitly rather than
-    // silently mis-sizing the transfer -- `AGENTS.md`'s "loud traps, no
-    // silent shrugs".
-    if image.size() != PixelSize::Bits16 {
-        return Err(TmemWireError::new(
-            "LoadTLUT requires a 16-bit SetTextureImage source",
-        ));
-    }
-    // The DESTINATION tile descriptor's `siz` is deliberately NOT constrained
-    // here. The same macro bodies emit `gDPSetTile(pkt, 0, 0, 0, tmem,
-    // G_TX_LOADTILE, ...)`, whose second positional argument is `siz`
-    // (`gDPSetTile(pkt, fmt, siz, line, tmem, tile, ...)`), so the canonical
-    // destination `siz` is `0` == `G_IM_SIZ_4b` -- never 16-bit. A previous
-    // revision required `Bits16` here and refused every canonical
-    // `gDPLoadTLUT_pal16`; the load tile describes a TMEM region for a
-    // quadricated palette write, not the palette's own pixel format, and no
-    // code consumes the field for this kind: `transfer_shape`'s `Tlut` arm
-    // sizes from `entries` and `image.size()`, and
-    // `project_tmem_transfer_word`'s `Tlut` arm reads only `descriptor.tmem()`
-    // and `line_words()`.
-    let bounds = tile_size(w0, w1)?;
     let TlutSource { entries, start, end } = tlut_source(image, bounds)?;
     let mut ranges = Vec::with_capacity(1);
     push_source_byte_regions(
@@ -643,9 +620,6 @@ fn decode_load_tlut(
         ranges,
     )?;
     let kind = TmemLoadKind::Tlut { bounds, entries };
-    // M4.3.1 closes LoadTLUT's destination/quadrication claim using the same
-    // M4.2.0 transfer-plan mechanism Block/Tile already use (see
-    // `transfer_shape`'s and `project_tmem_transfer_word`'s `Tlut` arms).
     let transfer_plan = transfer_plan(
         source_plan,
         TransferInputs {
@@ -763,7 +737,8 @@ fn transfer_plan(
         inputs.descriptor,
         inputs.kind,
     )?;
-    let destination_ranges = destination_ranges(inputs.descriptor, inputs.kind, shape)?;
+    let destination_ranges =
+        destination_ranges(inputs.descriptor, inputs.image.size(), inputs.kind, shape)?;
     let first_destination_access = first_access_index
         .checked_add(u32::from(source.access_count()))
         .ok_or(TmemWireError::new(
@@ -929,24 +904,10 @@ fn transfer_shape(
                 (logical, words, words, padding, words_per_row, rows)
             }
             TmemLoadKind::Tlut { entries, .. } => {
-                // SGI RDP Command Summary Table 10 / libultra gbi.h
-                // gDPLoadTLUTCmd: the source is `entries` sequential 16-bit
-                // palette values (2 bytes/entry, already validated by
-                // `decode_load_tlut`'s `entries.get() * 2` source-byte
-                // computation). Each entry occupies exactly one 8-byte TMEM
-                // destination word (quadricated -- see
-                // `project_tmem_transfer_word`'s `Tlut` arm and this
-                // repository's own `write_tlut` precedent), so the transfer
-                // is one word per entry with no row grouping.
-                let logical = source_total_bytes;
                 let words = u32::from(entries.get());
-                // Every transfer-word byte is defined destination content
-                // (the entry's 2 real source bytes plus their 3 quadricated
-                // copies) -- none are `undefined_padding_bytes` in the sense
-                // that field documents (a value the logical source span does
-                // not define). `defined_source_byte_mask`'s `Tlut` arm
-                // reports only the 2 *captured* source bytes (`0x03`), a
-                // distinct, narrower fact from this padding count.
+                let logical = words
+                    .checked_mul(tlut_source_stride(image.size()))
+                    .ok_or(TmemWireError::new("LoadTLUT logical byte count overflows"))?;
                 (logical, words, words, 0, words, 1)
             }
         };
@@ -1022,7 +983,11 @@ fn transfer_layout(
     kind: TmemLoadKind,
 ) -> Result<TmemTransferLayout, TmemWireError> {
     if matches!(kind, TmemLoadKind::Tlut { .. }) {
-        return Ok(TmemTransferLayout::Linear64);
+        return Ok(if descriptor.size() == PixelSize::Bits32 {
+            TmemTransferLayout::SplitBanks64
+        } else {
+            TmemTransferLayout::Linear64
+        });
     }
     // A YUV load splits each source word across the two 2 KiB halves the way
     // RGBA32 does: *N64 Programming Manual* 13.8, Figure 13.8.6 ("YUV Texel
@@ -1083,6 +1048,7 @@ fn transfer_layout(
 
 fn destination_ranges(
     descriptor: TileDescriptor,
+    image_size: PixelSize,
     kind: TmemLoadKind,
     shape: TransferShape,
 ) -> Result<Vec<TmemRange>, TmemWireError> {
@@ -1090,6 +1056,7 @@ fn destination_ranges(
     for word in shape.transfer_words.indices() {
         let geometry = project_tmem_transfer_word(
             descriptor,
+            image_size,
             kind,
             shape.layout,
             shape.transfer_words,
@@ -1513,7 +1480,7 @@ mod tlut_transfer_plan_tests {
     ) -> Result<TmemLoad, RawDpcDecodeError> {
         let mut words = Vec::new();
         words.extend(set_texture_image(1, 0x300));
-        words.extend(set_tile(7, tmem_base));
+        words.extend(set_tile_sized(0, 7, tmem_base));
         words.extend(load_sync());
         words.extend(load_tlut(7, u32::from(entries) - 1));
         let decoded = decode_raw_dpc(
@@ -2073,5 +2040,69 @@ mod tlut_transfer_plan_tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn hw3b_load_tlut_admits_all_twelve_image_and_tile_size_pairs_with_hardware_strides() {
+        for image_siz in [1u32, 2, 3] {
+            for tile_siz in [0u32, 1, 2, 3] {
+                let mut words = Vec::new();
+                words.extend(set_texture_image_sized(image_siz, 4, 0x300));
+                // Base tmem=16 (< 256 low TMEM) and non-zero fractional SL/SH bits (| 3).
+                words.extend([word(SET_TILE, (tile_siz << 19) | 16), 7 << 24]);
+                words.extend(load_sync());
+                // SL = 0 (with frac 3), SH = 15*4 + 3 = 63 -> width = 16 (>= 2 iterations for 8b/16b/32b).
+                words.extend([
+                    word(LOAD_TLUT, (3 << 12) | 3),
+                    (7 << 24) | (((15 << 2) | 3) << 12) | 3,
+                ]);
+                let source_len = 128u32;
+                let decoded = decode_raw_dpc(
+                    submit(packet_with_tmem_sources(
+                        words,
+                        &[(0x300, 0x300 + source_len)],
+                    )),
+                    &RdpState::default(),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("LoadTLUT image_siz={image_siz} tile_siz={tile_siz} failed: {e}")
+                });
+                let RawDpcCommandKind::LoadTlut(load) = decoded.commands()[3].kind() else {
+                    panic!("expected LoadTlut");
+                };
+                let plan = load.transfer_plan();
+                // Hardware word advance for word index 1: `2^(min(tile_siz, 2) - image_siz + 2)`,
+                // or `0` for mirrored `(32b image, 4b tile)` where `word >> 1 == 0`.
+                let t = tile_siz.min(2) as i32;
+                let v = image_siz as i32;
+                let diff = t - v + 2;
+                let word1_offset: u16 = if diff < 0 { 0 } else { 1u16 << diff };
+                assert_eq!(
+                    plan.destination_word(crate::tmem::TmemTransferWordIndex::new(0))
+                        .unwrap(),
+                    16,
+                    "entry 0 base for image_siz={image_siz} tile_siz={tile_siz}"
+                );
+                let expected_w1 = if tile_siz == 3 {
+                    (16 + word1_offset) & 0xff
+                } else {
+                    (16 + word1_offset) & 0x1ff
+                };
+                assert_eq!(
+                    plan.destination_word(crate::tmem::TmemTransferWordIndex::new(1))
+                        .unwrap(),
+                    expected_w1,
+                    "entry 1 stride for image_siz={image_siz} tile_siz={tile_siz}"
+                );
+                let phys0 = plan
+                    .physical_word(crate::tmem::TmemTransferWordIndex::new(0))
+                    .unwrap();
+                assert_eq!(
+                    matches!(phys0, TmemTransferPhysicalWord::SplitBanks { .. }),
+                    tile_siz == 3,
+                    "Bits32 tile must use split-bank physical word (image_siz={image_siz} tile_siz={tile_siz})"
+                );
+            }
+        }
     }
 }

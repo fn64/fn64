@@ -331,10 +331,12 @@ fn rgba16_color(value: u32) -> vec4<f32> {
     let g = (value >> 6u) & 0x1fu;
     let b = (value >> 1u) & 0x1fu;
     let a = select(0u, 255u, (value & 1u) != 0u);
+    // Hardware RGBA16 memory read zero-extends 5-bit channels (`c5 << 3`,
+    // paraLLEl-RDP `memory_interfacing.h:382` `decode_memory_color`).
     return vec4<f32>(
-        f32((r << 3u) | (r >> 2u)),
-        f32((g << 3u) | (g >> 2u)),
-        f32((b << 3u) | (b >> 2u)),
+        f32(r << 3u),
+        f32(g << 3u),
+        f32(b << 3u),
         f32(a),
     ) / 255.0;
 }
@@ -461,8 +463,24 @@ fn blend_full_coverage_program(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
 }
 
 fn blend_fog_program(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+    // Two-cycle `0x0050_4240` (`G_RM_XLU_SURF; G_RM_XLU_SURF2`): both cycles
+    // composite against destination RGB (`paraLLEl-RDP` `memory_interfacing.h:534-544`).
     let src_bytes = vec4<u32>(round(clamp(src, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
-    return blend_framebuffer_alpha_program(src_bytes, dst);
+    let dst_bytes = round(clamp(dst, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
+    let alpha = f32(src_bytes.a) / 255.0;
+    let inv = 1.0 - alpha;
+    var output: vec4<f32>;
+    for (var channel = 0u; channel < 3u; channel += 1u) {
+        let c0 = materialize_f32(f32(src_bytes[channel]) * alpha)
+            + materialize_f32(dst_bytes[channel] * inv);
+        output[channel] = round(clamp(
+            materialize_f32(c0 * alpha) + materialize_f32(dst_bytes[channel] * inv),
+            0.0,
+            255.0,
+        ));
+    }
+    output.a = 255.0;
+    return output / 255.0;
 }
 
 fn perspective_coordinate(numerator: i32, denominator: i32) -> i32 {

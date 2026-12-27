@@ -447,7 +447,8 @@ impl PreparedTexelReader {
             }
             PreparedReadKind::General(ReadKind::Yuv) => read_yuv_texel(state, self.tile, addressed),
             PreparedReadKind::General(ReadKind::Indexed { palette }) => {
-                let raw_index = read_raw_texel(state, self.tile, addressed, self.scope)?;
+                let raw_index =
+                    read_indexed_raw_texel(state, self.tile, addressed, self.scope, self.lut_mode)?;
                 match resolve_indexed_texel(self.tile.format(), raw_index, palette, self.lut_mode)?
                 {
                     ResolvedIndexedTexel::Direct(texel) => texel,
@@ -498,6 +499,67 @@ impl PreparedTexelReader {
             }
         };
         Ok(texel)
+    }
+
+    /// Reads one texel for an 8-bit (`Index8`) `G_CYC_COPY` blit, returning
+    /// `[byte, byte, byte, compare_alpha]` so the color target writes `byte`
+    /// while alpha compare tests `compare_alpha`.
+    ///
+    /// With `EN_TLUT` enabled, hardware reads the 16-bit TLUT entry for the
+    /// resolved index and copies its high byte (matching `InternalPalette.N64`
+    /// and paraLLEl-RDP 8bpp copy behavior). Without `EN_TLUT`, hardware copies
+    /// the raw 8-bit texel byte directly (expanding 4-bit nibbles by
+    /// replication and taking the high byte of 16/32-bit texels).
+    fn read_copy_index8_raw<B: RawTmemBytes + ?Sized>(
+        self,
+        state: &B,
+        addressed: AddressedTmemTexel,
+    ) -> Result<[u8; 4], PhysicalTexelReadError> {
+        if self.lut_mode != TextureLutMode::Disabled {
+            let palette = Ci4Palette::try_new(self.tile.palette())?;
+            let raw_index =
+                read_indexed_raw_texel(state, self.tile, addressed, self.scope, self.lut_mode)?;
+            let byte = match resolve_indexed_texel(
+                self.tile.format(),
+                raw_index,
+                palette,
+                self.lut_mode,
+            )? {
+                ResolvedIndexedTexel::Direct(texel) => texel.rgba8888()[0],
+                ResolvedIndexedTexel::Tlut(lookup) => {
+                    let entry = read_tlut_entry(state, lookup.byte_address())?;
+                    (entry.value() >> 8) as u8
+                }
+            };
+            return Ok([byte, byte, byte, byte]);
+        }
+        let raw = read_raw_texel(state, self.tile, addressed, self.scope)?;
+        let (byte, compare_alpha) = match self.tile.size() {
+            PixelSize::Bits4 => {
+                let nibble = (raw.value() as u8) & 0x0f;
+                let expanded = (nibble << 4) | nibble;
+                (expanded, expanded)
+            }
+            PixelSize::Bits8 => {
+                let byte = raw.value() as u8;
+                let alpha = if self.tile.format() == ImageFormat::IntensityAlpha {
+                    let low = byte & 0x0f;
+                    (low << 4) | low
+                } else {
+                    byte
+                };
+                (byte, alpha)
+            }
+            PixelSize::Bits16 => {
+                let byte = (raw.value() >> 8) as u8;
+                (byte, byte)
+            }
+            PixelSize::Bits32 => {
+                let byte = (raw.value() >> 24) as u8;
+                (byte, byte)
+            }
+        };
+        Ok([byte, byte, byte, compare_alpha])
     }
 }
 
@@ -562,6 +624,15 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
     ) -> Result<DecodedPhysicalTexel, PhysicalTexelReadError> {
         self.reader
             .read_cached(self.state, addressed, &mut self.cache)
+    }
+
+    #[inline]
+    pub fn read_copy_index8(
+        &mut self,
+        addressed: AddressedTmemTexel,
+    ) -> Result<[u8; 4], PhysicalTexelReadError> {
+        self.reader
+            .read_copy_index8_raw(&ByteSourceAdapter(self.state), addressed)
     }
 }
 
@@ -741,7 +812,8 @@ pub fn read_texel<S: TmemByteSource + ?Sized>(
         }
         ReadKind::Yuv => read_yuv_texel(&bytes, tile, addressed),
         ReadKind::Indexed { palette } => {
-            let raw_index = read_raw_texel(&bytes, tile, addressed, scope)?;
+            let raw_index =
+                read_indexed_raw_texel(&bytes, tile, addressed, scope, lut_mode)?;
             match resolve_indexed_texel(tile.format(), raw_index, palette, lut_mode)? {
                 ResolvedIndexedTexel::Direct(texel) => texel,
                 ResolvedIndexedTexel::Tlut(lookup) => {
@@ -837,6 +909,25 @@ impl AddressScope {
             Self::FullTmem
         }
     }
+}
+
+/// Reads an index texel for `ReadKind::Indexed`. For 32-bit tiles under an
+/// enabled TLUT (`sample_texel_ci32_tlut` in paraLLEl-RDP `shaders/texture.h`),
+/// hardware fetches only the low-TMEM 16-bit word and indexes with its high
+/// byte — reading the high-TMEM bank would touch palette memory unnecessarily.
+fn read_indexed_raw_texel<B: RawTmemBytes + ?Sized>(
+    state: &B,
+    tile: TileDescriptor,
+    addressed: AddressedTmemTexel,
+    scope: AddressScope,
+    lut_mode: TextureLutMode,
+) -> Result<RawTexel, PhysicalTexelReadError> {
+    if lut_mode != TextureLutMode::Disabled && tile.size() == PixelSize::Bits32 {
+        let low = rgba32_low_address(tile, addressed);
+        let bytes = [read_tmem_byte(state, low), read_tmem_byte(state, low.wrapping_add(1)), 0, 0];
+        return RawTexel::try_new(PixelSize::Bits32, u32::from_be_bytes(bytes)).map_err(Into::into);
+    }
+    read_raw_texel(state, tile, addressed, scope)
 }
 
 fn read_raw_texel<B: RawTmemBytes + ?Sized>(
@@ -1488,21 +1579,16 @@ mod tests {
                 IndexedTexelResolveError::UnsupportedIndexSize { .. }
             ))
         ));
-        // A non-CI tile under a DISABLED TLUT still refuses by format: the
-        // CI-to-I8 alias is genuinely format-specific. Under an ENABLED
-        // TLUT the format is ignored instead, covered by
-        // `enabled_tlut_over_a_non_ci_tile_reaches_the_tlut_lookup` below.
-        assert!(matches!(
-            read_committed_texel(
-                &state,
-                tile(ImageFormat::ColorIndex, PixelSize::Bits32, 0, 0),
-                addressed,
-                TextureLutMode::Rgba16,
-            ),
-            Err(PhysicalTexelReadError::Indexed(
-                IndexedTexelResolveError::UnsupportedIndexSize { .. }
-            ))
-        ));
+        // Under an ENABLED TLUT, 32-bit tiles index the palette with the high
+        // byte of the low-TMEM 16-bit word (paraLLEl-RDP `sample_texel_ci32_tlut`),
+        // so empty TMEM reads power-on zero and succeeds rather than refusing.
+        assert!(read_committed_texel(
+            &state,
+            tile(ImageFormat::ColorIndex, PixelSize::Bits32, 0, 0),
+            addressed,
+            TextureLutMode::Rgba16,
+        )
+        .is_ok());
     }
 
     /// The RGBA32 base refusal still preempts validity, and the

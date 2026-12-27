@@ -419,14 +419,22 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
             .map(|sample| sample.texel().rgba8888())
             .map_err(Into::into),
         TextureFilter::Reserved => Err(TextureSampleError::ReservedFilter),
-        TextureFilter::Average => gather_texture_cell(state, tile, size, request, lut_mode)
-            .map(average_texture_cell)
-            .map_err(Into::into),
-        TextureFilter::Bilinear => {
+        TextureFilter::Average | TextureFilter::Bilinear => {
             let addressed = address_texture_cell(tile, size, request);
             let fractions = addressed.fractions();
             let sf = i64::from(fractions.s_five_bit());
             let tf = i64::from(fractions.t_five_bit());
+            // Hardware `G_TF_AVERAGE` (`MID_TEXEL`, paraLLEl-RDP `shaders/texture.h`):
+            // 4-corner box average applies ONLY at exact texel center `(0.5, 0.5)`;
+            // every other fractional coordinate uses standard 3-point bilinear.
+            if filter == TextureFilter::Average
+                && sf == TEXEL_FRACTION_HALF_SCALE
+                && tf == TEXEL_FRACTION_HALF_SCALE
+            {
+                return gather_texture_cell(state, tile, size, request, lut_mode)
+                    .map(average_texture_cell)
+                    .map_err(Into::into);
+            }
             let read = |corner, weight| {
                 weighted_corner(
                     || {
@@ -759,6 +767,18 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
     }
 
     #[inline]
+    pub fn sample_copy_index8(
+        &mut self,
+        request: PointSampleRequest,
+    ) -> Result<[u8; 4], TextureSampleError> {
+        let addressed = self.address_point(request);
+        self.reader
+            .read_copy_index8(addressed)
+            .map_err(PointSampleError::from)
+            .map_err(Into::into)
+    }
+
+    #[inline]
     pub fn sample(&mut self, request: PointSampleRequest) -> Result<[u8; 4], TextureSampleError> {
         if self.filter == TextureFilter::Point {
             let addressed = self.address_point(request);
@@ -769,55 +789,56 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
         }
 
         let addressed = self.address_cell(request);
-        if self.filter == TextureFilter::Bilinear {
-            let fractions = addressed.fractions();
-            let sf = i64::from(fractions.s_five_bit());
-            let tf = i64::from(fractions.t_five_bit());
-            let mut read_corner = |corner, weight| {
-                weighted_corner(|| self.read(addressed.corner(corner)), corner, weight)
-            };
-            return if sf + tf <= TEXEL_FRACTION_SCALE {
-                let c00 =
-                    read_corner(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?;
-                let c10 = read_corner(TextureCellCorner::UpperRight, sf)?;
-                let c01 = read_corner(TextureCellCorner::LowerLeft, tf)?;
-                Ok(filter_three_nearest_lower(c00, c10, c01, sf, tf))
-            } else {
-                let c11 = read_corner(
-                    TextureCellCorner::LowerRight,
-                    sf + tf - TEXEL_FRACTION_SCALE,
-                )?;
-                let c01 = read_corner(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?;
-                let c10 = read_corner(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?;
-                Ok(filter_three_nearest_upper(c11, c01, c10, sf, tf))
-            };
+        let fractions = addressed.fractions();
+        let sf = i64::from(fractions.s_five_bit());
+        let tf = i64::from(fractions.t_five_bit());
+        if self.filter == TextureFilter::Average
+            && sf == TEXEL_FRACTION_HALF_SCALE
+            && tf == TEXEL_FRACTION_HALF_SCALE
+        {
+            let c00 = self
+                .read(addressed.corner(TextureCellCorner::UpperLeft))
+                .map_err(|source| TextureCellSampleError::Read {
+                    corner: TextureCellCorner::UpperLeft,
+                    source,
+                })?;
+            let c01 = self
+                .read(addressed.corner(TextureCellCorner::LowerLeft))
+                .map_err(|source| TextureCellSampleError::Read {
+                    corner: TextureCellCorner::LowerLeft,
+                    source,
+                })?;
+            let c10 = self
+                .read(addressed.corner(TextureCellCorner::UpperRight))
+                .map_err(|source| TextureCellSampleError::Read {
+                    corner: TextureCellCorner::UpperRight,
+                    source,
+                })?;
+            let c11 = self
+                .read(addressed.corner(TextureCellCorner::LowerRight))
+                .map_err(|source| TextureCellSampleError::Read {
+                    corner: TextureCellCorner::LowerRight,
+                    source,
+                })?;
+            return Ok(average_rgba_texture_cell([c00, c01, c10, c11]));
         }
-        let c00 = self
-            .read(addressed.corner(TextureCellCorner::UpperLeft))
-            .map_err(|source| TextureCellSampleError::Read {
-                corner: TextureCellCorner::UpperLeft,
-                source,
-            })?;
-        let c01 = self
-            .read(addressed.corner(TextureCellCorner::LowerLeft))
-            .map_err(|source| TextureCellSampleError::Read {
-                corner: TextureCellCorner::LowerLeft,
-                source,
-            })?;
-        let c10 = self
-            .read(addressed.corner(TextureCellCorner::UpperRight))
-            .map_err(|source| TextureCellSampleError::Read {
-                corner: TextureCellCorner::UpperRight,
-                source,
-            })?;
-        let c11 = self
-            .read(addressed.corner(TextureCellCorner::LowerRight))
-            .map_err(|source| TextureCellSampleError::Read {
-                corner: TextureCellCorner::LowerRight,
-                source,
-            })?;
-        debug_assert_eq!(self.filter, TextureFilter::Average);
-        Ok(average_rgba_texture_cell([c00, c01, c10, c11]))
+        let mut read_corner = |corner, weight| {
+            weighted_corner(|| self.read(addressed.corner(corner)), corner, weight)
+        };
+        if sf + tf <= TEXEL_FRACTION_SCALE {
+            let c00 = read_corner(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?;
+            let c10 = read_corner(TextureCellCorner::UpperRight, sf)?;
+            let c01 = read_corner(TextureCellCorner::LowerLeft, tf)?;
+            Ok(filter_three_nearest_lower(c00, c10, c01, sf, tf))
+        } else {
+            let c11 = read_corner(
+                TextureCellCorner::LowerRight,
+                sf + tf - TEXEL_FRACTION_SCALE,
+            )?;
+            let c01 = read_corner(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?;
+            let c10 = read_corner(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?;
+            Ok(filter_three_nearest_upper(c11, c01, c10, sf, tf))
+        }
     }
 }
 
@@ -1183,7 +1204,43 @@ mod tests {
         assert_eq!(sample(TextureFilter::Point), Ok([0, 0, 0, 0]));
         // sf=tf=8/32: 0 + 1/4*(64-0) + 1/4*(128-0) = 48.
         assert_eq!(sample(TextureFilter::Bilinear), Ok([48, 48, 48, 48]));
-        assert_eq!(sample(TextureFilter::Average), Ok([112, 112, 112, 112]));
+        // Real silicon `MID_TEXEL` (`TextureFilter::Average`) uses 3-point
+        // bilinear away from `(0.5, 0.5)` and 4-corner average only at exact
+        // `(16, 16)` (`(0.5, 0.5)`).
+        assert_eq!(sample(TextureFilter::Average), Ok([48, 48, 48, 48]));
+        let midpoint_request = request(16, 16, TmemFirstRowParity::Even);
+        assert_eq!(
+            sample_texture(
+                &source,
+                tile,
+                size,
+                midpoint_request,
+                TextureLutMode::Disabled,
+                TextureFilter::Average,
+            ),
+            Ok([112, 112, 112, 112])
+        );
+        assert_eq!(
+            sample_texture(
+                &source,
+                tile,
+                size,
+                midpoint_request,
+                TextureLutMode::Disabled,
+                TextureFilter::Bilinear,
+            ),
+            Ok([96, 96, 96, 96])
+        );
+        assert_eq!(
+            PreparedTextureSampler::try_new(
+                tile,
+                size,
+                TextureLutMode::Disabled,
+                TextureFilter::Average,
+            )
+            .and_then(|sampler| sampler.bind(&source).sample(midpoint_request)),
+            Ok([112, 112, 112, 112])
+        );
         assert_eq!(
             sample(TextureFilter::Reserved),
             Err(TextureSampleError::ReservedFilter)
@@ -1274,9 +1331,23 @@ mod tests {
                 sample(&clean, request, TextureFilter::Bilinear),
                 "unused address {poisoned_address} was read"
             );
-            assert_ne!(
+            assert_eq!(
                 sample(&source, request, TextureFilter::Average),
-                sample(&clean, request, TextureFilter::Average)
+                sample(&clean, request, TextureFilter::Average),
+                "off-center MID_TEXEL must not read the unselected fourth corner"
+            );
+        }
+        // At exact `(0.5, 0.5)`, `TextureFilter::Average` DOES average all four corners.
+        for poisoned_address in [0u16, 1, 12, 13] {
+            let source = PoisonCornerFixture {
+                source: FilterFixture(PhysicalTmemState::try_new().unwrap()),
+                poisoned_address,
+            };
+            let midpoint = request(16, 16, TmemFirstRowParity::Even);
+            assert_ne!(
+                sample(&source, midpoint, TextureFilter::Average),
+                sample(&clean, midpoint, TextureFilter::Average),
+                "midpoint MID_TEXEL must observe corner address {poisoned_address}"
             );
         }
     }
@@ -2152,7 +2223,7 @@ mod tests {
     fn reversed_clamp_preserves_physical_read_errors() {
         let state = PhysicalTmemState::try_new().unwrap();
         let desc = TileDescriptor::from_wire(
-            ImageFormat::Rgba,
+            ImageFormat::ColorIndex,
             PixelSize::Bits32,
             1,
             TmemWordAddress::try_new(0).unwrap(),
@@ -2171,12 +2242,12 @@ mod tests {
                 size: PixelSize::Bits32,
             },
         );
-        let point = sample_committed_point(&state, desc, bounds, req, TextureLutMode::Rgba16)
+        let point = sample_committed_point(&state, desc, bounds, req, TextureLutMode::Disabled)
             .unwrap_err();
         assert_eq!(point, PointSampleError::Read(source));
         assert!(std::error::Error::source(&point).is_some());
         let cell =
-            gather_committed_texture_cell(&state, desc, bounds, req, TextureLutMode::Rgba16)
+            gather_committed_texture_cell(&state, desc, bounds, req, TextureLutMode::Disabled)
                 .unwrap_err();
         assert_eq!(
             cell,
@@ -2294,5 +2365,61 @@ mod tests {
             }
         }
         assert_eq!((lower_half, upper_half), (143_104, 119_040));
+    }
+
+    #[test]
+    fn hw3b_average_filter_uses_four_corner_average_only_at_exact_half_half() {
+        // FilterFixture has corners (0, 64, 128, 255): 4-corner average is
+        // (0 + 64 + 128 + 255 + 2) / 4 = 112, whereas 3-point bilinear at
+        // (16, 16) is (64 + 128) / 2 = 96.
+        let source = FilterFixture(PhysicalTmemState::try_new().unwrap());
+        let tile = tile(mode(false, false), 1, 0, mode(false, false), 1, 0);
+        let size = size(0, 0, 4, 4);
+        let prepared_avg = PreparedTextureSampler::try_new(
+            tile,
+            size,
+            TextureLutMode::Disabled,
+            TextureFilter::Average,
+        )
+        .unwrap();
+        let mut bound_avg = prepared_avg.bind(&source);
+
+        for sf in 0..32i16 {
+            for tf in 0..32i16 {
+                let req = request(sf, tf, TmemFirstRowParity::Even);
+                let generic_avg = sample_texture(
+                    &source,
+                    tile,
+                    size,
+                    req,
+                    TextureLutMode::Disabled,
+                    TextureFilter::Average,
+                )
+                .unwrap();
+                let fast_avg = bound_avg.sample(req).unwrap();
+                let bilerp = sample_texture(
+                    &source,
+                    tile,
+                    size,
+                    req,
+                    TextureLutMode::Disabled,
+                    TextureFilter::Bilinear,
+                )
+                .unwrap();
+                let expected = if sf == 16 && tf == 16 {
+                    [112; 4]
+                } else {
+                    bilerp
+                };
+                assert_eq!(
+                    generic_avg, expected,
+                    "generic MID_TEXEL mismatch at ({sf}/32, {tf}/32)"
+                );
+                assert_eq!(
+                    fast_avg, expected,
+                    "prepared MID_TEXEL mismatch at ({sf}/32, {tf}/32)"
+                );
+            }
+        }
     }
 }

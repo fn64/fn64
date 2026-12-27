@@ -145,6 +145,8 @@ pub(super) struct PlanCollector {
         PrimColor,
         Color4,
         Color4,
+        Option<u32>,
+        Option<crate::PrimDepth>,
     )>,
     /// One entry per admitted `FullSync` site, in plan order, paired with
     /// its own decode-order command index.
@@ -188,6 +190,7 @@ pub(super) struct PlanCollector {
         bool,
         Option<ColorImage>,
         Option<crate::raw_dpc::RawTextureRectangle>,
+        Option<u32>,
     )>,
     /// One entry per admitted **flat raw triangle** that declared a
     /// destination write: its declared access span, its index into
@@ -368,7 +371,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     && self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _, _, _)| *first + 1 == triangle_index);
                 self.triangle_commands.push(if second_half {
                     *self
                         .triangle_commands
@@ -442,7 +445,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     let previous_was_first_half = self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _, _, _)| *first + 1 == triangle_index);
                     if !previous_was_first_half {
                         // The tile index is wire word 1 bits 26:24, the
                         // same field `texrect_words_in_target` writes and
@@ -472,6 +475,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                                 .is_some_and(|word| ((word >> 24) & 0x3f) == 0x25),
                             self.draw.color_image,
                             raw_rect,
+                            self.draw.z_image_address,
                         ));
                     }
                 }
@@ -494,6 +498,8 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     self.draw.prim_color,
                     self.draw.blend_color,
                     self.draw.fog_color,
+                    self.draw.z_image_address,
+                    self.draw.prim_depth,
                 ));
             }
             // Mandatory alongside `push_full_sync_site`'s admission, for the

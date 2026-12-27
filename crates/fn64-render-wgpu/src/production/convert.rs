@@ -124,6 +124,7 @@ pub(super) fn execute_scheduled_fill(
     index: usize,
     accumulated: &mut Option<Vec<u8>>,
     coverage: &mut Option<ColorCoverageState>,
+    depth_cells: Option<crate::targets::DepthCells<'_>>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
     let (
         _,
@@ -135,6 +136,8 @@ pub(super) fn execute_scheduled_fill(
         fill_prim_color,
         fill_blend_color,
         fill_fog_color,
+        _,
+        fill_prim_depth,
     ) = &collector.plan.fills[index];
     let fill_seed_access = &fill.seed_access_index;
 
@@ -234,20 +237,30 @@ pub(super) fn execute_scheduled_fill(
             seed_ref,
             coverage,
         )?,
-        CycleType::OneCycle | CycleType::TwoCycle => execute_combined_fill_rectangle_owned(
-            candidate,
-            other_mode,
-            *fill_combine,
-            *fill_env_color,
-            *fill_prim_color,
-            *fill_blend_color,
-            *fill_fog_color,
-            rectangle,
-            scissor,
-            (2 << 32) | index as u64,
-            seed_ref,
-            coverage,
-        )?,
+        CycleType::OneCycle | CycleType::TwoCycle => {
+            let depth = depth_cells.map(|cells| RectangleDepth {
+                cells,
+                compare: other_mode.depth_compare_enabled(),
+                mode: other_mode.depth_mode(),
+                source_is_primitive: other_mode.primitive_depth_source(),
+                prim_depth: *fill_prim_depth,
+            });
+            execute_combined_fill_rectangle_with_depth(
+                candidate,
+                other_mode,
+                *fill_combine,
+                *fill_env_color,
+                *fill_prim_color,
+                *fill_blend_color,
+                *fill_fog_color,
+                rectangle,
+                scissor,
+                (2 << 32) | index as u64,
+                seed_ref,
+                coverage,
+                depth,
+            )?
+        }
         CycleType::Copy => {
             return Err(WgpuRawDpcExecutionError::FillExecution(
                 FillExecutionError::UnsupportedCombinedCycle {
@@ -522,8 +535,9 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     resident_bytes: &mut Option<Vec<u8>>,
     coverage: &mut Option<ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
+    depth_cells: Option<crate::targets::DepthCells<'_>>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
-    let (span, triangle_index, tile_index, _, flipped_axes, _, raw_rect) =
+    let (span, triangle_index, tile_index, _, flipped_axes, _, raw_rect, _) =
         collector.plan.texrect_commands[index];
     // A texrect that declared no write must not execute: it would write
     // bytes the journal never declared, which `merged_fill_and_tmem_writes`
@@ -653,7 +667,14 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // every stream that relies on the boot-time rect. That `None` -> target
     // extent fallback lives in `clip_texrect_pixel_bounds` so planner and
     // executor agree without synthesizing a u16-capped quarter-pixel scissor.
-    let outcome = crate::targets::execute_texture_rectangle_owned(
+    let depth = depth_cells.map(|cells| RectangleDepth {
+        cells,
+        compare: other_mode.depth_compare_enabled(),
+        mode: other_mode.depth_mode(),
+        source_is_primitive: other_mode.primitive_depth_source(),
+        prim_depth: draw_state.prim_depth,
+    });
+    let outcome = crate::targets::execute_texture_rectangle_with_depth(
         candidate,
         other_mode,
         draw,
@@ -666,6 +687,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         resident_bytes,
         coverage,
         already_initialized,
+        depth,
     )
     .map_err(WgpuRawDpcExecutionError::from)?;
     let crate::PrimitiveClip::Visible(completed) = outcome else {

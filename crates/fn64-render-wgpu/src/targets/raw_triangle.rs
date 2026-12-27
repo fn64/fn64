@@ -1581,7 +1581,7 @@ impl FogNoiseRgba16Program {
     }
 
     fn write_rgba16_with_coverage(self, dest: &mut [u8], combined: [u8; 4]) -> crate::Coverage {
-        write_source_over_full_coverage_rgba16(dest, combined)
+        write_two_cycle_source_over_full_coverage_rgba16(dest, combined)
     }
 }
 
@@ -1761,10 +1761,7 @@ fn write_source_over_weighted_rgba16(
     stored_coverage_bit: u16,
 ) {
     let resident = u16::from_be_bytes([dest[0], dest[1]]);
-    let expand_five = |five: u16| -> u32 {
-        let five = u32::from(five);
-        (five << 3) | (five >> 2)
-    };
+    let expand_five = |five: u16| -> u32 { u32::from(five) << 3 };
     let alpha = u32::from(weight);
     let blend = |source: u8, destination_five: u16| -> u16 {
         let source = u32::from(source);
@@ -1779,12 +1776,47 @@ fn write_source_over_weighted_rgba16(
     dest.copy_from_slice(&packed.to_be_bytes());
 }
 
-/// Shared closed terminal for the admitted fog-noise and full-coverage
-/// programs. Both truncate CombinedAlpha to five bits before selecting it as
-/// the source-over weight, blend against expanded resident RGB5, and store
-/// `CVG_DST_FULL`.
+/// Shared closed terminal for one-cycle full-coverage source-over programs.
 fn write_source_over_full_coverage_rgba16(dest: &mut [u8], combined: [u8; 4]) -> crate::Coverage {
     write_source_over_rgba16(dest, combined, 1);
+    crate::Coverage::FULL
+}
+
+/// Two-cycle source-over (`G_RM_XLU_SURF; G_RM_XLU_SURF2`) with an explicit
+/// post-alpha-dither weight.
+#[inline(always)]
+fn write_two_cycle_source_over_weighted_rgba16(
+    dest: &mut [u8],
+    combined: [u8; 4],
+    weight: u8,
+    stored_coverage_bit: u16,
+) {
+    let resident = u16::from_be_bytes([dest[0], dest[1]]);
+    let a = crate::combiner::combiner_u8_norm_f32(weight);
+    let inv = 1.0 - a;
+    let blend2 = |source: u8, destination_five: u16| -> u16 {
+        let dst = f32::from(destination_five << 3);
+        let c0 = f32::from(source) * a + dst * inv;
+        u16::from(crate::blend::round_clamp_u8(c0 * a + dst * inv))
+    };
+    let red = blend2(combined[0], (resident >> 11) & 0x1f);
+    let green = blend2(combined[1], (resident >> 6) & 0x1f);
+    let blue = blend2(combined[2], (resident >> 1) & 0x1f);
+    let packed =
+        ((red >> 3) << 11) | ((green >> 3) << 6) | ((blue >> 3) << 1) | stored_coverage_bit;
+    dest.copy_from_slice(&packed.to_be_bytes());
+}
+
+/// Two-cycle source-over (`G_RM_XLU_SURF; G_RM_XLU_SURF2`) closed terminal:
+/// Cycle 0 blends `combined` against destination RGB (`c5 << 3`), then Cycle 1
+/// blends Cycle 0's output against the same destination RGB.
+fn write_two_cycle_source_over_full_coverage_rgba16(
+    dest: &mut [u8],
+    combined: [u8; 4],
+) -> crate::Coverage {
+    let alpha_five = combined[3] >> 3;
+    let weight = (alpha_five << 3) | (alpha_five >> 2);
+    write_two_cycle_source_over_weighted_rgba16(dest, combined, weight, 1);
     crate::Coverage::FULL
 }
 
@@ -2366,7 +2398,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 {
                     let combined = combine_generic(combiner);
                     let effective = prepared_terminal.pixel_coverage(primitive, combined[3]);
-                    if effective.count() == 0 {
+                    if blend_state.other_mode.antialias_enabled() && effective.count() == 0 {
                         continue;
                     }
                     Some((combined, effective))
@@ -2485,7 +2517,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                                 crate::Coverage::new(coverage[pixel]),
                                 shade_alpha_u8,
                             )?;
-                        (outcome.destination, outcome.wrote_color)
+                        (outcome.destination, outcome.commit_depth)
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
                         // Both color selectors use the combined fragment. With image read
@@ -2558,7 +2590,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             crate::Coverage::new(coverage[pixel]),
                             shade_alpha_u8,
                         )?;
-                        (outcome.destination, outcome.wrote_color)
+                        (outcome.destination, outcome.commit_depth)
                     }
                 };
                 coverage[pixel] = destination.count();
