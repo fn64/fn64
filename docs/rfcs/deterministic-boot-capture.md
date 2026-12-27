@@ -33,9 +33,10 @@ Instead of interpreting dynamic code at play time, fn64 executes the ROM's deter
   - `COP0 Count` advances at half guest-instruction rate matching `fn64-runtime`'s `Executor` (`cop0_count_phase` preserved across steps, latching `Cause.IP7` whenever `Count` crosses `Compare`, including wrapping through `Compare == 0`, and clearing `IP7` on `mtc0 Compare`). `VI_CURRENT` (`0xa440_0010`) / `MI_INTR_VI` (`0x08`) step purely as a function of retired instructions.
   - Masked RCP interrupts (`MI_INTR & MI_INTR_MASK` -> `Cause.IP2`), timer interrupts (`Cause.IP7`), and guest architectural execution or instruction-fetch `CpuFault` exceptions (such as TLB refill or lazy FPU `CoprocessorUnusable`) vector through `CpuFault::enter_exception` into installed guest handlers in `[0x8000_0000, 0x8000_0400)` with bounded instruction accounting while excluding the low-memory exception vector / OS globals page (`< 0x0400`) from captured code banks.
 - **Observation across cache, DMA, TLB, and fetch boundaries:**
-  - `set_write_observer` records every committed physical RDRAM word `>= 0x0400` touched by `CpuInstructionStore`, `PiDma`, or `SiDma`. Non-boot instruction fetches (any VA outside `[boot_va_start, boot_va_end)` or PA outside `[boot_phys_start, boot_phys_end)`) are backed when the target physical word is guest-written OR lies within the IPL3-seeded `[boot_phys_start, boot_phys_end)` physical window accessed through a distinct VA (such as a runtime-installed `KUSEG`/`KSEG2` TLB alias). Executing an unwritten physical word outside `[boot_phys_start, boot_phys_end)` fails closed (`BootCaptureError::ExecutedUnwrittenRdram`).
+  - `set_write_observer` records every committed physical RDRAM word `>= 0x0400` touched by `CpuInstructionStore`, `PiDma`, or `SiDma`. Capture tracks `boot_executed` for every physical word inside `[boot_phys_start, boot_phys_end)` executed as original cold IPL3 `DirectBootBank` code. Any store or DMA that modifies a previously executed `DirectBootBank` word fails closed with `BootCaptureError::CapturedCodeOverwrittenDuringBoot` (identical-byte rewrites change nothing).
+  - Non-boot instruction fetches — including guest-written overlays loaded over the **unexecuted** trailing data/BSS portion of `[boot_va_start, boot_va_end)` (`guest_written` set, never in `boot_executed`, and differing from the cold IPL3 ROM word, plus contiguous delay/follow-on words) as well as any VA outside `[boot_va_start, boot_va_end)` or PA outside `[boot_phys_start, boot_phys_end)` — are classified as `FetchRegion::CapturedCandidate`. Fetches outside `[boot_va_start, boot_va_end)` are backed when the target physical word is guest-written OR lies within `[boot_phys_start, boot_phys_end)` accessed through a distinct VA (such as a runtime-installed `KUSEG`/`KSEG2` TLB alias). Executing an unwritten physical word outside `[boot_phys_start, boot_phys_end)` fails closed (`BootCaptureError::ExecutedUnwrittenRdram`).
   - `Cache` (`osInvalICache` / `osWritebackDCache`) instructions execute coherently against `Rdram`, while `tlbwi` and `tlbwr` update `RecompContext::tlb_entries`.
-  - Every instruction unit fetched outside direct `BOOT_BANK` is translated through the live `RecompContext` (`KSEG0`, `KSEG1`, or TLB-mapped `KUSEG`/`KSEG2`), recording `(virtual_pc, physical_address)` and every cross-region or call entry root (`seed_roots`).
+  - Every instruction unit fetched as `CapturedCandidate` is translated through the live `RecompContext` (`KSEG0`, `KSEG1`, or TLB-mapped `KUSEG`/`KSEG2`), recording `(virtual_pc, physical_address)` and every cross-region or call entry root (`seed_roots`).
   - A write that changes an already-executed captured word keeps the earlier code as its own generation (see [generations](#27-generations)). An instruction unit that changes its own word, by a store or by a DMA it starts, still fails closed with `BootCaptureError::CapturedCodeOverwrittenDuringBoot`; rewriting its own word with the identical bytes changes nothing.
 
 ### 2.2 SP memory and fill independence
@@ -197,22 +198,47 @@ capture holds at most `MAX_TOTAL_GENERATIONS` (32) superseded banks, and as
 many banks past generation 0. Past either cap it fails with
 `BootCaptureError::GenerationCapExceeded`.
 
-**Generational and scripted-input guarded admission.** Receipts with
-`superseded_banks > 0` or any bank past generation 0
-(`BootCaptureReceiptV1::is_generational()`), as well as **all** non-neutral
+**Generational, scripted-input, and in-boot-shadow guarded admission.** Receipts
+with `superseded_banks > 0` or any bank past generation 0
+(`BootCaptureReceiptV1::is_generational()`), **all** non-neutral
 (`BootInputScheduleV1::TitleAdvanceV1`) V2 receipts even when
-`superseded_banks == 0` (`BootCaptureReceiptV1::requires_guarded_catalog_admission()`),
+`superseded_banks == 0`
+(`BootCaptureReceiptV1::requires_guarded_catalog_admission()`), and receipts
+containing an in-boot-shadow overlay that supersedes `boot`'s unexecuted
+trailing data/BSS portion (`BootCaptureAdmissionV1::boot_trim_va_end.is_some()`)
 are admitted exclusively through the guarded generation catalog —
+`MaterializationEvaluatorV1::DeterministicBootCaptureV1` (V1 Neutral) or
+`DeterministicBootCaptureV2` (V2 non-neutral, keyed by `input_schedule`,
+`generation`, `physical_start`, and `byte_len`), and composed via
 `GenerationTopologyV1` (`CatalogGenerationRoleV1::BootCapture`) +
 `BackedPrecompiledGenerationCatalogV1` (`CodeOrigin::BootCapture`, live
 SHA-256 activation verification + write-watch invalidation) +
 `compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1` —
 and never through unguarded flat resident admission, because scripted-input
-banks may only load after live user input at play time. Only V1 `Neutral`
-receipts with `superseded_banks == 0` and all banks at generation 0 keep the
-resident fast-path unchanged. Catalog-bound captures that alias resident `boot`
-physical memory fail closed (`BootCaptureError::GenerationalBootPhysicalAlias`
-and `GenerationTopologyError::ResidentAliasConflict`), and duplicate or
+and in-boot-shadow banks may only load dynamically at play time. Only V1
+`Neutral` receipts with `superseded_banks == 0`, all banks at generation 0, and
+zero in-boot-shadow overlap keep the resident fast-path unchanged. During span
+extraction, only spans genuinely anchored inside `boot_va` may grow inside
+`boot_va` (bounded strictly above `boot_executed_max_pa`); anchors outside
+`boot_va` never grow backward into `boot_va`. Before trimming `boot`'s
+unexecuted tail at `split`, `validate_resident_boot_prefix_trim`
+(`crates/fn64-discover-core/src/banks/boot_tail.rs`) proves that `entry_point`,
+every proven `boot` entry/executable range, every empirically executed
+`DirectBootBank` word (checked across both canonical two-run replays, folded
+via conservative maximum across contrast-fill runs, and threaded in-memory via
+`BootCaptureAdmissionV1::boot_executed_max_pa` into both capture-time and
+downstream static tail trims), every intra-function branch/fallthrough, and
+every jump-table memory source stays strictly inside `[boot_va_start, split)`.
+Any catalog-bound capture that aliases resident `boot` physical memory — or
+fails prefix-trim validation — fails closed
+(`BootCaptureError::GenerationalBootPhysicalAlias` and
+`GenerationTopologyError::ResidentAliasConflict`). Static `RecoveredOverlays`
+and `BootPiDma` overlays targeting `boot`'s unexecuted stale tail use the same
+prefix-trim proof plus `validate_static_boot_tail_trim` (requiring raw IPL3
+tail bytes at `boot`'s outgoing calls into `[split, boot_va_end)` to fail clean
+resident-code checks while cleanly decoding in the covering overlay(s),
+preserving genuine `ResidentTail` code untouched) and likewise compose through
+`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`. Duplicate or
 inconsistently mapped overlapping generations fail closed in
 `BackedPrecompiledGenerationCatalogV1` (`AmbiguousImageIdentity`,
 `InconsistentOverlappingMappings`).

@@ -33,8 +33,8 @@ use super::{
     MAX_BOOT_CAPTURE_RDRAM_BYTES,
 };
 use crate::banks::{
-    discover_boot_bank, materialize_rom_range_bounded, BootBankDiscovery, BOOT_COPY_ROM_START,
-    BOOT_COPY_SIZE,
+    discover_boot_bank, materialize_rom_range_bounded, BootBankDiscovery, BOOT_BANK,
+    BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
 };
 use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp, WordClass};
 use crate::facts::{
@@ -64,6 +64,17 @@ pub struct BootCaptureAdmissionV1 {
     /// Pre-existing proven banks that reconciled overlapping captured regions
     /// (sorted, deduplicated).
     pub reconciled_proven_banks: Vec<String>,
+    /// When one or more captured banks occupy `boot`'s unexecuted stale tail
+    /// (validated disjoint from executed and statically proven resident `boot`
+    /// code), the trimmed exclusive VA end of resident `boot`. Composition
+    /// MUST trim `boot` to this boundary and route through
+    /// `GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`.
+    pub boot_trim_va_end: Option<u32>,
+    /// Highest physical RDRAM word executed as original IPL3 `DirectBootBank`
+    /// code during the verified capture replay (in-memory only, never
+    /// serialized into receipt JSON). Downstream static tail trims MUST NOT
+    /// trim `boot` at or below this word.
+    pub boot_executed_max_pa: Option<u32>,
 }
 
 pub(super) struct ReconciliationPlan {
@@ -106,10 +117,31 @@ pub(super) fn plan_captured_bank_reconciliation(
     facts: &FactDb,
     receipt_banks: &[BootCaptureBankV1],
     is_generational: bool,
+    boot_trim_va_end: Option<u32>,
     executed_vas_by_bank: &BTreeMap<String, BTreeSet<u32>>,
     guest_written: &WordBitmap,
 ) -> Result<ReconciliationPlan, BootCaptureError> {
-    let existing_images = facts.proven_bank_images();
+    let mut existing_images = facts.proven_bank_images();
+    if let Some(trim_end) = boot_trim_va_end {
+        for img in &mut existing_images {
+            if img.bank == BOOT_BANK && img.va_start < trim_end && trim_end < img.va_end {
+                let trim_len = trim_end - img.va_start;
+                img.va_end = trim_end;
+                if let BankBackingV1::RomAffine {
+                    rom_start,
+                    rom_end,
+                    ..
+                } = &mut img.backing
+                {
+                    if let Some(trimmed_rom_end) = rom_start.checked_add(trim_len) {
+                        if trimmed_rom_end <= *rom_end {
+                            *rom_end = trimmed_rom_end;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let boot_bank = boot_copy_geometry(rom);
     let mut planned_names: BTreeSet<String> = existing_images
         .iter()

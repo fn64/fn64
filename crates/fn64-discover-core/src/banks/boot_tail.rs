@@ -1,0 +1,577 @@
+//! Shared soundness validation for trimming the unexecuted stale tail of IPL3's
+//! 1 MiB `boot` copy when an overlay (from deterministic boot capture,
+//! recovered overlay tables, or constant `boot_pi_dma`) supersedes it.
+//!
+//! Resident `boot` code, proven entries, proven executable ranges, jump tables,
+//! and intra-function branches/fallthroughs MUST stay strictly inside
+//! `[boot.va_start, split)`. Only unexecuted, non-code trailing data/BSS
+//! portions of the 1 MiB IPL3 copy may be trimmed so overlays occupying that
+//! range compose cleanly through `GenerationTopologyV1` and
+//! `BackedPrecompiledGenerationCatalogV1`.
+
+use super::BOOT_BANK;
+use crate::cfg::{BlockTerminator, Cfg};
+use crate::facts::FactDb;
+use crate::hardware_address::direct_mapped_physical_span;
+use crate::resolve::{build_cfg_value_set_closed, resolve_value_sets};
+use crate::rom::NormalizedRom;
+use crate::snapshot::derive_boot_authority_roots;
+use fn64_cpu_runtime::decoder::decode;
+use std::collections::BTreeSet;
+
+/// Physical `boot` bank ROM and VA bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRomSpan {
+    pub rom_start: u32,
+    pub rom_end: u32,
+    pub va_start: u32,
+    pub va_end: u32,
+}
+
+/// One overlay image slice evaluated against `boot`'s trimmed tail targets.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlaySlice<'a> {
+    pub va_start: u32,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> OverlaySlice<'a> {
+    pub fn va_end(self) -> Option<u32> {
+        let len = u32::try_from(self.bytes.len()).ok()?;
+        self.va_start.checked_add(len)
+    }
+
+    pub fn contains(self, va: u32) -> bool {
+        self.va_end()
+            .is_some_and(|end| self.va_start <= va && va < end)
+    }
+}
+
+/// Verified resident `boot` prefix `[boot.va_start, split)` and its outgoing
+/// authoritative transfers into the trimmed tail `[split, boot.va_end)`.
+#[derive(Debug, Clone)]
+pub struct ResidentBootPrefixCheck {
+    pub tail_targets: BTreeSet<u32>,
+    pub prefix_cfg: Cfg,
+}
+
+/// Exact reason trimming `boot` at `split` was refused (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootTailTrimRefusal {
+    InvalidSplit,
+    BootBytesUnavailable,
+    EntryOutsidePrefix,
+    ProvenEntryInTail { pc: u32 },
+    ProvenExecutableRangeInTail { start: u32, end: u32 },
+    ExecutedBootWordInTail { pa: u32 },
+    AuthorityRootDerivationFailed,
+    BlockRunsIntoTail { block_start: u32 },
+    BranchIntoTail { block_start: u32, target: u32 },
+    JumpTableMemoryInTail { site_pc: u32, memory_va: u32 },
+    UncoveredTailTarget { target: u32 },
+    TailHoldsCleanResidentCode,
+}
+
+/// Whether `cfg` decoded cleanly with at least one proven basic block and zero
+/// invalid instructions, missing/prohibited delay slots, ran-off-end blocks,
+/// self-referential branches, rejected targets, or unsupported delay entries.
+pub(crate) fn cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool {
+    cfg.rejected_transfer_targets.is_empty()
+        && cfg_blocks_decode_cleanly(cfg, bank_bytes, va_start)
+}
+
+/// Like [`cfg_decodes_cleanly`], permitting conservative `j`-target data-island
+/// rejections (`cfg.rejected_transfer_targets`, e.g. `j` landing on an `sb`
+/// opcode `0xa0xxxxxx` that collides with the KSEG1 pointer range) when every
+/// reached block and delay slot decodes cleanly with zero unsupported delay
+/// entries.
+pub(crate) fn cfg_blocks_decode_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool {
+    if cfg.blocks.is_empty() || !cfg.unsupported_delay_entries.is_empty() {
+        return false;
+    }
+    for block in &cfg.blocks {
+        match block.terminator {
+            BlockTerminator::InvalidInstruction { .. }
+            | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
+            | BlockTerminator::RanOffEnd
+            | BlockTerminator::SelfReferentialBranch { .. } => return false,
+            BlockTerminator::Call { .. }
+            | BlockTerminator::Tail { .. }
+            | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
+            | BlockTerminator::Branch { .. }
+            | BlockTerminator::BranchLikely { .. }
+            | BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::ResolvedIndirect { .. } => {
+                let Some(delay_pc) = block.end_va.checked_sub(4) else {
+                    return false;
+                };
+                let Some(offset) = delay_pc.checked_sub(va_start) else {
+                    return false;
+                };
+                let Some(word_bytes) = bank_bytes.get(offset as usize..offset as usize + 4) else {
+                    return false;
+                };
+                let delay_word =
+                    u32::from_be_bytes(word_bytes.try_into().expect("four-byte delay word"));
+                if decode(delay_word).is_prohibited_in_delay_slot() {
+                    return false;
+                }
+            }
+            BlockTerminator::Fallthrough { .. }
+            | BlockTerminator::Eret
+            | BlockTerminator::Trap
+            | BlockTerminator::DataFence { .. } => {}
+        }
+    }
+    true
+}
+
+/// Verify that trimming resident `boot` to `[boot.va_start, split)` severs zero
+/// proven resident `boot` code, entries, executable ranges, intra-function
+/// branches/fallthroughs, jump tables, or empirically executed `boot` words.
+pub fn validate_resident_boot_prefix_trim(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    boot: BootRomSpan,
+    split: u32,
+    boot_executed_max_pa: Option<u32>,
+) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
+    if !split.is_multiple_of(4)
+        || !boot.va_start.is_multiple_of(4)
+        || !boot.va_end.is_multiple_of(4)
+        || !(boot.va_start < split && split < boot.va_end)
+    {
+        return Err(BootTailTrimRefusal::InvalidSplit);
+    }
+    let Some(boot_phys) = direct_mapped_physical_span(boot.va_start, boot.va_end) else {
+        return Err(BootTailTrimRefusal::InvalidSplit);
+    };
+    let expected_len = boot.va_end - boot.va_start;
+    if boot.rom_end.checked_sub(boot.rom_start) != Some(expected_len) {
+        return Err(BootTailTrimRefusal::BootBytesUnavailable);
+    }
+    let Some(boot_bytes) = rom
+        .bytes
+        .get(boot.rom_start as usize..boot.rom_end as usize)
+    else {
+        return Err(BootTailTrimRefusal::BootBytesUnavailable);
+    };
+
+    let entry_point = rom.header.entry_point;
+    if !(boot.va_start <= entry_point && entry_point < split) || !entry_point.is_multiple_of(4) {
+        return Err(BootTailTrimRefusal::EntryOutsidePrefix);
+    }
+    for pc in facts.proven_function_entries(BOOT_BANK) {
+        if pc < boot.va_start || pc >= split {
+            return Err(BootTailTrimRefusal::ProvenEntryInTail { pc });
+        }
+    }
+    for (start, end) in facts.proven_executable_ranges(BOOT_BANK) {
+        if start < boot.va_start || end > split {
+            return Err(BootTailTrimRefusal::ProvenExecutableRangeInTail { start, end });
+        }
+    }
+    if let Some(max_pa) = boot_executed_max_pa {
+        let prefix_phys_end = boot_phys.start + (split - boot.va_start);
+        if max_pa >= prefix_phys_end {
+            return Err(BootTailTrimRefusal::ExecutedBootWordInTail { pa: max_pa });
+        }
+    }
+
+    let prefix_len = (split - boot.va_start) as usize;
+    let prefix_bytes = &boot_bytes[..prefix_len];
+    let Some(derived_roots) =
+        derive_boot_authority_roots(prefix_bytes, boot.va_start, split, entry_point)
+    else {
+        return Err(BootTailTrimRefusal::AuthorityRootDerivationFailed);
+    };
+    let mut roots: BTreeSet<u32> = derived_roots.into_iter().collect();
+    roots.extend(facts.proven_function_entries(BOOT_BANK));
+    let root_vec: Vec<u32> = roots.into_iter().collect();
+    let closure = build_cfg_value_set_closed(BOOT_BANK, prefix_bytes, boot.va_start, &root_vec);
+
+    let in_tail = |va: u32| split <= va && va < boot.va_end;
+    let mut tail_targets = BTreeSet::new();
+    for block in &closure.cfg.blocks {
+        match &block.terminator {
+            BlockTerminator::RanOffEnd | BlockTerminator::MissingDelaySlot { .. } => {
+                if block.end_va >= split.saturating_sub(4) {
+                    return Err(BootTailTrimRefusal::BlockRunsIntoTail {
+                        block_start: block.start_va,
+                    });
+                }
+            }
+            BlockTerminator::Fallthrough { next } => {
+                if in_tail(*next) {
+                    return Err(BootTailTrimRefusal::BlockRunsIntoTail {
+                        block_start: block.start_va,
+                    });
+                }
+            }
+            BlockTerminator::UntakenBranch { fallthrough, .. } => {
+                if in_tail(*fallthrough) {
+                    return Err(BootTailTrimRefusal::BlockRunsIntoTail {
+                        block_start: block.start_va,
+                    });
+                }
+            }
+            BlockTerminator::Branch {
+                target,
+                fallthrough,
+                ..
+            }
+            | BlockTerminator::BranchLikely {
+                target,
+                fallthrough,
+                ..
+            } => {
+                if in_tail(*target) {
+                    return Err(BootTailTrimRefusal::BranchIntoTail {
+                        block_start: block.start_va,
+                        target: *target,
+                    });
+                }
+                if in_tail(*fallthrough) {
+                    return Err(BootTailTrimRefusal::BlockRunsIntoTail {
+                        block_start: block.start_va,
+                    });
+                }
+            }
+            BlockTerminator::UnconditionalBranch { target } => {
+                if in_tail(*target) {
+                    return Err(BootTailTrimRefusal::BranchIntoTail {
+                        block_start: block.start_va,
+                        target: *target,
+                    });
+                }
+            }
+            BlockTerminator::Call { target, next } => {
+                if in_tail(*next) {
+                    return Err(BootTailTrimRefusal::BlockRunsIntoTail {
+                        block_start: block.start_va,
+                    });
+                }
+                if in_tail(*target) && target.is_multiple_of(4) {
+                    tail_targets.insert(*target);
+                }
+            }
+            BlockTerminator::Tail { target } => {
+                if in_tail(*target) && target.is_multiple_of(4) {
+                    tail_targets.insert(*target);
+                }
+            }
+            BlockTerminator::ResolvedIndirect { targets, .. } => {
+                for &target in targets {
+                    if in_tail(target) && target.is_multiple_of(4) {
+                        tail_targets.insert(target);
+                    }
+                }
+            }
+            BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::Eret
+            | BlockTerminator::Trap
+            | BlockTerminator::InvalidInstruction { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
+            | BlockTerminator::DataFence { .. }
+            | BlockTerminator::SelfReferentialBranch { .. } => {}
+        }
+    }
+
+    // Resolve indirect sites in `closure.cfg` (strictly `< split`) against the
+    // FULL `boot_bytes` image so jump tables or `.rodata` pointer arrays living
+    // inside `[split, boot.va_end)` are visible and fail closed rather than
+    // silently degrading to open indirects on truncated `prefix_bytes`.
+    for resolution in closure
+        .indirect
+        .iter()
+        .chain(resolve_value_sets(&closure.cfg, boot_bytes, boot.va_start).iter())
+    {
+        for &memory_va in &resolution.memory_sources {
+            if in_tail(memory_va) {
+                return Err(BootTailTrimRefusal::JumpTableMemoryInTail {
+                    site_pc: resolution.site_pc,
+                    memory_va,
+                });
+            }
+        }
+    }
+
+    Ok(ResidentBootPrefixCheck {
+        tail_targets,
+        prefix_cfg: closure.cfg,
+    })
+}
+
+fn entry_has_nonzero_word(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, entry: u32) -> bool {
+    let Some(block) = cfg.blocks.iter().find(|b| b.start_va == entry) else {
+        return false;
+    };
+    let mut pc = block.start_va;
+    while pc < block.end_va {
+        let Some(off) = pc.checked_sub(va_start) else {
+            return false;
+        };
+        let Some(word) = bank_bytes.get(off as usize..off as usize + 4) else {
+            return false;
+        };
+        if word != [0, 0, 0, 0] {
+            return true;
+        }
+        pc = pc.saturating_add(4);
+    }
+    false
+}
+
+/// Verify that static overlays targeting `[split, boot.va_end)` supersede a
+/// strictly stale, non-code IPL3 tail rather than real resident `boot` code.
+///
+/// When trimmed `boot` has zero transfers into `[split, boot.va_end)`, the tail
+/// is statically unreachable and trimming is trivially sound. When trimmed
+/// `boot` DOES call/jump into `[split, boot.va_end)`, trimming is permitted
+/// ONLY when:
+/// 1. Every target in `[split, boot.va_end)` is covered by at least one overlay
+///    in `overlays` whose bytes decode cleanly at that target with non-zero
+///    instructions; AND
+/// 2. Decoding those targets inside raw `boot` IPL3 tail bytes demonstrably
+///    fails clean resident-code checks (invalid/prohibited/ran-off-end decode,
+///    all-zero entry, or an unmapped target outside both `boot` and every
+///    overlay), preserving genuine `ResidentTail` code byte-for-byte.
+pub fn validate_static_boot_tail_trim(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    boot: BootRomSpan,
+    split: u32,
+    overlays: &[OverlaySlice<'_>],
+    boot_executed_max_pa: Option<u32>,
+) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
+    let check = validate_resident_boot_prefix_trim(rom, facts, boot, split, boot_executed_max_pa)?;
+    if check.tail_targets.is_empty() {
+        return Ok(check);
+    }
+
+    for &target in &check.tail_targets {
+        let covered_cleanly = overlays.iter().any(|overlay| {
+            if !overlay.contains(target) {
+                return false;
+            }
+            let closure = build_cfg_value_set_closed(
+                "boot_tail_overlay_probe",
+                overlay.bytes,
+                overlay.va_start,
+                &[target],
+            );
+            cfg_blocks_decode_cleanly(&closure.cfg, overlay.bytes, overlay.va_start)
+                && entry_has_nonzero_word(&closure.cfg, overlay.bytes, overlay.va_start, target)
+        });
+        if !covered_cleanly {
+            return Err(BootTailTrimRefusal::UncoveredTailTarget { target });
+        }
+    }
+
+    let boot_bytes = &rom.bytes[boot.rom_start as usize..boot.rom_end as usize];
+    let tail_roots: Vec<u32> = check.tail_targets.iter().copied().collect();
+    let raw_tail_cfg =
+        build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot.va_start, &tail_roots).cfg;
+
+    let raw_tail_clean_decode = cfg_decodes_cleanly(&raw_tail_cfg, boot_bytes, boot.va_start);
+    let raw_tail_nonzero = check
+        .tail_targets
+        .iter()
+        .all(|&target| entry_has_nonzero_word(&raw_tail_cfg, boot_bytes, boot.va_start, target));
+    let target_is_mapped = |va: u32| {
+        (boot.va_start <= va && va < boot.va_end) || overlays.iter().any(|ov| ov.contains(va))
+    };
+    let raw_tail_has_unmapped_target = raw_tail_cfg.blocks.iter().any(|block| {
+        if block.start_va < split {
+            return false;
+        }
+        match &block.terminator {
+            BlockTerminator::Call { target, .. }
+            | BlockTerminator::Tail { target }
+            | BlockTerminator::UnconditionalBranch { target }
+            | BlockTerminator::Branch { target, .. }
+            | BlockTerminator::BranchLikely { target, .. } => !target_is_mapped(*target),
+            BlockTerminator::ResolvedIndirect { targets, .. } => {
+                targets.iter().any(|&t| !target_is_mapped(t))
+            }
+            _ => false,
+        }
+    });
+
+    if raw_tail_clean_decode && raw_tail_nonzero && !raw_tail_has_unmapped_target {
+        return Err(BootTailTrimRefusal::TailHoldsCleanResidentCode);
+    }
+
+    Ok(check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::{
+        function_entry_subject, BankAddr, CandidateDetector, Fact, FunctionEntryEvidence,
+        ProofState, RomAddressSpace,
+    };
+    use crate::rom::normalize;
+
+    const BOOT_START: u32 = 0x8000_0400;
+    const BOOT_LEN: u32 = 0x2000;
+    const SPLIT: u32 = 0x8000_1400;
+
+    fn put_u32(buf: &mut [u8], off: usize, word: u32) {
+        buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+    }
+
+    fn boot_facts_with_entry(extra_proven_entry: Option<u32>) -> FactDb {
+        let mut facts = FactDb::new();
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: BOOT_BANK.to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        });
+        facts
+            .conclude(
+                format!("bank:{BOOT_BANK}"),
+                ProofState::Proven,
+                vec![mapping],
+                "test_boot",
+            )
+            .unwrap();
+        let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+        let entry_fact = facts.insert(Fact::FunctionEntryClaim {
+            target: entry.clone(),
+            detector: CandidateDetector::HardwareEntrypoint,
+            evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                function_entry_subject(&entry),
+                ProofState::Proven,
+                vec![mapping, entry_fact],
+                "test_boot_entry",
+            )
+            .unwrap();
+        if let Some(pc) = extra_proven_entry {
+            let target = BankAddr::new(BOOT_BANK, pc);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: target.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&target),
+                    ProofState::Proven,
+                    vec![mapping, claim],
+                    "test_extra_entry",
+                )
+                .unwrap();
+        }
+        facts
+    }
+
+    #[test]
+    fn w7_boot_tail_trim_refuses_executed_boot_word_proven_entry_and_jump_table_in_tail() {
+        let boot_span = BootRomSpan {
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        };
+
+        // 1. Static tail trim below capture-executed DirectBootBank word MUST fail
+        //    closed with ExecutedBootWordInTail.
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        put_u32(&mut raw, 0x1000, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, 0x1004, 0x0000_0000); // nop
+        let rom = normalize(&raw).unwrap();
+        let facts = boot_facts_with_entry(None);
+        let split_phys = SPLIT & 0x1fff_ffff;
+        assert_eq!(
+            validate_static_boot_tail_trim(&rom, &facts, boot_span, SPLIT, &[], Some(split_phys))
+                .unwrap_err(),
+            BootTailTrimRefusal::ExecutedBootWordInTail { pa: split_phys }
+        );
+        // Strictly below split_phys succeeds.
+        assert!(validate_static_boot_tail_trim(
+            &rom,
+            &facts,
+            boot_span,
+            SPLIT,
+            &[],
+            Some(split_phys - 4),
+        )
+        .is_ok());
+
+        // 2. Proven entry inside [split, boot_va_end) MUST fail with ProvenEntryInTail.
+        let facts_with_tail_entry = boot_facts_with_entry(Some(SPLIT));
+        assert_eq!(
+            validate_resident_boot_prefix_trim(&rom, &facts_with_tail_entry, boot_span, SPLIT, None)
+                .unwrap_err(),
+            BootTailTrimRefusal::ProvenEntryInTail { pc: SPLIT }
+        );
+
+        // 3. Jump table in [split, boot_va_end) referenced by a resolved `jr` in
+        //    resident boot MUST fail with JumpTableMemoryInTail.
+        let mut raw_jt = vec![0u8; 0x3000];
+        put_u32(&mut raw_jt, 0x00, 0x8037_1240);
+        put_u32(&mut raw_jt, 0x08, BOOT_START);
+        // Dispatch switch on $a0 in [0..2) reading jump table at 0x8000_1400 (SPLIT):
+        //   0x8000_0400: sltiu $t0, $a0, 2        (0x2c88_0002)
+        //   0x8000_0404: beq   $t0, $zero, +7     (0x1100_0007 -> 0x8000_0424)
+        //   0x8000_0408: sll   $t1, $a0, 2        (0x0004_4880)
+        //   0x8000_040c: lui   $t2, 0x8000        (0x3c0a_8000)
+        //   0x8000_0410: addu  $t2, $t2, $t1      (0x0149_5021)
+        //   0x8000_0414: lw    $t3, 0x1400($t2)   (0x8d4b_1400)
+        //   0x8000_0418: jr    $t3                (0x0160_0008)
+        //   0x8000_041c: nop                      (0x0000_0000)
+        //   0x8000_0420: jr    $ra                (0x03e0_0008)
+        //   0x8000_0424: jr    $ra                (0x03e0_0008)
+        //   0x8000_0428: nop                      (0x0000_0000)
+        let jt_code = [
+            0x2c88_0002u32, // 0x8000_0400: sltiu $t0, $a0, 2
+            0x1100_0008,    // 0x8000_0404: beq   $t0, $zero, +8 -> 0x8000_0428
+            0x0004_4880,    // 0x8000_0408: sll   $t1, $a0, 2
+            0x3c0a_8000,    // 0x8000_040c: lui   $t2, 0x8000
+            0x0149_5021,    // 0x8000_0410: addu  $t2, $t2, $t1
+            0x8d4b_1400,    // 0x8000_0414: lw    $t3, 0x1400($t2)
+            0x0160_0008,    // 0x8000_0418: jr    $t3
+            0x0000_0000,    // 0x8000_041c: nop
+            0x03e0_0008,    // 0x8000_0420: jr    $ra
+            0x0000_0000,    // 0x8000_0424: nop
+            0x03e0_0008,    // 0x8000_0428: jr    $ra
+            0x0000_0000,    // 0x8000_042c: nop
+        ];
+        for (idx, &w) in jt_code.iter().enumerate() {
+            put_u32(&mut raw_jt, 0x1000 + idx * 4, w);
+        }
+        // Jump table entries at VA 0x8000_1400 (ROM 0x2000):
+        put_u32(&mut raw_jt, 0x2000, 0x8000_0420);
+        put_u32(&mut raw_jt, 0x2004, 0x8000_0428);
+        let rom_jt = normalize(&raw_jt).unwrap();
+        let err_jt =
+            validate_resident_boot_prefix_trim(&rom_jt, &facts, boot_span, SPLIT, None)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err_jt,
+                BootTailTrimRefusal::JumpTableMemoryInTail {
+                    memory_va: SPLIT,
+                    ..
+                }
+            ),
+            "jump table in tail must fail closed with JumpTableMemoryInTail, got {err_jt:?}"
+        );
+    }
+}

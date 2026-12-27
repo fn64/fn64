@@ -1795,9 +1795,17 @@ fn decompress_yaz0(
     Ok(output)
 }
 
+mod boot_tail;
+pub use boot_tail::{
+    validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootRomSpan,
+    BootTailTrimRefusal, OverlaySlice, ResidentBootPrefixCheck,
+};
+
 mod boot_pi_dma;
 pub use boot_pi_dma::{
-    diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks, BootPiDmaPairs, BootPiDmaReport,
+    diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks,
+    scan_boot_pi_dma_banks_with_tail_overlays, BootPiDmaPairs, BootPiDmaReport,
+    BootPiDmaTailOverlays,
 };
 
 mod boot_tlb_alias;

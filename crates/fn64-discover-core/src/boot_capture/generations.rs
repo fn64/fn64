@@ -2,8 +2,8 @@
 //! kept as the bank it was, under bounded caps.
 
 use super::{
-    executed_span_drafts, BootBackingView, BootCaptureBankV1, BootCaptureError,
-    DraftCapturedBank, ExecutedObservation, PhysicalSpan, RdramPhysAddr, VirtualSpan, WordBitmap,
+    executed_span_drafts, BootBackingView, BootCaptureBankV1, BootCaptureError, BootImageContext,
+    DraftCapturedBank, ExecutedObservation, PhysicalSpan, RdramPhysAddr, WordBitmap,
     LOW_MEM_EXCEPTION_PAGE_END, MAX_BOOT_CAPTURE_RDRAM_BYTES, RDRAM_WORDS,
 };
 use fn64_cpu_runtime::Rdram;
@@ -313,12 +313,16 @@ impl GenerationLedger {
         self.settled[word(physical)] != rdram[word(physical)]
     }
 
+    pub(super) fn settled_word(&self, physical: u32) -> u32 {
+        u32::from_le_bytes(self.settled[word(physical)].try_into().expect("one word"))
+    }
+
     /// Fold in one boundary's writes. If they change executed code, first keep
     /// the span that code was in, as it stood when the code last ran.
     pub(super) fn settle(
         &mut self,
         boundary: Boundary<'_>,
-        (boot_va, boot_phys): (VirtualSpan, PhysicalSpan),
+        boot_ctx: BootImageContext<'_>,
         executed_by_pa: &mut BTreeMap<u32, ExecutedObservation>,
         roots: &mut ObservedRoots,
     ) -> Result<(), BootCaptureError> {
@@ -328,6 +332,7 @@ impl GenerationLedger {
             written,
             rdram,
         } = boundary;
+        let boot_phys = boot_ctx.boot_phys;
         debug_assert!(written.iter().all(|&pa| pa >= LOW_MEM_EXCEPTION_PAGE_END));
         if ran_captured_code {
             self.latest_run = number;
@@ -346,9 +351,12 @@ impl GenerationLedger {
             let spans: Vec<PhysicalSpan> = {
                 let written = self.history.written_before(number);
                 let backing = BootBackingView {
-                    boot_va,
-                    boot_phys,
+                    boot_va: boot_ctx.boot_va,
+                    boot_phys: boot_ctx.boot_phys,
+                    boot_rom_bytes: boot_ctx.boot_rom_bytes,
                     guest_written: &written,
+                    boot_executed: boot_ctx.boot_executed,
+                    boot_executed_max_pa: boot_ctx.boot_executed_max_pa,
                 };
                 let image = Rdram::new(&mut self.settled);
                 let fences = fences_in(&self.superseded, &image);
@@ -381,9 +389,12 @@ impl GenerationLedger {
                 self.history.rewind(&mut then, ran_at);
                 let written = self.history.written_before(ran_at);
                 let backing = BootBackingView {
-                    boot_va,
-                    boot_phys,
+                    boot_va: boot_ctx.boot_va,
+                    boot_phys: boot_ctx.boot_phys,
+                    boot_rom_bytes: boot_ctx.boot_rom_bytes,
                     guest_written: &written,
+                    boot_executed: boot_ctx.boot_executed,
+                    boot_executed_max_pa: boot_ctx.boot_executed_max_pa,
                 };
                 let roots =
                     roots.on_words(|pa| self.history.unchanged_since(pa, ran_at, boot_phys));

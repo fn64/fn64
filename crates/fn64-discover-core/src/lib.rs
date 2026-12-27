@@ -1158,6 +1158,10 @@ pub enum DiscoveryOutcome {
     },
     BootPiDma {
         facts: FactDb,
+        /// Present when `boot_pi_dma` admitted overlays targeting `boot`'s
+        /// unexecuted stale tail, requiring trimmed `boot` composition through
+        /// `GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`.
+        tail_overlays: Option<banks::BootPiDmaTailOverlays>,
     },
     BootTlbAlias {
         facts: FactDb,
@@ -1186,7 +1190,7 @@ impl DiscoveryOutcome {
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
-            | Self::BootPiDma { facts }
+            | Self::BootPiDma { facts, .. }
             | Self::BootTlbAlias { facts }
             | Self::UntabledDeltaVote { facts } => facts,
         }
@@ -1198,7 +1202,7 @@ impl DiscoveryOutcome {
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
-            | Self::BootPiDma { facts }
+            | Self::BootPiDma { facts, .. }
             | Self::BootTlbAlias { facts }
             | Self::UntabledDeltaVote { facts } => facts,
         }
@@ -1210,7 +1214,7 @@ impl DiscoveryOutcome {
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
-            | Self::BootPiDma { facts }
+            | Self::BootPiDma { facts, .. }
             | Self::BootTlbAlias { facts }
             | Self::UntabledDeltaVote { facts } => facts,
         }
@@ -1617,7 +1621,8 @@ pub fn run_discovery_auto_with_options_detailed(
     // and physical RDRAM disjointness.
     if best.is_none() {
         let mut boot_pi_dma_db = baseline_db.clone();
-        let boot_pi_dma_report = banks::scan_boot_pi_dma_banks(&rom, &mut boot_pi_dma_db);
+        let (boot_pi_dma_report, boot_pi_dma_tail_overlays) =
+            banks::scan_boot_pi_dma_banks_with_tail_overlays(&rom, &mut boot_pi_dma_db);
         let boot_pi_dma_mappings = boot_pi_dma_db.proven_rom_mappings().len();
         outcomes.push(StrategyOutcome {
             strategy: DiscoveryStrategy::BootPiDma,
@@ -1640,6 +1645,7 @@ pub fn run_discovery_auto_with_options_detailed(
             best = Some((
                 DiscoveryOutcome::BootPiDma {
                     facts: boot_pi_dma_db,
+                    tail_overlays: boot_pi_dma_tail_overlays,
                 },
                 boot_pi_dma_mappings,
                 0,

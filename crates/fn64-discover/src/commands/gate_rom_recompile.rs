@@ -52,7 +52,10 @@ use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
     LinkCallLowering,
 };
-use fn64_discover::banks::BOOT_BANK;
+use fn64_discover::banks::{
+    validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootPiDmaTailOverlays,
+    BootRomSpan, OverlaySlice, BOOT_BANK,
+};
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v3_with_cache, materialize_block_pack_with_facts, BlockPackError,
     BlockPackV1, MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
@@ -629,29 +632,133 @@ fn prepare_rom_recompile(
     outcome: fn64_discover::DiscoveryOutcome,
     boot_capture_receipt: Option<&BootCaptureReceiptV1>,
 ) -> Result<PreparedRomRecompile, String> {
-    let (mut facts, overlay_recovery) = match outcome {
+    let (mut facts, overlay_recovery, boot_pi_dma_tail_overlays) = match outcome {
         fn64_discover::DiscoveryOutcome::RecoveredOverlays { facts, recovery } => {
-            (facts, Some(recovery))
+            (facts, Some(recovery), None)
         }
-        other => (other.into_facts(), None),
+        fn64_discover::DiscoveryOutcome::BootPiDma {
+            facts,
+            tail_overlays,
+        } => (facts, None, tail_overlays),
+        other => (other.into_facts(), None, None),
     };
-    let admitted_capture_banks: Vec<BootCaptureBankV1> =
-        if let Some(receipt) = boot_capture_receipt {
-            validate_boot_capture_receipt(receipt, rom)
-                .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
-            admit_boot_capture_receipt_reconciled(rom, &mut facts, receipt)
-                .map_err(|error| format!("admitting boot-capture receipt: {error}"))?
+    let (admitted_capture_banks, capture_boot_trim_va_end, capture_boot_executed_max_pa): (
+        Vec<BootCaptureBankV1>,
+        Option<u32>,
+        Option<u32>,
+    ) = if let Some(receipt) = boot_capture_receipt {
+        validate_boot_capture_receipt(receipt, rom)
+            .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
+        let admission = admit_boot_capture_receipt_reconciled(rom, &mut facts, receipt)
+            .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+        (
+            admission
                 .admitted_banks
                 .into_iter()
                 .map(|entry| entry.bank)
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .collect(),
+            admission.boot_trim_va_end,
+            admission.boot_executed_max_pa,
+        )
+    } else {
+        (Vec::new(), None, None)
+    };
 
-    let physical = physical_banks(&facts)?;
+    let mut physical = physical_banks(&facts)?;
     if physical.is_empty() {
         return Err("discovery proved no physical bank to recompile".to_owned());
+    }
+
+    // Compute a sound trimmed exclusive VA end for resident `boot` whenever
+    // captured in-boot-shadow overlays, `boot_pi_dma` tail overlays, or
+    // recovered overlays supersede `boot`'s unexecuted stale IPL3 tail.
+    let mut boot_trim_va_end = capture_boot_trim_va_end;
+    if let Some(tail) = boot_pi_dma_tail_overlays.as_ref() {
+        boot_trim_va_end = Some(match boot_trim_va_end {
+            Some(cur) => cur.min(tail.boot_trim_va_end),
+            None => tail.boot_trim_va_end,
+        });
+    }
+    if overlay_recovery.is_some() {
+        if let Some(boot) = physical.iter().find(|bank| bank.bank == BOOT_BANK) {
+            let boot_kseg = boot.va_start & 0xe000_0000;
+            let overlay_min_start = physical
+                .iter()
+                .filter(|bank| {
+                    bank.bank != BOOT_BANK
+                        && (bank.va_start & 0xe000_0000) == boot_kseg
+                        && boot.va_start < bank.va_start
+                        && bank.va_start < boot.va_end
+                })
+                .map(|bank| bank.va_start)
+                .min();
+            if let Some(candidate_split) = overlay_min_start {
+                if boot_trim_va_end.is_none_or(|cur| candidate_split < cur) {
+                    let mut overlay_slices: Vec<OverlaySlice<'_>> = physical
+                        .iter()
+                        .filter(|bank| bank.bank != BOOT_BANK)
+                        .filter_map(|bank| {
+                            let bytes = rom
+                                .bytes
+                                .get(bank.rom_start as usize..bank.rom_end as usize)?;
+                            Some(OverlaySlice {
+                                va_start: bank.va_start,
+                                bytes,
+                            })
+                        })
+                        .collect();
+                    overlay_slices.extend(admitted_capture_banks.iter().map(|bank| OverlaySlice {
+                        va_start: bank.va_start,
+                        bytes: bank.bytes.as_slice(),
+                    }));
+                    let boot_span = BootRomSpan {
+                        rom_start: boot.rom_start,
+                        rom_end: boot.rom_end,
+                        va_start: boot.va_start,
+                        va_end: boot.va_end,
+                    };
+                    if validate_static_boot_tail_trim(
+                        rom,
+                        &facts,
+                        boot_span,
+                        candidate_split,
+                        &overlay_slices,
+                        capture_boot_executed_max_pa,
+                    )
+                    .is_ok()
+                    {
+                        boot_trim_va_end = Some(candidate_split);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(trim_end) = boot_trim_va_end {
+        if let Some(boot) = physical.iter_mut().find(|bank| bank.bank == BOOT_BANK) {
+            if boot.va_start < trim_end && trim_end < boot.va_end {
+                let boot_span = BootRomSpan {
+                    rom_start: boot.rom_start,
+                    rom_end: boot.rom_end,
+                    va_start: boot.va_start,
+                    va_end: boot.va_end,
+                };
+                validate_resident_boot_prefix_trim(
+                    rom,
+                    &facts,
+                    boot_span,
+                    trim_end,
+                    capture_boot_executed_max_pa,
+                )
+                .map_err(|refusal| {
+                    format!(
+                        "refusing to trim resident {BOOT_BANK} at 0x{trim_end:08x}: {refusal:?}"
+                    )
+                })?;
+                let trimmed_len = trim_end - boot.va_start;
+                boot.va_end = trim_end;
+                boot.rom_end = boot.rom_start + trimmed_len;
+            }
+        }
     }
     // The resident bank is the one containing the ROM entry point; generation
     // topology needs it named, and a generic ROM cannot assume "boot".
@@ -729,12 +836,15 @@ fn prepare_rom_recompile(
     // generations, so on the overlay path they compose as resident banks beside
     // the topology, which first proves no generation can write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    // Route both generational receipts AND all non-neutral (V2 scripted-input)
-    // receipts exclusively through guarded catalog-bound admission
-    // (`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`), NEVER
-    // flat unguarded resident admission, even when `superseded_banks == 0`.
+    // Route generational receipts, all non-neutral (V2 scripted-input) receipts
+    // even when `superseded_banks == 0`, AND any in-boot-shadow capture
+    // (`capture_boot_trim_va_end.is_some()`) exclusively through guarded
+    // catalog-bound admission (`GenerationTopologyV1` +
+    // `BackedPrecompiledGenerationCatalogV1` — live SHA-256 verification +
+    // write-watch), NEVER flat unguarded resident admission.
     let requires_catalog_capture = boot_capture_receipt
-        .is_some_and(BootCaptureReceiptV1::requires_guarded_catalog_admission);
+        .is_some_and(BootCaptureReceiptV1::requires_guarded_catalog_admission)
+        || capture_boot_trim_va_end.is_some();
     let has_catalog_capture_banks =
         requires_catalog_capture && !admitted_capture_banks.is_empty();
     let compose_start = std::time::Instant::now();
@@ -746,6 +856,18 @@ fn prepare_rom_recompile(
                 &physical,
                 &inputs,
                 recovery,
+                &admitted_capture_banks,
+                has_catalog_capture_banks,
+            )?
+        } else if let (Some(tail_overlays), true) =
+            (boot_pi_dma_tail_overlays.as_ref(), has_overlay_banks)
+        {
+            compose_catalog_bound_boot_pi_dma_snapshots(
+                rom,
+                &facts,
+                &physical,
+                &inputs,
+                tail_overlays,
                 &admitted_capture_banks,
                 has_catalog_capture_banks,
             )?
@@ -911,6 +1033,135 @@ fn compose_catalog_bound_generational_capture_snapshots(
             format!("composing catalog-bound generational boot-capture transfer closure: {error:?}")
         })?;
     Ok((catalog_fixed_point.into_validated(), TextExtents::new(), 0.0, false))
+}
+
+fn compose_catalog_bound_boot_pi_dma_snapshots(
+    rom: &fn64_discover::NormalizedRom,
+    facts: &FactDb,
+    physical: &[PhysicalBank],
+    inputs: &[MaterializedBankInput<'_>],
+    tail_overlays: &BootPiDmaTailOverlays,
+    captured_banks: &[BootCaptureBankV1],
+    use_generational_capture_catalog: bool,
+) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
+    let overlay_banks: Vec<&PhysicalBank> = physical
+        .iter()
+        .filter(|bank| bank.bank != BOOT_BANK)
+        .collect();
+    let resident = physical
+        .iter()
+        .find(|bank| bank.bank == BOOT_BANK)
+        .ok_or_else(|| "boot_pi_dma overlay composition requires a resident boot bank".to_string())?;
+    let mut dense_inputs = vec![DenseAotGenerationInput {
+        name: BOOT_BANK,
+        source_rom_start: resident.rom_start,
+        source_rom_end: resident.rom_end,
+        load_start: resident.va_start,
+        text_start: resident.va_start,
+        text_end: resident.va_end,
+        data_start: resident.va_end,
+        data_end: resident.va_end,
+        bss_start: resident.va_end,
+        bss_end: resident.va_end,
+    }];
+    let mut matched_recipes = Vec::with_capacity(overlay_banks.len());
+    for bank in &overlay_banks {
+        let (_, recipe) = tail_overlays
+            .recipes
+            .iter()
+            .find(|(name, recipe)| {
+                name == &bank.bank
+                    && recipe.rom_start == bank.rom_start
+                    && recipe.rom_end == bank.rom_end
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{} ROM interval [{:#x},{:#x}) has no matching boot_pi_dma overlay recipe",
+                    bank.bank, bank.rom_start, bank.rom_end
+                )
+            })?;
+        dense_inputs.push(DenseAotGenerationInput::from((bank.bank.as_str(), recipe)));
+        matched_recipes.push(recipe.clone());
+    }
+    if !captured_banks.is_empty() && !use_generational_capture_catalog {
+        for captured in captured_banks {
+            if let Some(conflict) =
+                admitted_overlay_span_conflict_v1(&matched_recipes, captured.va_start, captured.va_end)
+            {
+                return Err(resident_capture_conflict(captured, conflict));
+            }
+        }
+    }
+    let dense_pack = build_dense_aot_pack_v1(rom, &dense_inputs)
+        .map_err(|error| format!("building dense AOT pack for boot_pi_dma overlays: {error:?}"))?;
+    let catalog_fixed_point = if use_generational_capture_catalog {
+        let topology = build_generation_topology_with_boot_captures_v1(
+            rom,
+            &dense_pack,
+            BOOT_BANK,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &matched_recipes,
+            captured_banks,
+        )
+        .map_err(|error| format!("building boot_pi_dma generation topology: {error}"))?;
+        let generation_catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            rom,
+            &dense_pack,
+            &topology,
+            captured_banks,
+        )
+        .map_err(|error| format!("building boot_pi_dma runtime generation catalog: {error}"))?;
+        compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+            rom,
+            facts,
+            inputs,
+            &dense_pack,
+            &topology,
+            &generation_catalog,
+            captured_banks,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .map_err(|error| {
+            format!("composing catalog-bound boot_pi_dma transfer closure: {error:?}")
+        })?
+    } else {
+        let topology = build_generation_topology_v1(
+            rom,
+            &dense_pack,
+            BOOT_BANK,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &matched_recipes,
+        )
+        .map_err(|error| format!("building boot_pi_dma generation topology: {error}"))?;
+        for captured in captured_banks {
+            if let Some(conflict) =
+                topology.resident_span_conflict_v1(captured.va_start, captured.va_end)
+            {
+                return Err(resident_capture_conflict(captured, conflict));
+            }
+        }
+        let generation_catalog =
+            build_backed_dense_generation_catalog_v1(rom, &dense_pack, &topology)
+                .map_err(|error| format!("building boot_pi_dma runtime generation catalog: {error}"))?;
+        compose_catalog_bound_direct_transfer_fixed_point_v1(
+            rom,
+            facts,
+            inputs,
+            &dense_pack,
+            &topology,
+            &generation_catalog,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .map_err(|error| {
+            format!("composing catalog-bound boot_pi_dma transfer closure: {error:?}")
+        })?
+    };
+    Ok((
+        catalog_fixed_point.into_validated(),
+        TextExtents::new(),
+        0.0,
+        false,
+    ))
 }
 
 fn compose_catalog_bound_overlay_snapshots(
@@ -4863,6 +5114,537 @@ mod tests {
         assert!(
             alias_err.contains("aliases resident \"boot\" physical span"),
             "unexpected V2 guarded-routing rejection: {alias_err}"
+        );
+    }
+
+    #[test]
+    fn w7_in_boot_shadow_capture_routes_through_guarded_catalog_and_trims_stale_tail() {
+        use fn64_discover::boot_capture::{run_deterministic_boot_capture, BootCaptureConfigV1};
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FactDb, ProofState,
+            RomAddressSpace,
+        };
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x2000;
+        const OVERLAY_VA: u32 = 0x8000_1400;
+        const OVERLAY_PA: u32 = 0x0000_1400;
+        const OVERLAY_ROM: u32 = 0x4000;
+
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let mut raw = vec![0u8; 0x5000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        let boot_words: [u32; 16] = [
+            0x03e0_8025, // or $s0, $ra, $zero
+            0x3c08_a460, // lui $t0, 0xa460 (PI regs)
+            0x3409_1400, // ori $t1, $zero, 0x1400 (PA 0x0000_1400)
+            0xad09_0000, // sw  $t1, 0x00($t0) (PI_DRAM_ADDR)
+            0x3c09_1000, // lui $t1, 0x1000
+            0x3529_4000, // ori $t1, $t1, 0x4000 (ROM 0x4000)
+            0xad09_0004, // sw  $t1, 0x04($t0) (PI_CART_ADDR)
+            0x2409_000f, // addiu $t1, $zero, 15 (16 bytes)
+            0xad09_000c, // sw  $t1, 0x0c($t0) (PI_WR_LEN)
+            0x0c00_0500, // jal 0x8000_1400 (calls in-boot-shadow overlay!)
+            0x0000_0000, // nop
+            0x0200_f825, // or $ra, $s0, $zero
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+            0x0000_0000,
+            0x0000_0000,
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        // Raw boot tail at 0x8000_1400 (ROM 0x2000) holds stale data (`jal 0x805b_ec78`):
+        put_u32(&mut raw, 0x2000, 0x0c16_fb1e);
+        put_u32(&mut raw, 0x2004, 0x0000_0000);
+        put_u32(&mut raw, 0x2008, 0x03e0_0008);
+        put_u32(&mut raw, 0x200c, 0x0000_0000);
+        // Real overlay at ROM 0x4000:
+        put_u32(&mut raw, OVERLAY_ROM as usize, 0x2402_002a); // addiu $v0, $zero, 42
+        put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, OVERLAY_ROM as usize + 8, 0x0000_0000); // nop
+        put_u32(&mut raw, OVERLAY_ROM as usize + 12, 0x0000_0000);
+
+        let rom = fn64_discover::rom::normalize(&raw).unwrap();
+        let make_outcome = || {
+            let mut facts = FactDb::new();
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + BOOT_LEN,
+                va_start: BOOT_START,
+                va_end: BOOT_START + BOOT_LEN,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "test_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let entry_fact = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, entry_fact],
+                    "test_boot_entry",
+                )
+                .unwrap();
+            fn64_discover::DiscoveryOutcome::BootBankOnly { facts }
+        };
+
+        // Cold without capture decodes stale `jal 0x805b_ec78` -> 1 blocking unsupported.
+        let cold = prepare_rom_recompile(&rom, make_outcome(), None).unwrap();
+        assert_eq!(cold.blocking_unsupported, 1);
+
+        // Capture captures [0x8000_1400, 0x8000_1410) at gen 0, trims `boot` to
+        // [0x8000_0400, 0x8000_1400), routes through GenerationTopologyV1 +
+        // BackedPrecompiledGenerationCatalogV1, and drives unsupported to 0.
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].physical_start, OVERLAY_PA);
+        assert_eq!(receipt.banks[0].va_start, OVERLAY_VA);
+
+        let prepared = prepare_rom_recompile(&rom, make_outcome(), Some(&receipt)).unwrap();
+        assert_eq!(prepared.blocking_unsupported, 0);
+        let boot_bank = prepared
+            .physical
+            .iter()
+            .find(|b| b.bank == BOOT_BANK)
+            .unwrap();
+        assert_eq!(boot_bank.va_end, OVERLAY_VA);
+        assert_eq!(prepared.whole_pack.schema_version, BLOCK_PACK_SCHEMA_V3);
+        assert_eq!(prepared.materialized.len(), 2);
+    }
+
+    #[test]
+    fn w7_static_recovered_overlay_supersedes_stale_boot_tail_and_preserves_clean_resident_tail() {
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FactDb, ProofState,
+            RomAddressSpace,
+        };
+        use fn64_discover::overlay_regions::{
+            CandidateRecord, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
+            SourceEndSemantics, TableAdmission,
+        };
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x2000;
+        const OV_VA: u32 = 0x8000_1400;
+        const OV_ROM: u32 = 0x4000;
+        const OV_LEN: u32 = 0x400;
+
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let build = |stale_tail: bool| {
+            let mut raw = vec![0u8; 0x5000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            // Boot calls 0x8000_1400 then returns.
+            put_u32(&mut raw, 0x1000, 0x0c00_0500); // jal 0x8000_1400
+            put_u32(&mut raw, 0x1004, 0x0000_0000); // nop
+            put_u32(&mut raw, 0x1008, 0x03e0_0008); // jr $ra
+            put_u32(&mut raw, 0x100c, 0x0000_0000); // nop
+            if stale_tail {
+                // Raw IPL3 tail holds stale data (`jal 0x805b_ec78`).
+                put_u32(&mut raw, 0x2000, 0x0c16_fb1e);
+                put_u32(&mut raw, 0x2004, 0x0000_0000);
+            } else {
+                // Raw IPL3 tail holds real resident `boot` code (`addiu $v0, 1; jr $ra; nop`).
+                put_u32(&mut raw, 0x2000, 0x2402_0001);
+                put_u32(&mut raw, 0x2004, 0x03e0_0008);
+                put_u32(&mut raw, 0x2008, 0x0000_0000);
+            }
+            // Real recovered_overlay_0 at ROM 0x4000 -> VA 0x8000_1400:
+            put_u32(&mut raw, OV_ROM as usize, 0x2402_0009); // addiu $v0, $zero, 9
+            put_u32(&mut raw, OV_ROM as usize + 4, 0x03e0_0008); // jr $ra
+            put_u32(&mut raw, OV_ROM as usize + 8, 0x0000_0000); // nop
+
+            // Descriptor table at ROM 0x3800 (12-byte load-only record: rom_start, rom_end, vram_dest).
+            put_u32(&mut raw, 0x3800, OV_ROM);
+            put_u32(&mut raw, 0x3804, OV_ROM + OV_LEN);
+            put_u32(&mut raw, 0x3808, OV_VA);
+
+            let rom = fn64_discover::rom::normalize(&raw).unwrap();
+            let mut facts = FactDb::new();
+            let boot_map = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + BOOT_LEN,
+                va_start: BOOT_START,
+                va_end: BOOT_START + BOOT_LEN,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![boot_map],
+                    "test_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let entry_fact = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![boot_map, entry_fact],
+                    "test_boot_entry",
+                )
+                .unwrap();
+            let ov_map = facts.insert(Fact::RomMapping {
+                bank: "recovered_overlay_0".to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: OV_ROM,
+                rom_end: OV_ROM + OV_LEN,
+                va_start: OV_VA,
+                va_end: OV_VA + OV_LEN,
+            });
+            facts
+                .conclude(
+                    "bank:recovered_overlay_0".to_owned(),
+                    ProofState::Proven,
+                    vec![ov_map],
+                    "test_overlay",
+                )
+                .unwrap();
+
+            let table = CandidateTable {
+                table_rom_offset: 0x3800,
+                record_stride: 12,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
+                destination_field: DestinationFieldSemantics::Start,
+                records: vec![CandidateRecord {
+                    rom_start: OV_ROM,
+                    rom_end: OV_ROM + OV_LEN,
+                    vram_dest: OV_VA,
+                }],
+            };
+            let recovery = OverlayRecovery {
+                config: SearchConfig::aki_family(),
+                delta_config: DeltaVoteConfig::default(),
+                min_mapped_regions: 1,
+                candidate_tables: vec![table.clone()],
+                admissions: vec![TableAdmission {
+                    table,
+                    mapped_regions: 1,
+                    admitted: true,
+                    region_deltas: vec![Some((OV_VA.wrapping_sub(OV_ROM), OV_VA))],
+                }],
+            };
+            let outcome = fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+                facts,
+                recovery: Box::new(recovery),
+            };
+            (rom, outcome)
+        };
+
+        // Positive: stale boot tail trimmed to OV_VA -> overlay resolves `jal 0x8000_1400`, u=0.
+        let (rom_stale, outcome_stale) = build(true);
+        let prepared_stale = prepare_rom_recompile(&rom_stale, outcome_stale, None).unwrap();
+        assert_eq!(prepared_stale.blocking_unsupported, 0);
+        let boot_stale = prepared_stale
+            .physical
+            .iter()
+            .find(|b| b.bank == BOOT_BANK)
+            .unwrap();
+        assert_eq!(boot_stale.va_end, OV_VA);
+
+        // Negative: clean resident boot tail MUST NOT be trimmed (preserves ResidentTail).
+        let (rom_clean, outcome_clean) = build(false);
+        let prepared_clean = prepare_rom_recompile(&rom_clean, outcome_clean, None).unwrap();
+        assert_eq!(prepared_clean.blocking_unsupported, 0);
+        let boot_clean = prepared_clean
+            .physical
+            .iter()
+            .find(|b| b.bank == BOOT_BANK)
+            .unwrap();
+        assert_eq!(boot_clean.va_end, BOOT_START + BOOT_LEN);
+    }
+
+    #[test]
+    fn w7_static_tail_trim_respects_capture_executed_boot_words() {
+        use fn64_discover::boot_capture::{run_deterministic_boot_capture, BootCaptureConfigV1};
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FactDb, ProofState,
+            RomAddressSpace,
+        };
+        use fn64_discover::overlay_regions::{
+            CandidateRecord, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
+            SourceEndSemantics, TableAdmission,
+        };
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x2000;
+        const OV_VA: u32 = 0x8000_1400;
+        const OV_ROM: u32 = 0x4000;
+        const OV_LEN: u32 = 0x800; // [0x8000_1400, 0x8000_1c00) covers TAIL_EXEC_VA!
+        const TAIL_EXEC_VA: u32 = 0x8000_1800; // >= OV_VA, executed as DirectBootBank!
+        const PAYLOAD_VA: u32 = 0x8020_0000;
+
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let mut raw = vec![0u8; 0x5000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        // Boot clears $t2, calls TAIL_EXEC_VA (0x8000_1800, inside [OV_VA, OV_VA + OV_LEN))
+        // as original DirectBootBank code, then writes and calls PAYLOAD_VA (0x8020_0000).
+        let boot_words = [
+            0x03e0_8025u32, // or   $s0, $ra, $zero
+            0x0000_5021,    // addu $t2, $zero, $zero
+            0x0c00_0600,    // jal  0x8000_1800 (executes original boot word at PA 0x1800!)
+            0x0000_0000,    // nop
+            0x3c08_8020,    // lui  $t0, 0x8020
+            0x3c09_03e0,    // lui  $t1, 0x03e0
+            0x3529_0008,    // ori  $t1, $t1, 0x0008 (`jr $ra`)
+            0xad09_0000,    // sw   $t1, 0($t0)
+            0xad00_0004,    // sw   $zero, 4($t0) (`nop`)
+            0x0c08_0000,    // jal  0x8020_0000
+            0x0000_0000,    // nop
+            0x0200_f825,    // or   $ra, $s0, $zero
+            0x03e0_0008,    // jr   $ra
+            0x0000_0000,    // nop
+        ];
+        for (idx, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + idx * 4, w);
+        }
+        // Original boot helper at 0x8000_1800 (ROM 0x2400): dynamically returns cleanly
+        // (since $t2 == 0), while statically reaching an unmapped Expansion Pak call
+        // (`jal 0x805b_ec78`), so raw tail fails `validate_static_boot_tail_trim`'s
+        // clean-code check and WOULD trim without `capture_boot_executed_max_pa`!
+        put_u32(&mut raw, 0x2400, 0x1540_0003); // bne $t2, $zero, 0x8000_1810
+        put_u32(&mut raw, 0x2404, 0x0000_0000); // nop
+        put_u32(&mut raw, 0x2408, 0x03e0_0008); // jr  $ra
+        put_u32(&mut raw, 0x240c, 0x0000_0000); // nop
+        put_u32(&mut raw, 0x2410, 0x0c16_fb1e); // jal 0x805b_ec78 (unmapped target)
+        put_u32(&mut raw, 0x2414, 0x0000_0000); // nop
+        put_u32(&mut raw, 0x2418, 0x03e0_0008); // jr  $ra
+        put_u32(&mut raw, 0x241c, 0x0000_0000); // nop
+
+        // Overlay at ROM 0x4000 -> VA [0x8000_1400, 0x8000_1c00): clean code at
+        // both OV_VA (0x8000_1400) and TAIL_EXEC_VA (0x8000_1800, offset 0x400).
+        put_u32(&mut raw, OV_ROM as usize, 0x2402_0009);
+        put_u32(&mut raw, OV_ROM as usize + 4, 0x03e0_0008);
+        put_u32(&mut raw, OV_ROM as usize + 8, 0x0000_0000);
+        put_u32(&mut raw, OV_ROM as usize + 0x400, 0x2402_0009);
+        put_u32(&mut raw, OV_ROM as usize + 0x404, 0x03e0_0008);
+        put_u32(&mut raw, OV_ROM as usize + 0x408, 0x0000_0000);
+        // Descriptor table at ROM 0x3800:
+        put_u32(&mut raw, 0x3800, OV_ROM);
+        put_u32(&mut raw, 0x3804, OV_ROM + OV_LEN);
+        put_u32(&mut raw, 0x3808, OV_VA);
+
+        let rom = fn64_discover::rom::normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, PAYLOAD_VA);
+
+        let make_base_facts = || {
+            let mut facts = FactDb::new();
+            let boot_map = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + BOOT_LEN,
+                va_start: BOOT_START,
+                va_end: BOOT_START + BOOT_LEN,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![boot_map],
+                    "test_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let entry_fact = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![boot_map, entry_fact],
+                    "test_boot_entry",
+                )
+                .unwrap();
+            facts
+        };
+
+        let make_recovered_overlays_outcome = || {
+            let mut ov_facts = make_base_facts();
+            let ov_map = ov_facts.insert(Fact::RomMapping {
+                bank: "recovered_overlay_0".to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: OV_ROM,
+                rom_end: OV_ROM + OV_LEN,
+                va_start: OV_VA,
+                va_end: OV_VA + OV_LEN,
+            });
+            ov_facts
+                .conclude(
+                    "bank:recovered_overlay_0".to_owned(),
+                    ProofState::Proven,
+                    vec![ov_map],
+                    "test_overlay",
+                )
+                .unwrap();
+            let table = CandidateTable {
+                table_rom_offset: 0x3800,
+                record_stride: 12,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
+                destination_field: DestinationFieldSemantics::Start,
+                records: vec![CandidateRecord {
+                    rom_start: OV_ROM,
+                    rom_end: OV_ROM + OV_LEN,
+                    vram_dest: OV_VA,
+                }],
+            };
+            let recovery = OverlayRecovery {
+                config: SearchConfig::aki_family(),
+                delta_config: DeltaVoteConfig::default(),
+                min_mapped_regions: 1,
+                candidate_tables: vec![table.clone()],
+                admissions: vec![TableAdmission {
+                    table,
+                    mapped_regions: 1,
+                    admitted: true,
+                    region_deltas: vec![Some((OV_VA.wrapping_sub(OV_ROM), OV_VA))],
+                }],
+            };
+            fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+                facts: ov_facts,
+                recovery: Box::new(recovery),
+            }
+        };
+
+        // 1a. Baseline WITHOUT capture receipt: overlay covers TAIL_EXEC_VA cleanly
+        //     and raw tail fails clean-code check, so static tail trim trims boot to OV_VA.
+        let prepared_cold =
+            prepare_rom_recompile(&rom, make_recovered_overlays_outcome(), None).unwrap();
+        let boot_cold = prepared_cold
+            .physical
+            .iter()
+            .find(|b| b.bank == BOOT_BANK)
+            .unwrap();
+        assert_eq!(
+            boot_cold.va_end, OV_VA,
+            "without capture evidence, stale tail covered by clean overlay must trim to OV_VA"
+        );
+
+        // 1b. RecoveredOverlays WITH capture receipt: static tail trim at OV_VA
+        //     (0x8000_1400) MUST be blocked solely by capture_boot_executed_max_pa
+        //     (PA 0x180c >= 0x1400), keeping boot untrimmed so TAIL_EXEC_VA stays intact.
+        let prepared = prepare_rom_recompile(
+            &rom,
+            make_recovered_overlays_outcome(),
+            Some(&receipt),
+        )
+        .unwrap();
+        let boot_bank = prepared
+            .physical
+            .iter()
+            .find(|b| b.bank == BOOT_BANK)
+            .unwrap();
+        assert_eq!(
+            boot_bank.va_end,
+            BOOT_START + BOOT_LEN,
+            "RecoveredOverlays must not trim boot below capture-executed word 0x{TAIL_EXEC_VA:08x}"
+        );
+
+        // 2. BootPiDma tail_overlays requesting trim at OV_VA (0x8000_1400) while
+        //    capture executed PA 0x180c MUST fail closed with ExecutedBootWordInTail.
+        let mut pidma_facts = make_base_facts();
+        let pidma_map = pidma_facts.insert(Fact::RomMapping {
+            bank: "boot_pidma_0".to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: OV_ROM,
+            rom_end: OV_ROM + OV_LEN,
+            va_start: OV_VA,
+            va_end: OV_VA + OV_LEN,
+        });
+        pidma_facts
+            .conclude(
+                "bank:boot_pidma_0".to_owned(),
+                ProofState::Proven,
+                vec![pidma_map],
+                "test_pidma",
+            )
+            .unwrap();
+        let sha = format!(
+            "{:x}",
+            sha2::Sha256::digest(&rom.bytes[OV_ROM as usize..(OV_ROM + OV_LEN) as usize])
+        );
+        let recipe = OverlayLoadRecipeV1 {
+            schema: OVERLAY_RECIPE_SCHEMA_V1.to_owned(),
+            descriptor_rom_offset: 0,
+            rom_start: OV_ROM,
+            rom_end: OV_ROM + OV_LEN,
+            load_start: OV_VA,
+            text_start: OV_VA,
+            text_end: OV_VA + OV_LEN,
+            data_start: OV_VA + OV_LEN,
+            data_end: OV_VA + OV_LEN,
+            bss_start: OV_VA + OV_LEN,
+            bss_end: OV_VA + OV_LEN,
+            loaded_sha256: sha.clone(),
+            text_sha256: sha,
+        };
+        let err = prepare_rom_recompile(
+            &rom,
+            fn64_discover::DiscoveryOutcome::BootPiDma {
+                facts: pidma_facts,
+                tail_overlays: Some(BootPiDmaTailOverlays {
+                    boot_trim_va_end: OV_VA,
+                    recipes: vec![("boot_pidma_0".to_owned(), recipe)],
+                }),
+            },
+            Some(&receipt),
+        )
+        .err()
+        .expect("BootPiDma tail trim below capture-executed boot word must fail closed");
+        assert!(
+            err.contains("ExecutedBootWordInTail"),
+            "expected ExecutedBootWordInTail refusal, got: {err}"
         );
     }
 }

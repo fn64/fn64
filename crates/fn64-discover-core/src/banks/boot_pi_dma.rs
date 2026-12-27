@@ -34,6 +34,10 @@
 //!    control transfer in a delay slot, `rejected_transfer_targets`, or
 //!    `unsupported_delay_entries`.
 
+use super::boot_tail::{
+    cfg_blocks_decode_cleanly, cfg_decodes_cleanly, validate_static_boot_tail_trim, BootRomSpan,
+    OverlaySlice,
+};
 use super::BOOT_BANK;
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::{BankAddr, Fact, FactDb, ProofState, RomAddressSpace};
@@ -43,6 +47,7 @@ use crate::host_bindings::{
     discover_start_thread_host_binding,
 };
 use crate::loaders::VirtualAddress;
+use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
 use crate::pi_dma::{
     infer_pi_start_dma_wrappers_with_context, normalize_cart_rom_device_address,
     slice_load_request_calls, slice_os_pi_start_dma_calls, DmaWrapperContext, PiDmaDirection,
@@ -51,12 +56,26 @@ use crate::resolve::build_cfg_value_set_closed;
 use crate::rom::NormalizedRom;
 use crate::snapshot::derive_boot_authority_roots;
 use fn64_cpu_runtime::decoder::decode;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const RDRAM_WINDOW_BYTES: u32 = 0x0080_0000;
 const MAX_BOOT_PI_DMA_BANKS: usize = 64;
 const MAX_CORROBORATION_ROUNDS: usize = MAX_BOOT_PI_DMA_BANKS + 1;
 const MAX_DOMINATING_SLICE_WORDS: u32 = 64;
+
+/// Guarded overlay metadata emitted when constant `boot_pi_dma` transfers
+/// target `boot`'s unexecuted stale tail (possibly sharing a slot), requiring
+/// trimmed `boot` composition through `GenerationTopologyV1` +
+/// `BackedPrecompiledGenerationCatalogV1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootPiDmaTailOverlays {
+    /// Verified exclusive VA end of resident `boot` after trimming its
+    /// unexecuted stale tail (`boot_va_start < boot_trim_va_end < boot_va_end`).
+    pub boot_trim_va_end: u32,
+    /// Flat load-only recipes paired with each admitted `boot_pidma_*` bank name.
+    pub recipes: Vec<(String, OverlayLoadRecipeV1)>,
+}
 
 /// Summary returned by [`scan_boot_pi_dma_banks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -310,50 +329,7 @@ fn collect_authoritative_outgoing_targets(
 }
 
 fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool {
-    if cfg.blocks.is_empty()
-        || !cfg.rejected_transfer_targets.is_empty()
-        || !cfg.unsupported_delay_entries.is_empty()
-    {
-        return false;
-    }
-    for block in &cfg.blocks {
-        match block.terminator {
-            BlockTerminator::InvalidInstruction { .. }
-            | BlockTerminator::MissingDelaySlot { .. }
-            | BlockTerminator::ProhibitedDelaySlot { .. }
-            | BlockTerminator::RanOffEnd
-            | BlockTerminator::SelfReferentialBranch { .. } => return false,
-            BlockTerminator::Call { .. }
-            | BlockTerminator::Tail { .. }
-            | BlockTerminator::UnconditionalBranch { .. }
-            | BlockTerminator::UntakenBranch { .. }
-            | BlockTerminator::Branch { .. }
-            | BlockTerminator::BranchLikely { .. }
-            | BlockTerminator::Return
-            | BlockTerminator::Indirect { .. }
-            | BlockTerminator::ResolvedIndirect { .. } => {
-                let Some(delay_pc) = block.end_va.checked_sub(4) else {
-                    return false;
-                };
-                let Some(offset) = delay_pc.checked_sub(va_start) else {
-                    return false;
-                };
-                let Some(word_bytes) = bank_bytes.get(offset as usize..offset as usize + 4) else {
-                    return false;
-                };
-                let delay_word =
-                    u32::from_be_bytes(word_bytes.try_into().expect("four-byte delay word"));
-                if decode(delay_word).is_prohibited_in_delay_slot() {
-                    return false;
-                }
-            }
-            BlockTerminator::Fallthrough { .. }
-            | BlockTerminator::Eret
-            | BlockTerminator::Trap
-            | BlockTerminator::DataFence { .. } => {}
-        }
-    }
-    true
+    cfg_decodes_cleanly(cfg, bank_bytes, va_start)
 }
 
 mod pairing;
@@ -368,6 +344,8 @@ struct IneligibleWrite {
 }
 
 struct BootScan {
+    boot_rom_start: u32,
+    boot_rom_end: u32,
     boot_va_start: u32,
     boot_va_end: u32,
     boot_words: Vec<u32>,
@@ -681,6 +659,8 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
     let all_candidates: Vec<CandidateLoad> = candidates.into_values().collect();
     report.candidate_loads = all_candidates.len();
     Ok(BootScan {
+        boot_rom_start,
+        boot_rom_end,
         boot_va_start,
         boot_va_end,
         boot_words,
@@ -693,10 +673,370 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
     })
 }
 
+fn publish_admitted_boot_pi_dma_bank(
+    db: &mut FactDb,
+    bank_ordinal: usize,
+    candidate: &CandidateLoad,
+    seeds: &BTreeSet<u32>,
+) -> String {
+    let bank_name = format!("boot_pidma_{bank_ordinal}");
+    let first_seed = *seeds.iter().next().expect("admitted bank has >= 1 seed");
+    let source_summary = match &candidate.sources[0] {
+        CandidateSource::DirectPiStartDma {
+            call_pc,
+            os_pi_start_dma,
+        } => format!(
+            "direct osPiStartDma (0x{os_pi_start_dma:08x}) at boot 0x{call_pc:08x}"
+        ),
+        CandidateSource::VerifiedWrapper {
+            call_pc,
+            wrapper_va,
+            os_pi_start_dma,
+            chunked,
+            size_is_end,
+        } => format!(
+            "CFG-verified {} wrapper 0x{wrapper_va:08x} (size_is_end={size_is_end}, osPiStartDma=0x{os_pi_start_dma:08x}) at boot 0x{call_pc:08x}",
+            if *chunked { "chunked" } else { "1-shot" },
+        ),
+    };
+    let evidence_fact = db.insert(Fact::Evidence {
+        subject: BankAddr::new(&bank_name, candidate.key.va_start),
+        note: format!(
+            "{source_summary}: ROM [0x{:x},0x{:x}) -> VA [0x{:08x},0x{:08x}) corroborated by {} authoritative target(s) (first 0x{first_seed:08x})",
+            candidate.key.rom_start,
+            candidate.key.rom_end,
+            candidate.key.va_start,
+            candidate.key.va_end,
+            seeds.len(),
+        ),
+    });
+    let mapping_fact = db.insert(Fact::RomMapping {
+        bank: bank_name.clone(),
+        rom_space: RomAddressSpace::Physical,
+        rom_start: candidate.key.rom_start,
+        rom_end: candidate.key.rom_end,
+        va_start: candidate.key.va_start,
+        va_end: candidate.key.va_end,
+    });
+    db.conclude(
+        format!("bank:{bank_name}"),
+        ProofState::Proven,
+        vec![evidence_fact, mapping_fact],
+        "boot_pi_dma_corroborated_physical_bank",
+    )
+    .expect("first conclusion for boot_pidma bank");
+    bank_name
+}
+
+fn flat_overlay_recipe_for_candidate(
+    rom: &NormalizedRom,
+    candidate: &CandidateLoad,
+) -> Option<OverlayLoadRecipeV1> {
+    let bytes = rom
+        .bytes
+        .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)?;
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    Some(OverlayLoadRecipeV1 {
+        schema: OVERLAY_RECIPE_SCHEMA_V1.to_owned(),
+        descriptor_rom_offset: 0,
+        rom_start: candidate.key.rom_start,
+        rom_end: candidate.key.rom_end,
+        load_start: candidate.key.va_start,
+        text_start: candidate.key.va_start,
+        text_end: candidate.key.va_end,
+        data_start: candidate.key.va_end,
+        data_end: candidate.key.va_end,
+        bss_start: candidate.key.va_end,
+        bss_end: candidate.key.va_end,
+        loaded_sha256: sha.clone(),
+        text_sha256: sha,
+    })
+}
+
+fn entry_block_has_nonzero_word(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, entry: u32) -> bool {
+    let Some(block) = cfg.blocks.iter().find(|b| b.start_va == entry) else {
+        return false;
+    };
+    let mut pc = block.start_va;
+    while pc < block.end_va {
+        let Some(off) = pc.checked_sub(va_start) else {
+            return false;
+        };
+        let Some(word) = bank_bytes.get(off as usize..off as usize + 4) else {
+            return false;
+        };
+        if word != [0, 0, 0, 0] {
+            return true;
+        }
+        pc = pc.saturating_add(4);
+    }
+    false
+}
+
+/// Attempt to recover constant `boot_pi_dma` overlays targeting `boot`'s
+/// unexecuted stale tail (including shared-slot overlays) for guarded
+/// composition through `GenerationTopologyV1` +
+/// `BackedPrecompiledGenerationCatalogV1`.
+fn try_admit_boot_tail_overlays(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: &BootScan,
+) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
+    let boot_phys = direct_mapped_physical_span(scan.boot_va_start, scan.boot_va_end)?;
+    let boot_kseg = scan.boot_va_start & 0xe000_0000;
+    let boot_span = BootRomSpan {
+        rom_start: scan.boot_rom_start,
+        rom_end: scan.boot_rom_end,
+        va_start: scan.boot_va_start,
+        va_end: scan.boot_va_end,
+    };
+
+    let mut tail_candidates_map = BTreeMap::<CandidateKey, CandidateLoad>::new();
+    let mut hard_ineligible = Vec::new();
+    for write in &scan.ineligible {
+        let len = write.phys_end.saturating_sub(write.phys_start);
+        let Some(va_end) = write.va_start.checked_add(len) else {
+            hard_ineligible.push((write.phys_start, write.phys_end));
+            continue;
+        };
+        let same_kseg = (write.va_start & 0xe000_0000) == boot_kseg;
+        let in_boot_tail = write.va_start > scan.boot_va_start
+            && write.va_start < scan.boot_va_end
+            && write.phys_start > boot_phys.start
+            && write.phys_start < boot_phys.end;
+        if let Some((rom_start, rom_end)) = write.rom_span.filter(|_| {
+            write.va_start.is_multiple_of(4) && same_kseg && in_boot_tail && len > 0
+        }) {
+            let key = CandidateKey {
+                va_start: write.va_start,
+                va_end,
+                rom_start,
+                rom_end,
+            };
+            tail_candidates_map
+                .entry(key)
+                .or_insert_with(|| CandidateLoad {
+                    key,
+                    phys_start: write.phys_start,
+                    phys_end: write.phys_end,
+                    sources: Vec::new(),
+                })
+                .sources
+                .push(write.source.clone());
+        } else {
+            hard_ineligible.push((write.phys_start, write.phys_end));
+        }
+    }
+    if tail_candidates_map.is_empty() {
+        return None;
+    }
+
+    let tail_candidates: Vec<CandidateLoad> = tail_candidates_map.into_values().collect();
+    let split_points: BTreeSet<u32> = tail_candidates.iter().map(|c| c.key.va_start).collect();
+
+    for split in split_points {
+        let split_phys = boot_phys.start + (split - scan.boot_va_start);
+        let mut slot_candidates: Vec<CandidateLoad> = tail_candidates
+            .iter()
+            .filter(|c| c.key.va_start >= split)
+            .chain(scan.all_candidates.iter())
+            .filter(|c| {
+                c.phys_start >= split_phys
+                    && !hard_ineligible
+                        .iter()
+                        .any(|&(s, e)| spans_overlap(c.phys_start, c.phys_end, s, e))
+            })
+            .cloned()
+            .collect();
+        if slot_candidates.is_empty() {
+            continue;
+        }
+        slot_candidates.sort_by_key(|c| c.key);
+
+        let overlay_slices: Vec<OverlaySlice<'_>> = slot_candidates
+            .iter()
+            .filter_map(|c| {
+                let bytes = rom
+                    .bytes
+                    .get(c.key.rom_start as usize..c.key.rom_end as usize)?;
+                Some(OverlaySlice {
+                    va_start: c.key.va_start,
+                    bytes,
+                })
+            })
+            .collect();
+        if overlay_slices.len() != slot_candidates.len() {
+            continue;
+        }
+
+        let Ok(prefix_check) =
+            validate_static_boot_tail_trim(rom, db, boot_span, split, &overlay_slices, None)
+        else {
+            continue;
+        };
+
+        // Collect all authoritative outgoing targets leaving trimmed `boot` `[boot_va_start, split)`.
+        let mut outgoing_targets = BTreeSet::new();
+        collect_authoritative_outgoing_targets(
+            &prefix_check.prefix_cfg,
+            scan.boot_va_start,
+            split,
+            &mut outgoing_targets,
+        );
+        outgoing_targets.extend(prefix_check.tail_targets.iter().copied());
+
+        // Corroborate each candidate overlay. When a candidate has targets in a
+        // sub-range unique to itself, ALL of those unique targets must decode
+        // cleanly together; in shared sub-ranges, each target is tested
+        // individually so competing sibling overlays in the same slot do not
+        // poison each other.
+        let mut corroborated: Vec<(usize, BTreeSet<u32>)> = Vec::new();
+        for (idx, candidate) in slot_candidates.iter().enumerate() {
+            if corroborated.len() >= MAX_BOOT_PI_DMA_BANKS {
+                break;
+            }
+            let Some(bank_bytes) = rom
+                .bytes
+                .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
+            else {
+                continue;
+            };
+            let in_range: Vec<u32> = outgoing_targets
+                .range(candidate.key.va_start..candidate.key.va_end)
+                .copied()
+                .collect();
+            if in_range.is_empty() {
+                continue;
+            }
+            let mut unique_targets = Vec::new();
+            let mut shared_targets = Vec::new();
+            for target in in_range {
+                let covered_by_other = slot_candidates.iter().enumerate().any(|(other_idx, other)| {
+                    other_idx != idx
+                        && other.key.va_start <= target
+                        && target < other.key.va_end
+                });
+                if covered_by_other {
+                    shared_targets.push(target);
+                } else {
+                    unique_targets.push(target);
+                }
+            }
+            let mut accepted_seeds = BTreeSet::new();
+            if !unique_targets.is_empty() {
+                let closure = build_cfg_value_set_closed(
+                    &format!("boot_pidma_tail_probe_{idx}"),
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &unique_targets,
+                );
+                if !cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
+                    || !unique_targets.iter().any(|&t| {
+                        entry_block_has_nonzero_word(
+                            &closure.cfg,
+                            bank_bytes,
+                            candidate.key.va_start,
+                            t,
+                        )
+                    })
+                {
+                    continue;
+                }
+                accepted_seeds.extend(unique_targets);
+            }
+            for target in shared_targets {
+                let closure = build_cfg_value_set_closed(
+                    &format!("boot_pidma_tail_shared_probe_{idx}"),
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &[target],
+                );
+                if cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
+                    && entry_block_has_nonzero_word(
+                        &closure.cfg,
+                        bank_bytes,
+                        candidate.key.va_start,
+                        target,
+                    )
+                {
+                    accepted_seeds.insert(target);
+                }
+            }
+            if !accepted_seeds.is_empty() {
+                corroborated.push((idx, accepted_seeds));
+            }
+        }
+
+        // Require at least one corroborated overlay anchored at `split`, and
+        // require EVERY `boot` tail target in `[split, boot_va_end)` to be
+        // covered by at least one corroborated overlay.
+        let anchors_split = corroborated
+            .iter()
+            .any(|&(idx, _)| slot_candidates[idx].key.va_start == split);
+        let all_tail_targets_covered = prefix_check.tail_targets.iter().all(|&target| {
+            corroborated.iter().any(|&(idx, _)| {
+                let key = slot_candidates[idx].key;
+                key.va_start <= target && target < key.va_end
+            })
+        });
+        if !anchors_split || !all_tail_targets_covered {
+            continue;
+        }
+
+        let mut report = scan.report.clone();
+        report.candidate_loads = slot_candidates.len();
+        let mut recipes = Vec::with_capacity(corroborated.len());
+        for (bank_ordinal, (idx, seeds)) in corroborated.into_iter().enumerate() {
+            let candidate = &slot_candidates[idx];
+            let recipe = flat_overlay_recipe_for_candidate(rom, candidate)?;
+            let bank_name = publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
+            recipes.push((bank_name, recipe));
+            report.admitted_banks += 1;
+        }
+        return Some((
+            report,
+            BootPiDmaTailOverlays {
+                boot_trim_va_end: split,
+                recipes,
+            },
+        ));
+    }
+
+    None
+}
+
+/// Recover constant `boot_pi_dma` physical code banks, admitting either
+/// non-overlapping resident banks or guarded in-boot-tail overlays (which trim
+/// `boot`'s unexecuted stale tail and compose through `GenerationTopologyV1` +
+/// `BackedPrecompiledGenerationCatalogV1`).
+pub fn scan_boot_pi_dma_banks_with_tail_overlays(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+) -> (BootPiDmaReport, Option<BootPiDmaTailOverlays>) {
+    let Ok(scan) = collect_boot_loads(rom, db) else {
+        return (BootPiDmaReport::default(), None);
+    };
+    if let Some((report, tail_overlays)) = try_admit_boot_tail_overlays(rom, db, &scan) {
+        return (report, Some(tail_overlays));
+    }
+    (admit_non_overlapping_boot_pi_dma_banks(rom, db, scan), None)
+}
+
 /// Recover non-overlapping, executable-corroborated physical code banks loaded
 /// from `boot` via constant `osPiStartDma` or verified 1-level wrapper calls.
 pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDmaReport {
-    let Ok(BootScan {
+    let Ok(scan) = collect_boot_loads(rom, db) else {
+        return BootPiDmaReport::default();
+    };
+    admit_non_overlapping_boot_pi_dma_banks(rom, db, scan)
+}
+
+fn admit_non_overlapping_boot_pi_dma_banks(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: BootScan,
+) -> BootPiDmaReport {
+    let BootScan {
         boot_va_start,
         boot_va_end,
         cfg,
@@ -704,10 +1044,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         ineligible,
         mut report,
         ..
-    }) = collect_boot_loads(rom, db)
-    else {
-        return BootPiDmaReport::default();
-    };
+    } = scan;
     if all_candidates.is_empty() {
         return report;
     }
@@ -755,52 +1092,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
 
     for (bank_ordinal, (idx, seeds)) in final_admitted.into_iter().enumerate() {
         let candidate = &non_overlapping[idx];
-        let bank_name = format!("boot_pidma_{bank_ordinal}");
-        let first_seed = *seeds.iter().next().expect("admitted bank has >= 1 seed");
-        let source_summary = match &candidate.sources[0] {
-            CandidateSource::DirectPiStartDma {
-                call_pc,
-                os_pi_start_dma,
-            } => format!(
-                "direct osPiStartDma (0x{os_pi_start_dma:08x}) at boot 0x{call_pc:08x}"
-            ),
-            CandidateSource::VerifiedWrapper {
-                call_pc,
-                wrapper_va,
-                os_pi_start_dma,
-                chunked,
-                size_is_end,
-            } => format!(
-                "CFG-verified {} wrapper 0x{wrapper_va:08x} (size_is_end={size_is_end}, osPiStartDma=0x{os_pi_start_dma:08x}) at boot 0x{call_pc:08x}",
-                if *chunked { "chunked" } else { "1-shot" },
-            ),
-        };
-        let evidence_fact = db.insert(Fact::Evidence {
-            subject: BankAddr::new(&bank_name, candidate.key.va_start),
-            note: format!(
-                "{source_summary}: ROM [0x{:x},0x{:x}) -> VA [0x{:08x},0x{:08x}) corroborated by {} authoritative target(s) (first 0x{first_seed:08x})",
-                candidate.key.rom_start,
-                candidate.key.rom_end,
-                candidate.key.va_start,
-                candidate.key.va_end,
-                seeds.len(),
-            ),
-        });
-        let mapping_fact = db.insert(Fact::RomMapping {
-            bank: bank_name.clone(),
-            rom_space: RomAddressSpace::Physical,
-            rom_start: candidate.key.rom_start,
-            rom_end: candidate.key.rom_end,
-            va_start: candidate.key.va_start,
-            va_end: candidate.key.va_end,
-        });
-        db.conclude(
-            format!("bank:{bank_name}"),
-            ProofState::Proven,
-            vec![evidence_fact, mapping_fact],
-            "boot_pi_dma_corroborated_physical_bank",
-        )
-        .expect("first conclusion for boot_pidma bank");
+        publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
         report.admitted_banks += 1;
     }
 
@@ -1669,5 +1961,137 @@ mod tests {
             3,
         );
         assert_eq!(conv.len(), 2);
+    }
+
+    #[test]
+    fn w7_static_boot_pi_dma_tail_overlays_admit_over_stale_tail_and_reject_clean_boot_code() {
+        // Synthetic ROM with `boot` [0x8000_0400, 0x8000_4400).
+        // Two constant `osPiStartDma` transfers share slot 0x8000_2400 (inside
+        // `boot`'s trailing half):
+        //   - Overlay 0: ROM [0x10_0000, 0x10_1000) -> VA [0x8000_2400, 0x8000_3400)
+        //   - Overlay 1: ROM [0x10_2000, 0x10_5000) -> VA [0x8000_2400, 0x8000_5400) (straddles boot_va_end)
+        // Boot calls 0x8000_2400 (in shared prefix) and 0x8000_4400 (unique to Overlay 1).
+        const PI_OFF: usize = 0x300;
+        const SLOT_VA: u32 = 0x8000_2400;
+        const SLOT_BOOT_OFF: usize = (SLOT_VA - BOOT_VA) as usize / 4;
+        let pi_va = BOOT_VA + (PI_OFF * 4) as u32;
+
+        let build_fixture = |stale_tail: bool| {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            // Load Overlay 0 -> 0x8000_2400 (len 0x1000) from ROM 0x10_0000
+            emit_const32(&mut entry, 5, 0); // OS_READ
+            emit_const32(&mut entry, 6, 0); // pri
+            emit_const32(&mut entry, 7, 0x10_0000);
+            emit_const32(&mut entry, 8, SLOT_VA);
+            entry.push(i_type(0x2b, 29, 8, 16)); // sw $t0, 16($sp)
+            emit_const32(&mut entry, 9, 0x1000);
+            entry.push(i_type(0x2b, 29, 9, 20)); // sw $t1, 20($sp)
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+            // Load Overlay 1 -> 0x8000_2400 (len 0x3000) from ROM 0x10_2000
+            emit_const32(&mut entry, 5, 0);
+            emit_const32(&mut entry, 6, 0);
+            emit_const32(&mut entry, 7, 0x10_2000);
+            emit_const32(&mut entry, 8, SLOT_VA);
+            entry.push(i_type(0x2b, 29, 8, 16));
+            emit_const32(&mut entry, 9, 0x3000);
+            entry.push(i_type(0x2b, 29, 9, 20));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+            // Call shared target 0x8000_2400 and unique Overlay 1 target 0x8000_4400
+            entry.push(jal(SLOT_VA));
+            entry.push(NOP);
+            entry.push(jal(0x8000_4400));
+            entry.push(NOP);
+            entry.push(JR_RA);
+            entry.push(NOP);
+            boot[..entry.len()].copy_from_slice(&entry);
+
+            let pi_body = pi_start_dma_body(pi_va);
+            boot[PI_OFF..PI_OFF + pi_body.len()].copy_from_slice(&pi_body);
+
+            if stale_tail {
+                // Stale non-code data at 0x8000_2400 (`jal 0x805b_ec78` = OutsideAllMappings)
+                boot[SLOT_BOOT_OFF] = 0x0c16_fb1e;
+                boot[SLOT_BOOT_OFF + 1] = 0xdead_beef;
+            } else {
+                // Clean resident `boot` function at 0x8000_2400: MUST refuse trimming!
+                boot[SLOT_BOOT_OFF] = 0x2402_0007; // addiu $v0, $zero, 7
+                boot[SLOT_BOOT_OFF + 1] = JR_RA;
+                boot[SLOT_BOOT_OFF + 2] = NOP;
+            }
+
+            let valid_ov0 = [0x2402_0010u32, JR_RA, NOP];
+            let valid_ov1_shared = [0x2402_0020u32, JR_RA, NOP];
+            let valid_ov1_unique = [0x2402_0030u32, JR_RA, NOP];
+            build_rom_with_proven_boot(
+                &boot,
+                &[
+                    (0x10_0000, &valid_ov0),
+                    (0x10_2000, &valid_ov1_shared),
+                    (0x10_4000, &valid_ov1_unique),
+                ],
+            )
+        };
+
+        // Positive: stale tail -> both overlays admitted with boot_trim_va_end = 0x8000_2400
+        // and compose cleanly into GenerationTopologyV1 + BackedPrecompiledGenerationCatalogV1.
+        let (rom_stale, mut db_stale) = build_fixture(true);
+        let (report, tail_overlays) =
+            scan_boot_pi_dma_banks_with_tail_overlays(&rom_stale, &mut db_stale);
+        assert_eq!(report.admitted_banks, 2);
+        let tail = tail_overlays.expect("stale boot tail must admit guarded overlays");
+        assert_eq!(tail.boot_trim_va_end, SLOT_VA);
+        assert_eq!(tail.recipes.len(), 2);
+
+        let trimmed_len = SLOT_VA - BOOT_VA;
+        let mut dense_inputs = vec![crate::dense_aot_pack::DenseAotGenerationInput {
+            name: BOOT_BANK,
+            source_rom_start: BOOT_ROM_START as u32,
+            source_rom_end: BOOT_ROM_START as u32 + trimmed_len,
+            load_start: BOOT_VA,
+            text_start: BOOT_VA,
+            text_end: SLOT_VA,
+            data_start: SLOT_VA,
+            data_end: SLOT_VA,
+            bss_start: SLOT_VA,
+            bss_end: SLOT_VA,
+        }];
+        let mut recipes = Vec::new();
+        for (name, recipe) in &tail.recipes {
+            dense_inputs.push(crate::dense_aot_pack::DenseAotGenerationInput::from((
+                name.as_str(),
+                recipe,
+            )));
+            recipes.push(recipe.clone());
+        }
+        let dense_pack =
+            crate::dense_aot_pack::build_dense_aot_pack_v1(&rom_stale, &dense_inputs).unwrap();
+        let topology = crate::generation_topology::build_generation_topology_v1(
+            &rom_stale,
+            &dense_pack,
+            BOOT_BANK,
+            b"fn64:w7-pidma-test:v1:",
+            &recipes,
+        )
+        .expect("trimmed boot + shared-slot boot_pi_dma overlays must form a valid topology");
+        let catalog = crate::runtime_generation_catalog::build_backed_dense_generation_catalog_v1(
+            &rom_stale,
+            &dense_pack,
+            &topology,
+        )
+        .expect("backed generation catalog must register both boot_pi_dma overlays");
+        assert_eq!(catalog.evidence_snapshot().generations.len(), 2);
+
+        // Negative: raw `boot` holds clean resident code at 0x8000_2400 -> MUST fail closed.
+        let (rom_clean, mut db_clean) = build_fixture(false);
+        let (neg_report, neg_tail) =
+            scan_boot_pi_dma_banks_with_tail_overlays(&rom_clean, &mut db_clean);
+        assert_eq!(neg_report.admitted_banks, 0);
+        assert!(
+            neg_tail.is_none(),
+            "overlay overlapping clean resident boot code must be refused"
+        );
     }
 }
